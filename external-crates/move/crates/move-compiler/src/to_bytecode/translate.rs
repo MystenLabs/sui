@@ -1271,20 +1271,12 @@ fn exp(context: &mut Context, code: &mut IR::BytecodeBlock, e: H::Exp) {
                 V::U64(u) => B::LdU64(u),
                 V::U128(u) => B::LdU128(u),
                 V::U256(u) => B::LdU256(u),
-                V::I8(_) | V::I16(_) | V::I32(_) | V::I64(_) | V::I128(_) | V::I256(_) => {
-                    debug_assert!(
-                        context.env.supports_feature(
-                            context.current_package(),
-                            FeatureGate::SignedIntegers
-                        ),
-                        "ICE signed integer value reached bytecode emission with feature not supported"
-                    );
-                    context
-                        .env
-                        .diagnostic_reporter_at_top_level()
-                        .add_diag(dev_feature!(FeatureGate::SignedIntegers, loc));
-                    B::LdU64(0)
-                }
+                V::I8(i) => B::LdI8(i),
+                V::I16(i) => B::LdI16(i),
+                V::I32(i) => B::LdI32(i),
+                V::I64(i) => B::LdI64(i),
+                V::I128(i) => B::LdI128(i),
+                V::I256(i) => B::LdI256(i),
                 V::Bool(b) => {
                     if b {
                         B::LdTrue
@@ -1465,20 +1457,12 @@ fn exp(context: &mut Context, code: &mut IR::BytecodeBlock, e: H::Exp) {
                 BT::U64 => B::CastU64,
                 BT::U128 => B::CastU128,
                 BT::U256 => B::CastU256,
-                BT::I8 | BT::I16 | BT::I32 | BT::I64 | BT::I128 | BT::I256 => {
-                    debug_assert!(
-                        context.env.supports_feature(
-                            context.current_package(),
-                            FeatureGate::SignedIntegers
-                        ),
-                        "ICE signed integer cast reached bytecode emission with feature not supported"
-                    );
-                    context
-                        .env
-                        .diagnostic_reporter_at_top_level()
-                        .add_diag(dev_feature!(FeatureGate::SignedIntegers, loc));
-                    B::CastU64
-                }
+                BT::I8 => B::CastI8,
+                BT::I16 => B::CastI16,
+                BT::I32 => B::CastI32,
+                BT::I64 => B::CastI64,
+                BT::I128 => B::CastI128,
+                BT::I256 => B::CastI256,
                 BT::Address | BT::Signer | BT::Vector | BT::Bool => {
                     context
                         .reporter
@@ -1509,26 +1493,14 @@ fn module_call(
     }
 }
 
-fn unary_op(context: &mut Context, code: &mut IR::BytecodeBlock, sp!(loc, op_): UnaryOp) {
+fn unary_op(_context: &mut Context, code: &mut IR::BytecodeBlock, sp!(loc, op_): UnaryOp) {
     use IR::Bytecode_ as B;
     use UnaryOp_ as O;
     code.push(sp(
         loc,
         match op_ {
             O::Not => B::Not,
-            O::Neg => {
-                debug_assert!(
-                    context
-                        .env
-                        .supports_feature(context.current_package(), FeatureGate::SignedIntegers),
-                    "ICE unary negation reached bytecode emission with feature not supported"
-                );
-                context
-                    .env
-                    .diagnostic_reporter_at_top_level()
-                    .add_diag(dev_feature!(FeatureGate::SignedIntegers, loc));
-                B::Not
-            }
+            O::Neg => B::Neg,
         },
     ));
 }
