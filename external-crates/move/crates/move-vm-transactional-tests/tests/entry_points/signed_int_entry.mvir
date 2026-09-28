@@ -5,9 +5,9 @@
 
 // Entry function that internally uses i8
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let y: i8;
 label b0:
@@ -21,9 +21,9 @@ label b0:
 
 // Entry function that internally uses i64
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
     let x: i64;
     let y: i64;
 label b0:
@@ -37,9 +37,9 @@ label b0:
 
 // Entry function using multiple signed int widths
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
     let a: i8;
     let b: i16;
     let c: i32;
@@ -63,9 +63,9 @@ label b0:
 
 // Entry function with signed int arithmetic and comparisons
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
     let x: i64;
     let y: i64;
 label b0:
@@ -81,9 +81,9 @@ label b0:
 
 // Entry function with negation
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let y: i8;
 label b0:

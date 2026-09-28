@@ -717,6 +717,19 @@ fn parse_call_or_term_(tokens: &mut Lexer) -> Result<Exp_, ParseError<Loc, anyho
         };
     }
     match tokens.peek() {
+        Tok::Minus => {
+            let start_loc = tokens.start_loc();
+            tokens.advance()?;
+            let end_loc = tokens.previous_end_loc();
+            let f = spanned(
+                tokens.file_hash(),
+                start_loc,
+                end_loc,
+                FunctionCall_::Builtin(Builtin::Neg),
+            );
+            let exp = parse_call_or_term(tokens)?;
+            Ok(Exp_::FunctionCall(f, Box::new(exp)))
+        }
         Tok::VecLen
         | Tok::VecImmBorrow
         | Tok::VecMutBorrow

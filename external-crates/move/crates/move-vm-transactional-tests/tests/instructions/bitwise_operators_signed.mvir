@@ -5,9 +5,9 @@
 
 // Bitwise AND (&)
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i8 & 0i8 == 0i8, 1000);
     assert(0i64 & 0i64 == 0i64, 1001);
@@ -40,9 +40,9 @@ label b0:
 
 // Bitwise OR (|)
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i8 | 0i8 == 0i8, 2000);
     assert(0i64 | 0i64 == 0i64, 2001);
@@ -68,9 +68,9 @@ label b0:
 
 // Bitwise XOR (^)
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i8 ^ 0i8 == 0i8, 3000);
     assert(0i64 ^ 0i64 == 0i64, 3001);

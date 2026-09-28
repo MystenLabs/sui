@@ -5,9 +5,9 @@
 
 // Borrow local i8, read through immutable ref
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let r: &i8;
 label b0:
@@ -21,9 +21,9 @@ label b0:
 
 // Borrow local i8 negative value, read through ref
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let r: &i8;
 label b0:
@@ -37,9 +37,9 @@ label b0:
 
 // Mut borrow i64, write through ref, verify new value
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
     let x: i64;
     let r: &mut i64;
 label b0:
@@ -55,9 +55,9 @@ label b0:
 
 // Mut borrow i8, write negative, verify
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let r: &mut i8;
 label b0:
@@ -73,9 +73,9 @@ label b0:
 
 // Freeze: mut ref to imm ref with signed int
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
     let x: i64;
     let r: &mut i64;
     let imm: &i64;
@@ -91,9 +91,9 @@ label b0:
 
 // Multiple refs to different signed int locals
 //# run
-module 0xb.m {
+mvir 0xb::m {
 
-entry foo() {
+public fun foo() {
     let a: i8;
     let b: i64;
     let ra: &i8;

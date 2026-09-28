@@ -1,7 +1,7 @@
 //# init --edition development
 
 //# print-bytecode
-module 0x42.SignedI8Ops {
+mvir 0x42::SignedI8Ops {
     ops() {
         let x: i8;
         let y: i8;
@@ -36,7 +36,7 @@ module 0x42.SignedI8Ops {
 }
 
 //# print-bytecode
-module 0x42.SignedI64Ops {
+mvir 0x42::SignedI64Ops {
     ops() {
         let x: i64;
         let y: i64;

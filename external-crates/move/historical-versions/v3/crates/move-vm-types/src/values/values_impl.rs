@@ -4128,6 +4128,9 @@ pub mod prop {
             L::U64 => any::<u64>().prop_map(Value::u64).boxed(),
             L::U128 => any::<u128>().prop_map(Value::u128).boxed(),
             L::U256 => any::<u256::U256>().prop_map(Value::u256).boxed(),
+            L::I8 | L::I16 | L::I32 | L::I64 | L::I128 | L::I256 => Just(())
+                .prop_map(|()| panic!("historical VMs do not support signed integer values"))
+                .boxed(),
             L::Bool => any::<bool>().prop_map(Value::bool).boxed(),
             L::Address => any::<AccountAddress>().prop_map(Value::address).boxed(),
             L::Signer => any::<AccountAddress>().prop_map(Value::signer).boxed(),

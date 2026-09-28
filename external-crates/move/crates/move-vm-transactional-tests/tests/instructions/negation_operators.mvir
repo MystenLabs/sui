@@ -5,9 +5,9 @@
 
 // Negate zero: -0 == 0.
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(neg(0i8) == 0i8, 1000);
     assert(neg(0i16) == 0i16, 1001);
@@ -22,9 +22,9 @@ label b0:
 
 // Negate positive values.
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(neg(1i8) == -1i8, 2000);
     assert(neg(1i16) == -1i16, 2001);
@@ -42,9 +42,9 @@ label b0:
 
 // Negate negative values (double negation).
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(neg(-1i8) == 1i8, 3000);
     assert(neg(-1i16) == 1i16, 3001);
@@ -62,9 +62,9 @@ label b0:
 
 // Double negation: neg(neg(x)) == x.
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(neg(neg(42i8)) == 42i8, 4000);
     assert(neg(neg(-42i8)) == -42i8, 4001);
@@ -78,9 +78,9 @@ label b0:
 
 // Negate MIN aborts: -(-128) overflows i8.
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = neg(-128i8);
     return;
@@ -89,9 +89,9 @@ label b0:
 }
 // Negate MIN aborts: i16.
 //# run
-module 0xb.m {
+mvir 0xb::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = neg(-32768i16);
     return;
@@ -100,9 +100,9 @@ label b0:
 }
 // Negate MIN aborts: i32.
 //# run
-module 0xc.m {
+mvir 0xc::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = neg(-2147483648i32);
     return;
@@ -111,9 +111,9 @@ label b0:
 }
 // Negate MIN aborts: i64.
 //# run
-module 0xd.m {
+mvir 0xd::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = neg(-9223372036854775808i64);
     return;
@@ -122,9 +122,9 @@ label b0:
 }
 // Negate MIN aborts: i128.
 //# run
-module 0xe.m {
+mvir 0xe::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = neg(-170141183460469231731687303715884105728i128);
     return;

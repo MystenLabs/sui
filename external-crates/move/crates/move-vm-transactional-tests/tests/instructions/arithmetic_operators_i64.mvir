@@ -2,9 +2,9 @@
 
 // Addition: happy path
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i64 + 0i64 == 0i64, 1000);
     assert(0i64 + 1i64 == 1i64, 1001);
@@ -26,9 +26,9 @@ label b0:
 }
 // Addition: overflow (positive)
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 9223372036854775807i64 + 1i64;
     return;
@@ -37,9 +37,9 @@ label b0:
 }
 // Addition: overflow (negative)
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = -9223372036854775808i64 + -1i64;
     return;
@@ -49,9 +49,9 @@ label b0:
 
 // Subtraction: happy path
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i64 - 0i64 == 0i64, 2000);
     assert(1i64 - 0i64 == 1i64, 2001);
@@ -72,9 +72,9 @@ label b0:
 }
 // Subtraction: overflow (positive)
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 9223372036854775807i64 - -1i64;
     return;
@@ -83,9 +83,9 @@ label b0:
 }
 // Subtraction: overflow (negative)
 //# run
-module 0x42.m {
+mvir 0x42::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = -9223372036854775808i64 - 1i64;
     return;
@@ -95,9 +95,9 @@ label b0:
 
 // Multiplication: happy path
 //# run
-module 0xb.m {
+mvir 0xb::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i64 * 0i64 == 0i64, 3000);
     assert(1i64 * 0i64 == 0i64, 3001);
@@ -119,9 +119,9 @@ label b0:
 }
 // Multiplication: overflow
 //# run
-module 0xc.m {
+mvir 0xc::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 4611686018427387904i64 * 2i64;
     return;
@@ -131,9 +131,9 @@ label b0:
 
 // Division: happy path
 //# run
-module 0xe.m {
+mvir 0xe::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i64 / 1i64 == 0i64, 4000);
     assert(1i64 / 1i64 == 1i64, 4001);
@@ -156,9 +156,9 @@ label b0:
 }
 // Division by zero
 //# run
-module 0x15.m {
+mvir 0x15::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i64 / 0i64;
     return;
@@ -166,9 +166,9 @@ label b0:
 
 }
 //# run
-module 0x16.m {
+mvir 0x16::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 1i64 / 0i64;
     return;
@@ -178,9 +178,9 @@ label b0:
 
 // Modulo: happy path
 //# run
-module 0x18.m {
+mvir 0x18::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i64 % 1i64 == 0i64, 5000);
     assert(1i64 % 1i64 == 0i64, 5001);
@@ -196,9 +196,9 @@ label b0:
 }
 // Modulo by zero
 //# run
-module 0x19.m {
+mvir 0x19::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i64 % 0i64;
     return;

@@ -2,7 +2,7 @@
 
 // Test that LdI8 pushes 1 value onto the stack (balanced with store to local)
 //# publish
-module 0x6.LdI8Test {
+mvir 0x6::LdI8Test {
     test() {
         let x: i8;
     label l0:
@@ -13,7 +13,7 @@ module 0x6.LdI8Test {
 
 // Test that LdI16 pushes 1 value onto the stack
 //# publish
-module 0x7.LdI16Test {
+mvir 0x7::LdI16Test {
     test() {
         let x: i16;
     label l0:
@@ -24,7 +24,7 @@ module 0x7.LdI16Test {
 
 // Test that LdI32 pushes 1 value onto the stack
 //# publish
-module 0x8.LdI32Test {
+mvir 0x8::LdI32Test {
     test() {
         let x: i32;
     label l0:
@@ -35,7 +35,7 @@ module 0x8.LdI32Test {
 
 // Test that LdI64 pushes 1 value onto the stack
 //# publish
-module 0x9.LdI64Test {
+mvir 0x9::LdI64Test {
     test() {
         let x: i64;
     label l0:
@@ -46,7 +46,7 @@ module 0x9.LdI64Test {
 
 // Test that LdI128 pushes 1 value onto the stack
 //# publish
-module 0xa.LdI128Test {
+mvir 0xa::LdI128Test {
     test() {
         let x: i128;
     label l0:
@@ -57,7 +57,7 @@ module 0xa.LdI128Test {
 
 // Test that LdI256 pushes 1 value onto the stack
 //# publish
-module 0xb.LdI256Test {
+mvir 0xb::LdI256Test {
     test() {
         let x: i256;
     label l0:
@@ -68,7 +68,7 @@ module 0xb.LdI256Test {
 
 // Test balanced stack with signed integer two-return function (i8)
 //# publish
-module 0xc.BalancedI8 {
+mvir 0xc::BalancedI8 {
     two(): i8 * i8 {
     label b0:
         return 0i8, 127i8;
@@ -76,14 +76,14 @@ module 0xc.BalancedI8 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test balanced stack with signed integer two-return function (i16)
 //# publish
-module 0xd.BalancedI16 {
+mvir 0xd::BalancedI16 {
     two(): i16 * i16 {
     label b0:
         return 0i16, 32767i16;
@@ -91,14 +91,14 @@ module 0xd.BalancedI16 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test balanced stack with signed integer two-return function (i32)
 //# publish
-module 0xe.BalancedI32 {
+mvir 0xe::BalancedI32 {
     two(): i32 * i32 {
     label b0:
         return 0i32, 2147483647i32;
@@ -106,14 +106,14 @@ module 0xe.BalancedI32 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test balanced stack with signed integer two-return function (i64)
 //# publish
-module 0xf.BalancedI64 {
+mvir 0xf::BalancedI64 {
     two(): i64 * i64 {
     label b0:
         return 0i64, 9223372036854775807i64;
@@ -121,14 +121,14 @@ module 0xf.BalancedI64 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test balanced stack with signed integer two-return function (i128)
 //# publish
-module 0x10.BalancedI128 {
+mvir 0x10::BalancedI128 {
     two(): i128 * i128 {
     label b0:
         return 0i128, 170141183460469231731687303715884105727i128;
@@ -136,14 +136,14 @@ module 0x10.BalancedI128 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test balanced stack with signed integer two-return function (i256)
 //# publish
-module 0x11.BalancedI256 {
+mvir 0x11::BalancedI256 {
     two(): i256 * i256 {
     label b0:
         return 0i256, 12345678901234567890i256;
@@ -151,14 +151,14 @@ module 0x11.BalancedI256 {
 
     pop() {
     label b0:
-        _, _ = Self.two();
+        _, _ = Self::two();
         return;
     }
 }
 
 // Test arithmetic operations balance the stack (consume 2, push 1)
 //# publish
-module 0x12.ArithI8 {
+mvir 0x12::ArithI8 {
     test() {
         let x: i8;
     label l0:
@@ -173,7 +173,7 @@ module 0x12.ArithI8 {
 
 // Test arithmetic operations balance the stack (i64)
 //# publish
-module 0x13.ArithI64 {
+mvir 0x13::ArithI64 {
     test() {
         let x: i64;
     label l0:
@@ -188,7 +188,7 @@ module 0x13.ArithI64 {
 
 // Test comparison operations balance the stack (consume 2, push 1 bool)
 //# publish
-module 0x14.CmpI8 {
+mvir 0x14::CmpI8 {
     test() {
         let b: bool;
     label l0:
@@ -204,7 +204,7 @@ module 0x14.CmpI8 {
 
 // Test bitwise operations balance the stack (consume 2, push 1)
 //# publish
-module 0x15.BitwiseI64 {
+mvir 0x15::BitwiseI64 {
     test() {
         let x: i64;
         let s: u8;

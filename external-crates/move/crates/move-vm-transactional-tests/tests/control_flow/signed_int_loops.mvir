@@ -2,9 +2,9 @@
 
 // While loop counting from negative to positive
 //# run
-module 0x42.m {
+mvir 0x42::m {
 
-entry foo() {
+public fun foo() {
     let i: i32;
 label b0:
     i = -5i32;
@@ -22,9 +22,9 @@ label loop_end:
 
 // While loop counting down from positive to negative
 //# run
-module 0x43.m {
+mvir 0x43::m {
 
-entry foo() {
+public fun foo() {
     let i: i32;
 label b0:
     i = 5i32;
@@ -42,9 +42,9 @@ label loop_end:
 
 // Loop with negative step (decrement by 2)
 //# run
-module 0x44.m {
+mvir 0x44::m {
 
-entry foo() {
+public fun foo() {
     let i: i64;
 label b0:
     i = 10i64;
@@ -62,9 +62,9 @@ label loop_end:
 
 // Accumulator with negative values: sum of -5..=5 is 0
 //# run
-module 0x45.m {
+mvir 0x45::m {
 
-entry foo() {
+public fun foo() {
     let sum: i32;
     let i: i32;
 label b0:
@@ -85,9 +85,9 @@ label loop_end:
 
 // Loop with i8, counting 20 iterations from -10 to 10
 //# run
-module 0x46.m {
+mvir 0x46::m {
 
-entry foo() {
+public fun foo() {
     let i: i8;
     let count: i8;
 label b0:
@@ -108,9 +108,9 @@ label loop_end:
 
 // Break out of loop on negative condition
 //# run
-module 0x47.m {
+mvir 0x47::m {
 
-entry foo() {
+public fun foo() {
     let i: i32;
 label b0:
     i = 0i32;

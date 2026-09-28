@@ -5,9 +5,9 @@
 
 // Signed-to-signed widening casts: i8 -> i64 preserves value including negatives.
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(to_i64(0i8) == 0i64, 1000);
     assert(to_i64(1i8) == 1i64, 1001);
@@ -42,9 +42,9 @@ label b0:
 
 // Signed-to-signed narrowing: i64 -> i8 overflow aborts.
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_i8(128i64);
     return;
@@ -52,9 +52,9 @@ label b0:
 
 }
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_i8(-129i64);
     return;
@@ -64,9 +64,9 @@ label b0:
 
 // Signed-to-signed narrowing: i64 -> i8 in-range succeeds.
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(to_i8(0i64) == 0i8, 2000);
     assert(to_i8(127i64) == 127i8, 2001);
@@ -80,9 +80,9 @@ label b0:
 
 // Cross-signedness: i8 -> u8 for non-negative values.
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(to_u8(0i8) == 0u8, 3000);
     assert(to_u8(1i8) == 1u8, 3001);
@@ -94,9 +94,9 @@ label b0:
 
 // Cross-signedness: i8 -> u8 aborts for negative.
 //# run
-module 0xb.m {
+mvir 0xb::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_u8(-1i8);
     return;
@@ -104,9 +104,9 @@ label b0:
 
 }
 //# run
-module 0xc.m {
+mvir 0xc::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_u8(-128i8);
     return;
@@ -116,9 +116,9 @@ label b0:
 
 // Cross-signedness: u8 -> i8 for in-range values.
 //# run
-module 0xd.m {
+mvir 0xd::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(to_i8(0u8) == 0i8, 4000);
     assert(to_i8(1u8) == 1i8, 4001);
@@ -130,9 +130,9 @@ label b0:
 
 // Cross-signedness: u8 -> i8 aborts for > 127.
 //# run
-module 0xe.m {
+mvir 0xe::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_i8(128u8);
     return;
@@ -140,9 +140,9 @@ label b0:
 
 }
 //# run
-module 0x15.m {
+mvir 0x15::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_i8(255u8);
     return;
@@ -152,9 +152,9 @@ label b0:
 
 // Cross-signedness: i64 -> u64 for non-negative values.
 //# run
-module 0x16.m {
+mvir 0x16::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(to_u64(0i64) == 0u64, 5000);
     assert(to_u64(1i64) == 1u64, 5001);
@@ -166,9 +166,9 @@ label b0:
 
 // Cross-signedness: i64 -> u64 aborts for negative.
 //# run
-module 0x17.m {
+mvir 0x17::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_u64(-1i64);
     return;
@@ -178,9 +178,9 @@ label b0:
 
 // Cross-signedness: u64 -> i64 aborts for > MAX_I64.
 //# run
-module 0x18.m {
+mvir 0x18::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = to_i64(9223372036854775808u64);
     return;

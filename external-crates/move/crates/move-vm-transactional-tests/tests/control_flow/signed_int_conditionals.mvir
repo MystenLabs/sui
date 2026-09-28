@@ -2,9 +2,9 @@
 
 // Branch on negative value
 //# run
-module 0x42.m {
+mvir 0x42::m {
 
-entry foo() {
+public fun foo() {
     let x: i32;
     let result: u64;
 label b0:
@@ -24,9 +24,9 @@ label done:
 
 // Branch on positive value
 //# run
-module 0x43.m {
+mvir 0x43::m {
 
-entry foo() {
+public fun foo() {
     let x: i32;
     let result: u64;
 label b0:
@@ -46,9 +46,9 @@ label done:
 
 // Branch on zero (not negative)
 //# run
-module 0x44.m {
+mvir 0x44::m {
 
-entry foo() {
+public fun foo() {
     let x: i32;
     let result: u64;
 label b0:
@@ -73,9 +73,9 @@ label done:
 
 // Boundary test: i8 minimum
 //# run
-module 0x45.m {
+mvir 0x45::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let result: u64;
 label b0:
@@ -95,9 +95,9 @@ label done:
 
 // Boundary test: i8 maximum
 //# run
-module 0x46.m {
+mvir 0x46::m {
 
-entry foo() {
+public fun foo() {
     let x: i8;
     let result: u64;
 label b0:
@@ -117,9 +117,9 @@ label done:
 
 // Comparing negative to positive
 //# run
-module 0x47.m {
+mvir 0x47::m {
 
-entry foo() {
+public fun foo() {
     let neg: i32;
     let pos: i32;
 label b0:
@@ -138,9 +138,9 @@ label b0:
 
 // Boundary: i16 min/max in conditionals
 //# run
-module 0x48.m {
+mvir 0x48::m {
 
-entry foo() {
+public fun foo() {
     let min: i16;
     let max: i16;
 label b0:
@@ -157,9 +157,9 @@ label b0:
 
 // Nested branch: classify value into range
 //# run
-module 0x49.m {
+mvir 0x49::m {
 
-entry foo() {
+public fun foo() {
     let x: i32;
     let result: u64;
 label b0:

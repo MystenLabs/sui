@@ -1,7 +1,7 @@
 //# init --edition development
 
 //# publish
-module 0x42.ti8 {
+mvir 0x42::ti8 {
 test() {
 let x: i8;
 label l0:
@@ -22,7 +22,7 @@ label l0:
 }
 
 //# publish
-module 0x42.ti16 {
+mvir 0x42::ti16 {
 test() {
 let x: i16;
 label l0:
@@ -43,7 +43,7 @@ label l0:
 }
 
 //# publish
-module 0x42.ti32 {
+mvir 0x42::ti32 {
 test() {
 let x: i32;
 label l0:
@@ -64,7 +64,7 @@ label l0:
 }
 
 //# publish
-module 0x42.ti64 {
+mvir 0x42::ti64 {
 test() {
 let x: i64;
 label l0:
@@ -85,7 +85,7 @@ label l0:
 }
 
 //# publish
-module 0x42.ti128 {
+mvir 0x42::ti128 {
 test() {
 let x: i128;
 label l0:
@@ -106,7 +106,7 @@ label l0:
 }
 
 //# publish
-module 0x42.ti256 {
+mvir 0x42::ti256 {
 test() {
 let x: i256;
 label l0:

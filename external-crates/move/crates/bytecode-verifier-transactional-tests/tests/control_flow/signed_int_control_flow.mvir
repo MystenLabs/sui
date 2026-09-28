@@ -1,8 +1,8 @@
 //# init --edition development
 
 //# publish
-module 0x1.M1 {
-    public if_else_signed(cond: bool) {
+mvir 0x1::M1 {
+    public fun if_else_signed(cond: bool) {
         let x: i64;
     label b0:
         x = 1i64;
@@ -15,8 +15,8 @@ module 0x1.M1 {
 }
 
 //# publish
-module 0x2.M2 {
-    public loop_signed() {
+mvir 0x2::M2 {
+    public fun loop_signed() {
         let counter: u64;
         let sum: i32;
     label b0:

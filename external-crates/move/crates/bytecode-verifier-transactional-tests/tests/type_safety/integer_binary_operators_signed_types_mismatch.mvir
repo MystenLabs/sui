@@ -3,8 +3,8 @@
 // Signed cross-type mismatches
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i8 + 0i64;
     return;
@@ -12,8 +12,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i16 * 0i128;
     return;
@@ -21,8 +21,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i32 - 0i256;
     return;
@@ -30,8 +30,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i64 / 0i8;
     return;
@@ -39,8 +39,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i128 % 0i16;
     return;
@@ -48,8 +48,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i256 & 0i32;
     return;
@@ -59,8 +59,8 @@ label b0:
 // Cross-signedness mismatches
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i8 + 0u8;
     return;
@@ -68,8 +68,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0u8 + 0i8;
     return;
@@ -77,8 +77,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0u64 - 0i64;
     return;
@@ -86,8 +86,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i64 - 0u64;
     return;
@@ -95,8 +95,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0u128 * 0i128;
     return;
@@ -104,8 +104,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i16 | 0u16;
     return;
@@ -113,8 +113,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0u32 ^ 0i32;
     return;
@@ -122,8 +122,8 @@ label b0:
 }
 
 //# run
-module 0x42.m {
-entry foo() {
+mvir 0x42::m {
+public fun foo() {
 label b0:
     _ = 0i256 / 0u256;
     return;

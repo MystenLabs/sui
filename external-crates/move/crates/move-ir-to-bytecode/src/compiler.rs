@@ -509,25 +509,61 @@ fn select_version(module: &CompiledModule) -> u32 {
     #[allow(clippy::assertions_on_constants)]
     const PRE_MAX_VERSION: u32 = {
         assert!(
-            VERSION_MAX == 7,
+            VERSION_MAX == 8,
             "Need to update this code if the version changes"
         );
         VERSION_MAX - 1
     };
-    let _ = PRE_MAX_VERSION;
 
-    // Version 7 introduced enums. Previously this was gated so that only modules using enum
-    // features would get version 7, but version 7 is now the universal default.
-    let _uses_version_7_features = !module.enum_defs.is_empty()
-        || !module.enum_def_instantiations.is_empty()
-        || !module.variant_handles.is_empty()
-        || !module.variant_instantiation_handles.is_empty()
-        || module
-            .function_defs
-            .iter()
-            .any(|f| f.code.as_ref().is_some_and(|c| !c.jump_tables.is_empty()));
+    // Version 7 introduced enums and is now the universal default. Version 8 is used for signed integers.
+    if uses_version_8_features(module) {
+        VERSION_MAX
+    } else {
+        PRE_MAX_VERSION
+    }
+}
 
-    VERSION_MAX
+fn uses_version_8_features(module: &CompiledModule) -> bool {
+    fn signed_token(token: &SignatureToken) -> bool {
+        token.preorder_traversal().any(|t| {
+            matches!(
+                t,
+                SignatureToken::I8
+                    | SignatureToken::I16
+                    | SignatureToken::I32
+                    | SignatureToken::I64
+                    | SignatureToken::I128
+                    | SignatureToken::I256
+            )
+        })
+    }
+
+    module
+        .signatures
+        .iter()
+        .any(|s| s.0.iter().any(signed_token))
+        || module.function_defs.iter().any(|f| {
+            f.code.as_ref().is_some_and(|c| {
+                c.code.iter().any(|instr| {
+                    matches!(
+                        instr,
+                        Bytecode::LdI8(_)
+                            | Bytecode::LdI16(_)
+                            | Bytecode::LdI32(_)
+                            | Bytecode::LdI64(_)
+                            | Bytecode::LdI128(_)
+                            | Bytecode::LdI256(_)
+                            | Bytecode::CastI8
+                            | Bytecode::CastI16
+                            | Bytecode::CastI32
+                            | Bytecode::CastI64
+                            | Bytecode::CastI128
+                            | Bytecode::CastI256
+                            | Bytecode::Neg
+                    )
+                })
+            })
+        })
 }
 
 // Note: DO NOT try to recover from this function as it zeros out the `outer_contexts` dependencies

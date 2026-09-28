@@ -5,9 +5,9 @@
 
 // Shift >= bit_width aborts (i8, 8 bits)
 //# run
-module 0x6.m {
+mvir 0x6::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i8 << 8u8;
     return;
@@ -15,9 +15,9 @@ label b0:
 
 }
 //# run
-module 0x7.m {
+mvir 0x7::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i8 >> 8u8;
     return;
@@ -27,9 +27,9 @@ label b0:
 
 // Shift >= bit_width aborts (i64, 64 bits)
 //# run
-module 0x8.m {
+mvir 0x8::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i64 << 64u8;
     return;
@@ -37,9 +37,9 @@ label b0:
 
 }
 //# run
-module 0x9.m {
+mvir 0x9::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i64 >> 64u8;
     return;
@@ -49,9 +49,9 @@ label b0:
 
 // Shift >= bit_width aborts (i128, 128 bits)
 //# run
-module 0xa.m {
+mvir 0xa::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i128 << 128u8;
     return;
@@ -59,9 +59,9 @@ label b0:
 
 }
 //# run
-module 0xb.m {
+mvir 0xb::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     _ = 0i128 >> 128u8;
     return;
@@ -71,9 +71,9 @@ label b0:
 
 // Shifting 0 results in 0.
 //# run
-module 0xc.m {
+mvir 0xc::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(0i8 << 4u8 == 0i8, 1000);
     assert(0i64 << 1u8 == 0i64, 1001);
@@ -89,9 +89,9 @@ label b0:
 
 // Shifting by 0 bits results in the same number.
 //# run
-module 0xd.m {
+mvir 0xd::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(100i8 << 0u8 == 100i8, 2000);
     assert(43i64 << 0u8 == 43i64, 2001);
@@ -109,9 +109,9 @@ label b0:
 
 // Left shift by 1 is multiply by 2.
 //# run
-module 0xe.m {
+mvir 0xe::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(1i8 << 1u8 == 2i8, 3000);
     assert(7i64 << 1u8 == 14i64, 3001);
@@ -123,9 +123,9 @@ label b0:
 
 // Arithmetic right shift: -1 >> n == -1 for any valid n.
 //# run
-module 0x15.m {
+mvir 0x15::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(-1i8 >> 1u8 == -1i8, 4000);
     assert(-1i8 >> 7u8 == -1i8, 4001);
@@ -140,9 +140,9 @@ label b0:
 
 // Arithmetic right shift: -2 >> 1 == -1.
 //# run
-module 0x16.m {
+mvir 0x16::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     assert(-2i8 >> 1u8 == -1i8, 5000);
     assert(-2i64 >> 1u8 == -1i64, 5001);
@@ -161,9 +161,9 @@ label b0:
 
 // Left shift of negative values.
 //# run
-module 0x17.m {
+mvir 0x17::m {
 
-entry foo() {
+public fun foo() {
 label b0:
     // -1i8 << 1 == -2i8 (0xFF << 1 = 0xFE = -2)
     assert(-1i8 << 1u8 == -2i8, 6000);

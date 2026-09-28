@@ -7,9 +7,8 @@ use crate::{
     PreCompiledProgramInfo,
     cfgir::ast as G,
     compiled_unit::*,
-    dev_feature, diag,
+    diag,
     diagnostics::{DiagnosticReporter, Diagnostics, filter::FilterStack},
-    editions::FeatureGate,
     expansion::ast::{AbilitySet, Address, Attributes, ModuleIdent, ModuleIdent_, Mutability},
     hlir::{
         ast::{self as H, Value_, Var, Visibility},
@@ -1032,24 +1031,12 @@ fn base_type(context: &mut Context, sp!(bt_loc, bt_): H::BaseType) -> IR::Type {
         B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::U128))), _) => IRT::U128,
         B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::U256))), _) => IRT::U256,
 
-        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I8))), _)
-        | B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I16))), _)
-        | B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I32))), _)
-        | B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I64))), _)
-        | B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I128))), _)
-        | B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I256))), _) => {
-            debug_assert!(
-                context
-                    .env
-                    .supports_feature(context.current_package(), FeatureGate::SignedIntegers),
-                "ICE signed integer type reached bytecode signature translation with feature not supported"
-            );
-            context
-                .env
-                .diagnostic_reporter_at_top_level()
-                .add_diag(dev_feature!(FeatureGate::SignedIntegers, bt_loc));
-            IRT::U64
-        }
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I8))), _) => IRT::I8,
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I16))), _) => IRT::I16,
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I32))), _) => IRT::I32,
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I64))), _) => IRT::I64,
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I128))), _) => IRT::I128,
+        B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::I256))), _) => IRT::I256,
 
         B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::Bool))), _) => IRT::Bool,
         B::Apply(_, sp!(_, TN::Builtin(sp!(_, BT::Vector))), mut args) => {
