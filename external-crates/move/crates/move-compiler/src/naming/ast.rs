@@ -528,7 +528,20 @@ pub struct MatchArm_ {
 pub type MatchArm = Spanned<MatchArm_>;
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum VectorRest {
+    Wildcard(Loc),
+    Binder(Mutability, Var, /* unused binding */ bool),
+    Error(Loc),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern_ {
+    Vector(
+        Option<Type>,
+        Vec<MatchPattern>,
+        Option<VectorRest>,
+        Vec<MatchPattern>,
+    ),
     Variant(
         ModuleIdent,
         DatatypeName,
@@ -2089,10 +2102,58 @@ impl AstDebug for MatchArm_ {
     }
 }
 
+impl AstDebug for VectorRest {
+    fn ast_debug(&self, w: &mut AstWriter) {
+        match self {
+            VectorRest::Wildcard(_) => (),
+            VectorRest::Binder(mut_, var, _) => {
+                if matches!(mut_, Mutability::Mut(_)) {
+                    w.write("mut ");
+                }
+                var.ast_debug(w);
+            }
+            VectorRest::Error(_) => w.write("<error>"),
+        }
+    }
+}
+
 impl AstDebug for MatchPattern_ {
     fn ast_debug(&self, w: &mut AstWriter) {
         use MatchPattern_::*;
         match self {
+            Vector(ty, prefix, rest, suffix) => {
+                w.write("vector");
+                if let Some(ty) = ty {
+                    w.write("<");
+                    ty.ast_debug(w);
+                    w.write(">");
+                }
+                w.write("[");
+                let mut first = true;
+                for pat in prefix {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                if let Some(rest) = rest {
+                    if !first {
+                        w.write(", ");
+                    }
+                    w.write("...");
+                    rest.ast_debug(w);
+                    first = false;
+                }
+                for pat in suffix {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                w.write("]");
+            }
             Variant(mident, enum_, variant, tys_opt, fields) => {
                 w.write(format!("{}::{}::{}", mident, enum_, variant));
                 if let Some(ss) = tys_opt {

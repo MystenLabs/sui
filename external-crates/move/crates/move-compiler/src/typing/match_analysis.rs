@@ -11,7 +11,7 @@ use crate::{
     shared::{
         Identifier,
         ide::{IDEAnnotation, MissingMatchArmsInfo, PatternSuggestion},
-        matching::{MatchContext, PatternMatrix},
+        matching::{MatchContext, PatternMatrix, VectorLength, VectorPosition},
         program_info::DatatypeKind,
         string_utils::{debug_print, format_oxford_list},
     },
@@ -137,6 +137,11 @@ fn invalid_match(
 enum CounterExample {
     Wildcard,
     Literal(String),
+    Vector(
+        Vec<CounterExample>,
+        Option<Box<CounterExample>>,
+        Vec<CounterExample>,
+    ),
     Struct(
         DatatypeName,
         /* is_positional */ bool,
@@ -156,6 +161,12 @@ impl CounterExample {
         match self {
             CounterExample::Wildcard => VecDeque::new(),
             CounterExample::Literal(_) => VecDeque::new(),
+            CounterExample::Vector(prefix, rest, suffix) => prefix
+                .into_iter()
+                .chain(rest.into_iter().map(|rest| *rest))
+                .chain(suffix)
+                .flat_map(CounterExample::into_notes)
+                .collect(),
             CounterExample::Note(s, next) => {
                 let mut notes = next.into_notes();
                 notes.push_front(s.clone());
@@ -178,6 +189,15 @@ impl Display for CounterExample {
         match self {
             CounterExample::Wildcard => write!(f, "_"),
             CounterExample::Literal(s) => write!(f, "{}", s),
+            CounterExample::Vector(prefix, rest, suffix) => {
+                write!(f, "vector[")?;
+                let mut entries = prefix.iter().map(ToString::to_string).collect::<Vec<_>>();
+                if let Some(rest) = rest {
+                    entries.push(format!("...{}", rest));
+                }
+                entries.extend(suffix.iter().map(ToString::to_string));
+                write!(f, "{}]", entries.join(", "))
+            }
             CounterExample::Note(_, inner) => inner.fmt(f),
             CounterExample::Struct(s, is_positional, args) => {
                 write!(f, "{}", s)?;
@@ -305,6 +325,56 @@ fn find_counterexample_impl(
 ) -> bool {
     fn make_wildcards(n: usize) -> Vec<CounterExample> {
         vec![CounterExample::Wildcard; n]
+    }
+
+    #[growing_stack]
+    fn counterexample_vector(
+        context: &mut Context,
+        matrix: PatternMatrix,
+        arity: u32,
+        ndx: &mut u32,
+    ) -> Option<Vec<CounterExample>> {
+        let Some((ploc, elem_ty, _)) = matrix.first_vector_types(context) else {
+            ice_assert!(
+                context,
+                context.env().has_errors(),
+                matrix.loc,
+                "Vector match column with no vector patterns"
+            );
+            return None;
+        };
+        let element_ty = sp(ploc, TypeInner::Ref(false, elem_ty).into());
+
+        for specialization in matrix.vector_specializations() {
+            let position_count = specialization.positions.len();
+            let arg_types = vec![&element_ty; position_count];
+            let (_, specialized) = matrix.specialize_vector(context, &specialization, arg_types);
+            let Some(mut counterexample) =
+                counterexample_rec(context, specialized, arity + position_count as u32 - 1, ndx)
+            else {
+                continue;
+            };
+            let elements = counterexample.drain(..position_count).collect::<Vec<_>>();
+            let vector = match specialization.length {
+                VectorLength::Exact(_) => CounterExample::Vector(elements, None, vec![]),
+                VectorLength::LongerThan(_) => {
+                    let front_count = specialization
+                        .positions
+                        .iter()
+                        .take_while(|position| matches!(position, VectorPosition::Front(_)))
+                        .count();
+                    let mut elements = elements;
+                    let suffix = elements.split_off(front_count);
+                    CounterExample::Vector(
+                        elements,
+                        Some(Box::new(CounterExample::Wildcard)),
+                        suffix,
+                    )
+                }
+            };
+            return Some([vector].into_iter().chain(counterexample).collect());
+        }
+        None
     }
 
     #[growing_stack]
@@ -617,6 +687,10 @@ fn find_counterexample_impl(
                         .chain(counterexample)
                         .collect()
                 })
+            } else if let Some(sp!(_, BuiltinTypeName_::Vector)) =
+                ty.value.unfold_to_builtin_type_name()
+            {
+                counterexample_vector(context, matrix, arity, ndx)
             } else if let Some(sp!(_, BuiltinTypeName_::Bool)) =
                 ty.value.unfold_to_builtin_type_name()
             {

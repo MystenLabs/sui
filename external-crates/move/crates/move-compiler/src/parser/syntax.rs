@@ -2306,8 +2306,88 @@ fn parse_match_pattern(context: &mut Context) -> Result<MatchPattern, Box<Diagno
 
     use MatchPattern_ as MP;
 
+    fn parse_vector_pattern(context: &mut Context) -> Result<MatchPattern_, Box<Diagnostic>> {
+        let start_loc = context.tokens.current_token_loc();
+        context.check_feature(FeatureGate::VectorPatterns, start_loc);
+        consume_identifier(context.tokens, "vector")?;
+        let tys = parse_optional_type_args(context);
+        consume_token(context.tokens, Tok::LBracket)?;
+
+        let mut prefix = vec![];
+        let mut rest = None;
+        let mut suffix = vec![];
+        while !match_token(context.tokens, Tok::RBracket)? {
+            if context.tokens.at(Tok::Ellipsis) {
+                let rest_loc = context.tokens.current_token_loc();
+                context.tokens.advance()?;
+                if rest.is_some() {
+                    return Err(Box::new(diag!(
+                        Syntax::UnexpectedToken,
+                        (
+                            rest_loc,
+                            "A vector pattern can contain at most one rest pattern"
+                        )
+                    )));
+                }
+                let rest_pattern = if matches!(context.tokens.peek(), Tok::RBracket | Tok::Comma) {
+                    VectorRest::Ignore(rest_loc)
+                } else {
+                    let redundant_wildcard =
+                        context.tokens.at(Tok::Identifier) && context.tokens.content() == "_";
+                    let pattern = parse_match_pattern(context)?;
+                    let MP::Name(mut_, name @ sp!(_, NameAccessChain_::Single(_))) = pattern.value
+                    else {
+                        return Err(Box::new(diag!(
+                            Syntax::UnexpectedToken,
+                            (
+                                pattern.loc,
+                                "A vector rest pattern must be a binding or wildcard"
+                            )
+                        )));
+                    };
+                    if redundant_wildcard {
+                        context.add_diag(diag!(
+                            Syntax::RedundantWildcard,
+                            (
+                                pattern.loc,
+                                "The wildcard after '...' is redundant; use bare '...'"
+                            )
+                        ));
+                    }
+                    VectorRest::Named(mut_, name)
+                };
+                rest = Some(rest_pattern);
+            } else {
+                let pattern = parse_match_pattern(context)?;
+                if rest.is_some() {
+                    suffix.push(pattern);
+                } else {
+                    prefix.push(pattern);
+                }
+            }
+
+            if match_token(context.tokens, Tok::RBracket)? {
+                break;
+            }
+            consume_token(context.tokens, Tok::Comma)?;
+        }
+
+        Ok(MP::Vector(
+            tys,
+            sp(start_loc, prefix),
+            rest,
+            sp(start_loc, suffix),
+        ))
+    }
+
     fn parse_ctor_pattern(context: &mut Context) -> Result<MatchPattern, Box<Diagnostic>> {
         match context.tokens.peek() {
+            Tok::Identifier
+                if context.tokens.content() == "vector"
+                    && matches!(context.tokens.lookahead(), Tok::Less | Tok::LBracket) =>
+            {
+                ok_with_loc!(context, parse_vector_pattern(context)?)
+            }
             Tok::LParen => {
                 context.tokens.advance()?;
                 let pat = parse_match_pattern(context);

@@ -638,6 +638,13 @@ impl TypingAnalysisContext<'_> {
 
         self.visit_type(None, &match_pat.ty);
         match &match_pat.pat.value {
+            UA::Vector(elem_ty, prefix, _, suffix)
+            | UA::BorrowVector(_, elem_ty, prefix, _, suffix) => {
+                self.visit_type(None, elem_ty);
+                for pat in prefix.iter().chain(suffix) {
+                    self.process_match_patterm(pat);
+                }
+            }
             UA::Variant(mident, name, vname, tyargs, fields)
             | UA::BorrowVariant(_, mident, name, vname, tyargs, fields) => {
                 self.add_datatype_use_def(mident, name);

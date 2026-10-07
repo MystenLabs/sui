@@ -220,6 +220,7 @@ codes!(
         InvalidMacro: { msg: "invalid macro invocation", severity: BlockingError },
         InvalidMatch: { msg: "invalid 'match'", severity: BlockingError },
         InvalidString: { msg: "invalid string literal", severity: NonblockingError },
+        RedundantWildcard: { msg: "redundant wildcard", severity: Warning },
     ],
     // errors for any rules around declaration items
     Declarations: [
@@ -326,6 +327,7 @@ codes!(
         InvalidString: { msg: "invalid string after type inference", severity: NonblockingError },
         MissingLiteralType:
             { msg: "unable to determine literal's type", severity: Warning },
+        ImplicitAtPatternCopy: { msg: "implicit copy in an '@' pattern", severity: Warning },
     ],
     // errors for ability rules. mostly typing/translate
     AbilitySafety: [

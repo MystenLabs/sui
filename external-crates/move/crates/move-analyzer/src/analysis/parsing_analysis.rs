@@ -693,6 +693,19 @@ impl<'a> ParsingAnalysisContext<'a> {
         update_cursor!(self.cursor, pattern, MatchPattern);
 
         match &pattern.value {
+            MP::Vector(tys, sp!(_, prefix), rest, sp!(_, suffix)) => {
+                if let Some(tys) = tys {
+                    for ty in tys {
+                        self.type_symbols(ty);
+                    }
+                }
+                for pat in prefix.iter().chain(suffix) {
+                    self.match_pattern_symbols(pat);
+                }
+                if let Some(P::VectorRest::Named(_, chain)) = rest {
+                    self.chain_symbols(chain);
+                }
+            }
             MP::PositionalConstructor(chain, sp!(_, v)) => {
                 self.chain_symbols(chain);
                 v.iter().for_each(|e| {

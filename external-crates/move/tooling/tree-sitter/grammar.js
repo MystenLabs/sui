@@ -939,12 +939,35 @@ module.exports = grammar({
         alias($._variable_identifier, $.bind_var)
       ),
       $.bind_unpack,
+      $.vector_bind,
       $.at_bind,
       $._literal_value,
     ),
     bind_unpack: $ => seq(
       $.name_expression,
       optional(field('bind_fields', $.bind_fields)),
+    ),
+    vector_bind: $ => seq(
+      'vector',
+      optional(field('type_arguments', $.type_arguments)),
+      '[',
+      optional(choice(
+        seq($._bind, repeat(seq(',', $._bind))),
+        seq(
+          optional(seq($._bind, repeat(seq(',', $._bind)), ',')),
+          $.vector_rest_bind,
+          repeat(seq(',', $._bind)),
+        ),
+      )),
+      optional(','),
+      ']',
+    ),
+    vector_rest_bind: $ => seq(
+      '...',
+      optional(choice(
+        $.mut_bind_var,
+        alias($._variable_identifier, $.bind_var),
+      )),
     ),
     bind_fields: $ => choice(
       $.bind_positional_fields,

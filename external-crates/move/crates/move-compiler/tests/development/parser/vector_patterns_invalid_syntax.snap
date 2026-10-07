@@ -1,0 +1,63 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+assertion_line: 284
+info:
+  flavor: core
+  edition: development
+  lint: false
+---
+error[EC01002]: unexpected token
+  ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:8:9
+  │
+8 │         [] => 0,
+  │         ^ Unexpected '['. Expected a call argument expression
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:15:28
+   │
+15 │         vector[x, ...left, ...right] => x,
+   │                            ^^^ A vector pattern can contain at most one rest pattern
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:22:22
+   │
+22 │         vector[x, ...1, y] => x + y,
+   │                      ^ A vector rest pattern must be a binding or wildcard
+
+warning[WC09002]: unused variable
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:22:25
+   │
+22 │         vector[x, ...1, y] => x + y,
+   │                         ^ Unused local variable 'y'. Consider removing or prefixing with an underscore: '_y'
+   │
+   = This warning can be suppressed with '#[allow(unused_variable)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:22:26
+   │
+22 │         vector[x, ...1, y] => x + y,
+   │                          ^
+   │                          │
+   │                          Unexpected ']'
+   │                          Expected '=>'
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:29:22
+   │
+29 │         vector[5, ...vector[6, 7]] => 0,
+   │                      ^^^^^^^^^^^^ A vector rest pattern must be a binding or wildcard
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:36:19
+   │
+36 │         vector[x, ..rest] => x,
+   │                   ^^ Invalid pattern
+
+error[EC03007]: too many type arguments
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:43:9
+   │
+43 │         vector<u64, u8>[x, ...] => x,
+   │         ^^^^^^^^^^^^^^^^^^^^^^^
+   │         │
+   │         Invalid 'vector' pattern instantiation
+   │         Expected 1 type argument(s) but got 2

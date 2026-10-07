@@ -707,6 +707,14 @@ fn recolor_pat(ctx: &mut Recolor, sp!(_, p_): &mut N::MatchPattern) {
     use N::MatchPattern_ as MP;
     match p_ {
         MP::Constant(_, _) | MP::Literal(_) | MP::Wildcard | MP::ErrorPat => {}
+        MP::Vector(_, prefix, rest, suffix) => {
+            for p in prefix.iter_mut().chain(suffix) {
+                recolor_pat(ctx, p);
+            }
+            if let Some(N::VectorRest::Binder(_, var, _)) = rest {
+                recolor_var(ctx, var);
+            }
+        }
         MP::Variant(_, _, _, _, fields) => {
             for (_, _, (_, p)) in fields {
                 recolor_pat(ctx, p)
@@ -1233,6 +1241,26 @@ fn pat(context: &mut Context, sp!(_, p_): &mut N::MatchPattern) {
     use N::MatchPattern_ as MP;
     match p_ {
         MP::Constant(_, _) | MP::Literal(_) | MP::Wildcard | MP::ErrorPat => {}
+        MP::Vector(ty, prefix, rest, suffix) => {
+            if let Some(ty) = ty {
+                type_(context, ty);
+            }
+            for p in prefix.iter_mut().chain(suffix) {
+                pat(context, p);
+            }
+            let invalid_rest = rest.as_ref().and_then(|rest| match rest {
+                N::VectorRest::Binder(_, var, _) if context.all_params.contains_key(&var.value) => {
+                    Some(var.loc)
+                }
+                _ => None,
+            });
+            if let Some(loc) = invalid_rest {
+                context
+                    .core
+                    .assert_has_errors("ICE cannot use macro parameter in pattern");
+                *rest = Some(N::VectorRest::Error(loc));
+            }
+        }
         MP::Variant(_, _, _, tys_opt, fields) => {
             if let Some(tys) = tys_opt {
                 types(context, tys)

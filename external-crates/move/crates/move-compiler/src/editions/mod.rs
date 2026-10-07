@@ -56,6 +56,7 @@ pub enum FeatureGate {
     ModuleExtension,
     StringLiterals,
     CrossModuleConstants,
+    VectorPatterns,
 }
 
 /// Compiler flavor — selects syntax and semantic rules (e.g. `Core` vs `Sui`).
@@ -156,7 +157,7 @@ const E2024_ALPHA_FEATURES: &[FeatureGate] = &[
 
 const E2024_BETA_FEATURES: &[FeatureGate] = &[];
 
-const DEVELOPMENT_FEATURES: &[FeatureGate] = &[];
+const DEVELOPMENT_FEATURES: &[FeatureGate] = &[FeatureGate::VectorPatterns];
 
 const E2024_MIGRATION_FEATURES: &[FeatureGate] = &[FeatureGate::Move2024Migration];
 
@@ -325,6 +326,7 @@ impl FeatureGate {
             FeatureGate::ModuleExtension => "module extensions are",
             FeatureGate::CrossModuleConstants => "cross-module constants are",
             FeatureGate::StringLiterals => "string literals (without a leading 'b' or 'x') are",
+            FeatureGate::VectorPatterns => "vector patterns are",
         }
     }
 }

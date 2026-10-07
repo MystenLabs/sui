@@ -3644,6 +3644,42 @@ fn match_pattern(context: &mut Context, sp!(loc, pat_): P::MatchPattern) -> E::M
     }
 
     match pat_ {
+        PP::Vector(ptys_opt, sp!(prefix_loc, prefix), rest, sp!(suffix_loc, suffix)) => {
+            let tys = optional_types(context, ptys_opt);
+            let prefix = prefix
+                .into_iter()
+                .map(|pat| match_pattern(context, pat))
+                .collect();
+            let rest = rest.map(|rest| match rest {
+                P::VectorRest::Ignore(loc) => E::VectorRest::Ignore(loc),
+                P::VectorRest::Named(mut_, name) => {
+                    let rest_loc = name.loc;
+                    let rest = match_pattern(context, sp(rest_loc, PP::Name(mut_, name)));
+                    match rest.value {
+                        EP::Binder(mut_, var) => E::VectorRest::Binder(mut_, var),
+                        EP::ErrorPat => E::VectorRest::Error(rest_loc),
+                        _ => {
+                            context.add_diag(diag!(
+                                NameResolution::InvalidPattern,
+                                (
+                                    rest_loc,
+                                    "A vector rest pattern must be a binding or wildcard"
+                                )
+                            ));
+                            E::VectorRest::Error(rest_loc)
+                        }
+                    }
+                }
+            });
+            let suffix = suffix
+                .into_iter()
+                .map(|pat| match_pattern(context, pat))
+                .collect();
+            sp(
+                loc,
+                EP::Vector(tys, sp(prefix_loc, prefix), rest, sp(suffix_loc, suffix)),
+            )
+        }
         PP::PositionalConstructor(name_chain, pats) => {
             let Some((head_ctor_name, pts_opt)) =
                 resolve_and_validate_name(context, name_chain, false)

@@ -528,6 +528,12 @@ fn pat(context: &mut Context, p: &mut T::MatchPattern) {
 
     type_(context, &mut p.ty);
     match &mut p.pat.value {
+        P::Vector(elem_ty, prefix, _, suffix) | P::BorrowVector(_, elem_ty, prefix, _, suffix) => {
+            type_(context, elem_ty);
+            for p in prefix.iter_mut().chain(suffix) {
+                pat(context, p);
+            }
+        }
         P::Variant(_, _, _, bts, fields) | P::BorrowVariant(_, _, _, _, bts, fields) => {
             types(context, bts);
             for (_, _, (_, (bt, innerb))) in fields.iter_mut() {

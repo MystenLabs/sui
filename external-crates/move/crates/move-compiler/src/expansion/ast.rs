@@ -461,7 +461,20 @@ pub enum Ellipsis<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum VectorRest {
+    Ignore(Loc),
+    Binder(Mutability, Var),
+    Error(Loc),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern_ {
+    Vector(
+        Option<Vec<Type>>,
+        Spanned<Vec<MatchPattern>>,
+        Option<VectorRest>,
+        Spanned<Vec<MatchPattern>>,
+    ),
     PositionalConstructor(
         ModuleAccess,
         Option<Vec<Type>>,
@@ -1737,10 +1750,58 @@ impl<T: AstDebug> AstDebug for Ellipsis<T> {
     }
 }
 
+impl AstDebug for VectorRest {
+    fn ast_debug(&self, w: &mut AstWriter) {
+        match self {
+            VectorRest::Ignore(_) => (),
+            VectorRest::Binder(mut_, var) => {
+                if matches!(mut_, Mutability::Mut(_)) {
+                    w.write("mut ");
+                }
+                w.write(var.to_string());
+            }
+            VectorRest::Error(_) => w.write("<error>"),
+        }
+    }
+}
+
 impl AstDebug for MatchPattern_ {
     fn ast_debug(&self, w: &mut AstWriter) {
         use MatchPattern_::*;
         match self {
+            Vector(tys, prefix, rest, suffix) => {
+                w.write("vector");
+                if let Some(tys) = tys {
+                    w.write("<");
+                    w.comma(tys.iter(), |w, ty| ty.ast_debug(w));
+                    w.write(">");
+                }
+                w.write("[");
+                let mut first = true;
+                for pat in &prefix.value {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                if let Some(rest) = rest {
+                    if !first {
+                        w.write(", ");
+                    }
+                    w.write("...");
+                    rest.ast_debug(w);
+                    first = false;
+                }
+                for pat in &suffix.value {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                w.write("]");
+            }
             PositionalConstructor(name, tys_opt, fields) => {
                 name.ast_debug(w);
                 if let Some(ss) = tys_opt {

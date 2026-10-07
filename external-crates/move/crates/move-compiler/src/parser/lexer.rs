@@ -13,7 +13,7 @@ use move_ir_types::location::Loc;
 use std::{collections::BTreeSet, fmt};
 
 // This should be replaced with std::mem::variant::count::<Tok>() if it ever comes out of nightly.
-pub const TOK_COUNT: usize = 78;
+pub const TOK_COUNT: usize = 79;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tok {
@@ -39,6 +39,7 @@ pub enum Tok {
     Minus,
     Period,
     PeriodPeriod,
+    Ellipsis,
     Slash,
     Colon,
     ColonColon,
@@ -127,6 +128,7 @@ impl fmt::Display for Tok {
             Minus => "-",
             Period => ".",
             PeriodPeriod => "..",
+            Ellipsis => "...",
             Slash => "/",
             Colon => ":",
             ColonColon => "::",
@@ -855,7 +857,9 @@ fn find_token(
             }
         }
         '.' => {
-            if text.starts_with("..") {
+            if text.starts_with("...") {
+                (Ok(Tok::Ellipsis), 3)
+            } else if text.starts_with("..") {
                 (Ok(Tok::PeriodPeriod), 2)
             } else {
                 (Ok(Tok::Period), 1)

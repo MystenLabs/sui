@@ -3653,6 +3653,19 @@ fn unique_pattern_binders(
 
     fn check_duplicates(context: &mut Context, sp!(ploc, pattern): &E::MatchPattern) -> Bindings {
         match pattern {
+            EP::Vector(_, sp!(_, prefix), rest, sp!(_, suffix)) => {
+                let mut bindings = prefix
+                    .iter()
+                    .chain(suffix)
+                    .map(|pat| check_duplicates(context, pat))
+                    .collect::<Vec<_>>();
+                if let Some(E::VectorRest::Binder(mut_, var)) = rest
+                    && !var.is_underscore()
+                {
+                    bindings.push([(*var, vec![(*mut_, var.loc())])].into_iter().collect());
+                }
+                report_duplicates_and_combine(context, bindings)
+            }
             EP::Binder(_, var) if var.is_underscore() => BTreeMap::new(),
             EP::Binder(mut_, var) => [(*var, vec![(*mut_, *ploc)])].into_iter().collect(),
             EP::At(var, inner) => {
@@ -3839,6 +3852,44 @@ fn match_pattern(context: &mut Context, in_pat: Box<E::MatchPattern>) -> Box<N::
     let sp!(ploc, pat_) = *in_pat;
 
     let pat_: N::MatchPattern_ = match pat_ {
+        EP::Vector(etys_opt, sp!(_, prefix), rest, sp!(_, suffix)) => {
+            let ty = exp_types_opt_with_arity_check(
+                context,
+                ploc,
+                || "Invalid 'vector' pattern instantiation".to_string(),
+                ploc,
+                etys_opt,
+                1,
+            )
+            .map(|mut tys| {
+                assert!(tys.len() == 1);
+                tys.pop().unwrap()
+            });
+            let prefix = prefix
+                .into_iter()
+                .map(|pat| *match_pattern(context, Box::new(pat)))
+                .collect();
+            let rest = rest.map(|rest| match rest {
+                E::VectorRest::Ignore(loc) => N::VectorRest::Wildcard(loc),
+                E::VectorRest::Binder(_, var) if var.is_underscore() => {
+                    N::VectorRest::Wildcard(var.loc())
+                }
+                E::VectorRest::Binder(mut_, var) => {
+                    if let Some(var) = context.resolve_pattern_binder(var.loc(), var.0) {
+                        N::VectorRest::Binder(mut_, var, false)
+                    } else {
+                        assert!(context.env.has_errors());
+                        N::VectorRest::Error(var.loc())
+                    }
+                }
+                E::VectorRest::Error(loc) => N::VectorRest::Error(loc),
+            });
+            let suffix = suffix
+                .into_iter()
+                .map(|pat| *match_pattern(context, Box::new(pat)))
+                .collect();
+            NP::Vector(ty, prefix, rest, suffix)
+        }
         EP::PositionalConstructor(name, etys_opt, args) => {
             let Some(ctor) = context.resolve_datatype_constructor(name, "pattern") else {
                 assert!(context.env.has_errors());
@@ -4705,6 +4756,17 @@ fn remove_unused_bindings_pattern(
     use N::MatchPattern_ as NP;
     match pat_ {
         NP::Constant(_, _) | NP::Literal(_) | NP::Wildcard | NP::ErrorPat => (),
+        NP::Vector(_, prefix, rest, suffix) => {
+            for pat in prefix.iter_mut().chain(suffix) {
+                remove_unused_bindings_pattern(context, used, pat);
+            }
+            if let Some(N::VectorRest::Binder(_, var, unused_binding)) = rest
+                && !used.contains(&var.value)
+            {
+                report_unused_local(context, var);
+                *unused_binding = true;
+            }
+        }
         NP::Variant(_, _, _, _, fields) => {
             for (_, _, (_, pat)) in fields {
                 remove_unused_bindings_pattern(context, used, pat)

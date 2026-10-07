@@ -98,7 +98,7 @@ impl CursorContext {
             }
             MP::FieldConstructor(chain, _) => Some(ChainInfo::new(chain.clone(), CT::Type, false)),
             MP::Name(_, chain) => Some(ChainInfo::new(chain.clone(), CT::All, false)),
-            MP::Literal(_) | MP::Or(..) | MP::At(..) => None,
+            MP::Vector(..) | MP::Literal(_) | MP::Or(..) | MP::At(..) => None,
         }
     }
 

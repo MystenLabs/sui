@@ -5,8 +5,8 @@ use crate::{
     expansion::ast::{Fields, ModuleIdent, Mutability, Value, Value_},
     hlir::translate::Context,
     ice, ice_assert,
-    naming::ast::{self as N, BuiltinTypeName_, Type, UseFuns, Var},
-    parser::ast::{DatatypeName, Field, VariantName},
+    naming::ast::{self as N, BuiltinTypeName_, Type, Type_, UseFuns, Var},
+    parser::ast::{BinOp_, DatatypeName, Field, FunctionName, VariantName},
     shared::{
         ast_debug::{AstDebug, AstWriter},
         matching::*,
@@ -18,6 +18,7 @@ use crate::{
 };
 use move_ir_types::location::*;
 use move_proc_macros::growing_stack;
+use move_symbol_pool::Symbol;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 //**************************************************************************************************
@@ -45,6 +46,13 @@ struct MatchBindings {
 }
 
 #[derive(Debug, Clone)]
+struct VectorArm {
+    length: VectorLength,
+    elements: Vec<(VectorPosition, Var, Type)>,
+    tree: Box<MatchTree>,
+}
+
+#[derive(Debug, Clone)]
 enum MatchNode {
     Continue(Box<MatchTree>), // all binders / wildcards
     Switch(MatchSwitch),      // a switch on a subject with structure (literal, struct, or enum)
@@ -55,6 +63,10 @@ enum MatchSwitch {
     Literal {
         arms: BTreeMap<Value, Box<MatchTree>>,
         default: Box<MatchTree>,
+    },
+    Vector {
+        elem_ty: Type,
+        arms: Vec<VectorArm>,
     },
     Struct {
         tyargs: Vec<Type>,
@@ -93,6 +105,21 @@ impl MatchTree {
                 arms,
                 default: Box::new(default),
             }),
+        )
+    }
+
+    fn vector_switch(
+        subject: FringeEntry,
+        subject_binders: Binders,
+        elem_ty: Type,
+        arms: Vec<VectorArm>,
+    ) -> MatchTree {
+        MatchTree::Node(
+            MatchBindings {
+                subject,
+                subject_binders,
+            },
+            MatchNode::Switch(MatchSwitch::Vector { elem_ty, arms }),
         )
     }
 
@@ -203,7 +230,11 @@ fn make_initial_fringe(
 
     let subject_binder = {
         let lhs_loc = subject_loc;
-        let lhs_lvalue = make_lvalue(subject_var, Mutability::Imm, subject.ty.clone());
+        let lhs_lvalue = make_lvalue(
+            subject_var,
+            Mutability::Mut(subject_var.loc),
+            subject.ty.clone(),
+        );
         let binder = T::SequenceItem_::Bind(
             sp(lhs_loc, vec![lhs_lvalue]),
             vec![Some(subject.ty.clone())],
@@ -262,6 +293,11 @@ fn build_match_tree(
         let (subject_binders, default) = matrix.specialize_default(context);
         let next = build_match_tree(context, fringe, default);
         MatchTree::continue_node(subject, subject_binders, next)
+    } else if matches!(
+        subject.ty.value.unfold_to_builtin_type_name(),
+        Some(sp!(_, BuiltinTypeName_::Vector))
+    ) {
+        compile_match_vector(context, subject, fringe, matrix)
     } else if subject.ty.value.unfold_to_builtin_type_name().is_some() {
         compile_match_literal(context, subject, fringe, matrix)
     } else if let Some((mident, datatype_name)) = subject
@@ -307,6 +343,67 @@ fn build_match_tree(
         );
         MatchTree::Failure
     }
+}
+
+#[growing_stack]
+fn compile_match_vector(
+    context: &mut Context,
+    subject: FringeEntry,
+    fringe: VecDeque<FringeEntry>,
+    matrix: PatternMatrix,
+) -> MatchTree {
+    let Some((ploc, elem_ty, _)) = matrix.first_vector_types(context) else {
+        ice_assert!(
+            context.reporter,
+            context.env.has_errors(),
+            subject.var.loc,
+            "Vector switch column with no vector patterns"
+        );
+        return MatchTree::Failure;
+    };
+
+    let element_ty = sp(ploc, N::TypeInner::Ref(false, elem_ty.clone()).into());
+    let mut subject_binders = vec![];
+    let mut arms = vec![];
+    for specialization in matrix.vector_specializations() {
+        let elements = specialization
+            .positions
+            .iter()
+            .map(|position| {
+                let var = context.new_match_var("vector_element".to_string(), ploc);
+                (
+                    *position,
+                    FringeEntry {
+                        var,
+                        ty: element_ty.clone(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let arg_types = elements
+            .iter()
+            .map(|(_, entry)| &entry.ty)
+            .collect::<Vec<_>>();
+        let (mut new_binders, specialized) =
+            matrix.specialize_vector(context, &specialization, arg_types);
+        subject_binders.append(&mut new_binders);
+        let inner_fringe = elements
+            .iter()
+            .map(|(_, entry)| entry.clone())
+            .chain(fringe.clone())
+            .collect();
+        let tree = build_match_tree(context, inner_fringe, specialized);
+        arms.push(VectorArm {
+            length: specialization.length,
+            elements: elements
+                .into_iter()
+                .map(|(position, entry)| (position, entry.var, entry.ty))
+                .collect(),
+            tree: Box::new(tree),
+        });
+    }
+
+    MatchTree::vector_switch(subject, subject_binders, elem_ty, arms)
 }
 
 #[growing_stack]
@@ -537,6 +634,9 @@ fn match_switch_to_exp(
     switch: MatchSwitch,
 ) -> T::Exp {
     match switch {
+        MatchSwitch::Vector { elem_ty, arms } => {
+            vector_switch_to_exp(context, init_subject, subject, elem_ty, arms)
+        }
         MatchSwitch::Enum {
             tyargs,
             mut arms,
@@ -637,6 +737,113 @@ fn match_switch_to_exp(
             out_exp
         }
     }
+}
+
+fn vector_switch_to_exp(
+    context: &mut ResolutionContext,
+    init_subject: &FringeEntry,
+    subject: &FringeEntry,
+    elem_ty: Type,
+    arms: Vec<VectorArm>,
+) -> T::Exp {
+    let loc = subject.var.loc;
+    let length_var = context
+        .hlir_context
+        .new_match_var("vector_length".to_string(), loc);
+    let length_ty = Type_::u64(loc);
+    let length = make_vector_module_call(
+        context,
+        loc,
+        "length",
+        vec![elem_ty.clone()],
+        vec![*make_var_ref(subject.clone())],
+        length_ty.clone(),
+    );
+    let length_binding = make_exp_binding(length_var, length_ty.clone(), length);
+
+    let mut exact_arms = vec![];
+    let mut longer_arm = None;
+    for arm in arms {
+        let VectorArm {
+            length,
+            elements,
+            tree,
+        } = arm;
+        let branch = match_tree_to_exp(context, init_subject, *tree);
+        let branch = bind_vector_elements(
+            context, subject, &elem_ty, length_var, &length_ty, elements, branch,
+        );
+        match length {
+            VectorLength::Exact(length) => exact_arms.push((length, branch)),
+            VectorLength::LongerThan(_) => longer_arm = Some(branch),
+        }
+    }
+
+    let mut result = longer_arm.expect("vector specialization has a longer arm");
+    for (length, branch) in exact_arms.into_iter().rev() {
+        let test = make_eq_test(
+            loc,
+            make_copy_exp(length_ty.clone(), length_var.loc, length_var),
+            make_u64_exp(loc, length as u64),
+        );
+        result = make_if_else_arm(context, test, branch, result);
+    }
+    make_block(
+        context.output_type(),
+        loc,
+        VecDeque::from([length_binding]),
+        result,
+    )
+}
+
+fn bind_vector_elements(
+    context: &ResolutionContext,
+    subject: &FringeEntry,
+    elem_ty: &Type,
+    length_var: Var,
+    length_ty: &Type,
+    elements: Vec<(VectorPosition, Var, Type)>,
+    next: T::Exp,
+) -> T::Exp {
+    let mut bindings = VecDeque::new();
+    for (position, var, ty) in elements {
+        let loc = var.loc;
+        let index = match position {
+            VectorPosition::Front(index) => make_u64_exp(loc, index as u64),
+            VectorPosition::Back(offset) => make_op_exp(
+                loc,
+                BinOp_::Sub,
+                make_copy_exp(length_ty.clone(), length_var.loc, length_var),
+                make_u64_exp(loc, offset as u64),
+            ),
+        };
+        let borrow = make_vector_module_call(
+            context,
+            loc,
+            "borrow",
+            vec![elem_ty.clone()],
+            vec![*make_var_ref(subject.clone()), index],
+            ty.clone(),
+        );
+        bindings.push_back(make_exp_binding(var, ty, borrow));
+    }
+    make_block(context.output_type(), subject.var.loc, bindings, next)
+}
+
+fn make_block(
+    output_type: Type,
+    loc: Loc,
+    mut statements: VecDeque<T::SequenceItem>,
+    next: T::Exp,
+) -> T::Exp {
+    statements.push_back(sp(next.exp.loc, T::SequenceItem_::Seq(Box::new(next))));
+    T::exp(
+        output_type,
+        sp(
+            loc,
+            T::UnannotatedExp_::Block((UseFuns::new(0), statements)),
+        ),
+    )
 }
 
 /// Binds the subject binders as imm-refs for subsequent matching and guard usage.
@@ -749,6 +956,31 @@ fn make_arm_unpack(
     while let Some((entry, pat)) = queue.pop_front() {
         let ploc = pat.pat.loc;
         match pat.pat.value {
+            TP::Vector(elem_ty, prefix, rest, suffix) => {
+                let (entries, statements) =
+                    arm_vector_unpack(context, ploc, *elem_ty, prefix, rest, suffix, entry);
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+                seq.extend(statements);
+            }
+            TP::BorrowVector(mut_, elem_ty, prefix, rest, suffix) => {
+                let (entries, statements) = arm_borrow_vector_unpack(
+                    context,
+                    ploc,
+                    mut_,
+                    *elem_ty,
+                    prefix,
+                    rest,
+                    suffix,
+                    entry,
+                    rhs_binders,
+                );
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+                seq.extend(statements);
+            }
             TP::Variant(m, e, v, tys, fs) => {
                 let Some((queue_entries, unpack)) =
                     arm_variant_unpack(context, None, ploc, m, e, tys, v, fs, entry)
@@ -849,6 +1081,16 @@ fn make_arm_unpack(
 fn match_pattern_has_binders(pat: &T::MatchPattern, rhs_binders: &BTreeSet<Var>) -> bool {
     match &pat.pat.value {
         TP::Binder(_, x) => rhs_binders.contains(x),
+        TP::Vector(_, prefix, rest, suffix) | TP::BorrowVector(_, _, prefix, rest, suffix) => {
+            prefix
+                .iter()
+                .chain(suffix)
+                .any(|pat| match_pattern_has_binders(pat, rhs_binders))
+                || matches!(
+                    rest,
+                    Some(T::VectorRest::Binder(_, var)) if rhs_binders.contains(var)
+                )
+        }
         TP::At(x, inner) => {
             rhs_binders.contains(x) || match_pattern_has_binders(inner, rhs_binders)
         }
@@ -863,6 +1105,219 @@ fn match_pattern_has_binders(pat: &T::MatchPattern, rhs_binders: &BTreeSet<Var>)
         TP::ErrorPat => false,
         TP::Constant(_, _) | TP::Or(_, _) => unreachable!(),
     }
+}
+
+fn arm_vector_unpack(
+    context: &mut ResolutionContext,
+    pat_loc: Loc,
+    elem_ty: Type,
+    prefix: Vec<MatchPattern>,
+    rest: Option<T::VectorRest>,
+    suffix: Vec<MatchPattern>,
+    subject: FringeEntry,
+) -> (Vec<(FringeEntry, MatchPattern)>, VecDeque<T::SequenceItem>) {
+    let vector_ty = subject.ty.clone();
+    let mut rest = rest.map(|rest| {
+        let loc = match &rest {
+            T::VectorRest::Wildcard(loc) => *loc,
+            T::VectorRest::Binder(_, var) => var.loc,
+        };
+        let pat = match rest {
+            T::VectorRest::Wildcard(_) => TP::Wildcard,
+            T::VectorRest::Binder(mut_, var) => TP::Binder(mut_, var),
+        };
+        Box::new(T::pat(vector_ty.clone(), sp(loc, pat)))
+    });
+    let prefix_len = prefix.len();
+    let suffix_len = suffix.len();
+    if prefix_len == 0
+        && suffix_len == 0
+        && let Some(rest) = rest.take()
+    {
+        return (vec![(subject, *rest)], VecDeque::new());
+    }
+
+    let mut statements = VecDeque::new();
+    let (working, rest_entry) = if rest.is_some() {
+        let length_var = context
+            .hlir_context
+            .new_match_var("vector_length".to_string(), pat_loc);
+        let length_ty = Type_::u64(pat_loc);
+        let length = make_vector_module_call(
+            context,
+            pat_loc,
+            "length",
+            vec![elem_ty.clone()],
+            vec![*make_var_ref(subject.clone())],
+            length_ty.clone(),
+        );
+        statements.push_back(make_exp_binding(length_var, length_ty.clone(), length));
+
+        let rest_var = context
+            .hlir_context
+            .new_match_var("vector_rest".to_string(), pat_loc);
+        let empty_args = T::explist(pat_loc, vec![]);
+        let empty = T::exp(
+            vector_ty.clone(),
+            sp(
+                pat_loc,
+                T::UnannotatedExp_::Vector(
+                    pat_loc,
+                    0,
+                    Box::new(elem_ty.clone()),
+                    Box::new(empty_args),
+                ),
+            ),
+        );
+        let end = make_op_exp(
+            pat_loc,
+            BinOp_::Sub,
+            make_copy_exp(length_ty, length_var.loc, length_var),
+            make_u64_exp(pat_loc, suffix_len as u64),
+        );
+        let replace = make_vector_module_call(
+            context,
+            pat_loc,
+            "replace_range",
+            vec![elem_ty.clone()],
+            vec![
+                *make_mut_var_ref(subject.clone()),
+                make_u64_exp(pat_loc, prefix_len as u64),
+                end,
+                empty,
+            ],
+            vector_ty.clone(),
+        );
+        statements.push_back(make_mut_exp_binding(rest_var, vector_ty.clone(), replace));
+        (
+            subject,
+            Some(FringeEntry {
+                var: rest_var,
+                ty: vector_ty.clone(),
+            }),
+        )
+    } else {
+        (subject, None)
+    };
+
+    let mut fixed_entries = vec![];
+    for pat in prefix.into_iter().chain(suffix).rev() {
+        let var = context
+            .hlir_context
+            .new_match_var("vector_element".to_string(), pat.pat.loc);
+        let pop = make_vector_module_call(
+            context,
+            pat.pat.loc,
+            "pop_back",
+            vec![elem_ty.clone()],
+            vec![*make_mut_var_ref(working.clone())],
+            elem_ty.clone(),
+        );
+        statements.push_back(make_mut_exp_binding(var, elem_ty.clone(), pop));
+        fixed_entries.push((
+            FringeEntry {
+                var,
+                ty: elem_ty.clone(),
+            },
+            pat,
+        ));
+    }
+    fixed_entries.reverse();
+
+    let destroy = make_vector_module_call(
+        context,
+        pat_loc,
+        "destroy_empty",
+        vec![elem_ty],
+        vec![working.into_move_exp()],
+        sp(pat_loc, N::UNIT_TYPE.clone()),
+    );
+    statements.push_back(sp(pat_loc, T::SequenceItem_::Seq(Box::new(destroy))));
+
+    let mut entries = fixed_entries;
+    if let (Some(entry), Some(rest)) = (rest_entry, rest) {
+        entries.insert(prefix_len, (entry, *rest));
+    }
+    (entries, statements)
+}
+
+fn arm_borrow_vector_unpack(
+    context: &mut ResolutionContext,
+    pat_loc: Loc,
+    mut_: bool,
+    elem_ty: Type,
+    prefix: Vec<MatchPattern>,
+    rest: Option<T::VectorRest>,
+    suffix: Vec<MatchPattern>,
+    subject: FringeEntry,
+    rhs_binders: &BTreeSet<Var>,
+) -> (Vec<(FringeEntry, MatchPattern)>, VecDeque<T::SequenceItem>) {
+    if matches!(rest, Some(T::VectorRest::Binder(_, _))) {
+        context.hlir_context.add_diag(ice!((
+            pat_loc,
+            "Captured rest pattern for a borrowed vector reached match lowering"
+        )));
+    }
+
+    let prefix_len = prefix.len();
+    let suffix_len = suffix.len();
+    let mut entries = vec![];
+    let mut statements = VecDeque::new();
+    let length_entry = if suffix_len == 0 {
+        None
+    } else {
+        let var = context
+            .hlir_context
+            .new_match_var("vector_length".to_string(), pat_loc);
+        let ty = Type_::u64(pat_loc);
+        let length = make_vector_module_call(
+            context,
+            pat_loc,
+            "length",
+            vec![elem_ty.clone()],
+            vec![*make_var_ref(subject.clone())],
+            ty.clone(),
+        );
+        statements.push_back(make_exp_binding(var, ty.clone(), length));
+        Some((var, ty))
+    };
+
+    for (index, pat) in prefix.into_iter().chain(suffix).enumerate() {
+        if !match_pattern_has_binders(&pat, rhs_binders) {
+            continue;
+        }
+        let var = context
+            .hlir_context
+            .new_match_var("vector_element".to_string(), pat.pat.loc);
+        let ref_ty = sp(pat.pat.loc, N::TypeInner::Ref(mut_, elem_ty.clone()).into());
+        let fixed_index = if index < prefix_len {
+            make_u64_exp(pat.pat.loc, index as u64)
+        } else {
+            let (length_var, length_ty) = length_entry.clone().unwrap();
+            make_op_exp(
+                pat.pat.loc,
+                BinOp_::Sub,
+                make_copy_exp(length_ty, length_var.loc, length_var),
+                make_u64_exp(pat.pat.loc, (suffix_len - (index - prefix_len)) as u64),
+            )
+        };
+        let (function, vector_arg) = if mut_ {
+            ("borrow_mut", make_mut_ref_arg(subject.clone()))
+        } else {
+            ("borrow", make_var_ref(subject.clone()))
+        };
+        let borrow = make_vector_module_call(
+            context,
+            pat.pat.loc,
+            function,
+            vec![elem_ty.clone()],
+            vec![*vector_arg, fixed_index],
+            ref_ty.clone(),
+        );
+        statements.push_back(make_exp_binding(var, ref_ty.clone(), borrow));
+        entries.push((FringeEntry { var, ty: ref_ty }, pat));
+    }
+    (entries, statements)
 }
 
 fn arm_variant_unpack(
@@ -1044,8 +1499,95 @@ fn make_arm_struct_unpack_fields(
 // Expression Creation Helpers
 //------------------------------------------------
 
+fn make_u64_exp(loc: Loc, value: u64) -> T::Exp {
+    T::exp(
+        Type_::u64(loc),
+        sp(loc, T::UnannotatedExp_::Value(sp(loc, Value_::U64(value)))),
+    )
+}
+
+fn make_op_exp(loc: Loc, op: BinOp_, lhs: T::Exp, rhs: T::Exp) -> T::Exp {
+    T::exp(
+        Type_::u64(loc),
+        sp(
+            loc,
+            T::UnannotatedExp_::BinopExp(
+                Box::new(lhs),
+                sp(loc, op),
+                Box::new(Type_::u64(loc)),
+                Box::new(rhs),
+            ),
+        ),
+    )
+}
+
+fn make_vector_module_call(
+    context: &ResolutionContext,
+    loc: Loc,
+    function: &str,
+    type_arguments: Vec<Type>,
+    arguments: Vec<T::Exp>,
+    return_type: Type,
+) -> T::Exp {
+    let module = *context
+        .hlir_context
+        .env
+        .primitive_definer(BuiltinTypeName_::Vector)
+        .expect("vector primitive definer must exist");
+    let parameter_types = arguments.iter().map(|arg| arg.ty.clone()).collect();
+    let call = T::ModuleCall {
+        module,
+        name: FunctionName(sp(loc, Symbol::from(function))),
+        type_arguments,
+        arguments: Box::new(T::explist(loc, arguments)),
+        parameter_types,
+        method_name: None,
+    };
+    T::exp(
+        return_type,
+        sp(loc, T::UnannotatedExp_::ModuleCall(Box::new(call))),
+    )
+}
+
+fn make_exp_binding(lhs: Var, ty: Type, rhs: T::Exp) -> T::SequenceItem {
+    make_exp_binding_(lhs, Mutability::Imm, ty, rhs)
+}
+
+fn make_mut_exp_binding(lhs: Var, ty: Type, rhs: T::Exp) -> T::SequenceItem {
+    make_exp_binding_(lhs, Mutability::Mut(lhs.loc), ty, rhs)
+}
+
+fn make_exp_binding_(lhs: Var, mut_: Mutability, ty: Type, rhs: T::Exp) -> T::SequenceItem {
+    let loc = lhs.loc;
+    sp(
+        loc,
+        T::SequenceItem_::Bind(
+            sp(loc, vec![make_lvalue(lhs, mut_, ty.clone())]),
+            vec![Some(ty)],
+            Box::new(rhs),
+        ),
+    )
+}
+
+fn make_mut_var_ref(subject: FringeEntry) -> Box<T::Exp> {
+    let FringeEntry { var, ty, .. } = subject;
+    debug_assert!(ty.value.is_ref().is_none());
+    let loc = var.loc;
+    let ref_ty = sp(loc, N::TypeInner::Ref(true, ty).into());
+    Box::new(T::exp(
+        ref_ty,
+        sp(loc, T::UnannotatedExp_::BorrowLocal(true, var)),
+    ))
+}
+
+fn make_mut_ref_arg(subject: FringeEntry) -> Box<T::Exp> {
+    let FringeEntry { var, ty, .. } = subject;
+    assert!(matches!(ty.value.inner(), N::TypeInner::Ref(true, _)));
+    Box::new(make_copy_exp(ty, var.loc, var))
+}
+
 fn make_var_ref(subject: FringeEntry) -> Box<T::Exp> {
-    let FringeEntry { var, ty } = subject;
+    let FringeEntry { var, ty, .. } = subject;
     match ty.value.inner() {
         N::TypeInner::Ref(false, _) => {
             let loc = var.loc;
@@ -1100,7 +1642,7 @@ fn make_match_variant_unpack(
         T::LValue_::BorrowUnpackVariant(false, mident, enum_, variant, tyargs, lvalue_fields),
     );
 
-    let FringeEntry { var, ty } = rhs;
+    let FringeEntry { var, ty, .. } = rhs;
     let rhs = Box::new(make_copy_exp(ty.clone(), var.loc, var));
     let binder = T::SequenceItem_::Bind(sp(rhs_loc, vec![unpack_lvalue]), vec![Some(ty)], rhs);
     seq.push_back(sp(rhs_loc, binder));
@@ -1142,7 +1684,7 @@ fn make_match_struct_unpack(
         T::LValue_::BorrowUnpack(false, mident, struct_, tyargs, lvalue_fields),
     );
 
-    let FringeEntry { var, ty } = rhs;
+    let FringeEntry { var, ty, .. } = rhs;
     let rhs = Box::new(make_copy_exp(ty.clone(), var.loc, var));
     let binder = T::SequenceItem_::Bind(sp(rhs_loc, vec![unpack_lvalue]), vec![Some(ty)], rhs);
     seq.push_back(sp(rhs_loc, binder));
@@ -1224,7 +1766,7 @@ fn make_arm_struct_unpack_stmt(
 }
 
 fn make_match_lit(subject: FringeEntry) -> T::Exp {
-    let FringeEntry { var, ty } = subject;
+    let FringeEntry { var, ty, .. } = subject;
     let sp!(ty_loc, ty_) = ty;
     match ty_.inner() {
         N::TypeInner::Ref(false, inner) => {

@@ -780,7 +780,19 @@ pub enum Ellipsis<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum VectorRest {
+    Ignore(Loc),
+    Named(Mutability, NameAccessChain),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern_ {
+    Vector(
+        Option<Vec<Type>>,
+        Spanned<Vec<MatchPattern>>,
+        Option<VectorRest>,
+        Spanned<Vec<MatchPattern>>,
+    ),
     // T<t1, ..., tn>(pat1, ..., patn)
     PositionalConstructor(NameAccessChain, Spanned<Vec<Ellipsis<MatchPattern>>>),
     // T<t1, ..., tn> { x1: pat1, ..., xn: patn }
@@ -2584,10 +2596,57 @@ impl AstDebug for Ellipsis<(Field, MatchPattern)> {
     }
 }
 
+impl AstDebug for VectorRest {
+    fn ast_debug(&self, w: &mut AstWriter) {
+        match self {
+            VectorRest::Ignore(_) => (),
+            VectorRest::Named(mut_, name) => {
+                if mut_.is_some() {
+                    w.write("mut ");
+                }
+                name.ast_debug(w);
+            }
+        }
+    }
+}
+
 impl AstDebug for MatchPattern_ {
     fn ast_debug(&self, w: &mut AstWriter) {
         use MatchPattern_::*;
         match self {
+            Vector(tys, prefix, rest, suffix) => {
+                w.write("vector");
+                if let Some(tys) = tys {
+                    w.write("<");
+                    w.comma(tys.iter(), |w, ty| ty.ast_debug(w));
+                    w.write(">");
+                }
+                w.write("[");
+                let mut first = true;
+                for pat in &prefix.value {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                if let Some(rest) = rest {
+                    if !first {
+                        w.write(", ");
+                    }
+                    w.write("...");
+                    rest.ast_debug(w);
+                    first = false;
+                }
+                for pat in &suffix.value {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                w.write("]");
+            }
             PositionalConstructor(name, fields) => {
                 name.ast_debug(w);
                 w.write("(");

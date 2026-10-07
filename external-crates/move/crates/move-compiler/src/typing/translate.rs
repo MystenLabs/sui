@@ -2420,7 +2420,7 @@ fn match_arm(
         .collect();
 
     let ploc = pattern.loc;
-    let mut pattern = match_pattern(context, pattern, ref_mut, &rhs_binders);
+    let mut pattern = match_pattern(context, pattern, ref_mut, &rhs_binders, &guard_binders);
 
     if let Some(pat_ty) = subtype_opt(
         context,
@@ -2486,12 +2486,14 @@ fn match_pattern(
     pat: N::MatchPattern,
     mut_ref: &Option<bool>, /* None -> value, Some(false) -> imm ref, Some(true) -> mut ref */
     rhs_binders: &BTreeSet<N::Var>,
+    guard_binders: &UniqueMap<N::Var, N::Var>,
 ) -> T::MatchPattern {
     match_pattern_(
         context,
         pat,
         mut_ref,
         rhs_binders,
+        guard_binders,
         /* wildcard_needs_drop */ true,
     )
 }
@@ -2524,6 +2526,7 @@ fn match_pattern_(
     sp!(loc, pat_): N::MatchPattern,
     mut_ref: &Option<bool>, /* None -> value, Some(false) -> imm ref, Some(true) -> mut ref */
     rhs_binders: &BTreeSet<N::Var>,
+    guard_binders: &UniqueMap<N::Var, N::Var>,
     wildcard_needs_drop: bool, // are we matching under an at pattern, such as `x @ Some(y)`
 ) -> T::MatchPattern {
     use N::MatchPattern_ as P;
@@ -2549,6 +2552,123 @@ fn match_pattern_(
     }
 
     match pat_ {
+        P::Vector(ty_opt, prefix, rest, suffix) => {
+            let rest_guard_loc = rest.as_ref().and_then(|rest| match rest {
+                N::VectorRest::Binder(_, var, false) if guard_binders.get(var).is_some() => {
+                    Some(var.loc)
+                }
+                _ => None,
+            });
+            let rest_capture_loc = rest.as_ref().and_then(|rest| match rest {
+                N::VectorRest::Binder(_, var, _) => Some(var.loc),
+                _ => None,
+            });
+            let elem_ty = ty_opt.unwrap_or_else(|| core::make_tvar(context, loc));
+            context.add_base_type_constraint(
+                loc,
+                "Invalid vector pattern element type",
+                elem_ty.clone(),
+            );
+            let vector_ty = Type_::vector(loc, elem_ty.clone());
+            let prefix_len = prefix.len();
+            let mut fixed = prefix
+                .into_iter()
+                .chain(suffix)
+                .map(|pat| {
+                    let mut pat = match_pattern_(
+                        context,
+                        pat,
+                        mut_ref,
+                        rhs_binders,
+                        guard_binders,
+                        wildcard_needs_drop,
+                    );
+                    let expected = rtype!(pat.pat.loc, elem_ty.clone());
+                    if let Some(ty) = pattern_subtype_opt(
+                        context,
+                        pat.pat.loc,
+                        || "Invalid vector element pattern type",
+                        &pat.ty,
+                        &expected,
+                    ) {
+                        pat.ty = ty;
+                    }
+                    pat
+                })
+                .collect::<Vec<_>>();
+            let suffix = fixed.split_off(prefix_len);
+            let prefix = fixed;
+            let rest = rest.and_then(|rest| match rest {
+                N::VectorRest::Wildcard(rest_loc) => {
+                    if mut_ref.is_none() && wildcard_needs_drop {
+                        let msg = format!(
+                            "Cannot ignore values without the '{}' ability. \
+                             '_' patterns discard their values",
+                            Ability_::Drop
+                        );
+                        context.add_ability_constraint(
+                            rest_loc,
+                            Some(msg),
+                            vector_ty.clone(),
+                            Ability_::Drop,
+                        );
+                    }
+                    Some(T::VectorRest::Wildcard(rest_loc))
+                }
+                N::VectorRest::Binder(_, var, true) => {
+                    let var_ty = context.get_local_type(&var);
+                    let expected = rtype!(var.loc, vector_ty.clone());
+                    pattern_subtype_opt(
+                        context,
+                        var.loc,
+                        || "Invalid vector rest pattern type",
+                        &var_ty,
+                        &expected,
+                    );
+                    Some(T::VectorRest::Wildcard(var.loc))
+                }
+                N::VectorRest::Binder(mut_, var, false) => {
+                    let var_ty = context.get_local_type(&var);
+                    let expected = rtype!(var.loc, vector_ty.clone());
+                    pattern_subtype_opt(
+                        context,
+                        var.loc,
+                        || "Invalid vector rest pattern type",
+                        &var_ty,
+                        &expected,
+                    );
+                    Some(T::VectorRest::Binder(mut_, var))
+                }
+                N::VectorRest::Error(_) => None,
+            });
+            let ty = rtype!(loc, vector_ty);
+            if let Some(rest_loc) = rest_guard_loc {
+                context.add_diag(diag!(
+                    NameResolution::InvalidPattern,
+                    (
+                        rest_loc,
+                        "A vector rest binding cannot be used in a match guard"
+                    )
+                ));
+                return T::pat(ty, sp(loc, TP::ErrorPat));
+            }
+            if let (Some(_), Some(rest_loc)) = (mut_ref, rest_capture_loc) {
+                context.add_diag(diag!(
+                    NameResolution::InvalidPattern,
+                    (
+                        rest_loc,
+                        "Binding a rest pattern for a non-value vector is not currently supported"
+                    )
+                ));
+                return T::pat(ty, sp(loc, TP::ErrorPat));
+            }
+            let pat = if let Some(mut_) = mut_ref {
+                TP::BorrowVector(*mut_, Box::new(elem_ty), prefix, rest, suffix)
+            } else {
+                TP::Vector(Box::new(elem_ty), prefix, rest, suffix)
+            };
+            T::pat(ty, sp(loc, pat))
+        }
         P::Variant(m, enum_, variant, tys_opt, fields) => {
             let (bt, targs) = core::make_enum_type(context, loc, &m, &enum_, tys_opt);
             let typed_fields = add_variant_field_types(
@@ -2566,8 +2686,14 @@ fn match_pattern_(
                 if matches!(fty.value.inner(), TI::UnresolvedError) {
                     field_error = true;
                 }
-                let mut tpat =
-                    match_pattern_(context, tpat, mut_ref, rhs_binders, wildcard_needs_drop);
+                let mut tpat = match_pattern_(
+                    context,
+                    tpat,
+                    mut_ref,
+                    rhs_binders,
+                    guard_binders,
+                    wildcard_needs_drop,
+                );
                 // This double-clone should not be necessary, but the borrow checker is unhappy.
                 let fty_ref = rtype!(tpat.pat.loc, fty.clone());
                 if let Some(pat_ty) = pattern_subtype_opt(
@@ -2622,8 +2748,14 @@ fn match_pattern_(
                 if matches!(fty.value.inner(), TI::UnresolvedError) {
                     field_error = true;
                 }
-                let mut tpat =
-                    match_pattern_(context, tpat, mut_ref, rhs_binders, wildcard_needs_drop);
+                let mut tpat = match_pattern_(
+                    context,
+                    tpat,
+                    mut_ref,
+                    rhs_binders,
+                    guard_binders,
+                    wildcard_needs_drop,
+                );
                 // This double-clone should not be necessary, but the borrow checker is unhappy.
                 let fty_ref = rtype!(tpat.pat.loc, fty.clone());
                 if let Some(pat_ty) = pattern_subtype_opt(
@@ -2728,8 +2860,22 @@ fn match_pattern_(
             T::pat(rtype!(loc, ty), sp(loc, TP::Wildcard))
         }
         P::Or(lhs, rhs) => {
-            let lpat = match_pattern_(context, *lhs, mut_ref, rhs_binders, wildcard_needs_drop);
-            let rpat = match_pattern_(context, *rhs, mut_ref, rhs_binders, wildcard_needs_drop);
+            let lpat = match_pattern_(
+                context,
+                *lhs,
+                mut_ref,
+                rhs_binders,
+                guard_binders,
+                wildcard_needs_drop,
+            );
+            let rpat = match_pattern_(
+                context,
+                *rhs,
+                mut_ref,
+                rhs_binders,
+                guard_binders,
+                wildcard_needs_drop,
+            );
             if let Some(ty) = join_opt(
                 context,
                 loc,
@@ -2800,6 +2946,7 @@ fn match_pattern_(
                 *inner,
                 mut_ref,
                 rhs_binders,
+                guard_binders,
                 inner_wildcards_need_drop,
             );
             let x_ty = context.get_local_type(&x);
@@ -2823,6 +2970,12 @@ fn match_pattern_(
                     ty.clone(),
                     Ability_::Copy,
                 );
+                if matches!(inner.pat.value, TP::Vector(..)) {
+                    context.add_diag(diag!(
+                        TypeSafety::ImplicitAtPatternCopy,
+                        (loc, "This '@' pattern copies the complete vector")
+                    ));
+                }
             }
             T::pat(ty, sp(loc, TP::At(x, Box::new(inner))))
         }
@@ -2833,6 +2986,7 @@ fn match_pattern_(
                 *inner,
                 mut_ref,
                 rhs_binders,
+                guard_binders,
                 /* `_` needs drop */ wildcard_needs_drop,
             );
             let x_ty = context.get_local_type(&x);
@@ -2859,6 +3013,16 @@ fn match_pattern_has_rhs_binders(
         N::MatchPattern_::Binder(_mut, x, _) => rhs_binders.contains(x),
         N::MatchPattern_::At(x, _, inner) => {
             rhs_binders.contains(x) || match_pattern_has_rhs_binders(inner, rhs_binders)
+        }
+        N::MatchPattern_::Vector(_, prefix, rest, suffix) => {
+            prefix
+                .iter()
+                .chain(suffix)
+                .any(|pat| match_pattern_has_rhs_binders(pat, rhs_binders))
+                || matches!(
+                    rest,
+                    Some(N::VectorRest::Binder(_, var, _)) if rhs_binders.contains(var)
+                )
         }
         N::MatchPattern_::Variant(_, _, _, _, fields) => fields
             .iter()

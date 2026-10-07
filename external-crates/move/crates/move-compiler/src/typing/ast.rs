@@ -276,7 +276,26 @@ pub struct MatchArm_ {
 pub type MatchArm = Spanned<MatchArm_>;
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum VectorRest {
+    Wildcard(Loc),
+    Binder(Mutability, Var),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum UnannotatedPat_ {
+    Vector(
+        Box<Type>,
+        Vec<MatchPattern>,
+        Option<VectorRest>,
+        Vec<MatchPattern>,
+    ),
+    BorrowVector(
+        bool,
+        Box<Type>,
+        Vec<MatchPattern>,
+        Option<VectorRest>,
+        Vec<MatchPattern>,
+    ),
     Variant(
         ModuleIdent,
         DatatypeName,
@@ -971,9 +990,51 @@ impl AstDebug for MatchPattern {
     }
 }
 
+impl AstDebug for VectorRest {
+    fn ast_debug(&self, w: &mut AstWriter) {
+        match self {
+            VectorRest::Wildcard(_) => (),
+            VectorRest::Binder(mut_, var) => {
+                if matches!(mut_, Mutability::Mut(_)) {
+                    w.write("mut ");
+                }
+                var.ast_debug(w);
+            }
+        }
+    }
+}
+
 impl AstDebug for UnannotatedPat_ {
     fn ast_debug(&self, w: &mut AstWriter) {
         match self {
+            UnannotatedPat_::Vector(_, prefix, rest, suffix)
+            | UnannotatedPat_::BorrowVector(_, _, prefix, rest, suffix) => {
+                w.write("vector[");
+                let mut first = true;
+                for pat in prefix {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                if let Some(rest) = rest {
+                    if !first {
+                        w.write(", ");
+                    }
+                    w.write("...");
+                    rest.ast_debug(w);
+                    first = false;
+                }
+                for pat in suffix {
+                    if !first {
+                        w.write(", ");
+                    }
+                    pat.ast_debug(w);
+                    first = false;
+                }
+                w.write("]");
+            }
             UnannotatedPat_::BorrowVariant(mut_, m, e, v, tys, fields) => {
                 w.write("&");
                 if *mut_ {

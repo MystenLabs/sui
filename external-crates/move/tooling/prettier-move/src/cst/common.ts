@@ -40,6 +40,10 @@ export default function (path: AstPath<Node>): treeFn | null {
 
         case Common.BindUnpack:
             return printBindUnpack;
+        case Common.VectorBind:
+            return printVectorBind;
+        case Common.VectorRestBind:
+            return printVectorRestBind;
         case Common.BindFields:
             return printBindFields;
         case Common.MutBindField:
@@ -104,6 +108,8 @@ export enum Common {
     // === Bindings ===
 
     BindUnpack = 'bind_unpack',
+    VectorBind = 'vector_bind',
+    VectorRestBind = 'vector_rest_bind',
     BindFields = 'bind_fields',
     MutBindField = 'mut_bind_field',
     BindField = 'bind_field',
@@ -205,6 +211,32 @@ export function printTupleType(path: AstPath<Node>, options: MoveOptions, print:
 }
 
 // === Bindings ===
+
+function printVectorBind(path: AstPath<Node>, options: MoveOptions, print: printFn): Doc {
+    const hasTypeArguments = path.node.nonFormattingChildren[0]?.type === 'type_arguments';
+    const typeArguments = hasTypeArguments
+        ? path.call(print, 'nonFormattingChildren', 0)
+        : '';
+    return group(
+        [
+            'vector',
+            typeArguments,
+            list({
+                path,
+                print,
+                options,
+                open: '[',
+                close: ']',
+                skipChildren: hasTypeArguments ? 1 : 0,
+            }),
+        ],
+        { shouldBreak: shouldBreakFirstChild(path) },
+    );
+}
+
+function printVectorRestBind(path: AstPath<Node>, _opt: MoveOptions, print: printFn): Doc {
+    return ['...', path.map(print, 'nonFormattingChildren')];
+}
 
 /**
  * Print `bind_unpack` node.

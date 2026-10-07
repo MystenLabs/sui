@@ -1,0 +1,22 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+info:
+  flavor: core
+  edition: 2024.alpha
+  lint: false
+---
+error[EC13001]: feature is not supported in specified edition
+  ┌─ tests/move_2024/matching/vector_patterns_feature_gate.move:8:9
+  │
+8 │         vector[] => 0,
+  │         ^^^^^^ vector patterns are under development and should not be used right now.
+  │
+  = You can update the edition in the 'Move.toml', or via command line flag if invoking the compiler directly.
+
+error[EC13001]: feature is not supported in specified edition
+  ┌─ tests/move_2024/matching/vector_patterns_feature_gate.move:9:9
+  │
+9 │         vector[x, ...] => x,
+  │         ^^^^^^ vector patterns are under development and should not be used right now.
+  │
+  = You can update the edition in the 'Move.toml', or via command line flag if invoking the compiler directly.

@@ -30,6 +30,27 @@ pub type Binders = Vec<(Mutability, Var)>;
 pub type PatBindings = BTreeMap<Var, (Mutability, FringeEntry)>;
 pub type Guard = Option<Box<T::Exp>>;
 
+/// A vector length equivalence class used during pattern specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VectorLength {
+    Exact(usize),
+    LongerThan(usize),
+}
+
+/// A fixed vector position, where `Back(1)` is the last element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorPosition {
+    Front(usize),
+    Back(usize),
+}
+
+/// The element columns represented for one vector length class.
+#[derive(Clone, Debug)]
+pub struct VectorSpecialization {
+    pub length: VectorLength,
+    pub positions: Vec<VectorPosition>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Arm {
     pub orig_pattern: MatchPattern,
@@ -165,7 +186,9 @@ impl PatternArm {
             match &pat.pat.value {
                 TP::Binder(_, _) | TP::Wildcard => true,
                 TP::At(_, inner) => bindable_only(context, inner),
-                TP::Variant(..)
+                TP::Vector(..)
+                | TP::BorrowVector(..)
+                | TP::Variant(..)
                 | TP::BorrowVariant(..)
                 | TP::Struct(..)
                 | TP::BorrowStruct(..)
@@ -257,7 +280,9 @@ impl PatternArm {
                     Some((name, (pat.pat.loc, ty_fields)))
                 }
                 TP::At(_, inner) => first_variant_recur(context, *inner),
-                TP::Struct(..) | TP::BorrowStruct(..) => None,
+                TP::Vector(..) | TP::BorrowVector(..) | TP::Struct(..) | TP::BorrowStruct(..) => {
+                    None
+                }
                 TP::Binder(_, _) | TP::Literal(_) | TP::Wildcard | TP::ErrorPat => None,
                 TP::Constant(_, _) => {
                     eliminated_pattern_ice(context, ploc, "constant");
@@ -296,7 +321,9 @@ impl PatternArm {
                     Some((pat.pat.loc, ty_fields))
                 }
                 TP::At(_, inner) => first_struct_recur(context, *inner),
-                TP::Variant(..) | TP::BorrowVariant(..) => None,
+                TP::Vector(..) | TP::BorrowVector(..) | TP::Variant(..) | TP::BorrowVariant(..) => {
+                    None
+                }
                 TP::Binder(_, _) | TP::Literal(_) | TP::Wildcard | TP::ErrorPat => None,
                 TP::Constant(_, _) => {
                     eliminated_pattern_ice(context, ploc, "constant");
@@ -328,7 +355,9 @@ impl PatternArm {
             match pat.pat.value {
                 TP::Literal(v) => Some(v),
                 TP::At(_, inner) => first_lit_recur(context, *inner),
-                TP::Variant(_, _, _, _, _)
+                TP::Vector(..)
+                | TP::BorrowVector(..)
+                | TP::Variant(_, _, _, _, _)
                 | TP::BorrowVariant(_, _, _, _, _, _)
                 | TP::Struct(..)
                 | TP::BorrowStruct(..)
@@ -349,6 +378,44 @@ impl PatternArm {
         first_lit_recur(context, self.pats.front().unwrap().clone())
     }
 
+    fn first_vector<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
+        &self,
+        context: &MC,
+    ) -> Option<(Loc, Type, Type)> {
+        fn first_vector_recur<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
+            context: &MC,
+            pat: MatchPattern,
+        ) -> Option<(Loc, Type, Type)> {
+            let ploc = pat.pat.loc;
+            match pat.pat.value {
+                TP::Vector(elem_ty, _, _, _) | TP::BorrowVector(_, elem_ty, _, _, _) => {
+                    Some((ploc, *elem_ty, pat.ty))
+                }
+                TP::At(_, inner) => first_vector_recur(context, *inner),
+                TP::Variant(..)
+                | TP::BorrowVariant(..)
+                | TP::Struct(..)
+                | TP::BorrowStruct(..)
+                | TP::Binder(_, _)
+                | TP::Literal(_)
+                | TP::Wildcard
+                | TP::ErrorPat => None,
+                TP::Constant(_, _) => {
+                    eliminated_pattern_ice(context, ploc, "constant");
+                    None
+                }
+                TP::Or(_, _) => {
+                    eliminated_pattern_ice(context, ploc, "or");
+                    None
+                }
+            }
+        }
+
+        self.pats
+            .front()
+            .and_then(|pat| first_vector_recur(context, pat.clone()))
+    }
+
     fn pop_front_or_ice<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
         &self,
         context: &MC,
@@ -363,6 +430,114 @@ impl PatternArm {
             }
             None
         })
+    }
+
+    fn specialize_vector<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
+        &self,
+        context: &MC,
+        specialization: &VectorSpecialization,
+        arg_types: &[&Type],
+    ) -> Option<(Binders, PatternArm)> {
+        debug_assert_eq!(specialization.positions.len(), arg_types.len());
+        let mut output = self.clone();
+        let first_pattern = self.pop_front_or_ice(context, &mut output.pats)?;
+        let loc = first_pattern.pat.loc;
+
+        let push_wildcards = |output: &mut PatternArm| {
+            for ty in arg_types
+                .iter()
+                .map(|ty| ty_to_wildcard_pattern((*ty).clone(), loc))
+                .rev()
+            {
+                output.pats.push_front(ty);
+            }
+        };
+
+        let specialize_parts = |output: &mut PatternArm,
+                                prefix: Vec<MatchPattern>,
+                                has_rest: bool,
+                                suffix: Vec<MatchPattern>| {
+            let fixed_len = prefix.len() + suffix.len();
+            let applies = match specialization.length {
+                VectorLength::Exact(length) => {
+                    if has_rest {
+                        length >= fixed_len
+                    } else {
+                        length == fixed_len
+                    }
+                }
+                VectorLength::LongerThan(_) => has_rest,
+            };
+            if !applies {
+                return false;
+            }
+
+            let pattern_at = |position: VectorPosition, ty: &Type| {
+                match position {
+                    VectorPosition::Front(index) => prefix.get(index).cloned().or_else(|| {
+                        let VectorLength::Exact(length) = specialization.length else {
+                            return None;
+                        };
+                        let suffix_start = length.checked_sub(suffix.len())?;
+                        suffix.get(index.checked_sub(suffix_start)?).cloned()
+                    }),
+                    VectorPosition::Back(offset) => suffix
+                        .len()
+                        .checked_sub(offset)
+                        .and_then(|index| suffix.get(index))
+                        .cloned(),
+                }
+                .unwrap_or_else(|| ty_to_wildcard_pattern(ty.clone(), loc))
+            };
+            for pat in specialization
+                .positions
+                .iter()
+                .zip(arg_types)
+                .map(|(position, ty)| pattern_at(*position, ty))
+                .rev()
+            {
+                output.pats.push_front(pat);
+            }
+            true
+        };
+
+        match first_pattern.pat.value {
+            TP::Vector(_, prefix, rest, suffix) | TP::BorrowVector(_, _, prefix, rest, suffix) => {
+                specialize_parts(&mut output, prefix, rest.is_some(), suffix)
+                    .then_some((vec![], output))
+            }
+            TP::Binder(mut_, x) => {
+                push_wildcards(&mut output);
+                Some((vec![(mut_, x)], output))
+            }
+            TP::Wildcard => {
+                push_wildcards(&mut output);
+                Some((vec![], output))
+            }
+            TP::At(x, inner) => {
+                output.pats.push_front(*inner);
+                output
+                    .specialize_vector(context, specialization, arg_types)
+                    .map(|(mut binders, inner)| {
+                        binders.push((Mutability::Imm, x));
+                        (binders, inner)
+                    })
+            }
+            TP::Variant(..)
+            | TP::BorrowVariant(..)
+            | TP::Struct(..)
+            | TP::BorrowStruct(..)
+            | TP::Literal(_)
+            | TP::ErrorPat => None,
+            TP::Constant(_, _) => {
+                eliminated_pattern_ice(context, loc, "constant");
+                None
+            }
+            TP::Or(_, _) => {
+                eliminated_pattern_ice(context, loc, "or");
+                None
+            }
+        }
     }
 
     fn specialize_variant<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
@@ -399,8 +574,11 @@ impl PatternArm {
                 Some((vec![], output))
             }
             TP::Variant(_, _, _, _, _) | TP::BorrowVariant(_, _, _, _, _, _) => None,
-            TP::Struct(_, _, _, _) | TP::BorrowStruct(_, _, _, _, _) => None,
-            TP::Literal(_) => None,
+            TP::Vector(..)
+            | TP::BorrowVector(..)
+            | TP::Struct(_, _, _, _)
+            | TP::BorrowStruct(_, _, _, _, _)
+            | TP::Literal(_) => None,
             TP::Binder(mut_, x) => {
                 for arg_type in arg_types
                     .clone()
@@ -473,7 +651,10 @@ impl PatternArm {
                 Some((vec![], output))
             }
             TP::Literal(_) => None,
-            TP::Variant(_, _, _, _, _) | TP::BorrowVariant(_, _, _, _, _, _) => None,
+            TP::Vector(..)
+            | TP::BorrowVector(..)
+            | TP::Variant(_, _, _, _, _)
+            | TP::BorrowVariant(_, _, _, _, _, _) => None,
             TP::Binder(mut_, x) => {
                 for arg_type in arg_types
                     .clone()
@@ -528,8 +709,12 @@ impl PatternArm {
         match first_pattern.pat.value {
             TP::Literal(v) if &v == literal => Some((vec![], output)),
             TP::Literal(_) => None,
-            TP::Variant(_, _, _, _, _) | TP::BorrowVariant(_, _, _, _, _, _) => None,
-            TP::Struct(_, _, _, _) | TP::BorrowStruct(_, _, _, _, _) => None,
+            TP::Vector(..)
+            | TP::BorrowVector(..)
+            | TP::Variant(_, _, _, _, _)
+            | TP::BorrowVariant(_, _, _, _, _, _)
+            | TP::Struct(_, _, _, _)
+            | TP::BorrowStruct(_, _, _, _, _) => None,
             TP::Binder(mut_, x) => Some((vec![(mut_, x)], output)),
             TP::Wildcard => Some((vec![], output)),
             TP::Constant(_, _) => {
@@ -561,9 +746,13 @@ impl PatternArm {
         let first_pattern = self.pop_front_or_ice(context, &mut output.pats)?;
         let ploc = first_pattern.pat.loc;
         match first_pattern.pat.value {
-            TP::Literal(_) => None,
-            TP::Variant(_, _, _, _, _) | TP::BorrowVariant(_, _, _, _, _, _) => None,
-            TP::Struct(_, _, _, _) | TP::BorrowStruct(_, _, _, _, _) => None,
+            TP::Literal(_)
+            | TP::Vector(..)
+            | TP::BorrowVector(..)
+            | TP::Variant(_, _, _, _, _)
+            | TP::BorrowVariant(_, _, _, _, _, _)
+            | TP::Struct(_, _, _, _)
+            | TP::BorrowStruct(_, _, _, _, _) => None,
             TP::Binder(mut_, x) => Some((vec![(mut_, x)], output)),
             TP::Wildcard => Some((vec![], output)),
             TP::Constant(_, _) => {
@@ -701,6 +890,31 @@ impl PatternMatrix {
         )
     }
 
+    pub fn specialize_vector<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
+        &self,
+        context: &MC,
+        specialization: &VectorSpecialization,
+        arg_types: Vec<&Type>,
+    ) -> (Binders, PatternMatrix) {
+        let mut patterns = vec![];
+        let mut bindings = vec![];
+        let loc = self.loc;
+        for entry in &self.patterns {
+            if let Some((mut new_bindings, arm)) =
+                entry.specialize_vector(context, specialization, &arg_types)
+            {
+                bindings.append(&mut new_bindings);
+                patterns.push(arm);
+            }
+        }
+        let tys = arg_types
+            .into_iter()
+            .cloned()
+            .chain(self.tys.clone().into_iter().skip(1))
+            .collect();
+        (bindings, PatternMatrix { tys, loc, patterns })
+    }
+
     pub fn specialize_variant<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
         &self,
         context: &MC,
@@ -787,6 +1001,49 @@ impl PatternMatrix {
         (bindings, matrix)
     }
 
+    pub fn first_vector_types<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
+        &self,
+        context: &MC,
+    ) -> Option<(Loc, Type, Type)> {
+        self.patterns
+            .iter()
+            .find_map(|pat| pat.first_vector(context))
+    }
+
+    pub fn vector_specializations(&self) -> Vec<VectorSpecialization> {
+        fn fixed_sides(pat: &MatchPattern) -> Option<(usize, usize)> {
+            match &pat.pat.value {
+                TP::Vector(_, prefix, _, suffix) | TP::BorrowVector(_, _, prefix, _, suffix) => {
+                    Some((prefix.len(), suffix.len()))
+                }
+                TP::At(_, inner) => fixed_sides(inner),
+                _ => None,
+            }
+        }
+
+        let (max_prefix, max_suffix) = self
+            .patterns
+            .iter()
+            .filter_map(|arm| arm.pats.front().and_then(fixed_sides))
+            .fold((0, 0), |(max_prefix, max_suffix), (prefix, suffix)| {
+                (max_prefix.max(prefix), max_suffix.max(suffix))
+            });
+        let threshold = max_prefix + max_suffix;
+        (0..=threshold)
+            .map(|length| VectorSpecialization {
+                length: VectorLength::Exact(length),
+                positions: (0..length).map(VectorPosition::Front).collect(),
+            })
+            .chain(std::iter::once(VectorSpecialization {
+                length: VectorLength::LongerThan(threshold),
+                positions: (0..max_prefix)
+                    .map(VectorPosition::Front)
+                    .chain((1..=max_suffix).rev().map(VectorPosition::Back))
+                    .collect(),
+            }))
+            .collect()
+    }
+
     pub fn first_variant_ctors<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>(
         &self,
         context: &MC,
@@ -858,11 +1115,46 @@ fn apply_pattern_subst<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>
     pat: MatchPattern,
     env: &UniqueMap<Var, Var>,
 ) -> MatchPattern {
+    fn rest_subst(rest: T::VectorRest, env: &UniqueMap<Var, Var>) -> T::VectorRest {
+        match rest {
+            T::VectorRest::Wildcard(loc) => T::VectorRest::Wildcard(loc),
+            T::VectorRest::Binder(mut_, var) => env
+                .get(&var)
+                .map(|subst| T::VectorRest::Binder(mut_, sp(var.loc, subst.value)))
+                .unwrap_or(T::VectorRest::Wildcard(var.loc)),
+        }
+    }
+
     let MatchPattern {
         ty,
         pat: sp!(ploc, pat),
     } = pat;
     let new_pat = match pat {
+        TP::Vector(elem_ty, prefix, rest, suffix) => TP::Vector(
+            elem_ty,
+            prefix
+                .into_iter()
+                .map(|pat| apply_pattern_subst(context, pat, env))
+                .collect(),
+            rest.map(|rest| rest_subst(rest, env)),
+            suffix
+                .into_iter()
+                .map(|pat| apply_pattern_subst(context, pat, env))
+                .collect(),
+        ),
+        TP::BorrowVector(mut_, elem_ty, prefix, rest, suffix) => TP::BorrowVector(
+            mut_,
+            elem_ty,
+            prefix
+                .into_iter()
+                .map(|pat| apply_pattern_subst(context, pat, env))
+                .collect(),
+            rest.map(|rest| rest_subst(rest, env)),
+            suffix
+                .into_iter()
+                .map(|pat| apply_pattern_subst(context, pat, env))
+                .collect(),
+        ),
         TP::Variant(m, e, v, ta, spats) => {
             let out_fields =
                 spats.map(|_, (ndx, (t, pat))| (ndx, (t, apply_pattern_subst(context, pat, env))));
@@ -923,6 +1215,54 @@ fn apply_pattern_subst<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>>
 fn flatten_or(pat: MatchPattern) -> Vec<MatchPattern> {
     let ploc = pat.pat.loc;
     match pat.pat.value {
+        TP::Vector(elem_ty, prefix, rest, suffix) => {
+            let prefixes = combine_pattern_vec(prefix.into_iter().map(flatten_or).collect());
+            let suffixes = combine_pattern_vec(suffix.into_iter().map(flatten_or).collect());
+            prefixes
+                .into_iter()
+                .flat_map(|prefix| {
+                    let elem_ty = elem_ty.clone();
+                    let ty = pat.ty.clone();
+                    let rest = rest.clone();
+                    suffixes.iter().cloned().map(move |suffix| {
+                        T::pat(
+                            ty.clone(),
+                            sp(
+                                ploc,
+                                TP::Vector(elem_ty.clone(), prefix.clone(), rest.clone(), suffix),
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        }
+        TP::BorrowVector(mut_, elem_ty, prefix, rest, suffix) => {
+            let prefixes = combine_pattern_vec(prefix.into_iter().map(flatten_or).collect());
+            let suffixes = combine_pattern_vec(suffix.into_iter().map(flatten_or).collect());
+            prefixes
+                .into_iter()
+                .flat_map(|prefix| {
+                    let elem_ty = elem_ty.clone();
+                    let ty = pat.ty.clone();
+                    let rest = rest.clone();
+                    suffixes.iter().cloned().map(move |suffix| {
+                        T::pat(
+                            ty.clone(),
+                            sp(
+                                ploc,
+                                TP::BorrowVector(
+                                    mut_,
+                                    elem_ty.clone(),
+                                    prefix.clone(),
+                                    rest.clone(),
+                                    suffix,
+                                ),
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        }
         TP::Constant(_, _) | TP::Literal(_) | TP::Binder(_, _) | TP::Wildcard | TP::ErrorPat => {
             vec![pat]
         }
@@ -1060,6 +1400,11 @@ fn const_pats_to_guards<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>
                 guard_exps.push(guard_exp);
                 *input = T::pat(ty.clone(), sp(loc, TP::Binder(Mutability::Imm, pat_var)));
             }
+            TP::Vector(_, prefix, _, suffix) | TP::BorrowVector(_, _, prefix, _, suffix) => {
+                for pat in prefix.iter_mut().chain(suffix) {
+                    convert_recur(context, pat, guard_exps, guard_map);
+                }
+            }
             TP::Variant(_, _, _, _, fields)
             | TP::BorrowVariant(_, _, _, _, _, fields)
             | TP::Struct(_, _, _, fields)
@@ -1093,6 +1438,22 @@ fn const_pats_to_guards<const AFTER_TYPING: bool, MC: MatchContext<AFTER_TYPING>
 
     convert_recur(context, pat, &mut const_guards, &mut const_guard_map);
     (combine_guards(const_guards, guard), const_guard_map)
+}
+
+fn combine_pattern_vec(mut patterns: Vec<Vec<MatchPattern>>) -> Vec<Vec<MatchPattern>> {
+    let Some(head) = patterns.pop() else {
+        return vec![vec![]];
+    };
+    combine_pattern_vec(patterns)
+        .into_iter()
+        .flat_map(|prefix| {
+            head.iter().cloned().map(move |pat| {
+                let mut result = prefix.clone();
+                result.push(pat);
+                result
+            })
+        })
+        .collect()
 }
 
 fn combine_pattern_fields(

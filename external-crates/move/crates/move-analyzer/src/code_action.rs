@@ -41,6 +41,9 @@ use move_compiler::{
 };
 use move_package::MoveFlavor;
 
+const REDUNDANT_VECTOR_REST_WILDCARD: &str =
+    "The wildcard after '...' is redundant; use bare '...'";
+
 // The following reflects prefixes of error messages for
 // problems with a single-element access chain that are
 // subject to auto fixes. The constants representing them
@@ -124,6 +127,13 @@ fn access_chain_autofix_actions<F: MoveFlavor>(
         // only serving quick fixes for now
         if !action_kinds.contains(&CodeActionKind::QUICKFIX) {
             return code_actions;
+        }
+    }
+
+    let file_url = params.text_document.uri.clone();
+    for diag in &params.context.diagnostics {
+        if let Some(action) = redundant_vector_rest_wildcard_action(&file_url, diag) {
+            code_actions.push(action);
         }
     }
 
@@ -555,6 +565,22 @@ fn two_element_access_chain_autofixes<I, K>(
     }
 }
 
+fn redundant_vector_rest_wildcard_action(file_url: &Url, diag: &Diagnostic) -> Option<CodeAction> {
+    diag.message
+        .starts_with(REDUNDANT_VECTOR_REST_WILDCARD)
+        .then(|| {
+            access_chain_code_action(
+                "Remove redundant vector rest wildcard".to_owned(),
+                vec![TextEdit {
+                    range: diag.range,
+                    new_text: String::new(),
+                }],
+                Some(diag.clone()),
+                file_url.clone(),
+            )
+        })
+}
+
 /// Create code action for fixing access chain.
 fn access_chain_code_action(
     title: String,
@@ -577,5 +603,22 @@ fn access_chain_code_action(
         is_preferred: None,
         disabled: None,
         data: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_redundant_vector_rest_wildcard() {
+        let file_url = Url::parse("file:///vector.move").unwrap();
+        let range = Range::new(Position::new(3, 12), Position::new(3, 13));
+        let diag = Diagnostic::new_simple(range, REDUNDANT_VECTOR_REST_WILDCARD.to_owned());
+        let action = redundant_vector_rest_wildcard_action(&file_url, &diag).unwrap();
+
+        assert_eq!(action.title, "Remove redundant vector rest wildcard");
+        let edits = action.edit.unwrap().changes.unwrap();
+        assert_eq!(edits[&file_url], vec![TextEdit::new(range, String::new())]);
     }
 }

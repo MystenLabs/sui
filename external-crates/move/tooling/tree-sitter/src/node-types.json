@@ -1430,6 +1430,10 @@
         {
           "type": "string_literal",
           "named": true
+        },
+        {
+          "type": "vector_bind",
+          "named": true
         }
       ]
     }
@@ -2445,6 +2449,10 @@
         },
         {
           "type": "string_literal",
+          "named": true
+        },
+        {
+          "type": "vector_bind",
           "named": true
         }
       ]
@@ -4682,6 +4690,10 @@
           {
             "type": "string_literal",
             "named": true
+          },
+          {
+            "type": "vector_bind",
+            "named": true
           }
         ]
       },
@@ -6501,6 +6513,10 @@
         },
         {
           "type": "string_literal",
+          "named": true
+        },
+        {
+          "type": "vector_bind",
           "named": true
         }
       ]
@@ -9103,6 +9119,76 @@
     }
   },
   {
+    "type": "vector_bind",
+    "named": true,
+    "fields": {
+      "type_arguments": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "type_arguments",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "address_literal",
+          "named": true
+        },
+        {
+          "type": "at_bind",
+          "named": true
+        },
+        {
+          "type": "bind_unpack",
+          "named": true
+        },
+        {
+          "type": "bind_var",
+          "named": true
+        },
+        {
+          "type": "bool_literal",
+          "named": true
+        },
+        {
+          "type": "byte_string_literal",
+          "named": true
+        },
+        {
+          "type": "hex_string_literal",
+          "named": true
+        },
+        {
+          "type": "mut_bind_var",
+          "named": true
+        },
+        {
+          "type": "num_literal",
+          "named": true
+        },
+        {
+          "type": "string_literal",
+          "named": true
+        },
+        {
+          "type": "vector_bind",
+          "named": true
+        },
+        {
+          "type": "vector_rest_bind",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "vector_expression",
     "named": true,
     "fields": {},
@@ -9272,6 +9358,25 @@
         },
         {
           "type": "while_expression",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "vector_rest_bind",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "bind_var",
+          "named": true
+        },
+        {
+          "type": "mut_bind_var",
           "named": true
         }
       ]
@@ -9636,6 +9741,10 @@
     "named": false
   },
   {
+    "type": "...",
+    "named": false
+  },
+  {
     "type": ":",
     "named": false
   },
@@ -9994,6 +10103,10 @@
   {
     "type": "variant_identifier",
     "named": true
+  },
+  {
+    "type": "vector",
+    "named": false
   },
   {
     "type": "vector<",

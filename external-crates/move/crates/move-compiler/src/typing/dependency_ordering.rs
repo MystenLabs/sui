@@ -511,6 +511,12 @@ fn exp(context: &mut Context, e: &T::Exp) {
 fn pat(context: &mut Context, p: &T::MatchPattern) {
     use T::UnannotatedPat_ as P;
     match &p.pat.value {
+        P::Vector(elem_ty, prefix, _, suffix) | P::BorrowVector(_, elem_ty, prefix, _, suffix) => {
+            type_(context, elem_ty);
+            for p in prefix.iter().chain(suffix) {
+                pat(context, p);
+            }
+        }
         P::Variant(m, _, _, tys, fields)
         | P::BorrowVariant(_, m, _, _, tys, fields)
         | P::Struct(m, _, tys, fields)
