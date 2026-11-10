@@ -77,7 +77,10 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 
-// The SeizeAuth input does not exempt C.
+// In a later epoch than the freeze, the SeizeAuth is live.
+//# advance-epoch
+
+// The SeizeAuth input lifts the freeze of C.
 //# programmable --sender A --inputs object(15,0) object(1,5) 1 @C
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))

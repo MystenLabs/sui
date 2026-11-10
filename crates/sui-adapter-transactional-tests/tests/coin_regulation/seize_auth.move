@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A SeizeAuth input does not exempt the frozen address it names, as receiver or as sender.
+// A SeizeAuth input lifts the freeze of the address it names, as receiver or as sender.
 
 //# init --accounts A B --addresses test=0x0
 
@@ -82,6 +82,9 @@ public fun send_wrapped_funds(
 //> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
 
+// In a later epoch than the freeze, the SeizeAuth is live.
+//# advance-epoch
+
 //# programmable --sender A --inputs object(1,5) 1 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
@@ -101,10 +104,10 @@ public fun send_wrapped_funds(
 // Frozen sender, decided by execution.
 //# run test::regulated_coin::split_wrapped --args object(4,0) 1 @A --sender B
 
-//# programmable --sender B --inputs object(9,0) object(3,0) 1 @A
+//# programmable --sender B --inputs object(10,0) object(3,0) 1 @A
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
 // Frozen sender holding its own SeizeAuth, decided by execution.
-//# programmable --sender B --inputs object(9,0) object(4,0) 1 @A
+//# programmable --sender B --inputs object(10,0) object(4,0) 1 @A
 //> 0: test::regulated_coin::split_wrapped(Input(1), Input(2), Input(3))
