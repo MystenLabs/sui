@@ -14,10 +14,13 @@ use sui_move_natives::object_runtime::BalanceTracking;
 use sui_protocol_config::{LimitThresholdCrossed, ProtocolConfig, check_limit_by_meter};
 use sui_types::{
     TypeTag,
+    accumulator_event::AccumulatorEvent,
+    balance::Balance,
     base_types::{SequenceNumber, SuiAddress},
     coin_regulation::{
-        coin_type_name, get_coin_type_state, has_coin_type_state, is_address_frozen,
+        SeizeAuths, coin_type_name, get_coin_type_state, has_coin_type_state, is_address_frozen,
     },
+    effects::{AccumulatorOperation, AccumulatorValue},
     error::{ExecutionError, SuiError, VMMemoryLimitExceededSubStatusCode},
     execution_status::ExecutionErrorKind,
     gas_coin::GAS,
@@ -25,13 +28,18 @@ use sui_types::{
     storage::RuntimeObjectResolver,
 };
 
+/// The reservation of each address balance seize, by frozen address. Signing allows one per frozen
+/// address.
+pub(crate) type AddressBalanceSeizes = BTreeMap<SuiAddress, u128>;
+
 /// Fails if the transaction touches a paused coin type, or a coin type for which an involved
-/// address is frozen. The coin types of declared withdrawals are touched whether or not they are
-/// redeemed.
+/// address is frozen and no SeizeAuth lifts the freeze. The coin types of declared withdrawals are
+/// touched whether or not they are redeemed.
 pub(crate) fn check(
     state_view: &dyn ExecutionState,
     tracking: &BalanceTracking,
     withdrawal_coin_types: &BTreeSet<TypeTag>,
+    seize_auths: &SeizeAuths,
     protocol_config: &ProtocolConfig,
     metrics: &LimitsMetrics,
 ) -> Result<(), ExecutionError> {
@@ -53,6 +61,7 @@ pub(crate) fn check(
         freeze_list_version,
         &touched,
         &tracking.addresses,
+        seize_auths,
         protocol_config,
         metrics,
     )
@@ -106,6 +115,7 @@ pub(crate) fn check_touched_types(
     freeze_list_version: SequenceNumber,
     touched: &BTreeSet<&TypeTag>,
     addresses: &BTreeSet<SuiAddress>,
+    seize_auths: &SeizeAuths,
     protocol_config: &ProtocolConfig,
     metrics: &LimitsMetrics,
 ) -> Result<(), ExecutionError> {
@@ -134,6 +144,9 @@ pub(crate) fn check_touched_types(
     check_address_reads(protocol_config, metrics, reads)?;
     for coin_type in with_frozen_addresses {
         for address in addresses {
+            if seize_auths.get(address).is_some_and(|t| t == coin_type) {
+                continue;
+            }
             if is_address_frozen(resolver, freeze_list_version, coin_type, *address)
                 .map_err(read_error)?
             {
@@ -144,6 +157,50 @@ pub(crate) fn check_touched_types(
                     },
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Fails if a SeizeAuth's frozen address has more `Balance<T>` Splits than its address balance
+/// seize reserves, or any Split without one.
+pub(crate) fn check_address_balance_seizes(
+    seize_auths: &SeizeAuths,
+    address_balance_seizes: &AddressBalanceSeizes,
+    events: &[AccumulatorEvent],
+) -> Result<(), ExecutionError> {
+    let balance_types: BTreeMap<SuiAddress, (&TypeTag, TypeTag)> = seize_auths
+        .iter()
+        .map(|(address, coin_type)| (*address, (coin_type, Balance::type_tag(coin_type.clone()))))
+        .collect();
+    let mut splits: BTreeMap<SuiAddress, (&TypeTag, u128)> = BTreeMap::new();
+    for event in events {
+        let (AccumulatorOperation::Split, AccumulatorValue::Integer(amount)) =
+            (&event.write.operation, &event.write.value)
+        else {
+            continue;
+        };
+        let address = event.write.address.address;
+        let Some((coin_type, balance_type)) = balance_types.get(&address) else {
+            continue;
+        };
+        if *balance_type != event.write.address.ty {
+            continue;
+        }
+        let (_, total) = splits.entry(address).or_insert((*coin_type, 0));
+        *total = total.saturating_add(u128::from(*amount));
+    }
+    for (address, (coin_type, split)) in splits {
+        let reserved = address_balance_seizes
+            .get(&address)
+            .is_some_and(|reserved| split <= *reserved);
+        if !reserved {
+            return Err(ExecutionError::from_kind(
+                ExecutionErrorKind::AddressDeniedForCoin {
+                    address,
+                    coin_type: coin_type_name(coin_type),
+                },
+            ));
         }
     }
     Ok(())

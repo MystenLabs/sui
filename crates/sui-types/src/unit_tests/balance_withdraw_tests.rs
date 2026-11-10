@@ -1,17 +1,23 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
+
 use move_core_types::language_storage::TypeTag;
 use sui_protocol_config::ProtocolConfig;
 
 use crate::{
     accumulator_root::AccumulatorValue,
-    base_types::{ObjectID, SequenceNumber, SuiAddress, random_object_ref},
+    base_types::{
+        EpochId, MoveObjectType, ObjectID, SequenceNumber, SuiAddress, random_object_ref,
+    },
+    coin_regulation::SeizeAuth,
     coin_reservation::{CoinReservationResolverTrait, ParsedObjectRefWithdrawal},
-    digests::{ChainIdentifier, CheckpointDigest},
+    digests::{ChainIdentifier, CheckpointDigest, TransactionDigest},
     error::UserInputResult,
     gas_coin::GAS,
-    object::Object,
+    id::UID,
+    object::{MoveObject, Object, Owner},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
         CallArg, FundsWithdrawalArg, GasData, InputObjectKind, InputObjects, ObjectArg,
@@ -559,29 +565,277 @@ fn frozen_address_withdrawal() -> FundsWithdrawalArg {
     }
 }
 
-#[test]
-fn test_frozen_address_withdrawal_rejected() {
-    let withdrawal = frozen_address_withdrawal();
+/// A tx from `sender` seizing 100 GAS from each `(seized_from, seize_auth)`, with every distinct
+/// SeizeAuth as an owned input.
+fn seize_tx(sender: SuiAddress, seizes: &[(SuiAddress, &Object)]) -> TransactionData {
     let mut ptb = ProgrammableTransactionBuilder::new();
-    ptb.funds_withdrawal(withdrawal).unwrap();
-    let tx = TransactionData::new_programmable(
-        SuiAddress::random_for_testing_only(),
+    let mut seen = BTreeSet::new();
+    for (seized_from, auth) in seizes {
+        if seen.insert(auth.id()) {
+            ptb.obj(ObjectArg::ImmOrOwnedObject(auth.compute_object_reference()))
+                .unwrap();
+        }
+        ptb.funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
+            100,
+            GAS::type_tag(),
+            *seized_from,
+            auth.id(),
+        ))
+        .unwrap();
+    }
+    TransactionData::new_programmable(
+        sender,
         vec![random_object_ref()],
         ptb.finish(),
         1_000_000,
         1000,
-    );
+    )
+}
 
+/// An epoch after the freeze recorded by `seize_auth_object`.
+const SEIZE_EPOCH: EpochId = 1;
+
+fn seize_auth_object(coin_type: TypeTag, frozen: SuiAddress, owner: SuiAddress) -> Object {
+    seize_auth_object_at(coin_type, frozen, owner, 0)
+}
+
+fn seize_auth_object_at(
+    coin_type: TypeTag,
+    frozen: SuiAddress,
+    owner: SuiAddress,
+    frozen_epoch: EpochId,
+) -> Object {
+    let id = ObjectID::random();
+    let contents = bcs::to_bytes(&SeizeAuth {
+        id: UID::new(id),
+        frozen_address: frozen,
+        frozen_epoch,
+    })
+    .unwrap();
+    let object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            MoveObjectType::from(SeizeAuth::type_(coin_type)),
+            false,
+            SequenceNumber::from_u64(1),
+            contents,
+            256,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        object,
+        Owner::AddressOwner(owner),
+        TransactionDigest::genesis_marker(),
+    )
+}
+
+fn owned_inputs(objects: &[&Object]) -> InputObjects {
+    InputObjects::new(
+        objects
+            .iter()
+            .map(|object| {
+                ObjectReadResult::new(
+                    InputObjectKind::ImmOrOwnedMoveObject(object.compute_object_reference()),
+                    (*object).clone().into(),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn test_frozen_address_withdrawal_requires_feature_flag() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let tx = seize_tx(sender, &[(frozen, &auth)]);
+
+    let mut cfg = protocol_config();
+    cfg.set_enable_coin_regulation_for_testing(false);
     let err = tx
-        .validity_check(&TxValidityCheckContext::from_cfg_for_testing(
-            &protocol_config(),
-        ))
+        .validity_check(&TxValidityCheckContext::from_cfg_for_testing(&cfg))
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("Frozen address withdrawals are not yet supported"),
+            .contains("Frozen address withdrawals are not enabled"),
         "{err}"
     );
+
+    cfg.set_enable_coin_regulation_for_testing(true);
+    tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&cfg))
+        .unwrap();
+}
+
+#[test]
+fn test_frozen_address_withdrawal_reserves_against_owner() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let tx = seize_tx(sender, &[(frozen, &auth)]);
+
+    let withdraws = tx
+        .process_funds_withdrawals_for_signing(ChainIdentifier::default(), &NoImpl)
+        .unwrap();
+    let frozen_account = AccumulatorValue::get_field_id(frozen, &balance_gas_type_tag()).unwrap();
+    assert_eq!(withdraws.len(), 1);
+    assert_eq!(withdraws.get(&frozen_account).unwrap().0, 100);
+}
+
+#[test]
+fn test_check_seize_auth_inputs() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let tx = seize_tx(sender, &[(frozen, &auth)]);
+    tx.check_seize_auth_inputs(&owned_inputs(&[&auth]), SEIZE_EPOCH)
+        .unwrap();
+
+    let check_err = |tx: &TransactionData, inputs: &[&Object]| {
+        tx.check_seize_auth_inputs(&owned_inputs(inputs), SEIZE_EPOCH)
+            .unwrap_err()
+            .to_string()
+    };
+
+    // Missing from the loaded inputs.
+    let err = check_err(&tx, &[]);
+    assert!(err.contains("not found among the tx inputs"), "{err}");
+
+    // Owned by someone other than the sender.
+    let other = SuiAddress::random_for_testing_only();
+    let not_senders = seize_auth_object(GAS::type_tag(), frozen, other);
+    let err = check_err(
+        &seize_tx(sender, &[(frozen, &not_senders)]),
+        &[&not_senders],
+    );
+    assert!(err.contains("not owned by the transaction sender"), "{err}");
+
+    // For another coin type.
+    let other_type = seize_auth_object(balance_gas_type_tag(), frozen, sender);
+    let err = check_err(&seize_tx(sender, &[(frozen, &other_type)]), &[&other_type]);
+    assert!(
+        err.contains(&format!("is for {}", balance_gas_type_tag())),
+        "{err}"
+    );
+
+    // For another frozen address.
+    let err = check_err(&seize_tx(sender, &[(other, &auth)]), &[&auth]);
+    assert!(
+        err.contains(&format!("is for {frozen}, not {other}")),
+        "{err}"
+    );
+
+    // Not a SeizeAuth.
+    let coin = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+    let err = check_err(&seize_tx(sender, &[(frozen, &coin)]), &[&coin]);
+    assert!(
+        err.contains("is not a sui::coin_regulation::SeizeAuth"),
+        "{err}"
+    );
+
+    // One withdrawal per frozen address.
+    let err = check_err(
+        &seize_tx(sender, &[(frozen, &auth), (frozen, &auth)]),
+        &[&auth],
+    );
+    assert!(
+        err.contains(&format!("but has more than one from {frozen}")),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_check_seize_auth_inputs_allows_one_seize_auth_per_address() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let other_type = seize_auth_object(balance_gas_type_tag(), frozen, sender);
+    let other_address = seize_auth_object(
+        GAS::type_tag(),
+        SuiAddress::random_for_testing_only(),
+        sender,
+    );
+    let tx = seize_tx(sender, &[(frozen, &auth)]);
+    tx.check_seize_auth_inputs(&owned_inputs(&[&auth, &other_address]), SEIZE_EPOCH)
+        .unwrap();
+
+    // Also without a seize withdrawal.
+    let no_seizes = allowance_tx(
+        sender,
+        SuiAddress::random_for_testing_only(),
+        ObjectID::random(),
+    );
+    for tx in [&tx, &no_seizes] {
+        let err = tx
+            .check_seize_auth_inputs(&owned_inputs(&[&auth, &other_type]), SEIZE_EPOCH)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("but has more than one for {frozen}")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn test_check_seize_auth_inputs_ignores_other_withdrawals() {
+    let sender = SuiAddress::random_for_testing_only();
+    let tx = allowance_tx(
+        sender,
+        SuiAddress::random_for_testing_only(),
+        ObjectID::random(),
+    );
+    tx.check_seize_auth_inputs(&InputObjects::new(vec![]), SEIZE_EPOCH)
+        .unwrap();
+}
+
+#[test]
+fn test_check_seize_auth_inputs_rejects_other_withdrawals() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let inputs = owned_inputs(&[&auth]);
+    let others = [
+        FundsWithdrawalArg::balance_from_sender(1, GAS::type_tag()),
+        FundsWithdrawalArg::balance_from_allowance(
+            1,
+            GAS::type_tag(),
+            SuiAddress::random_for_testing_only(),
+            ObjectID::random(),
+        ),
+    ];
+    for other in others {
+        let mut tx = seize_tx(sender, &[(frozen, &auth)]);
+        let TransactionKind::ProgrammableTransaction(pt) = tx.kind_mut() else {
+            unreachable!()
+        };
+        pt.inputs.push(CallArg::FundsWithdrawal(other));
+        let err = tx
+            .check_seize_auth_inputs(&inputs, SEIZE_EPOCH)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("may not declare other withdrawals"), "{err}");
+    }
+}
+
+#[test]
+fn test_check_seize_auth_inputs_requires_later_epoch() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object_at(GAS::type_tag(), frozen, sender, 5);
+    let tx = seize_tx(sender, &[(frozen, &auth)]);
+    let inputs = owned_inputs(&[&auth]);
+
+    for epoch in [4, 5] {
+        let err = tx
+            .check_seize_auth_inputs(&inputs, epoch)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("is for a freeze in epoch 5, so it cannot be used before a later epoch"),
+            "{err}"
+        );
+    }
+    tx.check_seize_auth_inputs(&inputs, 6).unwrap();
 }
 
 #[test]

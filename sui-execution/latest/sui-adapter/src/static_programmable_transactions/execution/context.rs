@@ -15,7 +15,8 @@ use crate::{
         execution::{
             self,
             balance_tracking::{self, ObjectData},
-            coin_regulation, trace_utils,
+            coin_regulation::{self, AddressBalanceSeizes},
+            trace_utils,
             values::{Local, Locals, Value},
         },
         linkage::resolved_linkage::{ExecutableLinkage, ResolvedLinkage},
@@ -74,6 +75,7 @@ use sui_types::{
         MoveObjectType, ObjectID, RESOLVED_ASCII_STR, RESOLVED_UTF8_STR, SequenceNumber,
         SuiAddress, TxContext,
     },
+    coin_regulation::{SeizeAuths, sender_seize_auths},
     effects::{AccumulatorAddress, AccumulatorValue, AccumulatorWriteV1},
     error::{ExecutionError, ExecutionErrorTrait, SafeIndex, command_argument_error},
     event::Event,
@@ -279,6 +281,9 @@ where
     locations: Locations,
     /// Tracks where the gas coin was sent, if it was moved by value
     gas_coin_transfer: Option<GasCoinTransfer>,
+    /// The sender's usable SeizeAuth inputs
+    seize_auths: SeizeAuths,
+    address_balance_seizes: AddressBalanceSeizes,
 }
 
 impl Locations {
@@ -356,6 +361,16 @@ where
             object_values.push(Some(v));
         }
         let object_inputs = Locals::new(object_values)?;
+        let input_objects = input_object_metadata
+            .iter()
+            .map(|(_, m)| env.read_object(&m.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let seize_auths = {
+            let tx_context = tx_context.borrow();
+            sender_seize_auths(tx_context.sender(), tx_context.epoch(), input_objects)
+        };
+        let address_balance_seizes =
+            address_balance_seizes(&seize_auths, &input_withdrawal_metadata)?;
         let mut withdrawal_values = Vec::with_capacity(input_withdrawal_metadata.len());
         for withdrawal_input in &input_withdrawal_metadata {
             let v = load_withdrawal_arg(gas_meter, env, withdrawal_input)?;
@@ -460,6 +475,8 @@ where
                 results: vec![],
             },
             gas_coin_transfer: None,
+            seize_auths,
+            address_balance_seizes,
         })
     }
 
@@ -497,15 +514,8 @@ where
             if let T::WithdrawalSource::Allowance { id, .. } = &withdrawal.source {
                 withdrawal_addresses.push((*id).into());
             }
-            let T::Type::Datatype(dt) = &withdrawal.ty else {
-                invariant_violation!("withdrawal input must be a datatype");
-            };
-            let [balance_type] = dt.type_arguments.as_slice() else {
-                invariant_violation!("withdrawal input must have exactly one type argument");
-            };
-            let balance_type = TypeTag::try_from(balance_type.clone())
-                .map_err(|_| make_invariant_violation!("Unable to convert Type to TypeTag"))?;
-            withdrawal_coin_types.extend(Balance::maybe_get_balance_type_param(&balance_type));
+            let funds_type = withdrawal_funds_type(&withdrawal.ty)?;
+            withdrawal_coin_types.extend(Balance::maybe_get_balance_type_param(&funds_type));
         }
         let gas = gas
             .map(|(payment_location, m, mut g)| {
@@ -577,6 +587,8 @@ where
             gas_meter,
             user_events,
             metrics,
+            seize_auths,
+            address_balance_seizes,
             ..
         } = self;
         let ref_context: &RefCell<TxContext> = &tx_context;
@@ -740,10 +752,16 @@ where
         };
         let balance_tracking = balance_tracking::finish(before, balances_after, objects)?;
         if env.protocol_config.enable_coin_regulation() {
+            coin_regulation::check_address_balance_seizes(
+                &seize_auths,
+                &address_balance_seizes,
+                &results_v2.accumulator_events,
+            )?;
             coin_regulation::check(
                 env.state_view,
                 &balance_tracking,
                 &withdrawal_coin_types,
+                &seize_auths,
                 env.protocol_config,
                 &metrics.limits_metrics,
             )?;
@@ -1778,6 +1796,60 @@ fn load_object_arg_impl<Mode: ExecutionMode>(
     Ok((object_metadata, v))
 }
 
+/// The funds type `F` of a `Withdrawal<F>` or `AllowanceWithdrawal<F>` input type.
+fn withdrawal_funds_type(ty: &Type) -> Result<TypeTag, ExecutionError> {
+    let Type::Datatype(dt) = ty else {
+        invariant_violation!("Withdrawal input must be a datatype, got {ty:?}");
+    };
+    let [funds_type] = dt.type_arguments.as_slice() else {
+        invariant_violation!("Withdrawal input must have exactly one type argument");
+    };
+    TypeTag::try_from(funds_type.clone())
+        .map_err(|e| make_invariant_violation!("Withdrawal funds type is not a type tag: {e}"))
+}
+
+/// The reservation of each `Seize` withdrawal, which signing backs with the frozen address's
+/// SeizeAuth and allows only without other withdrawals.
+fn address_balance_seizes(
+    seize_auths: &SeizeAuths,
+    withdrawals: &[T::WithdrawalInput],
+) -> Result<AddressBalanceSeizes, ExecutionError> {
+    let has_seize_withdrawals = withdrawals
+        .iter()
+        .any(|w| matches!(w.source, T::WithdrawalSource::Seize { .. }));
+    let has_other_withdrawals = withdrawals
+        .iter()
+        .any(|w| !matches!(w.source, T::WithdrawalSource::Seize { .. }));
+    assert_invariant!(
+        !(has_seize_withdrawals && has_other_withdrawals),
+        "A seizing transaction declares no other withdrawal, as checked at signing"
+    );
+    let mut seizes = AddressBalanceSeizes::new();
+    for withdrawal in withdrawals {
+        let T::WithdrawalSource::Seize { frozen_address, .. } = &withdrawal.source else {
+            continue;
+        };
+        let frozen_address = SuiAddress::from(*frozen_address);
+        let funds_type = withdrawal_funds_type(&withdrawal.ty)?;
+        let Some(coin_type) = Balance::maybe_get_balance_type_param(&funds_type) else {
+            invariant_violation!("A seize withdraws a Balance<T>, got {funds_type}");
+        };
+        assert_invariant!(
+            seize_auths.get(&frozen_address) == Some(&coin_type),
+            "A seize has the SeizeAuth for its address and type, as checked at signing"
+        );
+        let Ok(amount) = u128::try_from(withdrawal.amount) else {
+            invariant_violation!("A seize reservation fits in a u128");
+        };
+        let prev = seizes.insert(frozen_address, amount);
+        assert_invariant!(
+            prev.is_none(),
+            "A frozen address has one seize, as checked at signing"
+        );
+    }
+    Ok(seizes)
+}
+
 fn load_withdrawal_arg<Mode: ExecutionMode>(
     meter: &mut GasMeter,
     env: &Env<Mode>,
@@ -1790,9 +1862,11 @@ fn load_withdrawal_arg<Mode: ExecutionMode>(
         amount,
     } = withdrawal;
     let loaded = match source {
-        T::WithdrawalSource::Direct { owner } => {
-            Value::funds_accumulator_withdrawal(*owner, *amount)
-        }
+        T::WithdrawalSource::Direct { owner }
+        | T::WithdrawalSource::Seize {
+            frozen_address: owner,
+            ..
+        } => Value::funds_accumulator_withdrawal(*owner, *amount),
         T::WithdrawalSource::Allowance { funder, id } => {
             // Leaves room for a future `SponsorAllowance` with `is_sponsor` set
             Value::allowance_withdrawal(*id, *funder, *amount, /* is_sponsor */ false)

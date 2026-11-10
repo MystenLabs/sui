@@ -99,6 +99,12 @@ pub enum WithdrawalSource {
         funder: AccountAddress,
         id: ObjectID,
     },
+    /// A `sui::funds_accumulator::Withdrawal` from `frozen_address`, authorized by the
+    /// `SeizeAuth` input `seize_auth`
+    Seize {
+        frozen_address: AccountAddress,
+        seize_auth: ObjectID,
+    },
 }
 
 impl WithdrawalSource {
@@ -107,6 +113,7 @@ impl WithdrawalSource {
         match self {
             Self::Direct { owner } => *owner,
             Self::Allowance { funder, .. } => *funder,
+            Self::Seize { frozen_address, .. } => *frozen_address,
         }
     }
 }

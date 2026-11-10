@@ -70,7 +70,7 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 
 //# advance-epoch
 
-// The allowance spend with a SeizeAuth for B, in a later epoch, as an unused input.
+// A SeizeAuth for B lifts its freeze, but B allows Splits only for a seize.
 //# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C object(8,0)
 //> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));

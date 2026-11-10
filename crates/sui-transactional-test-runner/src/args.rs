@@ -458,6 +458,7 @@ pub enum SuiExtraValueArgs {
     Withdraw(u64, ParsedType),
     CoinReservation(u64, ParsedType),
     AllowanceWithdraw(u64, ParsedType, ParsedAddress, FakeID),
+    Seize(u64, ParsedType, ParsedAddress, FakeID),
 }
 
 #[derive(Clone)]
@@ -472,6 +473,12 @@ pub enum SuiValue {
     Withdraw(u64, move_core_types::language_storage::TypeTag),
     CoinReservation(u64, move_core_types::language_storage::TypeTag),
     AllowanceWithdraw(
+        u64,
+        move_core_types::language_storage::TypeTag,
+        SuiAddress,
+        FakeID,
+    ),
+    Seize(
         u64,
         move_core_types::language_storage::TypeTag,
         SuiAddress,
@@ -588,15 +595,45 @@ impl SuiExtraValueArgs {
     fn parse_allowance_withdraw_value<'a, I: Iterator<Item = (ValueToken, &'a str)>>(
         parser: &mut MoveCLParser<'a, ValueToken, I>,
     ) -> anyhow::Result<Self> {
-        let contents = parser.advance(ValueToken::Ident)?;
-        ensure!(contents == "allowance_withdraw");
-
         // Format: allowance_withdraw<Type>(amount, @funder, object(N,M))
+        let (amount, parsed_type, funder, fake_id) =
+            Self::parse_authorized_withdraw(parser, "allowance_withdraw")?;
+        Ok(SuiExtraValueArgs::AllowanceWithdraw(
+            amount,
+            parsed_type,
+            funder,
+            fake_id,
+        ))
+    }
+
+    fn parse_seize_value<'a, I: Iterator<Item = (ValueToken, &'a str)>>(
+        parser: &mut MoveCLParser<'a, ValueToken, I>,
+    ) -> anyhow::Result<Self> {
+        // Format: seize<Type>(amount, @seized_from, object(N,M)), naming the SeizeAuth
+        let (amount, parsed_type, seized_from, fake_id) =
+            Self::parse_authorized_withdraw(parser, "seize")?;
+        Ok(SuiExtraValueArgs::Seize(
+            amount,
+            parsed_type,
+            seized_from,
+            fake_id,
+        ))
+    }
+
+    /// Parses `<ident_name><Type>(amount, @address, object(N,M))`.
+    fn parse_authorized_withdraw<'a, I: Iterator<Item = (ValueToken, &'a str)>>(
+        parser: &mut MoveCLParser<'a, ValueToken, I>,
+        ident_name: &str,
+    ) -> anyhow::Result<(u64, ParsedType, ParsedAddress, FakeID)> {
+        let contents = parser.advance(ValueToken::Ident)?;
+        ensure!(contents == ident_name);
+
         let type_args = parser.parse_type_args()?;
         let [parsed_type]: [ParsedType; 1] =
             type_args.try_into().map_err(|type_args: Vec<_>| {
                 anyhow::anyhow!(
-                    "allowance_withdraw expects exactly one type argument, got {}",
+                    "{} expects exactly one type argument, got {}",
+                    ident_name,
                     type_args.len()
                 )
             })?;
@@ -606,21 +643,16 @@ impl SuiExtraValueArgs {
         let (amount, _) = parse_u64(amount_str)?;
         parser.advance(ValueToken::Comma)?;
         parser.advance(ValueToken::AtSign)?;
-        let funder = parser.parse_address()?;
+        let address = parser.parse_address()?;
         parser.advance(ValueToken::Comma)?;
         let (fake_id, version) = Self::parse_receiving_or_object_value(parser, "object")?;
         ensure!(
             version.is_none(),
-            "allowance_withdraw does not take an object version"
+            "{ident_name} does not take an object version"
         );
         parser.advance(ValueToken::RParen)?;
 
-        Ok(SuiExtraValueArgs::AllowanceWithdraw(
-            amount,
-            parsed_type,
-            funder,
-            fake_id,
-        ))
+        Ok((amount, parsed_type, address, fake_id))
     }
 
     fn parse_receiving_or_object_value<'a, I: Iterator<Item = (ValueToken, &'a str)>>(
@@ -678,6 +710,9 @@ impl SuiValue {
             SuiValue::AllowanceWithdraw(_, _, _, _) => {
                 panic!("unexpected nested Sui allowance withdraw reservation in args")
             }
+            SuiValue::Seize(_, _, _, _) => {
+                panic!("unexpected nested Sui frozen address withdraw reservation in args")
+            }
         }
     }
 
@@ -698,6 +733,9 @@ impl SuiValue {
             }
             SuiValue::AllowanceWithdraw(_, _, _, _) => {
                 panic!("unexpected nested Sui allowance withdraw reservation in args")
+            }
+            SuiValue::Seize(_, _, _, _) => {
+                panic!("unexpected nested Sui frozen address withdraw reservation in args")
             }
         }
     }
@@ -864,6 +902,19 @@ impl SuiValue {
                     amount, inner_type, funder, allowance,
                 ))
             }
+            SuiValue::Seize(amount, type_tag, seized_from, fake_id) => {
+                let inner_type =
+                    Balance::maybe_get_balance_type_param(&type_tag).ok_or_else(|| {
+                        anyhow::anyhow!("seize only supports Balance<T> types, got: {}", type_tag)
+                    })?;
+                let seize_auth = Self::resolve_object(fake_id, None, test_adapter)?.id();
+                CallArg::FundsWithdrawal(FundsWithdrawalArg::balance_from_frozen_address(
+                    amount,
+                    inner_type,
+                    seized_from,
+                    seize_auth,
+                ))
+            }
         })
     }
 
@@ -910,6 +961,7 @@ impl ParsableValue for SuiExtraValueArgs {
             (ValueToken::Ident, "allowance_withdraw") => {
                 Some(Self::parse_allowance_withdraw_value(parser))
             }
+            (ValueToken::Ident, "seize") => Some(Self::parse_seize_value(parser)),
             _ => None,
         }
     }
@@ -960,6 +1012,12 @@ impl ParsableValue for SuiExtraValueArgs {
                 let type_tag = parsed_type.into_type_tag(mapping)?;
                 let funder: SuiAddress = funder.into_account_address(&|s| mapping(s))?.into();
                 Ok(SuiValue::AllowanceWithdraw(amount, type_tag, funder, id))
+            }
+            SuiExtraValueArgs::Seize(amount, parsed_type, seized_from, id) => {
+                let type_tag = parsed_type.into_type_tag(mapping)?;
+                let seized_from: SuiAddress =
+                    seized_from.into_account_address(&|s| mapping(s))?.into();
+                Ok(SuiValue::Seize(amount, type_tag, seized_from, id))
             }
         }
     }

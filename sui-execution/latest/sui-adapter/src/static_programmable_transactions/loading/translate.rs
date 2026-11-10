@@ -203,31 +203,7 @@ fn input<Mode: ExecutionMode>(
                     env.balance_type(inner)?
                 }
             };
-            let source = match withdraw_from {
-                P::WithdrawFrom::Sender => L::WithdrawalSource::Direct {
-                    owner: tx_context.sender().into(),
-                },
-                P::WithdrawFrom::Sponsor => L::WithdrawalSource::Direct {
-                    owner: tx_context
-                        .sponsor()
-                        .ok_or_else(|| {
-                            make_invariant_violation!(
-                                "A sponsor withdrawal requires a sponsor and should have been \
-                                checked at signing"
-                            )
-                        })?
-                        .into(),
-                },
-                P::WithdrawFrom::SenderAllowance { funder, allowance } => {
-                    L::WithdrawalSource::Allowance {
-                        funder: funder.into(),
-                        id: allowance,
-                    }
-                }
-                P::WithdrawFrom::FrozenAddress { .. } => {
-                    invariant_violation!("WithdrawFrom::FrozenAddress is not yet supported");
-                }
-            };
+            let source = withdrawal_source::<Mode>(tx_context, withdraw_from)?;
             let ty = env.withdrawal_type_for_source(&source, funds_ty)?;
             (
                 L::InputArg::FundsWithdrawal(L::FundsWithdrawalArg {
@@ -239,6 +215,39 @@ fn input<Mode: ExecutionMode>(
                 L::InputType::Fixed(ty),
             )
         }
+    })
+}
+
+pub(crate) fn withdrawal_source<Mode: ExecutionMode>(
+    tx_context: &TxContext,
+    withdraw_from: P::WithdrawFrom,
+) -> Result<L::WithdrawalSource, Mode::Error> {
+    Ok(match withdraw_from {
+        P::WithdrawFrom::Sender => L::WithdrawalSource::Direct {
+            owner: tx_context.sender().into(),
+        },
+        P::WithdrawFrom::Sponsor => L::WithdrawalSource::Direct {
+            owner: tx_context
+                .sponsor()
+                .ok_or_else(|| {
+                    make_invariant_violation!(
+                        "A sponsor withdrawal requires a sponsor and should have been checked at \
+                        signing"
+                    )
+                })?
+                .into(),
+        },
+        P::WithdrawFrom::SenderAllowance { funder, allowance } => L::WithdrawalSource::Allowance {
+            funder: funder.into(),
+            id: allowance,
+        },
+        P::WithdrawFrom::FrozenAddress {
+            seized_from,
+            seize_auth,
+        } => L::WithdrawalSource::Seize {
+            frozen_address: seized_from.into(),
+            seize_auth,
+        },
     })
 }
 

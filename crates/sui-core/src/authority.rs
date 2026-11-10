@@ -191,7 +191,7 @@ pub use crate::checkpoints::checkpoint_executor::utils::{
 
 use sui_types::coin_regulation::{
     coin_type_name, get_latest_coin_type_state, has_latest_coin_type_state,
-    is_latest_address_frozen,
+    is_latest_address_frozen, sender_seize_auths,
 };
 #[cfg(msim)]
 use sui_types::committee::CommitteeTrait;
@@ -1183,6 +1183,7 @@ impl AuthorityState {
         let checked_input_objects = sui_transaction_checks::check_transaction_input(
             epoch_store.protocol_config(),
             epoch_store.reference_gas_price(),
+            epoch_store.epoch(),
             tx_data,
             input_objects,
             &receiving_objects,
@@ -1323,6 +1324,11 @@ impl AuthorityState {
             addresses.insert(*funder);
             coin_types.extend(Balance::maybe_get_balance_type_param(balance_type));
         }
+        let seize_auths = sender_seize_auths(
+            tx_data.sender(),
+            epoch_store.epoch(),
+            checked_input_objects.inner().iter_objects(),
+        );
         coin_types.retain(|coin_type| !GAS::is_gas_type(coin_type));
         // Freezing a system object blocks nothing.
         addresses.retain(|a| !ObjectID::from(*a).is_system_object());
@@ -1359,6 +1365,9 @@ impl AuthorityState {
         }
         for coin_type in with_frozen_addresses {
             for address in &addresses {
+                if seize_auths.get(address).is_some_and(|t| *t == coin_type) {
+                    continue;
+                }
                 if is_latest_address_frozen(object_store.as_ref(), &coin_type, *address)? {
                     return Err(UserInputError::AddressDeniedForCoin {
                         address: *address,
@@ -2170,6 +2179,7 @@ impl AuthorityState {
             input_objects,
             epoch_store.protocol_config(),
             epoch_store.reference_gas_price(),
+            epoch_store.epoch(),
         ) {
             Ok(result) => result,
             Err(e) => return ExecutionOutput::Fatal(e),
@@ -2492,7 +2502,17 @@ impl AuthorityState {
             }
             .into());
         }
+        self.simulate_transaction_impl(&epoch_store, transaction, checks, allow_mock_gas_coin)
+    }
 
+    /// Simulates `transaction` without checking that this node may serve simulations.
+    fn simulate_transaction_impl(
+        &self,
+        epoch_store: &AuthorityPerEpochStore,
+        transaction: TransactionData,
+        checks: TransactionChecks,
+        allow_mock_gas_coin: bool,
+    ) -> SuiResult<SimulateTransactionResult> {
         let transaction_deny_config = self
             .transaction_deny_config_manager
             .effective_config()

@@ -4,3 +4,4 @@
 mod ast_tests;
 mod gas_tests;
 mod linkage_tests;
+mod translate_tests;

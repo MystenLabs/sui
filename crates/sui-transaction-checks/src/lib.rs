@@ -11,7 +11,7 @@ mod checked {
     use std::sync::Arc;
     use sui_config::verifier_signing_config::VerifierSigningConfig;
     use sui_protocol_config::ProtocolConfig;
-    use sui_types::base_types::{ObjectID, ObjectRef};
+    use sui_types::base_types::{EpochId, ObjectID, ObjectRef};
     use sui_types::error::{SuiResult, UserInputError, UserInputResult};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
     use sui_types::gas::{check_gas_budget_and_balance, check_gas_price};
@@ -52,6 +52,7 @@ mod checked {
     pub fn check_transaction_input(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: InputObjects,
         receiving_objects: &ReceivingObjects,
@@ -61,6 +62,7 @@ mod checked {
         check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
@@ -88,11 +90,13 @@ mod checked {
         input_objects: InputObjects,
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
     ) -> SuiResult<CheckedInputObjects> {
         let transaction = cert.data().transaction_data();
         check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
@@ -113,6 +117,7 @@ mod checked {
         input_objects: InputObjects,
         receiving_objects: ReceivingObjects,
         reference_gas_price: u64,
+        epoch: EpochId,
     ) -> SuiResult<CheckedInputObjects> {
         let kind = transaction.kind();
         kind.validity_check(config)?;
@@ -148,6 +153,9 @@ mod checked {
             &transaction.gas_data().payment,
             transaction,
         )?;
+        if config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(&input_objects, epoch)?;
+        }
 
         let input_object_ids: HashSet<ObjectID> = input_objects
             .object_kinds()
@@ -173,6 +181,7 @@ mod checked {
     fn check_transaction_input_inner(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: &InputObjects,
         // Overrides the gas objects in the transaction.
@@ -193,6 +202,10 @@ mod checked {
         )?;
         check_objects(transaction, input_objects, protocol_config)?;
         check_replay_protection(transaction, input_objects)?;
+        // Unlike allowances, nothing in Move authorizes a seize, so certificates are checked too.
+        if protocol_config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(input_objects, epoch)?;
+        }
 
         if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
             check_gasless_object_inputs(input_objects, protocol_config)?;

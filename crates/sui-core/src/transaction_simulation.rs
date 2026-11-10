@@ -165,11 +165,13 @@ pub fn simulate_transaction(
             input_objects,
             receiving_objects,
             validity_check_context.reference_gas_price,
+            validity_check_context.epoch,
         )?
     } else {
         check_transaction_input(
             protocol_config,
             validity_check_context.reference_gas_price,
+            validity_check_context.epoch,
             &transaction,
             input_objects,
             &receiving_objects,
