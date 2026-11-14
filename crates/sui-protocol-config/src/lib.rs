@@ -456,7 +456,8 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Enable ML-DSA-65 account signatures on mainnet.
 //              Do not restart the checkpoint interval timer on a flush forced by the
-//              transaction limit.
+//              transaction limit, and flush a checkpoint queue that has not emptied for
+//              one second of commit time.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1452,11 +1453,13 @@ struct FeatureFlags {
     #[serde(skip_serializing_if = "is_false")]
     enable_coin_regulation: bool,
 
-    // If true, a checkpoint flush forced by max_transactions_per_checkpoint does not restart
-    // the min_checkpoint_interval_ms timer. Otherwise sustained load can keep the time-based
-    // flush from ever emptying the consensus handler's checkpoint queue.
+    // If true, the consensus handler's checkpoint queue is kept from staying non-empty:
+    // a flush forced by max_transactions_per_checkpoint does not restart the
+    // min_checkpoint_interval_ms timer, and a queue that has not emptied for one second of
+    // commit time is flushed. Otherwise sustained load, or commits that each carry
+    // randomness, can keep the queue from ever emptying.
     #[serde(skip_serializing_if = "is_false")]
-    checkpoint_interval_ignores_forced_flush: bool,
+    checkpoint_queue_drain_fixes: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -5206,7 +5209,7 @@ impl ProtocolConfig {
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.feature_flags.mldsa65_auth = true;
-                    cfg.feature_flags.checkpoint_interval_ignores_forced_flush = true;
+                    cfg.feature_flags.checkpoint_queue_drain_fixes = true;
                 }
                 // Use this template when making changes:
                 //
@@ -5245,7 +5248,7 @@ impl ProtocolConfig {
         // so most commits force a flush. Production reaches that regime only at high TPS.
         // Older versions restart the checkpoint interval on a forced flush, and at these caps
         // their checkpoint queue would never drain.
-        if self.feature_flags.checkpoint_interval_ignores_forced_flush
+        if self.feature_flags.checkpoint_queue_drain_fixes
             && SMALL_CHECKPOINT_TX_LIMITS_IN_TESTS.load(Ordering::Relaxed)
             && rng.gen_bool(0.25)
         {
