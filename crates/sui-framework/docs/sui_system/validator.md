@@ -721,6 +721,16 @@ Invalid protocol public key length.
 
 
 
+<a name="sui_system_validator_EInvalidProofOfPossessionLength"></a>
+
+Invalid proof of possession length.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidProofOfPossessionLength">EInvalidProofOfPossessionLength</a>: u64 = 17;
+</code></pre>
+
+
+
 <a name="sui_system_validator_MAX_COMMISSION_RATE"></a>
 
 
@@ -858,6 +868,7 @@ Max gas price a validator can set is 100K MIST.
     <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_commission_rate">commission_rate</a> &lt;= <a href="../sui_system/validator.md#sui_system_validator_MAX_COMMISSION_RATE">MAX_COMMISSION_RATE</a>, <a href="../sui_system/validator.md#sui_system_validator_ECommissionRateTooHigh">ECommissionRateTooHigh</a>);
     <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_gas_price">gas_price</a> &lt; <a href="../sui_system/validator.md#sui_system_validator_MAX_VALIDATOR_GAS_PRICE">MAX_VALIDATOR_GAS_PRICE</a>, <a href="../sui_system/validator.md#sui_system_validator_EGasPriceHigherThanThreshold">EGasPriceHigherThanThreshold</a>);
     <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_protocol_pubkey_bytes">protocol_pubkey_bytes</a>.length() == 96, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProtocolPubKeyLength">EInvalidProtocolPubKeyLength</a>);
+    <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>.length() == 48, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProofOfPossessionLength">EInvalidProofOfPossessionLength</a>);
     <b>let</b> <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a> = <a href="../sui_system/validator.md#sui_system_validator_new_metadata">new_metadata</a>(
         <a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a>,
         <a href="../sui_system/validator.md#sui_system_validator_protocol_pubkey_bytes">protocol_pubkey_bytes</a>,
@@ -2731,6 +2742,7 @@ Update protocol public key of this validator, taking effects from next epoch
     <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
 ) {
     <b>assert</b>!(protocol_pubkey.length() == 96, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProtocolPubKeyLength">EInvalidProtocolPubKeyLength</a>);
+    <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>.length() == 48, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProofOfPossessionLength">EInvalidProofOfPossessionLength</a>);
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_next_epoch_protocol_pubkey_bytes">next_epoch_protocol_pubkey_bytes</a> = option::some(protocol_pubkey);
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_next_epoch_proof_of_possession">next_epoch_proof_of_possession</a> = option::some(<a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>);
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.validate();
@@ -2764,6 +2776,7 @@ Update protocol public key of this candidate validator
 ) {
     <b>assert</b>!(self.<a href="../sui_system/validator.md#sui_system_validator_is_preactive">is_preactive</a>(), <a href="../sui_system/validator.md#sui_system_validator_ENotValidatorCandidate">ENotValidatorCandidate</a>);
     <b>assert</b>!(protocol_pubkey.length() == 96, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProtocolPubKeyLength">EInvalidProtocolPubKeyLength</a>);
+    <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>.length() == 48, <a href="../sui_system/validator.md#sui_system_validator_EInvalidProofOfPossessionLength">EInvalidProofOfPossessionLength</a>);
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_protocol_pubkey_bytes">protocol_pubkey_bytes</a> = protocol_pubkey;
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a> = <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>;
     self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.validate();
