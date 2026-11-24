@@ -2888,6 +2888,14 @@ impl ContentFetch<'_> {
         *largest = expired.max(*largest);
     }
 
+    fn page_timeout(&self) -> Duration {
+        self.peer_heights
+            .read()
+            .unwrap()
+            .checkpoint_content_timeout_max
+            .min(MAX_PAGE_TIMEOUT)
+    }
+
     /// Awaits a request of the paginated download, and reports it if it times out.
     async fn paginated_request<T, E>(
         &self,
@@ -3394,12 +3402,7 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
     let sequence_number = *checkpoint.sequence_number();
     // Pages are bounded in bytes, not transactions, so the adaptive timeout for full
     // contents does not apply.
-    let page_timeout = fetch
-        .peer_heights
-        .read()
-        .unwrap()
-        .checkpoint_content_timeout_max
-        .min(MAX_PAGE_TIMEOUT);
+    let page_timeout = fetch.page_timeout();
     let mut size = 0;
     if progress.contents.is_none() {
         fetch.wait_for_room().await;
