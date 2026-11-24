@@ -2479,6 +2479,10 @@ impl ContentCongestion {
         self.limiting.store(limiting, Ordering::Relaxed);
     }
 
+    fn is_limiting(&self) -> bool {
+        self.limiting.load(Ordering::Relaxed)
+    }
+
     fn mark(&self) -> RequestMark {
         let state = self.state.lock().unwrap();
         RequestMark {
@@ -2491,7 +2495,7 @@ impl ContentCongestion {
     fn on_success(&self) {
         let mut state = self.state.lock().unwrap();
         state.successes += 1;
-        if !self.limiting.load(Ordering::Relaxed) {
+        if !self.is_limiting() {
             return;
         }
         let increase = if state.slow_start {
@@ -2903,6 +2907,13 @@ impl ContentFetch<'_> {
         result
     }
 
+    /// While the congestion limit keeps downloads from starting, hedges would send more transfers
+    /// than it allows, and asking only the closest peers would leave other peers idle.
+    fn is_limited(&self) -> bool {
+        self.running
+            .is_some_and(|running| running.congestion.is_limiting())
+    }
+
     async fn wait_for_room(&self) {
         if let Some(running) = self.running {
             running
@@ -3049,7 +3060,7 @@ impl ContentFetch<'_> {
                     }
                     self.wait_for_room().await;
                 }
-                if let Some(peer) = self.candidate(&asked, near_frontier) {
+                if let Some(peer) = self.candidate(&asked, near_frontier && !self.is_limited()) {
                     let kind = if asked.is_empty() {
                         ContentRequestKind::First
                     } else {
@@ -3137,6 +3148,12 @@ impl ContentFetch<'_> {
                                 .reset(tokio::time::Instant::now() + hedge.delay);
                             continue;
                         }
+                        if self.is_limited() {
+                            next_hedge
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + CONTENT_CANDIDATE_POLL_INTERVAL);
+                            continue;
+                        }
                         let Some(peer) = self.candidate(&asked, near_frontier) else {
                             if !no_hedge_candidate_reported {
                                 no_hedge_candidate_reported = true;
@@ -3158,7 +3175,7 @@ impl ContentFetch<'_> {
                             .reset(tokio::time::Instant::now() + CONTENT_CANDIDATE_POLL_INTERVAL);
                         let peers = self.peers_with_checkpoint();
                         announcements.observe(&peers, self.network, self.metrics);
-                        if in_flight.len() >= MAX_CONCURRENT_CONTENT_REQUESTS {
+                        if in_flight.len() >= MAX_CONCURRENT_CONTENT_REQUESTS || self.is_limited() {
                             continue;
                         }
                         let Some((peer, event)) = in_flight_requests

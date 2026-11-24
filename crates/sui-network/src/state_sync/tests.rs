@@ -4207,3 +4207,91 @@ async fn paginated_fallback_waits_for_room() {
             .expect("the download should continue once there is room")
     );
 }
+
+/// While the congestion limit keeps downloads from starting, a request is not hedged. Once it no
+/// longer does, the request is hedged.
+#[tokio::test]
+async fn hedging_pauses_while_limit_binds() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    let delay = Duration::from_secs(30);
+    let peer_a = build_contents_peer(&committee, &checkpoints, &contents, 2, delay);
+    let peer_b = build_contents_peer(&committee, &checkpoints, &contents, 2, delay);
+    let client =
+        HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer_a, 1), (&peer_b, 1)]).await;
+    let running = test_running_downloads(16);
+    running.congestion.set_limiting(true);
+    let hedge = super::ContentHedge {
+        delay: Duration::from_millis(200),
+        highest_synced: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let mut fetch = client.content_fetch(&checkpoints[1]);
+    fetch.running = Some(&running);
+    let download = super::get_full_checkpoint_contents(fetch, &client.store, Some(&hedge));
+    tokio::pin!(download);
+    let sent = || {
+        client
+            .metrics
+            .checkpoint_content_hedges(super::metrics::HedgeEvent::Sent)
+    };
+    assert!(
+        timeout(Duration::from_secs(1), &mut download)
+            .await
+            .is_err()
+    );
+    assert_eq!(sent(), 0);
+
+    running.congestion.set_limiting(false);
+    assert!(
+        timeout(Duration::from_secs(1), &mut download)
+            .await
+            .is_err()
+    );
+    assert_eq!(sent(), 1);
+}
+
+/// While the congestion limit binds, an early hedge to a closer peer is not sent.
+#[tokio::test]
+async fn early_hedging_pauses_while_limit_binds() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    let slow = build_contents_peer(
+        &committee,
+        &checkpoints,
+        &contents,
+        2,
+        Duration::from_secs(30),
+    );
+    let fast = build_contents_peer(&committee, &checkpoints, &contents, 2, Duration::ZERO);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&slow, 1), (&fast, 0)]).await;
+    client.record_answers(slow.peer_id(), Duration::from_secs(20));
+    client.record_answers(fast.peer_id(), Duration::from_millis(10));
+    let running = test_running_downloads(16);
+    running.congestion.set_limiting(true);
+    let hedge = super::ContentHedge {
+        delay: Duration::from_secs(60),
+        highest_synced: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let mut fetch = client.content_fetch(&checkpoints[1]);
+    fetch.running = Some(&running);
+    let download = super::get_full_checkpoint_contents(fetch, &client.store, Some(&hedge));
+    tokio::pin!(download);
+    assert!(
+        timeout(Duration::from_millis(500), &mut download)
+            .await
+            .is_err()
+    );
+    client.announce(fast.peer_id(), 1);
+    assert!(
+        timeout(Duration::from_secs(1), &mut download)
+            .await
+            .is_err()
+    );
+
+    running.congestion.set_limiting(false);
+    assert!(
+        timeout(Duration::from_secs(5), download)
+            .await
+            .expect("the early hedge should finish the download")
+    );
+}
