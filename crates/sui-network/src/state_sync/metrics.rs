@@ -51,6 +51,23 @@ impl ContentRequestOutcome {
     }
 }
 
+/// The kind of a checkpoint contents request, for counting timeouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentRequestType {
+    FullContents,
+    /// A request of the paginated download.
+    Page,
+}
+
+impl ContentRequestType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FullContents => "full_contents",
+            Self::Page => "page",
+        }
+    }
+}
+
 /// Events of hedged checkpoint contents downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HedgeEvent {
@@ -197,6 +214,15 @@ impl Metrics {
         }
     }
 
+    pub fn inc_checkpoint_content_request_timeouts(&self, request_type: ContentRequestType) {
+        if let Some(inner) = &self.0 {
+            inner
+                .checkpoint_content_request_timeouts
+                .with_label_values(&[request_type.as_str()])
+                .inc();
+        }
+    }
+
     pub fn inc_checkpoint_content_fallback_requests(&self) {
         if let Some(inner) = &self.0 {
             inner.checkpoint_content_fallback_requests.inc();
@@ -324,6 +350,19 @@ impl Metrics {
     }
 
     #[cfg(test)]
+    pub fn checkpoint_content_request_timeouts(&self, request_type: ContentRequestType) -> u64 {
+        self.0
+            .as_ref()
+            .map(|inner| {
+                inner
+                    .checkpoint_content_request_timeouts
+                    .with_label_values(&[request_type.as_str()])
+                    .get()
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub fn checkpoint_content_peer_requests(
         &self,
         peer: &str,
@@ -362,6 +401,7 @@ struct Inner {
     checkpoint_content_download_latency: Histogram,
     checkpoint_content_hedges: IntCounterVec,
     checkpoint_content_fallback_requests: IntCounter,
+    checkpoint_content_request_timeouts: IntCounterVec,
     checkpoint_content_downloads_running: IntGauge,
     checkpoint_content_download_limit: IntGauge,
     checkpoint_content_slow_peer_hedge_delay: HistogramVec,
@@ -468,6 +508,15 @@ impl Inner {
                  counted in sent), won, and no_candidate (the hedge delay passed with no other \
                  peer having the checkpoint; at most once per download attempt).",
                 &["event"],
+                registry,
+            )
+            .unwrap(),
+            checkpoint_content_request_timeouts: register_int_counter_vec_with_registry!(
+                "state_sync_checkpoint_content_request_timeouts",
+                "Checkpoint contents requests that timed out, by request type (full_contents, \
+                 page). Timed-out full contents requests also count as failures in \
+                 state_sync_checkpoint_content_peer_requests.",
+                &["type"],
                 registry,
             )
             .unwrap(),
