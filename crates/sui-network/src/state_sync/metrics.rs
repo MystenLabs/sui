@@ -493,6 +493,7 @@ impl Inner {
                 "Time to get one checkpoint's contents in one download attempt: from the first \
                  request to the first valid response, across all peers asked. With hedging on, \
                  this includes time spent waiting for another peer to announce the checkpoint. \
+                 It also includes time spent waiting for room under the download limit. \
                  After every peer fails, the retry is a new attempt and starts a new measurement.",
                 CHECKPOINT_CONTENT_LATENCY_SEC_BUCKETS.to_vec(),
                 registry,

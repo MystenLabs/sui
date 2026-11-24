@@ -728,6 +728,12 @@ impl PeerHeights {
             .and_then(|s| s.effective_throughput())
     }
 
+    pub fn any_recent_successes(&self) -> bool {
+        self.scores
+            .values()
+            .any(|score| score.effective_throughput().is_some())
+    }
+
     pub fn is_failing(&self, peer_id: &PeerId) -> bool {
         self.scores
             .get(peer_id)
@@ -2016,6 +2022,7 @@ async fn sync_checkpoint_contents<S>(
                         // that reservation. It starts without checking the congestion limit,
                         // because no checkpoint can be released before this one.
                         checkpoint_contents_tasks.push_front(running.track(
+                            *checkpoint.sequence_number(),
                             retry_tx_count,
                             retry_interval(),
                             sync_one_checkpoint_contents(
@@ -2067,6 +2074,7 @@ async fn sync_checkpoint_contents<S>(
             current_sequence += 1;
             running.reserve_transactions(tx_count);
             checkpoint_contents_tasks.push_back(running.track(
+                *next_checkpoint.sequence_number(),
                 tx_count,
                 retry_interval(),
                 sync_one_checkpoint_contents(
@@ -2308,7 +2316,15 @@ impl RunningDownloads {
 
     /// Downloads that wait for room start before new ones.
     fn has_room_for_new_download(&self) -> bool {
-        self.count() + self.waiting.load(Ordering::Relaxed) < self.congestion.limit()
+        self.in_use() < self.congestion.limit()
+    }
+
+    fn in_use(&self) -> usize {
+        self.count() + self.waiting.load(Ordering::Relaxed)
+    }
+
+    fn mark(&self) -> RequestMark {
+        self.congestion.mark(self.in_use())
     }
 
     fn is_next_to_release(&self, sequence_number: CheckpointSequenceNumber) -> bool {
@@ -2352,9 +2368,12 @@ impl RunningDownloads {
         self.increment_count();
     }
 
-    fn on_success(&self) {
-        self.congestion.on_success();
+    fn on_success(&self, mark: RequestMark) {
+        self.congestion.on_success(mark, self.count());
         self.room.notify_waiters();
+        if self.has_room_for_new_download() {
+            self.finished.notify_one();
+        }
     }
 
     fn on_timeout(&self, mark: RequestMark) {
@@ -2378,6 +2397,7 @@ impl RunningDownloads {
     /// download started, so that retries do not overload the network.
     fn track<T, E, F: Future<Output = Result<T, E>>>(
         self: &Arc<Self>,
+        sequence_number: CheckpointSequenceNumber,
         tx_count: u64,
         retry_interval: Duration,
         download: F,
@@ -2394,10 +2414,10 @@ impl RunningDownloads {
             running.finished.notify_one();
             running.room.notify_waiters();
             if result.is_err() {
-                info!(
-                    "retrying checkpoint sync after {:?}",
-                    retry_at.saturating_duration_since(tokio::time::Instant::now())
-                );
+                let delay = retry_at.saturating_duration_since(tokio::time::Instant::now());
+                if !delay.is_zero() {
+                    info!("retrying sync of checkpoint {sequence_number} after {delay:?}");
+                }
                 tokio::time::sleep_until(retry_at).await;
             }
             result
@@ -2414,11 +2434,12 @@ impl Drop for RunningDownloads {
 /// Limits how many checkpoint contents downloads run at once, based on timeouts. A download
 /// whose response cannot arrive within its timeout is cancelled and its partial response is
 /// discarded, so running more downloads than the node's bandwidth delivers in time makes every
-/// download fail. The limit grows only while it keeps downloads from starting. In slow start it
+/// download fail. The limit grows only while it keeps downloads from starting, and only for
+/// requests that were sent while it was fully used. In slow start it
 /// grows by one per successful request, which doubles it every round of requests. Otherwise it
 /// grows by about one per round. When a request times out, the limit halves if at least a quarter
 /// of the requests that finished since that request was sent timed out. Requests sent before the
-/// last decrease do not count, because one burst of competing downloads times out together.
+/// last decrease do not count, whether they succeed or time out, because one burst of competing downloads times out together.
 /// Halving ends slow start, and reaching the minimum starts it again.
 struct ContentCongestion {
     state: Mutex<CongestionState>,
@@ -2437,10 +2458,11 @@ struct CongestionState {
     timeouts: u64,
 }
 
-/// The request counts when a request was sent.
+/// The state of the congestion limit when a request was sent.
 #[derive(Clone, Copy, Debug)]
 struct RequestMark {
     start: Instant,
+    limit_in_use: bool,
     successes: u64,
     timeouts: u64,
 }
@@ -2483,19 +2505,27 @@ impl ContentCongestion {
         self.limiting.load(Ordering::Relaxed)
     }
 
-    fn mark(&self) -> RequestMark {
+    fn mark(&self, in_use: usize) -> RequestMark {
         let state = self.state.lock().unwrap();
         RequestMark {
             start: Instant::now(),
+            limit_in_use: in_use >= state.limit as usize,
             successes: state.successes,
             timeouts: state.timeouts,
         }
     }
 
-    fn on_success(&self) {
+    /// `running` is the number of downloads that run now.
+    fn on_success(&self, mark: RequestMark, running: usize) {
         let mut state = self.state.lock().unwrap();
-        state.successes += 1;
-        if !self.is_limiting() {
+        if state.last_decrease.is_some_and(|last| mark.start < last) {
+            return;
+        }
+        // Timeouts at the minimum do not count, so successes do not count there either.
+        if running as f64 > self.min {
+            state.successes += 1;
+        }
+        if !self.is_limiting() || !mark.limit_in_use {
             return;
         }
         let increase = if state.slow_start {
@@ -2562,6 +2592,8 @@ impl StartTimeout {
 struct ContentResponse {
     peer_id: PeerId,
     mark: Option<RequestMark>,
+    /// Whether the peer had recent successes when the request was sent.
+    had_successes: bool,
     elapsed: Duration,
     timeout: Duration,
     timed_out: bool,
@@ -2796,7 +2828,8 @@ impl ContentFetch<'_> {
             .saturating_mul(2)
             .max(self.start_timeout())
             .min(self.max_timeout.max(self.timeout));
-        let mark = self.running.map(|running| running.congestion.mark());
+        let mark = self.running.map(|running| running.mark());
+        let had_successes = self.has_recent_successes(&peer_id);
         let use_get_checkpoint_contents_v2 = self.use_get_checkpoint_contents_v2;
         debug!(
             ?timeout,
@@ -2827,6 +2860,7 @@ impl ContentFetch<'_> {
                 return ContentResponse {
                     peer_id,
                     mark,
+                    had_successes,
                     elapsed,
                     timeout,
                     timed_out: true,
@@ -2851,6 +2885,7 @@ impl ContentFetch<'_> {
             ContentResponse {
                 peer_id,
                 mark,
+                had_successes,
                 elapsed,
                 timeout,
                 timed_out,
@@ -2868,14 +2903,8 @@ impl ContentFetch<'_> {
     /// A timeout of a peer with recent successes suggests that the checkpoint needs more time. A
     /// peer without them may not answer at all, so it raises the next timeout to at most twice the
     /// start timeout, and several such peers in a row do not raise it further.
-    fn record_expired_timeout(&self, peer_id: PeerId, expired: Duration) {
-        let answers = self
-            .peer_heights
-            .read()
-            .unwrap()
-            .get_throughput(&peer_id)
-            .is_some();
-        let expired = if answers {
+    fn record_expired_timeout(&self, peer_id: PeerId, had_successes: bool, expired: Duration) {
+        let expired = if had_successes || self.has_recent_successes(&peer_id) {
             if expired >= self.max_timeout {
                 self.too_slow_for_full_contents
                     .store(true, Ordering::Relaxed);
@@ -2888,6 +2917,29 @@ impl ContentFetch<'_> {
         *largest = expired.max(*largest);
     }
 
+    fn has_recent_successes(&self, peer_id: &PeerId) -> bool {
+        self.peer_heights
+            .read()
+            .unwrap()
+            .get_throughput(peer_id)
+            .is_some()
+    }
+
+    /// Reports a timeout to the congestion limit. A peer that does not answer while other peers do
+    /// says nothing about the node's bandwidth. If no peer has answered recently, the node may be
+    /// downloading too much at once, so the timeout counts.
+    fn report_timeout(&self, peer_id: &PeerId, had_successes: bool, mark: Option<RequestMark>) {
+        if let (Some(running), Some(mark)) = (self.running, mark) {
+            let peer_heights = self.peer_heights.read().unwrap();
+            if had_successes
+                || peer_heights.get_throughput(peer_id).is_some()
+                || !peer_heights.any_recent_successes()
+            {
+                running.on_timeout(mark);
+            }
+        }
+    }
+
     fn page_timeout(&self) -> Duration {
         self.peer_heights
             .read()
@@ -2896,30 +2948,37 @@ impl ContentFetch<'_> {
             .min(MAX_PAGE_TIMEOUT)
     }
 
-    /// Awaits a request of the paginated download, and reports it if it times out.
+    /// Awaits a request of the paginated download to `peer_id`, and reports it if it times out. If
+    /// it succeeds, its time is added to `elapsed`.
     async fn paginated_request<T, E>(
         &self,
+        peer_id: &PeerId,
         timeout: Duration,
+        elapsed: &mut Duration,
         request: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
-        let mark = self.running.map(|running| running.congestion.mark());
+    ) -> Result<(T, Option<RequestMark>), E> {
+        let mark = self.running.map(|running| running.mark());
+        let had_successes = self.has_recent_successes(peer_id);
         let start = Instant::now();
         let result = request.await;
-        if result.is_err() && start.elapsed() >= timeout {
+        if result.is_ok() {
+            *elapsed += start.elapsed();
+        } else if start.elapsed() >= timeout {
             self.metrics
                 .inc_checkpoint_content_request_timeouts(ContentRequestType::Page);
-            if let (Some(running), Some(mark)) = (self.running, mark) {
-                running.on_timeout(mark);
-            }
+            self.report_timeout(peer_id, had_successes, mark);
         }
-        result
+        result.map(|response| (response, mark))
     }
 
     /// While the congestion limit keeps downloads from starting, hedges would send more transfers
-    /// than it allows, and asking only the closest peers would leave other peers idle.
+    /// than it allows, and asking only the closest peers would leave other peers idle. The next
+    /// checkpoint to release is exempt, because every other checkpoint waits for it.
     fn is_limited(&self) -> bool {
-        self.running
-            .is_some_and(|running| running.congestion.is_limiting())
+        self.running.is_some_and(|running| {
+            running.congestion.is_limiting()
+                && !running.is_next_to_release(*self.checkpoint.sequence_number())
+        })
     }
 
     async fn wait_for_room(&self) {
@@ -2939,6 +2998,7 @@ impl ContentFetch<'_> {
         let ContentResponse {
             peer_id,
             mark,
+            had_successes,
             elapsed,
             timeout,
             timed_out,
@@ -2949,10 +3009,8 @@ impl ContentFetch<'_> {
             if timed_out {
                 self.metrics
                     .inc_checkpoint_content_request_timeouts(ContentRequestType::FullContents);
-                self.record_expired_timeout(peer_id, timeout);
-                if let (Some(running), Some(mark)) = (self.running, mark) {
-                    running.on_timeout(mark);
-                }
+                self.record_expired_timeout(peer_id, had_successes, timeout);
+                self.report_timeout(&peer_id, had_successes, mark);
             }
             self.peer_heights.write().unwrap().record_failure(peer_id);
             self.metrics.record_checkpoint_content_peer_request(
@@ -2974,8 +3032,8 @@ impl ContentFetch<'_> {
             return None;
         }
         let size = bcs::serialized_size(&contents).expect("serialization should not fail") as u64;
-        if let Some(running) = self.running {
-            running.on_success();
+        if let (Some(running), Some(mark)) = (self.running, mark) {
+            running.on_success(mark);
             if elapsed > self.timeout {
                 running
                     .start_timeout
@@ -2995,7 +3053,7 @@ impl ContentFetch<'_> {
     }
 
     /// Tries the peers that had the checkpoint when the download started, one at a time.
-    async fn one_peer_at_a_time(&self) -> FullContentsDownload {
+    async fn one_peer_at_a_time(&self, asked: &mut HashSet<PeerId>) -> FullContentsDownload {
         let mut kind = ContentRequestKind::First;
         for peer in self.candidates() {
             if kind == ContentRequestKind::Fallback {
@@ -3005,6 +3063,7 @@ impl ContentFetch<'_> {
                 self.wait_for_room().await;
                 self.metrics.inc_checkpoint_content_fallback_requests();
             }
+            asked.insert(peer.inner().peer_id());
             let response = self.request(peer, kind).await;
             if let Some((contents, _size)) = self.record_response(response) {
                 return FullContentsDownload::Done(contents);
@@ -3016,6 +3075,22 @@ impl ContentFetch<'_> {
         } else {
             FullContentsDownload::Failed
         }
+    }
+
+    /// Tries the peers not in `asked` for full contents after the paginated download failed.
+    async fn remaining_peers(
+        &self,
+        asked: &HashSet<PeerId>,
+    ) -> Option<VersionedFullCheckpointContents> {
+        for peer in self.candidates().excluding(asked) {
+            self.wait_for_room().await;
+            self.metrics.inc_checkpoint_content_fallback_requests();
+            let response = self.request(peer, ContentRequestKind::Fallback).await;
+            if let Some((contents, _size)) = self.record_response(response) {
+                return Some(contents);
+            }
+        }
+        None
     }
 
     /// Sends a hedge request to another peer when the latest request has run for its peer's
@@ -3036,7 +3111,11 @@ impl ContentFetch<'_> {
     /// not a slow-peer probe (see [`SLOW_PEER_PROBE_INTERVAL`]) and a peer that isn't slow has the
     /// checkpoint, or if a peer is expected to finish at least [`CLOSER_PEER_MIN_GAIN`] before the
     /// request in flight (see [`Self::early_hedge`]).
-    async fn hedged(&self, hedge: &ContentHedge) -> FullContentsDownload {
+    async fn hedged(
+        &self,
+        hedge: &ContentHedge,
+        asked: &mut HashSet<PeerId>,
+    ) -> FullContentsDownload {
         let sequence_number = *self.checkpoint.sequence_number();
         let near_frontier = hedge.covers(sequence_number);
         let wait_interval = self
@@ -3045,7 +3124,6 @@ impl ContentFetch<'_> {
             .unwrap()
             .wait_interval_when_no_peer_to_sync_content();
         let download_start = tokio::time::Instant::now();
-        let mut asked = HashSet::new();
         let mut in_flight = FuturesUnordered::new();
         // Each request still in flight, by peer.
         let mut in_flight_requests: HashMap<PeerId, InFlightContentRequest> = HashMap::new();
@@ -3068,7 +3146,7 @@ impl ContentFetch<'_> {
                     }
                     self.wait_for_room().await;
                 }
-                if let Some(peer) = self.candidate(&asked, near_frontier && !self.is_limited()) {
+                if let Some(peer) = self.candidate(asked, near_frontier && !self.is_limited()) {
                     let kind = if asked.is_empty() {
                         ContentRequestKind::First
                     } else {
@@ -3162,7 +3240,7 @@ impl ContentFetch<'_> {
                                 .reset(tokio::time::Instant::now() + CONTENT_CANDIDATE_POLL_INTERVAL);
                             continue;
                         }
-                        let Some(peer) = self.candidate(&asked, near_frontier) else {
+                        let Some(peer) = self.candidate(asked, near_frontier) else {
                             if !no_hedge_candidate_reported {
                                 no_hedge_candidate_reported = true;
                                 self.metrics
@@ -3190,7 +3268,7 @@ impl ContentFetch<'_> {
                             .iter()
                             .next()
                             .and_then(|(&in_flight_peer_id, in_flight_request)| {
-                                self.early_hedge(&peers, &asked, in_flight_peer_id, in_flight_request)
+                                self.early_hedge(&peers, asked, in_flight_peer_id, in_flight_request)
                             })
                         else {
                             continue;
@@ -3317,16 +3395,22 @@ where
     }
 
     let start = Instant::now();
+    let insert = |contents| {
+        store
+            .insert_checkpoint_contents(
+                checkpoint,
+                VerifiedCheckpointContents::new_unchecked(contents),
+            )
+            .expect("store operation should not fail");
+    };
+    let mut asked = HashSet::new();
     let outcome = match hedge {
-        None => fetch.one_peer_at_a_time().await,
-        Some(hedge) => fetch.hedged(hedge).await,
+        None => fetch.one_peer_at_a_time(&mut asked).await,
+        Some(hedge) => fetch.hedged(hedge, &mut asked).await,
     };
     let downloaded = match outcome {
         FullContentsDownload::Done(contents) => {
-            let verified_contents = VerifiedCheckpointContents::new_unchecked(contents);
-            store
-                .insert_checkpoint_contents(checkpoint, verified_contents)
-                .expect("store operation should not fail");
+            insert(contents);
             true
         }
         FullContentsDownload::NoPeers => {
@@ -3336,15 +3420,26 @@ where
         FullContentsDownload::Failed => {
             // The paginated download works for checkpoints of any size.
             debug!("full checkpoint contents download failed, falling back to paginated download");
-            let downloaded = get_paginated_checkpoint_contents(&fetch, &store).await;
-            if !downloaded {
-                debug!("paginated checkpoint contents download failed");
-            } else if fetch.too_slow_for_full_contents.load(Ordering::Relaxed)
-                && let Some(running) = fetch.running
-            {
-                running.start_timeout.record(fetch.max_timeout);
+            let too_slow = fetch.too_slow_for_full_contents.load(Ordering::Relaxed);
+            match get_paginated_checkpoint_contents(&fetch, &store).await {
+                Some(elapsed) => {
+                    if too_slow && let Some(running) = fetch.running {
+                        running.start_timeout.record(elapsed.min(fetch.max_timeout));
+                    }
+                    true
+                }
+                None => {
+                    debug!("paginated checkpoint contents download failed");
+                    // A peer that timed out after `max_timeout` kept the other peers from being
+                    // asked.
+                    if too_slow && let Some(contents) = fetch.remaining_peers(&asked).await {
+                        insert(contents);
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
-            downloaded
         }
     };
     if downloaded {
@@ -3358,28 +3453,31 @@ where
 /// Downloads the checkpoint's contents in pages, from the peers that have it one at a time,
 /// and inserts each page into `store` as it arrives. Unlike full contents, this works for a
 /// checkpoint of any size, and never holds all of its transactions in memory. A peer that
-/// fails is replaced by the next one, which resumes where the failed peer stopped.
+/// fails is replaced by the next one, which resumes where the failed peer stopped. Returns the
+/// time that the successful requests took if the download finished.
 async fn get_paginated_checkpoint_contents<S: WriteStore>(
     fetch: &ContentFetch<'_>,
     store: &S,
-) -> bool {
+) -> Option<Duration> {
     let peer_heights = fetch.peer_heights;
     let mut progress = PaginatedProgress {
         contents: None,
         next: 0,
         max_items: u64::MAX,
         last_page_len: None,
+        elapsed: Duration::ZERO,
     };
     for peer in fetch.candidates() {
         let peer_id = peer.inner().peer_id();
-        let start = Instant::now();
+        let elapsed_before = progress.elapsed;
         match get_paginated_checkpoint_contents_from_peer(peer, store, fetch, &mut progress).await {
             Ok(size) => {
-                peer_heights
-                    .write()
-                    .unwrap()
-                    .record_success(peer_id, size, start.elapsed());
-                return true;
+                peer_heights.write().unwrap().record_success(
+                    peer_id,
+                    size,
+                    progress.elapsed - elapsed_before,
+                );
+                return Some(progress.elapsed);
             }
             Err(e) => {
                 debug!("paginated contents download from {peer_id} failed: {e:?}");
@@ -3387,7 +3485,7 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
             }
         }
     }
-    false
+    None
 }
 
 /// Downloads the rest of the checkpoint's contents from one peer in pages, starting from
@@ -3403,18 +3501,22 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
     // Pages are bounded in bytes, not transactions, so the adaptive timeout for full
     // contents does not apply.
     let page_timeout = fetch.page_timeout();
+    let peer_id = peer.inner().peer_id();
     let mut size = 0;
     if progress.contents.is_none() {
         fetch.wait_for_room().await;
         let contents = fetch
             .paginated_request(
+                &peer_id,
                 page_timeout,
+                &mut progress.elapsed,
                 peer.get_checkpoint_contents_digests(
                     Request::new(sequence_number).with_timeout(page_timeout),
                 ),
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .0
             .into_inner()
             .ok_or_else(|| anyhow::anyhow!("peer does not have the checkpoint contents"))?;
         anyhow::ensure!(
@@ -3442,14 +3544,19 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
         fetch.wait_for_room().await;
         let response = fetch
             .paginated_request(
+                &peer_id,
                 page_timeout,
+                &mut progress.elapsed,
                 peer.get_checkpoint_transactions(Request::new(request).with_timeout(page_timeout)),
             )
             .await;
-        let page = match response {
-            Ok(response) => response
-                .into_inner()
-                .ok_or_else(|| anyhow::anyhow!("peer does not have the checkpoint transactions"))?,
+        let (page, mark) = match response {
+            Ok((response, mark)) => (
+                response.into_inner().ok_or_else(|| {
+                    anyhow::anyhow!("peer does not have the checkpoint transactions")
+                })?,
+                mark,
+            ),
             Err(e) => {
                 // A page can fail because it is too large to arrive in time, so ask the next
                 // peer for a smaller one. Pages never grow, so the download does not return to a
@@ -3483,8 +3590,8 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
         store
             .insert_transactions_and_effects(&verified)
             .expect("store operation should not fail");
-        if let Some(running) = fetch.running {
-            running.on_success();
+        if let (Some(running), Some(mark)) = (fetch.running, mark) {
+            running.on_success(mark);
         }
         progress.next += verified.len() as u64;
         progress.last_page_len = Some(verified.len() as u64);
@@ -3512,6 +3619,8 @@ struct PaginatedProgress {
     max_items: u64,
     /// Length of the last page received.
     last_page_len: Option<u64>,
+    /// Total time of the requests that succeeded.
+    elapsed: Duration,
 }
 
 async fn update_checkpoint_watermark_metrics<S>(
