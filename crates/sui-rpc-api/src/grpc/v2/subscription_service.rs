@@ -565,6 +565,11 @@ fn transaction_objects<'a>(
     .filter_map(move |key| checkpoint_objects.get(&key))
 }
 
+/// Render one `ExecutedTransaction` message from live checkpoint or
+/// locally-executed transaction data. The nested-transaction `merge_from` does
+/// not set `checkpoint` / `timestamp` / `transaction_index` (the
+/// checkpoint-level merge does), so set them here along with `balance_changes`
+/// (which needs the accompanying `ObjectSet`).
 fn render_executed_transaction_message(
     service: &RpcService,
     tx: &sui_types::full_checkpoint_content::ExecutedTransaction,
@@ -920,16 +925,13 @@ mod tests {
         let (service, channels) = validator_rpc_service();
         // Start checkpoint 6 before subscribing so the stream enters at checkpoint 7.
         channels
+            .next_untouched_checkpoint
+            .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
+        channels
             .executed_tx_sender
             .send(dummy_locally_executed_tx(0, 6, 1))
             .await
             .unwrap();
-        // Let the dispatcher observe seq 0 before subscribing.
-        tokio::task::yield_now().await;
-        // Ensure next_untouched_checkpoint is already >= 7 regardless of task scheduling.
-        channels
-            .next_untouched_checkpoint
-            .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
 
         let mut request = SubscribeTransactionsRequest::default();
         request.read_mask = Some(FieldMask::from_paths([
@@ -951,6 +953,16 @@ mod tests {
         let d2 = tx2.transaction.effects.transaction_digest().base58_encode();
         channels.executed_tx_sender.send(tx1).await.unwrap();
         channels.executed_tx_sender.send(tx2).await.unwrap();
+
+        // Drive the stream while checkpoint 6 has not yet arrived so tx1 and tx2
+        // are guaranteed to be buffered in `pending_before_start` (nothing
+        // yields before checkpoint 6 establishes the entry watermark).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream.next())
+                .await
+                .is_err(),
+            "transactions ahead of the start checkpoint must wait behind its start tick"
+        );
 
         // Checkpoint 6 finishes building, releasing the initial tick and draining tx1 then tx2.
         channels

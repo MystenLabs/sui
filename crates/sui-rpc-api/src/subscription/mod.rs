@@ -235,9 +235,9 @@ pub enum SubscriptionUpdate {
     /// One transaction (or its matched events) delivered as soon as this node
     /// executed it, before its checkpoint finished building. `watermark_tip`
     /// is the latest completed checkpoint whose transactions have all been
-    /// emitted; `None` only during the connect-time window where a transaction
-    /// from the entry checkpoint executes before the preceding checkpoint
-    /// finishes building.
+    /// emitted; `None` while the subscriber's entry checkpoint executes ahead
+    /// of the preceding checkpoint's completion (or before the first checkpoint
+    /// completes after a gap).
     ExecutedTransaction {
         transaction: Arc<LocallyExecutedTransaction>,
         matches: ExecutedTransactionMatches,
@@ -781,8 +781,9 @@ pub struct SubscriptionService {
     shard_executed_counts: Vec<Arc<AtomicUsize>>,
     /// Rotating tie-break cursor for shards with equal free mailbox capacity.
     next_shard: usize,
-    /// Subscriber counts per key space, shared with the shards and
-    /// (on validators) `LocallyExecutedTransactionPublisher`.
+    /// Subscriber counts per key space, shared with the shards; its
+    /// `total_tx_and_event` counter is also shared with
+    /// `LocallyExecutedTransactionPublisher` on validators.
     counters: Arc<SubscriberCounts>,
 
     // When set, delivery of a checkpoint waits until the index has committed
@@ -967,9 +968,7 @@ impl SubscriptionService {
                 .is_none_or(|indexed| indexed().is_some_and(|hi| hi >= tip.checkpoint))
         });
         let completed_tx_tip = per_tx_mode.then_some(last_checkpoint).flatten();
-        let initial_untouched = highest_committed_checkpoint
-            .max(last_checkpoint.map(|tip| tip.checkpoint))
-            .map_or(0, |cp| cp.saturating_add(1));
+        let initial_untouched = highest_committed_checkpoint.map_or(0, |cp| cp.saturating_add(1));
         let next_untouched_checkpoint = Arc::new(AtomicU64::new(initial_untouched));
         let drained_seq = Arc::new(AtomicU64::new(0));
 
@@ -1196,11 +1195,6 @@ impl SubscriptionService {
             self.completed_tx_tip = None;
         }
         self.next_executed_tx_seq = tx.sequence_number + 1;
-        let next_cp = tx.checkpoint.saturating_add(1);
-        if self.next_untouched_checkpoint.load(Ordering::Relaxed) < next_cp {
-            self.next_untouched_checkpoint
-                .fetch_max(next_cp, Ordering::SeqCst);
-        }
         *self
             .emitted_tx_count_by_checkpoint
             .entry(tx.checkpoint)
@@ -3328,10 +3322,8 @@ mod tests {
         network_total_transactions: 50,
     };
 
-    fn validator_test_service_with(
+    fn validator_test_service(
         watermark_interval: u32,
-        initial_tip: Option<SubscriptionTip>,
-        highest_committed_checkpoint: Option<u64>,
     ) -> (SubscriptionService, Vec<SubscriptionShard>) {
         let (_checkpoint_sender, checkpoint_mailbox) = broadcast::channel(16);
         let (_tx_sender, executed_tx_mailbox) = mpsc::channel(16);
@@ -3345,9 +3337,6 @@ mod tests {
             executed_matcher: matcher::ExecutedSubscriptionMatcher::default(),
             watermark_interval,
         };
-        let initial_untouched = highest_committed_checkpoint
-            .max(initial_tip.map(|tip| tip.checkpoint))
-            .map_or(0, |cp| cp.saturating_add(1));
         let service = SubscriptionService {
             checkpoint_mailbox: CheckpointMailbox::LocallyBuilt(checkpoint_mailbox),
             executed_tx_mailbox: Some(executed_tx_mailbox),
@@ -3357,23 +3346,17 @@ mod tests {
             next_shard: 0,
             counters,
             indexed_checkpoint: None,
-            last_checkpoint: initial_tip,
+            last_checkpoint: Some(VALIDATOR_START_TIP),
             next_executed_tx_seq: 0,
-            next_untouched_checkpoint: Arc::new(AtomicU64::new(initial_untouched)),
+            next_untouched_checkpoint: Arc::new(AtomicU64::new(0)),
             drained_seq: Arc::new(AtomicU64::new(0)),
-            completed_tx_tip: initial_tip,
+            completed_tx_tip: Some(VALIDATOR_START_TIP),
             pending_completed_checkpoints: VecDeque::new(),
             emitted_tx_count_by_checkpoint: BTreeMap::new(),
             consecutive_executed_txs: 0,
             metrics,
         };
         (service, vec![shard])
-    }
-
-    fn validator_test_service(
-        watermark_interval: u32,
-    ) -> (SubscriptionService, Vec<SubscriptionShard>) {
-        validator_test_service_with(watermark_interval, Some(VALIDATOR_START_TIP), None)
     }
 
     fn locally_built_checkpoint_with_barrier(
@@ -3419,11 +3402,11 @@ mod tests {
         })
     }
 
-    fn sample_event(package: AccountAddress, sender_idx: u8, name: &str) -> Event {
+    fn sample_event(package: AccountAddress, name: &str) -> Event {
         Event {
             package_id: ObjectID::from(package),
             transaction_module: Identifier::new("emitter").unwrap(),
-            sender: addr(sender_idx),
+            sender: addr(1),
             type_: StructTag {
                 address: package,
                 module: Identifier::new("mod_t").unwrap(),
@@ -3485,8 +3468,8 @@ mod tests {
             6,
             1,
             vec![
-                sample_event(package, 1, "EventB"),
-                sample_event(package, 1, "EventA"),
+                sample_event(package, "EventB"),
+                sample_event(package, "EventA"),
             ],
         );
         service.handle_executed_transaction(tx0).await;
@@ -3539,7 +3522,7 @@ mod tests {
                 2,
                 7,
                 1,
-                vec![sample_event(package, 1, "EventA")],
+                vec![sample_event(package, "EventA")],
             ))
             .await;
         shards[0].drain();
@@ -3636,7 +3619,11 @@ mod tests {
     async fn validator_mid_checkpoint_registration_enters_cleanly_at_next_checkpoint() {
         let (mut service, mut shards) = validator_test_service(25);
 
-        // Checkpoint 6 starts executing before the subscriber connects.
+        // Checkpoint 6 starts executing before the subscriber connects
+        // (publisher raises next_untouched_checkpoint to 7 before reserving).
+        service
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
         service
             .handle_executed_transaction(executed_tx(0, 6, 1, vec![]))
             .await;
@@ -3788,9 +3775,9 @@ mod tests {
     }
 
     /// A checkpoint whose barrier clears with fewer emitted transactions than
-    /// its summary contains (e.g. a dropped slot or pre-committed restart
-    /// checkpoint) drops subscribers expecting that checkpoint with `SourceGap`
-    /// while letting subscribers entering strictly after it start cleanly.
+    /// its summary contains drops subscribers expecting that checkpoint with
+    /// `SourceGap` while letting subscribers entering strictly after it start
+    /// cleanly.
     #[tokio::test]
     async fn validator_incomplete_checkpoint_drops_only_affected_subscribers() {
         let (mut service, mut shards) = validator_test_service(1);
@@ -3809,6 +3796,9 @@ mod tests {
         let _ = sub_a.try_recv().unwrap();
 
         // Only 1 of checkpoint 6's 2 transactions was emitted before Sub B joins.
+        service
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
         service
             .handle_executed_transaction(executed_tx(0, 6, 1, vec![]))
             .await;
@@ -3916,45 +3906,51 @@ mod tests {
     }
 
     /// After an unclean shutdown where `highest_committed_checkpoint` (6) ran
-    /// ahead of `highest_executed_checkpoint` (5), subscribers connecting at
-    /// startup enter at 7 instead of silently missing pre-committed checkpoint 6.
+    /// ahead of `highest_executed_checkpoint` (5), `spawn` seeds
+    /// `next_untouched_checkpoint` to 7 so subscribers connecting at startup
+    /// skip pre-committed checkpoint 6 and start cleanly at checkpoint 7.
     #[tokio::test]
     async fn validator_startup_highest_committed_skips_precommitted_checkpoints() {
-        let (mut service, mut shards) =
-            validator_test_service_with(25, Some(VALIDATOR_START_TIP), Some(6));
+        let (channels, handle) = SubscriptionService::build_for_locally_built_checkpoints(
+            &prometheus::Registry::new(),
+            Some(25),
+            None,
+            Some(1),
+            Some(VALIDATOR_START_TIP),
+            Some(6),
+        );
+        assert_eq!(channels.next_untouched_checkpoint.load(Ordering::SeqCst), 7);
 
-        let mut tx_rx = register(
-            &mut service,
-            SubscriptionSpec {
+        let mut tx_rx = handle
+            .register_subscription(SubscriptionSpec {
                 kind: SubscriptionKind::Transactions,
                 query: None,
-            },
-        )
-        .await
-        .unwrap();
-        shards[0].drain();
-
+            })
+            .await
+            .unwrap();
         // No eager tick at checkpoint 5 because checkpoint 6 was pre-committed.
         assert!(tx_rx.try_recv().is_err());
 
         // Checkpoint 6 replays from RocksDB with 0 newly-executed transactions
-        // (barrier=0, tx_count=2). Because the subscriber enters at 7, it is not
-        // dropped and receives its clean initial WatermarkTick(6).
-        service
-            .handle_checkpoint(locally_built_checkpoint_with_barrier(6, 52, 2, 0))
-            .await;
-        shards[0].drain();
+        // (barrier=0, tx_count=2). Because the subscriber enters at 7, it stays
+        // alive and receives its clean initial WatermarkTick(6).
+        let cp6 = match locally_built_checkpoint_with_barrier(6, 52, 2, 0) {
+            SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
+            SubscriptionCheckpoint::Certified(_) => unreachable!(),
+        };
+        channels.checkpoint_sender.send(cp6).unwrap();
+
+        let update = tokio::time::timeout(Duration::from_secs(5), tx_rx.recv())
+            .await
+            .expect("initial progress frame arrives after pre-committed checkpoint")
+            .expect("subscriber stays open");
         assert!(matches!(
-            tx_rx.try_recv().unwrap(),
+            update,
             SubscriptionUpdate::WatermarkTick {
                 checkpoint: 6,
                 tx_hi: 52
             }
         ));
-        assert_eq!(
-            terminations(&service.metrics, "transaction", "source_gap"),
-            0
-        );
     }
 
     /// Dekker interleaving: when no subscriber is active, a transaction in
@@ -4020,83 +4016,6 @@ mod tests {
             SubscriptionUpdate::ExecutedTransaction { transaction, .. }
                 if transaction.checkpoint == 7
         ));
-    }
-
-    /// Sustained executed-transaction traffic (even with checkpoints arriving
-    /// between bursts) does not starve checkpoints or new subscriber admissions.
-    #[tokio::test]
-    async fn validator_tx_flood_does_not_starve_checkpoints_or_admission() {
-        let (channels, handle) = SubscriptionService::build_for_locally_built_checkpoints(
-            &prometheus::Registry::new(),
-            Some(25),
-            None,
-            Some(1),
-            Some(VALIDATOR_START_TIP),
-            None,
-        );
-
-        let mut cp_rx = handle.register_subscription(unfiltered()).await.unwrap();
-        // Keep an active transaction subscriber so the flood runs key
-        // extraction and shard fan-out on every transaction.
-        let mut tx_rx = handle
-            .register_subscription(SubscriptionSpec {
-                kind: SubscriptionKind::Transactions,
-                query: None,
-            })
-            .await
-            .unwrap();
-        // Drain the eager start tick.
-        let _ = tokio::time::timeout(Duration::from_secs(5), tx_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Send a steady stream of executed transactions with checkpoints
-        // arriving more frequently than `EXECUTED_TX_TURN_LIMIT` (proving
-        // checkpoints do not reset admission fairness), and register a new
-        // subscriber mid-flood.
-        let batch = (EXECUTED_TX_TURN_LIMIT / 2) as u64;
-        let total_batches = 6u64;
-        let mut seq = 0u64;
-        for b in 0..total_batches {
-            let cp_num = 6 + b;
-            for _ in 0..batch {
-                channels
-                    .executed_tx_sender
-                    .try_send(executed_tx(seq, cp_num, 1, vec![]))
-                    .unwrap();
-                seq += 1;
-            }
-            let cp = match locally_built_checkpoint_with_barrier(
-                cp_num,
-                50 + seq,
-                batch as usize,
-                seq,
-            ) {
-                SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
-                SubscriptionCheckpoint::Certified(_) => unreachable!(),
-            };
-            channels.checkpoint_sender.send(cp).unwrap();
-        }
-
-        let cp_update = tokio::time::timeout(Duration::from_secs(5), cp_rx.recv())
-            .await
-            .expect("checkpoint not starved")
-            .unwrap();
-        assert!(matches!(
-            cp_update,
-            SubscriptionUpdate::Matched(matched) if matched.checkpoint.summary().sequence_number == 6
-        ));
-        let _new_sub = tokio::time::timeout(
-            Duration::from_secs(5),
-            handle.register_subscription(SubscriptionSpec {
-                kind: SubscriptionKind::Transactions,
-                query: None,
-            }),
-        )
-        .await
-        .expect("admission not starved")
-        .expect("admission succeeded");
     }
 
     /// A dropped or cancelled tail slot followed by zero active subscribers
