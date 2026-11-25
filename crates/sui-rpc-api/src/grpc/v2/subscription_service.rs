@@ -858,6 +858,7 @@ mod tests {
     fn validator_rpc_service() -> (
         RpcService,
         crate::subscription::ValidatorSubscriptionChannels,
+        prometheus::Registry,
     ) {
         let registry = prometheus::Registry::new();
         let (channels, handle) =
@@ -874,7 +875,7 @@ mod tests {
             );
         let mut service = crate::stub_store::StubStore::new().into_service();
         service.with_subscription_service(handle);
-        (service, channels)
+        (service, channels, registry)
     }
 
     fn dummy_locally_executed_tx(
@@ -922,7 +923,7 @@ mod tests {
         use sui_rpc::field::FieldMask;
         use sui_rpc::field::FieldMaskUtil;
 
-        let (service, channels) = validator_rpc_service();
+        let (service, channels, _registry) = validator_rpc_service();
         // Start checkpoint 6 before subscribing so the stream enters at checkpoint 7.
         channels
             .next_untouched_checkpoint
@@ -993,7 +994,7 @@ mod tests {
     async fn executed_tx_pending_before_start_closes_stream_when_cap_exceeded() {
         use futures::StreamExt as _;
 
-        let (service, channels) = validator_rpc_service();
+        let (service, channels, registry) = validator_rpc_service();
         channels
             .next_untouched_checkpoint
             .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
@@ -1033,5 +1034,27 @@ mod tests {
             .expect("stream closes promptly once pre-start cap is reached");
         assert!(result.is_none());
         producer.await.unwrap();
+
+        // Prove closure came from the pre-start buffer cap, not a full
+        // subscriber channel (`slow_consumer` termination).
+        let slow_consumer = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "subscription_terminations_total")
+            .into_iter()
+            .flat_map(|mut family| family.take_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|l| l.name() == "type" && l.value() == "transaction")
+                    && metric
+                        .get_label()
+                        .iter()
+                        .any(|l| l.name() == "reason" && l.value() == "slow_consumer")
+            })
+            .map(|metric| metric.get_counter().value() as u64)
+            .sum::<u64>();
+        assert_eq!(slow_consumer, 0);
     }
 }

@@ -216,11 +216,15 @@ pub struct LocallyExecutedTransactionPublisher {
     /// this before loading `active_subscribers`, while admission increments
     /// `active_subscribers` before loading this value into `min_checkpoint`.
     next_untouched_checkpoint: Arc<AtomicU64>,
-    /// Highest `CommitQueue::head_seq` drained out of the queue (pushed to
-    /// `sender`, dropped on `Full`/`Closed`, or `Cancelled`), stored with
-    /// `Release` after `try_send` so `SubscriptionService` can tell a dropped
-    /// tail apart from an in-flight slot once the channel is empty.
+    /// Next sequence number (`CommitQueue::head_seq`) past all slots drained
+    /// out of the queue (pushed to `sender`, dropped on `Full`/`Closed`, or
+    /// `Cancelled`), stored with `Release` after `try_send` so
+    /// `SubscriptionService` can tell a dropped tail apart from an in-flight
+    /// slot once the channel is empty.
     drained_seq: Arc<AtomicU64>,
+    /// Total transactions dropped due to a full channel, used to rate-limit
+    /// drop warnings outside `self.state.lock()`.
+    dropped_full_count: AtomicU64,
 }
 
 struct CommitQueue {
@@ -256,6 +260,7 @@ impl LocallyExecutedTransactionPublisher {
             active_subscribers,
             next_untouched_checkpoint,
             drained_seq,
+            dropped_full_count: AtomicU64::new(0),
         })
     }
 
@@ -298,31 +303,50 @@ impl LocallyExecutedTransactionPublisher {
     }
 
     fn complete_slot(&self, sequence_number: u64, state: CommitSlotState) {
-        let mut queue = self.state.lock();
-        let offset = (sequence_number - queue.head_seq) as usize;
-        queue.slots[offset] = state;
-        let mut advanced = false;
-        while let Some(front) = queue.slots.front() {
-            if matches!(front, CommitSlotState::Pending) {
-                break;
-            }
-            let slot = queue.slots.pop_front().unwrap();
-            queue.head_seq += 1;
-            advanced = true;
-            if let CommitSlotState::Ready(tx) = slot {
-                match self.sender.try_send(tx) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(tx)) => warn!(
-                        sequence_number = tx.sequence_number,
-                        checkpoint = tx.checkpoint,
-                        "locally executed transaction publisher is backed up; dropping transaction"
-                    ),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+        let mut dropped_full = 0u64;
+        let mut first_dropped = None;
+        {
+            let mut queue = self.state.lock();
+            let offset = (sequence_number - queue.head_seq) as usize;
+            queue.slots[offset] = state;
+            let mut advanced = false;
+            while let Some(front) = queue.slots.front() {
+                if matches!(front, CommitSlotState::Pending) {
+                    break;
+                }
+                let slot = queue.slots.pop_front().unwrap();
+                queue.head_seq += 1;
+                advanced = true;
+                if let CommitSlotState::Ready(tx) = slot {
+                    match self.sender.try_send(tx) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(tx)) => {
+                            first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
+                            dropped_full += 1;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
                 }
             }
+            if advanced {
+                self.drained_seq.store(queue.head_seq, Ordering::Release);
+            }
         }
-        if advanced {
-            self.drained_seq.store(queue.head_seq, Ordering::Release);
+        if let Some((sequence_number, checkpoint)) = first_dropped {
+            const DROP_LOG_INTERVAL: u64 = 1024;
+            let prev = self
+                .dropped_full_count
+                .fetch_add(dropped_full, Ordering::Relaxed);
+            let total = prev + dropped_full;
+            if prev == 0 || prev / DROP_LOG_INTERVAL != (total - 1) / DROP_LOG_INTERVAL {
+                warn!(
+                    sequence_number,
+                    checkpoint,
+                    dropped_batch = dropped_full,
+                    total_dropped = total,
+                    "locally executed transaction publisher is backed up; dropping transactions"
+                );
+            }
         }
     }
 }

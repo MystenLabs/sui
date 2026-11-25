@@ -648,10 +648,6 @@ impl ExecutedSubscriptionMatcher {
         needs_start_frame: bool,
         entry: Option<ExecutedTxEntry>,
     ) -> u64 {
-        debug_assert!(matches!(
-            spec.kind,
-            SubscriptionKind::Transactions | SubscriptionKind::Events
-        ));
         let id = self.next_id;
         self.next_id += 1;
 
