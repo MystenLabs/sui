@@ -1113,14 +1113,6 @@ impl SubscriptionService {
                     self.consecutive_executed_txs += 1;
                     self.handle_executed_transaction(tx).await;
                 }
-                SubscriptionServiceEvent::ExecutedTransaction(None) => {
-                    self.consecutive_executed_txs = 0;
-                    self.executed_tx_mailbox = None;
-                    self.clear_tx_and_event_subscribers(
-                        SubscriptionTerminationReason::ServiceShutdown,
-                    )
-                    .await;
-                }
                 SubscriptionServiceEvent::Checkpoint(Ok(checkpoint)) => {
                     self.handle_checkpoint(checkpoint).await;
                 }
@@ -1129,9 +1121,10 @@ impl SubscriptionService {
                 ))) => {
                     self.handle_lag(skipped).await;
                 }
-                // Once the publisher drops the sender this yields `Closed`
-                // and we can terminate the event loop.
-                SubscriptionServiceEvent::Checkpoint(Err(broadcast::error::RecvError::Closed)) => {
+                // Once either publisher drops its sender, terminate the event
+                // loop and shut down all subscribers cleanly.
+                SubscriptionServiceEvent::ExecutedTransaction(None)
+                | SubscriptionServiceEvent::Checkpoint(Err(broadcast::error::RecvError::Closed)) => {
                     break;
                 }
                 SubscriptionServiceEvent::AdmissionRequest(request) => {
@@ -1264,17 +1257,7 @@ impl SubscriptionService {
                             progressed = true;
                             break;
                         }
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            self.executed_tx_mailbox = None;
-                            self.clear_tx_and_event_subscribers(
-                                SubscriptionTerminationReason::ServiceShutdown,
-                            )
-                            .await;
-                            self.pending_completed_checkpoints.clear();
-                            self.emitted_tx_count_by_checkpoint.clear();
-                            self.completed_tx_tip = None;
-                            return;
-                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
                     }
                 }
                 if !progressed {
@@ -1831,23 +1814,14 @@ mod tests {
     /// One checkpoint where tx 0 carries no events and tx 1 carries two.
     fn checkpoint_with_events(seq: u64) -> Arc<Checkpoint> {
         let package = AccountAddress::random();
-        let event = |name: &str| Event {
-            package_id: ObjectID::from(package),
-            transaction_module: Identifier::new("emitter").unwrap(),
-            sender: addr(1),
-            type_: StructTag {
-                address: package,
-                module: Identifier::new("mod_t").unwrap(),
-                name: Identifier::new(name).unwrap(),
-                type_params: vec![],
-            },
-            contents: vec![],
-        };
         let mut builder = TestCheckpointBuilder::new(seq);
         builder = builder.start_transaction(0).finish_transaction();
         builder = builder
             .start_transaction(1)
-            .with_events(vec![event("EventA"), event("EventB")])
+            .with_events(vec![
+                sample_event(package, "EventA"),
+                sample_event(package, "EventB"),
+            ])
             .finish_transaction();
         Arc::new(builder.build_checkpoint())
     }
@@ -3293,8 +3267,7 @@ mod tests {
 
     #[tokio::test]
     async fn locally_built_gap_reestablishes_eager_start_frame() {
-        let (mut service, _shards) = test_service(1);
-        service.handle_checkpoint(locally_built_checkpoint(5)).await;
+        let (mut service, _shards) = validator_test_service(1);
         let cp9 = locally_built_checkpoint(9);
         let cp9_tx_hi = cp9.summary().network_total_transactions;
         service.handle_checkpoint(cp9).await;
@@ -3302,8 +3275,8 @@ mod tests {
         let mut receiver = register(
             &mut service,
             SubscriptionSpec {
-                kind: SubscriptionKind::Transactions,
-                query: None,
+                kind: SubscriptionKind::Checkpoints,
+                query: Some(sender_query(addr(0), false)),
             },
         )
         .await
