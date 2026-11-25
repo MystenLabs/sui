@@ -21,9 +21,10 @@
 //! end: when the subscription actor drops a subscriber (lag or backpressure),
 //! the stream simply closes and the client reconnects, backfilling via List.
 
-use std::time::Instant;
-
 use mysten_common::ZipDebugEqIteratorExt;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Instant;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
 use sui_rpc::field::FieldMaskTree;
@@ -44,6 +45,7 @@ use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionService;
 use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::effects::TransactionEffectsAPI;
+use sui_types::full_checkpoint_content::LocallyExecutedTransaction;
 use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
 
@@ -62,6 +64,7 @@ use crate::ledger_history::watermark::merge_covered_checkpoint_bound;
 use crate::metrics::SubscriptionFrameKind;
 use crate::metrics::SubscriptionStreamMetrics;
 use crate::read_mask_defaults;
+use crate::subscription::ExecutedTransactionMatches;
 use crate::subscription::SubscriptionCheckpoint;
 use crate::subscription::SubscriptionKind;
 use crate::subscription::SubscriptionSpec;
@@ -107,6 +110,9 @@ impl SubscriptionService for RpcService {
                         response.cursor = Some(cp);
                         SubscriptionFrameKind::Watermark
                     }
+                    SubscriptionUpdate::ExecutedTransaction { .. } => {
+                        unreachable!("checkpoint subscriptions only receive checkpoint updates")
+                    }
                 };
                 stream_metrics.observe_frame(&response, frame_kind);
                 let yielded_at = Instant::now();
@@ -142,6 +148,8 @@ impl SubscriptionService for RpcService {
         let response = Box::pin(async_stream::stream! {
             let mut boundary: Option<u64> = None;
             let mut entry_checkpoint = None;
+            let mut pending_before_start: VecDeque<Arc<LocallyExecutedTransaction>> =
+                VecDeque::new();
             while let Some(update) = receiver.recv().await {
                 match update {
                     SubscriptionUpdate::Matched(matched) => {
@@ -187,6 +195,41 @@ impl SubscriptionService for RpcService {
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
                         }
                     }
+                    SubscriptionUpdate::ExecutedTransaction {
+                        transaction,
+                        watermark_tip,
+                        ..
+                    } => {
+                        let Some(tip) = watermark_tip else {
+                            pending_before_start.push_back(transaction);
+                            continue;
+                        };
+                        record_watermark_tick_coverage(
+                            &mut boundary,
+                            &mut entry_checkpoint,
+                            tip.checkpoint,
+                            &options,
+                        );
+                        let mut response = SubscribeTransactionsResponse::default();
+                        response.transaction = Some(render_executed_transaction_message(
+                            &service,
+                            &transaction.transaction,
+                            &transaction.object_set,
+                            Some(transaction.checkpoint),
+                            None,
+                            None,
+                            &read_mask,
+                        ));
+                        response.watermark = Some(transaction_tick_watermark(
+                            tip.checkpoint,
+                            tip.network_total_transactions,
+                            boundary,
+                        ));
+                        stream_metrics.observe_frame(&response, SubscriptionFrameKind::Payload);
+                        let yielded_at = Instant::now();
+                        yield Ok(response);
+                        stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                    }
                     SubscriptionUpdate::WatermarkTick { checkpoint: cp, tx_hi } => {
                         record_watermark_tick_coverage(
                             &mut boundary,
@@ -203,6 +246,26 @@ impl SubscriptionService for RpcService {
                         let yielded_at = Instant::now();
                         yield Ok(response);
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
+
+                        while let Some(transaction) = pending_before_start.pop_front() {
+                            let mut response = SubscribeTransactionsResponse::default();
+                            response.transaction = Some(render_executed_transaction_message(
+                                &service,
+                                &transaction.transaction,
+                                &transaction.object_set,
+                                Some(transaction.checkpoint),
+                                None,
+                                None,
+                                &read_mask,
+                            ));
+                            response.watermark =
+                                Some(transaction_tick_watermark(cp, tx_hi, boundary));
+                            stream_metrics
+                                .observe_frame(&response, SubscriptionFrameKind::Payload);
+                            let yielded_at = Instant::now();
+                            yield Ok(response);
+                            stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                        }
                     }
                 }
             }
@@ -235,6 +298,10 @@ impl SubscriptionService for RpcService {
         let response = Box::pin(async_stream::stream! {
             let mut boundary: Option<u64> = None;
             let mut entry_checkpoint = None;
+            let mut pending_before_start: VecDeque<(
+                Arc<LocallyExecutedTransaction>,
+                ExecutedTransactionMatches,
+            )> = VecDeque::new();
             while let Some(update) = receiver.recv().await {
                 match update {
                     SubscriptionUpdate::Matched(matched) => {
@@ -254,30 +321,15 @@ impl SubscriptionService for RpcService {
                                 entry_checkpoint,
                                 &options,
                             );
-                            let event = &tx
-                                .events
-                                .as_ref()
-                                .expect("matched event implies events")
-                                .data[ev as usize];
-                            let render_context = RenderContext::new(
-                                &service.reader,
-                                Some(checkpoint.object_set()),
+                            let proto_event = render_event_message(
+                                &service,
+                                tx,
+                                checkpoint.object_set(),
+                                cp,
+                                Some(tx_idx as u64),
+                                ev,
+                                &read_mask,
                             );
-                            let mut proto_event =
-                                service.render_event_to_proto(event, &read_mask, &render_context);
-                            if read_mask.contains(ProtoEvent::CHECKPOINT_FIELD.name) {
-                                proto_event.checkpoint = Some(cp);
-                            }
-                            if read_mask.contains(ProtoEvent::TRANSACTION_DIGEST_FIELD.name) {
-                                proto_event.transaction_digest =
-                                    Some(tx.effects.transaction_digest().base58_encode());
-                            }
-                            if read_mask.contains(ProtoEvent::TRANSACTION_INDEX_FIELD.name) {
-                                proto_event.transaction_index = Some(tx_idx as u64);
-                            }
-                            if read_mask.contains(ProtoEvent::EVENT_INDEX_FIELD.name) {
-                                proto_event.event_index = Some(ev);
-                            }
                             let mut response = SubscribeEventsResponse::default();
                             response.event = Some(proto_event);
                             response.watermark = Some(event_item_watermark(
@@ -291,6 +343,49 @@ impl SubscriptionService for RpcService {
                                 &response,
                                 SubscriptionFrameKind::Payload,
                             );
+                            let yielded_at = Instant::now();
+                            yield Ok(response);
+                            stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                        }
+                    }
+                    SubscriptionUpdate::ExecutedTransaction {
+                        transaction,
+                        matches,
+                        watermark_tip,
+                    } => {
+                        let Some(tip) = watermark_tip else {
+                            pending_before_start.push_back((transaction, matches));
+                            continue;
+                        };
+                        record_watermark_tick_coverage(
+                            &mut boundary,
+                            &mut entry_checkpoint,
+                            tip.checkpoint,
+                            &options,
+                        );
+                        let Some(event_indices) = matches.event_indices(&transaction.transaction)
+                        else {
+                            continue;
+                        };
+                        for ev in event_indices {
+                            let proto_event = render_event_message(
+                                &service,
+                                &transaction.transaction,
+                                &transaction.object_set,
+                                transaction.checkpoint,
+                                None,
+                                ev,
+                                &read_mask,
+                            );
+                            let mut response = SubscribeEventsResponse::default();
+                            response.event = Some(proto_event);
+                            response.watermark = Some(event_tick_watermark(
+                                tip.checkpoint,
+                                tip.network_total_transactions,
+                                boundary,
+                            ));
+                            stream_metrics
+                                .observe_frame(&response, SubscriptionFrameKind::Payload);
                             let yielded_at = Instant::now();
                             yield Ok(response);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -312,6 +407,34 @@ impl SubscriptionService for RpcService {
                         let yielded_at = Instant::now();
                         yield Ok(response);
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
+
+                        while let Some((transaction, matches)) = pending_before_start.pop_front() {
+                            let Some(event_indices) =
+                                matches.event_indices(&transaction.transaction)
+                            else {
+                                continue;
+                            };
+                            for ev in event_indices {
+                                let proto_event = render_event_message(
+                                    &service,
+                                    &transaction.transaction,
+                                    &transaction.object_set,
+                                    transaction.checkpoint,
+                                    None,
+                                    ev,
+                                    &read_mask,
+                                );
+                                let mut response = SubscribeEventsResponse::default();
+                                response.event = Some(proto_event);
+                                response.watermark =
+                                    Some(event_tick_watermark(cp, tx_hi, boundary));
+                                stream_metrics
+                                    .observe_frame(&response, SubscriptionFrameKind::Payload);
+                                let yielded_at = Instant::now();
+                                yield Ok(response);
+                                stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                            }
+                        }
                     }
                 }
             }
@@ -462,8 +585,26 @@ fn render_transaction_message(
     index: usize,
     read_mask: &FieldMaskTree,
 ) -> ExecutedTransaction {
-    let object_set = checkpoint.object_set();
-    let tx = &checkpoint.transactions()[index];
+    render_executed_transaction_message(
+        service,
+        &checkpoint.transactions()[index],
+        checkpoint.object_set(),
+        Some(checkpoint.summary().sequence_number),
+        Some(checkpoint.summary().timestamp_ms),
+        Some(index as u64),
+        read_mask,
+    )
+}
+
+fn render_executed_transaction_message(
+    service: &RpcService,
+    tx: &sui_types::full_checkpoint_content::ExecutedTransaction,
+    object_set: &sui_types::full_checkpoint_content::ObjectSet,
+    checkpoint: Option<u64>,
+    timestamp_ms: Option<u64>,
+    transaction_index: Option<u64>,
+    read_mask: &FieldMaskTree,
+) -> ExecutedTransaction {
     let mut message = ExecutedTransaction::merge_from(tx, read_mask);
     // Every event in the frame draws its JSON from one per-response budget,
     // as `GetCheckpoint` does across a checkpoint. `GetTransaction` and
@@ -499,12 +640,10 @@ fn render_transaction_message(
     }
 
     if read_mask.contains(ExecutedTransaction::CHECKPOINT_FIELD) {
-        message.checkpoint = Some(checkpoint.summary().sequence_number);
+        message.checkpoint = checkpoint;
     }
     if read_mask.contains(ExecutedTransaction::TIMESTAMP_FIELD) {
-        message.timestamp = Some(sui_rpc::proto::timestamp_ms_to_proto(
-            checkpoint.summary().timestamp_ms,
-        ));
+        message.timestamp = timestamp_ms.map(sui_rpc::proto::timestamp_ms_to_proto);
     }
     if read_mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD) {
         message.balance_changes = derive_balance_changes_2(&tx.effects, object_set)
@@ -513,10 +652,41 @@ fn render_transaction_message(
             .collect();
     }
     if read_mask.contains(ExecutedTransaction::TRANSACTION_INDEX_FIELD) {
-        message.transaction_index = Some(index as u64);
+        message.transaction_index = transaction_index;
     }
 
     message
+}
+
+fn render_event_message(
+    service: &RpcService,
+    tx: &sui_types::full_checkpoint_content::ExecutedTransaction,
+    object_set: &sui_types::full_checkpoint_content::ObjectSet,
+    checkpoint: u64,
+    transaction_index: Option<u64>,
+    event_index: u32,
+    read_mask: &FieldMaskTree,
+) -> ProtoEvent {
+    let event = &tx
+        .events
+        .as_ref()
+        .expect("matched event implies events")
+        .data[event_index as usize];
+    let render_context = RenderContext::new(&service.reader, Some(object_set));
+    let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
+    if read_mask.contains(ProtoEvent::CHECKPOINT_FIELD.name) {
+        proto_event.checkpoint = Some(checkpoint);
+    }
+    if read_mask.contains(ProtoEvent::TRANSACTION_DIGEST_FIELD.name) {
+        proto_event.transaction_digest = Some(tx.effects.transaction_digest().base58_encode());
+    }
+    if read_mask.contains(ProtoEvent::TRANSACTION_INDEX_FIELD.name) {
+        proto_event.transaction_index = transaction_index;
+    }
+    if read_mask.contains(ProtoEvent::EVENT_INDEX_FIELD.name) {
+        proto_event.event_index = Some(event_index);
+    }
+    proto_event
 }
 
 /// Fold a subscription progress tick into the stream's checkpoint coverage.

@@ -99,8 +99,8 @@ use sui_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetri
 use sui_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
 use sui_core::checkpoints::{
     CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore,
-    LocallyBuiltCheckpointPublisher, LogCheckpointOutput, SendCheckpointToStateSync,
-    SubmitCheckpointToConsensus,
+    LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher, LogCheckpointOutput,
+    SendCheckpointToStateSync, SubmitCheckpointToConsensus,
 };
 use sui_core::consensus_adapter::{ConsensusAdapter, ConsensusAdapterMetrics};
 use sui_core::consensus_manager::ConsensusManager;
@@ -3031,7 +3031,7 @@ async fn build_http_servers(
             server_version,
             rpc_runtime,
         )
-        .await;
+        .await?;
         return Ok((
             on_rpc_runtime(rpc_runtime, || {
                 serve_rpc_router(config, rpc_config.http_address, rpc_router)
@@ -3197,7 +3197,8 @@ fn serve_rpc_router(
 }
 
 /// Builds the RPC router a validator serves, which streams each checkpoint as
-/// soon as the validator builds it; see `RpcConfig::enable_validator_rpc` for
+/// soon as the validator builds it and each transaction and its events as soon
+/// as the validator executes it; see `RpcConfig::enable_validator_rpc` for
 /// what it serves. Returns the router and the sender that feeds it locally
 /// built checkpoints.
 async fn build_validator_rpc_router(
@@ -3207,22 +3208,30 @@ async fn build_validator_rpc_router(
     prometheus_registry: &Registry,
     server_version: ServerVersion,
     rpc_runtime: Option<&tokio::runtime::Handle>,
-) -> (
+) -> Result<(
     axum::Router,
     tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
-) {
+)> {
     let rpc_config = config.rpc().cloned().unwrap_or_default();
     info!("starting validator rpc service with config: {rpc_config:?}");
 
-    let (locally_built_checkpoint_sender, subscription_service_handle) =
+    let initial_subscription_tip = state
+        .get_checkpoint_store()
+        .get_highest_executed_checkpoint()?
+        .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
+    let (locally_built_checkpoint_sender, locally_executed_tx_sender, subscription_service_handle) =
         on_rpc_runtime(rpc_runtime, || {
             SubscriptionService::build_for_locally_built_checkpoints(
                 prometheus_registry,
                 rpc_config.subscription_watermark_interval,
                 rpc_config.subscription_max_subscribers,
                 Some(rpc_config.subscription_shards()),
+                initial_subscription_tip,
             )
         });
+    state.set_locally_executed_transaction_publisher(LocallyExecutedTransactionPublisher::new(
+        locally_executed_tx_sender,
+    ));
 
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
     rpc_service.with_server_version(server_version);
@@ -3231,10 +3240,10 @@ async fn build_validator_rpc_router(
     rpc_service.with_subscription_service(subscription_service_handle);
     rpc_service.with_validator_role();
 
-    (
+    Ok((
         rpc_service.into_router().await,
         locally_built_checkpoint_sender,
-    )
+    ))
 }
 
 fn with_rpc_http_layers(router: axum::Router) -> axum::Router {

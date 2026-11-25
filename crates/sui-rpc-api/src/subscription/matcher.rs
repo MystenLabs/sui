@@ -30,6 +30,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 use sui_inverted_index::BitmapKey;
@@ -40,10 +41,14 @@ use sui_inverted_index::TX_UNIVERSE_VALUE;
 use sui_inverted_index::encode_dimension_key;
 use sui_inverted_index::for_each_event_dimension;
 use sui_inverted_index::for_each_transaction_dimension;
+use sui_types::full_checkpoint_content::ExecutedTransaction;
+use sui_types::full_checkpoint_content::LocallyExecutedTransaction;
+use sui_types::full_checkpoint_content::ObjectSet;
 use sui_types::transaction::TransactionDataAPI as _;
 use tokio::sync::mpsc;
 use tracing::trace;
 
+use super::ExecutedTransactionMatches;
 use super::MatchedCheckpoint;
 use super::SubscriptionCheckpoint;
 use super::SubscriptionKind;
@@ -51,6 +56,7 @@ use super::SubscriptionLifecycleGuard;
 use super::SubscriptionMatches;
 use super::SubscriptionSpec;
 use super::SubscriptionTerminationReason;
+use super::SubscriptionTip;
 use super::SubscriptionUpdate;
 
 /// Process-global keyed seed for [`PrehashedKey`] hashes. Keyed hashing is
@@ -128,6 +134,55 @@ pub(crate) struct CheckpointKeys {
     pub(crate) events: Option<Vec<Vec<KeySet>>>,
 }
 
+/// Per-transaction extracted dimension-key sets for the validator executed
+/// transaction stream, computed once by the dispatcher and shared read-only
+/// across shards.
+pub(crate) struct TransactionKeys {
+    /// Transaction-space dimension keys (incl. `TxUniverse`).
+    /// `None` when no filtered transaction subscriber existed at extraction.
+    pub(crate) tx: Option<KeySet>,
+    /// Per-event dimension keys; empty for transactions without events.
+    /// `None` when no filtered event subscriber existed at extraction.
+    pub(crate) events: Option<Vec<KeySet>>,
+}
+
+fn extract_tx_key_set(tx: &ExecutedTransaction, object_set: &ObjectSet) -> KeySet {
+    let mut keys = KeySet::default();
+    // Synthetic universe membership: no write path emits `TxUniverse`, but
+    // exclude-only terms are anchored on it.
+    keys.insert(PrehashedKey::new(encode_dimension_key(
+        IndexDimension::TxUniverse,
+        TX_UNIVERSE_VALUE,
+    )));
+    for_each_transaction_dimension(
+        &tx.transaction,
+        &tx.effects,
+        tx.events.as_ref(),
+        object_set,
+        |dim, value| {
+            keys.insert(PrehashedKey::new(encode_dimension_key(dim, value)));
+        },
+    );
+    keys
+}
+
+fn extract_tx_event_key_sets(tx: &ExecutedTransaction) -> Vec<KeySet> {
+    let event_count = tx.events.as_ref().map(|e| e.data.len()).unwrap_or(0);
+    let mut event_keys: Vec<KeySet> = vec![KeySet::default(); event_count];
+    if event_count > 0 {
+        for_each_event_dimension(
+            tx.transaction.sender(),
+            &tx.effects,
+            tx.events.as_ref(),
+            |event_idx, dim, value| {
+                event_keys[event_idx as usize]
+                    .insert(PrehashedKey::new(encode_dimension_key(dim, value)));
+            },
+        );
+    }
+    event_keys
+}
+
 /// Extract the dimension-key sets of `checkpoint` for the key spaces that
 /// have at least one filtered subscriber, using the same `sui-inverted-index`
 /// visitors the persistent index uses.
@@ -141,49 +196,29 @@ pub(crate) fn extract_checkpoint_keys(
             checkpoint
                 .transactions()
                 .iter()
-                .map(|tx| {
-                    let mut keys = KeySet::default();
-                    // Synthetic universe membership: no write path emits
-                    // `TxUniverse`, but exclude-only terms are anchored on it.
-                    keys.insert(PrehashedKey::new(encode_dimension_key(
-                        IndexDimension::TxUniverse,
-                        TX_UNIVERSE_VALUE,
-                    )));
-                    for_each_transaction_dimension(
-                        &tx.transaction,
-                        &tx.effects,
-                        tx.events.as_ref(),
-                        checkpoint.object_set(),
-                        |dim, value| {
-                            keys.insert(PrehashedKey::new(encode_dimension_key(dim, value)));
-                        },
-                    );
-                    keys
-                })
+                .map(|tx| extract_tx_key_set(tx, checkpoint.object_set()))
                 .collect()
         }),
         events: event_space.then(|| {
             checkpoint
                 .transactions()
                 .iter()
-                .map(|tx| {
-                    let event_count = tx.events.as_ref().map(|e| e.data.len()).unwrap_or(0);
-                    let mut event_keys: Vec<KeySet> = vec![KeySet::default(); event_count];
-                    if event_count > 0 {
-                        for_each_event_dimension(
-                            tx.transaction.sender(),
-                            &tx.effects,
-                            tx.events.as_ref(),
-                            |event_idx, dim, value| {
-                                event_keys[event_idx as usize]
-                                    .insert(PrehashedKey::new(encode_dimension_key(dim, value)));
-                            },
-                        );
-                    }
-                    event_keys
-                })
+                .map(extract_tx_event_key_sets)
                 .collect()
         }),
+    }
+}
+
+/// Extract the dimension-key sets of one locally executed transaction for the
+/// key spaces that have at least one filtered subscriber.
+pub(crate) fn extract_transaction_keys(
+    tx: &LocallyExecutedTransaction,
+    tx_space: bool,
+    event_space: bool,
+) -> TransactionKeys {
+    TransactionKeys {
+        tx: tx_space.then(|| extract_tx_key_set(&tx.transaction, &tx.object_set)),
+        events: event_space.then(|| extract_tx_event_key_sets(&tx.transaction)),
     }
 }
 
@@ -216,6 +251,17 @@ fn compile_term(term: &BitmapTerm) -> CompiledTerm {
     CompiledTerm { includes, excludes }
 }
 
+/// Per-subscriber boundary state for per-transaction executed streams on
+/// validators.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecutedTxEntry {
+    /// First checkpoint whose transactions this subscriber accepts; `None`
+    /// while waiting for the first completed checkpoint to establish entry.
+    pub(crate) min_checkpoint: Option<u64>,
+    /// Latest completed checkpoint whose transactions have all been emitted.
+    pub(crate) last_completed_tip: Option<SubscriptionTip>,
+}
+
 struct Subscriber {
     spec: SubscriptionSpec,
     sender: mpsc::Sender<SubscriptionUpdate>,
@@ -225,6 +271,12 @@ struct Subscriber {
     /// Whether this subscriber's initial progress frame is still pending: set
     /// when the subscription requires one and none was emitted at registration.
     needs_start_frame: bool,
+    /// Entry boundary and watermark tip for per-transaction executed streams.
+    executed_entry: Option<ExecutedTxEntry>,
+    /// Highest checkpoint for which this subscriber received a per-transaction
+    /// item frame; prevents counting a matched checkpoint toward the idle
+    /// watermark-tick interval when that checkpoint later completes.
+    highest_item_checkpoint: Option<u64>,
     /// Anchor keys this subscriber registered (one per term), for O(terms)
     /// removal.
     anchor_keys: Vec<PrehashedKey>,
@@ -237,12 +289,13 @@ pub(crate) struct SubscriptionMatcher {
     subs: HashMap<u64, Subscriber>,
     next_id: u64,
     /// Anchor tables: encoded dimension key -> terms anchored on that key.
-    /// Separate tables per key space because Sender/EmitModule/EventType
-    /// keys are byte-identical across tx-space and event-space.
-    tx_anchor: AnchorTable, // Checkpoints + Transactions subs
-    event_anchor: AnchorTable, // Events subs
+    /// Checkpoints and transactions are kept separate so validator per-tx
+    /// streams only probe transaction anchors per executed transaction and
+    /// checkpoint anchors per locally built checkpoint.
+    checkpoint_anchor: AnchorTable,
+    tx_anchor: AnchorTable,
+    event_anchor: AnchorTable,
 }
-
 impl SubscriptionMatcher {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -262,6 +315,7 @@ impl SubscriptionMatcher {
         sender: mpsc::Sender<SubscriptionUpdate>,
         guard: SubscriptionLifecycleGuard,
         needs_start_frame: bool,
+        executed_entry: Option<ExecutedTxEntry>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -270,9 +324,8 @@ impl SubscriptionMatcher {
         let mut terms = Vec::new();
         if let Some(query) = &spec.query {
             let table = match spec.kind {
-                SubscriptionKind::Checkpoints | SubscriptionKind::Transactions => {
-                    &mut self.tx_anchor
-                }
+                SubscriptionKind::Checkpoints => &mut self.checkpoint_anchor,
+                SubscriptionKind::Transactions => &mut self.tx_anchor,
                 SubscriptionKind::Events => &mut self.event_anchor,
             };
             anchor_keys.reserve_exact(query.terms().len());
@@ -296,6 +349,8 @@ impl SubscriptionMatcher {
                 guard,
                 checkpoints_since_frame: 0,
                 needs_start_frame,
+                executed_entry,
+                highest_item_checkpoint: None,
                 anchor_keys,
                 terms,
             },
@@ -310,7 +365,8 @@ impl SubscriptionMatcher {
             return;
         };
         let table = match sub.spec.kind {
-            SubscriptionKind::Checkpoints | SubscriptionKind::Transactions => &mut self.tx_anchor,
+            SubscriptionKind::Checkpoints => &mut self.checkpoint_anchor,
+            SubscriptionKind::Transactions => &mut self.tx_anchor,
             SubscriptionKind::Events => &mut self.event_anchor,
         };
         for key in &sub.anchor_keys {
@@ -327,6 +383,7 @@ impl SubscriptionMatcher {
     /// Drop every subscriber and finalize all lifecycle guards.
     pub(crate) fn clear(&mut self, reason: SubscriptionTerminationReason) {
         let subscribers = std::mem::take(&mut self.subs);
+        self.checkpoint_anchor.clear();
         self.tx_anchor.clear();
         self.event_anchor.clear();
         for subscriber in subscribers.into_values() {
@@ -334,32 +391,54 @@ impl SubscriptionMatcher {
         }
     }
 
-    /// Match `checkpoint` against every subscription. A subscriber may receive
-    /// its one-time start progress frame before a match from the same
-    /// checkpoint; otherwise it receives a matching payload or a progress frame
-    /// after `interval` checkpoints without one. Subscribers whose channel is
-    /// full or closed are dropped; returns how many departed this way. `keys`
-    /// holds the checkpoint's pre-extracted dimension keys (see
-    /// [`extract_checkpoint_keys`]); a key space must be present whenever this
-    /// matcher holds a filtered subscriber in that space.
+    /// Drop only transaction and event subscribers, leaving checkpoint
+    /// subscribers untouched.
+    pub(crate) fn clear_transactions_and_events(&mut self, reason: SubscriptionTerminationReason) {
+        self.tx_anchor.clear();
+        self.event_anchor.clear();
+        let to_remove: Vec<u64> = self
+            .subs
+            .iter()
+            .filter_map(|(&id, sub)| {
+                matches!(
+                    sub.spec.kind,
+                    SubscriptionKind::Transactions | SubscriptionKind::Events
+                )
+                .then_some(id)
+            })
+            .collect();
+        for id in to_remove {
+            if let Some(sub) = self.subs.remove(&id) {
+                sub.guard.terminate(reason);
+            }
+        }
+    }
+
+    /// Match `checkpoint` against subscriptions. When `checkpoints_only` is
+    /// true (validator per-transaction mode), only checkpoint subscriptions are
+    /// evaluated here; transaction and event subscriptions are driven by
+    /// [`Self::dispatch_executed_transaction`] and
+    /// [`Self::dispatch_executed_checkpoint_complete`].
     pub(crate) fn dispatch_with_keys(
         &mut self,
         checkpoint: &SubscriptionCheckpoint,
         keys: &CheckpointKeys,
         interval: u32,
+        checkpoints_only: bool,
     ) -> usize {
         if self.is_empty() {
             return 0;
         }
-
         let cp = checkpoint.summary().sequence_number;
         let tx_hi = checkpoint.summary().network_total_transactions;
         let tx_lo = tx_hi - checkpoint.transactions().len() as u64;
 
         let mut matches: HashMap<u64, SubscriptionMatches> = HashMap::new();
 
-        // Tx-space pass: Checkpoints + Transactions subscriptions.
-        if !self.tx_anchor.is_empty() {
+        // Tx-space pass: Checkpoints (and Transactions when not in per-tx mode).
+        let probe_checkpoints = !self.checkpoint_anchor.is_empty();
+        let probe_txs = !checkpoints_only && !self.tx_anchor.is_empty();
+        if probe_checkpoints || probe_txs {
             let tx_keys = keys
                 .tx
                 .as_ref()
@@ -367,47 +446,45 @@ impl SubscriptionMatcher {
             for (i, keys) in tx_keys.iter().enumerate() {
                 let i = i as u32;
                 for key in keys {
-                    let Some(bucket) = self.tx_anchor.get(key) else {
-                        continue;
-                    };
-                    for term_ref in bucket {
-                        let sub = &self.subs[&term_ref.sub];
-                        // Skip terms once this checkpoint (Checkpoints) or
-                        // this transaction (Transactions) already matched for
-                        // the subscriber.
-                        match matches.get(&term_ref.sub) {
-                            Some(SubscriptionMatches::Checkpoint) => continue,
-                            Some(SubscriptionMatches::Transactions(ranges))
-                                if ranges.last().is_some_and(|r| r.end == i + 1) =>
-                            {
+                    if probe_checkpoints && let Some(bucket) = self.checkpoint_anchor.get(key) {
+                        for term_ref in bucket {
+                            if matches!(
+                                matches.get(&term_ref.sub),
+                                Some(SubscriptionMatches::Checkpoint)
+                            ) {
                                 continue;
                             }
-                            _ => {}
-                        }
-                        if !term_matches(&sub.terms[term_ref.term as usize], keys) {
-                            continue;
-                        }
-                        match sub.spec.kind {
-                            SubscriptionKind::Checkpoints => {
-                                matches.insert(term_ref.sub, SubscriptionMatches::Checkpoint);
+                            let sub = &self.subs[&term_ref.sub];
+                            if !term_matches(&sub.terms[term_ref.term as usize], keys) {
+                                continue;
                             }
-                            SubscriptionKind::Transactions => {
-                                match matches.entry(term_ref.sub).or_insert_with(|| {
-                                    SubscriptionMatches::Transactions(Vec::new())
-                                }) {
-                                    SubscriptionMatches::Transactions(ranges) => {
-                                        match ranges.last_mut() {
-                                            // Extend the open run when this
-                                            // tx is adjacent to it.
-                                            Some(r) if r.end == i => r.end = i + 1,
-                                            _ => ranges.push(i..i + 1),
-                                        }
+                            matches.insert(term_ref.sub, SubscriptionMatches::Checkpoint);
+                        }
+                    }
+                    if probe_txs && let Some(bucket) = self.tx_anchor.get(key) {
+                        for term_ref in bucket {
+                            if matches!(
+                                matches.get(&term_ref.sub),
+                                Some(SubscriptionMatches::Transactions(ranges))
+                                    if ranges.last().is_some_and(|r| r.end == i + 1)
+                            ) {
+                                continue;
+                            }
+                            let sub = &self.subs[&term_ref.sub];
+                            if !term_matches(&sub.terms[term_ref.term as usize], keys) {
+                                continue;
+                            }
+                            match matches
+                                .entry(term_ref.sub)
+                                .or_insert_with(|| SubscriptionMatches::Transactions(Vec::new()))
+                            {
+                                SubscriptionMatches::Transactions(ranges) => {
+                                    match ranges.last_mut() {
+                                        Some(r) if r.end == i => r.end = i + 1,
+                                        _ => ranges.push(i..i + 1),
                                     }
-                                    _ => unreachable!("tx-space sub records tx matches"),
                                 }
-                            }
-                            SubscriptionKind::Events => {
-                                unreachable!("event subs anchor in event-space")
+                                _ => unreachable!("tx-space sub records tx matches"),
                             }
                         }
                     }
@@ -415,8 +492,8 @@ impl SubscriptionMatcher {
             }
         }
 
-        // Event-space pass: Events subscriptions.
-        if !self.event_anchor.is_empty() {
+        // Event-space pass: Events subscriptions (skipped when in per-tx mode).
+        if !checkpoints_only && !self.event_anchor.is_empty() {
             let event_keys = keys
                 .events
                 .as_ref()
@@ -462,17 +539,18 @@ impl SubscriptionMatcher {
 
         // Whether any transaction carries events, computed once for the
         // unfiltered-events synthesis below.
-        let any_events = checkpoint
-            .transactions()
-            .iter()
-            .any(|tx| tx.events.as_ref().is_some_and(|e| !e.data.is_empty()));
+        let any_events = !checkpoints_only
+            && checkpoint
+                .transactions()
+                .iter()
+                .any(|tx| tx.events.as_ref().is_some_and(|e| !e.data.is_empty()));
 
         // Delivery loop.
         let mut departed = Vec::new();
         for (&id, sub) in &mut self.subs {
-            // `try_send` only notices a departed client when a frame is
-            // due, so a filtered subscriber whose filter isn't matching
-            // would otherwise keep its slot (and anchor entries) on the
+            if checkpoints_only && sub.spec.kind != SubscriptionKind::Checkpoints {
+                continue;
+            }
             // not-yet-due tick path for up to `interval` checkpoints after
             // disconnecting. Reap eagerly instead: one atomic load per
             // subscriber per checkpoint.
@@ -555,6 +633,248 @@ impl SubscriptionMatcher {
                 }
             }
         }
+        let departed_count = departed.len();
+        for (id, reason) in departed {
+            self.remove(id, reason);
+        }
+        departed_count
+    }
+
+    /// Match one locally executed transaction against transaction and event
+    /// subscriptions whose entry checkpoint has been reached. Returns how many
+    /// subscribers departed (closed or slow consumer).
+    pub(crate) fn dispatch_executed_transaction(
+        &mut self,
+        tx: &Arc<LocallyExecutedTransaction>,
+        keys: &TransactionKeys,
+    ) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+
+        let cp = tx.checkpoint;
+        let mut matched_tx: HashSet<u64> = HashSet::new();
+        if !self.tx_anchor.is_empty() {
+            let tx_keys = keys
+                .tx
+                .as_ref()
+                .expect("filtered transaction subscriber implies extracted tx keys");
+            for key in tx_keys {
+                let Some(bucket) = self.tx_anchor.get(key) else {
+                    continue;
+                };
+                for term_ref in bucket {
+                    if matched_tx.contains(&term_ref.sub) {
+                        continue;
+                    }
+                    let sub = &self.subs[&term_ref.sub];
+                    if !sub
+                        .executed_entry
+                        .and_then(|entry| entry.min_checkpoint)
+                        .is_some_and(|min_cp| cp >= min_cp)
+                    {
+                        continue;
+                    }
+                    if term_matches(&sub.terms[term_ref.term as usize], tx_keys) {
+                        matched_tx.insert(term_ref.sub);
+                    }
+                }
+            }
+        }
+
+        let mut matched_events: HashMap<u64, Vec<u32>> = HashMap::new();
+        if !self.event_anchor.is_empty() {
+            let event_keys = keys
+                .events
+                .as_ref()
+                .expect("filtered event subscriber implies extracted event keys");
+            for (event_idx, ev_keys) in event_keys.iter().enumerate() {
+                let ev = event_idx as u32;
+                for key in ev_keys {
+                    let Some(bucket) = self.event_anchor.get(key) else {
+                        continue;
+                    };
+                    for term_ref in bucket {
+                        if matched_events
+                            .get(&term_ref.sub)
+                            .is_some_and(|evs| evs.last() == Some(&ev))
+                        {
+                            continue;
+                        }
+                        let sub = &self.subs[&term_ref.sub];
+                        if !sub
+                            .executed_entry
+                            .and_then(|entry| entry.min_checkpoint)
+                            .is_some_and(|min_cp| cp >= min_cp)
+                        {
+                            continue;
+                        }
+                        if term_matches(&sub.terms[term_ref.term as usize], ev_keys) {
+                            matched_events.entry(term_ref.sub).or_default().push(ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_events = tx
+            .transaction
+            .events
+            .as_ref()
+            .is_some_and(|e| !e.data.is_empty());
+
+        let mut departed = Vec::new();
+        for (&id, sub) in &mut self.subs {
+            if sub.spec.kind == SubscriptionKind::Checkpoints {
+                continue;
+            }
+            if sub.sender.is_closed() {
+                departed.push((id, SubscriptionTerminationReason::ClientClosed));
+                continue;
+            }
+            let Some(entry) = sub.executed_entry else {
+                continue;
+            };
+            let Some(min_cp) = entry.min_checkpoint else {
+                continue;
+            };
+            if cp < min_cp {
+                continue;
+            }
+
+            let matches = match sub.spec.kind {
+                SubscriptionKind::Transactions => {
+                    if sub.spec.query.is_none() || matched_tx.contains(&id) {
+                        Some(ExecutedTransactionMatches::Transaction)
+                    } else {
+                        None
+                    }
+                }
+                SubscriptionKind::Events => {
+                    if sub.spec.query.is_none() {
+                        has_events.then_some(ExecutedTransactionMatches::AllEvents)
+                    } else {
+                        matched_events
+                            .remove(&id)
+                            .map(ExecutedTransactionMatches::Events)
+                    }
+                }
+                SubscriptionKind::Checkpoints => unreachable!("skipped above"),
+            };
+
+            let Some(matches) = matches else {
+                continue;
+            };
+
+            let watermark_tip = (!sub.needs_start_frame)
+                .then_some(entry.last_completed_tip)
+                .flatten();
+            match sub
+                .sender
+                .try_send(SubscriptionUpdate::ExecutedTransaction {
+                    transaction: Arc::clone(tx),
+                    matches,
+                    watermark_tip,
+                }) {
+                Ok(()) => {
+                    trace!("successfully enqueued executed transaction update for subscriber");
+                    sub.checkpoints_since_frame = 0;
+                    sub.highest_item_checkpoint = Some(
+                        sub.highest_item_checkpoint
+                            .map_or(cp, |highest| highest.max(cp)),
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    trace!("unable to enqueue executed transaction update for closed subscriber");
+                    departed.push((id, SubscriptionTerminationReason::ClientClosed));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    trace!("unable to enqueue executed transaction update for slow subscriber");
+                    departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+                }
+            }
+        }
+
+        let departed_count = departed.len();
+        for (id, reason) in departed {
+            self.remove(id, reason);
+        }
+        departed_count
+    }
+
+    /// Advance the completed-checkpoint boundary for per-transaction executed
+    /// subscribers: establish entry checkpoints for subscribers admitted before
+    /// a tip was known, emit deferred start progress frames once the checkpoint
+    /// before a subscriber's entry checkpoint completes, and emit periodic
+    /// progress ticks after `interval` quiet checkpoints.
+    pub(crate) fn dispatch_executed_checkpoint_complete(
+        &mut self,
+        tip: SubscriptionTip,
+        next_untouched_checkpoint: u64,
+        interval: u32,
+    ) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+
+        let mut departed = Vec::new();
+        for (&id, sub) in &mut self.subs {
+            if sub.spec.kind == SubscriptionKind::Checkpoints {
+                continue;
+            }
+            if sub.sender.is_closed() {
+                departed.push((id, SubscriptionTerminationReason::ClientClosed));
+                continue;
+            }
+            let Some(entry) = sub.executed_entry.as_mut() else {
+                continue;
+            };
+            entry.last_completed_tip = Some(tip);
+            let min_cp = *entry
+                .min_checkpoint
+                .get_or_insert(next_untouched_checkpoint);
+
+            let send_tick = if sub.needs_start_frame {
+                if tip.checkpoint.saturating_add(1) >= min_cp {
+                    sub.needs_start_frame = false;
+                    true
+                } else {
+                    false
+                }
+            } else if tip.checkpoint < min_cp
+                || sub
+                    .highest_item_checkpoint
+                    .is_some_and(|highest| highest >= tip.checkpoint)
+            {
+                false
+            } else {
+                sub.checkpoints_since_frame += 1;
+                sub.checkpoints_since_frame >= interval
+            };
+
+            if !send_tick {
+                continue;
+            }
+
+            match sub.sender.try_send(SubscriptionUpdate::WatermarkTick {
+                checkpoint: tip.checkpoint,
+                tx_hi: tip.network_total_transactions,
+            }) {
+                Ok(()) => {
+                    trace!("successfully enqueued executed watermark tick for subscriber");
+                    sub.checkpoints_since_frame = 0;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    trace!("unable to enqueue executed watermark tick for closed subscriber");
+                    departed.push((id, SubscriptionTerminationReason::ClientClosed));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    trace!("unable to enqueue executed watermark tick for slow subscriber");
+                    departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+                }
+            }
+        }
+
         let departed_count = departed.len();
         for (id, reason) in departed {
             self.remove(id, reason);
@@ -728,7 +1048,7 @@ mod tests {
         let guard = SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics);
         let spec = SubscriptionSpec { kind, query };
         let needs_start_frame = spec.needs_start_frame();
-        matcher.insert(spec, sender, guard, needs_start_frame);
+        matcher.insert(spec, sender, guard, needs_start_frame, None);
         receiver
     }
 
@@ -742,10 +1062,10 @@ mod tests {
     ) {
         let keys = extract_checkpoint_keys(
             checkpoint,
-            !matcher.tx_anchor.is_empty(),
+            !matcher.checkpoint_anchor.is_empty() || !matcher.tx_anchor.is_empty(),
             !matcher.event_anchor.is_empty(),
         );
-        matcher.dispatch_with_keys(checkpoint, &keys, interval);
+        matcher.dispatch_with_keys(checkpoint, &keys, interval, false);
     }
 
     /// One checkpoint with one transaction per sender index, in order.
@@ -763,6 +1083,9 @@ mod tests {
     fn recv_matches(receiver: &mut mpsc::Receiver<SubscriptionUpdate>) -> SubscriptionMatches {
         match receiver.try_recv().expect("expected a delivered update") {
             SubscriptionUpdate::Matched(matched) => matched.matches,
+            SubscriptionUpdate::ExecutedTransaction { .. } => {
+                panic!("expected a checkpoint match, got an executed transaction")
+            }
             SubscriptionUpdate::WatermarkTick { .. } => panic!("expected a match, got a tick"),
         }
     }
@@ -771,6 +1094,9 @@ mod tests {
         match receiver.try_recv().expect("expected a delivered update") {
             SubscriptionUpdate::WatermarkTick { checkpoint, tx_hi } => (checkpoint, tx_hi),
             SubscriptionUpdate::Matched(_) => panic!("expected a tick, got a match"),
+            SubscriptionUpdate::ExecutedTransaction { .. } => {
+                panic!("expected a tick, got an executed transaction")
+            }
         }
     }
 
@@ -850,7 +1176,7 @@ mod tests {
         assert!(tx_keys[0].remove(&affected_key));
         assert!(!tx_keys[1].contains(&affected_key));
 
-        matcher.dispatch_with_keys(&cp1, &keys, NO_TICK);
+        matcher.dispatch_with_keys(&cp1, &keys, NO_TICK, false);
         recv_start_tick(&mut receiver, &cp1);
         assert_eq!(transaction_indices(recv_matches(&mut receiver)), vec![0]);
     }
@@ -1186,6 +1512,7 @@ mod tests {
             sender,
             guard,
             true,
+            None,
         );
         assert_eq!(counters.reserved(), 1);
 
