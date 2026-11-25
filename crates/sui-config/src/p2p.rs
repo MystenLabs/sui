@@ -237,16 +237,18 @@ pub struct StateSyncConfig {
 
     /// Minimum timeout for checkpoint content downloads (adaptive timeout lower bound).
     ///
-    /// If unspecified, this will default to `10,000` milliseconds.
+    /// If unspecified, this will default to `5,000` milliseconds, or to the maximum timeout if that
+    /// is shorter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_timeout_min_ms: Option<u64>,
 
     /// Maximum timeout for checkpoint content downloads (adaptive timeout upper bound). A
     /// full-contents request that times out doubles the timeout of the next request in the same
-    /// download attempt, up to this value. A peer without recent successes doubles it at most once.
-    /// A retry does not inherit that timeout, but every download starts with the timeout that
-    /// recent slow responses needed. Each paginated download request times out after this value
-    /// or 30 seconds, whichever is shorter.
+    /// download attempt, up to this value. A peer that has not delivered contents recently doubles
+    /// it at most once. A retry does not inherit that timeout, but while at least a quarter of the
+    /// recent responses are slow, every download starts with the timeout that they needed. Each
+    /// paginated download request times out after this value or 30 seconds, whichever is shorter,
+    /// but not before half this value.
     /// If the anemo config sets a shorter outbound request timeout, or the serving peer sets a
     /// shorter inbound one, that timeout ends requests earlier and limits how far timeouts grow.
     ///
@@ -402,10 +404,10 @@ impl StateSyncConfig {
     }
 
     pub fn checkpoint_content_timeout_min(&self) -> Duration {
-        const DEFAULT: Duration = Duration::from_secs(10);
+        const DEFAULT: Duration = Duration::from_secs(5);
         self.checkpoint_content_timeout_min_ms
             .map(Duration::from_millis)
-            .unwrap_or(DEFAULT)
+            .unwrap_or_else(|| DEFAULT.min(self.checkpoint_content_timeout_max()))
     }
 
     pub fn checkpoint_content_timeout_max(&self) -> Duration {

@@ -215,6 +215,9 @@ pub(super) struct PeerScore {
     /// slow-peer probe (see [`SLOW_PEER_PROBE_INTERVAL`]).
     requests_since_probe: u32,
     failures: VecDeque<Instant>,
+    /// When the peer last delivered checkpoint contents or a page of them. `successes` also holds
+    /// answers to other requests.
+    last_content_success: Option<Instant>,
     window: Duration,
     failure_rate: f64,
     failing_since: Option<Instant>,
@@ -245,6 +248,7 @@ impl PeerScore {
             content_response_times: VecDeque::new(),
             requests_since_probe: 0,
             failures: VecDeque::new(),
+            last_content_success: None,
             window,
             failure_rate,
             failing_since: None,
@@ -381,6 +385,15 @@ impl PeerScore {
         }
         self.requests_since_probe = 0;
         SlowPeerRequest::Probe
+    }
+
+    pub(super) fn record_content_success(&mut self) {
+        self.last_content_success = Some(Instant::now());
+    }
+
+    pub(super) fn has_recent_content_success(&self) -> bool {
+        self.last_content_success
+            .is_some_and(|at| at.elapsed() < self.window)
     }
 
     pub(super) fn record_failure(&mut self) {
@@ -728,10 +741,26 @@ impl PeerHeights {
             .and_then(|s| s.effective_throughput())
     }
 
-    pub fn any_recent_successes(&self) -> bool {
+    pub fn any_recent_content_success(&self) -> bool {
         self.scores
             .values()
-            .any(|score| score.effective_throughput().is_some())
+            .any(|score| score.has_recent_content_success())
+    }
+
+    pub fn has_recent_content_success(&self, peer_id: &PeerId) -> bool {
+        self.scores
+            .get(peer_id)
+            .is_some_and(|score| score.has_recent_content_success())
+    }
+
+    pub fn record_content_success(&mut self, peer_id: PeerId) {
+        if !self.peers.contains_key(&peer_id) {
+            return;
+        }
+        self.scores
+            .entry(peer_id)
+            .or_insert_with(|| PeerScore::new(self.peer_scoring_window, self.peer_failure_rate))
+            .record_content_success();
     }
 
     pub fn is_failing(&self, peer_id: &PeerId) -> bool {
@@ -2287,6 +2316,9 @@ struct RunningDownloads {
     room: Notify,
     congestion: ContentCongestion,
     start_timeout: StartTimeout,
+    /// The page size that the next paginated download of a checkpoint starts with, if an earlier
+    /// one failed.
+    page_items: Mutex<HashMap<CheckpointSequenceNumber, u64>>,
     metrics: Metrics,
 }
 
@@ -2305,6 +2337,7 @@ impl RunningDownloads {
             room: Notify::new(),
             congestion,
             start_timeout: StartTimeout::default(),
+            page_items: Mutex::new(HashMap::new()),
             metrics,
         }
     }
@@ -2317,6 +2350,10 @@ impl RunningDownloads {
     /// Downloads that wait for room start before new ones.
     fn has_room_for_new_download(&self) -> bool {
         self.in_use() < self.congestion.limit()
+    }
+
+    fn is_above_limit(&self) -> bool {
+        self.count() > self.congestion.limit()
     }
 
     fn in_use(&self) -> usize {
@@ -2349,7 +2386,7 @@ impl RunningDownloads {
     /// running count, the download gives up its slot until there is room. The next checkpoint to
     /// release never waits, because every other checkpoint waits for it.
     async fn wait_for_room(&self, sequence_number: CheckpointSequenceNumber) {
-        if self.count() <= self.congestion.limit() || self.is_next_to_release(sequence_number) {
+        if !self.is_above_limit() || self.is_next_to_release(sequence_number) {
             return;
         }
         self.waiting.fetch_add(1, Ordering::Relaxed);
@@ -2410,6 +2447,7 @@ impl RunningDownloads {
             running.decrement_count();
             if result.is_ok() {
                 running.tx_count.fetch_sub(tx_count, Ordering::Relaxed);
+                running.page_items.lock().unwrap().remove(&sequence_number);
             }
             running.finished.notify_one();
             running.room.notify_waiters();
@@ -2440,7 +2478,9 @@ impl Drop for RunningDownloads {
 /// grows by about one per round. When a request times out, the limit halves if at least a quarter
 /// of the requests that finished since that request was sent timed out. Requests sent before the
 /// last decrease do not count, whether they succeed or time out, because one burst of competing downloads times out together.
-/// Halving ends slow start, and reaching the minimum starts it again.
+/// Halving ends slow start, unless the limit was not fully used or falls to the minimum. Responses
+/// that are slow although the node has spare bandwidth also lower the limit while timeouts adapt to
+/// them.
 struct ContentCongestion {
     state: Mutex<CongestionState>,
     /// This is true if the limit was what kept the next download from starting.
@@ -2553,37 +2593,57 @@ impl ContentCongestion {
         {
             return;
         }
+        let limit_in_use = running >= state.limit as usize;
         state.limit = (state.limit.min(running as f64) / 2.0).max(self.min);
-        state.slow_start = state.limit <= self.min;
+        state.slow_start = !limit_in_use || state.limit < self.min + 1.0;
         state.last_decrease = Some(Instant::now());
         self.metrics
             .set_checkpoint_content_download_limit(state.limit as usize);
     }
 }
 
-/// The timeout that recent slow responses needed. New downloads start with it, so that they do not
-/// repeat the timeouts that earlier downloads went through.
+/// The timeout that recent slow responses needed. New downloads start with it while enough of the
+/// recent responses were slow, so that they do not repeat the timeouts that earlier downloads went
+/// through.
 #[derive(Default)]
 struct StartTimeout {
-    needed: Mutex<Option<(Duration, Instant)>>,
+    /// The time of each recent response, and the timeout it needed if it was slow.
+    responses: Mutex<VecDeque<(Instant, Option<Duration>)>>,
 }
 
 impl StartTimeout {
-    // A needed timeout is forgotten when no response needed as much for this long.
     const WINDOW: Duration = Duration::from_secs(60);
+    const MAX_RESPONSES: usize = 1000;
+    // A few slow peers do not mean that every download needs a longer timeout.
+    const SLOW_SHARE: f64 = 0.25;
 
     fn get(&self) -> Duration {
-        self.needed
-            .lock()
-            .unwrap()
-            .filter(|(_, at)| at.elapsed() < Self::WINDOW)
-            .map_or(Duration::ZERO, |(needed, _)| needed)
+        let responses = self.responses.lock().unwrap();
+        let mut total = 0;
+        let mut slow = 0;
+        let mut largest = Duration::ZERO;
+        for (_, needed) in responses
+            .iter()
+            .filter(|(at, _)| at.elapsed() < Self::WINDOW)
+        {
+            total += 1;
+            if let Some(needed) = needed {
+                slow += 1;
+                largest = largest.max(*needed);
+            }
+        }
+        if (slow as f64) < Self::SLOW_SHARE * total as f64 {
+            return Duration::ZERO;
+        }
+        largest
     }
 
-    fn record(&self, needed: Duration) {
-        let mut current = self.needed.lock().unwrap();
-        if current.is_none_or(|(largest, at)| needed >= largest || at.elapsed() >= Self::WINDOW) {
-            *current = Some((needed, Instant::now()));
+    /// `needed` is `None` if the response arrived within the timeout for its checkpoint's size.
+    fn record(&self, needed: Option<Duration>) {
+        let mut responses = self.responses.lock().unwrap();
+        responses.push_back((Instant::now(), needed));
+        if responses.len() > Self::MAX_RESPONSES {
+            responses.pop_front();
         }
     }
 }
@@ -2921,8 +2981,7 @@ impl ContentFetch<'_> {
         self.peer_heights
             .read()
             .unwrap()
-            .get_throughput(peer_id)
-            .is_some()
+            .has_recent_content_success(peer_id)
     }
 
     /// Reports a timeout to the congestion limit. A peer that does not answer while other peers do
@@ -2932,20 +2991,25 @@ impl ContentFetch<'_> {
         if let (Some(running), Some(mark)) = (self.running, mark) {
             let peer_heights = self.peer_heights.read().unwrap();
             if had_successes
-                || peer_heights.get_throughput(peer_id).is_some()
-                || !peer_heights.any_recent_successes()
+                || peer_heights.has_recent_content_success(peer_id)
+                || !peer_heights.any_recent_content_success()
             {
                 running.on_timeout(mark);
             }
         }
     }
 
+    fn full_contents_timed_out(&self) -> bool {
+        !self.largest_expired_timeout.lock().unwrap().is_zero()
+    }
+
     fn page_timeout(&self) -> Duration {
-        self.peer_heights
+        let max = self
+            .peer_heights
             .read()
             .unwrap()
-            .checkpoint_content_timeout_max
-            .min(MAX_PAGE_TIMEOUT)
+            .checkpoint_content_timeout_max;
+        max.min(MAX_PAGE_TIMEOUT).max(max / 2)
     }
 
     /// Awaits a request of the paginated download to `peer_id`, and reports it if it times out. If
@@ -2971,14 +3035,29 @@ impl ContentFetch<'_> {
         result.map(|response| (response, mark))
     }
 
-    /// While the congestion limit keeps downloads from starting, hedges would send more transfers
+    /// While the congestion limit keeps downloads from starting or continuing, hedges would send more transfers
     /// than it allows, and asking only the closest peers would leave other peers idle. The next
     /// checkpoint to release is exempt, because every other checkpoint waits for it.
     fn is_limited(&self) -> bool {
         self.running.is_some_and(|running| {
-            running.congestion.is_limiting()
+            (running.congestion.is_limiting() || running.is_above_limit())
                 && !running.is_next_to_release(*self.checkpoint.sequence_number())
         })
+    }
+
+    /// A hedge would delay the paginated download once full contents are too slow.
+    fn hedging_paused(&self) -> bool {
+        self.too_slow_for_full_contents.load(Ordering::Relaxed) || self.is_limited()
+    }
+
+    /// Waits for room, and returns the peer's current connection. A connection from before the wait
+    /// may have closed.
+    async fn wait_for_room_and_reconnect(
+        &self,
+        peer_id: &PeerId,
+    ) -> Option<StateSyncClient<anemo::Peer>> {
+        self.wait_for_room().await;
+        self.network.peer(*peer_id).map(StateSyncClient::new)
     }
 
     async fn wait_for_room(&self) {
@@ -3034,16 +3113,15 @@ impl ContentFetch<'_> {
         let size = bcs::serialized_size(&contents).expect("serialization should not fail") as u64;
         if let (Some(running), Some(mark)) = (self.running, mark) {
             running.on_success(mark);
-            if elapsed > self.timeout {
-                running
-                    .start_timeout
-                    .record(elapsed.saturating_mul(2).min(timeout));
-            }
+            running
+                .start_timeout
+                .record((elapsed > self.timeout).then(|| elapsed.saturating_mul(2).min(timeout)));
         }
-        self.peer_heights
-            .write()
-            .unwrap()
-            .record_success(peer_id, size, elapsed);
+        {
+            let mut peer_heights = self.peer_heights.write().unwrap();
+            peer_heights.record_success(peer_id, size, elapsed);
+            peer_heights.record_content_success(peer_id);
+        }
         self.metrics.record_checkpoint_content_peer_request(
             &peer_label,
             ContentRequestOutcome::Success,
@@ -3055,12 +3133,18 @@ impl ContentFetch<'_> {
     /// Tries the peers that had the checkpoint when the download started, one at a time.
     async fn one_peer_at_a_time(&self, asked: &mut HashSet<PeerId>) -> FullContentsDownload {
         let mut kind = ContentRequestKind::First;
-        for peer in self.candidates() {
+        for mut peer in self.candidates() {
             if kind == ContentRequestKind::Fallback {
                 if self.too_slow_for_full_contents.load(Ordering::Relaxed) {
                     break;
                 }
-                self.wait_for_room().await;
+                let Some(current) = self
+                    .wait_for_room_and_reconnect(&peer.inner().peer_id())
+                    .await
+                else {
+                    continue;
+                };
+                peer = current;
                 self.metrics.inc_checkpoint_content_fallback_requests();
             }
             asked.insert(peer.inner().peer_id());
@@ -3083,7 +3167,12 @@ impl ContentFetch<'_> {
         asked: &HashSet<PeerId>,
     ) -> Option<VersionedFullCheckpointContents> {
         for peer in self.candidates().excluding(asked) {
-            self.wait_for_room().await;
+            let Some(peer) = self
+                .wait_for_room_and_reconnect(&peer.inner().peer_id())
+                .await
+            else {
+                continue;
+            };
             self.metrics.inc_checkpoint_content_fallback_requests();
             let response = self.request(peer, ContentRequestKind::Fallback).await;
             if let Some((contents, _size)) = self.record_response(response) {
@@ -3234,7 +3323,7 @@ impl ContentFetch<'_> {
                                 .reset(tokio::time::Instant::now() + hedge.delay);
                             continue;
                         }
-                        if self.is_limited() {
+                        if self.hedging_paused() {
                             next_hedge
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + CONTENT_CANDIDATE_POLL_INTERVAL);
@@ -3261,7 +3350,7 @@ impl ContentFetch<'_> {
                             .reset(tokio::time::Instant::now() + CONTENT_CANDIDATE_POLL_INTERVAL);
                         let peers = self.peers_with_checkpoint();
                         announcements.observe(&peers, self.network, self.metrics);
-                        if in_flight.len() >= MAX_CONCURRENT_CONTENT_REQUESTS || self.is_limited() {
+                        if in_flight.len() >= MAX_CONCURRENT_CONTENT_REQUESTS || self.hedging_paused() {
                             continue;
                         }
                         let Some((peer, event)) = in_flight_requests
@@ -3423,8 +3512,12 @@ where
             let too_slow = fetch.too_slow_for_full_contents.load(Ordering::Relaxed);
             match get_paginated_checkpoint_contents(&fetch, &store).await {
                 Some(elapsed) => {
-                    if too_slow && let Some(running) = fetch.running {
-                        running.start_timeout.record(elapsed.min(fetch.max_timeout));
+                    if fetch.full_contents_timed_out()
+                        && let Some(running) = fetch.running
+                    {
+                        running.start_timeout.record(
+                            (elapsed > fetch.timeout).then(|| elapsed.min(fetch.max_timeout)),
+                        );
                     }
                     true
                 }
@@ -3460,18 +3553,33 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
     store: &S,
 ) -> Option<Duration> {
     let peer_heights = fetch.peer_heights;
+    let sequence_number = *fetch.checkpoint.sequence_number();
+    let max_items = fetch
+        .running
+        .and_then(|running| {
+            running
+                .page_items
+                .lock()
+                .unwrap()
+                .get(&sequence_number)
+                .copied()
+        })
+        .unwrap_or(u64::MAX);
     let mut progress = PaginatedProgress {
         contents: None,
         next: 0,
-        max_items: u64::MAX,
+        max_items,
         last_page_len: None,
         elapsed: Duration::ZERO,
     };
     for peer in fetch.candidates() {
         let peer_id = peer.inner().peer_id();
         let elapsed_before = progress.elapsed;
-        match get_paginated_checkpoint_contents_from_peer(peer, store, fetch, &mut progress).await {
-            Ok(size) => {
+        match get_paginated_checkpoint_contents_from_peer(peer_id, store, fetch, &mut progress)
+            .await
+        {
+            Ok(None) => debug!("{peer_id} disconnected before a page was requested"),
+            Ok(Some(size)) => {
                 peer_heights.write().unwrap().record_success(
                     peer_id,
                     size,
@@ -3485,26 +3593,35 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
             }
         }
     }
+    if let Some(running) = fetch.running {
+        running
+            .page_items
+            .lock()
+            .unwrap()
+            .insert(sequence_number, progress.max_items);
+    }
     None
 }
 
 /// Downloads the rest of the checkpoint's contents from one peer in pages, starting from
-/// `progress`. Returns the number of bytes downloaded.
+/// `progress`. Returns the number of bytes downloaded, or `None` if the peer disconnected before a
+/// request was sent.
 async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
-    mut peer: StateSyncClient<anemo::Peer>,
+    peer_id: PeerId,
     store: &S,
     fetch: &ContentFetch<'_>,
     progress: &mut PaginatedProgress,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<Option<u64>> {
     let checkpoint = fetch.checkpoint;
     let sequence_number = *checkpoint.sequence_number();
     // Pages are bounded in bytes, not transactions, so the adaptive timeout for full
     // contents does not apply.
     let page_timeout = fetch.page_timeout();
-    let peer_id = peer.inner().peer_id();
     let mut size = 0;
     if progress.contents.is_none() {
-        fetch.wait_for_room().await;
+        let Some(mut peer) = fetch.wait_for_room_and_reconnect(&peer_id).await else {
+            return Ok(None);
+        };
         let contents = fetch
             .paginated_request(
                 &peer_id,
@@ -3541,7 +3658,10 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
                 .min(num_transactions),
         };
         let requested = request.end - request.start;
-        fetch.wait_for_room().await;
+        let Some(mut peer) = fetch.wait_for_room_and_reconnect(&peer_id).await else {
+            return Ok(None);
+        };
+        let page_start = progress.elapsed;
         let response = fetch
             .paginated_request(
                 &peer_id,
@@ -3559,8 +3679,7 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
             ),
             Err(e) => {
                 // A page can fail because it is too large to arrive in time, so ask the next
-                // peer for a smaller one. Pages never grow, so the download does not return to a
-                // page size that failed.
+                // peer for a smaller one.
                 progress.max_items =
                     (progress.last_page_len.unwrap_or(requested).min(requested) / 2).max(1);
                 anyhow::bail!("{e:?}");
@@ -3590,11 +3709,24 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
         store
             .insert_transactions_and_effects(&verified)
             .expect("store operation should not fail");
-        if let (Some(running), Some(mark)) = (fetch.running, mark) {
-            running.on_success(mark);
-        }
+        fetch
+            .peer_heights
+            .write()
+            .unwrap()
+            .record_content_success(peer_id);
         progress.next += verified.len() as u64;
         progress.last_page_len = Some(verified.len() as u64);
+        // The discarded full contents counted as one timeout, so the pages that replace them count
+        // as one success.
+        if (!fetch.full_contents_timed_out() || progress.next == num_transactions)
+            && let (Some(running), Some(mark)) = (fetch.running, mark)
+        {
+            running.on_success(mark);
+        }
+        // A page twice as large would take at most half the timeout.
+        if progress.elapsed - page_start < page_timeout / 4 {
+            progress.max_items = progress.max_items.saturating_mul(2);
+        }
     }
     store
         .insert_checkpoint_contents_digests(
@@ -3602,10 +3734,11 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
             progress.contents.take().expect("set above"),
         )
         .expect("store operation should not fail");
-    Ok(size)
+    Ok(Some(size))
 }
 
-/// A server limits a page to 16 MiB by default, so a page needs less time than full contents.
+/// A server limits a page to 16 MiB by default, so a page needs less time than full contents. A page
+/// may take longer only if half the configured maximum timeout is longer.
 const MAX_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// State of a paginated contents download, kept across peers.
@@ -3615,7 +3748,8 @@ struct PaginatedProgress {
     /// Index of the first transaction not yet stored.
     next: u64,
     /// Most transactions to request in one page. The server also limits each page by bytes.
-    /// Halved after a page fails, so that pages too large to arrive in time get smaller.
+    /// Halved after a page fails, so that pages too large to arrive in time get smaller, and
+    /// doubled after a page that took a small part of its timeout.
     max_items: u64,
     /// Length of the last page received.
     last_page_len: Option<u64>,
