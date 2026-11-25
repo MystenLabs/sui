@@ -65,11 +65,12 @@ use crate::metrics::SubscriptionFrameKind;
 use crate::metrics::SubscriptionStreamMetrics;
 use crate::read_mask_defaults;
 use crate::subscription::ExecutedTransactionMatches;
+use crate::subscription::PER_TX_SUBSCRIPTION_CHANNEL_SIZE;
 use crate::subscription::SubscriptionCheckpoint;
 use crate::subscription::SubscriptionKind;
 use crate::subscription::SubscriptionSpec;
+use crate::subscription::SubscriptionTip;
 use crate::subscription::SubscriptionUpdate;
-
 #[tonic::async_trait]
 impl SubscriptionService for RpcService {
     async fn subscribe_checkpoints(
@@ -151,7 +152,7 @@ impl SubscriptionService for RpcService {
             let mut pending_before_start: VecDeque<Arc<LocallyExecutedTransaction>> =
                 VecDeque::new();
             while let Some(update) = receiver.recv().await {
-                match update {
+                let drain_tip = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let checkpoint = &matched.checkpoint;
                         let Some(indices) = matched
@@ -194,41 +195,20 @@ impl SubscriptionService for RpcService {
                             yield Ok(response);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
                         }
+                        None
                     }
                     SubscriptionUpdate::ExecutedTransaction {
                         transaction,
                         watermark_tip,
                         ..
                     } => {
-                        let Some(tip) = watermark_tip else {
-                            pending_before_start.push_back(transaction);
-                            continue;
-                        };
-                        record_watermark_tick_coverage(
-                            &mut boundary,
-                            &mut entry_checkpoint,
-                            tip.checkpoint,
-                            &options,
-                        );
-                        let mut response = SubscribeTransactionsResponse::default();
-                        response.transaction = Some(render_executed_transaction_message(
-                            &service,
-                            &transaction.transaction,
-                            &transaction.object_set,
-                            Some(transaction.checkpoint),
-                            None,
-                            None,
-                            &read_mask,
-                        ));
-                        response.watermark = Some(transaction_tick_watermark(
-                            tip.checkpoint,
-                            tip.network_total_transactions,
-                            boundary,
-                        ));
-                        stream_metrics.observe_frame(&response, SubscriptionFrameKind::Payload);
-                        let yielded_at = Instant::now();
-                        yield Ok(response);
-                        stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                        if watermark_tip.is_none()
+                            && pending_before_start.len() >= PER_TX_SUBSCRIPTION_CHANNEL_SIZE
+                        {
+                            break;
+                        }
+                        pending_before_start.push_back(transaction);
+                        watermark_tip
                     }
                     SubscriptionUpdate::WatermarkTick { checkpoint: cp, tx_hi } => {
                         record_watermark_tick_coverage(
@@ -246,26 +226,39 @@ impl SubscriptionService for RpcService {
                         let yielded_at = Instant::now();
                         yield Ok(response);
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
-
-                        while let Some(transaction) = pending_before_start.pop_front() {
-                            let mut response = SubscribeTransactionsResponse::default();
-                            response.transaction = Some(render_executed_transaction_message(
-                                &service,
-                                &transaction.transaction,
-                                &transaction.object_set,
-                                Some(transaction.checkpoint),
-                                None,
-                                None,
-                                &read_mask,
-                            ));
-                            response.watermark =
-                                Some(transaction_tick_watermark(cp, tx_hi, boundary));
-                            stream_metrics
-                                .observe_frame(&response, SubscriptionFrameKind::Payload);
-                            let yielded_at = Instant::now();
-                            yield Ok(response);
-                            stream_metrics.observe_yield_wait(yielded_at.elapsed());
-                        }
+                        Some(SubscriptionTip {
+                            checkpoint: cp,
+                            network_total_transactions: tx_hi,
+                        })
+                    }
+                };
+                if let Some(tip) = drain_tip {
+                    record_watermark_tick_coverage(
+                        &mut boundary,
+                        &mut entry_checkpoint,
+                        tip.checkpoint,
+                        &options,
+                    );
+                    while let Some(transaction) = pending_before_start.pop_front() {
+                        let mut response = SubscribeTransactionsResponse::default();
+                        response.transaction = Some(render_executed_transaction_message(
+                            &service,
+                            &transaction.transaction,
+                            &transaction.object_set,
+                            transaction.checkpoint,
+                            None,
+                            None,
+                            &read_mask,
+                        ));
+                        response.watermark = Some(transaction_tick_watermark(
+                            tip.checkpoint,
+                            tip.network_total_transactions,
+                            boundary,
+                        ));
+                        stream_metrics.observe_frame(&response, SubscriptionFrameKind::Payload);
+                        let yielded_at = Instant::now();
+                        yield Ok(response);
+                        stream_metrics.observe_yield_wait(yielded_at.elapsed());
                     }
                 }
             }
@@ -303,7 +296,7 @@ impl SubscriptionService for RpcService {
                 ExecutedTransactionMatches,
             )> = VecDeque::new();
             while let Some(update) = receiver.recv().await {
-                match update {
+                let drain_tip = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let checkpoint = &matched.checkpoint;
                         let Some(pairs) = matched.matches.event_indices(checkpoint) else {
@@ -347,22 +340,51 @@ impl SubscriptionService for RpcService {
                             yield Ok(response);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
                         }
+                        None
                     }
                     SubscriptionUpdate::ExecutedTransaction {
                         transaction,
                         matches,
                         watermark_tip,
                     } => {
-                        let Some(tip) = watermark_tip else {
-                            pending_before_start.push_back((transaction, matches));
-                            continue;
-                        };
+                        if watermark_tip.is_none()
+                            && pending_before_start.len() >= PER_TX_SUBSCRIPTION_CHANNEL_SIZE
+                        {
+                            break;
+                        }
+                        pending_before_start.push_back((transaction, matches));
+                        watermark_tip
+                    }
+                    SubscriptionUpdate::WatermarkTick { checkpoint: cp, tx_hi } => {
                         record_watermark_tick_coverage(
                             &mut boundary,
                             &mut entry_checkpoint,
-                            tip.checkpoint,
+                            cp,
                             &options,
                         );
+                        let mut response = SubscribeEventsResponse::default();
+                        response.watermark = Some(event_tick_watermark(cp, tx_hi, boundary));
+                        stream_metrics.observe_frame(
+                            &response,
+                            SubscriptionFrameKind::Watermark,
+                        );
+                        let yielded_at = Instant::now();
+                        yield Ok(response);
+                        stream_metrics.observe_yield_wait(yielded_at.elapsed());
+                        Some(SubscriptionTip {
+                            checkpoint: cp,
+                            network_total_transactions: tx_hi,
+                        })
+                    }
+                };
+                if let Some(tip) = drain_tip {
+                    record_watermark_tick_coverage(
+                        &mut boundary,
+                        &mut entry_checkpoint,
+                        tip.checkpoint,
+                        &options,
+                    );
+                    while let Some((transaction, matches)) = pending_before_start.pop_front() {
                         let Some(event_indices) = matches.event_indices(&transaction.transaction)
                         else {
                             continue;
@@ -389,51 +411,6 @@ impl SubscriptionService for RpcService {
                             let yielded_at = Instant::now();
                             yield Ok(response);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
-                        }
-                    }
-                    SubscriptionUpdate::WatermarkTick { checkpoint: cp, tx_hi } => {
-                        record_watermark_tick_coverage(
-                            &mut boundary,
-                            &mut entry_checkpoint,
-                            cp,
-                            &options,
-                        );
-                        let mut response = SubscribeEventsResponse::default();
-                        response.watermark = Some(event_tick_watermark(cp, tx_hi, boundary));
-                        stream_metrics.observe_frame(
-                            &response,
-                            SubscriptionFrameKind::Watermark,
-                        );
-                        let yielded_at = Instant::now();
-                        yield Ok(response);
-                        stream_metrics.observe_yield_wait(yielded_at.elapsed());
-
-                        while let Some((transaction, matches)) = pending_before_start.pop_front() {
-                            let Some(event_indices) =
-                                matches.event_indices(&transaction.transaction)
-                            else {
-                                continue;
-                            };
-                            for ev in event_indices {
-                                let proto_event = render_event_message(
-                                    &service,
-                                    &transaction.transaction,
-                                    &transaction.object_set,
-                                    transaction.checkpoint,
-                                    None,
-                                    ev,
-                                    &read_mask,
-                                );
-                                let mut response = SubscribeEventsResponse::default();
-                                response.event = Some(proto_event);
-                                response.watermark =
-                                    Some(event_tick_watermark(cp, tx_hi, boundary));
-                                stream_metrics
-                                    .observe_frame(&response, SubscriptionFrameKind::Payload);
-                                let yielded_at = Instant::now();
-                                yield Ok(response);
-                                stream_metrics.observe_yield_wait(yielded_at.elapsed());
-                            }
                         }
                     }
                 }
@@ -589,7 +566,7 @@ fn render_transaction_message(
         service,
         &checkpoint.transactions()[index],
         checkpoint.object_set(),
-        Some(checkpoint.summary().sequence_number),
+        checkpoint.summary().sequence_number,
         Some(checkpoint.summary().timestamp_ms),
         Some(index as u64),
         read_mask,
@@ -600,7 +577,7 @@ fn render_executed_transaction_message(
     service: &RpcService,
     tx: &sui_types::full_checkpoint_content::ExecutedTransaction,
     object_set: &sui_types::full_checkpoint_content::ObjectSet,
-    checkpoint: Option<u64>,
+    checkpoint: u64,
     timestamp_ms: Option<u64>,
     transaction_index: Option<u64>,
     read_mask: &FieldMaskTree,
@@ -640,7 +617,7 @@ fn render_executed_transaction_message(
     }
 
     if read_mask.contains(ExecutedTransaction::CHECKPOINT_FIELD) {
-        message.checkpoint = checkpoint;
+        message.checkpoint = Some(checkpoint);
     }
     if read_mask.contains(ExecutedTransaction::TIMESTAMP_FIELD) {
         message.timestamp = timestamp_ms.map(sui_rpc::proto::timestamp_ms_to_proto);
@@ -879,5 +856,172 @@ mod tests {
         assert!(!first_ids.contains(&second_object));
         assert!(second_ids.contains(&second_object));
         assert!(!second_ids.contains(&first_object));
+    }
+
+    fn validator_rpc_service() -> (
+        RpcService,
+        crate::subscription::ValidatorSubscriptionChannels,
+    ) {
+        let registry = prometheus::Registry::new();
+        let (channels, handle) =
+            crate::subscription::SubscriptionService::build_for_locally_built_checkpoints(
+                &registry,
+                Some(25),
+                None,
+                Some(1),
+                Some(SubscriptionTip {
+                    checkpoint: 5,
+                    network_total_transactions: 50,
+                }),
+                None,
+            );
+        let mut service = crate::stub_store::StubStore::new().into_service();
+        service.with_subscription_service(handle);
+        (service, channels)
+    }
+
+    fn dummy_locally_executed_tx(
+        sequence_number: u64,
+        checkpoint: u64,
+        sender_idx: u8,
+    ) -> Arc<LocallyExecutedTransaction> {
+        let built = TestCheckpointBuilder::new(checkpoint)
+            .start_transaction(sender_idx)
+            .finish_transaction()
+            .build_checkpoint();
+        Arc::new(LocallyExecutedTransaction {
+            sequence_number,
+            checkpoint,
+            transaction: built.transactions.into_iter().next().unwrap(),
+            object_set: built.object_set,
+        })
+    }
+
+    fn dummy_locally_built_cp(
+        sequence_number: u64,
+        network_total_transactions: u64,
+        tx_count: usize,
+        barrier: u64,
+    ) -> Arc<sui_types::full_checkpoint_content::LocallyBuiltCheckpoint> {
+        let mut builder = TestCheckpointBuilder::new(sequence_number);
+        for i in 0..tx_count {
+            builder = builder.start_transaction(i as u8).finish_transaction();
+        }
+        let checkpoint = builder.build_checkpoint();
+        let mut summary = checkpoint.summary.into_data();
+        summary.network_total_transactions = network_total_transactions;
+        Arc::new(sui_types::full_checkpoint_content::LocallyBuiltCheckpoint {
+            summary,
+            contents: checkpoint.contents,
+            transactions: checkpoint.transactions,
+            object_set: checkpoint.object_set,
+            executed_tx_barrier: Some(barrier),
+        })
+    }
+
+    #[tokio::test]
+    async fn executed_tx_pending_before_start_drains_in_order_behind_start_tick() {
+        use futures::StreamExt as _;
+        use sui_rpc::field::FieldMask;
+        use sui_rpc::field::FieldMaskUtil;
+
+        let (service, channels) = validator_rpc_service();
+        // Start checkpoint 6 before subscribing so the stream enters at checkpoint 7.
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(0, 6, 1))
+            .await
+            .unwrap();
+        // Let the dispatcher observe seq 0 before subscribing.
+        tokio::task::yield_now().await;
+        // Ensure next_untouched_checkpoint is already >= 7 regardless of task scheduling.
+        channels
+            .next_untouched_checkpoint
+            .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
+
+        let mut request = SubscribeTransactionsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "digest",
+            "checkpoint",
+            "timestamp",
+            "transaction_index",
+        ]));
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // Two checkpoint-7 transactions execute before checkpoint 6 finishes building.
+        let tx1 = dummy_locally_executed_tx(1, 7, 1);
+        let tx2 = dummy_locally_executed_tx(2, 7, 2);
+        let d1 = tx1.transaction.effects.transaction_digest().base58_encode();
+        let d2 = tx2.transaction.effects.transaction_digest().base58_encode();
+        channels.executed_tx_sender.send(tx1).await.unwrap();
+        channels.executed_tx_sender.send(tx2).await.unwrap();
+
+        // Checkpoint 6 finishes building, releasing the initial tick and draining tx1 then tx2.
+        channels
+            .checkpoint_sender
+            .send(dummy_locally_built_cp(6, 51, 1, 1))
+            .unwrap();
+
+        let frame0 = stream.next().await.unwrap().unwrap();
+        assert!(frame0.transaction.is_none());
+        assert_eq!(frame0.watermark.as_ref().unwrap().checkpoint, Some(6));
+
+        let frame1 = stream.next().await.unwrap().unwrap();
+        let got1 = frame1.transaction.unwrap();
+        assert_eq!(got1.digest.as_deref(), Some(d1.as_str()));
+        assert_eq!(got1.checkpoint, Some(7));
+        assert_eq!(got1.timestamp, None);
+        assert_eq!(got1.transaction_index, None);
+        assert_eq!(frame1.watermark.as_ref().unwrap().checkpoint, Some(6));
+
+        let frame2 = stream.next().await.unwrap().unwrap();
+        let got2 = frame2.transaction.unwrap();
+        assert_eq!(got2.digest.as_deref(), Some(d2.as_str()));
+        assert_eq!(got2.checkpoint, Some(7));
+        assert_eq!(frame2.watermark.as_ref().unwrap().checkpoint, Some(6));
+    }
+
+    #[tokio::test]
+    async fn executed_tx_pending_before_start_closes_stream_when_cap_exceeded() {
+        use futures::StreamExt as _;
+
+        let (service, channels) = validator_rpc_service();
+        channels
+            .next_untouched_checkpoint
+            .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
+
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // Checkpoint 6 stalls forever while > PER_TX_SUBSCRIPTION_CHANNEL_SIZE
+        // checkpoint-7 transactions arrive; the stream must close instead of
+        // buffering unboundedly.
+        let sender = channels.executed_tx_sender.clone();
+        let tx_template = dummy_locally_executed_tx(0, 7, 1);
+        tokio::spawn(async move {
+            for seq in 0..=(PER_TX_SUBSCRIPTION_CHANNEL_SIZE as u64) {
+                let tx = Arc::new(LocallyExecutedTransaction {
+                    sequence_number: seq,
+                    checkpoint: 7,
+                    transaction: tx_template.transaction.clone(),
+                    object_set: tx_template.object_set.clone(),
+                });
+                if sender.send(tx).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream closes promptly once pre-start cap is reached");
+        assert!(result.is_none());
     }
 }

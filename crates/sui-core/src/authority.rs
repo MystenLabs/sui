@@ -1128,7 +1128,7 @@ pub struct AuthorityState {
     /// Publishes each transaction as soon as it executes on a validator with
     /// `rpc.enable-validator-rpc` enabled. Set once at startup before consensus
     /// and checkpoint execution start.
-    locally_executed_transaction_publisher: OnceLock<LocallyExecutedTransactionPublisher>,
+    locally_executed_transaction_publisher: OnceLock<Arc<LocallyExecutedTransactionPublisher>>,
 }
 
 /// The authority state encapsulates all state, drives execution, and ensures safety.
@@ -1152,7 +1152,7 @@ impl AuthorityState {
 
     pub fn set_locally_executed_transaction_publisher(
         &self,
-        publisher: LocallyExecutedTransactionPublisher,
+        publisher: Arc<LocallyExecutedTransactionPublisher>,
     ) {
         assert!(
             self.locally_executed_transaction_publisher
@@ -1164,7 +1164,7 @@ impl AuthorityState {
 
     pub(crate) fn locally_executed_transaction_publisher(
         &self,
-    ) -> Option<&LocallyExecutedTransactionPublisher> {
+    ) -> Option<&Arc<LocallyExecutedTransactionPublisher>> {
         self.locally_executed_transaction_publisher.get()
     }
 
@@ -2070,6 +2070,9 @@ impl AuthorityState {
                     debug_fatal!(
                         "validator executed transaction {tx_digest:?} without a pre-assigned checkpoint_seq"
                     );
+                    if publisher.has_active_subscribers() {
+                        publisher.record_gap();
+                    }
                     return None;
                 };
                 let object_set = executed_tx_object_set?;
@@ -2090,7 +2093,7 @@ impl AuthorityState {
                         .unchanged_loaded_runtime_objects
                         .clone(),
                 };
-                let slot = publisher.reserve()?;
+                let slot = publisher.reserve();
                 Some((slot, checkpoint, executed_tx, object_set))
             });
 
@@ -2509,36 +2512,41 @@ impl AuthorityState {
                 &read_objects,
             );
 
-        let executed_tx_object_set = (self.locally_executed_transaction_publisher.get().is_some()
-            && execution_env.checkpoint_seq.is_some())
-        .then(|| {
-            let keys = sui_types::storage::get_transaction_object_set(
-                certificate.transaction_data(),
-                &effects,
-                &unchanged_loaded_runtime_objects,
-            );
-            let mut object_set = ObjectSet::default();
-            for key in keys {
-                if let Some(obj) = inner_temp_store
-                    .written
-                    .get(&key.0)
-                    .filter(|o| o.version() == key.1)
-                {
-                    object_set.insert(obj.clone());
-                } else if let Some(obj) = inner_temp_store
-                    .input_objects
-                    .get(&key.0)
-                    .filter(|o| o.version() == key.1)
-                {
-                    object_set.insert(obj.clone());
-                } else if let Some(obj) = read_objects.get(&key) {
-                    object_set.insert(obj.clone());
-                } else if let Some(obj) = self.get_object_store().get_object_by_key(&key.0, key.1) {
-                    object_set.insert(obj);
+        let executed_tx_object_set = self
+            .locally_executed_transaction_publisher
+            .get()
+            .zip(execution_env.checkpoint_seq)
+            .filter(|(publisher, checkpoint)| publisher.should_publish(*checkpoint))
+            .map(|_| {
+                let keys = sui_types::storage::get_transaction_object_set(
+                    certificate.transaction_data(),
+                    &effects,
+                    &unchanged_loaded_runtime_objects,
+                );
+                let mut object_set = ObjectSet::default();
+                for key in keys {
+                    if let Some(obj) = inner_temp_store
+                        .written
+                        .get(&key.0)
+                        .filter(|o| o.version() == key.1)
+                    {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) = inner_temp_store
+                        .input_objects
+                        .get(&key.0)
+                        .filter(|o| o.version() == key.1)
+                    {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) = read_objects.get(&key) {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) =
+                        self.get_object_store().get_object_by_key(&key.0, key.1)
+                    {
+                        object_set.insert(obj);
+                    }
                 }
-            }
-            object_set
-        });
+                object_set
+            });
 
         self.update_metrics(certificate, &inner_temp_store, &effects);
 

@@ -622,9 +622,13 @@ impl SuiNode {
         let backpressure_manager =
             BackpressureManager::new_from_checkpoint_store(&checkpoint_store, &prometheus_registry);
 
-        let store =
-            AuthorityStore::open(perpetual_tables, &genesis, &config, &prometheus_registry).await?;
-
+        let store = AuthorityStore::open(
+            perpetual_tables.clone(),
+            &genesis,
+            &config,
+            &prometheus_registry,
+        )
+        .await?;
         let cur_epoch = store.get_recovery_epoch_at_restart()?;
         let committee = committee_store
             .get_committee(&cur_epoch)?
@@ -910,6 +914,11 @@ impl SuiNode {
             None
         };
 
+        let highest_committed_checkpoint = (!node_role.is_fullnode()
+            && config.rpc().is_some_and(|rpc| rpc.enable_validator_rpc()))
+        .then(|| perpetual_tables.get_highest_committed_checkpoint())
+        .transpose()?
+        .flatten();
         let (http_servers, subscription_service_checkpoint_sender, locally_built_checkpoint_sender) =
             build_http_servers(
                 state.clone(),
@@ -921,9 +930,9 @@ impl SuiNode {
                 node_role,
                 embedded_rpc_store.as_ref(),
                 rpc_runtime.as_ref(),
+                highest_committed_checkpoint,
             )
             .await?;
-
         let locally_built_checkpoint_publisher = match locally_built_checkpoint_sender {
             Some(sender) => {
                 let highest_executed_checkpoint =
@@ -3012,6 +3021,7 @@ async fn build_http_servers(
     node_role: NodeRole,
     embedded_rpc_store: Option<&EmbeddedRpcStore>,
     rpc_runtime: Option<&tokio::runtime::Handle>,
+    highest_committed_checkpoint: Option<u64>,
 ) -> Result<(
     HttpServers,
     Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
@@ -3030,6 +3040,7 @@ async fn build_http_servers(
             prometheus_registry,
             server_version,
             rpc_runtime,
+            highest_committed_checkpoint,
         )
         .await?;
         return Ok((
@@ -3208,6 +3219,7 @@ async fn build_validator_rpc_router(
     prometheus_registry: &Registry,
     server_version: ServerVersion,
     rpc_runtime: Option<&tokio::runtime::Handle>,
+    highest_committed_checkpoint: Option<u64>,
 ) -> Result<(
     axum::Router,
     tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
@@ -3219,18 +3231,20 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
-    let (locally_built_checkpoint_sender, locally_executed_tx_sender, subscription_service_handle) =
-        on_rpc_runtime(rpc_runtime, || {
-            SubscriptionService::build_for_locally_built_checkpoints(
-                prometheus_registry,
-                rpc_config.subscription_watermark_interval,
-                rpc_config.subscription_max_subscribers,
-                Some(rpc_config.subscription_shards()),
-                initial_subscription_tip,
-            )
-        });
+    let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
+        SubscriptionService::build_for_locally_built_checkpoints(
+            prometheus_registry,
+            rpc_config.subscription_watermark_interval,
+            rpc_config.subscription_max_subscribers,
+            Some(rpc_config.subscription_shards()),
+            initial_subscription_tip,
+            highest_committed_checkpoint,
+        )
+    });
     state.set_locally_executed_transaction_publisher(LocallyExecutedTransactionPublisher::new(
-        locally_executed_tx_sender,
+        channels.executed_tx_sender,
+        channels.active_tx_and_event_subscribers,
+        channels.next_untouched_checkpoint,
     ));
 
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
@@ -3240,10 +3254,7 @@ async fn build_validator_rpc_router(
     rpc_service.with_subscription_service(subscription_service_handle);
     rpc_service.with_validator_role();
 
-    Ok((
-        rpc_service.into_router().await,
-        locally_built_checkpoint_sender,
-    ))
+    Ok((rpc_service.into_router().await, channels.checkpoint_sender))
 }
 
 fn with_rpc_http_layers(router: axum::Router) -> axum::Router {

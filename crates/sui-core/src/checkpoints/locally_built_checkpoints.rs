@@ -5,9 +5,6 @@
 //! certifies them, the ones it executes without having built them first, and each transaction as
 //! soon as it executes.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-
 use super::checkpoint_executor::load_executed_transactions;
 use super::{CheckpointOutput, CheckpointStore};
 use crate::authority::AuthorityState;
@@ -16,6 +13,9 @@ use async_trait::async_trait;
 use mysten_common::ZipDebugEqIteratorExt;
 use mysten_metrics::spawn_monitored_task;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use sui_types::error::{SuiErrorKind, SuiResult};
 use sui_types::full_checkpoint_content::{
     ExecutedTransaction, LocallyBuiltCheckpoint, LocallyExecutedTransaction, ObjectSet,
@@ -164,7 +164,7 @@ async fn load_locally_built_checkpoint(
     // is strictly less than this barrier.
     let executed_tx_barrier = state
         .locally_executed_transaction_publisher()
-        .map(LocallyExecutedTransactionPublisher::next_sequence_number);
+        .map(|publisher| publisher.next_sequence_number());
     let transactions = cache
         .multi_get_transaction_blocks(&tx_digests)
         .into_iter()
@@ -203,19 +203,23 @@ async fn load_locally_built_checkpoint(
 ///    slots from the head into the non-blocking channel. Dropping an
 ///    unpublished slot cancels it so later slots never wedge; skipping its
 ///    sequence number surfaces as a gap to downstream consumers.
-#[derive(Clone)]
 pub struct LocallyExecutedTransactionPublisher {
-    inner: Arc<LocallyExecutedTransactionPublisherInner>,
-}
-
-struct LocallyExecutedTransactionPublisherInner {
     state: Mutex<CommitQueue>,
     sender: mpsc::Sender<Arc<LocallyExecutedTransaction>>,
+    /// Shared with `SubscriptionService`: zero means no per-transaction
+    /// subscriber is active, so execution skips `ObjectSet` building, cloning,
+    /// and `CommitQueue` locking.
+    active_subscribers: Arc<AtomicUsize>,
+    /// Lowest checkpoint for which no transaction has started executing in this
+    /// process (or been pre-committed before startup). Forms a `SeqCst` Dekker
+    /// pair with `active_subscribers`: execution advances this before loading
+    /// `active_subscribers`, while admission increments `active_subscribers`
+    /// before loading this value into `min_checkpoint`.
+    next_untouched_checkpoint: Arc<AtomicU64>,
 }
 
 struct CommitQueue {
     head_seq: u64,
-    next_seq: u64,
     slots: VecDeque<CommitSlotState>,
 }
 
@@ -226,52 +230,73 @@ enum CommitSlotState {
 }
 
 pub(crate) struct ExecutedTransactionSlot {
-    inner: Arc<LocallyExecutedTransactionPublisherInner>,
+    publisher: Arc<LocallyExecutedTransactionPublisher>,
     sequence_number: u64,
     completed: bool,
 }
 
 impl LocallyExecutedTransactionPublisher {
-    pub fn new(sender: mpsc::Sender<Arc<LocallyExecutedTransaction>>) -> Self {
-        Self {
-            inner: Arc::new(LocallyExecutedTransactionPublisherInner {
-                state: Mutex::new(CommitQueue {
-                    head_seq: 0,
-                    next_seq: 0,
-                    slots: VecDeque::new(),
-                }),
-                sender,
+    pub fn new(
+        sender: mpsc::Sender<Arc<LocallyExecutedTransaction>>,
+        active_subscribers: Arc<AtomicUsize>,
+        next_untouched_checkpoint: Arc<AtomicU64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CommitQueue {
+                head_seq: 0,
+                slots: VecDeque::new(),
             }),
-        }
+            sender,
+            active_subscribers,
+            next_untouched_checkpoint,
+        })
     }
 
     /// Next sequence number that will be assigned to a newly reserved commit
     /// slot. Every transaction that already reserved a slot has a strictly
     /// smaller sequence number.
     pub fn next_sequence_number(&self) -> u64 {
-        self.inner.state.lock().next_seq
+        let queue = self.state.lock();
+        queue.head_seq + queue.slots.len() as u64
+    }
+
+    /// Records that `checkpoint` has begun executing and returns whether any
+    /// transaction or event subscriber is active.
+    ///
+    /// Both operations use `SeqCst` to pair with subscriber admission, which
+    /// increments `active_subscribers` before reading `next_untouched_checkpoint`.
+    /// Any transaction that sees `false` here is therefore guaranteed to belong
+    /// to a checkpoint strictly below any concurrently admitted subscriber's
+    /// entry checkpoint.
+    pub(crate) fn should_publish(&self, checkpoint: CheckpointSequenceNumber) -> bool {
+        self.next_untouched_checkpoint
+            .fetch_max(checkpoint.saturating_add(1), Ordering::SeqCst);
+        self.active_subscribers.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn has_active_subscribers(&self) -> bool {
+        self.active_subscribers.load(Ordering::SeqCst) > 0
     }
 
     /// Claims the next sequence number before writing transaction outputs to
-    /// the cache. Returns `None` once the receiving subscription service has
-    /// shut down.
-    pub(crate) fn reserve(&self) -> Option<ExecutedTransactionSlot> {
-        if self.inner.sender.is_closed() {
-            return None;
-        }
-        let mut queue = self.inner.state.lock();
-        let sequence_number = queue.next_seq;
-        queue.next_seq += 1;
+    /// the cache.
+    pub(crate) fn reserve(self: &Arc<Self>) -> ExecutedTransactionSlot {
+        let mut queue = self.state.lock();
+        let sequence_number = queue.head_seq + queue.slots.len() as u64;
         queue.slots.push_back(CommitSlotState::Pending);
-        Some(ExecutedTransactionSlot {
-            inner: Arc::clone(&self.inner),
+        ExecutedTransactionSlot {
+            publisher: Arc::clone(self),
             sequence_number,
             completed: false,
-        })
+        }
     }
-}
 
-impl LocallyExecutedTransactionPublisherInner {
+    /// Consumes and cancels one sequence number so downstream consumers observe
+    /// a `SourceGap` instead of silently missing an unpublishable transaction.
+    pub(crate) fn record_gap(self: &Arc<Self>) {
+        drop(self.reserve());
+    }
+
     fn complete_slot(&self, sequence_number: u64, state: CommitSlotState) {
         let mut queue = self.state.lock();
         let offset = (sequence_number - queue.head_seq) as usize;
@@ -311,7 +336,7 @@ impl ExecutedTransactionSlot {
             transaction,
             object_set,
         });
-        self.inner
+        self.publisher
             .complete_slot(self.sequence_number, CommitSlotState::Ready(tx));
     }
 }
@@ -319,7 +344,7 @@ impl ExecutedTransactionSlot {
 impl Drop for ExecutedTransactionSlot {
     fn drop(&mut self) {
         if !self.completed {
-            self.inner
+            self.publisher
                 .complete_slot(self.sequence_number, CommitSlotState::Cancelled);
         }
     }
@@ -330,6 +355,26 @@ mod tests {
     use super::*;
     use sui_types::effects::TransactionEffectsAPI;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
+
+    fn test_publisher(
+        capacity: usize,
+        active_count: usize,
+    ) -> (
+        Arc<LocallyExecutedTransactionPublisher>,
+        mpsc::Receiver<Arc<LocallyExecutedTransaction>>,
+        Arc<AtomicUsize>,
+        Arc<AtomicU64>,
+    ) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        let active = Arc::new(AtomicUsize::new(active_count));
+        let next_untouched = Arc::new(AtomicU64::new(0));
+        let publisher = LocallyExecutedTransactionPublisher::new(
+            sender,
+            Arc::clone(&active),
+            Arc::clone(&next_untouched),
+        );
+        (publisher, receiver, active, next_untouched)
+    }
 
     fn dummy_executed_tx(sender_idx: u8) -> (ExecutedTransaction, ObjectSet) {
         let checkpoint = TestCheckpointBuilder::new(1)
@@ -344,12 +389,11 @@ mod tests {
 
     #[test]
     fn publisher_preserves_reservation_order_under_out_of_order_completion() {
-        let (sender, mut receiver) = mpsc::channel(8);
-        let publisher = LocallyExecutedTransactionPublisher::new(sender);
+        let (publisher, mut receiver, _, _) = test_publisher(8, 1);
 
-        let slot0 = publisher.reserve().unwrap();
-        let slot1 = publisher.reserve().unwrap();
-        let slot2 = publisher.reserve().unwrap();
+        let slot0 = publisher.reserve();
+        let slot1 = publisher.reserve();
+        let slot2 = publisher.reserve();
         assert_eq!(publisher.next_sequence_number(), 3);
 
         let (tx0, objs0) = dummy_executed_tx(0);
@@ -383,12 +427,11 @@ mod tests {
 
     #[test]
     fn dropped_slot_cancels_without_wedging_later_slots() {
-        let (sender, mut receiver) = mpsc::channel(8);
-        let publisher = LocallyExecutedTransactionPublisher::new(sender);
+        let (publisher, mut receiver, _, _) = test_publisher(8, 1);
 
-        let slot0 = publisher.reserve().unwrap();
-        let slot1 = publisher.reserve().unwrap();
-        let slot2 = publisher.reserve().unwrap();
+        let slot0 = publisher.reserve();
+        let slot1 = publisher.reserve();
+        let slot2 = publisher.reserve();
 
         let (tx0, objs0) = dummy_executed_tx(0);
         let (tx2, objs2) = dummy_executed_tx(2);
@@ -405,24 +448,54 @@ mod tests {
 
     #[test]
     fn full_channel_drops_without_blocking_and_exposes_sequence_gap() {
-        let (sender, mut receiver) = mpsc::channel(1);
-        let publisher = LocallyExecutedTransactionPublisher::new(sender);
+        let (publisher, mut receiver, _, _) = test_publisher(1, 1);
 
         let (tx0, objs0) = dummy_executed_tx(0);
         let (tx1, objs1) = dummy_executed_tx(1);
         let (tx2, objs2) = dummy_executed_tx(2);
 
-        publisher.reserve().unwrap().publish(1, tx0, objs0);
+        publisher.reserve().publish(1, tx0, objs0);
         // Channel capacity is 1, so seq 1 is dropped without blocking.
-        publisher.reserve().unwrap().publish(1, tx1, objs1);
+        publisher.reserve().publish(1, tx1, objs1);
 
         let first = receiver.try_recv().unwrap();
         assert_eq!(first.sequence_number, 0);
         assert!(receiver.try_recv().is_err());
 
         // Next publish carries seq 2 so consumers detect the skipped seq 1.
-        publisher.reserve().unwrap().publish(1, tx2, objs2);
+        publisher.reserve().publish(1, tx2, objs2);
         let next = receiver.try_recv().unwrap();
         assert_eq!(next.sequence_number, 2);
+    }
+
+    #[test]
+    fn should_publish_advances_next_untouched_checkpoint_even_when_idle() {
+        let (publisher, _receiver, active, next_untouched) = test_publisher(8, 0);
+
+        assert!(!publisher.should_publish(6));
+        assert_eq!(next_untouched.load(Ordering::SeqCst), 7);
+        // Lower checkpoint never moves next_untouched backwards.
+        assert!(!publisher.should_publish(4));
+        assert_eq!(next_untouched.load(Ordering::SeqCst), 7);
+
+        active.store(1, Ordering::SeqCst);
+        assert!(publisher.should_publish(7));
+        assert_eq!(next_untouched.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn record_gap_skips_sequence_number_without_wedging() {
+        let (publisher, mut receiver, _, _) = test_publisher(8, 1);
+        let (tx0, objs0) = dummy_executed_tx(0);
+        let (tx2, objs2) = dummy_executed_tx(2);
+
+        publisher.reserve().publish(1, tx0, objs0);
+        publisher.record_gap();
+        publisher.reserve().publish(1, tx2, objs2);
+
+        let seqs: Vec<u64> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|t| t.sequence_number)
+            .collect();
+        assert_eq!(seqs, vec![0, 2]);
     }
 }

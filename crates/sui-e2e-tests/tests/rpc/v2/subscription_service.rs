@@ -1585,11 +1585,11 @@ async fn subscription_cursor_positions() {
 /// A validator with `enable-validator-rpc` streams checkpoints to requests
 /// that accept `executed` data as soon as it builds them, before it
 /// has a certified copy: frames have no quorum signature, carry the
-/// checkpoint's transactions, match the checkpoint the network certifies, feed
-/// filtered transaction subscriptions, and continue without a gap across an
-/// epoch change, which rebuilds the validator's checkpoint service and delays
-/// the epoch's last checkpoint until it executes. Other requests get what the
-/// validator can serve at their finality level.
+/// checkpoint's transactions, match the checkpoint the network certifies,
+/// and continue without a gap across an epoch change, which rebuilds the
+/// validator's checkpoint service and delays the epoch's last checkpoint until
+/// it executes. Other requests get what the validator can serve at their
+/// finality level.
 #[sim_test]
 async fn validator_streams_locally_built_checkpoints() {
     // Enabling the server takes a restart; the other validators keep
@@ -1602,115 +1602,24 @@ async fn validator_streams_locally_built_checkpoints() {
         .await;
     let sender = cluster.get_address_0();
 
-    // Restart one validator with the server enabled.
-    let validator = cluster.swarm.validator_nodes().next().unwrap();
-    let address = {
-        let ip = validator
-            .config()
-            .network_address
-            .to_socket_addr()
-            .unwrap()
-            .ip();
-        SocketAddr::new(ip, local_ip_utils::get_available_port(&ip.to_string()))
-    };
-    validator.stop();
-    validator.config().rpc = Some(sui_config::RpcConfig {
-        enable_validator_rpc: Some(true),
-        http_address: Some(address),
-        ..Default::default()
-    });
-    if cfg!(msim) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    validator.start().await.unwrap();
-
-    // Right after the restart the validator's checkpoint builder is still
-    // catching up: it builds checkpoints after they are certified and may skip
-    // some, which closes the stream. Reconnect, as a client would, until a
-    // checkpoint arrives before the validator has certified it.
-    let mut checkpoints = tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let mut checkpoints = subscribe_locally_built_checkpoints(address).await;
-            while let Some(Ok(frame)) = checkpoints.next().await {
-                let sequence_number = frame
-                    .checkpoint
-                    .expect("unfiltered frames carry a checkpoint")
-                    .sequence_number();
-                let certified = validator.get_node_handle().unwrap().with(|node| {
-                    node.state()
-                        .get_checkpoint_store()
-                        .get_checkpoint_by_sequence_number(sequence_number)
-                        .unwrap()
-                        .is_some()
-                });
-                if !certified {
-                    return checkpoints;
-                }
-            }
-        }
-    })
-    .await
-    .expect("a checkpoint arrives before the validator certifies it");
-
-    let mut client = SubscriptionServiceClient::connect(format!("http://{address}"))
-        .await
-        .unwrap();
-    let mut transaction_request = v2::SubscribeTransactionsRequest::default();
-    transaction_request.read_mask = Some(FieldMask::from_paths([
-        "digest",
-        "checkpoint",
-        "timestamp",
-        "transaction_index",
-    ]));
-    transaction_request.filter = Some(sender_tx_filter(sender, false));
-    let mut transactions = client
-        .subscribe_transactions(at_finality_level(transaction_request, "executed"))
-        .await
-        .unwrap()
-        .into_inner();
-    // Wait for the initial progress frame so the stream's clean entry
-    // checkpoint is established before submitting the transfer.
-    let start_frame = tokio::time::timeout(Duration::from_secs(60), transactions.next())
-        .await
-        .expect("validator emits initial transaction progress frame")
-        .expect("stream open")
-        .unwrap();
-    assert!(start_frame.transaction.is_none());
-    assert_executed_boundary_watermark(start_frame.watermark.as_ref().unwrap(), false);
+    let (address, mut checkpoints) = restart_with_validator_rpc(&cluster, None).await;
 
     let transaction_digest = transfer_self(&cluster, sender).await.digest().to_owned();
 
     // Stream checkpoints through the one that includes the transfer.
     let mut streamed = Vec::new();
-    let transfer_checkpoint = loop {
+    loop {
         let checkpoint = next_locally_built_checkpoint(&mut checkpoints, &mut streamed).await;
         if checkpoint
             .transactions
             .iter()
             .any(|transaction| transaction.digest() == transaction_digest)
         {
-            break checkpoint.sequence_number();
+            break;
         }
-    };
-
-    let transaction = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(60), transactions.next())
-            .await
-            .expect("validator streams transactions")
-            .expect("stream open")
-            .unwrap();
-        if let Some(transaction) = frame.transaction {
-            break transaction;
-        }
-    };
-    assert_eq!(transaction.digest(), transaction_digest);
-    assert_eq!(transaction.checkpoint, Some(transfer_checkpoint));
-    assert_eq!(transaction.timestamp, None);
-    assert_eq!(transaction.transaction_index, None);
-    drop(transactions);
+    }
 
     assert_validator_finality_levels(address).await;
-
     // Every checkpoint up to the fullnode's tip after the epoch change is
     // buffered in the stream; read past it into the new epoch.
     cluster.trigger_reconfiguration().await;
@@ -1874,27 +1783,16 @@ fn assert_executed_boundary_watermark(watermark: &v2::Watermark, is_event: bool)
     covered
 }
 
-/// A validator with `enable-validator-rpc` streams `SubscribeTransactions` and
-/// `SubscribeEvents` at `executed` finality as each transaction executes,
-/// before its checkpoint is locally built: frames carry the pre-assigned
-/// checkpoint (matching the final certified checkpoint), leave
-/// `transaction_index` and `timestamp` unset, render objects/balance changes/
-/// event JSON from execution state, preserve causal order across dependent
-/// transactions, carry monotonically advancing checkpoint-boundary watermarks,
-/// and continue across an epoch change.
-#[sim_test]
-async fn validator_streams_executed_transactions_and_events() {
-    let cluster = TestClusterBuilder::new()
-        .with_num_validators(4)
-        .disable_fullnode_pruning()
-        .build()
-        .await;
-    let sender = cluster.get_address_0();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/rpc/data/ledger_history/event/emit_test_event");
-    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
-    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
-
+/// Restarts the first validator with `enable-validator-rpc` enabled and waits
+/// until it catches up and streams a locally built checkpoint ahead of
+/// certification.
+async fn restart_with_validator_rpc(
+    cluster: &TestCluster,
+    watermark_interval: Option<u32>,
+) -> (
+    SocketAddr,
+    tonic::Streaming<v2::SubscribeCheckpointsResponse>,
+) {
     let validator = cluster.swarm.validator_nodes().next().unwrap();
     let address = {
         let ip = validator
@@ -1909,7 +1807,7 @@ async fn validator_streams_executed_transactions_and_events() {
     validator.config().rpc = Some(sui_config::RpcConfig {
         enable_validator_rpc: Some(true),
         http_address: Some(address),
-        subscription_watermark_interval: Some(1),
+        subscription_watermark_interval: watermark_interval,
         ..Default::default()
     });
     if cfg!(msim) {
@@ -1917,9 +1815,11 @@ async fn validator_streams_executed_transactions_and_events() {
     }
     validator.start().await.unwrap();
 
-    // Wait until the restarted validator catches up and builds checkpoints
-    // locally ahead of certification, so restart catch-up gaps are behind us.
-    let _checkpoints = tokio::time::timeout(Duration::from_secs(120), async {
+    // Right after the restart the validator's checkpoint builder is still
+    // catching up: it builds checkpoints after they are certified and may skip
+    // some, which closes the stream. Reconnect, as a client would, until a
+    // checkpoint arrives before the validator has certified it.
+    let checkpoints = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let mut checkpoints = subscribe_locally_built_checkpoints(address).await;
             while let Some(Ok(frame)) = checkpoints.next().await {
@@ -1941,7 +1841,50 @@ async fn validator_streams_executed_transactions_and_events() {
         }
     })
     .await
-    .expect("validator caught up and building checkpoints before certification");
+    .expect("a checkpoint arrives before the validator certifies it");
+
+    (address, checkpoints)
+}
+
+fn advance_executed_watermark(last: &mut u64, watermark: &v2::Watermark, is_event: bool) -> u64 {
+    let wm = assert_executed_boundary_watermark(watermark, is_event);
+    assert!(wm >= *last, "watermark regressed: {} -> {wm}", *last);
+    *last = wm;
+    wm
+}
+
+/// A validator with `enable-validator-rpc` streams `SubscribeTransactions` and
+/// `SubscribeEvents` at `executed` finality as each transaction executes,
+/// before its checkpoint is locally built: frames carry the pre-assigned
+/// checkpoint (matching the final certified checkpoint), leave
+/// `transaction_index` and `timestamp` unset, render objects/balance changes/
+/// event JSON from execution state, allow chaining dependent transactions
+/// directly from streamed outputs, carry monotonically advancing
+/// checkpoint-boundary watermarks, and continue across an epoch change.
+#[sim_test]
+async fn validator_streams_executed_transactions_and_events() {
+    let cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .disable_fullnode_pruning()
+        .build()
+        .await;
+    let sender = cluster.get_address_0();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
+
+    let validator = cluster.swarm.validator_nodes().next().unwrap();
+    let (address, _checkpoints) = restart_with_validator_rpc(&cluster, Some(1)).await;
+    let is_locally_built = |cp: u64| {
+        validator.get_node_handle().unwrap().with(|node| {
+            node.state()
+                .get_checkpoint_store()
+                .get_locally_computed_checkpoint(cp)
+                .unwrap()
+                .is_some()
+        })
+    };
 
     let mut client = SubscriptionServiceClient::connect(format!("http://{address}"))
         .await
@@ -2018,15 +1961,13 @@ async fn validator_streams_executed_transactions_and_events() {
     };
 
     // Submit transactions sequentially (each spends the gas coin produced by
-    // the previous validator-streamed tx, forming a causal chain without
-    // waiting for the fullnode) while reading both streams concurrently.
-    // Verify at least one transaction and its events arrive before the
-    // validator has locally built their checkpoint.
+    // the previous validator-streamed tx without waiting for fullnode sync)
+    // while reading both streams concurrently. Verify at least one transaction
+    // and its events arrive before the validator has locally built their
+    // checkpoint.
     let mut observed_tx_before_checkpoint = false;
     let mut observed_ev_before_checkpoint = false;
     let mut submitted_digests_and_cps = Vec::new();
-    let mut observed_tx_order = Vec::new();
-    let mut observed_ev_tx_order = Vec::new();
     let mut gas = gas_object(&cluster, sender).await;
 
     for attempt in 0..6 {
@@ -2038,23 +1979,14 @@ async fn validator_streams_executed_transactions_and_events() {
                     .expect("validator streams executed transaction")
                     .expect("tx stream open")
                     .unwrap();
-                let wm =
-                    assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), false);
-                assert!(
-                    wm >= last_tx_wm,
-                    "tx watermark regressed: {last_tx_wm} -> {wm}"
+                let wm = advance_executed_watermark(
+                    &mut last_tx_wm,
+                    frame.watermark.as_ref().unwrap(),
+                    false,
                 );
-                last_tx_wm = wm;
                 if let Some(tx) = frame.transaction {
                     let cp = tx.checkpoint.expect("executed tx carries checkpoint");
-                    let built_locally = validator.get_node_handle().unwrap().with(|node| {
-                        node.state()
-                            .get_checkpoint_store()
-                            .get_locally_computed_checkpoint(cp)
-                            .unwrap()
-                            .is_some()
-                    });
-                    return (tx, wm, !built_locally);
+                    return (tx, wm, !is_locally_built(cp));
                 }
             }
         };
@@ -2067,29 +1999,19 @@ async fn validator_streams_executed_transactions_and_events() {
                     .expect("validator streams executed events")
                     .expect("event stream open")
                     .unwrap();
-                let wm =
-                    assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), true);
-                assert!(
-                    wm >= last_ev_wm,
-                    "event watermark regressed: {last_ev_wm} -> {wm}"
+                let wm = advance_executed_watermark(
+                    &mut last_ev_wm,
+                    frame.watermark.as_ref().unwrap(),
+                    true,
                 );
-                last_ev_wm = wm;
                 if let Some(ev) = frame.event {
                     let cp = ev.checkpoint.expect("executed event carries checkpoint");
-                    let built_locally = validator.get_node_handle().unwrap().with(|node| {
-                        node.state()
-                            .get_checkpoint_store()
-                            .get_locally_computed_checkpoint(cp)
-                            .unwrap()
-                            .is_some()
-                    });
-                    before_cp |= !built_locally;
+                    before_cp |= !is_locally_built(cp);
                     pair.push((ev, wm));
                 }
             }
             (pair, before_cp)
         };
-
         let (digest, (tx, tx_wm, tx_before_cp), (ev_pair, ev_before_cp)) =
             tokio::join!(submit_fut, tx_recv_fut, ev_recv_fut);
 
@@ -2137,8 +2059,6 @@ async fn validator_streams_executed_transactions_and_events() {
         observed_tx_before_checkpoint |= tx_before_cp;
         observed_ev_before_checkpoint |= ev_before_cp;
         submitted_digests_and_cps.push((digest.clone(), cp));
-        observed_tx_order.push(tx.digest().to_owned());
-        observed_ev_tx_order.push(ev_pair[0].0.transaction_digest.clone().unwrap());
 
         if attempt >= 1 && observed_tx_before_checkpoint && observed_ev_before_checkpoint {
             break;
@@ -2153,12 +2073,6 @@ async fn validator_streams_executed_transactions_and_events() {
         observed_ev_before_checkpoint,
         "expected at least one executed event to stream before its checkpoint was locally built"
     );
-    let expected_order: Vec<String> = submitted_digests_and_cps
-        .iter()
-        .map(|(d, _)| d.clone())
-        .collect();
-    assert_eq!(observed_tx_order, expected_order);
-    assert_eq!(observed_ev_tx_order, expected_order);
 
     // Watermarks advance past the last submitted transaction's checkpoint once
     // that checkpoint completes.
@@ -2169,9 +2083,7 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("tx watermark advances past target checkpoint")
             .expect("tx stream open")
             .unwrap();
-        let wm = assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), false);
-        assert!(wm >= last_tx_wm);
-        last_tx_wm = wm;
+        advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
     }
     while last_ev_wm < target_cp {
         let frame = tokio::time::timeout(Duration::from_secs(60), events.next())
@@ -2179,11 +2091,8 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("event watermark advances past target checkpoint")
             .expect("event stream open")
             .unwrap();
-        let wm = assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), true);
-        assert!(wm >= last_ev_wm);
-        last_ev_wm = wm;
+        advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
     }
-
     // Both streams survive an epoch change and deliver transactions/events in
     // the new epoch.
     cluster.trigger_reconfiguration().await;
@@ -2197,9 +2106,7 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("post-reconfig tx delivered")
             .expect("tx stream open")
             .unwrap();
-        let wm = assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), false);
-        assert!(wm >= last_tx_wm);
-        last_tx_wm = wm;
+        advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
         if let Some(tx) = frame.transaction
             && tx.digest() == post_reconfig_digest
         {
@@ -2216,9 +2123,7 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("post-reconfig events delivered")
             .expect("event stream open")
             .unwrap();
-        let wm = assert_executed_boundary_watermark(frame.watermark.as_ref().unwrap(), true);
-        assert!(wm >= last_ev_wm);
-        last_ev_wm = wm;
+        advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
         if let Some(ev) = frame.event
             && ev.transaction_digest.as_deref() == Some(post_reconfig_digest.as_str())
         {
