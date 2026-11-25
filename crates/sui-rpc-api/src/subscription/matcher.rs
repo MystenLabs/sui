@@ -632,6 +632,11 @@ pub(crate) struct ExecutedSubscriptionMatcher {
     next_id: u64,
     tx_anchor: AnchorTable,
     event_anchor: AnchorTable,
+    /// Unfiltered subscriber IDs, tracked separately so `dispatch_transaction`
+    /// visits only matched and unfiltered subscribers (O(matches + unfiltered))
+    /// rather than scanning quiet filtered subscribers on every transaction.
+    unfiltered_tx: HashSet<u64>,
+    unfiltered_event: HashSet<u64>,
 }
 
 impl ExecutedSubscriptionMatcher {
@@ -671,6 +676,18 @@ impl ExecutedSubscriptionMatcher {
                 anchor_keys.push(key);
                 terms.push(compile_term(term));
             }
+        } else {
+            match spec.kind {
+                SubscriptionKind::Transactions => {
+                    self.unfiltered_tx.insert(id);
+                }
+                SubscriptionKind::Events => {
+                    self.unfiltered_event.insert(id);
+                }
+                SubscriptionKind::Checkpoints => {
+                    unreachable!("checkpoint subs use SubscriptionMatcher")
+                }
+            }
         }
 
         self.subs.insert(
@@ -694,18 +711,32 @@ impl ExecutedSubscriptionMatcher {
         let Some(sub) = self.subs.remove(&id) else {
             return;
         };
-        let table = match sub.spec.kind {
-            SubscriptionKind::Transactions => &mut self.tx_anchor,
-            SubscriptionKind::Events => &mut self.event_anchor,
-            SubscriptionKind::Checkpoints => {
-                unreachable!("checkpoint subs use SubscriptionMatcher")
+        if sub.spec.query.is_none() {
+            match sub.spec.kind {
+                SubscriptionKind::Transactions => {
+                    self.unfiltered_tx.remove(&id);
+                }
+                SubscriptionKind::Events => {
+                    self.unfiltered_event.remove(&id);
+                }
+                SubscriptionKind::Checkpoints => {
+                    unreachable!("checkpoint subs use SubscriptionMatcher")
+                }
             }
-        };
-        for key in &sub.anchor_keys {
-            if let Some(bucket) = table.get_mut(key) {
-                bucket.retain(|term_ref| term_ref.sub != id);
-                if bucket.is_empty() {
-                    table.remove(key);
+        } else {
+            let table = match sub.spec.kind {
+                SubscriptionKind::Transactions => &mut self.tx_anchor,
+                SubscriptionKind::Events => &mut self.event_anchor,
+                SubscriptionKind::Checkpoints => {
+                    unreachable!("checkpoint subs use SubscriptionMatcher")
+                }
+            };
+            for key in &sub.anchor_keys {
+                if let Some(bucket) = table.get_mut(key) {
+                    bucket.retain(|term_ref| term_ref.sub != id);
+                    if bucket.is_empty() {
+                        table.remove(key);
+                    }
                 }
             }
         }
@@ -716,13 +747,18 @@ impl ExecutedSubscriptionMatcher {
         let subscribers = std::mem::take(&mut self.subs);
         self.tx_anchor.clear();
         self.event_anchor.clear();
+        self.unfiltered_tx.clear();
+        self.unfiltered_event.clear();
         for subscriber in subscribers.into_values() {
             subscriber.guard.terminate(reason);
         }
     }
 
     /// Match one locally executed transaction against transaction and event
-    /// subscriptions whose entry checkpoint has been reached.
+    /// subscriptions whose entry checkpoint has been reached. Visits only
+    /// matched and unfiltered subscribers; disconnected quiet filtered
+    /// subscribers are reaped on every checkpoint in
+    /// [`Self::dispatch_checkpoint_complete`].
     pub(crate) fn dispatch_transaction(
         &mut self,
         tx: &Arc<LocallyExecutedTransaction>,
@@ -732,7 +768,6 @@ impl ExecutedSubscriptionMatcher {
             return;
         }
 
-        let cp = tx.checkpoint;
         let mut matched_tx: HashSet<u64> = HashSet::new();
         if !self.tx_anchor.is_empty() {
             let tx_keys = keys
@@ -790,68 +825,48 @@ impl ExecutedSubscriptionMatcher {
             .is_some_and(|e| !e.data.is_empty());
 
         let mut departed = Vec::new();
-        for (&id, sub) in &mut self.subs {
-            if sub.sender.is_closed() {
-                departed.push((id, SubscriptionTerminationReason::ClientClosed));
-                continue;
-            }
-            let Some(entry) = sub.entry else {
-                continue;
-            };
-            if cp < entry.min_checkpoint {
-                continue;
-            }
-
-            let matches = match sub.spec.kind {
-                SubscriptionKind::Transactions => {
-                    if sub.spec.query.is_none() || matched_tx.contains(&id) {
-                        Some(ExecutedTransactionMatches::Transaction)
-                    } else {
-                        None
-                    }
-                }
-                SubscriptionKind::Events => {
-                    if sub.spec.query.is_none() {
-                        has_events.then_some(ExecutedTransactionMatches::AllEvents)
-                    } else {
-                        matched_events
-                            .remove(&id)
-                            .map(ExecutedTransactionMatches::Events)
-                    }
-                }
-                SubscriptionKind::Checkpoints => {
-                    unreachable!("checkpoint subs use SubscriptionMatcher")
-                }
-            };
-
-            let Some(matches) = matches else {
-                continue;
-            };
-
-            let watermark_tip = (!sub.needs_start_frame).then_some(entry.last_completed_tip);
-            match sub
-                .sender
-                .try_send(SubscriptionUpdate::ExecutedTransaction {
-                    transaction: Arc::clone(tx),
-                    matches,
-                    watermark_tip,
-                }) {
-                Ok(()) => {
-                    trace!("successfully enqueued executed transaction update for subscriber");
-                    sub.checkpoints_since_frame = 0;
-                    sub.highest_item_checkpoint = Some(
-                        sub.highest_item_checkpoint
-                            .map_or(cp, |highest| highest.max(cp)),
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    trace!("unable to enqueue executed transaction update for closed subscriber");
-                    departed.push((id, SubscriptionTerminationReason::ClientClosed));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    trace!("unable to enqueue executed transaction update for slow subscriber");
-                    departed.push((id, SubscriptionTerminationReason::SlowConsumer));
-                }
+        for id in matched_tx {
+            deliver_executed_tx(
+                id,
+                self.subs.get_mut(&id).expect("matched subscriber exists"),
+                tx,
+                ExecutedTransactionMatches::Transaction,
+                &mut departed,
+            );
+        }
+        for &id in &self.unfiltered_tx {
+            deliver_executed_tx(
+                id,
+                self.subs
+                    .get_mut(&id)
+                    .expect("unfiltered tx subscriber exists"),
+                tx,
+                ExecutedTransactionMatches::Transaction,
+                &mut departed,
+            );
+        }
+        for (id, evs) in matched_events {
+            deliver_executed_tx(
+                id,
+                self.subs
+                    .get_mut(&id)
+                    .expect("matched event subscriber exists"),
+                tx,
+                ExecutedTransactionMatches::Events(evs),
+                &mut departed,
+            );
+        }
+        if has_events {
+            for &id in &self.unfiltered_event {
+                deliver_executed_tx(
+                    id,
+                    self.subs
+                        .get_mut(&id)
+                        .expect("unfiltered event subscriber exists"),
+                    tx,
+                    ExecutedTransactionMatches::AllEvents,
+                    &mut departed,
+                );
             }
         }
 
@@ -859,7 +874,6 @@ impl ExecutedSubscriptionMatcher {
             self.remove(id, reason);
         }
     }
-
     /// Advance the completed-checkpoint boundary for per-transaction executed
     /// subscribers. When `complete` is false (some transactions of
     /// `tip.checkpoint` were not emitted on the executed stream), any
@@ -948,6 +962,52 @@ impl ExecutedSubscriptionMatcher {
 
         for (id, reason) in departed {
             self.remove(id, reason);
+        }
+    }
+}
+
+fn deliver_executed_tx(
+    id: u64,
+    sub: &mut ExecutedSubscriber,
+    tx: &Arc<LocallyExecutedTransaction>,
+    matches: ExecutedTransactionMatches,
+    departed: &mut Vec<(u64, SubscriptionTerminationReason)>,
+) {
+    if sub.sender.is_closed() {
+        departed.push((id, SubscriptionTerminationReason::ClientClosed));
+        return;
+    }
+    let Some(entry) = sub.entry else {
+        return;
+    };
+    let cp = tx.checkpoint;
+    if cp < entry.min_checkpoint {
+        return;
+    }
+
+    let watermark_tip = (!sub.needs_start_frame).then_some(entry.last_completed_tip);
+    match sub
+        .sender
+        .try_send(SubscriptionUpdate::ExecutedTransaction {
+            transaction: Arc::clone(tx),
+            matches,
+            watermark_tip,
+        }) {
+        Ok(()) => {
+            trace!("successfully enqueued executed transaction update for subscriber");
+            sub.checkpoints_since_frame = 0;
+            sub.highest_item_checkpoint = Some(
+                sub.highest_item_checkpoint
+                    .map_or(cp, |highest| highest.max(cp)),
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            trace!("unable to enqueue executed transaction update for closed subscriber");
+            departed.push((id, SubscriptionTerminationReason::ClientClosed));
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            trace!("unable to enqueue executed transaction update for slow subscriber");
+            departed.push((id, SubscriptionTerminationReason::SlowConsumer));
         }
     }
 }
@@ -1114,7 +1174,7 @@ mod tests {
         let reservation = counters
             .try_reserve()
             .expect("test subscription requires subscriber capacity");
-        let guard = SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics);
+        let guard = SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics, None);
         let spec = SubscriptionSpec { kind, query };
         let needs_start_frame = spec.needs_start_frame();
         matcher.insert(spec, sender, guard, needs_start_frame);
@@ -1572,6 +1632,7 @@ mod tests {
             true,
             reservation,
             &metrics,
+            None,
         );
         matcher.insert(
             SubscriptionSpec {

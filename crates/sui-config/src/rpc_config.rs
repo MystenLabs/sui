@@ -173,6 +173,7 @@ pub struct RpcConfig {
     /// The full design adds `ordered` streams of transactions as soon as
     /// consensus assigns them a checkpoint, before execution, and certified
     /// streams from validators.
+    ///
     /// Valid only on validators. Defaults to `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_validator_rpc: Option<bool>,

@@ -1934,6 +1934,11 @@ async fn validator_streams_executed_transactions_and_events() {
         .expect("tx stream open")
         .unwrap();
     assert!(tx_start.transaction.is_none());
+    let tx_start_cursor = tx_start
+        .watermark
+        .as_ref()
+        .and_then(|w| w.cursor.clone())
+        .expect("initial tx start cursor");
     let mut last_tx_wm =
         assert_executed_boundary_watermark(tx_start.watermark.as_ref().unwrap(), false);
 
@@ -1943,9 +1948,13 @@ async fn validator_streams_executed_transactions_and_events() {
         .expect("event stream open")
         .unwrap();
     assert!(ev_start.event.is_none());
+    let ev_start_cursor = ev_start
+        .watermark
+        .as_ref()
+        .and_then(|w| w.cursor.clone())
+        .expect("initial event start cursor");
     let mut last_ev_wm =
         assert_executed_boundary_watermark(ev_start.watermark.as_ref().unwrap(), true);
-
     let emit_two_events_ptb = || {
         let mut builder = ProgrammableTransactionBuilder::new();
         for _ in 0..2 {
@@ -2138,7 +2147,7 @@ async fn validator_streams_executed_transactions_and_events() {
     let mut ledger = LedgerServiceClient::connect(cluster.rpc_url().to_owned())
         .await
         .unwrap();
-    for (digest, expected_cp) in submitted_digests_and_cps {
+    for (digest, expected_cp) in &submitted_digests_and_cps {
         let certified_cp = loop {
             let mut request = v2::GetTransactionRequest::default();
             request.digest = Some(digest.clone());
@@ -2154,6 +2163,71 @@ async fn validator_streams_executed_transactions_and_events() {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        assert_eq!(certified_cp, expected_cp);
+        assert_eq!(certified_cp, *expected_cp);
     }
+
+    // Watermark cursors emitted by the validator's executed streams resume
+    // cleanly against the fullnode's ListTransactions / ListEvents APIs and
+    // return every submitted transaction and event without gaps.
+    let expected_digests: Vec<String> = submitted_digests_and_cps
+        .iter()
+        .map(|(d, _)| d.clone())
+        .chain(std::iter::once(post_reconfig_digest.clone()))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut options = v2::QueryOptions::default();
+            options.limit = Some(100);
+            options.after = Some(tx_start_cursor.clone());
+            let mut request = v2::ListTransactionsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["digest"]));
+            request.filter = Some(sender_tx_filter(sender, false));
+            request.options = Some(options);
+            if let Ok(resp) = ledger.list_transactions(request).await {
+                let mut stream = resp.into_inner();
+                let mut listed = Vec::new();
+                while let Ok(Some(item)) = stream.message().await {
+                    if let Some(digest) = item.transaction.and_then(|tx| tx.digest) {
+                        listed.push(digest);
+                    }
+                }
+                if expected_digests.iter().all(|d| listed.contains(d)) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("validator executed tx cursor resumes via fullnode ListTransactions");
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut options = v2::QueryOptions::default();
+            options.limit = Some(100);
+            options.after = Some(ev_start_cursor.clone());
+            let mut request = v2::ListEventsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["transaction_digest", "event_index"]));
+            request.filter = Some(emit_module_event_filter(&module));
+            request.options = Some(options);
+            if let Ok(resp) = ledger.list_events(request).await {
+                let mut stream = resp.into_inner();
+                let mut listed = Vec::new();
+                while let Ok(Some(item)) = stream.message().await {
+                    if let Some(ev) = item.event {
+                        listed.push((ev.transaction_digest.unwrap(), ev.event_index.unwrap()));
+                    }
+                }
+                if expected_digests
+                    .iter()
+                    .all(|d| listed.contains(&(d.clone(), 0)) && listed.contains(&(d.clone(), 1)))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("validator executed event cursor resumes via fullnode ListEvents");
 }

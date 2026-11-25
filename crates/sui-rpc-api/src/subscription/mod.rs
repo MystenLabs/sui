@@ -97,8 +97,9 @@ pub(crate) enum SubscriptionTerminationReason {
     ClientClosed,
     SlowConsumer,
     SourceLag,
-    /// The locally built checkpoint stream did not continue from the last
-    /// checkpoint delivered (see
+    /// The locally built checkpoint stream or validator executed-transaction
+    /// stream broke sequence or completed a checkpoint with missing
+    /// transactions (see
     /// [`SubscriptionService::build_for_locally_built_checkpoints`]).
     SourceGap,
     ServiceShutdown,
@@ -120,6 +121,11 @@ pub(crate) struct SubscriptionLifecycleGuard {
     kind: SubscriptionKind,
     filtered: bool,
     reservation: SubscriberReservation,
+    /// For validator per-transaction subscribers: `(total_tx_and_event, shard_executed)`.
+    /// `total_tx_and_event` is incremented before reading `next_untouched_checkpoint`
+    /// (Dekker step 1) and decremented with `SeqCst` here; `shard_executed` lets the
+    /// dispatcher skip shards with zero per-transaction subscribers.
+    executed_counts: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     inflight_subscribers: prometheus::IntGauge,
     terminations_total: prometheus::IntCounterVec,
     termination_reason: SubscriptionTerminationReason,
@@ -131,32 +137,9 @@ impl SubscriptionLifecycleGuard {
         filtered: bool,
         reservation: SubscriberReservation,
         metrics: &SubscriptionMetrics,
+        executed_counts: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     ) -> Self {
-        Self::new_inner(kind, filtered, reservation, metrics, None)
-    }
-
-    fn new_with_active_tx(
-        kind: SubscriptionKind,
-        filtered: bool,
-        reservation: SubscriberReservation,
-        metrics: &SubscriptionMetrics,
-        active_tx_guard: ActiveTxGuard,
-    ) -> Self {
-        Self::new_inner(kind, filtered, reservation, metrics, Some(active_tx_guard))
-    }
-
-    fn new_inner(
-        kind: SubscriptionKind,
-        filtered: bool,
-        reservation: SubscriberReservation,
-        metrics: &SubscriptionMetrics,
-        active_tx_guard: Option<ActiveTxGuard>,
-    ) -> Self {
-        let skip_tx_and_event = active_tx_guard.is_some();
-        if let Some(guard) = active_tx_guard {
-            guard.disarm();
-        }
-        reservation.increment_resident_counts(kind, filtered, skip_tx_and_event);
+        reservation.increment_resident_counts(kind, filtered);
         let inflight_subscribers = metrics
             .inflight_subscribers
             .with_label_values(&[kind.metric_label(), if filtered { "true" } else { "false" }]);
@@ -166,6 +149,7 @@ impl SubscriptionLifecycleGuard {
             kind,
             filtered,
             reservation,
+            executed_counts,
             inflight_subscribers,
             terminations_total: metrics.terminations_total.clone(),
             termination_reason: SubscriptionTerminationReason::ServiceShutdown,
@@ -184,6 +168,10 @@ impl Drop for SubscriptionLifecycleGuard {
     fn drop(&mut self) {
         self.reservation
             .decrement_resident_counts(self.kind, self.filtered);
+        if let Some((total_tx_and_event, shard_executed)) = &self.executed_counts {
+            total_tx_and_event.fetch_sub(1, Ordering::SeqCst);
+            shard_executed.fetch_sub(1, Ordering::Relaxed);
+        }
         self.inflight_subscribers.dec();
         self.terminations_total
             .with_label_values(&[
@@ -513,8 +501,10 @@ impl SubscriptionServiceHandle {
 /// Shared subscription admission and lifecycle accounting.
 ///
 /// `reserved` is the admission authority and counts pending, in-flight, and
-/// resident subscriptions. `total` and the filtered counters track resident
-/// subscriptions through their lifecycle.
+/// resident subscriptions. `total`, `total_checkpoints`, `total_tx_and_event`
+/// (validator per-transaction subscribers only, managed with `SeqCst` Dekker
+/// pairing), and the per-space filtered counters track resident subscriptions
+/// through their lifecycle.
 pub(crate) struct SubscriberCounts {
     limit: usize,
     reserved: AtomicUsize,
@@ -558,62 +548,17 @@ impl SubscriberCounts {
         self.reserved.load(Ordering::Relaxed)
     }
 }
-
-/// RAII guard for incrementing `total_tx_and_event` (`SeqCst`) before reading
-/// `next_untouched_checkpoint` during admission, rolling back if the caller
-/// cancels before the subscriber is handed to a shard.
-struct ActiveTxGuard {
-    counter: Arc<AtomicUsize>,
-    disarmed: bool,
-}
-
-impl ActiveTxGuard {
-    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self {
-            counter: Arc::clone(counter),
-            disarmed: false,
-        }
-    }
-
-    fn disarm(mut self) {
-        self.disarmed = true;
-    }
-}
-
-impl Drop for ActiveTxGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            self.counter.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-}
-
 pub(crate) struct SubscriberReservation {
     counters: Arc<SubscriberCounts>,
 }
 
 impl SubscriberReservation {
-    fn increment_resident_counts(
-        &self,
-        kind: SubscriptionKind,
-        filtered: bool,
-        skip_tx_and_event: bool,
-    ) {
+    fn increment_resident_counts(&self, kind: SubscriptionKind, filtered: bool) {
         self.counters.total.fetch_add(1, Ordering::Relaxed);
-        match kind {
-            SubscriptionKind::Checkpoints => {
-                self.counters
-                    .total_checkpoints
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            SubscriptionKind::Transactions | SubscriptionKind::Events => {
-                if !skip_tx_and_event {
-                    self.counters
-                        .total_tx_and_event
-                        .fetch_add(1, Ordering::SeqCst);
-                }
-            }
+        if matches!(kind, SubscriptionKind::Checkpoints) {
+            self.counters
+                .total_checkpoints
+                .fetch_add(1, Ordering::Relaxed);
         }
         if filtered {
             match kind {
@@ -638,17 +583,10 @@ impl SubscriberReservation {
 
     fn decrement_resident_counts(&self, kind: SubscriptionKind, filtered: bool) {
         self.counters.total.fetch_sub(1, Ordering::Relaxed);
-        match kind {
-            SubscriptionKind::Checkpoints => {
-                self.counters
-                    .total_checkpoints
-                    .fetch_sub(1, Ordering::Relaxed);
-            }
-            SubscriptionKind::Transactions | SubscriptionKind::Events => {
-                self.counters
-                    .total_tx_and_event
-                    .fetch_sub(1, Ordering::SeqCst);
-            }
+        if matches!(kind, SubscriptionKind::Checkpoints) {
+            self.counters
+                .total_checkpoints
+                .fetch_sub(1, Ordering::Relaxed);
         }
         if filtered {
             match kind {
@@ -685,6 +623,7 @@ pub struct ValidatorSubscriptionChannels {
     pub executed_tx_sender: mpsc::Sender<Arc<LocallyExecutedTransaction>>,
     pub active_tx_and_event_subscribers: Arc<AtomicUsize>,
     pub next_untouched_checkpoint: Arc<AtomicU64>,
+    pub drained_seq: Arc<AtomicU64>,
 }
 
 enum ShardMsg {
@@ -731,8 +670,8 @@ struct SubscriptionShard {
     mailbox: mpsc::Receiver<ShardMsg>,
     matcher: matcher::SubscriptionMatcher,
     /// Dedicated matcher for validator per-transaction `Transactions` and
-    /// `Events` subscribers (`None` on fullnodes).
-    executed_matcher: Option<matcher::ExecutedSubscriptionMatcher>,
+    /// `Events` subscribers (remains empty on fullnodes).
+    executed_matcher: matcher::ExecutedSubscriptionMatcher,
     /// Checkpoints a subscriber may go without any frame before a standalone
     /// watermark tick is delivered (see `RpcConfig::subscription_watermark_interval`).
     watermark_interval: u32,
@@ -745,9 +684,8 @@ impl SubscriptionShard {
         }
         self.matcher
             .clear(SubscriptionTerminationReason::ServiceShutdown);
-        if let Some(executed) = &mut self.executed_matcher {
-            executed.clear(SubscriptionTerminationReason::ServiceShutdown);
-        }
+        self.executed_matcher
+            .clear(SubscriptionTerminationReason::ServiceShutdown);
     }
 
     fn handle_msg(&mut self, msg: ShardMsg) {
@@ -768,8 +706,6 @@ impl SubscriptionShard {
                 entry,
             } => {
                 self.executed_matcher
-                    .as_mut()
-                    .expect("RegisterExecuted requires validator per-tx mode")
                     .insert(spec, sender, guard, needs_start_frame, entry);
             }
             ShardMsg::Checkpoint(checkpoint, keys) => {
@@ -777,36 +713,26 @@ impl SubscriptionShard {
                     .dispatch_with_keys(&checkpoint, &keys, self.watermark_interval);
             }
             ShardMsg::ExecutedTransaction(tx, keys) => {
-                self.executed_matcher
-                    .as_mut()
-                    .expect("ExecutedTransaction requires validator per-tx mode")
-                    .dispatch_transaction(&tx, &keys);
+                self.executed_matcher.dispatch_transaction(&tx, &keys);
             }
             ShardMsg::ExecutedCheckpointComplete {
                 tip,
                 next_untouched_checkpoint,
                 complete,
             } => {
-                self.executed_matcher
-                    .as_mut()
-                    .expect("ExecutedCheckpointComplete requires validator per-tx mode")
-                    .dispatch_checkpoint_complete(
-                        tip,
-                        next_untouched_checkpoint,
-                        self.watermark_interval,
-                        complete,
-                    );
+                self.executed_matcher.dispatch_checkpoint_complete(
+                    tip,
+                    next_untouched_checkpoint,
+                    self.watermark_interval,
+                    complete,
+                );
             }
             ShardMsg::Clear(reason) => {
                 self.matcher.clear(reason);
-                if let Some(executed) = &mut self.executed_matcher {
-                    executed.clear(reason);
-                }
+                self.executed_matcher.clear(reason);
             }
             ShardMsg::ClearExecuted(reason) => {
-                if let Some(executed) = &mut self.executed_matcher {
-                    executed.clear(reason);
-                }
+                self.executed_matcher.clear(reason);
             }
         }
     }
@@ -849,9 +775,13 @@ pub struct SubscriptionService {
     /// Registration targets: one mailbox per shard task, each owning a
     /// partition of the subscribers.
     shards: Vec<mpsc::Sender<ShardMsg>>,
+    /// Per-shard resident count of validator per-transaction subscribers,
+    /// allowing the dispatcher to skip shards with zero per-transaction
+    /// subscribers during transaction fan-out, completion, and clear.
+    shard_executed_counts: Vec<Arc<AtomicUsize>>,
     /// Rotating tie-break cursor for shards with equal free mailbox capacity.
     next_shard: usize,
-    /// Filtered-subscriber counts per key space, shared with the shards and
+    /// Subscriber counts per key space, shared with the shards and
     /// (on validators) `LocallyExecutedTransactionPublisher`.
     counters: Arc<SubscriberCounts>,
 
@@ -867,10 +797,15 @@ pub struct SubscriptionService {
     /// Next expected `LocallyExecutedTransaction::sequence_number` on
     /// `executed_tx_mailbox`.
     next_executed_tx_seq: u64,
-    /// Lowest checkpoint for which no transaction has started executing in this
-    /// process (or been pre-committed before startup). Shared with
-    /// `LocallyExecutedTransactionPublisher` in a `SeqCst` Dekker pair.
+    /// Lowest checkpoint for which no transaction has reached the publish
+    /// decision in this process (or been pre-committed before startup). Shared
+    /// with `LocallyExecutedTransactionPublisher` in a `SeqCst` Dekker pair.
     next_untouched_checkpoint: Arc<AtomicU64>,
+    /// Highest sequence number drained out of `LocallyExecutedTransactionPublisher`
+    /// (sent, dropped on full/closed channel, or cancelled), stored with
+    /// `Release` after `try_send`. Lets `flush_completed_tx_checkpoints` detect
+    /// dropped tail slots even when no later transaction arrives.
+    drained_seq: Arc<AtomicU64>,
     /// Latest checkpoint whose locally built summary has arrived AND whose
     /// executed transactions have all cleared `executed_tx_barrier`.
     completed_tx_tip: Option<SubscriptionTip>,
@@ -905,7 +840,7 @@ impl SubscriptionService {
         SubscriptionServiceHandle,
     ) {
         let (checkpoint_sender, checkpoint_mailbox) = broadcast::channel(CHECKPOINT_MAILBOX_SIZE);
-        let (handle, _, _) = Self::spawn(
+        let (handle, _, _, _) = Self::spawn(
             registry,
             CheckpointMailbox::Certified(checkpoint_mailbox),
             None,
@@ -947,23 +882,25 @@ impl SubscriptionService {
         let (checkpoint_sender, checkpoint_mailbox) = broadcast::channel(CHECKPOINT_MAILBOX_SIZE);
         let (executed_tx_sender, executed_tx_mailbox) =
             mpsc::channel(EXECUTED_TRANSACTION_MAILBOX_SIZE);
-        let (handle, active_tx_and_event_subscribers, next_untouched_checkpoint) = Self::spawn(
-            registry,
-            CheckpointMailbox::LocallyBuilt(checkpoint_mailbox),
-            Some(executed_tx_mailbox),
-            None,
-            watermark_interval,
-            max_subscribers,
-            shards,
-            initial_tip,
-            highest_committed_checkpoint,
-        );
+        let (handle, active_tx_and_event_subscribers, next_untouched_checkpoint, drained_seq) =
+            Self::spawn(
+                registry,
+                CheckpointMailbox::LocallyBuilt(checkpoint_mailbox),
+                Some(executed_tx_mailbox),
+                None,
+                watermark_interval,
+                max_subscribers,
+                shards,
+                initial_tip,
+                highest_committed_checkpoint,
+            );
         (
             ValidatorSubscriptionChannels {
                 checkpoint_sender,
                 executed_tx_sender,
                 active_tx_and_event_subscribers,
                 next_untouched_checkpoint,
+                drained_seq,
             },
             handle,
         )
@@ -980,7 +917,12 @@ impl SubscriptionService {
         shards: Option<u32>,
         initial_tip: Option<SubscriptionTip>,
         highest_committed_checkpoint: Option<u64>,
-    ) -> (SubscriptionServiceHandle, Arc<AtomicUsize>, Arc<AtomicU64>) {
+    ) -> (
+        SubscriptionServiceHandle,
+        Arc<AtomicUsize>,
+        Arc<AtomicU64>,
+        Arc<AtomicU64>,
+    ) {
         let metrics = SubscriptionMetrics::new(registry);
         let max_subscribers = max_subscribers.unwrap_or(DEFAULT_MAX_SUBSCRIBERS);
         let (admission_sender, admission_mailbox) = subscription_admission_channel();
@@ -1003,19 +945,20 @@ impl SubscriptionService {
             SHARD_MAILBOX_SIZE
         };
         let mut shard_senders = Vec::with_capacity(shards as usize);
+        let mut shard_executed_counts = Vec::with_capacity(shards as usize);
         for _ in 0..shards {
             let (sender, shard_mailbox) = mpsc::channel(shard_mailbox_size);
             tokio::spawn(
                 SubscriptionShard {
                     mailbox: shard_mailbox,
                     matcher: matcher::SubscriptionMatcher::default(),
-                    executed_matcher: per_tx_mode
-                        .then(matcher::ExecutedSubscriptionMatcher::default),
+                    executed_matcher: matcher::ExecutedSubscriptionMatcher::default(),
                     watermark_interval,
                 }
                 .run(),
             );
             shard_senders.push(sender);
+            shard_executed_counts.push(Arc::new(AtomicUsize::new(0)));
         }
 
         let last_checkpoint = initial_tip.filter(|tip| {
@@ -1025,11 +968,10 @@ impl SubscriptionService {
         });
         let completed_tx_tip = per_tx_mode.then_some(last_checkpoint).flatten();
         let initial_untouched = highest_committed_checkpoint
-            .into_iter()
-            .chain(last_checkpoint.map(|tip| tip.checkpoint))
-            .max()
+            .max(last_checkpoint.map(|tip| tip.checkpoint))
             .map_or(0, |cp| cp.saturating_add(1));
         let next_untouched_checkpoint = Arc::new(AtomicU64::new(initial_untouched));
+        let drained_seq = Arc::new(AtomicU64::new(0));
 
         tokio::spawn(
             Self {
@@ -1037,12 +979,14 @@ impl SubscriptionService {
                 executed_tx_mailbox,
                 admission_mailbox,
                 shards: shard_senders,
+                shard_executed_counts,
                 next_shard: 0,
                 counters,
                 indexed_checkpoint,
                 last_checkpoint,
                 next_executed_tx_seq: 0,
                 next_untouched_checkpoint: Arc::clone(&next_untouched_checkpoint),
+                drained_seq: Arc::clone(&drained_seq),
                 completed_tx_tip,
                 pending_completed_checkpoints: VecDeque::new(),
                 emitted_tx_count_by_checkpoint: BTreeMap::new(),
@@ -1056,6 +1000,7 @@ impl SubscriptionService {
             handle,
             active_tx_and_event_subscribers,
             next_untouched_checkpoint,
+            drained_seq,
         )
     }
 
@@ -1178,13 +1123,11 @@ impl SubscriptionService {
                     .await;
                 }
                 SubscriptionServiceEvent::Checkpoint(Ok(checkpoint)) => {
-                    self.consecutive_executed_txs = 0;
                     self.handle_checkpoint(checkpoint).await;
                 }
                 SubscriptionServiceEvent::Checkpoint(Err(broadcast::error::RecvError::Lagged(
                     skipped,
                 ))) => {
-                    self.consecutive_executed_txs = 0;
                     self.handle_lag(skipped).await;
                 }
                 // Once the publisher drops the sender this yields `Closed`
@@ -1233,6 +1176,11 @@ impl SubscriptionService {
     }
 
     async fn handle_executed_transaction(&mut self, tx: Arc<LocallyExecutedTransaction>) {
+        self.handle_executed_transaction_inner(tx).await;
+        self.flush_completed_tx_checkpoints().await;
+    }
+
+    async fn handle_executed_transaction_inner(&mut self, tx: Arc<LocallyExecutedTransaction>) {
         if tx.sequence_number != self.next_executed_tx_seq {
             warn!(
                 expected = self.next_executed_tx_seq,
@@ -1248,8 +1196,11 @@ impl SubscriptionService {
             self.completed_tx_tip = None;
         }
         self.next_executed_tx_seq = tx.sequence_number + 1;
-        self.next_untouched_checkpoint
-            .fetch_max(tx.checkpoint.saturating_add(1), Ordering::SeqCst);
+        let next_cp = tx.checkpoint.saturating_add(1);
+        if self.next_untouched_checkpoint.load(Ordering::Relaxed) < next_cp {
+            self.next_untouched_checkpoint
+                .fetch_max(next_cp, Ordering::SeqCst);
+        }
         *self
             .emitted_tx_count_by_checkpoint
             .entry(tx.checkpoint)
@@ -1261,7 +1212,10 @@ impl SubscriptionService {
                 self.counters.filtered_transactions.load(Ordering::Relaxed) > 0,
                 self.counters.filtered_event.load(Ordering::Relaxed) > 0,
             ));
-            for shard in &self.shards {
+            for (idx, shard) in self.shards.iter().enumerate() {
+                if self.shard_executed_counts[idx].load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
                 shard
                     .send(ShardMsg::ExecutedTransaction(
                         Arc::clone(&tx),
@@ -1271,8 +1225,6 @@ impl SubscriptionService {
                     .expect("subscription shard terminated unexpectedly");
             }
         }
-
-        self.flush_completed_tx_checkpoints().await;
     }
 
     async fn flush_completed_tx_checkpoints(&mut self) {
@@ -1280,7 +1232,61 @@ impl SubscriptionService {
             self.pending_completed_checkpoints.front()
         {
             if self.next_executed_tx_seq < barrier {
-                break;
+                // If the publisher has already drained past `barrier`
+                // (`Release` after `try_send`), every surviving transaction
+                // below `barrier` is already in `executed_tx_mailbox`. Drain
+                // them in order; if the mailbox empties before reaching
+                // `barrier`, the remaining tail slots were dropped/cancelled
+                // and will never arrive.
+                if self.drained_seq.load(Ordering::Acquire) < barrier {
+                    break;
+                }
+                let mut progressed = false;
+                while self.next_executed_tx_seq < barrier {
+                    let Some(rx) = self.executed_tx_mailbox.as_mut() else {
+                        break;
+                    };
+                    match rx.try_recv() {
+                        Ok(tx) => {
+                            self.handle_executed_transaction_inner(tx).await;
+                            progressed = true;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            warn!(
+                                expected = self.next_executed_tx_seq,
+                                barrier,
+                                checkpoint = tip.checkpoint,
+                                "locally executed transaction stream dropped tail slots \
+                                 before checkpoint completion; dropping transaction and \
+                                 event subscriptions"
+                            );
+                            self.clear_tx_and_event_subscribers(
+                                SubscriptionTerminationReason::SourceGap,
+                            )
+                            .await;
+                            self.next_executed_tx_seq = barrier;
+                            self.emitted_tx_count_by_checkpoint.clear();
+                            self.completed_tx_tip = None;
+                            progressed = true;
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            self.executed_tx_mailbox = None;
+                            self.clear_tx_and_event_subscribers(
+                                SubscriptionTerminationReason::ServiceShutdown,
+                            )
+                            .await;
+                            self.pending_completed_checkpoints.clear();
+                            self.emitted_tx_count_by_checkpoint.clear();
+                            self.completed_tx_tip = None;
+                            return;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                continue;
             }
             self.pending_completed_checkpoints.pop_front();
             let emitted = self
@@ -1296,7 +1302,10 @@ impl SubscriptionService {
             let next_untouched_checkpoint =
                 (tip.checkpoint + 1).max(self.next_untouched_checkpoint.load(Ordering::SeqCst));
             if self.counters.total_tx_and_event.load(Ordering::Relaxed) > 0 {
-                for shard in &self.shards {
+                for (idx, shard) in self.shards.iter().enumerate() {
+                    if self.shard_executed_counts[idx].load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
                     shard
                         .send(ShardMsg::ExecutedCheckpointComplete {
                             tip,
@@ -1488,7 +1497,13 @@ impl SubscriptionService {
     /// Drop only transaction and event subscribers, keeping checkpoint
     /// subscribers running across an executed-transaction stream gap.
     async fn clear_tx_and_event_subscribers(&mut self, reason: SubscriptionTerminationReason) {
-        for shard in &self.shards {
+        if self.counters.total_tx_and_event.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if self.shard_executed_counts[idx].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             shard
                 .send(ShardMsg::ClearExecuted(reason))
                 .await
@@ -1574,11 +1589,14 @@ impl SubscriptionService {
         };
         let (sender, receiver) = mpsc::channel(channel_size);
         let mut needs_start_frame = request.spec.needs_start_frame();
-        // Dekker step 1 (SeqCst): publish active subscriber count before
-        // loading `next_untouched_checkpoint`, pairing with
-        // `LocallyExecutedTransactionPublisher::should_publish`.
-        let active_tx_guard =
-            is_per_tx_sub.then(|| ActiveTxGuard::acquire(&self.counters.total_tx_and_event));
+        if is_per_tx_sub {
+            // Dekker step 1 (SeqCst): publish active subscriber count before
+            // loading `next_untouched_checkpoint`, pairing with
+            // `LocallyExecutedTransactionPublisher::should_publish`.
+            self.counters
+                .total_tx_and_event
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let (start_tip, executed_entry) = if is_per_tx_sub {
             let untouched = self.next_untouched_checkpoint.load(Ordering::SeqCst);
             match self.completed_tx_tip {
@@ -1611,6 +1629,11 @@ impl SubscriptionService {
             needs_start_frame = false;
         }
         if request.response_sender.send(receiver).is_err() {
+            if is_per_tx_sub {
+                self.counters
+                    .total_tx_and_event
+                    .fetch_sub(1, Ordering::SeqCst);
+            }
             trace!("failed to register new subscriber: request was cancelled");
             return;
         }
@@ -1618,18 +1641,18 @@ impl SubscriptionService {
         trace!("successfully registered new subscriber");
         let kind = request.spec.kind;
         let filtered = request.spec.query.is_some();
-        let guard = match active_tx_guard {
-            Some(active_tx_guard) => SubscriptionLifecycleGuard::new_with_active_tx(
-                kind,
-                filtered,
-                request.reservation,
-                &self.metrics,
-                active_tx_guard,
-            ),
-            None => {
-                SubscriptionLifecycleGuard::new(kind, filtered, request.reservation, &self.metrics)
-            }
-        };
+        let executed_counts = is_per_tx_sub.then(|| {
+            let shard_count = Arc::clone(&self.shard_executed_counts[shard]);
+            shard_count.fetch_add(1, Ordering::Relaxed);
+            (Arc::clone(&self.counters.total_tx_and_event), shard_count)
+        });
+        let guard = SubscriptionLifecycleGuard::new(
+            kind,
+            filtered,
+            request.reservation,
+            &self.metrics,
+            executed_counts,
+        );
         let msg = if is_per_tx_sub {
             ShardMsg::RegisterExecuted {
                 spec: request.spec,
@@ -1751,13 +1774,15 @@ mod tests {
 
         let mut shard_senders = Vec::with_capacity(shard_count);
         let mut shards = Vec::with_capacity(shard_count);
+        let mut shard_executed_counts = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
             let (sender, shard_mailbox) = mpsc::channel(SHARD_MAILBOX_SIZE);
             shard_senders.push(sender);
+            shard_executed_counts.push(Arc::new(AtomicUsize::new(0)));
             shards.push(SubscriptionShard {
                 mailbox: shard_mailbox,
                 matcher: matcher::SubscriptionMatcher::default(),
-                executed_matcher: None,
+                executed_matcher: matcher::ExecutedSubscriptionMatcher::default(),
                 watermark_interval,
             });
         }
@@ -1767,12 +1792,14 @@ mod tests {
             executed_tx_mailbox: None,
             admission_mailbox,
             shards: shard_senders,
+            shard_executed_counts,
             next_shard: 0,
             counters,
             indexed_checkpoint,
             last_checkpoint: None,
             next_executed_tx_seq: 0,
             next_untouched_checkpoint: Arc::new(AtomicU64::new(0)),
+            drained_seq: Arc::new(AtomicU64::new(0)),
             completed_tx_tip: None,
             pending_completed_checkpoints: VecDeque::new(),
             emitted_tx_count_by_checkpoint: BTreeMap::new(),
@@ -3315,25 +3342,25 @@ mod tests {
         let shard = SubscriptionShard {
             mailbox: shard_mailbox,
             matcher: matcher::SubscriptionMatcher::default(),
-            executed_matcher: Some(matcher::ExecutedSubscriptionMatcher::default()),
+            executed_matcher: matcher::ExecutedSubscriptionMatcher::default(),
             watermark_interval,
         };
         let initial_untouched = highest_committed_checkpoint
-            .into_iter()
-            .chain(initial_tip.map(|tip| tip.checkpoint))
-            .max()
+            .max(initial_tip.map(|tip| tip.checkpoint))
             .map_or(0, |cp| cp.saturating_add(1));
         let service = SubscriptionService {
             checkpoint_mailbox: CheckpointMailbox::LocallyBuilt(checkpoint_mailbox),
             executed_tx_mailbox: Some(executed_tx_mailbox),
             admission_mailbox,
             shards: vec![shard_sender],
+            shard_executed_counts: vec![Arc::new(AtomicUsize::new(0))],
             next_shard: 0,
             counters,
             indexed_checkpoint: None,
             last_checkpoint: initial_tip,
             next_executed_tx_seq: 0,
             next_untouched_checkpoint: Arc::new(AtomicU64::new(initial_untouched)),
+            drained_seq: Arc::new(AtomicU64::new(0)),
             completed_tx_tip: initial_tip,
             pending_completed_checkpoints: VecDeque::new(),
             emitted_tx_count_by_checkpoint: BTreeMap::new(),
@@ -3995,8 +4022,8 @@ mod tests {
         ));
     }
 
-    /// Sustained executed-transaction traffic does not starve checkpoints or
-    /// new subscriber admissions.
+    /// Sustained executed-transaction traffic (even with checkpoints arriving
+    /// between bursts) does not starve checkpoints or new subscriber admissions.
     #[tokio::test]
     async fn validator_tx_flood_does_not_starve_checkpoints_or_admission() {
         let (channels, handle) = SubscriptionService::build_for_locally_built_checkpoints(
@@ -4009,29 +4036,49 @@ mod tests {
         );
 
         let mut cp_rx = handle.register_subscription(unfiltered()).await.unwrap();
+        // Keep an active transaction subscriber so the flood runs key
+        // extraction and shard fan-out on every transaction.
+        let mut tx_rx = handle
+            .register_subscription(SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: None,
+            })
+            .await
+            .unwrap();
+        // Drain the eager start tick.
+        let _ = tokio::time::timeout(Duration::from_secs(5), tx_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
 
-        // Pre-fill more than EXECUTED_TX_TURN_LIMIT executed transactions and
-        // one locally built checkpoint simultaneously.
-        let total_txs = (EXECUTED_TX_TURN_LIMIT * 2) as u64;
-        for seq in 0..total_txs {
-            channels
-                .executed_tx_sender
-                .try_send(executed_tx(seq, 6, 1, vec![]))
-                .unwrap();
+        // Send a steady stream of executed transactions with checkpoints
+        // arriving more frequently than `EXECUTED_TX_TURN_LIMIT` (proving
+        // checkpoints do not reset admission fairness), and register a new
+        // subscriber mid-flood.
+        let batch = (EXECUTED_TX_TURN_LIMIT / 2) as u64;
+        let total_batches = 6u64;
+        let mut seq = 0u64;
+        for b in 0..total_batches {
+            let cp_num = 6 + b;
+            for _ in 0..batch {
+                channels
+                    .executed_tx_sender
+                    .try_send(executed_tx(seq, cp_num, 1, vec![]))
+                    .unwrap();
+                seq += 1;
+            }
+            let cp = match locally_built_checkpoint_with_barrier(
+                cp_num,
+                50 + seq,
+                batch as usize,
+                seq,
+            ) {
+                SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
+                SubscriptionCheckpoint::Certified(_) => unreachable!(),
+            };
+            channels.checkpoint_sender.send(cp).unwrap();
         }
-        let cp6 = match locally_built_checkpoint_with_barrier(
-            6,
-            50 + total_txs,
-            total_txs as usize,
-            total_txs,
-        ) {
-            SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
-            SubscriptionCheckpoint::Certified(_) => unreachable!(),
-        };
-        channels.checkpoint_sender.send(cp6).unwrap();
 
-        // Both the checkpoint delivery and a new subscriber registration must
-        // succeed promptly under the queued transaction flood.
         let cp_update = tokio::time::timeout(Duration::from_secs(5), cp_rx.recv())
             .await
             .expect("checkpoint not starved")
@@ -4050,5 +4097,251 @@ mod tests {
         .await
         .expect("admission not starved")
         .expect("admission succeeded");
+    }
+
+    /// A dropped or cancelled tail slot followed by zero active subscribers
+    /// must still allow `pending_completed_checkpoints` to drain via
+    /// `drained_seq`, so subsequent checkpoints advance `completed_tx_tip` and
+    /// new subscribers reconnect cleanly without wedging or hitting a spurious
+    /// `SourceGap`.
+    #[tokio::test]
+    async fn validator_dropped_tail_slot_with_zero_subscribers_recovers() {
+        let (channels, handle) = SubscriptionService::build_for_locally_built_checkpoints(
+            &prometheus::Registry::new(),
+            Some(25),
+            None,
+            Some(2),
+            Some(VALIDATOR_START_TIP),
+            None,
+        );
+        let sub_a = handle
+            .register_subscription(SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate slot 0 published and slot 1 dropped/cancelled while Sub A was active.
+        channels
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
+        channels
+            .executed_tx_sender
+            .send(executed_tx(0, 6, 1, vec![]))
+            .await
+            .unwrap();
+        // Slot 1 never arrives on `executed_tx_sender`, but publisher drained past seq 2.
+        channels.drained_seq.store(2, Ordering::Release);
+        // Sub A disconnects before checkpoint 6 completes; no further txs publish.
+        drop(sub_a);
+
+        let cp6 = match locally_built_checkpoint_with_barrier(6, 52, 2, 2) {
+            SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
+            SubscriptionCheckpoint::Certified(_) => unreachable!(),
+        };
+        channels.checkpoint_sender.send(cp6).unwrap();
+        let cp7 = match locally_built_checkpoint_with_barrier(7, 53, 1, 2) {
+            SubscriptionCheckpoint::LocallyBuilt(cp) => cp,
+            SubscriptionCheckpoint::Certified(_) => unreachable!(),
+        };
+        channels.checkpoint_sender.send(cp7).unwrap();
+
+        // Poll until checkpoint 7's completion advances `completed_tx_tip` so a
+        // new subscriber receives eager WatermarkTick(7), then verify seq 2 in
+        // checkpoint 8 streams cleanly with no SourceGap.
+        let mut sub_b = loop {
+            let mut rx = handle
+                .register_subscription(SubscriptionSpec {
+                    kind: SubscriptionKind::Transactions,
+                    query: None,
+                })
+                .await
+                .unwrap();
+            if let Ok(SubscriptionUpdate::WatermarkTick {
+                checkpoint: 7,
+                tx_hi: 53,
+            }) = rx.try_recv()
+            {
+                break rx;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        channels
+            .next_untouched_checkpoint
+            .fetch_max(9, Ordering::SeqCst);
+        channels
+            .executed_tx_sender
+            .send(executed_tx(2, 8, 1, vec![]))
+            .await
+            .unwrap();
+        channels.drained_seq.store(3, Ordering::Release);
+
+        let update = tokio::time::timeout(Duration::from_secs(5), sub_b.recv())
+            .await
+            .expect("sub B receives post-recovery tx")
+            .expect("sub B stays open without spurious SourceGap");
+        assert!(matches!(
+            update,
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.checkpoint == 8 && transaction.sequence_number == 2
+        ));
+    }
+
+    /// A dropped tail slot while a subscriber is still active drops that
+    /// subscriber with `SourceGap` when the checkpoint barrier clears via
+    /// `drained_seq`, and lets a subsequent subscriber enter cleanly.
+    #[tokio::test]
+    async fn validator_dropped_tail_slot_drops_active_subscriber_and_recovers() {
+        let (mut service, mut shards) = validator_test_service(25);
+        let (tx_sender, tx_mailbox) = mpsc::channel(16);
+        service.executed_tx_mailbox = Some(tx_mailbox);
+
+        let mut sub_a = register(
+            &mut service,
+            SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: None,
+            },
+        )
+        .await
+        .unwrap();
+        shards[0].drain();
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::WatermarkTick {
+                checkpoint: 5,
+                tx_hi: 50
+            }
+        ));
+
+        // Slot 0 reaches the mailbox; slot 1 is dropped, so drained_seq == 2.
+        tx_sender.send(executed_tx(0, 6, 1, vec![])).await.unwrap();
+        service.drained_seq.store(2, Ordering::Release);
+
+        service
+            .handle_checkpoint(locally_built_checkpoint_with_barrier(6, 52, 2, 2))
+            .await;
+        shards[0].drain();
+
+        // Sub A received slot 0, then was dropped with SourceGap for missing slot 1.
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 0
+        ));
+        assert!(sub_a.recv().await.is_none());
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+
+        // New subscriber after cp 6 starts cleanly at cp 7 and receives seq 2.
+        let mut sub_b = register(
+            &mut service,
+            SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: None,
+            },
+        )
+        .await
+        .unwrap();
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::WatermarkTick {
+                checkpoint: 6,
+                tx_hi: 52
+            }
+        ));
+        service
+            .handle_executed_transaction(executed_tx(2, 7, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.checkpoint == 7 && transaction.sequence_number == 2
+        ));
+    }
+
+    /// Multi-shard validator dispatch skips shards with zero per-transaction
+    /// subscribers while delivering exact matches to filtered and unfiltered
+    /// subscribers on populated shards.
+    #[tokio::test]
+    async fn validator_multi_shard_skips_empty_shards_and_delivers_filtered_and_unfiltered() {
+        let (mut service, mut shards) = validator_test_service(25);
+        // Add 3 extra empty shards (4 total).
+        for _ in 0..3 {
+            let (sender, mailbox) = mpsc::channel(SHARD_MAILBOX_SIZE);
+            service.shards.push(sender);
+            service
+                .shard_executed_counts
+                .push(Arc::new(AtomicUsize::new(0)));
+            shards.push(SubscriptionShard {
+                mailbox,
+                matcher: matcher::SubscriptionMatcher::default(),
+                executed_matcher: matcher::ExecutedSubscriptionMatcher::default(),
+                watermark_interval: 25,
+            });
+        }
+
+        // Register one filtered subscriber (lands on shard 0) and one unfiltered
+        // subscriber (lands on shard 1); shards 2 and 3 stay empty.
+        let mut filtered_rx = register(
+            &mut service,
+            SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: Some(sender_query(addr(1), false)),
+            },
+        )
+        .await
+        .unwrap();
+        let mut unfiltered_rx = register(
+            &mut service,
+            SubscriptionSpec {
+                kind: SubscriptionKind::Transactions,
+                query: None,
+            },
+        )
+        .await
+        .unwrap();
+        for shard in &mut shards {
+            shard.drain();
+        }
+        let _ = filtered_rx.try_recv().unwrap();
+        let _ = unfiltered_rx.try_recv().unwrap();
+
+        // Send a non-matching tx (sender 2) and a matching tx (sender 1).
+        service
+            .handle_executed_transaction(executed_tx(0, 6, 2, vec![]))
+            .await;
+        service
+            .handle_executed_transaction(executed_tx(1, 6, 1, vec![]))
+            .await;
+
+        // Empty shards 2 and 3 received zero ShardMsg traffic.
+        assert!(shards[2].mailbox.try_recv().is_err());
+        assert!(shards[3].mailbox.try_recv().is_err());
+
+        shards[0].drain();
+        shards[1].drain();
+        assert!(matches!(
+            filtered_rx.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 1
+        ));
+        assert!(filtered_rx.try_recv().is_err());
+        assert!(matches!(
+            unfiltered_rx.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 0
+        ));
+        assert!(matches!(
+            unfiltered_rx.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 1
+        ));
     }
 }

@@ -914,15 +914,11 @@ impl SuiNode {
             None
         };
 
-        let highest_committed_checkpoint = (!node_role.is_fullnode()
-            && config.rpc().is_some_and(|rpc| rpc.enable_validator_rpc()))
-        .then(|| perpetual_tables.get_highest_committed_checkpoint())
-        .transpose()?
-        .flatten();
         let (http_servers, subscription_service_checkpoint_sender, locally_built_checkpoint_sender) =
             build_http_servers(
                 state.clone(),
                 state_sync_store,
+                &perpetual_tables,
                 &transaction_orchestrator.clone(),
                 &config,
                 &prometheus_registry,
@@ -930,7 +926,6 @@ impl SuiNode {
                 node_role,
                 embedded_rpc_store.as_ref(),
                 rpc_runtime.as_ref(),
-                highest_committed_checkpoint,
             )
             .await?;
         let locally_built_checkpoint_publisher = match locally_built_checkpoint_sender {
@@ -3014,6 +3009,7 @@ fn remove_legacy_index_stores(db_path: &Path) {
 async fn build_http_servers(
     state: Arc<AuthorityState>,
     store: RocksDbStore,
+    perpetual_tables: &AuthorityPerpetualTables,
     transaction_orchestrator: &Option<Arc<TransactionOrchestrator<NetworkAuthorityClient>>>,
     config: &NodeConfig,
     prometheus_registry: &Registry,
@@ -3021,7 +3017,6 @@ async fn build_http_servers(
     node_role: NodeRole,
     embedded_rpc_store: Option<&EmbeddedRpcStore>,
     rpc_runtime: Option<&tokio::runtime::Handle>,
-    highest_committed_checkpoint: Option<u64>,
 ) -> Result<(
     HttpServers,
     Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
@@ -3036,11 +3031,11 @@ async fn build_http_servers(
         let (rpc_router, locally_built_checkpoint_sender) = build_validator_rpc_router(
             state,
             store,
+            perpetual_tables,
             config,
             prometheus_registry,
             server_version,
             rpc_runtime,
-            highest_committed_checkpoint,
         )
         .await?;
         return Ok((
@@ -3215,11 +3210,11 @@ fn serve_rpc_router(
 async fn build_validator_rpc_router(
     state: Arc<AuthorityState>,
     store: RocksDbStore,
+    perpetual_tables: &AuthorityPerpetualTables,
     config: &NodeConfig,
     prometheus_registry: &Registry,
     server_version: ServerVersion,
     rpc_runtime: Option<&tokio::runtime::Handle>,
-    highest_committed_checkpoint: Option<u64>,
 ) -> Result<(
     axum::Router,
     tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
@@ -3231,6 +3226,7 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
+    let highest_committed_checkpoint = perpetual_tables.get_highest_committed_checkpoint()?;
     let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
         SubscriptionService::build_for_locally_built_checkpoints(
             prometheus_registry,
@@ -3245,6 +3241,7 @@ async fn build_validator_rpc_router(
         channels.executed_tx_sender,
         channels.active_tx_and_event_subscribers,
         channels.next_untouched_checkpoint,
+        channels.drained_seq,
     ));
 
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));

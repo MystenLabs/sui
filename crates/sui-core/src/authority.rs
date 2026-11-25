@@ -2070,9 +2070,6 @@ impl AuthorityState {
                     debug_fatal!(
                         "validator executed transaction {tx_digest:?} without a pre-assigned checkpoint_seq"
                     );
-                    if publisher.has_active_subscribers() {
-                        publisher.record_gap();
-                    }
                     return None;
                 };
                 let object_set = executed_tx_object_set?;

@@ -175,10 +175,13 @@ impl SubscriptionService for RpcService {
                                 &options,
                             );
                             let mut response = SubscribeTransactionsResponse::default();
-                            response.transaction = Some(render_transaction_message(
+                            response.transaction = Some(render_executed_transaction_message(
                                 &service,
-                                checkpoint,
-                                i as usize,
+                                &checkpoint.transactions()[i as usize],
+                                checkpoint.object_set(),
+                                cp,
+                                Some(checkpoint.summary().timestamp_ms),
+                                Some(i as u64),
                                 &read_mask,
                             ));
                             response.watermark = Some(transaction_item_watermark(
@@ -205,6 +208,11 @@ impl SubscriptionService for RpcService {
                         if watermark_tip.is_none()
                             && pending_before_start.len() >= PER_TX_SUBSCRIPTION_CHANNEL_SIZE
                         {
+                            tracing::warn!(
+                                buffered = pending_before_start.len(),
+                                "executed transaction subscription exceeded pre-start buffer limit; \
+                                 closing stream"
+                            );
                             break;
                         }
                         pending_before_start.push_back(transaction);
@@ -350,6 +358,11 @@ impl SubscriptionService for RpcService {
                         if watermark_tip.is_none()
                             && pending_before_start.len() >= PER_TX_SUBSCRIPTION_CHANNEL_SIZE
                         {
+                            tracing::warn!(
+                                buffered = pending_before_start.len(),
+                                "executed event subscription exceeded pre-start buffer limit; \
+                                 closing stream"
+                            );
                             break;
                         }
                         pending_before_start.push_back((transaction, matches));
@@ -550,27 +563,6 @@ fn transaction_objects<'a>(
     )
     .into_iter()
     .filter_map(move |key| checkpoint_objects.get(&key))
-}
-
-/// Render one `ExecutedTransaction` message from live checkpoint data. The
-/// nested-transaction `merge_from` does not set `checkpoint` / `timestamp`
-/// (the checkpoint-level merge does), so set them here, along with
-/// `balance_changes` which needs the checkpoint's `ObjectSet`.
-fn render_transaction_message(
-    service: &RpcService,
-    checkpoint: &SubscriptionCheckpoint,
-    index: usize,
-    read_mask: &FieldMaskTree,
-) -> ExecutedTransaction {
-    render_executed_transaction_message(
-        service,
-        &checkpoint.transactions()[index],
-        checkpoint.object_set(),
-        checkpoint.summary().sequence_number,
-        Some(checkpoint.summary().timestamp_ms),
-        Some(index as u64),
-        read_mask,
-    )
 }
 
 fn render_executed_transaction_message(
@@ -1001,11 +993,13 @@ mod tests {
             .into_inner();
 
         // Checkpoint 6 stalls forever while > PER_TX_SUBSCRIPTION_CHANNEL_SIZE
-        // checkpoint-7 transactions arrive; the stream must close instead of
-        // buffering unboundedly.
+        // checkpoint-7 transactions arrive. Drive `stream.next()` concurrently
+        // with a paced sender so the gRPC stream actively drains the mpsc
+        // channel into `pending_before_start` (never triggering channel-full
+        // slow-consumer eviction) and closes strictly on the pre-start buffer cap.
         let sender = channels.executed_tx_sender.clone();
         let tx_template = dummy_locally_executed_tx(0, 7, 1);
-        tokio::spawn(async move {
+        let producer = tokio::spawn(async move {
             for seq in 0..=(PER_TX_SUBSCRIPTION_CHANNEL_SIZE as u64) {
                 let tx = Arc::new(LocallyExecutedTransaction {
                     sequence_number: seq,
@@ -1016,6 +1010,9 @@ mod tests {
                 if sender.send(tx).await.is_err() {
                     break;
                 }
+                if seq % 128 == 127 {
+                    tokio::task::yield_now().await;
+                }
             }
         });
 
@@ -1023,5 +1020,6 @@ mod tests {
             .await
             .expect("stream closes promptly once pre-start cap is reached");
         assert!(result.is_none());
+        producer.await.unwrap();
     }
 }
