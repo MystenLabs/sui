@@ -4,7 +4,7 @@
 use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::traits::KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
-use fastcrypto_zkp::bn254::zk_login::ZkLoginInputs;
+use fastcrypto_zkp::bn254::zk_login::{JwkId as ZkLoginJwkId, ZkLoginInputs};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
@@ -27,9 +27,10 @@ use sui_types::object::Owner;
 use sui_types::signature::GenericSignature;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability, TransactionData};
 use sui_types::utils::{
-    PINNED_PROOF_ADDRESS_SEED, PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON, pinned_jwks,
+    PINNED_PROOF_ADDRESS_SEED, PINNED_V1_JWK_ID_JSON, PINNED_V1_JWK_JSON, PINNED_V1_PROOF_JSON,
+    PINNED_V2_JWK_ID_JSON, load_zklogin_v2_test_vector,
 };
-use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+use sui_types::zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginAuthenticatorV2};
 use sui_types::{SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, SUI_FRAMEWORK_PACKAGE_ID};
 use test_cluster::{TestCluster, TestClusterBuilder};
 use tonic::transport::Channel;
@@ -287,7 +288,15 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
     // Verify zklogin signatures carrying the pinned v1 and v2 circuit proofs, with the
     // matching test-issuer JWKs supplied in the request. Both proofs should verify regardless
     // of the network's circuit activation rules.
-    let jwks: Vec<ActiveJwk> = pinned_jwks()
+    let (v2_signer, v2_key, v2_inputs, v2_jwk, v2_max_epoch) = load_zklogin_v2_test_vector();
+    let jwk_pairs: [(ZkLoginJwkId, _); 2] = [
+        (
+            serde_json::from_str(PINNED_V1_JWK_ID_JSON)?,
+            serde_json::from_str(PINNED_V1_JWK_JSON)?,
+        ),
+        (serde_json::from_str(PINNED_V2_JWK_ID_JSON)?, v2_jwk),
+    ];
+    let jwks: Vec<ActiveJwk> = jwk_pairs
         .into_iter()
         .map(|(id, jwk)| {
             let mut active = ActiveJwk::default();
@@ -310,31 +319,43 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
         })
         .collect();
 
-    for proof_json in [PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON] {
-        // Both pinned proofs use ephemeral key seed [0; 32] and max_epoch 10.
-        let inputs = ZkLoginInputs::from_json(proof_json, PINNED_PROOF_ADDRESS_SEED)?;
-        let eph_kp = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
-        let zklogin_addr = SuiAddress::from(&PublicKey::from_zklogin_inputs(&inputs)?);
-
+    let sign_transaction = |address, signer: &SuiKeyPair| -> anyhow::Result<_> {
         let gas_ref = (ObjectID::random(), 1.into(), ObjectDigest::random());
         let tx_data = TransactionData::new_transfer_sui(
             SuiAddress::ZERO,
-            zklogin_addr,
+            address,
             Some(1),
             gas_ref,
             5_000_000,
             1000,
         );
-        let msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
-        let eph_sig = Signature::new_secure(&msg, &eph_kp);
-        let generic_sig =
-            GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(inputs, 10, eph_sig));
+        let msg = IntentMessage::new(Intent::sui_transaction(), &tx_data);
+        let mut message = Bcs::from(bcs::to_bytes(&tx_data)?);
+        message.name = Some("TransactionData".to_string());
+        Ok((message, Signature::new_secure(&msg, signer)))
+    };
 
-        let message = {
-            let mut bcs = Bcs::from(bcs::to_bytes(&tx_data)?);
-            bcs.name = Some("TransactionData".to_string());
-            bcs
-        };
+    // The pinned v1 proof uses ephemeral key seed [0; 32] and max_epoch 10.
+    let v1_inputs = ZkLoginInputs::from_json(PINNED_V1_PROOF_JSON, PINNED_PROOF_ADDRESS_SEED)?;
+    let v1_signer = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
+    let v1_address = SuiAddress::from(&PublicKey::from_zklogin_inputs(&v1_inputs)?);
+    let (v1_message, v1_eph_sig) = sign_transaction(v1_address, &v1_signer)?;
+    let v1_sig = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+        v1_inputs, 10, v1_eph_sig,
+    ));
+
+    let v2_address = SuiAddress::from(&v2_key);
+    let (v2_message, v2_eph_sig) = sign_transaction(v2_address, &v2_signer)?;
+    let v2_sig = GenericSignature::ZkLoginAuthenticatorV2(ZkLoginAuthenticatorV2::new(
+        v2_inputs,
+        v2_max_epoch,
+        v2_eph_sig,
+    )?);
+
+    for (message, generic_sig, address) in [
+        (v1_message, v1_sig, v1_address),
+        (v2_message, v2_sig, v2_address),
+    ] {
         let signature = {
             let mut signature = UserSignature::default();
             signature.bcs = Some(Bcs::from(generic_sig.as_ref().to_owned()));
@@ -346,7 +367,7 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
                 let mut request = VerifySignatureRequest::default();
                 request.message = Some(message);
                 request.signature = Some(signature.clone());
-                request.address = Some(zklogin_addr.to_string());
+                request.address = Some(address.to_string());
                 request.jwks = jwks.clone();
                 request
             })
