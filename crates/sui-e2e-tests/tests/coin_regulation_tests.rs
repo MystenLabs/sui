@@ -248,7 +248,7 @@ async fn test_historical_reads_ignore_later_changes() {
 }
 
 /// Simulation, with and without transaction checks, reads the FreezeList at the fullnode's
-/// latest version.
+/// latest version. Without checks, balances are not tracked, so freezes are not enforced.
 #[sim_test]
 async fn test_simulation_reads_latest_state() {
     let mut env = RegulatedCoinEnv::new().await;
@@ -257,24 +257,27 @@ async fn test_simulation_reads_latest_state() {
     let recipient = env.env.get_sender(1);
     let tx = env.transfer_coin_tx(issuer, env.coins[0], recipient).await;
 
-    let (_, freeze_fx) = env.regulate("freeze_address", Some(recipient)).await;
-    for checks in [TransactionChecks::Enabled, TransactionChecks::Disabled] {
-        let effects = env.simulate(tx.clone(), checks);
-        assert_eq!(
-            execution_error(&effects),
-            ExecutionErrorKind::AddressDeniedForCoin {
-                address: recipient,
-                coin_type: env.coin_type_name(),
-            },
-            "{checks:?}"
-        );
+    let (freeze, freeze_fx) = env.regulate("freeze_address", Some(recipient)).await;
+    env.env.cluster.wait_for_tx_settlement(&[freeze]).await;
+    let checked = env.simulate(tx.clone(), TransactionChecks::Enabled);
+    assert_eq!(
+        execution_error(&checked),
+        ExecutionErrorKind::AddressDeniedForCoin {
+            address: recipient,
+            coin_type: env.coin_type_name(),
+        },
+    );
+    let unchecked = env.simulate(tx.clone(), TransactionChecks::Disabled);
+    assert!(unchecked.status().is_ok(), "{:?}", unchecked.status());
+    for effects in [checked, unchecked] {
         assert_eq!(
             freeze_list_access(&effects).map(|o| o.id_and_version().1),
             Some(freeze_fx.lamport_version())
         );
     }
 
-    let (_, unfreeze_fx) = env.regulate("unfreeze_address", Some(recipient)).await;
+    let (unfreeze, unfreeze_fx) = env.regulate("unfreeze_address", Some(recipient)).await;
+    env.env.cluster.wait_for_tx_settlement(&[unfreeze]).await;
     for checks in [TransactionChecks::Enabled, TransactionChecks::Disabled] {
         let effects = env.simulate(tx.clone(), checks);
         assert!(
