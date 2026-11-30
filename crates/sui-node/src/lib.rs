@@ -94,6 +94,7 @@ use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
 use sui_core::authority::submitted_transaction_cache::SubmittedTransactionCacheMetrics;
 use sui_core::authority_aggregator::AuthorityAggregator;
+use sui_core::authority_client::tls_options;
 use sui_core::authority_server::{UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
 use sui_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetrics;
 use sui_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
@@ -636,6 +637,11 @@ impl SuiNode {
             backpressure_manager.clone(),
         );
 
+        let chain = match config.chain_override_for_testing {
+            Some(chain) => chain,
+            None => ChainIdentifier::from(*genesis.checkpoint().digest()).chain(),
+        };
+
         let auth_agg = {
             let safe_client_metrics_base = SafeClientMetricsBase::new(&prometheus_registry);
             Arc::new(ArcSwap::new(Arc::new(
@@ -643,15 +649,12 @@ impl SuiNode {
                     epoch_start_configuration.epoch_start_state(),
                     &committee_store,
                     safe_client_metrics_base,
+                    Some(chain),
                 ),
             )))
         };
 
         let chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
-        let chain = match config.chain_override_for_testing {
-            Some(chain) => chain,
-            None => ChainIdentifier::from(*genesis.checkpoint().digest()).chain(),
-        };
 
         let highest_executed_checkpoint = checkpoint_store
             .get_highest_executed_checkpoint_seq_number()
@@ -1052,6 +1055,7 @@ impl SuiNode {
                     epoch_store.epoch(),
                     epoch_store.epoch_start_state().get_consensus_committee(),
                     components.consensus_manager.clone(),
+                    tls_options(epoch_store.protocol_config()),
                 );
             }
             Some(handle)
@@ -1567,6 +1571,7 @@ impl SuiNode {
                 epoch_store.epoch(),
                 epoch_store.epoch_start_state().get_consensus_committee(),
                 consensus_manager.clone(),
+                tls_options(epoch_store.protocol_config()),
             );
         }
     }
@@ -1814,6 +1819,8 @@ impl SuiNode {
         inflight_slot_freed_notify: Arc<tokio::sync::Notify>,
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
     ) -> Result<(ValidatorGrpcServer, Option<AdmissionQueueContext>)> {
+        // Not re-read every epoch: the server is kept while the node stays a validator.
+        let tls = tls_options(epoch_store.protocol_config());
         let overload_config = &config.authority_overload_config;
         let admission_queue =
             if transaction_pool_context.is_none() && overload_config.admission_queue_enabled {
@@ -1854,7 +1861,7 @@ impl SuiNode {
 
         server_builder = server_builder.add_service(ValidatorServer::new(validator_service));
 
-        let tls_config = sui_tls::create_rustls_server_config(
+        let tls_config = tls.server_config(
             config.network_key_pair().copy().private(),
             SUI_TLS_SERVER_NAME.to_string(),
         );

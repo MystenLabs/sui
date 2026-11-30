@@ -51,7 +51,7 @@ use crate::{
             consensus_service_server::ConsensusServiceServer,
             observer_service_server::ObserverServiceServer,
         },
-        tonic_tls::certificate_server_name,
+        tonic_tls::{certificate_server_name, tls_options},
     },
 };
 
@@ -502,7 +502,8 @@ impl ChannelPool {
         let address = format!("https://{address}");
         let config = &self.context.parameters.tonic;
         let buffer_size = config.connection_buffer_size;
-        let client_tls_config = sui_tls::create_rustls_client_config(
+        let tls = tls_options(&self.context);
+        let client_tls_config = tls.client_config(
             self.context
                 .committee
                 .authority(peer)
@@ -1013,7 +1014,8 @@ impl TonicManager {
             .into_axum_router()
             .route_layer(layers);
 
-        let tls_server_config = sui_tls::create_rustls_server_config_with_client_verifier(
+        let tls = tls_options(&self.context);
+        let tls_server_config = tls.server_config_with_client_verifier(
             self.network_keypair.clone().private_key().into_inner(),
             certificate_server_name(&self.context),
             AllowPublicKeys::new(
@@ -1070,9 +1072,10 @@ impl TonicManager {
 
         // Parse observer allowlist from configuration and create TLS verifier
         let observer_allowlist = parse_observer_allowlist(&observer_params.allowlist);
+        let tls = tls_options(&self.context);
         let observer_tls_config = if observer_allowlist.is_empty() {
             info!("Observer server allowlist disabled - all observers allowed");
-            sui_tls::create_rustls_server_config_with_client_verifier(
+            tls.server_config_with_client_verifier(
                 self.network_keypair.clone().private_key().into_inner(),
                 certificate_server_name(&self.context),
                 sui_tls::AllowAll,
@@ -1086,7 +1089,7 @@ impl TonicManager {
                 .into_iter()
                 .map(|k| k.into_inner())
                 .collect();
-            sui_tls::create_rustls_server_config_with_client_verifier(
+            tls.server_config_with_client_verifier(
                 self.network_keypair.clone().private_key().into_inner(),
                 certificate_server_name(&self.context),
                 AllowPublicKeys::new(allowed_keys),

@@ -9,7 +9,7 @@ mod metrics;
 
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
 use crate::authority::AuthorityState;
-use crate::authority_client::{AuthorityAPI, make_network_authority_clients_with_network_config};
+use crate::authority_client::{AuthorityAPI, make_network_authority_clients_with_tls, tls_options};
 use crate::checkpoints::causal_order::CausalOrder;
 use crate::checkpoints::checkpoint_output::CertifiedCheckpointOutput;
 pub use crate::checkpoints::checkpoint_output::{
@@ -2740,8 +2740,11 @@ async fn diagnose_split_brain(
         .epoch_start_state()
         .get_sui_committee_with_network_metadata();
     let network_config = default_mysten_network_config();
-    let network_clients =
-        make_network_authority_clients_with_network_config(&committee, &network_config);
+    let network_clients = make_network_authority_clients_with_tls(
+        &committee,
+        &network_config,
+        tls_options(epoch_store.protocol_config()),
+    );
 
     // Query all disagreeing validators
     let response_futures = digest_to_validator

@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sui_network::{api::ValidatorClient, tonic};
+use sui_protocol_config::ProtocolConfig;
 use sui_types::base_types::AuthorityName;
 use sui_types::committee::CommitteeWithNetworkMetadata;
 use sui_types::crypto::NetworkPublicKey;
@@ -291,9 +292,24 @@ impl AuthorityAPI for NetworkAuthorityClient {
     }
 }
 
+/// The TLS options this protocol config asks for.
+pub fn tls_options(protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
+    sui_tls::TlsOptions {
+        pq_key_exchange: protocol_config.tls_pq_key_exchange(),
+    }
+}
+
 pub fn make_network_authority_clients_with_network_config(
     committee: &CommitteeWithNetworkMetadata,
     network_config: &Config,
+) -> BTreeMap<AuthorityName, NetworkAuthorityClient> {
+    make_network_authority_clients_with_tls(committee, network_config, Default::default())
+}
+
+pub fn make_network_authority_clients_with_tls(
+    committee: &CommitteeWithNetworkMetadata,
+    network_config: &Config,
+    tls: sui_tls::TlsOptions,
 ) -> BTreeMap<AuthorityName, NetworkAuthorityClient> {
     let mut authority_clients = BTreeMap::new();
     for (name, (_state, network_metadata)) in committee.validators() {
@@ -304,6 +320,7 @@ pub fn make_network_authority_clients_with_network_config(
             .rewrite_http_to_https();
         let maybe_network_key = network_metadata.network_public_key.clone();
         let network_config = network_config.clone();
+        let tls = tls.clone();
         let name = *name;
         // Build a fresh lazy channel on demand so a dead connection (e.g. after the peer
         // validator restarts) can be re-established via NetworkAuthorityClient::reconnect().
@@ -311,11 +328,8 @@ pub fn make_network_authority_clients_with_network_config(
             let key = maybe_network_key
                 .clone()
                 .ok_or_else(|| SuiError::from("network public key is not available"))?;
-            let tls_config = sui_tls::create_rustls_client_config(
-                key,
-                sui_tls::SUI_VALIDATOR_SERVER_NAME.to_string(),
-                None,
-            );
+            let tls_config =
+                tls.client_config(key, sui_tls::SUI_VALIDATOR_SERVER_NAME.to_string(), None);
             network_config
                 .connect_lazy(&address, tls_config)
                 .map_err(|e| e.to_string().into())

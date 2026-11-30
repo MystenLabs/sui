@@ -8,7 +8,8 @@
 //!   joining the peer set or disturbing any existing connection.
 //! - Consensus: a throwaway tonic+rustls `connect()` replicating the real consensus client TLS
 //!   (expected network key, `consensus_epoch_{epoch}` server name, our network key as the client
-//!   cert). Only a current committee member can complete this handshake.
+//!   identity, our TLS options for the epoch). Only a current committee member can complete this
+//!   handshake.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -224,6 +225,7 @@ pub struct ProberEpochContext {
     pub epoch: u64,
     pub consensus_committee: ConsensusCommittee,
     pub consensus_manager: Arc<ConsensusManager>,
+    pub tls: sui_tls::TlsOptions,
 }
 
 enum ProberMessage {
@@ -233,6 +235,7 @@ enum ProberMessage {
         epoch: u64,
         consensus_committee: ConsensusCommittee,
         consensus_manager: Arc<ConsensusManager>,
+        tls: sui_tls::TlsOptions,
     },
     /// This node is no longer a current validator; the prober idles until the next `UpdateEpoch`.
     LeaveCommittee,
@@ -373,12 +376,14 @@ impl Handle {
         epoch: u64,
         consensus_committee: ConsensusCommittee,
         consensus_manager: Arc<ConsensusManager>,
+        tls: sui_tls::TlsOptions,
     ) {
         self.sender
             .try_send(ProberMessage::UpdateEpoch {
                 epoch,
                 consensus_committee,
                 consensus_manager,
+                tls,
             })
             .expect("address prober mailbox should not overflow or be closed");
     }
@@ -575,11 +580,13 @@ impl AddressProberEventLoop {
                 epoch,
                 consensus_committee,
                 consensus_manager,
+                tls,
             } => {
                 self.epoch_state = Some(Arc::new(ProberEpochContext {
                     epoch,
                     consensus_committee,
                     consensus_manager,
+                    tls,
                 }));
             }
             ProberMessage::LeaveCommittee => {
@@ -644,7 +651,7 @@ impl AddressProberEventLoop {
             .map(|(key, _)| key.clone())
             .collect();
         for key in due {
-            self.spawn_probe(epoch, &key);
+            self.spawn_probe(epoch, &context.tls, &key);
         }
     }
 
@@ -701,7 +708,7 @@ impl AddressProberEventLoop {
     }
 
     /// Mark a group in-flight and spawn its probe onto `self.tasks`.
-    fn spawn_probe(&mut self, epoch: u64, key: &GroupKey) {
+    fn spawn_probe(&mut self, epoch: u64, tls: &sui_tls::TlsOptions, key: &GroupKey) {
         let targets = {
             let group = self
                 .groups
@@ -713,6 +720,7 @@ impl AddressProberEventLoop {
         let key = key.clone();
         let network = self.network.clone();
         let own_consensus_keypair = self.own_consensus_keypair.clone();
+        let tls = tls.clone();
         let consensus_probe_timeout = self.consensus_probe_timeout;
         let inflight_probe_limit = self.inflight_probe_limit.clone();
         self.tasks.push(
@@ -720,6 +728,7 @@ impl AddressProberEventLoop {
                 let outcomes = join_all(targets.into_iter().map(|target| {
                     let network = network.clone();
                     let own_consensus_keypair = own_consensus_keypair.clone();
+                    let tls = tls.clone();
                     let inflight_probe_limit = inflight_probe_limit.clone();
                     async move {
                         let _permit = inflight_probe_limit
@@ -731,6 +740,7 @@ impl AddressProberEventLoop {
                             &target,
                             &network,
                             &own_consensus_keypair,
+                            &tls,
                             epoch,
                             consensus_probe_timeout,
                         )
@@ -962,6 +972,7 @@ async fn probe_one(
     target: &AddressTarget,
     network: &Network,
     own_consensus_keypair: &ConsensusNetworkKeyPair,
+    tls: &sui_tls::TlsOptions,
     epoch: u64,
     consensus_probe_timeout: Duration,
 ) -> ProbeResult {
@@ -976,6 +987,7 @@ async fn probe_one(
         } => {
             probe_consensus_address(
                 own_consensus_keypair,
+                tls,
                 target_key,
                 epoch,
                 address,
@@ -987,12 +999,13 @@ async fn probe_one(
 }
 
 /// Replicates the real consensus client's mutual-TLS setup (`tonic_network::get_channel`) in a
-/// throwaway endpoint — expected peer network key, `consensus_epoch_{epoch}` server name, and our
-/// own network key as the client cert — then eagerly connects with a bounded timeout and drops the
-/// connection. Does not use the shared channel pool (that caches one channel per peer and would
-/// defeat per-source probing).
+/// throwaway endpoint (expected peer network key, `consensus_epoch_{epoch}` server name, our own
+/// network key as the client identity, our TLS options for the epoch), then eagerly connects with
+/// a bounded timeout and drops the connection. Does not use the shared channel pool (that caches
+/// one channel per peer and would defeat per-source probing).
 async fn probe_consensus_address(
     own_consensus_keypair: &ConsensusNetworkKeyPair,
+    tls: &sui_tls::TlsOptions,
     target_key: &ConsensusNetworkPublicKey,
     epoch: u64,
     address: &Multiaddr,
@@ -1005,7 +1018,7 @@ async fn probe_consensus_address(
 
     // Matches `consensus/core/src/network/tonic_tls.rs::certificate_server_name`.
     let server_name = format!("consensus_epoch_{epoch}");
-    let client_tls_config = sui_tls::create_rustls_client_config(
+    let client_tls_config = tls.client_config(
         target_key.clone().into_inner(),
         server_name,
         Some(own_consensus_keypair.clone().private_key().into_inner()),

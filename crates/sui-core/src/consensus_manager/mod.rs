@@ -180,6 +180,7 @@ fn to_consensus_protocol_config(config: &ProtocolConfig) -> ConsensusProtocolCon
         /* leader_schedule_window_size */ 300,
         /* leader_schedule_update_interval */ 12,
         config.shuffle_consensus_commit_blocks(),
+        config.tls_pq_key_exchange(),
     )
 }
 
