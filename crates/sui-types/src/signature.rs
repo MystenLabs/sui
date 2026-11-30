@@ -11,7 +11,9 @@ use crate::error::{SuiError, SuiErrorKind};
 use crate::multisig_legacy::MultiSigLegacy;
 use crate::passkey_authenticator::PasskeyAuthenticator;
 use crate::signature_verification::VerifiedDigestCache;
-use crate::zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginAuthenticatorV2};
+use crate::zk_login_authenticator::{
+    ZkLoginAuthenticator, ZkLoginAuthenticatorV2, ZkLoginCircuitMode,
+};
 use crate::{base_types::SuiAddress, crypto::Signature, error::SuiResult, multisig::MultiSig};
 pub use enum_dispatch::enum_dispatch;
 use fastcrypto::ed25519::{Ed25519PublicKey, Ed25519Signature};
@@ -36,7 +38,7 @@ pub struct VerifyParams {
     pub oidc_provider_jwks: ImHashMap<JwkId, JWK>,
     pub supported_providers: Vec<OIDCProvider>,
     pub zk_login_env: ZkLoginEnv,
-    pub zklogin_circuit_mode: u64,
+    pub zklogin_circuit_mode: ZkLoginCircuitMode,
     pub verify_legacy_zklogin_address: bool,
     pub accept_zklogin_in_multisig: bool,
     pub accept_passkey_in_multisig: bool,
@@ -52,7 +54,7 @@ impl VerifyParams {
         oidc_provider_jwks: ImHashMap<JwkId, JWK>,
         supported_providers: Vec<OIDCProvider>,
         zk_login_env: ZkLoginEnv,
-        zklogin_circuit_mode: u64,
+        zklogin_circuit_mode: ZkLoginCircuitMode,
         verify_legacy_zklogin_address: bool,
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,

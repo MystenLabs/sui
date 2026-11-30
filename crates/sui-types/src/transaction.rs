@@ -44,7 +44,7 @@ use crate::signature_verification::{
     VerifiedDigestCache, verify_sender_signed_data_message_signatures,
 };
 use crate::type_input::TypeInput;
-use crate::zk_login_authenticator::{zklogin_mode_allows_v1, zklogin_mode_allows_v2};
+use crate::zk_login_authenticator::ZkLoginCircuitMode;
 use crate::{
     SUI_ACCUMULATOR_ROOT_OBJECT_ID, SUI_AUTHENTICATOR_STATE_OBJECT_ID, SUI_CLOCK_OBJECT_ID,
     SUI_CLOCK_OBJECT_SHARED_VERSION, SUI_FRAMEWORK_ADDRESS, SUI_FRAMEWORK_PACKAGE_ID,
@@ -4254,11 +4254,11 @@ fn zklogin_multisig_unsupported(version: &str) -> SuiError {
 /// Rejects multisigs that contain a zkLogin signature or committee key for a
 /// version disabled by the circuit mode, even if that committee member did not sign.
 fn check_multisig_zklogin_mode(
-    mode: u64,
+    mode: ZkLoginCircuitMode,
     keys: &[(PublicKey, WeightUnit)],
     signatures: &[CompressedSignature],
 ) -> SuiResult {
-    if !zklogin_mode_allows_v1(mode)
+    if !mode.allows_v1()
         && (keys
             .iter()
             .any(|(key, _)| matches!(key, PublicKey::ZkLogin(_)))
@@ -4268,7 +4268,7 @@ fn check_multisig_zklogin_mode(
     {
         return Err(zklogin_multisig_unsupported("v1"));
     }
-    if !zklogin_mode_allows_v2(mode)
+    if !mode.allows_v2()
         && (keys
             .iter()
             .any(|(key, _)| matches!(key, PublicKey::ZkLoginV2(_)))
@@ -4376,6 +4376,7 @@ impl SenderSignedData {
     }
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
+        let zklogin_mode = ZkLoginCircuitMode::from(config.zklogin_circuit_mode());
         for sig in &self.inner().tx_signatures {
             match sig {
                 GenericSignature::MultiSig(multisig) => {
@@ -4391,13 +4392,13 @@ impl SenderSignedData {
                         return Err(mldsa65_multisig_unsupported());
                     }
                     check_multisig_zklogin_mode(
-                        config.zklogin_circuit_mode(),
+                        zklogin_mode,
                         multisig.get_pk().pubkeys(),
                         multisig.get_sigs(),
                     )?;
                 }
                 GenericSignature::ZkLoginAuthenticator(_) => {
-                    if !zklogin_mode_allows_v1(config.zklogin_circuit_mode()) {
+                    if !zklogin_mode.allows_v1() {
                         return Err(SuiErrorKind::UserInputError {
                             error: UserInputError::Unsupported(
                                 "zkLogin v1 is not enabled on this network".to_string(),
@@ -4415,7 +4416,7 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::ZkLoginAuthenticatorV2(_) => {
-                    if !zklogin_mode_allows_v2(config.zklogin_circuit_mode()) {
+                    if !zklogin_mode.allows_v2() {
                         return Err(SuiErrorKind::UserInputError {
                             error: UserInputError::Unsupported(
                                 "zkLogin v2 is not enabled on this network".to_string(),
@@ -4450,7 +4451,7 @@ impl SenderSignedData {
                         return Err(mldsa65_multisig_unsupported());
                     }
                     check_multisig_zklogin_mode(
-                        config.zklogin_circuit_mode(),
+                        zklogin_mode,
                         multisig.get_pk().pubkeys(),
                         multisig.get_sigs(),
                     )?;

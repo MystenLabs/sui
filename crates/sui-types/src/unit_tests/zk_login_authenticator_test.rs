@@ -4,27 +4,32 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::crypto::{PublicKey, Signature, SignatureScheme, ZkLoginPublicIdentifier};
+use crate::crypto::{PublicKey, Signature, SignatureScheme, SuiKeyPair, ZkLoginPublicIdentifier};
 use crate::multisig::MultiSig;
 use crate::multisig::MultiSigPublicKey;
 use crate::signature::VerifyParams;
 use crate::signature_verification::VerifiedDigestCache;
-use crate::utils::PINNED_V2_JWK_ID_JSON;
-use crate::utils::load_zklogin_v2_test_vector;
+use crate::utils::{
+    PINNED_PROOF_ADDRESS_SEED, PINNED_V1_PROOF_JSON, PINNED_V2_JWK_ID_JSON,
+    load_zklogin_v2_test_vector, pinned_jwks,
+};
 use crate::utils::{SHORT_ADDRESS_SEED, load_test_vectors};
 use crate::utils::{get_zklogin_user_address, make_zklogin_tx, sign_zklogin_personal_msg};
 use crate::zk_login_authenticator::ZkLoginAuthenticator;
-use crate::zk_login_authenticator::ZkLoginAuthenticatorV2;
+use crate::zk_login_authenticator::{ZkLoginAuthenticatorV2, ZkLoginCircuitMode};
 use crate::{
     base_types::SuiAddress, signature::GenericSignature, zk_login_util::DEFAULT_JWK_BYTES,
 };
+use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::encoding::{Base64, Encoding};
-use fastcrypto::traits::ToFromBytes;
+use fastcrypto::traits::{KeyPair, ToFromBytes};
 
-use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId, OIDCProvider, ZkLoginInputs, parse_jwks};
+use fastcrypto_zkp::bn254::zk_login::{
+    JWK, JwkId, OIDCProvider, VersionedZkLoginInputs, ZkLoginInputs, parse_jwks,
+};
 use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
 use fastcrypto_zkp::zk_login_utils::Bn254FrElement;
-use imbl::hashmap::HashMap as ImHashMap;
+use rand::{SeedableRng, rngs::StdRng};
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 
 #[test]
@@ -98,12 +103,31 @@ fn test_serde_zk_public_identifier() {
     assert_eq!(serialized.len() + 1, serialized2.len());
 }
 
-fn single_member_multisig(signature: &GenericSignature) -> (SuiAddress, GenericSignature) {
-    let key = signature.to_public_key().unwrap();
-    let committee = MultiSigPublicKey::new(vec![key], vec![1], 1).unwrap();
+fn multisig(signatures: &[GenericSignature]) -> (SuiAddress, GenericSignature) {
+    let keys = signatures
+        .iter()
+        .map(|signature| signature.to_public_key().unwrap())
+        .collect();
+    let committee =
+        MultiSigPublicKey::new(keys, vec![1; signatures.len()], signatures.len() as u16).unwrap();
     let address = SuiAddress::from(&committee);
-    let multisig = MultiSig::combine(vec![signature.clone()], committee).unwrap();
+    let multisig = MultiSig::combine(signatures.to_vec(), committee).unwrap();
     (address, multisig.into())
+}
+
+fn verify_params(jwks: imbl::HashMap<JwkId, JWK>, mode: ZkLoginCircuitMode) -> VerifyParams {
+    VerifyParams::new(
+        jwks,
+        vec![],
+        ZkLoginEnv::Test,
+        mode,
+        true,
+        true,
+        true,
+        Some(30),
+        true,
+        true,
+    )
 }
 
 /// Checks each zkLogin version as a standalone signature and in a single-member multisig.
@@ -128,24 +152,10 @@ fn zklogin_sign_personal_message_v1_v2_scenarios() {
             .unwrap(),
     );
 
-    let mut jwks: ImHashMap<JwkId, JWK> =
-        parse_jwks(DEFAULT_JWK_BYTES, &OIDCProvider::Twitch, true)
-            .unwrap()
-            .into_iter()
-            .collect();
+    let mut jwks = pinned_jwks();
+    jwks.extend(parse_jwks(DEFAULT_JWK_BYTES, &OIDCProvider::Twitch, true).unwrap());
     jwks.insert(serde_json::from_str(PINNED_V2_JWK_ID_JSON).unwrap(), jwk);
-    let mut params = VerifyParams::new(
-        jwks,
-        vec![],
-        ZkLoginEnv::Test,
-        0,
-        true,
-        true,
-        true,
-        Some(30),
-        true,
-        true,
-    );
+    let mut params = verify_params(jwks, ZkLoginCircuitMode::V1Only);
 
     for (mode, version, address, signature, should_pass) in [
         // 1. Mode 0 accepts a v1 signature.
@@ -157,8 +167,8 @@ fn zklogin_sign_personal_message_v1_v2_scenarios() {
         // 4. Mode 1 accepts a v2 signature.
         (1, "v2", v2_address, &v2, true),
     ] {
-        params.zklogin_circuit_mode = mode;
-        let (multisig_address, multisig) = single_member_multisig(signature);
+        params.zklogin_circuit_mode = mode.into();
+        let (multisig_address, multisig) = multisig(std::slice::from_ref(signature));
 
         for (kind, address, signature, mode_0_v2_error) in [
             (
@@ -189,6 +199,120 @@ fn zklogin_sign_personal_message_v1_v2_scenarios() {
             if let Err(error) = result {
                 assert!(error.to_string().contains(mode_0_v2_error), "{error}");
             }
+        }
+    }
+}
+
+#[test]
+fn zklogin_multisig_member_combinations() {
+    let message = PersonalMessage {
+        message: b"zkLogin multisig".to_vec(),
+    };
+    let (_, v1) = sign_zklogin_personal_msg(message.clone());
+    let intent = IntentMessage::new(Intent::personal_message(), message);
+    let (signer, _, inputs, jwk, max_epoch) = load_zklogin_v2_test_vector();
+    let v2 = GenericSignature::from(
+        ZkLoginAuthenticatorV2::new(inputs, max_epoch, Signature::new_secure(&intent, &signer))
+            .unwrap(),
+    );
+
+    let second_v1_inputs =
+        ZkLoginInputs::from_json(PINNED_V1_PROOF_JSON, PINNED_PROOF_ADDRESS_SEED).unwrap();
+    let v1_signer = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
+    let second_v1 = GenericSignature::from(ZkLoginAuthenticator::new(
+        second_v1_inputs,
+        10,
+        Signature::new_secure(&intent, &v1_signer),
+    ));
+
+    // This proof uses the dev-v2 prover, an independent identity, and the [1; 32] test key.
+    let second_v2_inputs = VersionedZkLoginInputs::V2(
+        serde_json::from_str(include_str!("zklogin_v2_second_proof.json")).unwrap(),
+    );
+    let second_signer = SuiKeyPair::Ed25519(Ed25519KeyPair::from_bytes(&[1; 32]).unwrap());
+    let second_v2 = GenericSignature::from(
+        ZkLoginAuthenticatorV2::new(
+            second_v2_inputs,
+            10,
+            Signature::new_secure(&intent, &second_signer),
+        )
+        .unwrap(),
+    );
+    let ed25519 = GenericSignature::Signature(Signature::new_secure(&intent, &second_signer));
+
+    let mut jwks = pinned_jwks();
+    jwks.extend(parse_jwks(DEFAULT_JWK_BYTES, &OIDCProvider::Twitch, true).unwrap());
+    jwks.insert(serde_json::from_str(PINNED_V2_JWK_ID_JSON).unwrap(), jwk);
+    let mut params = verify_params(jwks, ZkLoginCircuitMode::Both);
+
+    for (members, contains_v2) in [
+        (vec![v1.clone(), v2.clone(), ed25519], true),
+        (vec![v1, second_v1], false),
+        (vec![v2, second_v2], true),
+    ] {
+        let (address, signature) = multisig(&members);
+        let cache = Arc::new(VerifiedDigestCache::new_empty());
+        params.zklogin_circuit_mode = ZkLoginCircuitMode::Both;
+        signature
+            .verify_authenticator(&intent, address, 0, &params, cache.clone())
+            .unwrap();
+
+        params.zklogin_circuit_mode = ZkLoginCircuitMode::V1Only;
+        let result = signature.verify_authenticator(&intent, address, 0, &params, cache);
+        if contains_v2 {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("zkLogin v2 member not supported inside multisig"),
+                "{error}",
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn zklogin_v2_epoch_limits() {
+    let intent = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage { message: vec![] },
+    );
+    let (signer, public_key, inputs, jwk, max_epoch) = load_zklogin_v2_test_vector();
+    let signature = GenericSignature::from(
+        ZkLoginAuthenticatorV2::new(inputs, max_epoch, Signature::new_secure(&intent, &signer))
+            .unwrap(),
+    );
+    let (multisig_address, multisig) = multisig(std::slice::from_ref(&signature));
+    let params = VerifyParams {
+        zklogin_max_epoch_upper_bound_delta: Some(1),
+        ..verify_params(
+            [(serde_json::from_str(PINNED_V2_JWK_ID_JSON).unwrap(), jwk)]
+                .into_iter()
+                .collect(),
+            ZkLoginCircuitMode::Both,
+        )
+    };
+
+    for (address, signature) in [
+        (SuiAddress::from(&public_key), signature),
+        (multisig_address, multisig),
+    ] {
+        let cache = Arc::new(VerifiedDigestCache::new_empty());
+        for epoch in [max_epoch - 1, max_epoch] {
+            signature
+                .verify_authenticator(&intent, address, epoch, &params, cache.clone())
+                .unwrap();
+        }
+        for (epoch, expected_error) in [
+            (max_epoch - 2, "ZKLogin max epoch too large"),
+            (max_epoch + 1, "ZKLogin expired"),
+        ] {
+            let error = signature
+                .verify_authenticator(&intent, address, epoch, &params, cache.clone())
+                .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
         }
     }
 }

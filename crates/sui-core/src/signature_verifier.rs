@@ -21,6 +21,7 @@ use sui_types::signature_verification::{
 };
 use sui_types::storage::ObjectStore;
 use sui_types::transaction::{SenderSignedData, TransactionDataAPI};
+use sui_types::zk_login_authenticator::ZkLoginCircuitMode;
 use sui_types::{
     committee::Committee,
     crypto::{AuthoritySignInfoTrait, VerificationObligation},
@@ -63,9 +64,7 @@ struct ZkLoginParams {
     pub supported_providers: Vec<OIDCProvider>,
     /// The environment (prod/test) the code runs in. It decides which verifying key to use in fastcrypto.
     pub env: ZkLoginEnv,
-    /// Mode 0 enables only zklogin v1 authenticator (`0x05`).
-    /// Mode 1 enables both v1 and v2 authenticator (`0x08`).
-    pub zklogin_circuit_mode: u64,
+    pub zklogin_circuit_mode: ZkLoginCircuitMode,
     /// Flag to determine whether legacy address (derived from padded address seed) should be verified.
     pub verify_legacy_zklogin_address: bool,
     // Flag to determine whether zkLogin inside multisig is accepted.
@@ -92,7 +91,7 @@ impl SignatureVerifier {
         metrics: Arc<SignatureVerifierMetrics>,
         supported_providers: Vec<OIDCProvider>,
         zklogin_env: ZkLoginEnv,
-        zklogin_circuit_mode: u64,
+        zklogin_circuit_mode: ZkLoginCircuitMode,
         verify_legacy_zklogin_address: bool,
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,

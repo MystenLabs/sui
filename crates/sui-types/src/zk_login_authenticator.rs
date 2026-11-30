@@ -25,12 +25,33 @@ use std::sync::Arc;
 #[path = "unit_tests/zk_login_authenticator_test.rs"]
 mod zk_login_authenticator_test;
 
-pub(crate) fn zklogin_mode_allows_v1(mode: u64) -> bool {
-    matches!(mode, 0 | 1)
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ZkLoginCircuitMode {
+    #[default]
+    V1Only = 0,
+    Both = 1,
+    Disabled = 2,
 }
 
-pub(crate) fn zklogin_mode_allows_v2(mode: u64) -> bool {
-    mode == 1
+impl From<u64> for ZkLoginCircuitMode {
+    fn from(mode: u64) -> Self {
+        match mode {
+            0 => Self::V1Only,
+            1 => Self::Both,
+            // Mode 2 is reserved. Unsupported modes reject both versions.
+            _ => Self::Disabled,
+        }
+    }
+}
+
+impl ZkLoginCircuitMode {
+    pub(crate) fn allows_v1(self) -> bool {
+        matches!(self, Self::V1Only | Self::Both)
+    }
+
+    pub(crate) fn allows_v2(self) -> bool {
+        self == Self::Both
+    }
 }
 
 /// An zk login authenticator with all the necessary fields.
@@ -190,7 +211,7 @@ impl AuthenticatorTrait for ZkLoginAuthenticator {
     where
         T: Serialize,
     {
-        if !zklogin_mode_allows_v1(aux_verify_data.zklogin_circuit_mode) {
+        if !aux_verify_data.zklogin_circuit_mode.allows_v1() {
             return Err(invalid_signature("zkLogin v1 is not enabled"));
         }
 
@@ -212,7 +233,7 @@ impl AuthenticatorTrait for ZkLoginAuthenticator {
             aux_verify_data,
         )?;
 
-        let zklogin_circuit_mode = aux_verify_data.zklogin_circuit_mode;
+        let zklogin_circuit_mode = aux_verify_data.zklogin_circuit_mode as u64;
         let caching_params = self.get_caching_params(zklogin_circuit_mode);
         let inputs_digest = caching_params.digest();
         if !zklogin_inputs_cache.is_cached(&inputs_digest) {
@@ -246,7 +267,7 @@ impl AuthenticatorTrait for ZkLoginAuthenticatorV2 {
         params: &VerifyParams,
         zklogin_inputs_cache: Arc<VerifiedDigestCache<ZKLoginInputsDigest>>,
     ) -> SuiResult {
-        if !zklogin_mode_allows_v2(params.zklogin_circuit_mode) {
+        if !params.zklogin_circuit_mode.allows_v2() {
             return Err(invalid_signature("zkLogin v2 is not enabled"));
         }
         if author != SuiAddress::from(&self.get_pk()) {

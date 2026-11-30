@@ -8,10 +8,7 @@ use crate::{
     passkey_authenticator::PasskeyAuthenticator,
     signature::{AuthenticatorTrait, GenericSignature, VerifyParams},
     signature_verification::VerifiedDigestCache,
-    zk_login_authenticator::{
-        ZkLoginAuthenticator, ZkLoginAuthenticatorV2, zklogin_mode_allows_v1,
-        zklogin_mode_allows_v2,
-    },
+    zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginAuthenticatorV2},
 };
 pub use enum_dispatch::enum_dispatch;
 use fastcrypto::{
@@ -144,7 +141,7 @@ impl AuthenticatorTrait for MultiSig {
         }
 
         if self.multisig_pk.has_zklogin_v1_member()
-            && !zklogin_mode_allows_v1(verify_params.zklogin_circuit_mode)
+            && !verify_params.zklogin_circuit_mode.allows_v1()
         {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "zkLogin v1 member not supported inside multisig".to_string(),
@@ -152,7 +149,7 @@ impl AuthenticatorTrait for MultiSig {
             .into());
         }
         if self.multisig_pk.has_zklogin_v2_member()
-            && !zklogin_mode_allows_v2(verify_params.zklogin_circuit_mode)
+            && !verify_params.zklogin_circuit_mode.allows_v2()
         {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "zkLogin v2 member not supported inside multisig".to_string(),

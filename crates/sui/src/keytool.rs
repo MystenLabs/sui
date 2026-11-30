@@ -57,7 +57,7 @@ use sui_types::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
 use sui_types::signature::{GenericSignature, VerifyParams};
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::transaction::{TransactionData, TransactionDataAPI};
-use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+use sui_types::zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginCircuitMode};
 use tabled::builder::Builder;
 use tabled::settings::Rotate;
 use tabled::settings::{Modify, Width, object::Rows};
@@ -1310,7 +1310,7 @@ impl KeyToolCommand {
                             parsed,
                             vec![],
                             env,
-                            1, // migration mode, try v2 then v1
+                            ZkLoginCircuitMode::Both,
                             true,
                             true,
                             true,

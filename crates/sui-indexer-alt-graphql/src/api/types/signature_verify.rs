@@ -27,6 +27,7 @@ use sui_types::signature::GenericSignature;
 use sui_types::signature::VerifyParams;
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::transaction::TransactionData;
+use sui_types::zk_login_authenticator::ZkLoginCircuitMode;
 use tracing::warn;
 
 use crate::api::scalars::base64::Base64;
@@ -131,7 +132,7 @@ pub(crate) fn verification_params(
         jwks,
         vec![],
         config.env,
-        1, // Both v1 and v2 zkLogin circuits.
+        ZkLoginCircuitMode::Both,
         true,
         true,
         true,
