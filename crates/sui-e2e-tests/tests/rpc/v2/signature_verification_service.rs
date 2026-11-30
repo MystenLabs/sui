@@ -45,7 +45,7 @@ async fn test_verify_signature_zklogin() -> Result<(), anyhow::Error> {
 }
 
 #[sim_test]
-async fn test_verify_signature_zklogin_when_network_requires_v2() -> Result<(), anyhow::Error> {
+async fn test_verify_signature_zklogin_with_reserved_network_mode() -> Result<(), anyhow::Error> {
     if sui_simulator::has_mainnet_protocol_config_override() {
         return Ok(());
     }
