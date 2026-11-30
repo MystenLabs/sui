@@ -78,20 +78,12 @@ impl StateCursor {
                 balance: None,
                 object_id: None,
             },
-            StateCursorKey::OwnedObjects { owner, key } => {
-                let (owner_kind, owner_bytes) = encode_owned_owner(*owner);
-                grpc::StatePosition {
-                    checkpoint: Some(self.checkpoint),
-                    listing: grpc::StateListing::OwnedObjects as i32,
-                    owner_kind: owner_kind as i32,
-                    owner: owner_bytes,
-                    move_type: Some(
-                        bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes"),
-                    ),
-                    balance: key.balance,
-                    object_id: Some(key.object_id.to_vec()),
-                }
-            }
+            StateCursorKey::OwnedObjects { owner, key } => owned_position(
+                self.checkpoint,
+                grpc::StateListing::OwnedObjects,
+                *owner,
+                key,
+            ),
             StateCursorKey::DynamicFields { key } => grpc::StatePosition {
                 checkpoint: Some(self.checkpoint),
                 listing: grpc::StateListing::DynamicFields as i32,
@@ -101,47 +93,34 @@ impl StateCursor {
                 balance: key.balance,
                 object_id: Some(key.field_id.to_vec()),
             },
-            StateCursorKey::Objects { key } => grpc::StatePosition {
-                checkpoint: Some(self.checkpoint),
-                listing: grpc::StateListing::Objects as i32,
-                owner_kind: grpc::StateOwnerKind::Unspecified as i32,
-                owner: None,
-                move_type: Some(bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes")),
-                balance: None,
-                object_id: Some(key.object_id.to_vec()),
-            },
+            StateCursorKey::Objects { key } => objects_position(self.checkpoint, key),
             StateCursorKey::ObjectsByOwner { owner, key } => {
-                let (owner_kind, owner_bytes) = encode_owned_owner(*owner);
-                grpc::StatePosition {
-                    checkpoint: Some(self.checkpoint),
-                    listing: grpc::StateListing::Objects as i32,
-                    owner_kind: owner_kind as i32,
-                    owner: owner_bytes,
-                    move_type: Some(
-                        bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes"),
-                    ),
-                    balance: key.balance,
-                    object_id: Some(key.object_id.to_vec()),
-                }
+                owned_position(self.checkpoint, grpc::StateListing::Objects, *owner, key)
             }
         };
 
-        grpc::CursorToken {
-            kind: grpc::CursorKind::Item as i32,
-            public_position: None,
-            position: Some(grpc::cursor_token::Position::State(state)),
-        }
-        .encode_to_vec()
-        .into()
+        encode_position(state)
+    }
+
+    pub(super) fn encode_objects(checkpoint: u64, key: &ObjectByTypeKey) -> Bytes {
+        encode_position(objects_position(checkpoint, key))
+    }
+
+    pub(super) fn encode_objects_by_owner(
+        checkpoint: u64,
+        owner: OwnedObjectOwner,
+        key: &OwnedObjectKey,
+    ) -> Bytes {
+        encode_position(owned_position(
+            checkpoint,
+            grpc::StateListing::Objects,
+            owner,
+            key,
+        ))
     }
 
     pub(super) fn decode(field: &str, bytes: &[u8]) -> Result<Self> {
-        let invalid = |msg: &str| -> RpcError {
-            FieldViolation::new(field)
-                .with_description(msg)
-                .with_reason(ErrorReason::FieldInvalid)
-                .into()
-        };
+        let invalid = |msg: &str| invalid_cursor(field, msg);
 
         if bytes.len() > MAX_CURSOR_BYTES {
             return Err(invalid("cursor exceeds maximum length"));
@@ -246,6 +225,46 @@ impl StateCursor {
     }
 }
 
+fn encode_position(state: grpc::StatePosition) -> Bytes {
+    grpc::CursorToken {
+        kind: grpc::CursorKind::Item as i32,
+        public_position: None,
+        position: Some(grpc::cursor_token::Position::State(state)),
+    }
+    .encode_to_vec()
+    .into()
+}
+
+fn objects_position(checkpoint: u64, key: &ObjectByTypeKey) -> grpc::StatePosition {
+    grpc::StatePosition {
+        checkpoint: Some(checkpoint),
+        listing: grpc::StateListing::Objects as i32,
+        owner_kind: grpc::StateOwnerKind::Unspecified as i32,
+        owner: None,
+        move_type: Some(bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes")),
+        balance: None,
+        object_id: Some(key.object_id.to_vec()),
+    }
+}
+
+fn owned_position(
+    checkpoint: u64,
+    listing: grpc::StateListing,
+    owner: OwnedObjectOwner,
+    key: &OwnedObjectKey,
+) -> grpc::StatePosition {
+    let (owner_kind, owner_bytes) = encode_owned_owner(owner);
+    grpc::StatePosition {
+        checkpoint: Some(checkpoint),
+        listing: listing as i32,
+        owner_kind: owner_kind as i32,
+        owner: owner_bytes,
+        move_type: Some(bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes")),
+        balance: key.balance,
+        object_id: Some(key.object_id.to_vec()),
+    }
+}
+
 fn encode_owned_owner(owner: OwnedObjectOwner) -> (grpc::StateOwnerKind, Option<Vec<u8>>) {
     match owner {
         OwnedObjectOwner::Address(addr) => (grpc::StateOwnerKind::Address, Some(addr.to_vec())),
@@ -255,19 +274,20 @@ fn encode_owned_owner(owner: OwnedObjectOwner) -> (grpc::StateOwnerKind, Option<
     }
 }
 
+fn invalid_cursor(field: &str, msg: &str) -> RpcError {
+    FieldViolation::new(field)
+        .with_description(msg)
+        .with_reason(ErrorReason::FieldInvalid)
+        .into()
+}
+
 fn decode_owned_owner(
     owner_kind: i32,
     owner: Option<&[u8]>,
     field: &str,
 ) -> Result<OwnedObjectOwner> {
-    let invalid = |msg: &str| -> RpcError {
-        FieldViolation::new(field)
-            .with_description(msg)
-            .with_reason(ErrorReason::FieldInvalid)
-            .into()
-    };
     let owner_kind = grpc::StateOwnerKind::try_from(owner_kind)
-        .map_err(|_| invalid("invalid owned-object cursor owner kind"))?;
+        .map_err(|_| invalid_cursor(field, "invalid owned-object cursor owner kind"))?;
     match owner_kind {
         grpc::StateOwnerKind::Address => {
             Ok(OwnedObjectOwner::Address(decode_address(owner, field)?))
@@ -277,17 +297,20 @@ fn decode_owned_owner(
         }
         grpc::StateOwnerKind::Shared => {
             if owner.is_some() {
-                return Err(invalid("invalid shared-object cursor"));
+                return Err(invalid_cursor(field, "invalid shared-object cursor"));
             }
             Ok(OwnedObjectOwner::Shared)
         }
         grpc::StateOwnerKind::Immutable => {
             if owner.is_some() {
-                return Err(invalid("invalid immutable-object cursor"));
+                return Err(invalid_cursor(field, "invalid immutable-object cursor"));
             }
             Ok(OwnedObjectOwner::Immutable)
         }
-        grpc::StateOwnerKind::Unspecified => Err(invalid("missing owned-object cursor owner kind")),
+        grpc::StateOwnerKind::Unspecified => Err(invalid_cursor(
+            field,
+            "missing owned-object cursor owner kind",
+        )),
     }
 }
 
@@ -694,6 +717,45 @@ mod tests {
                 .code(),
             tonic::Code::InvalidArgument
         );
+
+        // Tampered OBJECTS cursors with unknown owner_kind or disallowed owner/balance fields
+        // must be rejected.
+        let tampered_objects = [
+            (99, None, None),
+            (
+                grpc::StateOwnerKind::Unspecified as i32,
+                Some(ObjectID::from_single_byte(1).to_vec()),
+                None,
+            ),
+            (grpc::StateOwnerKind::Unspecified as i32, None, Some(1)),
+            (
+                grpc::StateOwnerKind::Shared as i32,
+                Some(ObjectID::from_single_byte(1).to_vec()),
+                None,
+            ),
+        ];
+        for (owner_kind, owner, balance) in tampered_objects {
+            let tampered = grpc::CursorToken {
+                kind: grpc::CursorKind::Item as i32,
+                public_position: None,
+                position: Some(grpc::cursor_token::Position::State(grpc::StatePosition {
+                    checkpoint: Some(10),
+                    listing: grpc::StateListing::Objects as i32,
+                    owner_kind,
+                    owner,
+                    move_type: Some(bcs::to_bytes(&tag("0x1::a::A")).unwrap()),
+                    balance,
+                    object_id: Some(ObjectID::from_single_byte(1).to_vec()),
+                })),
+            }
+            .encode_to_vec();
+            assert_eq!(
+                StateCursor::decode("options.after", &tampered)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
 
         // Ledger-history cursor must be rejected.
         let ledger =

@@ -26,6 +26,7 @@ use sui_rpc::proto::sui::rpc::v2::ListObjectsResponse;
 use sui_rpc::proto::sui::rpc::v2::Object;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
+use sui_rpc::proto::sui::rpc::v2::QueryOptions;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 use sui_types::storage::ObjectByTypeInfo;
@@ -93,11 +94,9 @@ pub(super) async fn list_objects(
 
     let (pin, descending, limit, bounds, exhausted_end_reason) = match owner {
         None => {
-            let opts = parse_query_options(
+            let (pin, descending, limit, lower, upper, exhausted_end_reason) = parse_list_options(
                 request.options.as_ref(),
                 request.at_checkpoint,
-                DEFAULT_PAGE_SIZE,
-                MAX_PAGE_SIZE,
                 |field, key| match key {
                     StateCursorKey::Objects { key } => Ok(key),
                     _ => Err(wrong_cursor_scope(
@@ -106,10 +105,6 @@ pub(super) async fn list_objects(
                     )),
                 },
             )?;
-            let pin = opts.pin;
-            let descending = opts.descending;
-            let limit = opts.limit;
-            let (lower, upper, exhausted_end_reason) = opts.into_bounds();
             (
                 pin,
                 descending,
@@ -119,11 +114,9 @@ pub(super) async fn list_objects(
             )
         }
         Some(owner) => {
-            let opts = parse_query_options(
+            let (pin, descending, limit, lower, upper, exhausted_end_reason) = parse_list_options(
                 request.options.as_ref(),
                 request.at_checkpoint,
-                DEFAULT_PAGE_SIZE,
-                MAX_PAGE_SIZE,
                 |field, key| match key {
                     StateCursorKey::ObjectsByOwner {
                         owner: cur_owner,
@@ -135,10 +128,6 @@ pub(super) async fn list_objects(
                     )),
                 },
             )?;
-            let pin = opts.pin;
-            let descending = opts.descending;
-            let limit = opts.limit;
-            let (lower, upper, exhausted_end_reason) = opts.into_bounds();
             (
                 pin,
                 descending,
@@ -233,27 +222,15 @@ fn read_chunk(
     };
 
     let render_context = RenderContext::empty(reader);
-    let mut items = Vec::with_capacity(args.chunk_item_limit);
-    match &mut bounds {
+    let mut items = match &mut bounds {
         ScanBounds::ByType { lower, upper } => {
-            let mut iter = pinned.indexes.objects_by_type_iter(
+            let iter = pinned.indexes.objects_by_type_iter(
                 filter,
                 lower.clone(),
                 upper.clone(),
                 descending,
             )?;
-            let mut last_key = None;
-            while items.len() < args.chunk_item_limit {
-                if args.cancel.is_cancelled() {
-                    return Err(cancelled());
-                }
-                let Some(info) = iter
-                    .next()
-                    .transpose()
-                    .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
-                else {
-                    break;
-                };
+            collect_chunk(iter, lower, upper, descending, &args, |info| {
                 let object = render_object(
                     service,
                     reader.as_ref(),
@@ -265,61 +242,32 @@ fn read_chunk(
                     info.version,
                     || object_by_type_to_proto(&info, read_mask),
                 )?;
-                let state_cursor = StateCursor {
-                    checkpoint: pinned.checkpoint,
-                    key: StateCursorKey::Objects {
-                        key: ObjectByTypeKey {
-                            object_type: info.object_type,
-                            object_id: info.object_id,
-                        },
-                    },
+                let key = ObjectByTypeKey {
+                    object_type: info.object_type,
+                    object_id: info.object_id,
                 };
-                let cursor = state_cursor.encode();
-                let StateCursorKey::Objects { key } = state_cursor.key else {
-                    unreachable!();
-                };
-                last_key = Some(key);
-                items.push(
+                let cursor = StateCursor::encode_objects(pinned.checkpoint, &key);
+                Ok((
                     ListObjectsResponse::default()
                         .with_object(object)
                         .with_cursor(cursor),
-                );
-            }
-            if items.len() == args.chunk_item_limit
-                && items.len() < args.remaining_request_item_limit
-            {
-                let resume_key = last_key.expect("non-empty chunk always records last_key");
-                if descending {
-                    *upper = Bound::Excluded(resume_key);
-                } else {
-                    *lower = Bound::Excluded(resume_key);
-                }
-            }
+                    key,
+                ))
+            })?
         }
         ScanBounds::ByOwner {
             owner,
             lower,
             upper,
         } => {
-            let mut iter = pinned.indexes.owned_objects_iter(
+            let iter = pinned.indexes.owned_objects_iter(
                 *owner,
                 filter,
                 lower.clone(),
                 upper.clone(),
                 descending,
             )?;
-            let mut last_key = None;
-            while items.len() < args.chunk_item_limit {
-                if args.cancel.is_cancelled() {
-                    return Err(cancelled());
-                }
-                let Some(info) = iter
-                    .next()
-                    .transpose()
-                    .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
-                else {
-                    break;
-                };
+            collect_chunk(iter, lower, upper, descending, &args, |info| {
                 let object = render_object(
                     service,
                     reader.as_ref(),
@@ -331,40 +279,21 @@ fn read_chunk(
                     info.version,
                     || owned_object_to_proto(&info, read_mask),
                 )?;
-                let state_cursor = StateCursor {
-                    checkpoint: pinned.checkpoint,
-                    key: StateCursorKey::ObjectsByOwner {
-                        owner: *owner,
-                        key: OwnedObjectKey {
-                            object_type: info.object_type,
-                            balance: info.balance,
-                            object_id: info.object_id,
-                        },
-                    },
+                let key = OwnedObjectKey {
+                    object_type: info.object_type,
+                    balance: info.balance,
+                    object_id: info.object_id,
                 };
-                let cursor = state_cursor.encode();
-                let StateCursorKey::ObjectsByOwner { key, .. } = state_cursor.key else {
-                    unreachable!();
-                };
-                last_key = Some(key);
-                items.push(
+                let cursor = StateCursor::encode_objects_by_owner(pinned.checkpoint, *owner, &key);
+                Ok((
                     ListObjectsResponse::default()
                         .with_object(object)
                         .with_cursor(cursor),
-                );
-            }
-            if items.len() == args.chunk_item_limit
-                && items.len() < args.remaining_request_item_limit
-            {
-                let resume_key = last_key.expect("non-empty chunk always records last_key");
-                if descending {
-                    *upper = Bound::Excluded(resume_key);
-                } else {
-                    *lower = Bound::Excluded(resume_key);
-                }
-            }
+                    key,
+                ))
+            })?
         }
-    }
+    };
 
     // Re-check the object pruning floor before releasing any frame from this chunk.
     pinned.check_object_floor(reader.as_ref())?;
@@ -393,6 +322,61 @@ fn read_chunk(
     })
 }
 
+#[allow(clippy::type_complexity)]
+fn parse_list_options<K>(
+    options: Option<&QueryOptions>,
+    at_checkpoint: Option<u64>,
+    extract_key: impl Fn(&str, StateCursorKey) -> Result<K>,
+) -> Result<(PinSource, bool, usize, Bound<K>, Bound<K>, QueryEndReason)> {
+    let opts = parse_query_options(
+        options,
+        at_checkpoint,
+        DEFAULT_PAGE_SIZE,
+        MAX_PAGE_SIZE,
+        extract_key,
+    )?;
+    let pin = opts.pin;
+    let descending = opts.descending;
+    let limit = opts.limit;
+    let (lower, upper, exhausted_end_reason) = opts.into_bounds();
+    Ok((pin, descending, limit, lower, upper, exhausted_end_reason))
+}
+
+fn collect_chunk<I, E: std::fmt::Display, K>(
+    mut rows: impl Iterator<Item = std::result::Result<I, E>>,
+    lower: &mut Bound<K>,
+    upper: &mut Bound<K>,
+    descending: bool,
+    args: &ChunkArgs,
+    mut make_frame: impl FnMut(I) -> Result<(ListObjectsResponse, K)>,
+) -> Result<Vec<ListObjectsResponse>> {
+    let mut items = Vec::with_capacity(args.chunk_item_limit);
+    let mut last_key = None;
+    while items.len() < args.chunk_item_limit {
+        if args.cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let Some(info) = rows
+            .next()
+            .transpose()
+            .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
+        else {
+            break;
+        };
+        let (frame, key) = make_frame(info)?;
+        last_key = Some(key);
+        items.push(frame);
+    }
+    if items.len() == args.chunk_item_limit && items.len() < args.remaining_request_item_limit {
+        let resume_key = last_key.expect("non-empty chunk always records last_key");
+        if descending {
+            *upper = Bound::Excluded(resume_key);
+        } else {
+            *lower = Bound::Excluded(resume_key);
+        }
+    }
+    Ok(items)
+}
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     service: &RpcService,
@@ -995,5 +979,77 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
+    }
+
+    #[tokio::test]
+    async fn owner_scoped_streams_across_multiple_64_item_chunks_in_both_directions() {
+        use crate::grpc::v2::state_service::test_support::make_coin_object;
+
+        let (store, service) = TestStateStore::open(5);
+        let alice = test_address(1);
+        let sui_coin = struct_tag("0x2::sui::SUI");
+
+        // 130 coins across 3 chunks, with equal-balance coins straddling the 64-item boundary
+        // (id 64 and id 65 both have balance 500) so resume must preserve both balance and id.
+        let mut expected_asc = Vec::with_capacity(130);
+        for i in 1u8..=130 {
+            let id = test_object_id(i);
+            let balance = if i <= 60 {
+                1_000
+            } else if i <= 70 {
+                500
+            } else {
+                100
+            };
+            store.put_object(make_coin_object(
+                id,
+                1,
+                Owner::AddressOwner(alice),
+                sui_coin.clone(),
+                balance,
+            ));
+            expected_asc.push(id.to_canonical_string(true));
+        }
+        store.take_snapshot(1);
+
+        let mut opts = QueryOptions::default();
+        opts.limit = Some(1000);
+        let mut req = ListObjectsRequest::default();
+        req.at_checkpoint = Some(1);
+        req.owner = Some(alice.to_string());
+        req.options = Some(opts);
+        let frames = collect_frames(&service, req).await.unwrap();
+        assert_eq!(frames.len(), 131);
+        let got_asc: Vec<_> = frames[..130]
+            .iter()
+            .map(|f| f.object.as_ref().unwrap().object_id().to_owned())
+            .collect();
+        assert_eq!(got_asc, expected_asc);
+        assert!(frames[130].object.is_none());
+        assert_eq!(
+            frames[130].end.as_ref().unwrap().reason(),
+            QueryEndReason::CheckpointBound
+        );
+
+        let mut desc_opts = QueryOptions::default();
+        desc_opts.limit = Some(128);
+        desc_opts.ordering = Some(Ordering::Descending as i32);
+        let mut desc_req = ListObjectsRequest::default();
+        desc_req.at_checkpoint = Some(1);
+        desc_req.owner = Some(alice.to_string());
+        desc_req.options = Some(desc_opts);
+        let desc_frames = collect_frames(&service, desc_req).await.unwrap();
+        assert_eq!(desc_frames.len(), 128);
+        let got_desc: Vec<_> = desc_frames
+            .iter()
+            .map(|f| f.object.as_ref().unwrap().object_id().to_owned())
+            .collect();
+        let expected_desc: Vec<_> = expected_asc.iter().rev().take(128).cloned().collect();
+        assert_eq!(got_desc, expected_desc);
+        assert!(desc_frames[..127].iter().all(|f| f.end.is_none()));
+        assert_eq!(
+            desc_frames[127].end.as_ref().unwrap().reason(),
+            QueryEndReason::ItemLimit
+        );
     }
 }
