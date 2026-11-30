@@ -85,6 +85,7 @@ mod tests {
     use super::*;
     use fastcrypto::ed25519::Ed25519KeyPair;
     use fastcrypto::traits::KeyPair;
+    use fastcrypto::traits::ToFromBytes;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::ServerName;
     use rustls::pki_types::UnixTime;
@@ -295,5 +296,23 @@ mod tests {
         let res = client.get(&server_url).send().await.unwrap();
         let body = res.text().await.unwrap();
         assert_eq!(client_public_key.to_string(), body);
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use fastcrypto::encoding::{Encoding, Hex};
+        use fastcrypto::hash::{HashFunction, Sha256};
+
+        Hex::encode(Sha256::digest(data))
+    }
+
+    /// The hash is of the cert that rcgen 0.13.1 on ring makes for this key.
+    #[test]
+    fn ed25519_cert_is_unchanged() {
+        let private_key = Ed25519PrivateKey::from_bytes(&[7; 32]).unwrap();
+        let cert = SelfSignedCertificate::new(private_key, "sui");
+        assert_eq!(
+            sha256_hex(&cert.rustls_certificate()),
+            "332f79ff32fd184c95000a9a34dc47f521e2657c89ee58129610c04500ab4206"
+        );
     }
 }
