@@ -10,17 +10,22 @@ mod checked {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
     use sui_config::verifier_signing_config::VerifierSigningConfig;
-    use sui_protocol_config::ProtocolConfig;
+    use sui_protocol_config::{ProtocolConfig, assert_reachable_gated};
+    use sui_types::TypeTag;
+    use sui_types::allowance::{ResolvedAllowances, resolve_allowance_inputs};
+    use sui_types::balance::Balance;
     use sui_types::base_types::{ObjectID, ObjectRef};
+    use sui_types::clock::Clock;
     use sui_types::error::{SuiResult, UserInputError, UserInputResult};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
     use sui_types::gas::{check_gas_budget_and_balance, check_gas_price};
+    use sui_types::gas_coin::GAS;
     use sui_types::metrics::BytecodeVerifierMetrics;
     use sui_types::object::ObjectPermission;
     use sui_types::transaction::{
-        CheckedInputObjects, InputObjectKind, InputObjects, ObjectReadResultKind,
-        ReceivingObjectReadResult, ReceivingObjects, SharedObjectMutability, TransactionData,
-        TransactionDataAPI, TransactionKind,
+        CheckedInputObjects, InputObjectKind, InputObjects, ObjectReadResult, ObjectReadResultKind,
+        ReceivingObjectReadResult, ReceivingObjects, Reservation, SharedObjectMutability,
+        TransactionData, TransactionDataAPI, TransactionKind, WithdrawFrom,
     };
     use sui_types::{
         SUI_ACCUMULATOR_ROOT_OBJECT_ID, SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, SUI_BRIDGE_OBJECT_ID,
@@ -65,7 +70,21 @@ mod checked {
             &input_objects,
             &[],
         )?;
-        transaction.check_allowance_inputs(&input_objects)?;
+        let gasless_allowance_spend = protocol_config.gasless_allowance_spend();
+        let is_gasless = protocol_config.enable_gasless() && transaction.is_gasless_transaction();
+        let allowances =
+            resolve_allowance_inputs(transaction, &input_objects, gasless_allowance_spend)?;
+        if is_gasless {
+            check_gasless_object_inputs(&input_objects, &allowances, protocol_config)?;
+        }
+        transaction.check_allowance_inputs(&allowances)?;
+        if gasless_allowance_spend {
+            // After `check_allowance_inputs`, so that only well-formed spends reach it.
+            if is_gasless {
+                check_gasless_allowance_spends(transaction, &input_objects, &allowances)?;
+            }
+            check_allowance_writers(transaction, &input_objects, &allowances)?;
+        }
         check_receiving_objects(&input_objects, receiving_objects)?;
         // Runs verifier, which could be expensive.
         check_non_system_packages_to_be_published(
@@ -97,10 +116,14 @@ mod checked {
             &input_objects,
             &[],
         )?;
+        if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
+            let allowances = resolve_allowance_inputs(transaction, &input_objects, false)?;
+            check_gasless_object_inputs(&input_objects, &allowances, protocol_config)?;
+        }
         // NB: We do not check receiving objects when executing. Only at signing time do we check.
         // NB: move verifier is only checked at signing time, not at execution.
-        // NB: allowance withdrawal declarations are only validated at signing; at execution
-        // the allowance's own Move checks enforce policy on consensus-sequenced state.
+        // NB: allowance checks run only at signing, except gasless input checks on creation-fixed
+        // fields; Move enforces allowance policy on consensus-sequenced state.
 
         Ok(input_objects.into_checked())
     }
@@ -193,10 +216,6 @@ mod checked {
         )?;
         check_objects(transaction, input_objects, protocol_config)?;
         check_replay_protection(transaction, input_objects)?;
-
-        if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
-            check_gasless_object_inputs(input_objects, protocol_config)?;
-        }
 
         Ok(())
     }
@@ -684,10 +703,29 @@ mod checked {
         Ok(())
     }
 
-    /// Verify that all Move object inputs in a gasless transaction are `Coin<T>`
-    /// where `T` is in the allowlist.
-    pub fn check_gasless_object_inputs(
+    /// Runs the input checks from signing that decide gasless eligibility: the allowed object
+    /// inputs, the allowance declarations, and the rejection of allowance spends that must abort.
+    /// Keep in sync with `check_transaction_input`.
+    pub fn check_gasless_inputs(
+        transaction: &TransactionData,
         input_objects: &InputObjects,
+        protocol_config: &ProtocolConfig,
+    ) -> UserInputResult<()> {
+        let allowances = resolve_allowance_inputs(transaction, input_objects, false)?;
+        check_gasless_object_inputs(input_objects, &allowances, protocol_config)?;
+        transaction.check_allowance_inputs(&allowances)?;
+        if protocol_config.gasless_allowance_spend() {
+            check_gasless_allowance_spends(transaction, input_objects, &allowances)?;
+        }
+        Ok(())
+    }
+
+    /// Verify that all Move object inputs in a gasless transaction are owned `Coin<T>` where `T`
+    /// is in the allowlist, or (with `gasless_allowance_spend`) the Clock or a non-app-bound
+    /// `Allowance<Balance<T>>` with `T` in the allowlist.
+    fn check_gasless_object_inputs(
+        input_objects: &InputObjects,
+        allowances: &ResolvedAllowances,
         protocol_config: &ProtocolConfig,
     ) -> UserInputResult<()> {
         let allowed_token_types =
@@ -702,6 +740,10 @@ mod checked {
             }
             match object.owner() {
                 Owner::AddressOwner(_) | Owner::ConsensusAddressOwner { .. } => (),
+                Owner::Shared { .. } if protocol_config.gasless_allowance_spend() => {
+                    check_gasless_shared_input(obj_read, object, allowances, &allowed_token_types)?;
+                    continue;
+                }
                 Owner::Immutable
                 | Owner::Shared { .. }
                 | Owner::ObjectOwner(_)
@@ -726,6 +768,149 @@ mod checked {
                         .to_string()
                 )
             );
+        }
+        Ok(())
+    }
+
+    /// Only the read-only Clock and the allowances backing this transaction's withdrawals (written
+    /// by `balance_spend`) may be shared inputs. Gasless transactions support no other shared input,
+    /// and failed gasless transactions are free.
+    ///
+    /// `check_objects` already rejects a shared object passed as owned and a mutable Clock. Those
+    /// cases are re-checked here so this function does not depend on call order.
+    fn check_gasless_shared_input(
+        obj_read: &ObjectReadResult,
+        object: &Object,
+        allowances: &ResolvedAllowances,
+        allowed_token_types: &BTreeMap<TypeTag, u64>,
+    ) -> UserInputResult<()> {
+        let unsupported = |msg: &str| UserInputError::Unsupported(msg.to_string());
+        let mutability = match &obj_read.input_object_kind {
+            InputObjectKind::SharedMoveObject { mutability, .. } => mutability,
+            InputObjectKind::MovePackage(_) | InputObjectKind::ImmOrOwnedMoveObject(_) => {
+                return Err(unsupported("Shared object not passed as a shared input"));
+            }
+        };
+        if object.id() == SUI_CLOCK_OBJECT_ID {
+            fp_ensure!(
+                matches!(mutability, SharedObjectMutability::Immutable),
+                unsupported("Gasless transactions only support the Clock as an immutable input")
+            );
+            return Ok(());
+        }
+        fp_ensure!(
+            matches!(mutability, SharedObjectMutability::Mutable)
+                && allowances.declared().contains(&object.id()),
+            unsupported(
+                "Gasless transactions only support shared inputs that are the Clock or a mutable \
+                 allowance backing a withdrawal"
+            )
+        );
+        let allowance = allowances.get(&object.id()).ok_or_else(|| {
+            unsupported(
+                "Gasless transactions only support the Clock or an Allowance as shared inputs",
+            )
+        })?;
+        fp_ensure!(
+            !allowance.is_app_bound,
+            unsupported("Gasless transactions do not support app-bound allowances")
+        );
+        fp_ensure!(
+            Balance::maybe_get_balance_type_param(&allowance.funds_type)
+                .is_some_and(|coin_type| allowed_token_types.contains_key(&coin_type)),
+            unsupported("Gasless transactions only support allowances of allowlisted types")
+        );
+        Ok(())
+    }
+
+    /// Rejects a transaction that takes a non-app-bound allowance as a writable input unless the
+    /// sender is its funder or spender. Only they can write it: `balance_spend` checks the spender,
+    /// and `revoke` needs the funder's cap, which cannot be transferred. Anyone else could only
+    /// congest the allowance and get its gasless spends, which order last, deferred or cancelled.
+    ///
+    /// App-bound allowances are exempt because an app may rotate the spender from any sender.
+    fn check_allowance_writers(
+        transaction: &TransactionData,
+        input_objects: &InputObjects,
+        allowances: &ResolvedAllowances,
+    ) -> UserInputResult<()> {
+        let sender = transaction.sender();
+        for input in input_objects.iter() {
+            let InputObjectKind::SharedMoveObject { id, mutability, .. } = &input.input_object_kind
+            else {
+                continue;
+            };
+            if matches!(mutability, SharedObjectMutability::Immutable) {
+                continue;
+            }
+            let Some(allowance) = allowances.get(id) else {
+                continue;
+            };
+            if allowance.is_app_bound {
+                continue;
+            }
+            fp_ensure!(
+                sender == allowance.funder || allowance.spender == Some(sender),
+                UserInputError::Unsupported(format!(
+                    "Only the funder or spender of allowance {id} may take it as a mutable input"
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    /// Rejects a gasless spend from an allowance that must abort in `consume`, or that cannot reach
+    /// `consume` because the transaction has no Clock input. A failed gasless transaction is free
+    /// but still writes the funder's allowance. Other free failures, such as a later command
+    /// aborting, still write it; the gasless rate limit bounds those.
+    ///
+    /// Runs at signing and in simulate, never at execution. At execution the allowance and Clock
+    /// are read at consensus-assigned versions, where a rejection is fatal. `spend_must_abort`
+    /// stays true at every later version, so this rejects no transaction that could succeed.
+    fn check_gasless_allowance_spends(
+        transaction: &TransactionData,
+        input_objects: &InputObjects,
+        allowances: &ResolvedAllowances,
+    ) -> UserInputResult<()> {
+        let mut amounts: BTreeMap<ObjectID, u128> = BTreeMap::new();
+        for withdrawal in transaction.kind().get_funds_withdrawals() {
+            let WithdrawFrom::SenderAllowance { allowance, .. } = withdrawal.withdraw_from else {
+                continue;
+            };
+            let Reservation::MaxAmountU64(amount) = withdrawal.reservation;
+            let total = amounts.entry(allowance).or_default();
+            *total = total.saturating_add(u128::from(amount));
+        }
+        if amounts.is_empty() {
+            return Ok(());
+        }
+        let now_ms = input_objects
+            .iter()
+            .find(|input| input.id() == SUI_CLOCK_OBJECT_ID)
+            .and_then(|input| input.as_object())
+            .and_then(|clock| clock.to_rust::<Clock>())
+            .map(|clock| clock.timestamp_ms());
+        for (allowance_id, amount) in amounts {
+            // A declared allowance missing from the inputs fails `check_allowance_inputs` at
+            // signing.
+            let Some(allowance) = allowances.get(&allowance_id) else {
+                continue;
+            };
+            // `balance_spend` takes `&Clock`, which only a Clock input can supply.
+            if now_ms.is_none() || allowance.spend_must_abort(amount, now_ms) {
+                // Reachability is expected only where SUI is gasless-allowlisted.
+                assert_reachable_gated!(
+                    "gasless spend of an expired or exhausted allowance rejected",
+                    |pc| pc.gasless_allowance_spend()
+                        && sui_types::transaction::get_gasless_allowed_token_types(pc)
+                            .contains_key(&GAS::type_tag())
+                );
+                return Err(UserInputError::Unsupported(format!(
+                    "Gasless transactions cannot spend from allowance {allowance_id}: it has \
+                     expired, the spend exceeds its lifetime cap or rate limit, or the \
+                     transaction has no Clock input"
+                )));
+            }
         }
         Ok(())
     }

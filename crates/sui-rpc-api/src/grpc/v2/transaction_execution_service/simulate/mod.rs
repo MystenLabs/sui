@@ -152,6 +152,11 @@ pub fn simulate_transaction(
                 }
             }
 
+            // A price of 0 is treated as unset, and the priced flow needs a real price.
+            if transaction.gas_data().price == 0 {
+                transaction.gas_data_mut().price = reference_gas_price;
+            }
+
             // Priced-flow budget estimation and gas selection.
             // At this point, the budget on the transaction can be set to one of the following:
             // - The budget from the request, if specified.
@@ -944,8 +949,8 @@ fn is_replay_protected_without_gas_coin(
 ///
 /// Requires: gasless enabled by protocol, caller did not set price (or set it to 0) and did not
 /// set gas payment objects, tx is a PTB that passes the structural gasless checks, and all loaded
-/// Move object inputs pass the runtime gasless input check (`Coin<T>` with `T` allowlisted,
-/// AddressOwner/ConsensusAddressOwner).
+/// Move object inputs pass `check_gasless_inputs`. A transaction that fails it falls through to
+/// the priced flow, so its simulation still reports the Move outcome.
 fn is_gasless_candidate(
     request: &SimulateTransactionRequest,
     transaction: &sui_types::transaction::TransactionData,
@@ -981,7 +986,7 @@ fn is_gasless_candidate(
     }
 
     // Load Move object inputs so we can run the runtime input check. Packages need not be loaded
-    // since check_gasless_object_inputs skips them.
+    // since check_gasless_inputs skips them.
     let input_object_kinds = match transaction.input_objects() {
         Ok(kinds) => kinds,
         Err(_) => return Ok(false),
@@ -1006,7 +1011,7 @@ fn is_gasless_candidate(
     }
     let input_objects = InputObjects::new(loaded);
     Ok(
-        sui_transaction_checks::check_gasless_object_inputs(&input_objects, protocol_config)
+        sui_transaction_checks::check_gasless_inputs(transaction, &input_objects, protocol_config)
             .is_ok(),
     )
 }
