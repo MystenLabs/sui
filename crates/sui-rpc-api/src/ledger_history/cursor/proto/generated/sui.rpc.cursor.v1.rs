@@ -84,20 +84,21 @@ pub struct StatePosition {
     /// Which `StateService` listing minted this cursor. Required.
     #[prost(enumeration = "StateListing", tag = "2")]
     pub listing: i32,
-    /// Ownership category for `STATE_LISTING_OWNED_OBJECTS`; unset otherwise.
+    /// Ownership category for `STATE_LISTING_OWNED_OBJECTS` and owner-scoped
+    /// `STATE_LISTING_OBJECTS`; unset otherwise.
     #[prost(enumeration = "StateOwnerKind", tag = "3")]
     pub owner_kind: i32,
-    /// 32-byte owner address (`BALANCES`, `OWNED_OBJECTS` with `ADDRESS`/`OBJECT`)
-    /// or parent `ObjectID` (`DYNAMIC_FIELDS`); unset for `SHARED`, `IMMUTABLE`,
-    /// and `OBJECTS`.
+    /// 32-byte owner address (`BALANCES`, `OWNED_OBJECTS` / owner-scoped `OBJECTS`
+    /// with `ADDRESS`/`OBJECT`) or parent `ObjectID` (`DYNAMIC_FIELDS`); unset for
+    /// `SHARED`, `IMMUTABLE`, and unscoped `OBJECTS`.
     #[prost(bytes = "vec", optional, tag = "4")]
     pub owner: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     /// BCS-encoded Move `StructTag`: coin type (`BALANCES`) or object type
     /// (`OWNED_OBJECTS`, `DYNAMIC_FIELDS`, `OBJECTS`). Required.
     #[prost(bytes = "vec", optional, tag = "5")]
     pub move_type: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    /// Coin balance for coin objects in `OWNED_OBJECTS` and `DYNAMIC_FIELDS`;
-    /// unset for non-coins and all other listings.
+    /// Coin balance for coin objects in `OWNED_OBJECTS`, `DYNAMIC_FIELDS`, and
+    /// owner-scoped `OBJECTS`; unset for non-coins and all other listings.
     #[prost(uint64, optional, tag = "6")]
     pub balance: ::core::option::Option<u64>,
     /// 32-byte object ID (`OWNED_OBJECTS`, `DYNAMIC_FIELDS`, `OBJECTS`); unset
@@ -174,7 +175,7 @@ impl StateListing {
         }
     }
 }
-/// Ownership category for `STATE_LISTING_OWNED_OBJECTS`.
+/// Ownership category for `STATE_LISTING_OWNED_OBJECTS` and owner-scoped `STATE_LISTING_OBJECTS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum StateOwnerKind {

@@ -304,7 +304,10 @@ pub fn list_owned_objects(
     Ok(message)
 }
 
-fn parse_owner(owner_kind: Option<i32>, owner: Option<&str>) -> Result<OwnedObjectOwner> {
+pub(super) fn parse_owner(
+    owner_kind: Option<i32>,
+    owner: Option<&str>,
+) -> Result<OwnedObjectOwner> {
     let parse_address = |owner: Option<&str>| -> Result<Address> {
         owner
             .ok_or_else(|| FieldViolation::new("owner").with_reason(ErrorReason::FieldMissing))?
@@ -349,7 +352,7 @@ fn encode_legacy_page_token(page_token: LegacyPageToken) -> Bytes {
     bcs::to_bytes(&page_token).unwrap().into()
 }
 
-fn owned_object_to_proto(info: &OwnedObjectInfo, mask: &FieldMaskTree) -> Object {
+pub(super) fn owned_object_to_proto(info: &OwnedObjectInfo, mask: &FieldMaskTree) -> Object {
     let mut message = Object::default();
 
     if mask.contains(Object::OBJECT_ID_FIELD) {

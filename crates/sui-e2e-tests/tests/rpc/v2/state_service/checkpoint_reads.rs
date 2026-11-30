@@ -572,6 +572,77 @@ async fn test_paging_across_checkpoints_stays_pinned_while_state_changes() {
             .iter()
             .any(|o| o.object_id() == ObjectID::from_single_byte(5).to_canonical_string(true))
     );
+
+    // Streaming ListObjects with `owner` and `owner_kind` matches ListOwnedObjects at `tx_checkpoint`.
+    let mut owned_at_tx = ListOwnedObjectsRequest::default();
+    owned_at_tx.owner = Some(sender.to_string());
+    owned_at_tx.at_checkpoint = Some(tx_checkpoint);
+    owned_at_tx.read_mask = Some(FieldMask::from_str("object_id,version,balance"));
+    owned_at_tx.options = Some(QueryOptions::default());
+    let owned_resp = client
+        .state_client()
+        .list_owned_objects(owned_at_tx)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stream_owned_req = ListObjectsRequest::default();
+    stream_owned_req.owner = Some(sender.to_string());
+    stream_owned_req.at_checkpoint = Some(tx_checkpoint);
+    stream_owned_req.read_mask = Some(FieldMask::from_str("object_id,version,balance"));
+    let stream_owned_frames: Vec<_> = client
+        .state_client()
+        .list_objects(stream_owned_req)
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    let stream_owned_objs: Vec<_> = stream_owned_frames
+        .iter()
+        .filter_map(|f| f.object.as_ref())
+        .map(|o| (o.object_id().to_owned(), o.version(), o.balance))
+        .collect();
+    let unary_owned_objs: Vec<_> = owned_resp
+        .objects
+        .iter()
+        .map(|o| (o.object_id().to_owned(), o.version(), o.balance))
+        .collect();
+    assert_eq!(stream_owned_objs, unary_owned_objs);
+    assert_eq!(
+        stream_owned_frames
+            .last()
+            .unwrap()
+            .end
+            .as_ref()
+            .unwrap()
+            .reason(),
+        QueryEndReason::CheckpointBound
+    );
+
+    let mut stream_shared_req = ListObjectsRequest::default();
+    stream_shared_req.owner_kind = Some(OwnerKind::Shared as i32);
+    stream_shared_req.at_checkpoint = Some(tx_checkpoint);
+    let stream_shared_frames: Vec<_> = client
+        .state_client()
+        .list_objects(stream_shared_req)
+        .await
+        .unwrap()
+        .into_inner()
+        .try_collect()
+        .await
+        .unwrap();
+    let stream_shared_ids: Vec<_> = stream_shared_frames
+        .iter()
+        .filter_map(|f| f.object.as_ref())
+        .map(|o| o.object_id().to_owned())
+        .collect();
+    let unary_shared_ids: Vec<_> = shared_resp
+        .objects
+        .iter()
+        .map(|o| o.object_id().to_owned())
+        .collect();
+    assert_eq!(stream_shared_ids, unary_shared_ids);
 }
 
 /// `at_checkpoint` below the retained snapshot window returns `BELOW_EARLIEST_AVAILABLE` and above

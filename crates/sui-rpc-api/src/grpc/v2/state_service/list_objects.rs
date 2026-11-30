@@ -4,6 +4,16 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::Result;
+use crate::RpcError;
+use crate::RpcService;
+use crate::grpc::v2::ledger_service::chunked_scan::ChunkArgs;
+use crate::grpc::v2::ledger_service::chunked_scan::ChunkedScan;
+use crate::grpc::v2::ledger_service::chunked_scan::ScanChunkDone;
+use crate::grpc::v2::ledger_service::chunked_scan::cancelled;
+use crate::grpc::v2::ledger_service::chunked_scan::spawn_list_chunk;
+use crate::grpc::v2::render::RenderContext;
+use crate::reader::indexes_disabled;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use prost_types::FieldMask;
@@ -16,20 +26,14 @@ use sui_rpc::proto::sui::rpc::v2::ListObjectsResponse;
 use sui_rpc::proto::sui::rpc::v2::Object;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
+use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
 use sui_types::storage::ObjectByTypeInfo;
 use sui_types::storage::ObjectByTypeKey;
 use sui_types::storage::OwnedObjectFilter;
-
-use crate::Result;
-use crate::RpcError;
-use crate::RpcService;
-use crate::grpc::v2::ledger_service::chunked_scan::ChunkArgs;
-use crate::grpc::v2::ledger_service::chunked_scan::ChunkedScan;
-use crate::grpc::v2::ledger_service::chunked_scan::ScanChunkDone;
-use crate::grpc::v2::ledger_service::chunked_scan::cancelled;
-use crate::grpc::v2::ledger_service::chunked_scan::spawn_list_chunk;
-use crate::grpc::v2::render::RenderContext;
-use crate::reader::indexes_disabled;
+use sui_types::storage::OwnedObjectKey;
+use sui_types::storage::OwnedObjectOwner;
+use sui_types::storage::RpcStateReader;
 
 use super::checkpoint::PinSource;
 use super::checkpoint::PinnedStateRead;
@@ -39,6 +43,8 @@ use super::cursor::StateCursorKey;
 use super::cursor::parse_query_options;
 use super::cursor::wrong_cursor_scope;
 use super::filter::owned_object_filter;
+use super::list_owned_objects::owned_object_to_proto;
+use super::list_owned_objects::parse_owner;
 use super::list_owned_objects::should_load_object;
 
 const DEFAULT_PAGE_SIZE: usize = 50;
@@ -56,6 +62,10 @@ pub(super) async fn list_objects(
         .inner()
         .indexes()
         .ok_or_else(indexes_disabled)?;
+    let owner = match (request.owner_kind, request.owner.as_deref()) {
+        (None, None) => None,
+        (owner_kind, owner) => Some(parse_owner(owner_kind, owner)?),
+    };
 
     let filter = request
         .filter
@@ -63,7 +73,6 @@ pub(super) async fn list_objects(
         .map(owned_object_filter)
         .transpose()?
         .map(Arc::new);
-
     let read_mask = {
         let read_mask = request
             .read_mask
@@ -76,28 +85,74 @@ pub(super) async fn list_objects(
         Arc::new(FieldMaskTree::from(read_mask))
     };
 
-    let should_load = should_load_object_by_type(&read_mask);
+    let should_load = if owner.is_some() {
+        should_load_object(&read_mask)
+    } else {
+        should_load_object_by_type(&read_mask)
+    };
 
-    let opts = parse_query_options(
-        request.options.as_ref(),
-        request.at_checkpoint,
-        DEFAULT_PAGE_SIZE,
-        MAX_PAGE_SIZE,
-        |field, key| match key {
-            StateCursorKey::Objects { key } => Ok(key),
-            _ => Err(wrong_cursor_scope(
-                field,
-                "cursor does not match ListObjects",
-            )),
-        },
-    )?;
-
-    let pin = opts.pin;
-    let descending = opts.descending;
-    let limit = opts.limit;
-    let (lower, upper, exhausted_end_reason) = opts.into_bounds();
-    let initial_state = ObjectsScanState::Init { pin, lower, upper };
-
+    let (pin, descending, limit, bounds, exhausted_end_reason) = match owner {
+        None => {
+            let opts = parse_query_options(
+                request.options.as_ref(),
+                request.at_checkpoint,
+                DEFAULT_PAGE_SIZE,
+                MAX_PAGE_SIZE,
+                |field, key| match key {
+                    StateCursorKey::Objects { key } => Ok(key),
+                    _ => Err(wrong_cursor_scope(
+                        field,
+                        "cursor does not match ListObjects",
+                    )),
+                },
+            )?;
+            let pin = opts.pin;
+            let descending = opts.descending;
+            let limit = opts.limit;
+            let (lower, upper, exhausted_end_reason) = opts.into_bounds();
+            (
+                pin,
+                descending,
+                limit,
+                ScanBounds::ByType { lower, upper },
+                exhausted_end_reason,
+            )
+        }
+        Some(owner) => {
+            let opts = parse_query_options(
+                request.options.as_ref(),
+                request.at_checkpoint,
+                DEFAULT_PAGE_SIZE,
+                MAX_PAGE_SIZE,
+                |field, key| match key {
+                    StateCursorKey::ObjectsByOwner {
+                        owner: cur_owner,
+                        key,
+                    } if cur_owner == owner => Ok(key),
+                    _ => Err(wrong_cursor_scope(
+                        field,
+                        "cursor does not match this ListObjects owner",
+                    )),
+                },
+            )?;
+            let pin = opts.pin;
+            let descending = opts.descending;
+            let limit = opts.limit;
+            let (lower, upper, exhausted_end_reason) = opts.into_bounds();
+            (
+                pin,
+                descending,
+                limit,
+                ScanBounds::ByOwner {
+                    owner,
+                    lower,
+                    upper,
+                },
+                exhausted_end_reason,
+            )
+        }
+    };
+    let initial_state = ObjectsScanState::Init { pin, bounds };
     let stream = async_stream::try_stream! {
         let mut scan = ChunkedScan::new(initial_state, limit, CHUNK_SIZE, 0, move |state, args| {
             let service = service.clone();
@@ -130,19 +185,28 @@ pub(super) async fn list_objects(
     Ok(stream.boxed())
 }
 
-enum ObjectsScanState {
-    Init {
-        pin: PinSource,
+enum ScanBounds {
+    ByType {
         lower: Bound<ObjectByTypeKey>,
         upper: Bound<ObjectByTypeKey>,
     },
-    Continue {
-        pinned: Arc<PinnedStateRead>,
-        lower: Bound<ObjectByTypeKey>,
-        upper: Bound<ObjectByTypeKey>,
+    ByOwner {
+        owner: OwnedObjectOwner,
+        lower: Bound<OwnedObjectKey>,
+        upper: Bound<OwnedObjectKey>,
     },
 }
 
+enum ObjectsScanState {
+    Init {
+        pin: PinSource,
+        bounds: ScanBounds,
+    },
+    Continue {
+        pinned: Arc<PinnedStateRead>,
+        bounds: ScanBounds,
+    },
+}
 type ObjectsChunkDone = ScanChunkDone<ObjectsScanState, ListObjectsResponse, QueryEndReason>;
 
 #[allow(clippy::too_many_arguments)]
@@ -160,72 +224,147 @@ fn read_chunk(
         return Err(cancelled());
     }
     let reader = service.reader.inner();
-    let (pinned, mut lower, mut upper) = match state {
-        ObjectsScanState::Init { pin, lower, upper } => {
+    let (pinned, mut bounds) = match state {
+        ObjectsScanState::Init { pin, bounds } => {
             let pinned = resolve_pinned(reader.as_ref(), pin, true)?;
-            (Arc::new(pinned), lower, upper)
+            (Arc::new(pinned), bounds)
         }
-        ObjectsScanState::Continue {
-            pinned,
-            lower,
-            upper,
-        } => (pinned, lower, upper),
+        ObjectsScanState::Continue { pinned, bounds } => (pinned, bounds),
     };
 
     let render_context = RenderContext::empty(reader);
-    let mut iter =
-        pinned
-            .indexes
-            .objects_by_type_iter(filter, lower.clone(), upper.clone(), descending)?;
     let mut items = Vec::with_capacity(args.chunk_item_limit);
-    let mut last_key = None;
-
-    while items.len() < args.chunk_item_limit {
-        if args.cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        let Some(info) = iter
-            .next()
-            .transpose()
-            .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
-        else {
-            break;
-        };
-
-        let object = if should_load {
-            let Some(object) = reader.get_object_by_key(&info.object_id, info.version) else {
-                return Err(pinned.missing_object_error(
+    match &mut bounds {
+        ScanBounds::ByType { lower, upper } => {
+            let mut iter = pinned.indexes.objects_by_type_iter(
+                filter,
+                lower.clone(),
+                upper.clone(),
+                descending,
+            )?;
+            let mut last_key = None;
+            while items.len() < args.chunk_item_limit {
+                if args.cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                let Some(info) = iter
+                    .next()
+                    .transpose()
+                    .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
+                else {
+                    break;
+                };
+                let object = render_object(
+                    service,
                     reader.as_ref(),
+                    &pinned,
+                    &render_context,
+                    read_mask,
+                    should_load,
                     info.object_id,
                     info.version,
-                ));
-            };
-            service.render_object_to_proto(&object, read_mask, &render_context)
-        } else {
-            object_by_type_to_proto(&info, read_mask)
-        };
-
-        let state_cursor = StateCursor {
-            checkpoint: pinned.checkpoint,
-            key: StateCursorKey::Objects {
-                key: ObjectByTypeKey {
-                    object_type: info.object_type,
-                    object_id: info.object_id,
-                },
-            },
-        };
-        let cursor = state_cursor.encode();
-        let StateCursorKey::Objects { key } = state_cursor.key else {
-            unreachable!();
-        };
-        last_key = Some(key);
-        items.push(
-            ListObjectsResponse::default()
-                .with_object(object)
-                .with_cursor(cursor),
-        );
+                    || object_by_type_to_proto(&info, read_mask),
+                )?;
+                let state_cursor = StateCursor {
+                    checkpoint: pinned.checkpoint,
+                    key: StateCursorKey::Objects {
+                        key: ObjectByTypeKey {
+                            object_type: info.object_type,
+                            object_id: info.object_id,
+                        },
+                    },
+                };
+                let cursor = state_cursor.encode();
+                let StateCursorKey::Objects { key } = state_cursor.key else {
+                    unreachable!();
+                };
+                last_key = Some(key);
+                items.push(
+                    ListObjectsResponse::default()
+                        .with_object(object)
+                        .with_cursor(cursor),
+                );
+            }
+            if items.len() == args.chunk_item_limit
+                && items.len() < args.remaining_request_item_limit
+            {
+                let resume_key = last_key.expect("non-empty chunk always records last_key");
+                if descending {
+                    *upper = Bound::Excluded(resume_key);
+                } else {
+                    *lower = Bound::Excluded(resume_key);
+                }
+            }
+        }
+        ScanBounds::ByOwner {
+            owner,
+            lower,
+            upper,
+        } => {
+            let mut iter = pinned.indexes.owned_objects_iter(
+                *owner,
+                filter,
+                lower.clone(),
+                upper.clone(),
+                descending,
+            )?;
+            let mut last_key = None;
+            while items.len() < args.chunk_item_limit {
+                if args.cancel.is_cancelled() {
+                    return Err(cancelled());
+                }
+                let Some(info) = iter
+                    .next()
+                    .transpose()
+                    .map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?
+                else {
+                    break;
+                };
+                let object = render_object(
+                    service,
+                    reader.as_ref(),
+                    &pinned,
+                    &render_context,
+                    read_mask,
+                    should_load,
+                    info.object_id,
+                    info.version,
+                    || owned_object_to_proto(&info, read_mask),
+                )?;
+                let state_cursor = StateCursor {
+                    checkpoint: pinned.checkpoint,
+                    key: StateCursorKey::ObjectsByOwner {
+                        owner: *owner,
+                        key: OwnedObjectKey {
+                            object_type: info.object_type,
+                            balance: info.balance,
+                            object_id: info.object_id,
+                        },
+                    },
+                };
+                let cursor = state_cursor.encode();
+                let StateCursorKey::ObjectsByOwner { key, .. } = state_cursor.key else {
+                    unreachable!();
+                };
+                last_key = Some(key);
+                items.push(
+                    ListObjectsResponse::default()
+                        .with_object(object)
+                        .with_cursor(cursor),
+                );
+            }
+            if items.len() == args.chunk_item_limit
+                && items.len() < args.remaining_request_item_limit
+            {
+                let resume_key = last_key.expect("non-empty chunk always records last_key");
+                if descending {
+                    *upper = Bound::Excluded(resume_key);
+                } else {
+                    *lower = Bound::Excluded(resume_key);
+                }
+            }
+        }
     }
-    drop(iter);
 
     // Re-check the object pruning floor before releasing any frame from this chunk.
     pinned.check_object_floor(reader.as_ref())?;
@@ -240,22 +379,11 @@ fn read_chunk(
     } else if produced < args.chunk_item_limit {
         (None, exhausted_end_reason)
     } else {
-        let resume_key = last_key.expect("non-empty chunk always records last_key");
-        if descending {
-            upper = Bound::Excluded(resume_key);
-        } else {
-            lower = Bound::Excluded(resume_key);
-        }
         (
-            Some(ObjectsScanState::Continue {
-                pinned,
-                lower,
-                upper,
-            }),
+            Some(ObjectsScanState::Continue { pinned, bounds }),
             exhausted_end_reason,
         )
     };
-
     Ok(ScanChunkDone {
         items,
         produced,
@@ -263,6 +391,28 @@ fn read_chunk(
         terminal,
         remaining_scan_budget: args.scan_budget,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_object(
+    service: &RpcService,
+    reader: &dyn RpcStateReader,
+    pinned: &PinnedStateRead,
+    render_context: &RenderContext<'_>,
+    read_mask: &FieldMaskTree,
+    should_load: bool,
+    object_id: ObjectID,
+    version: SequenceNumber,
+    from_index: impl FnOnce() -> Object,
+) -> Result<Object> {
+    if should_load {
+        let Some(object) = reader.get_object_by_key(&object_id, version) else {
+            return Err(pinned.missing_object_error(reader, object_id, version));
+        };
+        Ok(service.render_object_to_proto(&object, read_mask, render_context))
+    } else {
+        Ok(from_index())
+    }
 }
 
 fn should_load_object_by_type(mask: &FieldMaskTree) -> bool {
@@ -576,8 +726,10 @@ mod tests {
             &service,
             ObjectsScanState::Init {
                 pin: PinSource::AtCheckpoint(1),
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                bounds: ScanBounds::ByType {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                },
             },
             None,
             &FieldMaskTree::from(FieldMask::from_str("object_id")),
@@ -594,5 +746,254 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.code(), tonic::Code::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn owner_and_owner_kind_dispatch_ordering_validation_and_cursor_scoping() {
+        use sui_rpc::proto::sui::rpc::v2::owner::OwnerKind;
+
+        use crate::grpc::v2::state_service::test_support::make_coin_object;
+
+        let (store, service) = TestStateStore::open(5);
+        let alice = test_address(1);
+        let bob = test_address(2);
+        let parent = test_object_id(20);
+
+        let sui_coin = struct_tag("0x2::sui::SUI");
+        let coin_small = make_coin_object(
+            test_object_id(1),
+            1,
+            Owner::AddressOwner(alice),
+            sui_coin.clone(),
+            100,
+        );
+        let coin_big = make_coin_object(
+            test_object_id(2),
+            1,
+            Owner::ConsensusAddressOwner {
+                start_version: SequenceNumber::from_u64(1),
+                owner: alice,
+            },
+            sui_coin.clone(),
+            500,
+        );
+        let alice_nft = make_struct_object(
+            test_object_id(3),
+            1,
+            Owner::AddressOwner(alice),
+            struct_tag("0x3::nft::Nft"),
+            dummy_struct_bytes(test_object_id(3), 3),
+        );
+        let bob_coin = make_coin_object(
+            test_object_id(4),
+            1,
+            Owner::AddressOwner(bob),
+            sui_coin,
+            999,
+        );
+        let child_obj = make_struct_object(
+            test_object_id(5),
+            1,
+            Owner::ObjectOwner(parent.into()),
+            struct_tag("0x4::child::Child"),
+            dummy_struct_bytes(test_object_id(5), 5),
+        );
+        let shared_obj = make_struct_object(
+            test_object_id(6),
+            1,
+            Owner::Shared {
+                initial_shared_version: SequenceNumber::from_u64(1),
+            },
+            struct_tag("0x5::shared::Shared"),
+            dummy_struct_bytes(test_object_id(6), 6),
+        );
+        let imm_obj = make_struct_object(
+            test_object_id(7),
+            1,
+            Owner::Immutable,
+            struct_tag("0x6::imm::Imm"),
+            dummy_struct_bytes(test_object_id(7), 7),
+        );
+        for obj in [
+            coin_small.clone(),
+            coin_big,
+            alice_nft,
+            bob_coin,
+            child_obj,
+            shared_obj,
+            imm_obj,
+        ] {
+            store.put_object(obj);
+        }
+        store.take_snapshot(10);
+
+        // `owner` without `owner_kind` defaults to ADDRESS, includes ConsensusAddressOwner,
+        // orders coins by balance descending, and serves `balance` index-only.
+        let mut req_alice = ListObjectsRequest::default();
+        req_alice.at_checkpoint = Some(10);
+        req_alice.owner = Some(alice.to_string());
+        req_alice.read_mask = Some(FieldMask::from_str("object_id,version,object_type,balance"));
+        // Drop coin_small from the object store to prove index-only `balance` avoids loading it.
+        store.drop_object_version(coin_small.id(), coin_small.version());
+        let alice_frames = collect_frames(&service, req_alice).await.unwrap();
+        assert_eq!(alice_frames.len(), 4); // 3 items + terminal CHECKPOINT_BOUND
+        let ids: Vec<_> = alice_frames[..3]
+            .iter()
+            .map(|f| f.object.as_ref().unwrap().object_id().to_owned())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                test_object_id(2).to_canonical_string(true), // coin_big (500, ConsensusAddress)
+                test_object_id(1).to_canonical_string(true), // coin_small (100)
+                test_object_id(3).to_canonical_string(true), // alice_nft
+            ]
+        );
+        assert_eq!(alice_frames[0].object.as_ref().unwrap().balance, Some(500));
+        assert_eq!(alice_frames[1].object.as_ref().unwrap().balance, Some(100));
+        assert_eq!(alice_frames[2].object.as_ref().unwrap().balance, None);
+        assert_eq!(
+            alice_frames[3].end.as_ref().unwrap().reason(),
+            QueryEndReason::CheckpointBound
+        );
+
+        // Descending order reverses coin balance order, and resuming via `before` pages cleanly.
+        let mut desc_opts = QueryOptions::default();
+        desc_opts.ordering = Some(Ordering::Descending as i32);
+        desc_opts.limit = Some(2);
+        let mut req_desc = ListObjectsRequest::default();
+        req_desc.at_checkpoint = Some(10);
+        req_desc.owner = Some(alice.to_string());
+        req_desc.owner_kind = Some(OwnerKind::Address as i32);
+        req_desc.options = Some(desc_opts);
+        let page1 = collect_frames(&service, req_desc).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(
+            page1[0].object.as_ref().unwrap().object_id(),
+            test_object_id(3).to_canonical_string(true)
+        );
+        assert_eq!(
+            page1[1].object.as_ref().unwrap().object_id(),
+            test_object_id(1).to_canonical_string(true)
+        );
+        assert_eq!(
+            page1[1].end.as_ref().unwrap().reason(),
+            QueryEndReason::ItemLimit
+        );
+
+        let mut desc_opts2 = QueryOptions::default();
+        desc_opts2.ordering = Some(Ordering::Descending as i32);
+        desc_opts2.before = page1[1].cursor.clone();
+        let mut req_desc2 = ListObjectsRequest::default();
+        req_desc2.owner = Some(alice.to_string());
+        req_desc2.options = Some(desc_opts2);
+        let page2 = collect_frames(&service, req_desc2).await.unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(
+            page2[0].object.as_ref().unwrap().object_id(),
+            test_object_id(2).to_canonical_string(true)
+        );
+        assert_eq!(
+            page2[1].end.as_ref().unwrap().reason(),
+            QueryEndReason::CheckpointBound
+        );
+
+        // OBJECT, SHARED, and IMMUTABLE kinds dispatch cleanly to `object_by_owner`.
+        for (kind, owner, expected_id) in [
+            (
+                OwnerKind::Object,
+                Some(parent.to_canonical_string(true)),
+                test_object_id(5),
+            ),
+            (OwnerKind::Shared, None, test_object_id(6)),
+            (OwnerKind::Immutable, None, test_object_id(7)),
+        ] {
+            let mut req = ListObjectsRequest::default();
+            req.at_checkpoint = Some(10);
+            req.owner_kind = Some(kind as i32);
+            req.owner = owner;
+            let frames = collect_frames(&service, req).await.unwrap();
+            assert_eq!(frames.len(), 2);
+            assert_eq!(
+                frames[0].object.as_ref().unwrap().object_id(),
+                expected_id.to_canonical_string(true)
+            );
+        }
+
+        // Owner validation matches ListOwnedObjects rules.
+        let invalid_cases = [
+            (Some(OwnerKind::Address as i32), None),
+            (Some(OwnerKind::Object as i32), None),
+            (Some(OwnerKind::Shared as i32), Some(alice.to_string())),
+            (Some(OwnerKind::Immutable as i32), Some(alice.to_string())),
+            (
+                Some(OwnerKind::ConsensusAddress as i32),
+                Some(alice.to_string()),
+            ),
+            (Some(OwnerKind::Unknown as i32), None),
+            (None, Some("not-an-address".to_owned())),
+        ];
+        for (owner_kind, owner) in invalid_cases {
+            let mut req = ListObjectsRequest::default();
+            req.at_checkpoint = Some(10);
+            req.owner_kind = owner_kind;
+            req.owner = owner;
+            assert_eq!(
+                list_objects(service.clone(), req)
+                    .await
+                    .err()
+                    .unwrap()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        // Cross-scope cursors are rejected:
+        // 1. owner-scoped ListObjects cursor on unscoped ListObjects
+        // 2. owner-scoped ListObjects cursor for alice on bob
+        // 3. ListOwnedObjects cursor for alice on owner-scoped ListObjects for alice
+        // 4. unscoped ListObjects cursor on owner-scoped ListObjects
+        let alice_cursor = alice_frames[0].cursor.clone().unwrap();
+        let mut unscoped_req = ListObjectsRequest::default();
+        unscoped_req.at_checkpoint = Some(10);
+        let unscoped_cursor = collect_frames(&service, unscoped_req).await.unwrap()[0]
+            .cursor
+            .clone()
+            .unwrap();
+        let owned_listing_cursor = StateCursor {
+            checkpoint: 10,
+            key: StateCursorKey::OwnedObjects {
+                owner: OwnedObjectOwner::Address(alice),
+                key: OwnedObjectKey {
+                    object_type: struct_tag("0x2::coin::Coin<0x2::sui::SUI>"),
+                    balance: Some(500),
+                    object_id: test_object_id(2),
+                },
+            },
+        }
+        .encode();
+
+        let mismatch_cases = [
+            (None, None, alice_cursor.clone()),
+            (None, Some(bob.to_string()), alice_cursor),
+            (None, Some(alice.to_string()), owned_listing_cursor),
+            (None, Some(alice.to_string()), unscoped_cursor),
+        ];
+        for (owner_kind, owner, cursor) in mismatch_cases {
+            let mut opts = QueryOptions::default();
+            opts.after = Some(cursor);
+            let mut req = ListObjectsRequest::default();
+            req.owner_kind = owner_kind;
+            req.owner = owner;
+            req.options = Some(opts);
+            assert_eq!(
+                list_objects(service.clone(), req)
+                    .await
+                    .err()
+                    .unwrap()
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
     }
 }

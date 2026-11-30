@@ -49,6 +49,10 @@ pub(super) enum StateCursorKey {
     Objects {
         key: ObjectByTypeKey,
     },
+    ObjectsByOwner {
+        owner: OwnedObjectOwner,
+        key: OwnedObjectKey,
+    },
 }
 
 /// Checkpoint-pinned `StateService` cursor, serialized as the `state` position variant of
@@ -75,16 +79,7 @@ impl StateCursor {
                 object_id: None,
             },
             StateCursorKey::OwnedObjects { owner, key } => {
-                let (owner_kind, owner_bytes) = match owner {
-                    OwnedObjectOwner::Address(addr) => {
-                        (grpc::StateOwnerKind::Address, Some(addr.to_vec()))
-                    }
-                    OwnedObjectOwner::Object(id) => {
-                        (grpc::StateOwnerKind::Object, Some(id.to_vec()))
-                    }
-                    OwnedObjectOwner::Shared => (grpc::StateOwnerKind::Shared, None),
-                    OwnedObjectOwner::Immutable => (grpc::StateOwnerKind::Immutable, None),
-                };
+                let (owner_kind, owner_bytes) = encode_owned_owner(*owner);
                 grpc::StatePosition {
                     checkpoint: Some(self.checkpoint),
                     listing: grpc::StateListing::OwnedObjects as i32,
@@ -115,6 +110,20 @@ impl StateCursor {
                 balance: None,
                 object_id: Some(key.object_id.to_vec()),
             },
+            StateCursorKey::ObjectsByOwner { owner, key } => {
+                let (owner_kind, owner_bytes) = encode_owned_owner(*owner);
+                grpc::StatePosition {
+                    checkpoint: Some(self.checkpoint),
+                    listing: grpc::StateListing::Objects as i32,
+                    owner_kind: owner_kind as i32,
+                    owner: owner_bytes,
+                    move_type: Some(
+                        bcs::to_bytes(&key.object_type).expect("StructTag BCS encodes"),
+                    ),
+                    balance: key.balance,
+                    object_id: Some(key.object_id.to_vec()),
+                }
+            }
         };
 
         grpc::CursorToken {
@@ -177,31 +186,7 @@ impl StateCursor {
                 }
             }
             grpc::StateListing::OwnedObjects => {
-                let owner_kind = grpc::StateOwnerKind::try_from(state.owner_kind)
-                    .map_err(|_| invalid("invalid owned-object cursor owner kind"))?;
-                let owner = match owner_kind {
-                    grpc::StateOwnerKind::Address => {
-                        OwnedObjectOwner::Address(decode_address(state.owner.as_deref(), field)?)
-                    }
-                    grpc::StateOwnerKind::Object => {
-                        OwnedObjectOwner::Object(decode_object_id(state.owner.as_deref(), field)?)
-                    }
-                    grpc::StateOwnerKind::Shared => {
-                        if state.owner.is_some() {
-                            return Err(invalid("invalid shared-object cursor"));
-                        }
-                        OwnedObjectOwner::Shared
-                    }
-                    grpc::StateOwnerKind::Immutable => {
-                        if state.owner.is_some() {
-                            return Err(invalid("invalid immutable-object cursor"));
-                        }
-                        OwnedObjectOwner::Immutable
-                    }
-                    grpc::StateOwnerKind::Unspecified => {
-                        return Err(invalid("missing owned-object cursor owner kind"));
-                    }
-                };
+                let owner = decode_owned_owner(state.owner_kind, state.owner.as_deref(), field)?;
                 let object_id = decode_object_id(state.object_id.as_deref(), field)?;
                 StateCursorKey::OwnedObjects {
                     owner,
@@ -228,18 +213,28 @@ impl StateCursor {
                 }
             }
             grpc::StateListing::Objects => {
-                if state.owner_kind != grpc::StateOwnerKind::Unspecified as i32
-                    || state.owner.is_some()
-                    || state.balance.is_some()
-                {
-                    return Err(invalid("invalid objects cursor"));
-                }
                 let object_id = decode_object_id(state.object_id.as_deref(), field)?;
-                StateCursorKey::Objects {
-                    key: ObjectByTypeKey {
-                        object_type: move_type,
-                        object_id,
-                    },
+                if state.owner_kind == grpc::StateOwnerKind::Unspecified as i32 {
+                    if state.owner.is_some() || state.balance.is_some() {
+                        return Err(invalid("invalid objects cursor"));
+                    }
+                    StateCursorKey::Objects {
+                        key: ObjectByTypeKey {
+                            object_type: move_type,
+                            object_id,
+                        },
+                    }
+                } else {
+                    let owner =
+                        decode_owned_owner(state.owner_kind, state.owner.as_deref(), field)?;
+                    StateCursorKey::ObjectsByOwner {
+                        owner,
+                        key: OwnedObjectKey {
+                            object_type: move_type,
+                            balance: state.balance,
+                            object_id,
+                        },
+                    }
                 }
             }
             grpc::StateListing::Unspecified => {
@@ -248,6 +243,51 @@ impl StateCursor {
         };
 
         Ok(Self { checkpoint, key })
+    }
+}
+
+fn encode_owned_owner(owner: OwnedObjectOwner) -> (grpc::StateOwnerKind, Option<Vec<u8>>) {
+    match owner {
+        OwnedObjectOwner::Address(addr) => (grpc::StateOwnerKind::Address, Some(addr.to_vec())),
+        OwnedObjectOwner::Object(id) => (grpc::StateOwnerKind::Object, Some(id.to_vec())),
+        OwnedObjectOwner::Shared => (grpc::StateOwnerKind::Shared, None),
+        OwnedObjectOwner::Immutable => (grpc::StateOwnerKind::Immutable, None),
+    }
+}
+
+fn decode_owned_owner(
+    owner_kind: i32,
+    owner: Option<&[u8]>,
+    field: &str,
+) -> Result<OwnedObjectOwner> {
+    let invalid = |msg: &str| -> RpcError {
+        FieldViolation::new(field)
+            .with_description(msg)
+            .with_reason(ErrorReason::FieldInvalid)
+            .into()
+    };
+    let owner_kind = grpc::StateOwnerKind::try_from(owner_kind)
+        .map_err(|_| invalid("invalid owned-object cursor owner kind"))?;
+    match owner_kind {
+        grpc::StateOwnerKind::Address => {
+            Ok(OwnedObjectOwner::Address(decode_address(owner, field)?))
+        }
+        grpc::StateOwnerKind::Object => {
+            Ok(OwnedObjectOwner::Object(decode_object_id(owner, field)?))
+        }
+        grpc::StateOwnerKind::Shared => {
+            if owner.is_some() {
+                return Err(invalid("invalid shared-object cursor"));
+            }
+            Ok(OwnedObjectOwner::Shared)
+        }
+        grpc::StateOwnerKind::Immutable => {
+            if owner.is_some() {
+                return Err(invalid("invalid immutable-object cursor"));
+            }
+            Ok(OwnedObjectOwner::Immutable)
+        }
+        grpc::StateOwnerKind::Unspecified => Err(invalid("missing owned-object cursor owner kind")),
     }
 }
 
@@ -585,6 +625,30 @@ mod tests {
                     key: ObjectByTypeKey {
                         object_type: tag("0x2::kiosk::Kiosk"),
                         object_id: ObjectID::from_single_byte(10),
+                    },
+                },
+            },
+            StateCursor {
+                checkpoint: 48,
+                key: StateCursorKey::ObjectsByOwner {
+                    owner: OwnedObjectOwner::Address(SuiAddress::from(ObjectID::from_single_byte(
+                        12,
+                    ))),
+                    key: OwnedObjectKey {
+                        object_type: tag("0x2::coin::Coin<0x2::sui::SUI>"),
+                        balance: Some(1_000),
+                        object_id: ObjectID::from_single_byte(13),
+                    },
+                },
+            },
+            StateCursor {
+                checkpoint: 48,
+                key: StateCursorKey::ObjectsByOwner {
+                    owner: OwnedObjectOwner::Shared,
+                    key: OwnedObjectKey {
+                        object_type: tag("0x2::kiosk::Kiosk"),
+                        balance: None,
+                        object_id: ObjectID::from_single_byte(14),
                     },
                 },
             },
