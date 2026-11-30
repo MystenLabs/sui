@@ -13,11 +13,15 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+# For the ML-DSA key pair and the endorsement signature. rustls does not re-export its aws-lc-rs.
+aws-lc-rs.workspace = true
 ed25519.workspace = true
 pkcs8.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
-webpki.workspace = true
+# The ring provider has no X25519MLKEM768 and cannot load an ML-DSA key.
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+# `webpki::aws_lc_rs::ML_DSA_44` is behind this feature.
+webpki = { workspace = true, features = ["aws-lc-rs"] }
 x509-parser.workspace = true
 
 fastcrypto.workspace = true
