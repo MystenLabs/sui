@@ -195,11 +195,11 @@ async fn load_locally_built_checkpoint(
 /// reads an output written by transaction A, A is always published before B.
 ///
 /// Ordering without serializing cache writes uses three steps per commit:
-/// 1. [`Self::reserve`] claims a slot before any output is written to the
+/// 1. `Self::reserve` claims a slot before any output is written to the
 ///    cache, so any dependent transaction claims a strictly higher sequence
 ///    number.
 /// 2. The caller writes outputs to the cache concurrently.
-/// 3. [`ExecutedTransactionSlot::publish`] fills the slot and drains ready
+/// 3. `ExecutedTransactionSlot::publish` fills the slot and drains ready
 ///    slots from the head into the non-blocking channel. Dropping an
 ///    unpublished slot cancels it so later slots never wedge; skipping its
 ///    sequence number surfaces as a gap to downstream consumers.
