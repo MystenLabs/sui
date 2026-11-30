@@ -4,7 +4,8 @@
 
 use crate::authority_client::{
     AuthorityAPI, NetworkAuthorityClient, make_authority_clients_with_timeout_config,
-    make_network_authority_clients_with_network_config,
+    make_network_authority_clients_with_network_config, make_network_authority_clients_with_tls,
+    tls_options,
 };
 use crate::safe_client::{SafeClient, SafeClientMetrics, SafeClientMetricsBase};
 #[cfg(test)]
@@ -15,6 +16,7 @@ use sui_config::genesis::Genesis;
 use sui_network::{
     DEFAULT_CONNECT_TIMEOUT_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, default_mysten_network_config,
 };
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_swarm_config::network_config::NetworkConfig;
 use sui_types::crypto::AuthorityPublicKeyBytes;
 use sui_types::error::UserInputError;
@@ -71,6 +73,9 @@ pub struct AuthorityAggregator<A: Clone> {
     pub timeouts: TimeoutConfig,
     /// Store here for clone during re-config.
     pub committee_store: Arc<CommitteeStore>,
+    /// Chain whose protocol config `recreate_with_new_epoch_start_state` reads the TLS options
+    /// of the new clients from. With None they get no post-quantum TLS.
+    pub tls_chain: Option<Chain>,
 }
 
 impl<A: Clone> AuthorityAggregator<A> {
@@ -95,6 +100,7 @@ impl<A: Clone> AuthorityAggregator<A> {
             safe_client_metrics_base,
             timeouts,
             committee_store,
+            tls_chain: None,
         }
     }
 
@@ -163,16 +169,35 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
         epoch_start_state: &EpochStartSystemState,
         committee_store: &Arc<CommitteeStore>,
         safe_client_metrics_base: SafeClientMetricsBase,
+        tls_chain: Option<Chain>,
     ) -> Self {
         let committee = epoch_start_state.get_sui_committee_with_network_metadata();
         let validator_display_names = epoch_start_state.get_authority_names_to_hostnames();
-        Self::new_from_committee(
-            committee,
-            Arc::new(validator_display_names),
-            epoch_start_state.reference_gas_price(),
-            committee_store,
-            safe_client_metrics_base,
-        )
+        // `get_for_version` would panic here on a version this binary doesn't support.
+        let tls = tls_chain
+            .and_then(|chain| {
+                ProtocolConfig::get_for_version_if_supported(
+                    epoch_start_state.protocol_version(),
+                    chain,
+                )
+            })
+            .map(|protocol_config| tls_options(&protocol_config))
+            .unwrap_or_default();
+        let net_config = default_mysten_network_config();
+        let authority_clients =
+            make_network_authority_clients_with_tls(&committee, &net_config, tls);
+        Self {
+            tls_chain,
+            ..Self::new(
+                committee.committee().clone(),
+                Arc::new(validator_display_names),
+                epoch_start_state.reference_gas_price(),
+                committee_store.clone(),
+                authority_clients,
+                safe_client_metrics_base,
+                Default::default(),
+            )
+        }
     }
 
     /// Create a new AuthorityAggregator using information from the given epoch start system state.
@@ -186,6 +211,7 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
             epoch_start_state,
             &self.committee_store,
             self.safe_client_metrics_base.clone(),
+            self.tls_chain,
         )
     }
 

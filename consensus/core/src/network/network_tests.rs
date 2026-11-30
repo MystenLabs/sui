@@ -58,8 +58,12 @@ fn service_with_own_blocks() -> Arc<Mutex<TestService>> {
 #[tokio::test]
 async fn send_and_receive_blocks_with_auth(
     #[values(TonicManagerBuilder {})] manager_builder: impl ManagerBuilder,
+    #[values(false, true)] post_quantum: bool,
 ) {
-    let (context, keys) = Context::new_for_test(4);
+    let (mut context, keys) = Context::new_for_test(4);
+    context
+        .protocol_config
+        .set_tls_pq_key_exchange_for_testing(post_quantum);
 
     let context_0 = Arc::new(
         context
@@ -122,7 +126,10 @@ async fn send_and_receive_blocks_with_auth(
 
     // `Committee` is generated with the same random seed in Context::new_for_test(),
     // so the first 4 authorities are the same.
-    let (context_4, keys_4) = Context::new_for_test(5);
+    let (mut context_4, keys_4) = Context::new_for_test(5);
+    context_4
+        .protocol_config
+        .set_tls_pq_key_exchange_for_testing(post_quantum);
     let context_4 = Arc::new(
         context_4
             .clone()
@@ -132,6 +139,13 @@ async fn send_and_receive_blocks_with_auth(
     let client_4 = manager_4.validator_client();
     let service_4 = service_with_own_blocks();
     manager_4.start_validator_server(service_4.clone()).await;
+
+    // context_4 picked fresh ports, so point client_4 at the servers started above.
+    for index in [0, 1] {
+        let index = context.committee.to_authority_index(index).unwrap();
+        let address = context.committee.authority(index).address.clone();
+        manager_4.update_peer_address(index, Some(address));
+    }
 
     // client_4 should not be able to reach service_0 or service_1, because of the
     // AllowedPeers filter.

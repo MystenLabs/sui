@@ -450,6 +450,7 @@ const MAINNET_USDB: &str =
 // Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
+//              Enable post-quantum TLS key exchange for consensus and validator gRPC on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1434,6 +1435,13 @@ struct FeatureFlags {
     // shared input.
     #[serde(skip_serializing_if = "is_false")]
     enable_coin_regulation: bool,
+
+    // If true, node-to-node TLS (consensus, the consensus address prober, validator gRPC) offers
+    // X25519MLKEM768 ahead of the classical groups. A peer without this still connects, on
+    // X25519. Consensus, the prober and a node's validator clients read this flag every epoch.
+    // The validator gRPC server reads it when it is built and keeps that for as long as it runs.
+    #[serde(skip_serializing_if = "is_false")]
+    tls_pq_key_exchange: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -5147,6 +5155,9 @@ impl ProtocolConfig {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
+                    if chain != Chain::Mainnet && chain != Chain::Testnet {
+                        cfg.feature_flags.tls_pq_key_exchange = true;
+                    }
                 }
                 // Use this template when making changes:
                 //
