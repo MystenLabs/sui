@@ -26,7 +26,7 @@ use mysten_common::debug_fatal;
 use sui_types::TypeTag;
 use sui_types::allowance::parse_allowance_object;
 use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
-use sui_types::coin_regulation::is_seize_auth_for;
+use sui_types::coin_regulation::{is_seize_auth_for, seized_coin_address, sender_seize_auths};
 use sui_types::effects::{AccumulatorOperation, AccumulatorValue};
 use sui_types::error::{ExecutionError, SuiResult};
 use sui_types::execution::DynamicallyLoadedObjectMetadata;
@@ -646,6 +646,8 @@ impl InvariantChecker {
         let gas_owner = sponsor.as_ref().unwrap_or(sender);
 
         let mut authenticated_for_mutation = MutationAuthorization::new(*sender, *sponsor);
+        let seize_auths =
+            sender_seize_auths(*sender, store.cur_epoch, store.input_objects.values());
 
         // Mark input objects as authenticated.
         let objects_authenticated_for_mutation = store
@@ -661,7 +663,11 @@ impl InvariantChecker {
                                 "Gas object must be owned by sender or sponsor"
                             );
                         } else {
-                            assert!(sender == a, "Input object must be owned by sender");
+                            assert!(
+                                sender == a
+                                    || seized_coin_address(&seize_auths, *sender, obj).is_some(),
+                                "Input object must be owned by sender or seized with a SeizeAuth"
+                            );
                         }
                         Some(id)
                     }

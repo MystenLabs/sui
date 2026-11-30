@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Enforces `sui::coin_regulation` pauses and address freezes on an executed PTB.
+//! Enforces `sui::coin_regulation` pauses, address freezes, and seizes on an executed PTB.
 //!
 //! State is read at the FreezeList version assigned to the transaction, so a transaction never sees
 //! its own FreezeList writes. The reads are not charged for gas, and the per-address reads are
@@ -16,21 +16,26 @@ use sui_types::{
     TypeTag,
     accumulator_event::AccumulatorEvent,
     balance::Balance,
-    base_types::{SequenceNumber, SuiAddress},
+    base_types::{ObjectID, SequenceNumber, SuiAddress},
     coin_regulation::{
         SeizeAuths, coin_type_name, get_coin_type_state, has_coin_type_state, is_address_frozen,
+        seized_coin_address,
     },
     effects::{AccumulatorOperation, AccumulatorValue},
     error::{ExecutionError, SuiError, VMMemoryLimitExceededSubStatusCode},
     execution_status::ExecutionErrorKind,
     gas_coin::GAS,
     metrics::LimitsMetrics,
+    object::Object,
     storage::RuntimeObjectResolver,
 };
 
 /// The reservation of each address balance seize, by frozen address. Signing allows one per frozen
 /// address.
 pub(crate) type AddressBalanceSeizes = BTreeMap<SuiAddress, u128>;
+
+/// The coin inputs that the sender seizes. The sender may use a seized coin as if it owned it.
+pub(crate) type SeizedCoins = BTreeSet<ObjectID>;
 
 /// Fails if the transaction touches a paused coin type, or a coin type for which an involved
 /// address is frozen and no SeizeAuth lifts the freeze. The coin types of declared withdrawals are
@@ -204,6 +209,21 @@ pub(crate) fn check_address_balance_seizes(
         }
     }
     Ok(())
+}
+
+/// The coin inputs that `sender` seizes with `seize_auths`.
+pub(crate) fn seized_coins<'a>(
+    seize_auths: &SeizeAuths,
+    sender: SuiAddress,
+    inputs: impl IntoIterator<Item = &'a Object>,
+) -> SeizedCoins {
+    let mut seized_coins = SeizedCoins::new();
+    for object in inputs {
+        if seized_coin_address(seize_auths, sender, object).is_some() {
+            seized_coins.insert(object.id());
+        }
+    }
+    seized_coins
 }
 
 /// Drops from `coin_owners` the coin types migrated from the legacy deny list as of the assigned
