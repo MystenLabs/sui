@@ -407,6 +407,15 @@ impl EncodeDecodeBase64 for PublicKey {
                         FastCryptoError::InputLengthWrong(MLDSA65PublicKey::LENGTH + 1),
                     )?)?;
                     Ok(PublicKey::MLDSA65(Box::new((&pk).into())))
+                } else if x == &SignatureScheme::ZkLoginAuthenticator.flag() {
+                    let id = ZkLoginPublicIdentifier(bytes[1..].to_vec());
+                    id.validate().map_err(|_| FastCryptoError::InvalidInput)?;
+                    Ok(PublicKey::ZkLogin(id))
+                } else if x == &SignatureScheme::ZkLoginAuthenticatorV2.flag() {
+                    let id = ZkLoginPublicIdentifier(bytes[1..].to_vec());
+                    sui_sdk_types::ZkLoginPublicIdentifier::try_from(id.clone())
+                        .map_err(|_| FastCryptoError::InvalidInput)?;
+                    Ok(PublicKey::ZkLoginV2(id))
                 } else {
                     Err(FastCryptoError::InvalidInput)
                 }

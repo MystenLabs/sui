@@ -1280,95 +1280,108 @@ impl KeyToolCommand {
                 cur_epoch,
                 network,
             } => {
-                match GenericSignature::from_bytes(
-                    &Base64::decode(&sig).map_err(|e| anyhow!("Invalid base64 sig: {:?}", e))?,
-                )? {
-                    GenericSignature::ZkLoginAuthenticator(zk) => {
-                        if bytes.is_none() || cur_epoch.is_none() {
-                            return Ok(CommandOutput::ZkLoginSigVerify(ZkLoginSigVerifyResponse {
-                                data: None,
-                                parsed: serde_json::to_string(&zk)?,
-                                iss: zk.inputs.get_iss().to_owned(),
-                                kid: zk.inputs.get_kid().to_owned(),
-                                address_seed: zk.inputs.get_address_seed().to_string(),
-                                res: None,
-                                jwks: None,
-                            }));
-                        }
-
-                        let client = reqwest::Client::new();
-                        let provider = OIDCProvider::from_iss(zk.get_iss())
-                            .map_err(|_| anyhow!("Invalid iss"))?;
-                        let jwks = fetch_jwks(&provider, &client, true).await?;
-                        let parsed: ImHashMap<JwkId, JWK> = jwks.clone().into_iter().collect();
-                        let env = match network.as_str() {
-                            "devnet" | "localnet" => ZkLoginEnv::Test,
-                            "mainnet" | "testnet" => ZkLoginEnv::Prod,
-                            _ => return Err(anyhow!("Invalid network")),
+                let signature = GenericSignature::from_bytes(
+                    &Base64::decode(&sig).map_err(|e| anyhow!("Invalid base64 sig: {e:?}"))?,
+                )?;
+                let (iss, kid, address_seed, parsed) = match &signature {
+                    GenericSignature::ZkLoginAuthenticator(zk) => (
+                        zk.get_iss().to_owned(),
+                        zk.inputs.get_kid().to_owned(),
+                        zk.inputs.get_address_seed().to_string(),
+                        serde_json::to_string(zk)?,
+                    ),
+                    GenericSignature::ZkLoginAuthenticatorV2(zk) => {
+                        use sui_sdk::sui_sdk_types::{
+                            VersionedZkLoginInputs, ZkLoginAuthenticatorV2,
                         };
-                        let verify_params = VerifyParams::new(
-                            parsed,
-                            vec![],
-                            env,
-                            ZkLoginCircuitMode::Both,
-                            true,
-                            true,
-                            true,
-                            Some(2),
-                            true,
-                            true,
-                        );
 
-                        let (serialized, res) = match IntentScope::try_from(intent_scope)
-                            .map_err(|_| anyhow!("Invalid scope"))?
-                        {
-                            IntentScope::TransactionData => {
-                                let tx_data: TransactionData = bcs::from_bytes(
-                                    &Base64::decode(&bytes.unwrap())
-                                        .map_err(|e| anyhow!("Invalid base64 tx data: {:?}", e))?,
-                                )?;
-
-                                let sig = GenericSignature::ZkLoginAuthenticator(zk.clone());
-                                let res = sig.verify_authenticator(
-                                    &IntentMessage::new(Intent::sui_transaction(), tx_data.clone()),
-                                    tx_data.execution_parts().1,
-                                    cur_epoch.unwrap(),
-                                    &verify_params,
-                                    Arc::new(VerifiedDigestCache::new_empty()),
-                                );
-                                (serde_json::to_string(&tx_data)?, res)
-                            }
-                            IntentScope::PersonalMessage => {
-                                let data = PersonalMessage {
-                                    message: Base64::decode(&bytes.unwrap()).map_err(|e| {
-                                        anyhow!("Invalid base64 personal message data: {:?}", e)
-                                    })?,
-                                };
-
-                                let sig = GenericSignature::ZkLoginAuthenticator(zk.clone());
-                                let res = sig.verify_authenticator(
-                                    &IntentMessage::new(Intent::personal_message(), data.clone()),
-                                    (&zk).try_into()?,
-                                    cur_epoch.unwrap(),
-                                    &verify_params,
-                                    Arc::new(VerifiedDigestCache::new_empty()),
-                                );
-                                (serde_json::to_string(&data)?, res)
-                            }
-                            _ => return Err(anyhow!("Invalid intent scope")),
+                        let sdk = ZkLoginAuthenticatorV2::try_from(zk)?;
+                        let VersionedZkLoginInputs::V2(inputs) = &sdk.inputs else {
+                            return Err(anyhow!("Unsupported zkLogin proof input version"));
                         };
-                        CommandOutput::ZkLoginSigVerify(ZkLoginSigVerifyResponse {
-                            data: Some(serialized),
-                            parsed: serde_json::to_string(&zk)?,
-                            iss: zk.inputs.get_iss().to_owned(),
-                            kid: zk.inputs.get_kid().to_owned(),
-                            address_seed: zk.inputs.get_address_seed().to_string(),
-                            jwks: Some(serde_json::to_string(&jwks)?),
-                            res: Some(res),
-                        })
+                        (
+                            zk.get_iss().to_owned(),
+                            inputs.jwk_id().kid.clone(),
+                            format!("0x{}", Hex::encode(zk.address_seed())),
+                            serde_json::to_string(zk)?,
+                        )
                     }
-                    _ => CommandOutput::Error("Not a zkLogin signature".to_string()),
-                }
+                    _ => return Ok(CommandOutput::Error("Not a zkLogin signature".to_string())),
+                };
+                let mut response = ZkLoginSigVerifyResponse {
+                    data: None,
+                    iss,
+                    kid,
+                    address_seed,
+                    parsed,
+                    jwks: None,
+                    res: None,
+                };
+                let (Some(bytes), Some(cur_epoch)) = (bytes, cur_epoch) else {
+                    return Ok(CommandOutput::ZkLoginSigVerify(response));
+                };
+
+                let client = reqwest::Client::new();
+                let provider =
+                    OIDCProvider::from_iss(&response.iss).map_err(|_| anyhow!("Invalid iss"))?;
+                let jwks = fetch_jwks(&provider, &client, true).await?;
+                let parsed: ImHashMap<JwkId, JWK> = jwks.clone().into_iter().collect();
+                let env = match network.as_str() {
+                    "devnet" | "localnet" => ZkLoginEnv::Test,
+                    "mainnet" | "testnet" => ZkLoginEnv::Prod,
+                    _ => return Err(anyhow!("Invalid network")),
+                };
+                let verify_params = VerifyParams::new(
+                    parsed,
+                    vec![],
+                    env,
+                    ZkLoginCircuitMode::Both,
+                    true,
+                    true,
+                    true,
+                    Some(2),
+                    true,
+                    true,
+                );
+                let cache = Arc::new(VerifiedDigestCache::new_empty());
+                let (serialized, res) = match IntentScope::try_from(intent_scope)
+                    .map_err(|_| anyhow!("Invalid scope"))?
+                {
+                    IntentScope::TransactionData => {
+                        let tx_data: TransactionData = bcs::from_bytes(
+                            &Base64::decode(&bytes)
+                                .map_err(|e| anyhow!("Invalid base64 tx data: {e:?}"))?,
+                        )?;
+                        let res = signature.verify_authenticator(
+                            &IntentMessage::new(Intent::sui_transaction(), &tx_data),
+                            tx_data.execution_parts().1,
+                            cur_epoch,
+                            &verify_params,
+                            cache,
+                        );
+                        (serde_json::to_string(&tx_data)?, res)
+                    }
+                    IntentScope::PersonalMessage => {
+                        let data = PersonalMessage {
+                            message: Base64::decode(&bytes).map_err(|e| {
+                                anyhow!("Invalid base64 personal message data: {e:?}")
+                            })?,
+                        };
+                        let res = signature.verify_authenticator(
+                            &IntentMessage::new(Intent::personal_message(), &data),
+                            (&signature).try_into()?,
+                            cur_epoch,
+                            &verify_params,
+                            cache,
+                        );
+                        (serde_json::to_string(&data)?, res)
+                    }
+                    _ => return Err(anyhow!("Invalid intent scope")),
+                };
+                response.data = Some(serialized);
+                response.jwks = Some(serde_json::to_string(&jwks)?);
+                response.res = Some(res);
+                CommandOutput::ZkLoginSigVerify(response)
             }
         })
     }
