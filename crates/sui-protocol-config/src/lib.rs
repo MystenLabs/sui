@@ -464,6 +464,8 @@ const MAINNET_USDB: &str =
 //              Reject a multisig whose signature count differs from its bitmap.
 //              Add the ML-DSA-65 signature verification native function and enable it on devnet
 //              and testnet.
+//              Exclude signatures from the gasless transaction size limit, limit their size
+//              separately, and lower the transaction data limit to 8 KiB.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -2558,9 +2560,14 @@ pub struct ProtocolConfig {
     #[skip_accessor]
     include_special_package_amendments: Option<Arc<Amendments>>,
 
-    /// Maximum serialized size in bytes of a gasless transaction (SenderSignedData).
-    /// Bounds the persistent storage impact of each admitted gasless transaction.
+    /// Maximum serialized size in bytes of a gasless transaction. Applies to TransactionData if
+    /// `gasless_max_signatures_size_bytes` is set, and to SenderSignedData otherwise.
+    /// Together, the two limits bound the persistent storage impact of each admitted gasless
+    /// transaction.
     gasless_max_tx_size_bytes: Option<u64>,
+
+    /// Maximum total serialized size in bytes of the signatures of a gasless transaction.
+    gasless_max_signatures_size_bytes: Option<u64>,
 
     /// The multiplier for each live reference charging per-command. Only used when
     /// `allow_references_in_ptbs` is enabled.
@@ -3485,6 +3492,7 @@ impl ProtocolConfig {
             gasless_max_tps: None,
             include_special_package_amendments: None,
             gasless_max_tx_size_bytes: None,
+            gasless_max_signatures_size_bytes: None,
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
         };
@@ -5310,6 +5318,9 @@ impl ProtocolConfig {
                     cfg.mldsa_mldsa65_verify_cost_base = Some(1802);
                     cfg.mldsa_mldsa65_verify_msg_cost_per_byte = Some(2);
                     cfg.mldsa_mldsa65_verify_msg_cost_per_block = Some(2);
+
+                    cfg.gasless_max_signatures_size_bytes = Some(16 * 1024);
+                    cfg.gasless_max_tx_size_bytes = Some(8 * 1024);
                 }
                 // Use this template when making changes:
                 //
@@ -5629,7 +5640,7 @@ impl ProtocolConfig {
         self.gasless_max_computation_units = Some(5_000);
         self.gasless_allowed_token_types = Some(vec![]);
         self.gasless_max_tps = Some(1000);
-        self.gasless_max_tx_size_bytes = Some(16 * 1024);
+        self.gasless_max_tx_size_bytes = Some(8 * 1024);
     }
 
     pub fn disable_gasless_for_testing(&mut self) {
