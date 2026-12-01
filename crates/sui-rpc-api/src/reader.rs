@@ -520,6 +520,9 @@ impl NotServedHereCause {
 /// request it will serve once the state clears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotReadyCause {
+    /// The server has not yet established a height to serve requests at (fullnode: before its
+    /// first published heights; kv-rpc: before its first served height).
+    Starting,
     /// The rpc indexes have not committed a checkpoint yet.
     IndexEmpty,
     /// The rpc indexes are still backfilling history after a restore from a snapshot.
@@ -537,6 +540,7 @@ impl NotReadyCause {
     /// The value of the refusal's `cause` metadata.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Starting => "starting",
             Self::IndexEmpty => "index_empty",
             Self::RestoreBackfill => "restore_backfill",
             Self::HistoryCatchingUp => "history_catching_up",

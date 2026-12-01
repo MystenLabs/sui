@@ -164,6 +164,25 @@ pub struct RpcConfig {
     /// Valid only on validators. Defaults to `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_validator_rpc: Option<bool>,
+
+    /// How long, in milliseconds, a request carrying `x-sui-min-checkpoint`
+    /// waits for this node to reach that checkpoint before it is refused with
+    /// `UNAVAILABLE`. The wait also ends 10ms before the request's
+    /// `grpc-timeout` and the server's `grpc-timeout-ms`.
+    ///
+    /// Defaults to 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_wait_timeout_ms: Option<u64>,
+
+    /// How many checkpoints below a request's `x-sui-min-checkpoint` this
+    /// node may be and still wait for it. A node further behind refuses the
+    /// request at once with `UNAVAILABLE`, since it cannot catch up within the
+    /// wait. Also the lag, in checkpoints, of the ledger-history indexes behind
+    /// the live-object indexes above which history counts as catching up.
+    ///
+    /// Defaults to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_max_lag_checkpoints: Option<u64>,
 }
 
 const DEFAULT_MAX_CONNECTION_AGE: Duration = Duration::from_secs(4 * 60 * 60);
@@ -254,6 +273,16 @@ impl RpcConfig {
 
     pub fn enable_validator_rpc(&self) -> bool {
         self.enable_validator_rpc.unwrap_or(false)
+    }
+
+    /// See [`Self::monotonic_read_wait_timeout_ms`].
+    pub fn monotonic_read_wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.monotonic_read_wait_timeout_ms.unwrap_or(100))
+    }
+
+    /// See [`Self::monotonic_read_max_lag_checkpoints`].
+    pub fn monotonic_read_max_lag_checkpoints(&self) -> u64 {
+        self.monotonic_read_max_lag_checkpoints.unwrap_or(1)
     }
 
     pub fn display(&self) -> &DisplayConfig {

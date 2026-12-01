@@ -27,7 +27,8 @@ use tower::Service;
 use tower::ServiceExt;
 
 /// Header carrying the lowest checkpoint a replica must be able to serve before it answers the
-/// request, as decimal ASCII. The server side is `sui_kv_rpc::admission`.
+/// request, as decimal ASCII. The fullnode honors it in `sui_rpc_api::monotonic_read`, kv-rpc in
+/// `sui_kv_rpc::admission`.
 pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 
 /// Total attempts for a request that keeps being answered `Unavailable`.

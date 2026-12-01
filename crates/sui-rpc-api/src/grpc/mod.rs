@@ -18,6 +18,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub struct Services {
     router: axum::Router,
     timeout: Option<Duration>,
+    monotonic_reads: Option<crate::monotonic_read::MonotonicReadLayer>,
 }
 
 impl Services {
@@ -32,6 +33,17 @@ impl Services {
     /// the lifetime of an established stream.
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Wait layer for requests carrying `x-sui-min-checkpoint`, mounted under the request-log
+    /// and timeout layers, so a refusal it sends is logged and its wait is cut off by the
+    /// request's deadline. `None` ignores the header.
+    pub fn monotonic_reads(
+        mut self,
+        layer: Option<crate::monotonic_read::MonotonicReadLayer>,
+    ) -> Self {
+        self.monotonic_reads = layer;
         self
     }
 
@@ -66,7 +78,11 @@ impl Services {
         request_log: mysten_network::request_log::GrpcRequestLogLayer,
     ) -> axum::Router {
         let timeout = self.timeout;
-        self.router
+        let router = match self.monotonic_reads {
+            Some(layer) => self.router.layer(layer),
+            None => self.router,
+        };
+        router
             // The capture layer sits under `GrpcWebLayer` (the last layer added is outermost) so
             // it always sees standard gRPC frames, including for grpc-web(-text) requests.
             .layer(request_log)

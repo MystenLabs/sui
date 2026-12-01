@@ -22,6 +22,7 @@ mod finality;
 pub mod grpc;
 pub mod ledger_history;
 mod metrics;
+pub mod monotonic_read;
 pub mod read_mask_defaults;
 mod reader;
 mod response;
@@ -87,6 +88,9 @@ pub struct RpcService {
     extra_file_descriptor_sets: Vec<&'static [u8]>,
     /// Set by [`RpcService::with_validator_role`].
     validator_role: bool,
+    /// Set by [`RpcService::with_monotonic_reads`].
+    height_changes: Option<monotonic_read::HeightChanges>,
+    monotonic_read_metrics: Option<Arc<monotonic_read::MonotonicReadMetrics>>,
 }
 
 impl RpcService {
@@ -106,6 +110,8 @@ impl RpcService {
             extra_service_names: Vec::new(),
             extra_file_descriptor_sets: Vec::new(),
             validator_role: false,
+            height_changes: None,
+            monotonic_read_metrics: None,
         }
     }
 
@@ -141,9 +147,20 @@ impl RpcService {
         self.validator_role = true;
     }
 
+    /// Honors `x-sui-min-checkpoint`: each opted-in request waits until the height its method
+    /// reads from reaches the request's floor, or is refused (see [`monotonic_read`]). The heights
+    /// are refreshed each time `changes` reports that one of their sources moved. Without this,
+    /// the header is ignored.
+    pub fn with_monotonic_reads(&mut self, changes: monotonic_read::HeightChanges) {
+        self.height_changes = Some(changes);
+    }
+
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
         self.metrics = Some(Arc::new(RpcMetrics::new(registry)));
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
+        self.monotonic_read_metrics = Some(Arc::new(
+            monotonic_read::MonotonicReadMetrics::new(registry),
+        ));
     }
 
     pub fn with_custom_service<S>(&mut self, svc: S)
@@ -181,6 +198,21 @@ impl RpcService {
         let metrics = self.metrics.clone();
         let extra_routes = std::mem::take(&mut self.extra_routes);
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
+
+        // The task refreshing the heights stops once the router's wait layer, which holds the
+        // read side, is dropped.
+        let published_heights = self.height_changes.take().map(|changes| {
+            let (publisher, published) =
+                monotonic_read::published_heights(self.reader.inner().indexes().is_some());
+            monotonic_read::spawn_fullnode_heights_task(
+                self.reader.inner().clone(),
+                publisher,
+                changes,
+                self.config.monotonic_read_max_lag_checkpoints(),
+                self.monotonic_read_metrics.clone(),
+            );
+            published
+        });
 
         // Single source of truth for every encoded FileDescriptorSet that
         // backs a gRPC service mounted below. Consumed by the reflection
@@ -309,8 +341,18 @@ impl RpcService {
                     .await;
             }
 
+            let monotonic_reads = published_heights.map(|heights| {
+                monotonic_read::MonotonicReadLayer::new(
+                    heights,
+                    self.config.monotonic_read_wait_timeout(),
+                    self.config.monotonic_read_max_lag_checkpoints(),
+                    self.config.grpc_timeout(),
+                    self.monotonic_read_metrics.clone(),
+                )
+            });
             let mut services = grpc::Services::new()
                 .timeout(self.config.grpc_timeout())
+                .monotonic_reads(monotonic_reads)
                 // V2
                 .add_service(ledger_service)
                 .add_service(state_service)
