@@ -18,10 +18,10 @@ use sui_rpc::headers::{
 
 /// Adds the server's informational headers to every response.
 ///
-/// On a request carrying `x-sui-min-checkpoint`, the checkpoint height, epoch and timestamp
-/// headers are omitted: the height written here is the live-index tip, which can be above the
-/// height ledger-history methods wait for, so a client raising its floor from it would be
-/// refused by those methods.
+/// On a server that honors `x-sui-min-checkpoint`, a request carrying it gets no checkpoint
+/// height, epoch or timestamp headers: the height written here is the live-index tip, which can be
+/// above the height ledger-history methods wait for, so a client raising its floor from it would
+/// be refused by those methods. Servers that ignore the header keep sending them.
 pub async fn append_info_headers(
     State(state): State<RpcService>,
     request_headers: HeaderMap,
