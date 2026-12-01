@@ -1654,6 +1654,11 @@ fn test_adaptive_timeout_calculation() {
     // Max checkpoint with 10000 txns: base 30s ± 10%
     let timeout = compute_adaptive_timeout(10000, min_timeout, max_timeout);
     assert_in_range(timeout, 30.0);
+
+    assert_eq!(
+        compute_adaptive_timeout(10000, Duration::ZERO, Duration::ZERO),
+        Duration::ZERO
+    );
 }
 
 /// Serves state sync like `Server`, but waits `delay` before answering each checkpoint
@@ -4988,8 +4993,8 @@ async fn pages_that_replace_timed_out_contents_count_once() {
     }
 }
 
-/// A failed paginated download leaves its progress to the next attempt, which resumes with the
-/// stored transactions and pages of at least the resumed minimum. The progress is forgotten when
+/// A failed paginated download leaves its progress to the next attempt, which requests the contents
+/// again and resumes with the stored transactions and pages of at least the resumed minimum. The progress is forgotten when
 /// the download finishes.
 #[tokio::test]
 async fn paginated_progress_carries_over_to_the_next_attempt() {
@@ -5027,6 +5032,7 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
         let progress = paginated.get(&1).unwrap();
         assert_eq!(progress.next, 2);
         assert_eq!(progress.max_items, super::MIN_RESUMED_PAGE_ITEMS);
+        assert!(progress.contents.is_none());
     }
 
     client.network.connect(good.local_addr()).await.unwrap();
