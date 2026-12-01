@@ -40,6 +40,20 @@ public entry fun create_object_with_large_storage(
     transfer::transfer(obj, tx_context::sender(ctx));
 }
 
+public entry fun create_frozen_object_with_size(size: u64, ctx: &mut TxContext) {
+    let mut data = vector[];
+    let mut i = 0;
+    while (i < size) {
+        data.push_back(0u8);
+        i = i + 1;
+    };
+    transfer::freeze_object(TestObject {
+        id: object::new(ctx),
+        value: 0,
+        data,
+    });
+}
+
 public entry fun abort_with_computation(should_abort: bool) {
     let mut i = 0;
     while (i < 100) {

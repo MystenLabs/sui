@@ -2093,6 +2093,22 @@ impl TransactionKind {
         Some((e.computation_charge + e.storage_charge, e.storage_rebate))
     }
 
+    pub fn consensus_commit_prologue_timestamp_ms(&self) -> Option<CheckpointTimestamp> {
+        match self {
+            Self::ConsensusCommitPrologue(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV2(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV3(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV4(p) => Some(p.commit_timestamp_ms),
+            Self::ProgrammableTransaction(_)
+            | Self::ProgrammableSystemTransaction(_)
+            | Self::ChangeEpoch(_)
+            | Self::Genesis(_)
+            | Self::AuthenticatorStateUpdate(_)
+            | Self::EndOfEpochTransaction(_)
+            | Self::RandomnessStateUpdate(_) => None,
+        }
+    }
+
     /// Returns an iterator of all shared input objects used by this transaction.
     /// It covers both Call and ChangeEpoch transaction kind, because both makes Move calls.
     pub fn shared_input_objects(&self) -> impl Iterator<Item = SharedInputObject> + '_ {
@@ -2504,7 +2520,8 @@ pub enum TransactionExpiration {
         /// again.
         min_timestamp: Option<u64>,
         /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
-        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
+        /// valid. A transaction scheduled by a later commit fails. Its effects report
+        /// `TransactionExpired`, unless they report another early error or `InsufficientGas`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2524,7 +2541,8 @@ pub enum TransactionExpiration {
         /// again.
         min_timestamp: Option<u64>,
         /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
-        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
+        /// valid. A transaction scheduled by a later commit fails. Its effects report
+        /// `TransactionExpired`, unless they report another early error or `InsufficientGas`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2602,8 +2620,9 @@ impl TransactionExpiration {
     /// Whether `timestamp_ms` is after `max_timestamp`, which is in seconds. The bound covers
     /// the whole second it names. The transaction can never become valid.
     pub fn is_expired_at(&self, timestamp_ms: u64) -> bool {
-        // Defined through `first_expired_timestamp_ms`, so that checkpoint execution, which
-        // uses that timestamp, reproduces the expiry by construction.
+        // Defined through `first_expired_timestamp_ms`, so that checkpoint execution, which uses
+        // that timestamp when effects report `TransactionExpired`, reproduces the expiry by
+        // construction.
         self.first_expired_timestamp_ms()
             .is_some_and(|first_expired_ms| timestamp_ms >= first_expired_ms)
     }

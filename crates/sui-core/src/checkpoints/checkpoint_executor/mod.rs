@@ -22,7 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 use mysten_common::{ZipDebugEqIteratorExt, debug_fatal, fatal, izip_debug_eq};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Instant};
-use sui_types::base_types::SequenceNumber;
+use sui_types::base_types::{EpochId, SequenceNumber};
 use sui_types::crypto::RandomnessRound;
 use sui_types::messages_checkpoint::{CheckpointContents, CheckpointSequenceNumber};
 use sui_types::transaction::{TransactionDataAPI, TransactionKind};
@@ -61,6 +61,8 @@ use crate::{
 
 mod data_ingestion_handler;
 pub mod metrics;
+#[cfg(test)]
+mod tests;
 pub(crate) mod utils;
 
 pub(crate) use data_ingestion_handler::load_executed_transactions;
@@ -898,6 +900,99 @@ impl CheckpointExecutor {
         }
     }
 
+    /// Returns the commit timestamp of the last consensus commit prologue in the checkpoints of
+    /// `epoch` before `seq`. A commit that is split across checkpoints, and the randomness
+    /// transactions of a commit, can follow their prologue in an earlier checkpoint.
+    fn last_prologue_timestamp_before(
+        &self,
+        seq: CheckpointSequenceNumber,
+        epoch: EpochId,
+    ) -> Option<u64> {
+        let executing = seq;
+        let mut seq = seq;
+        while let Some(prev) = seq.checked_sub(1) {
+            seq = prev;
+            let checkpoint = self
+                .checkpoint_store
+                .get_checkpoint_by_sequence_number(seq)
+                .expect("db error");
+            let Some(checkpoint) = checkpoint else {
+                debug_fatal!(
+                    "checkpoint {seq} not found while looking for the commit prologue of checkpoint {executing}"
+                );
+                return None;
+            };
+            if checkpoint.epoch != epoch {
+                debug_fatal!("no commit prologue in epoch {epoch} before checkpoint {executing}");
+                return None;
+            }
+            match self.last_prologue_timestamp_in(&checkpoint, executing) {
+                Ok(Some(timestamp_ms)) => return Some(timestamp_ms),
+                Ok(None) => continue,
+                Err(()) => {
+                    debug_fatal!(
+                        "transactions of checkpoint {seq} not found while looking for the commit prologue of checkpoint {executing}"
+                    );
+                    return None;
+                }
+            }
+        }
+        debug_fatal!("no commit prologue before checkpoint {executing}");
+        None
+    }
+
+    fn last_prologue_timestamp_in(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        executing: CheckpointSequenceNumber,
+    ) -> Result<Option<u64>, ()> {
+        // Tolerate db errors in case of data corruption, as `load_checkpoint_transactions` does,
+        // and fall back to the transactions in the cache.
+        if let Some(full_contents) = self
+            .checkpoint_store
+            .get_full_checkpoint_contents_by_sequence_number(checkpoint.sequence_number)
+            .tap_err(|e| {
+                debug_fatal!(
+                    "Failed to get contents of checkpoint {} while looking for the commit prologue of checkpoint {executing}: {e}",
+                    checkpoint.sequence_number
+                )
+            })
+            .ok()
+            .flatten()
+        {
+            return Ok(full_contents
+                .into_iter()
+                .filter_map(|data| {
+                    data.transaction
+                        .transaction_data()
+                        .kind()
+                        .consensus_commit_prologue_timestamp_ms()
+                })
+                .last());
+        }
+        let contents = self
+            .checkpoint_store
+            .get_checkpoint_contents(&checkpoint.content_digest)
+            .expect("db error")
+            .ok_or(())?;
+        let tx_digests: Vec<_> = contents.iter().map(|d| d.transaction).collect();
+        let transactions = self
+            .transaction_cache_reader
+            .multi_get_transaction_blocks(&tx_digests);
+        let mut last = None;
+        for tx in transactions {
+            if let Some(timestamp_ms) = tx
+                .ok_or(())?
+                .transaction_data()
+                .kind()
+                .consensus_commit_prologue_timestamp_ms()
+            {
+                last = Some(timestamp_ms);
+            }
+        }
+        Ok(last)
+    }
+
     // Schedule all unexecuted transactions in the checkpoint for execution
     #[instrument(level = "info", skip_all)]
     fn schedule_transaction_execution(
@@ -906,6 +1001,13 @@ impl CheckpointExecutor {
         tx_data: &CheckpointTransactionData,
     ) -> Vec<TransactionDigest> {
         let mut barrier_deps_builder = BarrierDependencyBuilder::new();
+        let expiration_enabled = self
+            .epoch_store
+            .protocol_config()
+            .enable_timestamp_transaction_expiration();
+        // `commit_timestamp_ms` holds the commit timestamp of the last consensus commit prologue
+        // before the current transaction. The outer `None` means that no lookup has happened yet.
+        let mut commit_timestamp_ms: Option<Option<u64>> = None;
 
         // Find unexecuted transactions and their expected effects digests
         let (unexecuted_tx_digests, unexecuted_txns): (Vec<_>, Vec<_>) = itertools::multiunzip(
@@ -928,6 +1030,13 @@ impl CheckpointExecutor {
                 )| {
                     let barrier_deps =
                         barrier_deps_builder.process_tx(*tx_digest, txn.transaction_data());
+                    if let Some(timestamp_ms) = txn
+                        .transaction_data()
+                        .kind()
+                        .consensus_commit_prologue_timestamp_ms()
+                    {
+                        commit_timestamp_ms = Some(Some(timestamp_ms));
+                    }
 
                     if let Some(executed_fx_digest) = executed_fx_digest {
                         assert_not_forked(
@@ -968,19 +1077,22 @@ impl CheckpointExecutor {
                             env = env.with_insufficient_funds();
                         }
 
-                        // Any timestamp after `max_timestamp` reproduces the expiry that effects
-                        // record. This relies on the early-error order in
-                        // `get_early_execution_error`.
-                        // TODO: Use the timestamp of the consensus commit prologue that precedes
-                        // the transaction instead of relying on effects.
-                        if let &ExecutionStatus::Failure(ExecutionFailure {
-                            error: ExecutionErrorKind::TransactionExpired,
-                            ..
-                        }) = effects.status()
-                            && let Some(timestamp_ms) = txn
-                                .transaction_data()
-                                .expiration()
-                                .first_expired_timestamp_ms()
+                        let expiration = txn.transaction_data().expiration();
+                        if expiration_enabled
+                            && let Some(first_expired_ms) = expiration.first_expired_timestamp_ms()
+                            && let Some(timestamp_ms) = expiry_check_timestamp_ms(
+                                effects.status(),
+                                first_expired_ms,
+                                ckpt_state.data.checkpoint.timestamp_ms,
+                                || {
+                                    *commit_timestamp_ms.get_or_insert_with(|| {
+                                        self.last_prologue_timestamp_before(
+                                            ckpt_state.data.checkpoint.sequence_number,
+                                            ckpt_state.data.checkpoint.epoch,
+                                        )
+                                    })
+                                },
+                            )
                         {
                             env = env.with_consensus_commit_timestamp(timestamp_ms);
                         }
@@ -1203,5 +1315,30 @@ impl CheckpointExecutor {
                 Vec::new()
             }
         }
+    }
+}
+
+/// Returns the timestamp that checkpoint execution passes to the `max_timestamp` check of a
+/// transaction whose expiry starts at `first_expired_ms`. A transaction that succeeded did not
+/// expire. Effects that report `TransactionExpired` are reproduced by any timestamp at or after
+/// `first_expired_ms`. Other failures do not show whether the transaction expired: an expired
+/// Publish that runs out of gas while charging its inputs reports `InsufficientGas`, yet skipped
+/// the publish charge. Those get the timestamp of the commit that scheduled the transaction, unless
+/// the checkpoint's timestamp shows that the transaction did not expire. A checkpoint's timestamp
+/// is the timestamp of its last commit, and commit timestamps do not decrease.
+fn expiry_check_timestamp_ms(
+    status: &ExecutionStatus,
+    first_expired_ms: u64,
+    checkpoint_timestamp_ms: u64,
+    commit_timestamp_ms: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    match status {
+        ExecutionStatus::Success => None,
+        ExecutionStatus::Failure(ExecutionFailure {
+            error: ExecutionErrorKind::TransactionExpired,
+            ..
+        }) => Some(first_expired_ms),
+        ExecutionStatus::Failure(_) if first_expired_ms > checkpoint_timestamp_ms => None,
+        ExecutionStatus::Failure(_) => commit_timestamp_ms(),
     }
 }
