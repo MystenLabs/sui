@@ -177,6 +177,26 @@ pub struct RpcConfig {
     /// Valid only on validators. Defaults to `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_validator_rpc: Option<bool>,
+
+    /// How long, in milliseconds, a request carrying `x-sui-min-checkpoint`
+    /// waits for this node to reach that checkpoint before it is refused with
+    /// `UNAVAILABLE`. The wait also ends 10ms before the request's
+    /// `grpc-timeout` and the server's `grpc-timeout-ms`.
+    ///
+    /// Defaults to 500.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_wait_timeout_ms: Option<u64>,
+
+    /// How many checkpoints below a request's `x-sui-min-checkpoint` this
+    /// node may be and still wait for it. A node further behind refuses the
+    /// request at once with `UNAVAILABLE`, since it cannot catch up within the
+    /// wait. Also the lag, in checkpoints, of the ledger-history indexes behind
+    /// the live-object indexes above which history counts as catching up.
+    ///
+    /// Defaults to 3. Checkpoints often arrive in bursts, so a node a few
+    /// checkpoints behind usually catches up within the default wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_max_lag_checkpoints: Option<u64>,
 }
 
 const DEFAULT_MAX_CONNECTION_AGE: Duration = Duration::from_secs(4 * 60 * 60);
@@ -262,6 +282,12 @@ impl RpcConfig {
                 "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
             );
         }
+        // With 0, History would count as catching up whenever its indexes commit a checkpoint
+        // after the live ones, and refuse between every pair of commits.
+        anyhow::ensure!(
+            self.monotonic_read_max_lag_checkpoints() >= 1,
+            "rpc.monotonic-read-max-lag-checkpoints must be at least 1"
+        );
         self.ledger_history().validate()
     }
 
@@ -280,6 +306,16 @@ impl RpcConfig {
     pub fn subscription_shards(&self) -> u32 {
         self.subscription_shards
             .unwrap_or_else(|| u32::try_from(self.worker_threads()).unwrap_or(u32::MAX))
+    }
+
+    /// See [`Self::monotonic_read_wait_timeout_ms`].
+    pub fn monotonic_read_wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.monotonic_read_wait_timeout_ms.unwrap_or(500))
+    }
+
+    /// See [`Self::monotonic_read_max_lag_checkpoints`].
+    pub fn monotonic_read_max_lag_checkpoints(&self) -> u64 {
+        self.monotonic_read_max_lag_checkpoints.unwrap_or(3)
     }
 
     pub fn display(&self) -> &DisplayConfig {
@@ -486,6 +522,22 @@ mod validator_rpc_tests {
         assert!(config(Some(true), Some(address), None).validate().is_ok());
         assert!(config(Some(true), None, Some(tls)).validate().is_ok());
         assert!(config(None, Some(address), None).validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod monotonic_read_tests {
+    use super::*;
+
+    #[test]
+    fn max_lag_must_be_at_least_one() {
+        let config = |max_lag| RpcConfig {
+            monotonic_read_max_lag_checkpoints: max_lag,
+            ..Default::default()
+        };
+        assert!(config(Some(0)).validate().is_err());
+        assert!(config(Some(1)).validate().is_ok());
+        assert!(config(None).validate().is_ok());
     }
 }
 

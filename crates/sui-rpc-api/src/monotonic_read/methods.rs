@@ -1,0 +1,218 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The fullnode's method table: which height each gRPC method's opted-in requests wait for.
+
+/// The kind of call a method is, which decides the height its opted-in requests wait for. See
+/// [`super::GroupHeights`] for each group's height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodGroup {
+    /// Point reads of checkpoints, transactions and objects.
+    Tip,
+    /// Reads of the ledger-history indexes, and reads through them.
+    History,
+    /// Reads of the live-object indexes, which hold only current state.
+    Live,
+    /// `SubscriptionService`: waits before the subscription is registered.
+    Streams,
+    /// `SimulateTransaction`: runs against the node's live state, and its gas selection reads the
+    /// owned-object index.
+    Simulation,
+    /// `SignatureVerificationService`: reads only the node's live state.
+    NonLedger,
+}
+
+impl MethodGroup {
+    /// The group's metric label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tip => "tip",
+            Self::History => "history",
+            Self::Live => "live",
+            Self::Streams => "streams",
+            Self::Simulation => "simulation",
+            Self::NonLedger => "non_ledger",
+        }
+    }
+}
+
+/// A method's entry in the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MethodEntry {
+    pub group: MethodGroup,
+    /// The method cannot answer any request without the rpc indexes, so a node without them
+    /// refuses its opted-in requests with `NOT_SERVED_HERE` (`no_rpc_indexes`) instead of waiting.
+    pub needs_rpc_indexes: bool,
+}
+
+const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes,
+    })
+}
+
+use MethodGroup::*;
+
+/// Every `sui.rpc` method the fullnode mounts, with `None` for a method that ignores the floor.
+/// Methods outside the table (gRPC health, reflection, services added with
+/// `RpcService::with_custom_service`) ignore it too.
+const METHODS: &[(&str, Option<MethodEntry>)] = &[
+    // Tip
+    (
+        "/sui.rpc.v2.LedgerService/GetServiceInfo",
+        entry(Tip, false),
+    ),
+    ("/sui.rpc.v2.LedgerService/GetCheckpoint", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.LedgerService/GetTransaction",
+        entry(Tip, false),
+    ),
+    (
+        "/sui.rpc.v2.LedgerService/BatchGetTransactions",
+        entry(Tip, false),
+    ),
+    ("/sui.rpc.v2.LedgerService/GetObject", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.LedgerService/BatchGetObjects",
+        entry(Tip, false),
+    ),
+    // History
+    (
+        "/sui.rpc.v2.LedgerService/ListCheckpoints",
+        entry(History, true),
+    ),
+    (
+        "/sui.rpc.v2.LedgerService/ListTransactions",
+        entry(History, true),
+    ),
+    ("/sui.rpc.v2.LedgerService/ListEvents", entry(History, true)),
+    (
+        "/sui.rpc.v2.LedgerService/ListObjectVersions",
+        entry(History, true),
+    ),
+    ("/sui.rpc.v2.LedgerService/GetEpoch", entry(History, false)),
+    (
+        "/sui.rpc.v2.LedgerService/GetProtocolConfig",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetPackage",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetDatatype",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetFunction",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/ListPackageVersions",
+        entry(History, true),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/ListSystemPackages",
+        entry(History, true),
+    ),
+    ("/sui.rpc.v2.NameService/LookupName", entry(History, false)),
+    (
+        "/sui.rpc.v2.NameService/ReverseLookupName",
+        entry(History, false),
+    ),
+    ("/sui.rpc.v2.StateService/GetCoinInfo", entry(History, true)),
+    (
+        "/sui.rpc.v2alpha.ProofService/GetCheckpointObjectProof",
+        entry(History, true),
+    ),
+    // Live
+    (
+        "/sui.rpc.v2.StateService/ListOwnedObjects",
+        entry(Live, true),
+    ),
+    (
+        "/sui.rpc.v2.StateService/ListDynamicFields",
+        entry(Live, true),
+    ),
+    ("/sui.rpc.v2.StateService/ListObjects", entry(Live, true)),
+    ("/sui.rpc.v2.StateService/GetBalance", entry(Live, true)),
+    (
+        "/sui.rpc.v2.StateService/BatchGetBalances",
+        entry(Live, true),
+    ),
+    ("/sui.rpc.v2.StateService/ListBalances", entry(Live, true)),
+    // Streams
+    (
+        "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints",
+        entry(Streams, false),
+    ),
+    (
+        "/sui.rpc.v2.SubscriptionService/SubscribeTransactions",
+        entry(Streams, false),
+    ),
+    (
+        "/sui.rpc.v2.SubscriptionService/SubscribeEvents",
+        entry(Streams, false),
+    ),
+    // Simulation
+    (
+        "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
+        entry(Simulation, false),
+    ),
+    // Non-ledger
+    (
+        "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
+        entry(NonLedger, false),
+    ),
+    // `ExecuteTransaction` never waits or refuses for the floor: the signed transaction and the
+    // validators decide its outcome, not this node's height.
+    (
+        "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
+        None,
+    ),
+];
+
+/// The table entry for the gRPC method at `path` (`/package.Service/Method`), `None` for a method
+/// that ignores the floor.
+pub fn method_entry(path: &str) -> Option<MethodEntry> {
+    METHODS
+        .iter()
+        .find(|(method, _)| *method == path)
+        .and_then(|(_, entry)| *entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// Every `sui.rpc` method the fullnode serves needs an entry, and every entry must name a real
+    /// method: a method added to the protos without an entry would silently ignore the floor.
+    #[test]
+    fn table_covers_every_served_method() {
+        let served: HashSet<String> = crate::grpc_method_paths_from_file_descriptor_sets(&[
+            sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
+            sui_rpc::proto::sui::rpc::v2alpha::FILE_DESCRIPTOR_SET,
+        ])
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.starts_with("/sui.rpc."))
+        .collect();
+        let listed: HashSet<String> = METHODS.iter().map(|(path, _)| (*path).to_owned()).collect();
+
+        let mut missing: Vec<_> = served.difference(&listed).collect();
+        missing.sort();
+        assert!(missing.is_empty(), "methods without an entry: {missing:?}");
+
+        let mut unknown: Vec<_> = listed.difference(&served).collect();
+        unknown.sort();
+        assert!(
+            unknown.is_empty(),
+            "entries for unknown methods: {unknown:?}"
+        );
+
+        assert_eq!(listed.len(), METHODS.len(), "duplicate entries");
+    }
+}

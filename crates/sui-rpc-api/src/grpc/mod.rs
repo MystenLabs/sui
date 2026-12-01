@@ -18,6 +18,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub struct Services {
     router: axum::Router,
     timeout: Option<Duration>,
+    monotonic_reads: Option<crate::monotonic_read::MonotonicReadLayer>,
 }
 
 impl Services {
@@ -32,6 +33,17 @@ impl Services {
     /// the lifetime of an established stream.
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Wait layer for requests carrying `x-sui-min-checkpoint`, mounted under the request-log
+    /// and timeout layers, so a refusal it sends is logged and its wait is cut off by the
+    /// request's deadline. `None` ignores the header.
+    pub fn monotonic_reads(
+        mut self,
+        layer: Option<crate::monotonic_read::MonotonicReadLayer>,
+    ) -> Self {
+        self.monotonic_reads = layer;
         self
     }
 
@@ -67,7 +79,11 @@ impl Services {
         client_id_source: sui_types::traffic_control::ClientIdSource,
     ) -> axum::Router {
         let timeout = self.timeout;
-        self.router
+        let router = match self.monotonic_reads {
+            Some(layer) => self.router.layer(layer),
+            None => self.router,
+        };
+        router
             // The capture layer sits under `GrpcWebLayer` (the last layer added is outermost) so
             // it always sees standard gRPC frames, including for grpc-web(-text) requests.
             .layer(request_log)
@@ -199,6 +215,120 @@ mod tests {
         )
         .await;
         assert!(response.is_err(), "request completed without a deadline");
+    }
+
+    /// A `LedgerService` whose every method answers `OK` at once.
+    #[derive(Clone)]
+    struct ImmediateLedgerService;
+
+    impl Service<axum::extract::Request> for ImmediateLedgerService {
+        type Response = axum::response::Response;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: axum::extract::Request) -> Self::Future {
+            std::future::ready(Ok(tonic::Status::new(tonic::Code::Ok, "").into_http()))
+        }
+    }
+
+    impl NamedService for ImmediateLedgerService {
+        const NAME: &'static str = "sui.rpc.v2.LedgerService";
+    }
+
+    /// How long the wait layer held a request reaches the metrics layer mounted outside
+    /// `Services`, through the timeout, request-log and grpc-web layers, so the metrics split
+    /// the wait out of the handler latency for native gRPC and grpc-web requests alike.
+    #[tokio::test]
+    async fn metrics_split_the_monotonic_read_wait_out_of_the_handler_latency() {
+        use crate::RpcMetrics;
+        use crate::RpcMetricsMakeCallbackHandler;
+        use crate::monotonic_read::GroupHeight;
+        use crate::monotonic_read::GroupHeights;
+        use crate::monotonic_read::MonotonicReadLayer;
+        use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
+        use sui_http::middleware::callback::CallbackLayer;
+
+        const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
+        const HELD_FOR: Duration = Duration::from_millis(100);
+        let all_at = |height| {
+            let height = GroupHeight::Ready(height);
+            GroupHeights {
+                tip: height,
+                history: height,
+                live: height,
+                streams: height,
+                simulation: height,
+                non_ledger: height,
+            }
+        };
+
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(RpcMetrics::new(&registry));
+        let content_types = ["application/grpc", "application/grpc-web+proto"];
+        for content_type in content_types {
+            let heights = tokio::sync::watch::Sender::new(all_at(0));
+            let router = Services::new()
+                .monotonic_reads(Some(MonotonicReadLayer::new(
+                    heights.subscribe(),
+                    true,
+                    Duration::from_secs(5),
+                    1,
+                    None,
+                    None,
+                )))
+                .add_service(ImmediateLedgerService)
+                .into_router(empty_request_log())
+                .layer(CallbackLayer::new(
+                    RpcMetricsMakeCallbackHandler::with_grpc_method_allowlist(
+                        metrics.clone(),
+                        Arc::new([GET_CHECKPOINT.to_owned()].into()),
+                    ),
+                ));
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(GET_CHECKPOINT)
+                .version(http::Version::HTTP_2)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .header(X_SUI_MIN_CHECKPOINT, "1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let publish = async {
+                tokio::time::sleep(HELD_FOR).await;
+                heights.send_replace(all_at(1));
+            };
+
+            let (response, ()) = tokio::join!(router.oneshot(request), publish);
+            assert_eq!(
+                response.unwrap().status(),
+                http::StatusCode::OK,
+                "{content_type}"
+            );
+        }
+
+        let families = registry.gather();
+        // The sample count and sum of the one `GET_CHECKPOINT` series of histogram `name`.
+        let histogram = |name: &str| {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("missing metric family {name}"));
+            let [metric] = family.get_metric() else {
+                panic!("{name} has more than one series");
+            };
+            assert_eq!(metric.get_label()[0].value(), GET_CHECKPOINT);
+            let histogram = metric.get_histogram();
+            (histogram.get_sample_count(), histogram.get_sample_sum())
+        };
+        let (held, wait) = histogram("rpc_monotonic_read_wait_seconds");
+        let (served, serving) = histogram("rpc_request_handler_latency_excluding_wait");
+        assert_eq!(held, 2);
+        assert!(wait >= 2.0 * HELD_FOR.as_secs_f64(), "waited {wait}s");
+        assert_eq!(served, 2);
+        assert!(serving < HELD_FOR.as_secs_f64(), "served in {serving}s");
     }
 
     /// Records the `payload` field of every `grpc_request` event.

@@ -527,6 +527,16 @@ impl EmbeddedRpcStore {
         Arc::new(move || cohort_committed(&db, LIVE_COHORT).ok().flatten())
     }
 
+    /// A receiver that changes each time every rpc-store pipeline in the
+    /// synchronizer's snapshot cohort has committed one more checkpoint,
+    /// and the snapshot at it (if snapshots are on) has been taken, so
+    /// the rpc-api can refresh the heights it serves at without polling
+    /// the watermarks. Pipelines still catching up to the cohort do not
+    /// change it.
+    pub fn index_progress(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.store.db().subscribe_cohort_committed()
+    }
+
     /// Spawn a background task that builds and runs the tip-following
     /// indexer over the embedded store.
     ///

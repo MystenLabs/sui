@@ -24,6 +24,7 @@ mod finality;
 pub mod grpc;
 pub mod ledger_history;
 mod metrics;
+pub mod monotonic_read;
 pub mod read_mask_defaults;
 mod reader;
 mod response;
@@ -98,6 +99,11 @@ pub struct RpcService {
     /// Set by [`RpcService::with_validator_role`].
     validator_role: bool,
     client_id_source: sui_types::traffic_control::ClientIdSource,
+    /// Set by [`RpcService::with_monotonic_reads`].
+    height_changes: Option<monotonic_read::HeightChanges>,
+    /// Whether the router built by [`RpcService::into_router`] honors `x-sui-min-checkpoint`.
+    honors_min_checkpoint: bool,
+    monotonic_read_metrics: Option<Arc<monotonic_read::MonotonicReadMetrics>>,
 }
 
 impl RpcService {
@@ -118,6 +124,9 @@ impl RpcService {
             extra_file_descriptor_sets: Vec::new(),
             validator_role: false,
             client_id_source: Default::default(),
+            height_changes: None,
+            honors_min_checkpoint: false,
+            monotonic_read_metrics: None,
         }
     }
 
@@ -158,9 +167,20 @@ impl RpcService {
         self.validator_role = true;
     }
 
+    /// Honors `x-sui-min-checkpoint`: each opted-in request waits until the height its method
+    /// reads from reaches the request's floor, or is refused (see [`monotonic_read`]). The heights
+    /// are refreshed each time `changes` reports that one of their sources moved. Without this,
+    /// the header is ignored.
+    pub fn with_monotonic_reads(&mut self, changes: monotonic_read::HeightChanges) {
+        self.height_changes = Some(changes);
+    }
+
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
         self.metrics = Some(Arc::new(RpcMetrics::new(registry)));
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
+        self.monotonic_read_metrics = Some(Arc::new(monotonic_read::MonotonicReadMetrics::new(
+            registry,
+        )));
     }
 
     /// Selects how the access log resolves each request's client IP; see [`ClientIdSource`].
@@ -209,6 +229,18 @@ impl RpcService {
         let client_id_source = self.client_id_source.clone();
         let extra_routes = std::mem::take(&mut self.extra_routes);
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
+
+        // The task refreshing the heights stops once the router's wait layer, which holds their
+        // receiver, is dropped.
+        let published_heights = self.height_changes.take().map(|changes| {
+            monotonic_read::spawn_fullnode_heights_task(
+                self.reader.inner().clone(),
+                changes,
+                self.config.monotonic_read_max_lag_checkpoints(),
+                self.monotonic_read_metrics.clone(),
+            )
+        });
+        self.honors_min_checkpoint = published_heights.is_some();
 
         // Single source of truth for every encoded FileDescriptorSet that
         // backs a gRPC service mounted below. Consumed by the reflection
@@ -337,8 +369,19 @@ impl RpcService {
                     .await;
             }
 
+            let monotonic_reads = published_heights.map(|heights| {
+                monotonic_read::MonotonicReadLayer::new(
+                    heights,
+                    self.reader.inner().indexes().is_some(),
+                    self.config.monotonic_read_wait_timeout(),
+                    self.config.monotonic_read_max_lag_checkpoints(),
+                    self.config.grpc_timeout(),
+                    self.monotonic_read_metrics.clone(),
+                )
+            });
             let mut services = grpc::Services::new()
                 .timeout(self.config.grpc_timeout())
+                .monotonic_reads(monotonic_reads)
                 // V2
                 .add_service(ledger_service)
                 .add_service(state_service)
@@ -509,5 +552,35 @@ mod tests {
             health_status(&router, "sui.rpc.v2.LedgerService").await,
             ServingStatus::Serving
         );
+    }
+
+    /// Only a server that honors `x-sui-min-checkpoint` leaves the height headers off requests
+    /// that carry it; one that ignores the header keeps sending them.
+    #[tokio::test]
+    async fn height_headers_are_left_off_only_where_the_floor_is_honored() {
+        use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+        use tower::ServiceExt;
+
+        use crate::stub_store::StubStore;
+
+        async fn height_header_sent(service: crate::RpcService) -> bool {
+            let request = http::Request::builder()
+                .uri("/health")
+                .header(crate::monotonic_read::X_SUI_MIN_CHECKPOINT, "0")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = service.into_router().await.oneshot(request).await.unwrap();
+            response.headers().contains_key(X_SUI_CHECKPOINT_HEIGHT)
+        }
+        let service = || StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
+
+        assert!(height_header_sent(service()).await);
+
+        let mut honoring = service();
+        honoring.with_monotonic_reads(crate::monotonic_read::HeightChanges {
+            executed_checkpoint: tokio::sync::watch::channel(1).1,
+            index_progress: None,
+        });
+        assert!(!height_header_sent(honoring).await);
     }
 }

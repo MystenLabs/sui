@@ -3122,6 +3122,12 @@ async fn build_http_servers(
                 .unwrap_or_default(),
         );
         rpc_service.with_subscription_service(subscription_service_handle);
+        rpc_service.with_monotonic_reads(sui_rpc_api::monotonic_read::HeightChanges {
+            executed_checkpoint: state
+                .get_checkpoint_store()
+                .subscribe_highest_executed_checkpoint(),
+            index_progress: embedded_rpc_store.map(|embedded| embedded.index_progress()),
+        });
 
         if let Some(transaction_orchestrator) = transaction_orchestrator {
             rpc_service.with_executor(transaction_orchestrator.clone());
