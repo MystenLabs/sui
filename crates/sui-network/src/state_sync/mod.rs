@@ -161,6 +161,10 @@ pub(super) fn compute_adaptive_timeout(
     let base = min_timeout + extra;
 
     let jitter_range = base.as_secs_f64() * JITTER_FRACTION;
+    // A configured maximum of zero leaves no range to sample from.
+    if jitter_range <= 0.0 {
+        return base;
+    }
     let jitter = rand::thread_rng().gen_range(-jitter_range..jitter_range);
     Duration::from_secs_f64((base.as_secs_f64() + jitter).max(min_timeout.as_secs_f64()))
 }
@@ -2318,7 +2322,7 @@ struct RunningDownloads {
     congestion: ContentCongestion,
     start_timeout: StartTimeout,
     /// The progress that the next paginated download of a checkpoint resumes from, if an earlier
-    /// one failed.
+    /// one failed. It holds the next transaction and the page size, not the contents.
     paginated: Mutex<HashMap<CheckpointSequenceNumber, PaginatedProgress>>,
     metrics: Metrics,
 }
@@ -3604,7 +3608,7 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         match get_paginated_checkpoint_contents_from_peer(peer_id, store, fetch, &mut progress)
             .await
         {
-            Ok(None) => debug!("{peer_id} disconnected before a page was requested"),
+            Ok(None) => debug!("{peer_id} disconnected before the next request"),
             Ok(Some(size)) => {
                 peer_heights.write().unwrap().record_success(
                     peer_id,
@@ -3623,6 +3627,9 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         // Pages failed with every peer, possibly in a short outage, so the next attempt does not
         // start with the smallest pages.
         progress.max_items = progress.max_items.max(MIN_RESUMED_PAGE_ITEMS);
+        // The contents can be large while the checkpoint waits for its retry, so the next attempt
+        // requests them again.
+        progress.contents = None;
         running
             .paginated
             .lock()
@@ -3633,8 +3640,8 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
 }
 
 /// Downloads the rest of the checkpoint's contents from one peer in pages, starting from
-/// `progress`. Returns the number of bytes downloaded, or `None` if the peer disconnected before a
-/// request was sent.
+/// `progress`. Returns the number of bytes downloaded, or `None` if the peer disconnected before the
+/// next request was sent, which may be after it delivered pages.
 async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
     peer_id: PeerId,
     store: &S,
