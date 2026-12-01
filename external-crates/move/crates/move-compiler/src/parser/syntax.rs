@@ -2307,6 +2307,26 @@ fn parse_match_pattern(context: &mut Context) -> Result<MatchPattern, Box<Diagno
     use MatchPattern_ as MP;
 
     fn parse_vector_pattern(context: &mut Context) -> Result<MatchPattern_, Box<Diagnostic>> {
+        fn at_vector_rest_recovery_stop(context: &Context) -> bool {
+            matches!(
+                context.tokens.peek(),
+                Tok::RBracket | Tok::Comma | Tok::EqualGreater | Tok::Pipe | Tok::RBrace | Tok::EOF
+            )
+        }
+
+        fn at_arm_boundary(context: &Context) -> bool {
+            matches!(
+                context.tokens.peek(),
+                Tok::EqualGreater | Tok::Pipe | Tok::RBrace | Tok::EOF
+            )
+        }
+
+        fn recover_vector_rest(context: &mut Context) {
+            while !at_vector_rest_recovery_stop(context) {
+                context.advance();
+            }
+        }
+
         let start_loc = context.tokens.current_token_loc();
         context.check_feature(FeatureGate::VectorPatterns, start_loc);
         consume_identifier(context.tokens, "vector")?;
@@ -2321,29 +2341,63 @@ fn parse_match_pattern(context: &mut Context) -> Result<MatchPattern, Box<Diagno
                 let rest_loc = context.tokens.current_token_loc();
                 context.tokens.advance()?;
                 if rest.is_some() {
-                    return Err(Box::new(diag!(
+                    context.add_diag(diag!(
                         Syntax::UnexpectedToken,
                         (
                             rest_loc,
                             "A vector pattern can contain at most one rest pattern"
                         )
-                    )));
+                    ));
+                    recover_vector_rest(context);
+                    if at_arm_boundary(context) {
+                        break;
+                    }
+                    if match_token(context.tokens, Tok::RBracket)? {
+                        break;
+                    }
+                    consume_token(context.tokens, Tok::Comma)?;
+                    continue;
                 }
                 let rest_pattern = if matches!(context.tokens.peek(), Tok::RBracket | Tok::Comma) {
                     VectorRest::Ignore(rest_loc)
                 } else {
                     let redundant_wildcard =
                         context.tokens.at(Tok::Identifier) && context.tokens.content() == "_";
-                    let pattern = parse_match_pattern(context)?;
+                    let pattern = match parse_match_pattern(context) {
+                        Ok(pattern) => pattern,
+                        Err(diag) => {
+                            context.add_diag(*diag);
+                            recover_vector_rest(context);
+                            rest = Some(VectorRest::Ignore(rest_loc));
+                            if at_arm_boundary(context) {
+                                break;
+                            }
+                            if match_token(context.tokens, Tok::RBracket)? {
+                                break;
+                            }
+                            consume_token(context.tokens, Tok::Comma)?;
+                            continue;
+                        }
+                    };
                     let MP::Name(mut_, name @ sp!(_, NameAccessChain_::Single(_))) = pattern.value
                     else {
-                        return Err(Box::new(diag!(
+                        context.add_diag(diag!(
                             Syntax::UnexpectedToken,
                             (
                                 pattern.loc,
                                 "A vector rest pattern must be a binding or wildcard"
                             )
-                        )));
+                        ));
+                        recover_vector_rest(context);
+                        rest = Some(VectorRest::Ignore(rest_loc));
+                        if at_arm_boundary(context) {
+                            break;
+                        }
+                        if match_token(context.tokens, Tok::RBracket)? {
+                            break;
+                        }
+                        consume_token(context.tokens, Tok::Comma)?;
+                        continue;
                     };
                     if redundant_wildcard {
                         context.add_diag(diag!(
@@ -2366,6 +2420,9 @@ fn parse_match_pattern(context: &mut Context) -> Result<MatchPattern, Box<Diagno
                 }
             }
 
+            if at_arm_boundary(context) {
+                break;
+            }
             if match_token(context.tokens, Tok::RBracket)? {
                 break;
             }

@@ -12,6 +12,14 @@ error[EC01002]: unexpected token
 8 │         [] => 0,
   │         ^ Unexpected '['. Expected a call argument expression
 
+warning[WC09002]: unused variable
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:15:22
+   │
+15 │         vector[x, ...left, ...right] => x,
+   │                      ^^^^ Unused local variable 'left'. Consider removing or prefixing with an underscore: '_left'
+   │
+   = This warning can be suppressed with '#[allow(unused_variable)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
 error[EC01002]: unexpected token
    ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:15:28
    │
@@ -23,23 +31,6 @@ error[EC01002]: unexpected token
    │
 22 │         vector[x, ...1, y] => x + y,
    │                      ^ A vector rest pattern must be a binding or wildcard
-
-warning[WC09002]: unused variable
-   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:22:25
-   │
-22 │         vector[x, ...1, y] => x + y,
-   │                         ^ Unused local variable 'y'. Consider removing or prefixing with an underscore: '_y'
-   │
-   = This warning can be suppressed with '#[allow(unused_variable)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
-
-error[EC01002]: unexpected token
-   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:22:26
-   │
-22 │         vector[x, ...1, y] => x + y,
-   │                          ^
-   │                          │
-   │                          Unexpected ']'
-   │                          Expected '=>'
 
 error[EC01002]: unexpected token
    ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:29:22
@@ -61,3 +52,15 @@ error[EC03007]: too many type arguments
    │         │
    │         Invalid 'vector' pattern instantiation
    │         Expected 1 type argument(s) but got 2
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:50:22
+   │
+50 │         vector[x, ...1 => x,
+   │                      ^ A vector rest pattern must be a binding or wildcard
+
+error[EC01002]: unexpected token
+   ┌─ tests/development/parser/vector_patterns_invalid_syntax.move:57:19
+   │
+57 │         vector[...1 | vector[] => 0,
+   │                   ^^^^^^^^^^^^ A vector rest pattern must be a binding or wildcard

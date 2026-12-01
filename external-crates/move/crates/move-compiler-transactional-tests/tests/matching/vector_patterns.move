@@ -196,6 +196,68 @@ module 0x42::vector_patterns {
         }
     }
 
+    fun overlap_precedence(v: vector<u64>): u64 {
+        match (v) {
+            vector[x] => 10 + x,
+            vector[..., y] => 20 + y,
+            vector[x, ...] => 30 + x,
+            vector[] => 0,
+        }
+    }
+
+    fun overlap_spread_before_exact(v: vector<u64>): u64 {
+        match (v) {
+            vector[x, ...] => 10 + x,
+            vector[x] => 20 + x,
+            vector[] => 0,
+        }
+    }
+
+    fun overlap_middle_before_exact(v: vector<u64>): u64 {
+        match (v) {
+            vector[_, ..., _] => 10,
+            vector[_, _] => 20,
+            _ => 30,
+        }
+    }
+
+    fun trailing_commas(v: vector<u64>): u64 {
+        match (v) {
+            vector[x,] => x,
+            vector[x, ..., y,] => x + y,
+            vector[...,] => 100,
+        }
+    }
+
+    fun threshold_exhaustive(v: vector<u64>): u64 {
+        match (v) {
+            vector[] => 0,
+            vector[_] => 1,
+            vector[0, _] => 20,
+            vector[_, 9] => 29,
+            vector[_, _] => 2,
+            vector[0, 1, ...] => 310,
+            vector[..., 8, 9] => 389,
+            vector[_, _, ...] => 3,
+        }
+    }
+
+    fun borrowed_unused_nested(v: &vector<Entry<u64>>): u64 {
+        match (v) {
+            vector[Entry::Some(_), ...] => 1,
+            vector[Entry::None, ...] => 2,
+            vector[] => 0,
+        }
+    }
+
+    fun mutable_unused_nested(v: &mut vector<Entry<u64>>): u64 {
+        match (v) {
+            vector[Entry::Some(_unused), ...] => 1,
+            vector[Entry::None, ...] => 2,
+            vector[] => 0,
+        }
+    }
+
     public fun run() {
         assert!(contextual_vector_name(5) == 5);
         assert!(first(vector[]) == 100);
@@ -258,6 +320,30 @@ module 0x42::vector_patterns {
         let mut count = 0;
         assert!(evaluated_once(&mut count) == 7);
         assert!(count == 1);
+
+        assert!(overlap_precedence(vector[7]) == 17);
+        assert!(overlap_precedence(vector[5, 6]) == 26);
+        assert!(overlap_spread_before_exact(vector[7]) == 17);
+        assert!(overlap_middle_before_exact(vector[1, 2]) == 10);
+        assert!(trailing_commas(vector[7]) == 7);
+        assert!(trailing_commas(vector[1, 2]) == 3);
+        assert!(trailing_commas(vector[]) == 100);
+
+        assert!(threshold_exhaustive(vector[]) == 0);
+        assert!(threshold_exhaustive(vector[7]) == 1);
+        assert!(threshold_exhaustive(vector[0, 5]) == 20);
+        assert!(threshold_exhaustive(vector[5, 9]) == 29);
+        assert!(threshold_exhaustive(vector[5, 6]) == 2);
+        assert!(threshold_exhaustive(vector[0, 1, 2]) == 310);
+        assert!(threshold_exhaustive(vector[7, 8, 9]) == 389);
+        assert!(threshold_exhaustive(vector[4, 5, 6]) == 3);
+
+        assert!(borrowed_unused_nested(&vector[Entry::Some(1)]) == 1);
+        assert!(borrowed_unused_nested(&vector[Entry::None]) == 2);
+        assert!(borrowed_unused_nested(&vector[]) == 0);
+        assert!(mutable_unused_nested(&mut vector[Entry::Some(1)]) == 1);
+        assert!(mutable_unused_nested(&mut vector[Entry::None]) == 2);
+        assert!(mutable_unused_nested(&mut vector[]) == 0);
     }
 }
 

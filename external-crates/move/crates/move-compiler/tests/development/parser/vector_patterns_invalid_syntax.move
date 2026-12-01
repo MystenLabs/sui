@@ -44,3 +44,17 @@ fun too_many_type_arguments(v: vector<u64>): u64 {
         _ => 0,
     }
 }
+
+fun invalid_rest_before_arrow(v: vector<u64>): u64 {
+    match (v) {
+        vector[x, ...1 => x,
+        _ => 0,
+    }
+}
+
+fun invalid_rest_before_or(v: vector<u64>): u64 {
+    match (v) {
+        vector[...1 | vector[] => 0,
+        _ => 1,
+    }
+}

@@ -105,3 +105,20 @@ fun discard_resource_element(v: vector<Resource>) {
         vector[] => (),
     }
 }
+
+fun implicit_at_copy_resource(v: vector<Resource>): u64 {
+    match (v) {
+        all @ vector[Resource { value }] => {
+            all.destroy_empty();
+            value
+        },
+        vector[] => 0,
+    }
+}
+
+fun explicit_type_mismatch(v: vector<u64>): u64 {
+    match (v) {
+        vector<u8>[x, ...] => (x as u64),
+        vector[...] => 0,
+    }
+}

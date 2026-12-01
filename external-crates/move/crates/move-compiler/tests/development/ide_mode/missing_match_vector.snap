@@ -1,0 +1,33 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+assertion_line: 284
+info:
+  flavor: core
+  edition: development
+  lint: false
+---
+warning[WC10007]: issue with attribute value
+  ┌─ tests/development/ide_mode/missing_match_vector.move:1:9
+  │
+1 │ #[allow(ide_path_autocomplete,ide_dot_autocomplete)]
+  │         ^^^^^^^^^^^^^^^^^^^^^ Unknown diagnostic filter 'ide_path_autocomplete'
+
+warning[WC10007]: issue with attribute value
+  ┌─ tests/development/ide_mode/missing_match_vector.move:1:31
+  │
+1 │ #[allow(ide_path_autocomplete,ide_dot_autocomplete)]
+  │                               ^^^^^^^^^^^^^^^^^^^^ Unknown diagnostic filter 'ide_dot_autocomplete'
+
+error[EC04036]: non-exhaustive pattern
+  ┌─ tests/development/ide_mode/missing_match_vector.move:4:16
+  │
+4 │         match (v) {
+  │                ^ Pattern 'vector[_0]' not covered
+  │
+  = When '_0' is not 0
+
+error[EC04036]: non-exhaustive pattern
+   ┌─ tests/development/ide_mode/missing_match_vector.move:11:16
+   │
+11 │         match (v) {
+   │                ^ Pattern 'vector[_, ..._]' not covered

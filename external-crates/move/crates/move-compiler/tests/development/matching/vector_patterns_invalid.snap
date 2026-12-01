@@ -140,3 +140,37 @@ error[EC05001]: ability constraint not satisfied
 103 │     match (v) {
 104 │         vector[_, ...rest] => { rest.destroy_empty(); },
     │                ^ Cannot ignore values without the 'drop' ability. '_' patterns discard their values
+
+error[EC04036]: non-exhaustive pattern
+    ┌─ tests/development/matching/vector_patterns_invalid.move:110:12
+    │
+110 │     match (v) {
+    │            ^ Pattern 'vector[_, ..._]' not covered
+
+warning[WC04040]: implicit copy in an '@' pattern
+    ┌─ tests/development/matching/vector_patterns_invalid.move:111:9
+    │
+111 │         all @ vector[Resource { value }] => {
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ This '@' pattern copies the complete vector
+
+error[EC05001]: ability constraint not satisfied
+    ┌─ tests/development/matching/vector_patterns_invalid.move:111:9
+    │
+111 │         all @ vector[Resource { value }] => {
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │         │     │      │
+    │         │     │      The type 'vector<0x42::vector_patterns_invalid::Resource>' can have the ability 'copy' but the type argument '0x42::vector_patterns_invalid::Resource' does not have the required ability 'copy'
+    │         │     The type 'vector<0x42::vector_patterns_invalid::Resource>' does not have the ability 'copy'
+    │         `@` patterns will copy non-reference values during unpacking if necessary
+
+error[EC04007]: incompatible types
+    ┌─ tests/development/matching/vector_patterns_invalid.move:121:9
+    │
+119 │ fun explicit_type_mismatch(v: vector<u64>): u64 {
+    │                                      --- Expected: 'u64'
+120 │     match (v) {
+121 │         vector<u8>[x, ...] => (x as u64),
+    │         ^^^^^^^^^^^^^^^^^^
+    │         │      │
+    │         │      Given: 'u8'
+    │         Invalid pattern

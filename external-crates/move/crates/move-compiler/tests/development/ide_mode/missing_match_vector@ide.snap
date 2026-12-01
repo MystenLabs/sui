@@ -1,0 +1,41 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+assertion_line: 284
+info:
+  flavor: core
+  edition: development
+  lint: false
+---
+error[EC04036]: non-exhaustive pattern
+  ┌─ tests/development/ide_mode/missing_match_vector.move:4:16
+  │
+4 │         match (v) {
+  │                ^ Pattern 'vector[_0]' not covered
+  │
+  = When '_0' is not 0
+
+note[NC15004]: IDE missing match arms
+  ┌─ tests/development/ide_mode/missing_match_vector.move:4:19
+  │  
+4 │           match (v) {
+  │ ╭───────────────────^
+5 │ │             vector[] => 0,
+6 │ │             vector[0, ...] => 1,
+7 │ │         }
+  │ ╰─────────^ Missing arms: '_'
+
+error[EC04036]: non-exhaustive pattern
+   ┌─ tests/development/ide_mode/missing_match_vector.move:11:16
+   │
+11 │         match (v) {
+   │                ^ Pattern 'vector[_, ..._]' not covered
+
+note[NC15004]: IDE missing match arms
+   ┌─ tests/development/ide_mode/missing_match_vector.move:11:19
+   │  
+11 │           match (v) {
+   │ ╭───────────────────^
+12 │ │             vector[] => 0,
+13 │ │             vector[_] => 1,
+14 │ │         }
+   │ ╰─────────^ Missing arms: '_'
