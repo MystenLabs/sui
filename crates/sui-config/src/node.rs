@@ -198,9 +198,9 @@ pub struct NodeConfig {
     pub enable_soft_bundle: bool,
 
     /// Whether the simulate API restricts returned transactions to this node's preferred
-    /// proposers (`TransactionExpiration::Validity`). Disabled by default: with it off, simulate
-    /// falls back to `ValidDuring`, or no expiration for coin-paid transactions.
-    #[serde(default)]
+    /// proposers (`TransactionExpiration::Validity`). Enabled by default. When it is false,
+    /// simulate falls back to `ValidDuring`, or no expiration for coin-paid transactions.
+    #[serde(default = "bool_true")]
     pub enable_simulate_allowed_proposers: bool,
 
     /// Lets an operator disable staggered submission on this node. The
