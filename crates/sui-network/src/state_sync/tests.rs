@@ -573,7 +573,7 @@ async fn sync_with_checkpoints_being_inserted() {
 
 fn watermark_test_config(hedge_delay_ms: Option<u64>) -> StateSyncConfig {
     StateSyncConfig {
-        checkpoint_content_hedge_delay_ms: hedge_delay_ms.and_then(std::num::NonZeroU64::new),
+        checkpoint_content_hedge_delay_ms: hedge_delay_ms,
         ..StateSyncConfig::randomized_for_testing()
     }
 }
