@@ -6,6 +6,7 @@ use std::convert::TryFrom;
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 
+use itertools::Either;
 use move_binary_format::CompiledModule;
 use move_bytecode_utils::layout::TypeLayoutBuilder;
 use move_bytecode_utils::module_cache::GetModule;
@@ -997,13 +998,15 @@ impl Owner {
     }
 
     /// The addresses that own the object: a parent object's ID, or every member of a party.
-    pub fn owner_addresses(&self) -> Vec<SuiAddress> {
+    pub fn owner_addresses(&self) -> impl Iterator<Item = SuiAddress> + '_ {
         match self {
             Self::AddressOwner(address)
             | Self::ObjectOwner(address)
-            | Self::ConsensusAddressOwner { owner: address, .. } => vec![*address],
-            Self::Party { permissions, .. } => permissions.members().copied().collect(),
-            Self::Shared { .. } | Self::Immutable => vec![],
+            | Self::ConsensusAddressOwner { owner: address, .. } => {
+                Either::Left(Some(*address).into_iter())
+            }
+            Self::Party { permissions, .. } => Either::Right(permissions.members().copied()),
+            Self::Shared { .. } | Self::Immutable => Either::Left(None.into_iter()),
         }
     }
 
