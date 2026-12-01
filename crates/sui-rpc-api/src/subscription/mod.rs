@@ -65,6 +65,9 @@ const INDEX_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// index. A healthy index catches up in milliseconds; the bound just keeps
 /// a stalled indexer from wedging the subscription stream forever.
 const INDEX_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum interval between executed-transaction stream gap warnings; gaps in
+/// between are counted and reported with the next warning.
+const EXECUTED_GAP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Reads the highest checkpoint the index has committed (the embedded
 /// rpc-store's live-cohort watermark), or `None` if it has indexed nothing
@@ -662,8 +665,9 @@ enum ShardMsg {
     },
     /// Drop every subscriber on this shard with the supplied bounded reason.
     Clear(SubscriptionTerminationReason),
-    /// Drop only per-transaction subscribers on this shard, leaving checkpoint
-    /// subscribers untouched.
+    /// Drop per-transaction subscribers on this shard that have emitted a
+    /// frame, and reset unstarted ones to await the next completed checkpoint,
+    /// leaving checkpoint subscribers untouched.
     ClearExecuted(SubscriptionTerminationReason),
 }
 
@@ -735,7 +739,7 @@ impl SubscriptionShard {
                 self.executed_matcher.clear(reason);
             }
             ShardMsg::ClearExecuted(reason) => {
-                self.executed_matcher.clear(reason);
+                self.executed_matcher.clear_started(reason);
             }
         }
     }
@@ -824,6 +828,11 @@ pub struct SubscriptionService {
     emitted_tx_count_by_checkpoint: BTreeMap<u64, usize>,
     /// Consecutive executed transactions handled without polling admission.
     consecutive_executed_txs: usize,
+    /// When the last executed-transaction stream gap warning was logged.
+    last_executed_gap_log: Option<Instant>,
+    /// Executed-transaction stream gap warnings suppressed since the last one
+    /// logged.
+    suppressed_executed_gap_logs: u64,
     metrics: SubscriptionMetrics,
 }
 impl SubscriptionService {
@@ -994,6 +1003,8 @@ impl SubscriptionService {
                 pending_completed_checkpoints: VecDeque::new(),
                 emitted_tx_count_by_checkpoint: BTreeMap::new(),
                 consecutive_executed_txs: 0,
+                last_executed_gap_log: None,
+                suppressed_executed_gap_logs: 0,
                 metrics,
             }
             .start(),
@@ -1009,6 +1020,23 @@ impl SubscriptionService {
 
     fn is_per_tx_mode(&self) -> bool {
         matches!(self.checkpoint_mailbox, CheckpointMailbox::LocallyBuilt(_))
+    }
+
+    /// Rate-limits executed-transaction stream gap warnings to one per
+    /// [`EXECUTED_GAP_LOG_INTERVAL`]. Returns the number of warnings
+    /// suppressed since the last one logged when a warning should be logged
+    /// now, or `None` (counting this one as suppressed) otherwise.
+    fn take_executed_gap_log_suppressed(&mut self) -> Option<u64> {
+        if self
+            .last_executed_gap_log
+            .is_none_or(|logged| logged.elapsed() >= EXECUTED_GAP_LOG_INTERVAL)
+        {
+            self.last_executed_gap_log = Some(Instant::now());
+            Some(std::mem::take(&mut self.suppressed_executed_gap_logs))
+        } else {
+            self.suppressed_executed_gap_logs += 1;
+            None
+        }
     }
 
     async fn start(mut self) {
@@ -1173,13 +1201,16 @@ impl SubscriptionService {
 
     async fn handle_executed_transaction(&mut self, tx: Arc<LocallyExecutedTransaction>) {
         if tx.sequence_number != self.next_executed_tx_seq {
-            warn!(
-                expected = self.next_executed_tx_seq,
-                received = tx.sequence_number,
-                checkpoint = tx.checkpoint,
-                "locally executed transaction stream broke sequence; \
-                 dropping transaction and event subscriptions"
-            );
+            if let Some(suppressed) = self.take_executed_gap_log_suppressed() {
+                warn!(
+                    expected = self.next_executed_tx_seq,
+                    received = tx.sequence_number,
+                    checkpoint = tx.checkpoint,
+                    suppressed,
+                    "locally executed transaction stream broke sequence; \
+                     dropping started transaction and event subscriptions"
+                );
+            }
             self.clear_tx_and_event_subscribers(SubscriptionTerminationReason::SourceGap)
                 .await;
             self.pending_completed_checkpoints.clear();
@@ -1236,15 +1267,18 @@ impl SubscriptionService {
                 if !tail_dropped {
                     break;
                 }
-                warn!(
-                    expected = self.next_executed_tx_seq,
-                    drained,
-                    barrier,
-                    checkpoint = tip.checkpoint,
-                    "locally executed transaction stream dropped tail slots \
-                     before checkpoint completion; dropping transaction and \
-                     event subscriptions"
-                );
+                if let Some(suppressed) = self.take_executed_gap_log_suppressed() {
+                    warn!(
+                        expected = self.next_executed_tx_seq,
+                        drained,
+                        barrier,
+                        checkpoint = tip.checkpoint,
+                        suppressed,
+                        "locally executed transaction stream dropped tail slots \
+                         before checkpoint completion; dropping started \
+                         transaction and event subscriptions"
+                    );
+                }
                 self.clear_tx_and_event_subscribers(SubscriptionTerminationReason::SourceGap)
                     .await;
                 self.next_executed_tx_seq = drained;
@@ -1454,8 +1488,10 @@ impl SubscriptionService {
         }
     }
 
-    /// Drop only transaction and event subscribers, keeping checkpoint
-    /// subscribers running across an executed-transaction stream gap.
+    /// Drop transaction and event subscribers that have emitted a frame, and
+    /// reset unstarted ones to await the next completed checkpoint after the
+    /// gap, keeping checkpoint subscribers running across an
+    /// executed-transaction stream gap.
     async fn clear_tx_and_event_subscribers(&mut self, reason: SubscriptionTerminationReason) {
         for (idx, shard) in self.shards.iter().enumerate() {
             if self.shard_executed_counts[idx].load(Ordering::Relaxed) == 0 {
@@ -1761,6 +1797,8 @@ mod tests {
             pending_completed_checkpoints: VecDeque::new(),
             emitted_tx_count_by_checkpoint: BTreeMap::new(),
             consecutive_executed_txs: 0,
+            last_executed_gap_log: None,
+            suppressed_executed_gap_logs: 0,
             metrics,
         };
         (service, checkpoint_sender, request_sender, shards)
@@ -1838,6 +1876,13 @@ mod tests {
     fn unfiltered() -> SubscriptionSpec {
         SubscriptionSpec {
             kind: SubscriptionKind::Checkpoints,
+            query: None,
+        }
+    }
+
+    fn all_transactions() -> SubscriptionSpec {
+        SubscriptionSpec {
+            kind: SubscriptionKind::Transactions,
             query: None,
         }
     }
@@ -3307,6 +3352,8 @@ mod tests {
             pending_completed_checkpoints: VecDeque::new(),
             emitted_tx_count_by_checkpoint: BTreeMap::new(),
             consecutive_executed_txs: 0,
+            last_executed_gap_log: None,
+            suppressed_executed_gap_logs: 0,
             metrics,
         };
         (service, vec![shard])
@@ -3729,6 +3776,239 @@ mod tests {
                 tx_hi: 53
             }
         ));
+    }
+
+    /// A subscriber that registers while `completed_tx_tip` is unknown after a
+    /// gap has not emitted any frame, so a second gap before any checkpoint
+    /// completes keeps it alive and it starts cleanly after the gap.
+    #[tokio::test]
+    async fn validator_executed_tx_gap_preserves_unstarted_reconnecting_subscribers() {
+        let (mut service, mut shards) = validator_test_service(25);
+
+        // Sub A starts eagerly at checkpoint 5 and receives seq 0.
+        let mut sub_a = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::WatermarkTick { checkpoint: 5, .. }
+        ));
+        service
+            .handle_executed_transaction(executed_tx(0, 6, 1, vec![]))
+            .await;
+
+        // Gap #1 (seq 1 missing) drops started Sub A.
+        service
+            .handle_executed_transaction(executed_tx(2, 6, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 0
+        ));
+        assert!(sub_a.recv().await.is_none());
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+        assert_eq!(service.completed_tx_tip, None);
+
+        // Sub B reconnects before any checkpoint completes: no entry, no frame.
+        let mut sub_b = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+
+        // Gap #2 (seq 3 missing) keeps unstarted Sub B, which skips seq 4.
+        service
+            .handle_executed_transaction(executed_tx(4, 6, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+
+        // Checkpoint 6 completes: Sub B establishes entry at checkpoint 7 and
+        // receives its clean start frame.
+        service
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
+        service
+            .handle_checkpoint(locally_built_checkpoint_with_barrier(6, 55, 5, 5))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::WatermarkTick { checkpoint: 6, .. }
+        ));
+
+        service
+            .handle_executed_transaction(executed_tx(5, 7, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.checkpoint == 7 && transaction.sequence_number == 5
+        ));
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+    }
+
+    /// A subscriber admitted mid-checkpoint with an entry but no frame yet
+    /// survives a gap: its entry resets and it starts cleanly once the next
+    /// checkpoint completes.
+    #[tokio::test]
+    async fn validator_executed_tx_gap_preserves_unstarted_mid_checkpoint_subscriber() {
+        let (mut service, mut shards) = validator_test_service(25);
+
+        // Sub A enters at checkpoint 6 and receives seq 0.
+        let mut sub_a = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        let _ = sub_a.try_recv().unwrap();
+        service
+            .handle_executed_transaction(executed_tx(0, 6, 1, vec![]))
+            .await;
+
+        // Sub B joins mid-checkpoint 6, entering at checkpoint 7 with no frame.
+        service
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
+        let mut sub_b = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+
+        // Checkpoint 7 also starts executing (advancing next_untouched to 8),
+        // and its slot 1 is lost in the gap before seq 2 (cp 6) arrives.
+        // Started Sub A is dropped; unstarted Sub B survives with its entry
+        // reset so it re-anchors past damaged checkpoint 7 instead of keeping
+        // its pre-gap min_checkpoint = 7.
+        service
+            .next_untouched_checkpoint
+            .fetch_max(8, Ordering::SeqCst);
+        service
+            .handle_executed_transaction(executed_tx(2, 6, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 0
+        ));
+        assert!(sub_a.recv().await.is_none());
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+        assert!(sub_b.try_recv().is_err());
+
+        // Checkpoint 6 completes: Sub B re-anchors at next_untouched (8), so
+        // it waits past damaged checkpoint 7 without receiving a start tick or
+        // checkpoint 7's surviving tx.
+        service
+            .handle_checkpoint(locally_built_checkpoint_with_barrier(6, 53, 3, 3))
+            .await;
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+
+        service
+            .handle_executed_transaction(executed_tx(3, 7, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+
+        // Incomplete checkpoint 7 completes (1 of 2 emitted): Sub B survives
+        // and receives its clean start frame at checkpoint 7, then receives
+        // checkpoint 8.
+        service
+            .handle_checkpoint(locally_built_checkpoint_with_barrier(7, 55, 2, 4))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::WatermarkTick { checkpoint: 7, .. }
+        ));
+
+        service
+            .handle_executed_transaction(executed_tx(4, 8, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.checkpoint == 8 && transaction.sequence_number == 4
+        ));
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            1
+        );
+    }
+
+    /// A subscriber still awaiting its start frame that already received an
+    /// item frame from a future checkpoint has observed the stream, so a gap
+    /// drops it.
+    #[tokio::test]
+    async fn validator_executed_tx_gap_drops_subscriber_with_future_item_before_start() {
+        let (mut service, mut shards) = validator_test_service(25);
+
+        let mut sub_a = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        let _ = sub_a.try_recv().unwrap();
+
+        // Sub B enters at checkpoint 7 and still needs its start frame.
+        service
+            .next_untouched_checkpoint
+            .fetch_max(7, Ordering::SeqCst);
+        let mut sub_b = register(&mut service, all_transactions()).await.unwrap();
+        shards[0].drain();
+        assert!(sub_b.try_recv().is_err());
+
+        // Seq 0 in checkpoint 7 reaches Sub B ahead of its start frame.
+        service
+            .handle_executed_transaction(executed_tx(0, 7, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_b.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction {
+                transaction,
+                watermark_tip: None,
+                ..
+            } if transaction.sequence_number == 0
+        ));
+
+        // Gap (seq 1 missing) drops both subscribers before seq 2 is delivered.
+        service
+            .handle_executed_transaction(executed_tx(2, 7, 1, vec![]))
+            .await;
+        shards[0].drain();
+        assert!(matches!(
+            sub_a.try_recv().unwrap(),
+            SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                if transaction.sequence_number == 0
+        ));
+        assert!(sub_a.recv().await.is_none());
+        assert!(sub_b.recv().await.is_none());
+        assert_eq!(
+            terminations(&service.metrics, "transaction", "source_gap"),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn executed_gap_log_throttle_suppresses_within_interval() {
+        let (mut service, _shards) = validator_test_service(25);
+
+        assert_eq!(service.take_executed_gap_log_suppressed(), Some(0));
+        assert_eq!(service.take_executed_gap_log_suppressed(), None);
+        assert_eq!(service.take_executed_gap_log_suppressed(), None);
+
+        service.last_executed_gap_log = Some(Instant::now() - EXECUTED_GAP_LOG_INTERVAL);
+        assert_eq!(service.take_executed_gap_log_suppressed(), Some(2));
+        assert_eq!(service.take_executed_gap_log_suppressed(), None);
     }
 
     /// A checkpoint whose barrier clears with fewer emitted transactions than

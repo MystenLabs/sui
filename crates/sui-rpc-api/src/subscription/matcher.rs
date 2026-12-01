@@ -750,6 +750,35 @@ impl ExecutedSubscriptionMatcher {
         }
     }
 
+    /// Terminate every subscriber that has emitted a frame with `reason`, and
+    /// reset the entry of subscribers that have not emitted any frame yet so
+    /// they wait for the next completed checkpoint to establish a fresh entry.
+    ///
+    /// A subscriber with no start frame, watermark tick, or item frame has not
+    /// observed any position in the stream, so its first frame can safely
+    /// come after the gap. A started subscriber terminates immediately so it
+    /// never observes a transaction past the gap.
+    pub(crate) fn clear_started(&mut self, reason: SubscriptionTerminationReason) {
+        if self.subs.is_empty() {
+            return;
+        }
+
+        let mut departed = Vec::new();
+        for (&id, sub) in &mut self.subs {
+            if sub.sender.is_closed() {
+                departed.push((id, SubscriptionTerminationReason::ClientClosed));
+            } else if sub.needs_start_frame && sub.highest_item_checkpoint.is_none() {
+                sub.entry = None;
+            } else {
+                departed.push((id, reason));
+            }
+        }
+
+        for (id, reason) in departed {
+            self.remove(id, reason);
+        }
+    }
+
     /// Match one locally executed transaction against transaction and event
     /// subscriptions whose entry checkpoint has been reached. Visits only
     /// matched and unfiltered subscribers; disconnected quiet filtered

@@ -230,6 +230,11 @@ pub struct LocallyExecutedTransactionPublisher {
 struct CommitQueue {
     head_seq: u64,
     slots: VecDeque<CommitSlotState>,
+    /// Set when `try_send` hits a full channel. While set, ready slots are
+    /// dropped without entering the channel until at least half of its
+    /// capacity is free, so an overload produces one contiguous sequence gap
+    /// rather than many interleaved holes.
+    dropping: bool,
 }
 
 enum CommitSlotState {
@@ -255,6 +260,7 @@ impl LocallyExecutedTransactionPublisher {
             state: Mutex::new(CommitQueue {
                 head_seq: 0,
                 slots: VecDeque::new(),
+                dropping: false,
             }),
             sender,
             active_subscribers,
@@ -303,6 +309,7 @@ impl LocallyExecutedTransactionPublisher {
     }
 
     fn complete_slot(&self, sequence_number: u64, state: CommitSlotState) {
+        let resume_free_capacity = (self.sender.max_capacity() / 2).max(1);
         let mut dropped_full = 0u64;
         let mut first_dropped = None;
         {
@@ -318,9 +325,22 @@ impl LocallyExecutedTransactionPublisher {
                 queue.head_seq += 1;
                 advanced = true;
                 if let CommitSlotState::Ready(tx) = slot {
+                    if queue.dropping {
+                        if self.sender.is_closed() {
+                            queue.dropping = false;
+                            continue;
+                        }
+                        if self.sender.capacity() < resume_free_capacity {
+                            first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
+                            dropped_full += 1;
+                            continue;
+                        }
+                        queue.dropping = false;
+                    }
                     match self.sender.try_send(tx) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(tx)) => {
+                            queue.dropping = true;
                             first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
                             dropped_full += 1;
                         }
@@ -505,6 +525,75 @@ mod tests {
         let next = fixture.receiver.try_recv().unwrap();
         assert_eq!(next.sequence_number, 2);
         assert_eq!(fixture.drained_seq.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn full_channel_drops_contiguously_until_low_water_mark() {
+        // Capacity 4 resumes sending once at least 2 slots are free.
+        let mut fixture = test_publisher(4, 1);
+
+        for idx in 0..4 {
+            let (tx, objs) = dummy_executed_tx(idx);
+            fixture.publisher.reserve().publish(1, tx, objs);
+        }
+        // Seq 4 hits a full channel and starts a contiguous drop run.
+        let (tx4, objs4) = dummy_executed_tx(4);
+        fixture.publisher.reserve().publish(1, tx4, objs4);
+        assert_eq!(
+            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
+            1
+        );
+
+        // One free slot is below the low-water mark, so seq 5 is dropped even
+        // though `try_send` would have succeeded.
+        assert_eq!(fixture.receiver.try_recv().unwrap().sequence_number, 0);
+        let (tx5, objs5) = dummy_executed_tx(5);
+        fixture.publisher.reserve().publish(1, tx5, objs5);
+        assert_eq!(
+            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
+            2
+        );
+
+        // Two free slots reach the low-water mark, so seq 6 is sent.
+        assert_eq!(fixture.receiver.try_recv().unwrap().sequence_number, 1);
+        let (tx6, objs6) = dummy_executed_tx(6);
+        fixture.publisher.reserve().publish(1, tx6, objs6);
+        assert!(!fixture.publisher.state.lock().dropping);
+
+        let seqs: Vec<u64> = std::iter::from_fn(|| fixture.receiver.try_recv().ok())
+            .map(|tx| tx.sequence_number)
+            .collect();
+        assert_eq!(seqs, vec![2, 3, 6]);
+        assert_eq!(fixture.drained_seq.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn closed_channel_clears_dropping_state_without_counting_full_drops() {
+        let fixture = test_publisher(4, 1);
+
+        for idx in 0..5 {
+            let (tx, objs) = dummy_executed_tx(idx);
+            fixture.publisher.reserve().publish(1, tx, objs);
+        }
+        assert_eq!(
+            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
+            1
+        );
+        assert!(fixture.publisher.state.lock().dropping);
+
+        let TestPublisher {
+            publisher,
+            receiver,
+            drained_seq,
+            ..
+        } = fixture;
+        drop(receiver);
+        let (tx5, objs5) = dummy_executed_tx(5);
+        publisher.reserve().publish(1, tx5, objs5);
+
+        assert!(!publisher.state.lock().dropping);
+        assert_eq!(publisher.dropped_full_count.load(Ordering::Relaxed), 1);
+        assert_eq!(drained_seq.load(Ordering::Acquire), 6);
     }
 
     #[test]
