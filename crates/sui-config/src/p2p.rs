@@ -144,9 +144,10 @@ pub struct StateSyncConfig {
 
     /// Set how far past the highest synced checkpoint contents downloads may start. Downloads
     /// that finished but wait to be released in order count against this limit. The number of
-    /// running downloads adapts to timeouts, starting at 16, and never exceeds this value. The
-    /// retry of the next checkpoint to release starts without checking the adaptive limit, so it
-    /// can exceed that limit by one.
+    /// running downloads adapts to timeouts, starting at 16, and never exceeds this value. When
+    /// the adaptive limit drops, running downloads finish their requests in flight and give up
+    /// their slots only before their next request, so the running count can stay above the new
+    /// limit until then. The next checkpoint to release never waits for the adaptive limit.
     ///
     /// If unspecified, this will default to `400`.
     #[serde(skip_serializing_if = "Option::is_none")]
