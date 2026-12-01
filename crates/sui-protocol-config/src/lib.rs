@@ -457,7 +457,8 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
-// Version 147:
+// Version 147: Exclude signatures from the gasless transaction size limit, and limit their size
+//              separately.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -2501,9 +2502,14 @@ pub struct ProtocolConfig {
     #[skip_accessor]
     include_special_package_amendments: Option<Arc<Amendments>>,
 
-    /// Maximum serialized size in bytes of a gasless transaction (SenderSignedData).
-    /// Bounds the persistent storage impact of each admitted gasless transaction.
+    /// Maximum serialized size in bytes of a gasless transaction. Applies to TransactionData if
+    /// `gasless_max_signatures_size_bytes` is set, and to SenderSignedData otherwise.
+    /// Together, the two limits bound the persistent storage impact of each admitted gasless
+    /// transaction.
     gasless_max_tx_size_bytes: Option<u64>,
+
+    /// Maximum total serialized size in bytes of the signatures of a gasless transaction.
+    gasless_max_signatures_size_bytes: Option<u64>,
 
     /// The multiplier for each live reference charging per-command. Only used when
     /// `allow_references_in_ptbs` is enabled.
@@ -3422,6 +3428,7 @@ impl ProtocolConfig {
             gasless_max_tps: None,
             include_special_package_amendments: None,
             gasless_max_tx_size_bytes: None,
+            gasless_max_signatures_size_bytes: None,
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
         };
@@ -5228,7 +5235,9 @@ impl ProtocolConfig {
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
                 }
-                147 => {}
+                147 => {
+                    cfg.gasless_max_signatures_size_bytes = Some(16 * 1024);
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
