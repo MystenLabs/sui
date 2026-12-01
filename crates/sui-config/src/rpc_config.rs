@@ -268,6 +268,12 @@ impl RpcConfig {
                 "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
             );
         }
+        // With 0, History would count as catching up whenever its indexes commit a checkpoint
+        // after the live ones, and refuse between every pair of commits.
+        anyhow::ensure!(
+            self.monotonic_read_max_lag_checkpoints() >= 1,
+            "rpc.monotonic-read-max-lag-checkpoints must be at least 1"
+        );
         self.ledger_history().validate()
     }
 
@@ -489,6 +495,22 @@ mod validator_rpc_tests {
         assert!(config(Some(true), Some(address), None).validate().is_ok());
         assert!(config(Some(true), None, Some(tls)).validate().is_ok());
         assert!(config(None, Some(address), None).validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod monotonic_read_tests {
+    use super::*;
+
+    #[test]
+    fn max_lag_must_be_at_least_one() {
+        let config = |max_lag| RpcConfig {
+            monotonic_read_max_lag_checkpoints: max_lag,
+            ..Default::default()
+        };
+        assert!(config(Some(0)).validate().is_err());
+        assert!(config(Some(1)).validate().is_ok());
+        assert!(config(None).validate().is_ok());
     }
 }
 
