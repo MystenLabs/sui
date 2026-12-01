@@ -22,8 +22,7 @@ mod methods;
 
 pub(crate) use heights::spawn_fullnode_heights_task;
 pub use heights::{
-    GroupHeight, GroupHeights, HeightChanges, HeightPublisher, PublishedHeights,
-    published_heights,
+    GroupHeight, GroupHeights, HeightChanges, HeightPublisher, PublishedHeights, published_heights,
 };
 pub use layer::{MonotonicReadLayer, MonotonicReadMetrics};
 pub use methods::{MethodEntry, MethodGroup, method_entry};

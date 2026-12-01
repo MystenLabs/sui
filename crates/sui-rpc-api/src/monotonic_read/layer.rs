@@ -225,13 +225,7 @@ impl Admission {
             .expect("a group that is not ready has a refusal")
     }
 
-    fn refuse_floor(
-        &self,
-        group: MethodGroup,
-        outcome: &str,
-        floor: u64,
-        height: u64,
-    ) -> RpcError {
+    fn refuse_floor(&self, group: MethodGroup, outcome: &str, floor: u64, height: u64) -> RpcError {
         self.count(group, outcome, "");
         if let Some(metrics) = &self.metrics {
             metrics
@@ -341,9 +335,9 @@ mod tests {
 
     use super::super::GroupHeights;
     use super::super::HeightPublisher;
-    use super::super::published_heights;
     use super::super::X_SUI_MIN_CHECKPOINT;
     use super::super::assert_floor_not_reached;
+    use super::super::published_heights;
     use super::*;
     use crate::reader::NotReadyCause;
 
@@ -358,6 +352,7 @@ mod tests {
             history: height,
             live: height,
             streams: height,
+            simulation: height,
             non_ledger: height,
         }
     }
@@ -412,6 +407,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn request_waits_until_the_height_reaches_its_floor() {
         let heights = heights(true, Some(4));
+        let start = tokio::time::Instant::now();
         let mut response = Box::pin(call(
             &heights,
             None,
@@ -423,15 +419,22 @@ mod tests {
             .expect_err("held while the height is below the floor");
         heights.publish(all_at(GroupHeight::Ready(5)));
         response.await.unwrap();
+        // Woken by the publish, not admitted by the check after its wait ran out.
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
     }
 
     #[tokio::test(start_paused = true)]
     async fn floor_not_reached_in_time_is_refused_as_retryable() {
         let heights = heights(true, Some(4));
         let start = tokio::time::Instant::now();
-        let status = call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, "5")])
-            .await
-            .unwrap_err();
+        let status = call(
+            &heights,
+            None,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "5")],
+        )
+        .await
+        .unwrap_err();
         assert_floor_not_reached(&status, 5, 5);
         assert_eq!(start.elapsed(), WAIT);
     }
@@ -469,9 +472,14 @@ mod tests {
     async fn height_more_than_max_lag_below_the_floor_is_refused_at_once() {
         let heights = heights(true, Some(4));
         let start = tokio::time::Instant::now();
-        let status = call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, "6")])
-            .await
-            .unwrap_err();
+        let status = call(
+            &heights,
+            None,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "6")],
+        )
+        .await
+        .unwrap_err();
         assert_floor_not_reached(&status, 6, 5);
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
@@ -480,9 +488,14 @@ mod tests {
     async fn floor_at_or_below_the_height_is_served_without_waiting() {
         let heights = heights(true, Some(4));
         for floor in ["0", "4"] {
-            call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, floor)])
-                .await
-                .unwrap();
+            call(
+                &heights,
+                None,
+                GET_CHECKPOINT,
+                &[(X_SUI_MIN_CHECKPOINT, floor)],
+            )
+            .await
+            .unwrap();
         }
     }
 
@@ -490,9 +503,14 @@ mod tests {
     async fn group_that_is_not_ready_refuses_at_once() {
         // Nothing published yet.
         let heights = heights(true, None);
-        let status = call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, "0")])
-            .await
-            .unwrap_err();
+        let status = call(
+            &heights,
+            None,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "0")],
+        )
+        .await
+        .unwrap_err();
         crate::reader::assert_refusal(
             status_to_error(status),
             tonic::Code::Unavailable,
@@ -517,9 +535,14 @@ mod tests {
             crate::ErrorReason::NotReady,
             "history_catching_up",
         );
-        call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, "10")])
-            .await
-            .unwrap();
+        call(
+            &heights,
+            None,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "10")],
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -537,9 +560,14 @@ mod tests {
             status_to_error(status),
             NotServedHereCause::NoRpcIndexes,
         );
-        call(&heights, None, GET_CHECKPOINT, &[(X_SUI_MIN_CHECKPOINT, "4")])
-            .await
-            .unwrap();
+        call(
+            &heights,
+            None,
+            GET_CHECKPOINT,
+            &[(X_SUI_MIN_CHECKPOINT, "4")],
+        )
+        .await
+        .unwrap();
         // Without the header, nothing changes.
         call(&heights, None, LIST_TRANSACTIONS, &[]).await.unwrap();
     }

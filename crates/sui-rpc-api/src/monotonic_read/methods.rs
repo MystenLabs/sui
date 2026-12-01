@@ -15,8 +15,10 @@ pub enum MethodGroup {
     Live,
     /// `SubscriptionService`: waits before the subscription is registered.
     Streams,
-    /// Calls that run against the node's live state without reading ledger history:
-    /// `SimulateTransaction` and `SignatureVerificationService`.
+    /// `SimulateTransaction`: runs against the node's live state, and its gas selection reads the
+    /// owned-object index.
+    Simulation,
+    /// `SignatureVerificationService`: reads only the node's live state.
     NonLedger,
     /// `ExecuteTransaction`, which never waits or refuses for the floor: the signed transaction and
     /// the validators decide its outcome, not this node's height.
@@ -31,6 +33,7 @@ impl MethodGroup {
             Self::History => "history",
             Self::Live => "live",
             Self::Streams => "streams",
+            Self::Simulation => "simulation",
             Self::NonLedger => "non_ledger",
             Self::Execution => "execution",
         }
@@ -59,18 +62,33 @@ use MethodGroup::*;
 /// reflection, services added with `RpcService::with_custom_service`) ignore the floor.
 const METHODS: &[(&str, MethodEntry)] = &[
     // Tip
-    ("/sui.rpc.v2.LedgerService/GetServiceInfo", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.LedgerService/GetServiceInfo",
+        entry(Tip, false),
+    ),
     ("/sui.rpc.v2.LedgerService/GetCheckpoint", entry(Tip, false)),
-    ("/sui.rpc.v2.LedgerService/GetTransaction", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.LedgerService/GetTransaction",
+        entry(Tip, false),
+    ),
     (
         "/sui.rpc.v2.LedgerService/BatchGetTransactions",
         entry(Tip, false),
     ),
     ("/sui.rpc.v2.LedgerService/GetObject", entry(Tip, false)),
-    ("/sui.rpc.v2.LedgerService/BatchGetObjects", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.LedgerService/BatchGetObjects",
+        entry(Tip, false),
+    ),
     // History
-    ("/sui.rpc.v2.LedgerService/ListCheckpoints", entry(History, true)),
-    ("/sui.rpc.v2.LedgerService/ListTransactions", entry(History, true)),
+    (
+        "/sui.rpc.v2.LedgerService/ListCheckpoints",
+        entry(History, true),
+    ),
+    (
+        "/sui.rpc.v2.LedgerService/ListTransactions",
+        entry(History, true),
+    ),
     ("/sui.rpc.v2.LedgerService/ListEvents", entry(History, true)),
     (
         "/sui.rpc.v2.LedgerService/ListObjectVersions",
@@ -81,9 +99,18 @@ const METHODS: &[(&str, MethodEntry)] = &[
         "/sui.rpc.v2.LedgerService/GetProtocolConfig",
         entry(History, false),
     ),
-    ("/sui.rpc.v2.MovePackageService/GetPackage", entry(History, false)),
-    ("/sui.rpc.v2.MovePackageService/GetDatatype", entry(History, false)),
-    ("/sui.rpc.v2.MovePackageService/GetFunction", entry(History, false)),
+    (
+        "/sui.rpc.v2.MovePackageService/GetPackage",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetDatatype",
+        entry(History, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetFunction",
+        entry(History, false),
+    ),
     (
         "/sui.rpc.v2.MovePackageService/ListPackageVersions",
         entry(History, true),
@@ -93,18 +120,30 @@ const METHODS: &[(&str, MethodEntry)] = &[
         entry(History, true),
     ),
     ("/sui.rpc.v2.NameService/LookupName", entry(History, false)),
-    ("/sui.rpc.v2.NameService/ReverseLookupName", entry(History, false)),
+    (
+        "/sui.rpc.v2.NameService/ReverseLookupName",
+        entry(History, false),
+    ),
     ("/sui.rpc.v2.StateService/GetCoinInfo", entry(History, true)),
     (
         "/sui.rpc.v2alpha.ProofService/GetCheckpointObjectProof",
         entry(History, true),
     ),
     // Live
-    ("/sui.rpc.v2.StateService/ListOwnedObjects", entry(Live, true)),
-    ("/sui.rpc.v2.StateService/ListDynamicFields", entry(Live, true)),
+    (
+        "/sui.rpc.v2.StateService/ListOwnedObjects",
+        entry(Live, true),
+    ),
+    (
+        "/sui.rpc.v2.StateService/ListDynamicFields",
+        entry(Live, true),
+    ),
     ("/sui.rpc.v2.StateService/ListObjects", entry(Live, true)),
     ("/sui.rpc.v2.StateService/GetBalance", entry(Live, true)),
-    ("/sui.rpc.v2.StateService/BatchGetBalances", entry(Live, true)),
+    (
+        "/sui.rpc.v2.StateService/BatchGetBalances",
+        entry(Live, true),
+    ),
     ("/sui.rpc.v2.StateService/ListBalances", entry(Live, true)),
     // Streams
     (
@@ -119,11 +158,12 @@ const METHODS: &[(&str, MethodEntry)] = &[
         "/sui.rpc.v2.SubscriptionService/SubscribeEvents",
         entry(Streams, false),
     ),
-    // Non-ledger
+    // Simulation
     (
         "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
-        entry(NonLedger, false),
+        entry(Simulation, false),
     ),
+    // Non-ledger
     (
         "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
         entry(NonLedger, false),
@@ -162,10 +202,7 @@ mod tests {
         .into_iter()
         .filter(|path| path.starts_with("/sui.rpc."))
         .collect();
-        let listed: HashSet<String> = METHODS
-            .iter()
-            .map(|(path, _)| (*path).to_owned())
-            .collect();
+        let listed: HashSet<String> = METHODS.iter().map(|(path, _)| (*path).to_owned()).collect();
 
         let mut missing: Vec<_> = served.difference(&listed).collect();
         missing.sort();
@@ -173,7 +210,10 @@ mod tests {
 
         let mut unknown: Vec<_> = listed.difference(&served).collect();
         unknown.sort();
-        assert!(unknown.is_empty(), "entries for unknown methods: {unknown:?}");
+        assert!(
+            unknown.is_empty(),
+            "entries for unknown methods: {unknown:?}"
+        );
 
         assert_eq!(listed.len(), METHODS.len(), "duplicate entries");
     }

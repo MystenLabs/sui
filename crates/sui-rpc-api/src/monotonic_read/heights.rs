@@ -64,6 +64,7 @@ pub struct GroupHeights {
     pub history: GroupHeight,
     pub live: GroupHeight,
     pub streams: GroupHeight,
+    pub simulation: GroupHeight,
     pub non_ledger: GroupHeight,
 }
 
@@ -78,6 +79,7 @@ pub fn published_heights(has_rpc_indexes: bool) -> (HeightPublisher, PublishedHe
     let (history, history_rx) = starting();
     let (live, live_rx) = starting();
     let (streams, streams_rx) = starting();
+    let (simulation, simulation_rx) = starting();
     let (non_ledger, non_ledger_rx) = starting();
     (
         HeightPublisher {
@@ -85,6 +87,7 @@ pub fn published_heights(has_rpc_indexes: bool) -> (HeightPublisher, PublishedHe
             history,
             live,
             streams,
+            simulation,
             non_ledger,
         },
         PublishedHeights {
@@ -93,6 +96,7 @@ pub fn published_heights(has_rpc_indexes: bool) -> (HeightPublisher, PublishedHe
             history: history_rx,
             live: live_rx,
             streams: streams_rx,
+            simulation: simulation_rx,
             non_ledger: non_ledger_rx,
         },
     )
@@ -104,6 +108,7 @@ pub struct HeightPublisher {
     history: watch::Sender<GroupHeight>,
     live: watch::Sender<GroupHeight>,
     streams: watch::Sender<GroupHeight>,
+    simulation: watch::Sender<GroupHeight>,
     non_ledger: watch::Sender<GroupHeight>,
 }
 
@@ -115,6 +120,7 @@ impl HeightPublisher {
             (&self.history, heights.history),
             (&self.live, heights.live),
             (&self.streams, heights.streams),
+            (&self.simulation, heights.simulation),
             (&self.non_ledger, heights.non_ledger),
         ] {
             sender.send_if_modified(|current| {
@@ -141,6 +147,7 @@ pub struct PublishedHeights {
     history: watch::Receiver<GroupHeight>,
     live: watch::Receiver<GroupHeight>,
     streams: watch::Receiver<GroupHeight>,
+    simulation: watch::Receiver<GroupHeight>,
     non_ledger: watch::Receiver<GroupHeight>,
 }
 
@@ -156,6 +163,7 @@ impl PublishedHeights {
             MethodGroup::History => &self.history,
             MethodGroup::Live => &self.live,
             MethodGroup::Streams => &self.streams,
+            MethodGroup::Simulation => &self.simulation,
             MethodGroup::NonLedger => &self.non_ledger,
             MethodGroup::Execution => return None,
         };
@@ -173,7 +181,7 @@ enum NewestSnapshot {
     At(u64),
 }
 
-/// The fullnode's heights as read from its stores (see the design's C ≤ B ≤ A).
+/// The fullnode's heights as read from its stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FullnodeSources {
     /// A: the highest executed checkpoint.
@@ -194,8 +202,9 @@ struct IndexSources {
 }
 
 impl FullnodeSources {
-    /// Reads the sources lowest first: each only grows, so reading C before B and B before A keeps
-    /// C ≤ B ≤ A in what is read.
+    /// Reads the indexes before the executed checkpoint. The rpc indexes are fed from the
+    /// executor before it writes its executed watermark, so C and B can briefly lead A; every
+    /// height read here only grows, so reading A last gives it the best chance to have caught up.
     fn read(reader: &dyn RpcStateReader) -> StorageResult<Self> {
         let indexes = reader
             .indexes()
@@ -224,8 +233,10 @@ impl FullnodeSources {
         Ok(Self { executed, indexes })
     }
 
-    /// Each group's height. History is catching up when a restore backfill is pending, or C
-    /// trails B by more than `max_lag`: Tip then falls back to min(A, B) and History refuses.
+    /// Each group's height, never above A: until the executor writes A, reads of the latest
+    /// checkpoint still answer from below it. History is catching up when a restore backfill is
+    /// pending, or C trails min(A, B) by more than `max_lag`: Tip then falls back to min(A, B)
+    /// and History refuses.
     fn group_heights(&self, max_lag: u64) -> GroupHeights {
         use GroupHeight::*;
 
@@ -236,26 +247,27 @@ impl FullnodeSources {
                 history: Ready(executed),
                 live: NotServedHere(NotServedHereCause::NoRpcIndexes),
                 streams: Ready(executed),
+                simulation: Ready(executed),
                 non_ledger: Ready(executed),
             };
         };
 
         let index_empty = NotReady(NotReadyCause::IndexEmpty);
-        let live_tip = indexes
-            .live_indexed
-            .map(|live_indexed| live_indexed.min(executed));
+        let up_to_executed = |checkpoint: u64| checkpoint.min(executed);
+        let indexed = indexes.indexed.map(up_to_executed);
+        let live_tip = indexes.live_indexed.map(up_to_executed);
         let history_catching_up = indexes.restore_backfill_pending
-            || match (indexes.indexed, live_tip) {
+            || match (indexed, live_tip) {
                 (Some(indexed), Some(live_tip)) => indexed.saturating_add(max_lag) < live_tip,
                 _ => true,
             };
 
-        let tip = match (indexes.indexed, live_tip) {
+        let tip = match (indexed, live_tip) {
             (Some(indexed), _) if !history_catching_up => Ready(indexed),
             (_, Some(live_tip)) => Ready(live_tip),
             (_, None) => index_empty,
         };
-        let history = match indexes.indexed {
+        let history = match indexed {
             _ if indexes.restore_backfill_pending => NotReady(NotReadyCause::RestoreBackfill),
             None => index_empty,
             Some(_) if history_catching_up => NotReady(NotReadyCause::HistoryCatchingUp),
@@ -263,16 +275,20 @@ impl FullnodeSources {
         };
         // With the snapshot window off, live reads read current state, which is at or above B.
         let live = match indexes.newest_snapshot {
-            NewestSnapshot::Disabled => indexes.live_indexed.map_or(index_empty, Ready),
+            NewestSnapshot::Disabled => live_tip.map_or(index_empty, Ready),
             NewestSnapshot::Empty => index_empty,
-            NewestSnapshot::At(checkpoint) => Ready(checkpoint),
+            NewestSnapshot::At(checkpoint) => Ready(up_to_executed(checkpoint)),
         };
 
+        // Streams start from the live indexes, and simulation selects gas from the owned-object
+        // index.
+        let live_tip_height = live_tip.map_or(index_empty, Ready);
         GroupHeights {
             tip,
             history,
             live,
-            streams: live_tip.map_or(index_empty, Ready),
+            streams: live_tip_height,
+            simulation: live_tip_height,
             non_ledger: Ready(executed),
         }
     }
@@ -383,19 +399,39 @@ mod tests {
                 history: Ready(10),
                 live: Ready(9),
                 streams: Ready(11),
+                // Gas selection reads the owned-object index, so simulation waits for it.
+                simulation: Ready(11),
                 non_ledger: Ready(12),
             }
         );
+    }
+
+    /// The executor feeds the rpc indexes before it writes its executed watermark, so they can
+    /// lead A. A request admitted above A would be answered from below its floor by reads of the
+    /// latest checkpoint, which stop at A.
+    #[test]
+    fn indexes_ahead_of_the_executed_checkpoint_wait_for_it() {
+        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::At(10)).group_heights(1);
+        assert_eq!(
+            heights,
+            GroupHeights {
+                tip: Ready(9),
+                history: Ready(9),
+                live: Ready(9),
+                streams: Ready(9),
+                simulation: Ready(9),
+                non_ledger: Ready(9),
+            }
+        );
+        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::Disabled).group_heights(1);
+        assert_eq!(heights.live, Ready(9));
     }
 
     #[test]
     fn history_catching_up_moves_tip_to_the_live_tip_and_refuses_history() {
         let heights = indexed(30, Some(20), Some(5), NewestSnapshot::At(20)).group_heights(1);
         assert_eq!(heights.tip, Ready(20));
-        assert_eq!(
-            heights.history,
-            NotReady(NotReadyCause::HistoryCatchingUp)
-        );
+        assert_eq!(heights.history, NotReady(NotReadyCause::HistoryCatchingUp));
 
         // A history pipeline with no watermark yet, as after a restore before its seed.
         let heights = indexed(30, Some(20), None, NewestSnapshot::At(20)).group_heights(1);
@@ -432,6 +468,7 @@ mod tests {
                 history: index_empty,
                 live: index_empty,
                 streams: index_empty,
+                simulation: index_empty,
                 non_ledger: Ready(3),
             }
         );
@@ -451,6 +488,7 @@ mod tests {
                 history: Ready(7),
                 live: NotServedHere(NotServedHereCause::NoRpcIndexes),
                 streams: Ready(7),
+                simulation: Ready(7),
                 non_ledger: Ready(7),
             }
         );
