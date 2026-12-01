@@ -25,6 +25,7 @@ use tower::Service;
 use super::GroupHeight;
 use super::GroupHeights;
 use super::MethodGroup;
+use super::MonotonicReadWait;
 use super::floor_not_reached;
 use super::method_entry;
 use super::min_checkpoint_from_headers;
@@ -43,7 +44,8 @@ const DEADLINE_MARGIN: Duration = Duration::from_millis(10);
 /// the floor, or the height does not reach the floor within the wait. Requests without the
 /// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
 /// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
-/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`).
+/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). The response to a request it held carries
+/// how long in [`MonotonicReadWait`].
 ///
 /// The wait ends at the earliest of `wait_timeout` and 10ms before the client's `grpc-timeout`
 /// and the server's own timeout.
@@ -125,19 +127,31 @@ where
         let admission = self.admission.clone();
 
         Box::pin(async move {
-            match admission
-                .admit(request.uri().path(), request.headers())
-                .await
-            {
-                Ok(()) => ready_inner.call(request).await,
-                Err(error) => Ok(tonic::Status::from(error).into_http()),
+            let mut waited = None;
+            let admitted = admission
+                .admit(request.uri().path(), request.headers(), &mut waited)
+                .await;
+            let mut response = match admitted {
+                Ok(()) => ready_inner.call(request).await?,
+                Err(error) => tonic::Status::from(error).into_http(),
+            };
+            if let Some(waited) = waited {
+                response.extensions_mut().insert(MonotonicReadWait(waited));
             }
+            Ok(response)
         })
     }
 }
 
 impl Admission {
-    async fn admit(&self, path: &str, headers: &HeaderMap) -> Result<(), RpcError> {
+    /// Admits the request for `path` with `headers`, or refuses it. Sets `waited` to how long it
+    /// held the request, if it did.
+    async fn admit(
+        &self,
+        path: &str,
+        headers: &HeaderMap,
+        waited: &mut Option<Duration>,
+    ) -> Result<(), RpcError> {
         let Some(entry) = method_entry(path) else {
             return Ok(());
         };
@@ -176,7 +190,7 @@ impl Admission {
 
         // The wait ends when the group reaches the floor, stops being ready, or the budget runs
         // out; the height read after it decides the outcome either way.
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             self.wait_budget(headers),
             heights.wait_for(
@@ -184,12 +198,7 @@ impl Admission {
             ),
         )
         .await;
-        if let Some(metrics) = &self.metrics {
-            metrics
-                .wait_seconds
-                .with_label_values(&[group.as_str()])
-                .observe(start.elapsed().as_secs_f64());
-        }
+        *waited = Some(start.elapsed());
 
         let after = heights.borrow().get(group);
         match after {
@@ -269,10 +278,10 @@ fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
     })
 }
 
-/// Metrics of the wait layer and the heights it waits on, labeled by method group.
+/// Metrics of the wait layer and the heights it waits on, labeled by method group. How long
+/// requests waited, per route, is in [`crate::RpcMetrics`].
 pub struct MonotonicReadMetrics {
     outcomes: IntCounterVec,
-    wait_seconds: HistogramVec,
     refusal_gap_checkpoints: HistogramVec,
     heights_refreshed_timestamp_ms: IntGauge,
 }
@@ -287,15 +296,6 @@ impl MonotonicReadMetrics {
                  once, too far below the floor to wait), not_ready and not_served_here (with \
                  their cause), and invalid_header.",
                 &["group", "outcome", "cause"],
-                registry,
-            )
-            .unwrap(),
-            wait_seconds: register_histogram_vec_with_registry!(
-                "rpc_monotonic_read_wait_seconds",
-                "Time requests carrying x-sui-min-checkpoint waited for their method group's \
-                 height to reach the floor, whether or not it did. Cut off at the wait timeout.",
-                &["group"],
-                prometheus::exponential_buckets(0.0005, 2.0, 12).unwrap(),
                 registry,
             )
             .unwrap(),
@@ -364,17 +364,14 @@ mod tests {
         }))
     }
 
-    /// Calls `path` with `headers` through a wait layer over a service that answers `OK`, and
-    /// returns the refusal's `google.rpc.Status`, if any.
-    async fn call(
+    /// Calls `path` with `headers` through a wait layer over a service that answers `OK`.
+    async fn respond(
         heights: &watch::Sender<GroupHeights>,
         has_rpc_indexes: bool,
         server_timeout: Option<Duration>,
         path: &str,
         headers: &[(&str, &str)],
-    ) -> Result<(), Status> {
-        use prost::Message;
-
+    ) -> http::Response<()> {
         let layer = MonotonicReadLayer::new(
             heights.subscribe(),
             has_rpc_indexes,
@@ -390,7 +387,21 @@ mod tests {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = service.oneshot(request.body(()).unwrap()).await.unwrap();
+        service.oneshot(request.body(()).unwrap()).await.unwrap()
+    }
+
+    /// Calls `path` with `headers` as [`respond`] does, and returns the refusal's
+    /// `google.rpc.Status`, if any.
+    async fn call(
+        heights: &watch::Sender<GroupHeights>,
+        has_rpc_indexes: bool,
+        server_timeout: Option<Duration>,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<(), Status> {
+        use prost::Message;
+
+        let response = respond(heights, has_rpc_indexes, server_timeout, path, headers).await;
         match tonic::Status::from_header_map(response.headers()) {
             Some(status) => Err(Status::decode(status.details()).unwrap()),
             None => Ok(()),
@@ -415,6 +426,41 @@ mod tests {
         response.await.unwrap();
         // Woken by the publish, not admitted by the check after its wait ran out.
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_records_how_long_the_request_was_held() {
+        let heights = &heights(Some(4));
+        let held = |floor: &'static str| async move {
+            respond(
+                heights,
+                true,
+                None,
+                GET_CHECKPOINT,
+                &[(X_SUI_MIN_CHECKPOINT, floor)],
+            )
+            .await
+        };
+        let waited = |response: http::Response<()>| {
+            response.extensions().get::<MonotonicReadWait>().copied()
+        };
+
+        // Served without waiting, and refused at once for being more than `max_lag` behind.
+        for floor in ["4", "6"] {
+            assert_eq!(waited(held(floor).await), None, "floor {floor}");
+        }
+        // Refused once the wait ran out.
+        assert_eq!(waited(held("5").await), Some(MonotonicReadWait(WAIT)));
+        // Served once the height reached the floor.
+        let mut response = Box::pin(held("5"));
+        tokio::time::timeout(Duration::from_millis(50), &mut response)
+            .await
+            .expect_err("held while the height is below the floor");
+        heights.send_replace(all_at(GroupHeight::Ready(5)));
+        assert_eq!(
+            waited(response.await),
+            Some(MonotonicReadWait(Duration::from_millis(50)))
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -21,12 +21,16 @@ use prometheus::{
 use prost::Message;
 use sui_http::middleware::callback::{MakeCallbackHandler, RequestHandler, ResponseHandler};
 
+use crate::monotonic_read::MonotonicReadWait;
+
 #[derive(Clone)]
 pub struct RpcMetrics {
     inflight_requests: IntGaugeVec,
     num_requests: IntCounterVec,
     request_latency: HistogramVec,
     request_handler_latency: HistogramVec,
+    request_handler_latency_excluding_wait: HistogramVec,
+    monotonic_read_wait: HistogramVec,
     first_chunk_latency: HistogramVec,
     simulate_client_protocol_versions: IntCounterVec,
 }
@@ -68,9 +72,32 @@ impl RpcMetrics {
                 "rpc_request_handler_latency",
                 "Latency of RPC requests per route, measured from receipt of the request \
                  until the request handler produced a response, excluding the time spent \
-                 streaming the response body back to the client",
+                 streaming the response body back to the client. Includes any time the request \
+                 was held for x-sui-min-checkpoint (rpc_monotonic_read_wait_seconds).",
                 &["path"],
                 LATENCY_SEC_BUCKETS.to_vec(),
+                registry,
+            )
+            .unwrap(),
+            request_handler_latency_excluding_wait: register_histogram_vec_with_registry!(
+                "rpc_request_handler_latency_excluding_wait",
+                "rpc_request_handler_latency of each request minus the time it was held for \
+                 x-sui-min-checkpoint (rpc_monotonic_read_wait_seconds): the time spent serving \
+                 the request. Equal to rpc_request_handler_latency for requests that were not \
+                 held.",
+                &["path"],
+                LATENCY_SEC_BUCKETS.to_vec(),
+                registry,
+            )
+            .unwrap(),
+            monotonic_read_wait: register_histogram_vec_with_registry!(
+                "rpc_monotonic_read_wait_seconds",
+                "Time requests carrying x-sui-min-checkpoint were held, per route, for this \
+                 server to reach their floor, whether or not it did, before their handler ran \
+                 or they were refused. Observed only for requests that were held. Cut off at the \
+                 wait timeout.",
+                &["path"],
+                prometheus::exponential_buckets(0.0005, 2.0, 12).unwrap(),
                 registry,
             )
             .unwrap(),
@@ -451,6 +478,8 @@ impl ResponseHandler for RpcMetricsCallbackHandler {
         // produced a response, so it excludes client-side network latency.
         // Skip when reading the request body failed before the handler ran.
         if !self.request_body_failed.load(Ordering::Acquire) {
+            let path = self.path.as_ref();
+            let latency = self.start.elapsed();
             self.metrics
                 .request_handler_latency
                 .with_label_values(&[self.path.as_ref()])
@@ -1050,6 +1079,42 @@ mod tests {
 
         assert_eq!(handler_latency.get_sample_count(), 1);
         assert_eq!(total_latency.get_sample_count(), 1);
+    }
+
+    // A request a wait layer held for its floor has its handler latency split
+    // into that wait and the rest; one it did not hold is all rest.
+    #[test]
+    fn handler_latency_is_split_into_the_monotonic_read_wait_and_the_rest() {
+        let metrics = Arc::new(RpcMetrics::new(&Registry::new()));
+        let handler_latency = metrics
+            .request_handler_latency
+            .with_label_values(&["unknown"]);
+        let excluding_wait = metrics
+            .request_handler_latency_excluding_wait
+            .with_label_values(&["unknown"]);
+        let wait = metrics.monotonic_read_wait.with_label_values(&["unknown"]);
+
+        let waited = Duration::from_millis(20);
+        let mut held = make_test_handler(&metrics);
+        // The wait is part of the latency the handler measures.
+        std::thread::sleep(waited);
+        let (mut parts, _) = http::Response::new(()).into_parts();
+        parts.extensions.insert(MonotonicReadWait(waited));
+        held.on_response(&parts);
+
+        let mut not_held = make_test_handler(&metrics);
+        let (parts, _) = http::Response::new(()).into_parts();
+        not_held.on_response(&parts);
+
+        assert_eq!(handler_latency.get_sample_count(), 2);
+        assert_eq!(excluding_wait.get_sample_count(), 2);
+        assert_eq!(wait.get_sample_count(), 1);
+        assert_eq!(wait.get_sample_sum(), waited.as_secs_f64());
+        let removed = handler_latency.get_sample_sum() - excluding_wait.get_sample_sum();
+        assert!(
+            (removed - waited.as_secs_f64()).abs() < 1e-9,
+            "removed {removed}s from the handler latency, waited {waited:?}"
+        );
     }
 
     #[test]

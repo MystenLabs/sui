@@ -25,6 +25,8 @@ pub use heights::{GroupHeight, GroupHeights, HeightChanges};
 pub use layer::{MonotonicReadLayer, MonotonicReadMetrics};
 pub use methods::{MethodEntry, MethodGroup, method_entry};
 
+use std::time::Duration;
+
 use http::HeaderMap;
 
 use crate::ErrorDetails;
@@ -34,6 +36,15 @@ use crate::ledger_history::query_options::above_latest_available_info;
 /// Request header carrying the highest checkpoint the client has seen, as decimal ASCII. A server
 /// that honors it answers only once it can serve data up to at least that checkpoint.
 pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
+
+/// How long a wait layer held a request for its floor: from finding the height below the floor
+/// until the height reached it or the wait ran out. The fullnode's [`MonotonicReadLayer`] and
+/// kv-rpc's admission layer put it in the extensions of the response to every request they held,
+/// whether they then served or refused it; a response to a request that was not held carries
+/// none. [`crate::RpcMetricsMakeCallbackHandler`] reads it to split each request's latency into
+/// this wait and the time spent serving the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonotonicReadWait(pub Duration);
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`
 /// for a value that is not a checkpoint number.

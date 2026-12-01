@@ -18,8 +18,10 @@
 //! A client avoids that by stamping the checkpoint it has already observed on each request.
 //! [`AdmissionLayer`] holds the request until this replica's view reaches that checkpoint, admits it
 //! at the view that reached it, and answers [`tonic::Code::Unavailable`] if none does within its
-//! timeout. Requests without the header are admitted at whatever view the replica holds, so clients
-//! that do not need monotonic reads are unaffected.
+//! timeout. The response to a request it held carries how long in [`MonotonicReadWait`], from which
+//! the RPC metrics split the wait out of the request's latency. Requests without the header are
+//! admitted at whatever view the replica holds, so clients that do not need monotonic reads are
+//! unaffected.
 //!
 //! The header is a floor on the view, not a request to read *as of* that checkpoint: an answer may
 //! be newer, never older. The layer applies it to every method rather than only those whose answer
@@ -36,6 +38,7 @@ use std::time::Duration;
 use http::HeaderMap;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
 use sui_rpc_api::RpcError;
+use sui_rpc_api::monotonic_read::MonotonicReadWait;
 use sui_rpc_api::monotonic_read::floor_not_reached;
 use sui_rpc_api::monotonic_read::min_checkpoint_from_headers;
 use tokio::sync::watch;
@@ -138,13 +141,19 @@ where
         let timeout = self.timeout;
 
         Box::pin(async move {
-            match admit(&mut service_info, timeout, request.headers()).await {
-                Ok(admitted) => {
-                    request.extensions_mut().insert(admitted);
-                    ready_inner.call(request).await
-                }
-                Err(status) => Ok(status.into_http()),
+            let mut waited = None;
+            let mut response =
+                match admit(&mut service_info, timeout, request.headers(), &mut waited).await {
+                    Ok(admitted) => {
+                        request.extensions_mut().insert(admitted);
+                        ready_inner.call(request).await?
+                    }
+                    Err(status) => status.into_http(),
+                };
+            if let Some(waited) = waited {
+                response.extensions_mut().insert(MonotonicReadWait(waited));
             }
+            Ok(response)
         })
     }
 }
@@ -154,22 +163,23 @@ where
 /// to `timeout` for the replica to reach it, and otherwise the floor refusal the fullnode also
 /// sends (`UNAVAILABLE` / `ABOVE_LATEST_AVAILABLE`, `bound` `min_checkpoint`). Before the replica
 /// has a served height, such a request is refused at once with `UNAVAILABLE` / `NOT_READY`
-/// (`starting`), as on the fullnode.
+/// (`starting`), as on the fullnode. Sets `waited` to how long it held the request, if it did.
 async fn admit(
     service_info: &mut watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
     timeout: Duration,
     headers: &HeaderMap,
+    waited: &mut Option<Duration>,
 ) -> Result<AdmittedServiceInfo, Status> {
     let Some(checkpoint) = min_checkpoint_from_headers(headers)? else {
         return Ok(AdmittedServiceInfo(service_info.borrow().clone()));
     };
 
-    let has_served_height = service_info
-        .borrow_and_update()
-        .as_ref()
-        .is_some_and(|info| info.checkpoint_height.is_some());
-    if !has_served_height {
+    let current = service_info.borrow_and_update().clone();
+    let Some(height) = current.as_ref().and_then(|info| info.checkpoint_height) else {
         return Err(crate::served_height::no_served_height_yet().into());
+    };
+    if height >= checkpoint {
+        return Ok(AdmittedServiceInfo(current));
     }
 
     let catch_up = async {
@@ -183,7 +193,10 @@ async fn admit(
             .map(|info| info.clone())
     };
 
-    match tokio::time::timeout(timeout, catch_up).await {
+    let start = tokio::time::Instant::now();
+    let caught_up = tokio::time::timeout(timeout, catch_up).await;
+    *waited = Some(start.elapsed());
+    match caught_up {
         Ok(Ok(info)) => Ok(AdmittedServiceInfo(info)),
         Ok(Err(_)) | Err(_) => {
             let info = service_info.borrow().clone();
@@ -225,7 +238,7 @@ mod tests {
         Some(Arc::new(info))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn monotonic_read_is_admitted_at_the_height_that_reached_its_floor() {
         let (publish, service_info) = watch::channel(info_at(4));
         // Answers with the checkpoint height its request was admitted at.
@@ -239,24 +252,42 @@ mod tests {
                 Ok::<_, Infallible>(http::Response::new(admitted))
             }),
         );
-        let mut request = http::Request::new(());
-        request.headers_mut().insert(X_SUI_MIN_CHECKPOINT, 5.into());
-        let mut response = Box::pin(admission.oneshot(request));
+        let request = |floor: u64| {
+            let mut request = http::Request::new(());
+            request
+                .headers_mut()
+                .insert(X_SUI_MIN_CHECKPOINT, floor.into());
+            request
+        };
 
+        // At or below the replica's height: admitted at once, not held.
+        let response = admission.clone().oneshot(request(4)).await.unwrap();
+        assert_eq!(*response.body(), Some(4));
+        assert_eq!(response.extensions().get::<MonotonicReadWait>(), None);
+
+        let mut response = Box::pin(admission.oneshot(request(5)));
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
             .expect_err("held while the replica is below the floor");
         publish.send_replace(info_at(5));
         let response = response.await.unwrap();
         assert_eq!(*response.body(), Some(5));
+        assert_eq!(
+            response.extensions().get::<MonotonicReadWait>(),
+            Some(&MonotonicReadWait(Duration::from_millis(50)))
+        );
     }
 
     /// The refusal of a request with floor `floor` by a replica whose service info is
-    /// `service_info`: its code and its one `ErrorInfo`.
+    /// `service_info`: its code, its one `ErrorInfo`, and how long the request was held.
     async fn refusal(
         service_info: Option<Arc<GetServiceInfoResponse>>,
         floor: u64,
-    ) -> (tonic::Code, sui_rpc::proto::google::rpc::ErrorInfo) {
+    ) -> (
+        tonic::Code,
+        sui_rpc::proto::google::rpc::ErrorInfo,
+        Option<MonotonicReadWait>,
+    ) {
         use prost::Message;
         use sui_rpc::proto::google::rpc::ErrorInfo;
 
@@ -281,15 +312,17 @@ mod tests {
             .collect::<Vec<_>>()
             .try_into()
             .expect("exactly one ErrorInfo");
-        (status.code(), error_info)
+        let waited = response.extensions().get::<MonotonicReadWait>().copied();
+        (status.code(), error_info, waited)
     }
 
     /// A floor the replica does not reach in time gets the same structured refusal as on the
     /// fullnode, so one client retry policy covers both servers.
     #[tokio::test(start_paused = true)]
     async fn floor_not_reached_is_refused_with_its_error_info() {
-        let (code, error_info) = refusal(info_at(4), 9).await;
+        let (code, error_info, waited) = refusal(info_at(4), 9).await;
         assert_eq!(code, tonic::Code::Unavailable);
+        assert_eq!(waited, Some(MonotonicReadWait(Duration::from_millis(100))));
         assert_eq!(error_info.reason, "ABOVE_LATEST_AVAILABLE");
         assert_eq!(error_info.domain, "sui.io");
         assert_eq!(
@@ -308,8 +341,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn floor_before_the_first_served_height_is_not_ready() {
         let start = tokio::time::Instant::now();
-        let (code, error_info) = refusal(None, 0).await;
+        let (code, error_info, waited) = refusal(None, 0).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(waited, None);
         assert_eq!(code, tonic::Code::Unavailable);
         assert_eq!(error_info.reason, "NOT_READY");
         assert_eq!(
