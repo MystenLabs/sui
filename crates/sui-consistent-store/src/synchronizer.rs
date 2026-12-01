@@ -462,8 +462,15 @@ impl SnapshotCoordinator {
 
     /// Advance the frontier to the next checkpoint and reset the
     /// round, releasing every parked member. Caller holds `cohort`.
+    ///
+    /// Every member has committed through `frontier - 1`, which is
+    /// published to the database's readers
+    /// ([`Db::subscribe_cohort_committed`](crate::Db::subscribe_cohort_committed)).
+    /// The frontier starts one above the highest committed watermark,
+    /// so it is at least 1.
     fn advance(&self, cohort: &mut Cohort, frontier: u64) {
         cohort.arrived = 0;
+        self.db.set_cohort_committed(frontier - 1);
         // `send` wakes every parked member; the retained value also
         // lets a member that parks *after* this call observe the
         // advance, so there is no lost-wakeup race. `send` errors only
@@ -862,6 +869,63 @@ mod tests {
 
         // Close both channels; both tasks exit cleanly (no deadlock on
         // the lagging pipeline's departure).
+        drop(queue);
+        while let Some(joined) = joinset.join_next().await {
+            joined.unwrap().unwrap();
+        }
+    }
+
+    /// Readers learn of index progress without polling: the cohort's
+    /// committed checkpoint advances only once every member has
+    /// committed it, not when the first one does.
+    #[tokio::test]
+    async fn cohort_committed_advances_when_every_member_commits() {
+        let (_dir, db) = open();
+        seed_watermarks(&db, &[("a", 4), ("b", 4)]);
+        let mut committed = db.subscribe_cohort_committed();
+        let mut sync = Synchronizer::new(db.clone(), 8, None);
+        sync.register_pipeline("a").unwrap();
+        sync.register_pipeline("b").unwrap();
+        let (mut joinset, queue) = sync.run().unwrap();
+        let reached = |committed: Option<u64>, checkpoint| committed == Some(checkpoint);
+
+        // Both resume at 4, the frontier's checkpoint, so the cohort has
+        // committed it as soon as the tasks start.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            committed.wait_for(|c| reached(*c, 4)),
+        )
+        .await
+        .expect("the cohort finishes its resume checkpoint")
+        .unwrap();
+
+        queue
+            .get("a")
+            .unwrap()
+            .send(watermarked_batch(&db, "a", 5))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            committed.wait_for(|c| reached(*c, 5)),
+        )
+        .await
+        .expect_err("one member's commit does not finish the checkpoint");
+
+        queue
+            .get("b")
+            .unwrap()
+            .send(watermarked_batch(&db, "b", 5))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            committed.wait_for(|c| reached(*c, 5)),
+        )
+        .await
+        .expect("the last member's commit finishes the checkpoint")
+        .unwrap();
+
         drop(queue);
         while let Some(joined) = joinset.join_next().await {
             joined.unwrap().unwrap();
