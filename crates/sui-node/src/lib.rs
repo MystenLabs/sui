@@ -1274,8 +1274,10 @@ impl SuiNode {
         let (discovery, discovery_server, endpoint_manager) = discovery_builder.build();
         let discovery_sender = discovery.sender();
 
+        let mut state_sync_config = config.p2p_config.state_sync.clone().unwrap_or_default();
+        state_sync_config.set_default_checkpoint_content_hedge_delay(config.intended_node_role());
         let (state_sync, state_sync_router) = state_sync::Builder::new()
-            .config(config.p2p_config.state_sync.clone().unwrap_or_default())
+            .config(state_sync_config)
             .store(state_sync_store)
             .archive_config(config.archive_reader_config())
             .discovery_sender(discovery_sender)

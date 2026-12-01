@@ -1,18 +1,18 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    net::SocketAddr,
-    num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use sui_types::{
     messages_checkpoint::{CheckpointDigest, CheckpointSequenceNumber},
     multiaddr::Multiaddr,
+    node_role::NodeRole,
 };
+
+/// The hedge delay full nodes use when `checkpoint-content-hedge-delay-ms` is unspecified (see
+/// [`StateSyncConfig::set_default_checkpoint_content_hedge_delay`]).
+pub const DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS: u64 = 300;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -284,10 +284,14 @@ pub struct StateSyncConfig {
     /// checkpoint. Hedges add download traffic, mostly on nodes with a slow network path to some
     /// of their peers. The exact rules are documented in `sui_network::state_sync`.
     ///
-    /// If unspecified, hedging is disabled: the peers that had announced the checkpoint when the
-    /// download started are tried one at a time.
+    /// If unspecified, `sui-node` turns hedging on for full nodes, with a hedge delay of
+    /// [`DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS`], and leaves it off for nodes
+    /// configured as validators, which build checkpoints from consensus output and rarely download
+    /// checkpoint contents (see [`Self::set_default_checkpoint_content_hedge_delay`]). Set to `0`
+    /// to turn hedging off: the peers that had announced the checkpoint when the download started
+    /// are then tried one at a time.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkpoint_content_hedge_delay_ms: Option<NonZeroU64>,
+    pub checkpoint_content_hedge_delay_ms: Option<u64>,
 }
 
 impl StateSyncConfig {
@@ -435,9 +439,21 @@ impl StateSyncConfig {
         Duration::from_millis(self.peer_disconnect_threshold_ms.unwrap_or(DEFAULT_MS))
     }
 
+    /// Fills in the default `checkpoint_content_hedge_delay_ms` for a node with `node_role` if it
+    /// is unspecified: [`DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS`] on full nodes, and
+    /// hedging off on validators.
+    pub fn set_default_checkpoint_content_hedge_delay(&mut self, node_role: NodeRole) {
+        if node_role.is_fullnode() {
+            self.checkpoint_content_hedge_delay_ms
+                .get_or_insert(DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS);
+        }
+    }
+
+    /// The hedge delay, or `None` if hedging is off.
     pub fn checkpoint_content_hedge_delay(&self) -> Option<Duration> {
         self.checkpoint_content_hedge_delay_ms
-            .map(|delay_ms| Duration::from_millis(delay_ms.get()))
+            .filter(|&delay_ms| delay_ms > 0)
+            .map(Duration::from_millis)
     }
 
     pub fn randomized_for_testing() -> Self {
@@ -697,5 +713,44 @@ impl RandomnessConfig {
 
         self.max_ignored_peer_weight_factor
             .unwrap_or(MAX_IGNORED_PEER_WEIGHT_FACTOR)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui_types::node_role::FullNodeSyncMode;
+
+    fn hedge_delay_for(configured_ms: Option<u64>, node_role: NodeRole) -> Option<Duration> {
+        let mut config = StateSyncConfig {
+            checkpoint_content_hedge_delay_ms: configured_ms,
+            ..Default::default()
+        };
+        config.set_default_checkpoint_content_hedge_delay(node_role);
+        config.checkpoint_content_hedge_delay()
+    }
+
+    #[test]
+    fn checkpoint_content_hedge_delay_defaults_by_role() {
+        let fullnode = NodeRole::FullNode(FullNodeSyncMode::StateSyncOnly);
+        let observer = NodeRole::FullNode(FullNodeSyncMode::ConsensusObserver);
+        let default_delay = Some(Duration::from_millis(
+            DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS,
+        ));
+
+        assert_eq!(hedge_delay_for(None, fullnode), default_delay);
+        assert_eq!(hedge_delay_for(None, observer), default_delay);
+        assert_eq!(hedge_delay_for(None, NodeRole::Validator), None);
+
+        // An explicit value wins over the role default, and `0` turns hedging off.
+        assert_eq!(hedge_delay_for(Some(0), fullnode), None);
+        assert_eq!(
+            hedge_delay_for(Some(500), fullnode),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hedge_delay_for(Some(500), NodeRole::Validator),
+            Some(Duration::from_millis(500))
+        );
     }
 }
