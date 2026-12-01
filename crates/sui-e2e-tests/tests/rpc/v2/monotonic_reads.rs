@@ -4,11 +4,14 @@
 //! A fullnode honors `x-sui-min-checkpoint`: an opted-in request is answered only once the
 //! height its method reads from reaches the client's floor, and is refused as retryable otherwise.
 
+use std::time::Duration;
+
 use sui_macros::sim_test;
 use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
 use sui_rpc::headers::X_SUI_EPOCH;
+use sui_rpc::headers::X_SUI_TIMESTAMP;
 use sui_rpc::headers::X_SUI_TIMESTAMP_MS;
 use sui_rpc::proto::sui::rpc::v2::ErrorReason;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
@@ -18,11 +21,13 @@ use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
 use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
+use tokio::time::Instant;
 use tonic::transport::Channel;
 
 use crate::rpc::transfer_coin;
 use crate::rpc::v2::RpcStatusExt;
 use crate::rpc::v2::error_info;
+use crate::rpc::v2::halt_chain;
 
 async fn cluster(rpc_config: sui_config::RpcConfig) -> (TestCluster, LedgerServiceClient<Channel>) {
     let cluster = TestClusterBuilder::new()
@@ -54,8 +59,9 @@ fn sequence_number(response: GetCheckpointResponse) -> u64 {
 }
 
 /// Asserts `status` is the refusal of a floor this replica did not reach: `UNAVAILABLE` with an
-/// `ABOVE_LATEST_AVAILABLE` ErrorInfo whose `bound` is `min_checkpoint`.
-fn assert_floor_not_reached(status: &tonic::Status, floor: u64) {
+/// `ABOVE_LATEST_AVAILABLE` ErrorInfo whose `bound` is `min_checkpoint`. Returns its
+/// `firstUnavailableCheckpoint`.
+fn assert_floor_not_reached(status: &tonic::Status, floor: u64) -> u64 {
     let status = status.rpc_status();
     assert_eq!(status.code, tonic::Code::Unavailable as i32, "{status:?}");
     let error_info = error_info(&status);
@@ -70,15 +76,17 @@ fn assert_floor_not_reached(status: &tonic::Status, floor: u64) {
     assert_eq!(metadata["requestedCheckpoint"], floor.to_string());
     let first_unavailable: u64 = metadata["firstUnavailableCheckpoint"].parse().unwrap();
     assert!(first_unavailable <= floor, "{metadata:?}");
+    first_unavailable
 }
 
 /// The contract on an indexed fullnode, with the default maximum lag of one checkpoint and a wait
 /// long enough that a busy test host cannot time it out.
 #[sim_test]
 async fn indexed_fullnode_honors_the_floor() {
+    const WAIT: Duration = Duration::from_secs(30);
     let (_cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
-        monotonic_read_wait_timeout_ms: Some(30_000),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
         ..Default::default()
     })
     .await;
@@ -90,7 +98,12 @@ async fn indexed_fullnode_honors_the_floor() {
         .get_checkpoint(at_floor(latest_checkpoint(), "0"))
         .await
         .unwrap();
-    for header in [X_SUI_CHECKPOINT_HEIGHT, X_SUI_EPOCH, X_SUI_TIMESTAMP_MS] {
+    for header in [
+        X_SUI_CHECKPOINT_HEIGHT,
+        X_SUI_EPOCH,
+        X_SUI_TIMESTAMP,
+        X_SUI_TIMESTAMP_MS,
+    ] {
         assert!(!response.metadata().contains_key(header), "{header}");
     }
     let latest = sequence_number(response.into_inner());
@@ -111,8 +124,10 @@ async fn indexed_fullnode_honors_the_floor() {
         .into_inner();
     assert!(transactions.message().await.unwrap().is_some());
 
-    // A floor far above the node is refused at once, as retryable, by every group.
+    // A floor far above the node (more than the maximum lag) is refused at once, as retryable,
+    // by Tip and History methods alike, without waiting out the configured wait.
     let unreachable = latest + 1_000;
+    let start = Instant::now();
     let status = client
         .get_checkpoint(at_floor(latest_checkpoint(), &unreachable.to_string()))
         .await
@@ -126,6 +141,7 @@ async fn indexed_fullnode_honors_the_floor() {
         .await
         .unwrap_err();
     assert_floor_not_reached(&status, unreachable);
+    assert!(start.elapsed() < WAIT / 10, "{:?}", start.elapsed());
 
     // A malformed floor is a client bug.
     let status = client
@@ -135,13 +151,14 @@ async fn indexed_fullnode_honors_the_floor() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
-/// A request whose floor is just above the node waits for it, and is served once the node gets
-/// there rather than from the height it had when the request arrived.
+/// A request whose floor is just above the node waits for it, is woken when the node gets there,
+/// and is served at that height rather than at the one it had when the request arrived.
 #[sim_test]
 async fn request_waits_for_its_floor() {
+    const WAIT: Duration = Duration::from_secs(60);
     let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
-        monotonic_read_wait_timeout_ms: Some(60_000),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
         // Wait for the floor however far `GetCheckpoint`'s checkpoint is above the indexed one.
         monotonic_read_max_lag_checkpoints: Some(1_000),
         ..Default::default()
@@ -156,22 +173,64 @@ async fn request_waits_for_its_floor() {
     );
     let next = latest + 1;
 
-    // `join!` polls in order, so the request is waiting before the transaction that produces the
-    // checkpoint satisfying it is sent.
-    let (served, _) = tokio::join!(
-        client.get_checkpoint(at_floor(latest_checkpoint(), &next.to_string())),
-        transfer_coin(&cluster.wallet),
-    );
+    // The transfer makes sure the next checkpoint comes. A waiter that is never woken would sit
+    // out the whole wait before its final check admits it, so the time it took tells the two
+    // apart.
+    let waiting = async {
+        let start = Instant::now();
+        let served = client
+            .get_checkpoint(at_floor(latest_checkpoint(), &next.to_string()))
+            .await;
+        (served, start.elapsed())
+    };
+    let ((served, waited), _) = tokio::join!(waiting, transfer_coin(&cluster.wallet));
     assert!(sequence_number(served.unwrap().into_inner()) >= next);
+    assert!(waited < WAIT / 2, "{waited:?}");
+}
+
+/// On a halted node, a floor one above it waits out the configured wait and is refused, naming the
+/// first checkpoint the node lacks. A client deadline shorter than the wait cuts the wait short,
+/// and the client still gets that retryable refusal rather than `DEADLINE_EXCEEDED`.
+#[sim_test]
+async fn floor_above_a_halted_node_is_refused_after_the_wait() {
+    const WAIT: Duration = Duration::from_secs(2);
+    let (cluster, mut client) = cluster(sui_config::RpcConfig {
+        enable_indexing: Some(true),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        ..Default::default()
+    })
+    .await;
+    let halted = halt_chain(&cluster).await;
+    let floor = halted + 1;
+
+    let start = Instant::now();
+    let status = client
+        .get_checkpoint(at_floor(latest_checkpoint(), &floor.to_string()))
+        .await
+        .unwrap_err();
+    let waited = start.elapsed();
+    assert_eq!(assert_floor_not_reached(&status, floor), floor);
+    assert!(waited >= WAIT && waited < WAIT * 2, "{waited:?}");
+
+    let mut request = at_floor(latest_checkpoint(), &floor.to_string());
+    request.set_timeout(Duration::from_millis(500));
+    let start = Instant::now();
+    let status = client.get_checkpoint(request).await.unwrap_err();
+    let waited = start.elapsed();
+    assert_eq!(assert_floor_not_reached(&status, floor), floor);
+    assert!(waited < WAIT / 2, "{waited:?}");
 }
 
 /// A fullnode without the rpc indexes still honors the floor: point reads wait on its executed
 /// checkpoint, and methods that need the indexes refuse opted-in requests as not served here.
 #[sim_test]
 async fn fullnode_without_indexes_honors_the_floor() {
+    const WAIT: Duration = Duration::from_secs(30);
     let (_cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(false),
-        monotonic_read_wait_timeout_ms: Some(30_000),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        // The checkpoint `GetCheckpoint` returns can be read a moment before the heights see it.
+        monotonic_read_max_lag_checkpoints: Some(10),
         ..Default::default()
     })
     .await;
@@ -183,6 +242,17 @@ async fn fullnode_without_indexes_honors_the_floor() {
             .unwrap()
             .into_inner(),
     );
+
+    // The executed checkpoint is this node's only height, so its advance must wake the waiter.
+    let next = latest + 1;
+    let start = Instant::now();
+    let served = client
+        .get_checkpoint(at_floor(latest_checkpoint(), &next.to_string()))
+        .await
+        .unwrap();
+    assert!(sequence_number(served.into_inner()) >= next);
+    assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
+
     let unreachable = latest + 1_000;
     let status = client
         .get_checkpoint(at_floor(latest_checkpoint(), &unreachable.to_string()))
