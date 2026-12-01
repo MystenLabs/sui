@@ -35,10 +35,16 @@ impl ServedHeight {
             info.and_then(|info| info.epoch),
         ) {
             (Some(checkpoint), Some(epoch)) => Ok(ServedHeight { checkpoint, epoch }),
-            _ => Err(not_ready(
-                NotReadyCause::Starting,
-                "this replica has no served height yet; retry, preferably on another replica",
-            )),
+            _ => Err(no_served_height_yet()),
         }
     }
+}
+
+/// The refusal before this replica's first served height: `Unavailable` / `NOT_READY`
+/// (`starting`), retried on another replica.
+pub(crate) fn no_served_height_yet() -> RpcError {
+    not_ready(
+        NotReadyCause::Starting,
+        "this replica has no served height yet; retry, preferably on another replica",
+    )
 }

@@ -35,11 +35,9 @@ use std::time::Duration;
 
 use http::HeaderMap;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
-use sui_rpc_api::NotReadyCause;
 use sui_rpc_api::RpcError;
 use sui_rpc_api::monotonic_read::floor_not_reached;
 use sui_rpc_api::monotonic_read::min_checkpoint_from_headers;
-use sui_rpc_api::not_ready;
 use tokio::sync::watch;
 use tonic::Status;
 use tower::Layer;
@@ -171,11 +169,7 @@ async fn admit(
         .as_ref()
         .is_some_and(|info| info.checkpoint_height.is_some());
     if !has_served_height {
-        return Err(not_ready(
-            NotReadyCause::Starting,
-            "this replica has no served height yet; retry, preferably on another replica",
-        )
-        .into());
+        return Err(crate::served_height::no_served_height_yet().into());
     }
 
     let catch_up = async {
