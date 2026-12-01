@@ -382,6 +382,7 @@ pub struct CheckpointStore {
     synced_checkpoint_notify_read: NotifyRead<CheckpointSequenceNumber, VerifiedCheckpoint>,
     executed_checkpoint_notify_read: NotifyRead<CheckpointSequenceNumber, VerifiedCheckpoint>,
     highest_verified_checkpoint_tx: watch::Sender<CheckpointSequenceNumber>,
+    highest_executed_checkpoint_tx: watch::Sender<CheckpointSequenceNumber>,
     /// The running binary's version, set once at node startup. Embedded in fork markers so
     /// recovery can refuse to clear a fork with the same binary version that produced it.
     binary_version: OnceLock<String>,
@@ -401,11 +402,19 @@ impl CheckpointStore {
                 0
             }
         };
+        let highest_executed = match tables.watermarks.get(&CheckpointWatermark::HighestExecuted) {
+            Ok(watermark) => watermark.map(|(seq, _)| seq).unwrap_or_default(),
+            Err(e) => {
+                error!("Failed to read highest executed checkpoint watermark: {e:?}");
+                0
+            }
+        };
         Arc::new(Self {
             tables,
             synced_checkpoint_notify_read: NotifyRead::new(),
             executed_checkpoint_notify_read: NotifyRead::new(),
             highest_verified_checkpoint_tx: watch::channel(highest_verified).0,
+            highest_executed_checkpoint_tx: watch::channel(highest_executed).0,
             binary_version: OnceLock::new(),
         })
     }
@@ -430,6 +439,14 @@ impl CheckpointStore {
         &self,
     ) -> watch::Receiver<CheckpointSequenceNumber> {
         self.highest_verified_checkpoint_tx.subscribe()
+    }
+
+    /// Watches the sequence number of the highest executed checkpoint, 0 before any is. It changes
+    /// after the watermark [`Self::get_highest_executed_checkpoint_seq_number`] reads is written.
+    pub fn subscribe_highest_executed_checkpoint(
+        &self,
+    ) -> watch::Receiver<CheckpointSequenceNumber> {
+        self.highest_executed_checkpoint_tx.subscribe()
     }
 
     pub fn set_binary_version(&self, version: &str) {
@@ -1005,6 +1022,7 @@ impl CheckpointStore {
             &CheckpointWatermark::HighestExecuted,
             &(seq, *checkpoint.digest()),
         )?;
+        self.highest_executed_checkpoint_tx.send_replace(seq);
         self.executed_checkpoint_notify_read
             .notify(&seq, checkpoint);
         Ok(())
@@ -1031,7 +1049,10 @@ impl CheckpointStore {
         self.tables.watermarks.insert(
             &CheckpointWatermark::HighestExecuted,
             &(*checkpoint.sequence_number(), *checkpoint.digest()),
-        )
+        )?;
+        self.highest_executed_checkpoint_tx
+            .send_replace(*checkpoint.sequence_number());
+        Ok(())
     }
 
     pub fn insert_checkpoint_contents(
