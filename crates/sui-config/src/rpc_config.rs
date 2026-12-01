@@ -170,7 +170,7 @@ pub struct RpcConfig {
     /// `UNAVAILABLE`. The wait also ends 10ms before the request's
     /// `grpc-timeout` and the server's `grpc-timeout-ms`.
     ///
-    /// Defaults to 100.
+    /// Defaults to 500.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monotonic_read_wait_timeout_ms: Option<u64>,
 
@@ -180,7 +180,8 @@ pub struct RpcConfig {
     /// wait. Also the lag, in checkpoints, of the ledger-history indexes behind
     /// the live-object indexes above which history counts as catching up.
     ///
-    /// Defaults to 1.
+    /// Defaults to 3. Checkpoints often arrive in bursts, so a node a few
+    /// checkpoints behind usually catches up within the default wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monotonic_read_max_lag_checkpoints: Option<u64>,
 }
@@ -283,12 +284,12 @@ impl RpcConfig {
 
     /// See [`Self::monotonic_read_wait_timeout_ms`].
     pub fn monotonic_read_wait_timeout(&self) -> Duration {
-        Duration::from_millis(self.monotonic_read_wait_timeout_ms.unwrap_or(100))
+        Duration::from_millis(self.monotonic_read_wait_timeout_ms.unwrap_or(500))
     }
 
     /// See [`Self::monotonic_read_max_lag_checkpoints`].
     pub fn monotonic_read_max_lag_checkpoints(&self) -> u64 {
-        self.monotonic_read_max_lag_checkpoints.unwrap_or(1)
+        self.monotonic_read_max_lag_checkpoints.unwrap_or(3)
     }
 
     pub fn display(&self) -> &DisplayConfig {

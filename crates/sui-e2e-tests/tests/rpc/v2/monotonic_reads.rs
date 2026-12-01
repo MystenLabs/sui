@@ -79,8 +79,8 @@ fn assert_floor_not_reached(status: &tonic::Status, floor: u64) -> u64 {
     first_unavailable
 }
 
-/// The contract on an indexed fullnode, with the default maximum lag of one checkpoint and a wait
-/// long enough that a busy test host cannot time it out.
+/// The contract on an indexed fullnode, with the default maximum lag of three checkpoints and a
+/// wait long enough that a busy test host cannot time it out.
 #[sim_test]
 async fn indexed_fullnode_honors_the_floor() {
     const WAIT: Duration = Duration::from_secs(30);
