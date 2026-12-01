@@ -202,19 +202,15 @@ impl RpcService {
         let extra_routes = std::mem::take(&mut self.extra_routes);
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
 
-        // The task refreshing the heights stops once the router's wait layer, which holds the
-        // read side, is dropped.
+        // The task refreshing the heights stops once the router's wait layer, which holds their
+        // receiver, is dropped.
         let published_heights = self.height_changes.take().map(|changes| {
-            let (publisher, published) =
-                monotonic_read::published_heights(self.reader.inner().indexes().is_some());
             monotonic_read::spawn_fullnode_heights_task(
                 self.reader.inner().clone(),
-                publisher,
                 changes,
                 self.config.monotonic_read_max_lag_checkpoints(),
                 self.monotonic_read_metrics.clone(),
-            );
-            published
+            )
         });
         self.honors_min_checkpoint = published_heights.is_some();
 
@@ -348,6 +344,7 @@ impl RpcService {
             let monotonic_reads = published_heights.map(|heights| {
                 monotonic_read::MonotonicReadLayer::new(
                     heights,
+                    self.reader.inner().indexes().is_some(),
                     self.config.monotonic_read_wait_timeout(),
                     self.config.monotonic_read_max_lag_checkpoints(),
                     self.config.grpc_timeout(),

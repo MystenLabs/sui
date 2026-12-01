@@ -12,11 +12,7 @@ use tokio::sync::watch;
 
 use super::MethodGroup;
 use super::MonotonicReadMetrics;
-use crate::RpcError;
 use crate::reader::NotReadyCause;
-use crate::reader::NotServedHereCause;
-use crate::reader::not_ready;
-use crate::reader::not_served_here;
 
 /// What a method group's opted-in requests can be admitted at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,39 +21,10 @@ pub enum GroupHeight {
     Ready(u64),
     /// Requests are refused with `UNAVAILABLE` / `NOT_READY` until the state clears.
     NotReady(NotReadyCause),
-    /// Requests are refused with `UNIMPLEMENTED` / `NOT_SERVED_HERE`.
-    NotServedHere(NotServedHereCause),
 }
 
-impl GroupHeight {
-    /// The refusal for a request to a group that is not [`Self::Ready`].
-    pub(super) fn refusal(self, group: MethodGroup) -> Option<RpcError> {
-        match self {
-            Self::Ready(_) => None,
-            Self::NotReady(cause) => Some(not_ready(
-                cause,
-                format!(
-                    "this replica cannot serve {} requests that carry {} yet ({}); retry, \
-                     preferably on another replica",
-                    group.as_str(),
-                    super::X_SUI_MIN_CHECKPOINT,
-                    cause.as_str(),
-                ),
-            )),
-            Self::NotServedHere(cause) => Some(not_served_here(
-                cause,
-                format!(
-                    "this server does not serve {} requests that carry {} ({})",
-                    group.as_str(),
-                    super::X_SUI_MIN_CHECKPOINT,
-                    cause.as_str(),
-                ),
-            )),
-        }
-    }
-}
-
-/// One published value: each waiting group's height. [`MethodGroup::Execution`] never waits.
+/// Every group's height, published as one value on a `watch` channel, so a request reads all of
+/// them as of one refresh. Every group is [`NotReadyCause::Starting`] until the first publish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupHeights {
     pub tip: GroupHeight,
@@ -68,106 +35,30 @@ pub struct GroupHeights {
     pub non_ledger: GroupHeight,
 }
 
-/// Creates the two sides of the heights opted-in requests wait for: one `watch` channel per
-/// group, so a waiter wakes only when its own group's height changes. Every group is
-/// [`NotReadyCause::Starting`] until the first publish. `has_rpc_indexes` says whether methods
-/// that need the rpc indexes can be served; without them, their opted-in requests are refused
-/// with `NOT_SERVED_HERE` (`no_rpc_indexes`).
-pub fn published_heights(has_rpc_indexes: bool) -> (HeightPublisher, PublishedHeights) {
-    let starting = || watch::channel(GroupHeight::NotReady(NotReadyCause::Starting));
-    let (tip, tip_rx) = starting();
-    let (history, history_rx) = starting();
-    let (live, live_rx) = starting();
-    let (streams, streams_rx) = starting();
-    let (simulation, simulation_rx) = starting();
-    let (non_ledger, non_ledger_rx) = starting();
-    (
-        HeightPublisher {
-            tip,
-            history,
-            live,
-            streams,
-            simulation,
-            non_ledger,
-        },
-        PublishedHeights {
-            has_rpc_indexes,
-            tip: tip_rx,
-            history: history_rx,
-            live: live_rx,
-            streams: streams_rx,
-            simulation: simulation_rx,
-            non_ledger: non_ledger_rx,
-        },
-    )
-}
-
-/// The write side of [`published_heights`].
-pub struct HeightPublisher {
-    tip: watch::Sender<GroupHeight>,
-    history: watch::Sender<GroupHeight>,
-    live: watch::Sender<GroupHeight>,
-    streams: watch::Sender<GroupHeight>,
-    simulation: watch::Sender<GroupHeight>,
-    non_ledger: watch::Sender<GroupHeight>,
-}
-
-impl HeightPublisher {
-    /// Publishes `heights`, waking only the waiters of groups whose height changed.
-    pub fn publish(&self, heights: GroupHeights) {
-        for (sender, height) in [
-            (&self.tip, heights.tip),
-            (&self.history, heights.history),
-            (&self.live, heights.live),
-            (&self.streams, heights.streams),
-            (&self.simulation, heights.simulation),
-            (&self.non_ledger, heights.non_ledger),
-        ] {
-            sender.send_if_modified(|current| {
-                let modified = *current != height;
-                *current = height;
-                modified
-            });
+impl GroupHeights {
+    /// The value before the first publish.
+    pub fn starting() -> Self {
+        let starting = GroupHeight::NotReady(NotReadyCause::Starting);
+        Self {
+            tip: starting,
+            history: starting,
+            live: starting,
+            streams: starting,
+            simulation: starting,
+            non_ledger: starting,
         }
     }
 
-    /// Resolves once every [`PublishedHeights`] is dropped, when nothing reads the heights
-    /// anymore. Every `PublishedHeights` holds a receiver of each group, so one group's channel
-    /// closes exactly when they are all gone.
-    pub async fn closed(&self) {
-        self.tip.closed().await
-    }
-}
-
-/// The read side of [`published_heights`], held by the wait layer.
-#[derive(Clone)]
-pub struct PublishedHeights {
-    has_rpc_indexes: bool,
-    tip: watch::Receiver<GroupHeight>,
-    history: watch::Receiver<GroupHeight>,
-    live: watch::Receiver<GroupHeight>,
-    streams: watch::Receiver<GroupHeight>,
-    simulation: watch::Receiver<GroupHeight>,
-    non_ledger: watch::Receiver<GroupHeight>,
-}
-
-impl PublishedHeights {
-    pub fn has_rpc_indexes(&self) -> bool {
-        self.has_rpc_indexes
-    }
-
-    /// A receiver of `group`'s height, `None` for [`MethodGroup::Execution`], which never waits.
-    pub fn subscribe(&self, group: MethodGroup) -> Option<watch::Receiver<GroupHeight>> {
-        let receiver = match group {
-            MethodGroup::Tip => &self.tip,
-            MethodGroup::History => &self.history,
-            MethodGroup::Live => &self.live,
-            MethodGroup::Streams => &self.streams,
-            MethodGroup::Simulation => &self.simulation,
-            MethodGroup::NonLedger => &self.non_ledger,
-            MethodGroup::Execution => return None,
-        };
-        Some(receiver.clone())
+    /// `group`'s height.
+    pub fn get(&self, group: MethodGroup) -> GroupHeight {
+        match group {
+            MethodGroup::Tip => self.tip,
+            MethodGroup::History => self.history,
+            MethodGroup::Live => self.live,
+            MethodGroup::Streams => self.streams,
+            MethodGroup::Simulation => self.simulation,
+            MethodGroup::NonLedger => self.non_ledger,
+        }
     }
 }
 
@@ -241,14 +132,17 @@ impl FullnodeSources {
         use GroupHeight::*;
 
         let executed = self.executed;
+        // Without the rpc indexes, the wait layer refuses every method that needs them (all of
+        // Live included) before it reads a height, and everything else waits on A.
         let Some(indexes) = self.indexes else {
+            let executed = Ready(executed);
             return GroupHeights {
-                tip: Ready(executed),
-                history: Ready(executed),
-                live: NotServedHere(NotServedHereCause::NoRpcIndexes),
-                streams: Ready(executed),
-                simulation: Ready(executed),
-                non_ledger: Ready(executed),
+                tip: executed,
+                history: executed,
+                live: executed,
+                streams: executed,
+                simulation: executed,
+                non_ledger: executed,
             };
         };
 
@@ -309,17 +203,17 @@ pub struct HeightChanges {
     pub index_progress: Option<watch::Receiver<Option<u64>>>,
 }
 
-/// Spawns the task that refreshes `publisher` from `reader` once at start and then on every
-/// change `changes` reports, until every [`PublishedHeights`] is dropped. A failed read keeps the
-/// last published value: answers stay correct as of the old heights, and requests above them are
-/// refused once their wait times out.
+/// Spawns the task that refreshes the heights from `reader` once at start and then on every
+/// change `changes` reports, and returns the receiver of the heights. The task stops once every
+/// receiver is dropped. A failed read keeps the last published value: answers stay correct as of
+/// the old heights, and requests above them are refused once their wait times out.
 pub(crate) fn spawn_fullnode_heights_task(
     reader: Arc<dyn RpcStateReader>,
-    publisher: HeightPublisher,
     changes: HeightChanges,
     max_lag: u64,
     metrics: Option<Arc<MonotonicReadMetrics>>,
-) {
+) -> watch::Receiver<GroupHeights> {
+    let (publisher, heights) = watch::channel(GroupHeights::starting());
     let HeightChanges {
         executed_checkpoint,
         index_progress,
@@ -331,7 +225,12 @@ pub(crate) fn spawn_fullnode_heights_task(
         loop {
             match FullnodeSources::read(reader.as_ref()) {
                 Ok(sources) => {
-                    publisher.publish(sources.group_heights(max_lag));
+                    let refreshed = sources.group_heights(max_lag);
+                    publisher.send_if_modified(|heights| {
+                        let modified = *heights != refreshed;
+                        *heights = refreshed;
+                        modified
+                    });
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
                     }
@@ -353,6 +252,7 @@ pub(crate) fn spawn_fullnode_heights_task(
             }
         }
     });
+    heights
 }
 
 /// Waits for `source` to change. A `watch` keeps only its latest value, so changes made while the
@@ -486,7 +386,7 @@ mod tests {
             GroupHeights {
                 tip: Ready(7),
                 history: Ready(7),
-                live: NotServedHere(NotServedHereCause::NoRpcIndexes),
+                live: Ready(7),
                 streams: Ready(7),
                 simulation: Ready(7),
                 non_ledger: Ready(7),

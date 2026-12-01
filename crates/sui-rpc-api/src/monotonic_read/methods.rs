@@ -20,9 +20,6 @@ pub enum MethodGroup {
     Simulation,
     /// `SignatureVerificationService`: reads only the node's live state.
     NonLedger,
-    /// `ExecuteTransaction`, which never waits or refuses for the floor: the signed transaction and
-    /// the validators decide its outcome, not this node's height.
-    Execution,
 }
 
 impl MethodGroup {
@@ -35,7 +32,6 @@ impl MethodGroup {
             Self::Streams => "streams",
             Self::Simulation => "simulation",
             Self::NonLedger => "non_ledger",
-            Self::Execution => "execution",
         }
     }
 }
@@ -49,18 +45,19 @@ pub struct MethodEntry {
     pub needs_rpc_indexes: bool,
 }
 
-const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> MethodEntry {
-    MethodEntry {
+const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
+    Some(MethodEntry {
         group,
         needs_rpc_indexes,
-    }
+    })
 }
 
 use MethodGroup::*;
 
-/// Every `sui.rpc` method the fullnode mounts. Methods outside the table (gRPC health,
-/// reflection, services added with `RpcService::with_custom_service`) ignore the floor.
-const METHODS: &[(&str, MethodEntry)] = &[
+/// Every `sui.rpc` method the fullnode mounts, with `None` for a method that ignores the floor.
+/// Methods outside the table (gRPC health, reflection, services added with
+/// `RpcService::with_custom_service`) ignore it too.
+const METHODS: &[(&str, Option<MethodEntry>)] = &[
     // Tip
     (
         "/sui.rpc.v2.LedgerService/GetServiceInfo",
@@ -168,20 +165,21 @@ const METHODS: &[(&str, MethodEntry)] = &[
         "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
         entry(NonLedger, false),
     ),
-    // Execution
+    // `ExecuteTransaction` never waits or refuses for the floor: the signed transaction and the
+    // validators decide its outcome, not this node's height.
     (
         "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
-        entry(Execution, false),
+        None,
     ),
 ];
 
 /// The table entry for the gRPC method at `path` (`/package.Service/Method`), `None` for a method
-/// outside the table.
+/// that ignores the floor.
 pub fn method_entry(path: &str) -> Option<MethodEntry> {
     METHODS
         .iter()
         .find(|(method, _)| *method == path)
-        .map(|(_, entry)| *entry)
+        .and_then(|(_, entry)| *entry)
 }
 
 #[cfg(test)]

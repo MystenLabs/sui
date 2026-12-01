@@ -18,17 +18,21 @@ use prometheus::Registry;
 use prometheus::register_histogram_vec_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
 use prometheus::register_int_gauge_with_registry;
+use tokio::sync::watch;
 use tower::Layer;
 use tower::Service;
 
 use super::GroupHeight;
+use super::GroupHeights;
 use super::MethodGroup;
-use super::PublishedHeights;
 use super::floor_not_reached;
 use super::method_entry;
 use super::min_checkpoint_from_headers;
 use crate::RpcError;
+use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
+use crate::reader::indexes_disabled;
+use crate::reader::not_ready;
 
 /// How long before a request's deadline its wait ends, so its refusal reaches the client before
 /// the deadline turns it into a `DEADLINE_EXCEEDED`, which nothing retries.
@@ -37,7 +41,9 @@ const DEADLINE_MARGIN: Duration = Duration::from_millis(10);
 /// Holds each opted-in request until the height of its method's group reaches the request's
 /// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
 /// the floor, or the height does not reach the floor within the wait. Requests without the
-/// header, methods outside the table and `ExecuteTransaction` pass straight through.
+/// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
+/// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
+/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`).
 ///
 /// The wait ends at the earliest of `wait_timeout` and 10ms before the client's `grpc-timeout`
 /// and the server's own timeout.
@@ -47,7 +53,8 @@ pub struct MonotonicReadLayer {
 }
 
 struct Admission {
-    heights: PublishedHeights,
+    heights: watch::Receiver<GroupHeights>,
+    has_rpc_indexes: bool,
     wait_timeout: Duration,
     max_lag: u64,
     server_timeout: Option<Duration>,
@@ -56,7 +63,8 @@ struct Admission {
 
 impl MonotonicReadLayer {
     pub fn new(
-        heights: PublishedHeights,
+        heights: watch::Receiver<GroupHeights>,
+        has_rpc_indexes: bool,
         wait_timeout: Duration,
         max_lag: u64,
         server_timeout: Option<Duration>,
@@ -65,6 +73,7 @@ impl MonotonicReadLayer {
         Self {
             admission: Arc::new(Admission {
                 heights,
+                has_rpc_indexes,
                 wait_timeout,
                 max_lag,
                 server_timeout,
@@ -133,9 +142,6 @@ impl Admission {
             return Ok(());
         };
         let group = entry.group;
-        if group == MethodGroup::Execution {
-            return Ok(());
-        }
         let floor = match min_checkpoint_from_headers(headers) {
             Ok(None) => return Ok(()),
             Ok(Some(floor)) => floor,
@@ -145,21 +151,20 @@ impl Admission {
             }
         };
 
-        if entry.needs_rpc_indexes && !self.heights.has_rpc_indexes() {
-            return Err(self.refuse(
+        if entry.needs_rpc_indexes && !self.has_rpc_indexes {
+            self.count(
                 group,
-                GroupHeight::NotServedHere(NotServedHereCause::NoRpcIndexes),
-            ));
+                "not_served_here",
+                NotServedHereCause::NoRpcIndexes.as_str(),
+            );
+            return Err(indexes_disabled());
         }
 
-        let mut height = self
-            .heights
-            .subscribe(group)
-            .expect("every group but execution has a height");
-
-        let current = *height.borrow_and_update();
-        let GroupHeight::Ready(current) = current else {
-            return Err(self.refuse(group, current));
+        let mut heights = self.heights.clone();
+        let current = heights.borrow_and_update().get(group);
+        let current = match current {
+            GroupHeight::Ready(current) => current,
+            GroupHeight::NotReady(cause) => return Err(self.refuse_not_ready(group, cause)),
         };
         if current >= floor {
             self.count(group, "served_without_wait", "");
@@ -169,15 +174,16 @@ impl Admission {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
         }
 
-        let budget = self.wait_budget(headers);
+        // The wait ends when the group reaches the floor, stops being ready, or the budget runs
+        // out; the height read after it decides the outcome either way.
         let start = std::time::Instant::now();
-        let waited = tokio::time::timeout(
-            budget,
-            height.wait_for(|height| !matches!(height, GroupHeight::Ready(h) if *h < floor)),
+        let _ = tokio::time::timeout(
+            self.wait_budget(headers),
+            heights.wait_for(
+                |heights| !matches!(heights.get(group), GroupHeight::Ready(h) if h < floor),
+            ),
         )
-        .await
-        .ok()
-        .and_then(|reached| reached.ok().map(|height| *height));
+        .await;
         if let Some(metrics) = &self.metrics {
             metrics
                 .wait_seconds
@@ -185,21 +191,14 @@ impl Admission {
                 .observe(start.elapsed().as_secs_f64());
         }
 
-        match waited {
-            Some(GroupHeight::Ready(_)) => {
+        let after = heights.borrow().get(group);
+        match after {
+            GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
                 Ok(())
             }
-            Some(other) => Err(self.refuse(group, other)),
-            None => match *height.borrow() {
-                // Published between the timeout and this read.
-                GroupHeight::Ready(last) if last >= floor => {
-                    self.count(group, "served_after_wait", "");
-                    Ok(())
-                }
-                GroupHeight::Ready(last) => Err(self.refuse_floor(group, "timed_out", floor, last)),
-                other => Err(self.refuse(group, other)),
-            },
+            GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
+            GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
         }
     }
 
@@ -213,16 +212,18 @@ impl Admission {
             .fold(self.wait_timeout, Duration::min)
     }
 
-    fn refuse(&self, group: MethodGroup, height: GroupHeight) -> RpcError {
-        let (outcome, cause) = match height {
-            GroupHeight::Ready(_) => unreachable!("a ready group is not refused for its state"),
-            GroupHeight::NotReady(cause) => ("not_ready", cause.as_str()),
-            GroupHeight::NotServedHere(cause) => ("not_served_here", cause.as_str()),
-        };
-        self.count(group, outcome, cause);
-        height
-            .refusal(group)
-            .expect("a group that is not ready has a refusal")
+    fn refuse_not_ready(&self, group: MethodGroup, cause: NotReadyCause) -> RpcError {
+        self.count(group, "not_ready", cause.as_str());
+        not_ready(
+            cause,
+            format!(
+                "this replica cannot serve {} requests that carry {} yet ({}); retry, \
+                 preferably on another replica",
+                group.as_str(),
+                super::X_SUI_MIN_CHECKPOINT,
+                cause.as_str(),
+            ),
+        )
     }
 
     fn refuse_floor(&self, group: MethodGroup, outcome: &str, floor: u64, height: u64) -> RpcError {
@@ -333,13 +334,12 @@ mod tests {
     use tower::ServiceExt;
     use tower::service_fn;
 
-    use super::super::GroupHeights;
-    use super::super::HeightPublisher;
     use super::super::X_SUI_MIN_CHECKPOINT;
     use super::super::assert_floor_not_reached;
-    use super::super::published_heights;
     use super::*;
-    use crate::reader::NotReadyCause;
+    use crate::proto::google::rpc::Status;
+    use crate::reader::assert_status_not_served_here;
+    use crate::reader::assert_status_refusal;
 
     const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
     const LIST_TRANSACTIONS: &str = "/sui.rpc.v2.LedgerService/ListTransactions";
@@ -357,59 +357,53 @@ mod tests {
         }
     }
 
-    /// Both sides of the heights a test's wait layer reads.
-    struct Heights {
-        publisher: HeightPublisher,
-        published: PublishedHeights,
+    /// The heights a test's wait layer reads, with every group at `height`, or not yet published.
+    fn heights(height: Option<u64>) -> watch::Sender<GroupHeights> {
+        watch::Sender::new(height.map_or_else(GroupHeights::starting, |height| {
+            all_at(GroupHeight::Ready(height))
+        }))
     }
 
-    impl Heights {
-        fn publish(&self, heights: GroupHeights) {
-            self.publisher.publish(heights);
-        }
-    }
-
-    /// Heights with every group at `height`, or not yet published.
-    fn heights(has_rpc_indexes: bool, height: Option<u64>) -> Heights {
-        let (publisher, published) = published_heights(has_rpc_indexes);
-        if let Some(height) = height {
-            publisher.publish(all_at(GroupHeight::Ready(height)));
-        }
-        Heights {
-            publisher,
-            published,
-        }
-    }
-
-    /// Calls `path` with `headers` through a wait layer over a service that answers `OK`.
+    /// Calls `path` with `headers` through a wait layer over a service that answers `OK`, and
+    /// returns the refusal's `google.rpc.Status`, if any.
     async fn call(
-        heights: &Heights,
+        heights: &watch::Sender<GroupHeights>,
+        has_rpc_indexes: bool,
         server_timeout: Option<Duration>,
         path: &str,
         headers: &[(&str, &str)],
-    ) -> Result<(), tonic::Status> {
-        let service =
-            MonotonicReadLayer::new(heights.published.clone(), WAIT, 1, server_timeout, None)
-                .layer(service_fn(|_request: http::Request<()>| async {
-                    Ok::<_, Infallible>(http::Response::new(()))
-                }));
+    ) -> Result<(), Status> {
+        use prost::Message;
+
+        let layer = MonotonicReadLayer::new(
+            heights.subscribe(),
+            has_rpc_indexes,
+            WAIT,
+            1,
+            server_timeout,
+            None,
+        );
+        let service = layer.layer(service_fn(|_request: http::Request<()>| async {
+            Ok::<_, Infallible>(http::Response::new(()))
+        }));
         let mut request = http::Request::builder().uri(path);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
         let response = service.oneshot(request.body(()).unwrap()).await.unwrap();
         match tonic::Status::from_header_map(response.headers()) {
-            Some(status) => Err(status),
+            Some(status) => Err(Status::decode(status.details()).unwrap()),
             None => Ok(()),
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn request_waits_until_the_height_reaches_its_floor() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
         let start = tokio::time::Instant::now();
         let mut response = Box::pin(call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5")],
@@ -417,7 +411,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
             .expect_err("held while the height is below the floor");
-        heights.publish(all_at(GroupHeight::Ready(5)));
+        heights.send_replace(all_at(GroupHeight::Ready(5)));
         response.await.unwrap();
         // Woken by the publish, not admitted by the check after its wait ran out.
         assert_eq!(start.elapsed(), Duration::from_millis(50));
@@ -425,10 +419,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn floor_not_reached_in_time_is_refused_as_retryable() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
         let start = tokio::time::Instant::now();
         let status = call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5")],
@@ -441,11 +436,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_ends_before_the_client_and_server_deadlines() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
 
         let start = tokio::time::Instant::now();
         let status = call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5"), ("grpc-timeout", "30m")],
@@ -458,6 +454,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let status = call(
             &heights,
+            true,
             Some(Duration::from_millis(40)),
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5")],
@@ -470,10 +467,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn height_more_than_max_lag_below_the_floor_is_refused_at_once() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
         let start = tokio::time::Instant::now();
         let status = call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "6")],
@@ -486,10 +484,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn floor_at_or_below_the_height_is_served_without_waiting() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
         for floor in ["0", "4"] {
             call(
                 &heights,
+                true,
                 None,
                 GET_CHECKPOINT,
                 &[(X_SUI_MIN_CHECKPOINT, floor)],
@@ -502,17 +501,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn group_that_is_not_ready_refuses_at_once() {
         // Nothing published yet.
-        let heights = heights(true, None);
+        let heights = heights(None);
         let status = call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
         .await
         .unwrap_err();
-        crate::reader::assert_refusal(
-            status_to_error(status),
+        assert_status_refusal(
+            &status,
             tonic::Code::Unavailable,
             crate::ErrorReason::NotReady,
             "starting",
@@ -520,23 +520,25 @@ mod tests {
 
         let mut published = all_at(GroupHeight::Ready(10));
         published.history = GroupHeight::NotReady(NotReadyCause::HistoryCatchingUp);
-        heights.publish(published);
+        heights.send_replace(published);
         let status = call(
             &heights,
+            true,
             None,
             LIST_TRANSACTIONS,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
         .await
         .unwrap_err();
-        crate::reader::assert_refusal(
-            status_to_error(status),
+        assert_status_refusal(
+            &status,
             tonic::Code::Unavailable,
             crate::ErrorReason::NotReady,
             "history_catching_up",
         );
         call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "10")],
@@ -547,21 +549,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn node_without_indexes_refuses_index_backed_methods() {
-        let heights = heights(false, Some(4));
+        let heights = heights(Some(4));
         let status = call(
             &heights,
+            false,
             None,
             LIST_TRANSACTIONS,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
         .await
         .unwrap_err();
-        crate::reader::assert_not_served_here(
-            status_to_error(status),
-            NotServedHereCause::NoRpcIndexes,
-        );
+        assert_status_not_served_here(&status, NotServedHereCause::NoRpcIndexes);
         call(
             &heights,
+            false,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "4")],
@@ -569,22 +570,33 @@ mod tests {
         .await
         .unwrap();
         // Without the header, nothing changes.
-        call(&heights, None, LIST_TRANSACTIONS, &[]).await.unwrap();
+        call(&heights, false, None, LIST_TRANSACTIONS, &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn requests_that_do_not_wait_pass_through() {
         // Nothing published, so any request that waited would be refused.
-        let heights = heights(true, None);
+        let heights = heights(None);
         // Without the header.
-        call(&heights, None, GET_CHECKPOINT, &[]).await.unwrap();
-        // Execution, even far behind the floor.
-        call(&heights, None, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, "1000")])
+        call(&heights, true, None, GET_CHECKPOINT, &[])
             .await
             .unwrap();
+        // Execution, even far behind the floor.
+        call(
+            &heights,
+            true,
+            None,
+            EXECUTE,
+            &[(X_SUI_MIN_CHECKPOINT, "1000")],
+        )
+        .await
+        .unwrap();
         // Methods outside the table.
         call(
             &heights,
+            true,
             None,
             "/grpc.health.v1.Health/Check",
             &[(X_SUI_MIN_CHECKPOINT, "1000")],
@@ -595,16 +607,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn malformed_header_is_invalid_argument() {
-        let heights = heights(true, Some(4));
+        let heights = heights(Some(4));
         let status = call(
             &heights,
+            true,
             None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "latest")],
         )
         .await
         .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.code, tonic::Code::InvalidArgument as i32);
     }
 
     #[test]
@@ -623,18 +636,5 @@ mod tests {
         for invalid in ["", "m", "5", "5x", "123456789m"] {
             assert_eq!(parse(invalid), None, "{invalid:?}");
         }
-    }
-
-    /// The status as the [`RpcError`] it was built from, for the refusal assertions.
-    fn status_to_error(status: tonic::Status) -> RpcError {
-        use prost::Message;
-        let proto = crate::proto::google::rpc::Status::decode(status.details()).unwrap();
-        let mut details = crate::ErrorDetails::new();
-        for detail in proto.details {
-            if let Ok(info) = detail.to_msg::<crate::proto::google::rpc::ErrorInfo>() {
-                details = details.with_error_info(info);
-            }
-        }
-        RpcError::new(status.code(), status.message()).with_details(details)
     }
 }

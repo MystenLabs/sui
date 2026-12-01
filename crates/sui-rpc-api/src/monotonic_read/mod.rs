@@ -10,9 +10,9 @@
 //!
 //! - The method table ([`method_entry`]) maps every gRPC method the fullnode mounts to its
 //!   [`MethodGroup`], which names the height its requests wait for.
-//! - [`PublishedHeights`] holds each group's current [`GroupHeight`]. On the fullnode a task
-//!   refreshes them from the node's stores whenever the executed checkpoint or the rpc indexes
-//!   advance ([`HeightChanges`]), and at no other time.
+//! - [`GroupHeights`] holds each group's current [`GroupHeight`], published as one value on a
+//!   `watch` channel. On the fullnode a task refreshes it from the node's stores whenever the
+//!   executed checkpoint or the rpc indexes advance ([`HeightChanges`]), and at no other time.
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
 //!   only the method path and the headers, never read masks or selectors.
 
@@ -21,9 +21,7 @@ mod layer;
 mod methods;
 
 pub(crate) use heights::spawn_fullnode_heights_task;
-pub use heights::{
-    GroupHeight, GroupHeights, HeightChanges, HeightPublisher, PublishedHeights, published_heights,
-};
+pub use heights::{GroupHeight, GroupHeights, HeightChanges};
 pub use layer::{MonotonicReadLayer, MonotonicReadMetrics};
 pub use methods::{MethodEntry, MethodGroup, method_entry};
 
@@ -86,21 +84,19 @@ pub fn floor_not_reached(min_checkpoint: u64, height: Option<u64>) -> RpcError {
     )
 }
 
-/// Asserts `error` is [`floor_not_reached`] for `min_checkpoint` on a replica whose first
+/// Asserts `status` is [`floor_not_reached`] for `min_checkpoint` on a replica whose first
 /// unavailable checkpoint is `first_unavailable`.
 #[cfg(test)]
 pub(crate) fn assert_floor_not_reached(
-    status: &tonic::Status,
+    status: &crate::proto::google::rpc::Status,
     min_checkpoint: u64,
     first_unavailable: u64,
 ) {
     use crate::ErrorReason;
     use crate::proto::google::rpc::ErrorInfo;
-    use prost::Message;
 
-    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
-    let details = crate::proto::google::rpc::Status::decode(status.details()).unwrap();
-    let error_infos: Vec<ErrorInfo> = details
+    assert_eq!(status.code, tonic::Code::Unavailable as i32, "{status:?}");
+    let error_infos: Vec<ErrorInfo> = status
         .details
         .iter()
         .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
