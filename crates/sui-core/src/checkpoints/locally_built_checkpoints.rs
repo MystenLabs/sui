@@ -217,13 +217,13 @@ pub struct LocallyExecutedTransactionPublisher {
     /// `active_subscribers` before loading this value into `min_checkpoint`.
     next_untouched_checkpoint: Arc<AtomicU64>,
     /// Next sequence number (`CommitQueue::head_seq`) past all slots drained
-    /// out of the queue (pushed to `sender`, dropped on `Full`/`Closed`, or
-    /// `Cancelled`), stored with `Release` after `try_send` so
-    /// `SubscriptionService` can tell a dropped tail apart from an in-flight
-    /// slot once the channel is empty.
+    /// out of the queue (pushed to `sender`, dropped, or `Cancelled`), stored
+    /// with `Release` after `try_send` so `SubscriptionService` can tell a
+    /// dropped tail apart from an in-flight slot once the channel is empty.
     drained_seq: Arc<AtomicU64>,
-    /// Total transactions dropped due to a full channel, used to rate-limit
-    /// drop warnings outside `self.state.lock()`.
+    /// Total transactions dropped due to channel backpressure (while full or
+    /// draining back to half capacity), used to rate-limit drop warnings
+    /// outside `self.state.lock()`.
     dropped_full_count: AtomicU64,
 }
 
@@ -309,7 +309,7 @@ impl LocallyExecutedTransactionPublisher {
     }
 
     fn complete_slot(&self, sequence_number: u64, state: CommitSlotState) {
-        let resume_free_capacity = (self.sender.max_capacity() / 2).max(1);
+        let resume_free_capacity = self.sender.max_capacity() / 2;
         let mut dropped_full = 0u64;
         let mut first_dropped = None;
         {
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn closed_channel_clears_dropping_state_without_counting_full_drops() {
-        let fixture = test_publisher(4, 1);
+        let mut fixture = test_publisher(4, 1);
 
         for idx in 0..5 {
             let (tx, objs) = dummy_executed_tx(idx);
@@ -581,19 +581,18 @@ mod tests {
         );
         assert!(fixture.publisher.state.lock().dropping);
 
-        let TestPublisher {
-            publisher,
-            receiver,
-            drained_seq,
-            ..
-        } = fixture;
-        drop(receiver);
+        // `close()` leaves the 4 buffered slots occupied (`capacity() == 0`),
+        // exercising the `is_closed()` check while `dropping` is active.
+        fixture.receiver.close();
         let (tx5, objs5) = dummy_executed_tx(5);
-        publisher.reserve().publish(1, tx5, objs5);
+        fixture.publisher.reserve().publish(1, tx5, objs5);
 
-        assert!(!publisher.state.lock().dropping);
-        assert_eq!(publisher.dropped_full_count.load(Ordering::Relaxed), 1);
-        assert_eq!(drained_seq.load(Ordering::Acquire), 6);
+        assert!(!fixture.publisher.state.lock().dropping);
+        assert_eq!(
+            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(fixture.drained_seq.load(Ordering::Acquire), 6);
     }
 
     #[test]

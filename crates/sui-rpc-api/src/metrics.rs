@@ -748,6 +748,7 @@ pub(crate) struct SubscriptionMetrics {
     pub(crate) terminations_total: IntCounterVec,
     pub(crate) index_wait_seconds: Histogram,
     pub(crate) index_wait_timeouts_total: IntCounter,
+    pub(crate) executed_tx_gaps_total: IntCounterVec,
 }
 
 impl SubscriptionMetrics {
@@ -813,6 +814,13 @@ impl SubscriptionMetrics {
             index_wait_timeouts_total: register_int_counter_with_registry!(
                 "subscription_index_wait_timeouts_total",
                 "Total subscription index waits that reached the 10-second timeout and dispatched the checkpoint before the index caught up.",
+                registry,
+            )
+            .unwrap(),
+            executed_tx_gaps_total: register_int_counter_vec_with_registry!(
+                "subscription_executed_tx_gaps_total",
+                "Total gaps observed on the validator executed-transaction stream, by kind.",
+                &["kind"],
                 registry,
             )
             .unwrap(),
