@@ -267,7 +267,9 @@ mod tests {
             }),
         );
         let mut request = http::Request::new(());
-        request.headers_mut().insert(X_SUI_MIN_CHECKPOINT, floor.into());
+        request
+            .headers_mut()
+            .insert(X_SUI_MIN_CHECKPOINT, floor.into());
         let response = admission.oneshot(request).await.unwrap();
 
         let status = Status::from_header_map(response.headers()).expect("a refusal");

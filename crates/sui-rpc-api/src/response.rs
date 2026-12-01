@@ -40,9 +40,9 @@ pub async fn append_info_headers(
         headers.insert(X_SUI_CHAIN, chain);
     }
 
-    if !request_headers.contains_key(X_SUI_MIN_CHECKPOINT)
-        && let Ok(latest_checkpoint) = state.reader.inner().get_latest_checkpoint()
-    {
+    let opted_in =
+        state.honors_min_checkpoint && request_headers.contains_key(X_SUI_MIN_CHECKPOINT);
+    if !opted_in && let Ok(latest_checkpoint) = state.reader.inner().get_latest_checkpoint() {
         headers.insert(X_SUI_EPOCH, latest_checkpoint.epoch().into());
         headers.insert(
             X_SUI_CHECKPOINT_HEIGHT,

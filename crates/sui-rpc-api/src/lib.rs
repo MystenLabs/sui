@@ -161,9 +161,9 @@ impl RpcService {
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
         self.metrics = Some(Arc::new(RpcMetrics::new(registry)));
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
-        self.monotonic_read_metrics = Some(Arc::new(
-            monotonic_read::MonotonicReadMetrics::new(registry),
-        ));
+        self.monotonic_read_metrics = Some(Arc::new(monotonic_read::MonotonicReadMetrics::new(
+            registry,
+        )));
     }
 
     pub fn with_custom_service<S>(&mut self, svc: S)
