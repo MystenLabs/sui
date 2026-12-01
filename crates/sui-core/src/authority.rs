@@ -1227,7 +1227,6 @@ impl AuthorityState {
 
         if epoch_store.protocol_config().enable_coin_deny_list_v2() {
             let object_store = self.get_object_store();
-            let check_migrated = epoch_store.protocol_config().enable_coin_regulation();
             // Coin types migrated to `sui::coin_regulation` are regulated by the FreezeList instead
             // of the deny list. The deny list names coin types, and the FreezeList keys them by type
             // tag.
@@ -1245,16 +1244,22 @@ impl AuthorityState {
                 )
                 .map(|coin_type| (coin_type_name(&coin_type), coin_type))
                 .collect();
+            let check_migrated = epoch_store.protocol_config().enable_coin_regulation();
+            let is_migrated: &dyn Fn(&str) -> SuiResult<bool> = if check_migrated {
+                &|name: &str| match coin_types.get(name) {
+                    Some(coin_type) => has_latest_coin_type_state(object_store.as_ref(), coin_type),
+                    None => Ok(false),
+                }
+            } else {
+                &|_: &str| Ok(false)
+            };
             check_coin_deny_list_v2_during_signing(
                 tx_data.sender(),
                 checked_input_objects,
                 receiving_objects,
                 funds_withdrawals,
                 &object_store,
-                |name| match coin_types.get(name).filter(|_| check_migrated) {
-                    Some(coin_type) => has_latest_coin_type_state(object_store.as_ref(), coin_type),
-                    None => Ok(false),
-                },
+                is_migrated,
             )?;
         }
 

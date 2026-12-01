@@ -143,13 +143,14 @@ impl RuntimeObjectResolver for VersionedChildren {
         child: &ObjectID,
         child_version_upper_bound: SequenceNumber,
     ) -> SuiResult<Option<Object>> {
-        Ok(self.0.get(child).and_then(|versions| {
-            versions
-                .iter()
-                .filter(|object| object.version() <= child_version_upper_bound)
-                .max_by_key(|object| object.version())
-                .cloned()
-        }))
+        let Some(versions) = self.0.get(child) else {
+            return Ok(None);
+        };
+        Ok(versions
+            .iter()
+            .filter(|object| object.version() <= child_version_upper_bound)
+            .max_by_key(|object| object.version())
+            .cloned())
     }
 
     fn get_object_received_at_version(

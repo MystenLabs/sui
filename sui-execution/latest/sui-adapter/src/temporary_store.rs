@@ -1197,9 +1197,9 @@ impl ExecutionState for TemporaryStore<'_> {
 
     fn freeze_list_version(&self) -> Option<SequenceNumber> {
         self.system_object_versions
-            .get(&SUI_FREEZE_LIST_OBJECT_ID)
-            .and_then(|_| self.load_implicitly_read_system_object(&SUI_FREEZE_LIST_OBJECT_ID))
-            .map(|object| object.version())
+            .get(&SUI_FREEZE_LIST_OBJECT_ID)?;
+        let object = self.load_implicitly_read_system_object(&SUI_FREEZE_LIST_OBJECT_ID)?;
+        Some(object.version())
     }
 }
 

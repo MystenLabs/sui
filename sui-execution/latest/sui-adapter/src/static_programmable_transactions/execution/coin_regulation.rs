@@ -169,7 +169,11 @@ pub(crate) fn remove_migrated_coin_types(
         .map(|(coin_type, owners)| {
             let migrated = !GAS::is_gas_type(&coin_type)
                 && has_coin_type_state(state_view, version, &coin_type).map_err(read_error)?;
-            Ok((!migrated).then_some((coin_type, owners)))
+            Ok(if migrated {
+                None
+            } else {
+                Some((coin_type, owners))
+            })
         })
         .filter_map(Result::transpose)
         .collect()

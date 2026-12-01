@@ -102,11 +102,10 @@ fn check(
 
 fn assert_read_limit(result: Result<(), ExecutionError>) {
     let err = result.unwrap_err();
-    let vm_error = err
-        .source()
-        .as_ref()
-        .and_then(|source| source.downcast_ref::<VMError>())
-        .unwrap();
+    let Some(source) = err.source() else {
+        panic!("{err:?} has no source");
+    };
+    let vm_error = source.downcast_ref::<VMError>().unwrap();
     assert_eq!(vm_error.major_status(), StatusCode::MEMORY_LIMIT_EXCEEDED);
     assert_eq!(
         vm_error.sub_status(),
