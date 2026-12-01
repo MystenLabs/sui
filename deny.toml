@@ -116,6 +116,8 @@ ignore = [
     # workspace and its dependencies; migrating off it is a large, separate
     # effort.
     "RUSTSEC-2026-0543",
+    # Remove once fastcrypto, ed25519-dalek, and bulletproofs can resolve to 5.1+.
+    { id = "RUSTSEC-2026-0620", reason = "The pinned stable toolchain excludes the affected AVX-512 backend in curve25519-dalek 4.1.3." },
 ]
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories

@@ -1862,8 +1862,10 @@ impl From<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
                 SignatureScheme::Zklogin
             }
             crate::crypto::CompressedSignature::ZkLoginV2(z) => {
-                if let Ok(authenticator) = sui_sdk_types::ZkLoginAuthenticatorV2::from_bytes(&z.0) {
-                    message.zklogin_v2 = Some((&authenticator).into());
+                if let Ok(sui_sdk_types::UserSignature::ZkLoginV2(authenticator)) =
+                    sui_sdk_types::UserSignature::from_bytes(&z.0)
+                {
+                    message.zklogin_v2 = Some(authenticator.as_ref().into());
                 }
                 SignatureScheme::ZkloginV2
             }
