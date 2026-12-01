@@ -482,8 +482,27 @@ impl ResponseHandler for RpcMetricsCallbackHandler {
             let latency = self.start.elapsed();
             self.metrics
                 .request_handler_latency
-                .with_label_values(&[self.path.as_ref()])
-                .observe(self.start.elapsed().as_secs_f64());
+                .with_label_values(&[path])
+                .observe(latency.as_secs_f64());
+
+            let waited = response
+                .extensions
+                .get::<MonotonicReadWait>()
+                .map(|MonotonicReadWait(waited)| *waited);
+            if let Some(waited) = waited {
+                self.metrics
+                    .monotonic_read_wait
+                    .with_label_values(&[path])
+                    .observe(waited.as_secs_f64());
+            }
+            self.metrics
+                .request_handler_latency_excluding_wait
+                .with_label_values(&[path])
+                .observe(
+                    latency
+                        .saturating_sub(waited.unwrap_or_default())
+                        .as_secs_f64(),
+                );
         }
         let content_type = response.headers.get(&http::header::CONTENT_TYPE);
         let status = if content_type.is_some_and(is_grpc_content_type) {
