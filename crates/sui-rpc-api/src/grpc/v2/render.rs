@@ -1,14 +1,17 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
+use move_core_types::account_address::AccountAddress;
 use move_core_types::annotated_value::MoveTypeLayout;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::Struct;
-use sui_package_resolver::{Limits as ResolverLimits, PackageStoreWithLruCache, SyncResolver};
+use sui_package_resolver::error::Error as ResolverError;
+use sui_package_resolver::{Limits as ResolverLimits, Package, SyncPackageStore, SyncResolver};
 use sui_protocol_config::{ProtocolConfig, max_across_protocol};
 use sui_rpc::{
     field::FieldMaskTree,
@@ -17,13 +20,18 @@ use sui_rpc::{
         Bcs, Display, Event, ExecutedTransaction, Object, TransactionEffects, TransactionEvents,
     },
 };
+use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::full_checkpoint_content::ObjectSet;
-use sui_types::storage::{BackingPackageStore, OverlayBackingPackageStore, RpcStateReader};
+use sui_types::is_system_package;
+use sui_types::storage::BackingPackageStore;
 
-use crate::{RpcService, reader::DisplayStore};
+use crate::RpcService;
+use crate::reader::{DisplayStore, StateReader};
 
-type CachedLayoutResolver<'a> =
-    SyncResolver<PackageStoreWithLruCache<Box<dyn BackingPackageStore + Send + Sync + 'a>>>;
+/// Upper bound on the summed serialized size of the packages in a [`PackageCache`]. A parsed
+/// framework package takes 7 to 11 times its serialized size in memory, so the cache holds
+/// roughly 150 MiB at capacity.
+const PACKAGE_CACHE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
 
 fn resolver_limits() -> ResolverLimits {
     static LIMITS: OnceLock<ResolverLimits> = OnceLock::new();
@@ -49,23 +57,141 @@ fn resolver_limits() -> ResolverLimits {
         .clone()
 }
 
-/// Reuses parsed packages while rendering a response against a fixed object overlay.
-pub(crate) struct RenderContext<'a> {
-    reader: &'a dyn RpcStateReader,
+/// Parsed Move packages read from the backing store, shared by every render through one
+/// [`StateReader`].
+///
+/// Parsing a package deserializes all of its modules, which costs far more than rendering a
+/// value, so renders share parsed packages instead of parsing them per response. The contents at
+/// a package id never change, except for system packages, which a protocol upgrade replaces in
+/// place at the same id with a higher version. A cached system package is used only while the
+/// backing store holds the same version of it.
+#[derive(Clone)]
+pub(crate) struct PackageCache(moka::sync::Cache<AccountAddress, CachedPackage>);
+
+impl PackageCache {
+    pub(crate) fn new() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(PACKAGE_CACHE_CAPACITY_BYTES)
+                .weigher(|_, cached: &CachedPackage| cached.serialized_size)
+                .build(),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct CachedPackage {
+    version: SequenceNumber,
+    serialized_size: u32,
+    package: Arc<Package>,
+}
+
+impl CachedPackage {
+    fn read(object: &sui_types::object::Object) -> sui_package_resolver::Result<Self> {
+        let Some(move_package) = object.data.try_as_package() else {
+            return Err(ResolverError::NotAPackage(object.id().into()));
+        };
+        Ok(Self {
+            version: move_package.version(),
+            serialized_size: u32::try_from(move_package.size()).unwrap_or(u32::MAX),
+            package: Arc::new(Package::read_from_package(move_package)?),
+        })
+    }
+}
+
+/// The package store of one render. A package in the render's object overlay comes from the
+/// overlay, and any other package from the backing store through the shared [`PackageCache`].
+/// Each package is resolved once per render, so every value in a response sees the same version
+/// of it.
+struct RenderPackageStore<'a> {
     overlay: Option<&'a ObjectSet>,
-    layout_resolver: OnceLock<CachedLayoutResolver<'a>>,
+    backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
+    cache: &'a PackageCache,
+    resolved: Mutex<HashMap<AccountAddress, Arc<Package>>>,
+}
+
+impl<'a> RenderPackageStore<'a> {
+    fn new(
+        overlay: Option<&'a ObjectSet>,
+        backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
+        cache: &'a PackageCache,
+    ) -> Self {
+        Self {
+            overlay,
+            backing,
+            cache,
+            resolved: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve(&self, id: AccountAddress) -> sui_package_resolver::Result<Arc<Package>> {
+        let object_id = ObjectID::from(id);
+
+        // Overlay packages stay out of the shared cache: the overlay of a simulated transaction
+        // holds packages that never reach the backing store.
+        if let Some(object) = self
+            .overlay
+            .and_then(|overlay| overlay.get_latest(&object_id))
+        {
+            return Ok(CachedPackage::read(object)?.package);
+        }
+
+        let cached = self.cache.0.get(&id);
+        if let Some(cached) = &cached
+            && !is_system_package(id)
+        {
+            return Ok(cached.package.clone());
+        }
+
+        let package_object = self
+            .backing
+            .get_package_object(&object_id)
+            .map_err(|e| ResolverError::Store {
+                store: "BackingPackageStore",
+                error: e.to_string(),
+            })?
+            .ok_or(ResolverError::PackageNotFound(id))?;
+        let object = package_object.object();
+        if let Some(cached) = cached
+            && cached.version == object.version()
+        {
+            return Ok(cached.package);
+        }
+
+        let read = CachedPackage::read(object)?;
+        self.cache.0.insert(id, read.clone());
+        Ok(read.package)
+    }
+}
+
+impl SyncPackageStore for RenderPackageStore<'_> {
+    fn fetch(&self, id: AccountAddress) -> sui_package_resolver::Result<Arc<Package>> {
+        let mut resolved = self.resolved.lock().unwrap();
+        if let Some(package) = resolved.get(&id) {
+            return Ok(package.clone());
+        }
+        let package = self.resolve(id)?;
+        resolved.insert(id, package.clone());
+        Ok(package)
+    }
+}
+
+/// Resolves type layouts for one response against a fixed object overlay.
+pub(crate) struct RenderContext<'a> {
+    reader: &'a StateReader,
+    overlay: Option<&'a ObjectSet>,
+    layout_resolver: OnceLock<SyncResolver<RenderPackageStore<'a>>>,
 }
 
 impl<'a> RenderContext<'a> {
-    pub(crate) fn empty(reader: &'a Arc<dyn RpcStateReader>) -> Self {
+    pub(crate) fn empty(reader: &'a StateReader) -> Self {
         Self::new(reader, None)
     }
 
-    pub(crate) fn new(reader: &'a Arc<dyn RpcStateReader>, overlay: Option<&'a ObjectSet>) -> Self {
+    pub(crate) fn new(reader: &'a StateReader, overlay: Option<&'a ObjectSet>) -> Self {
         Self {
-            reader: reader.as_ref(),
-            // An empty overlay can use the backing store directly.
-            overlay: overlay.filter(|objects| !objects.is_empty()),
+            reader,
+            overlay,
             layout_resolver: OnceLock::new(),
         }
     }
@@ -77,13 +203,14 @@ impl<'a> RenderContext<'a> {
         self.layout_resolver().type_layout(type_tag)
     }
 
-    fn layout_resolver(&self) -> &CachedLayoutResolver<'a> {
+    fn layout_resolver(&self) -> &SyncResolver<RenderPackageStore<'a>> {
         self.layout_resolver.get_or_init(|| {
-            let mut store = self.reader.layout_package_store();
-            if let Some(overlay) = self.overlay {
-                store = Box::new(OverlayBackingPackageStore::new(overlay, store));
-            }
-            SyncResolver::new_with_limits(PackageStoreWithLruCache::new(store), resolver_limits())
+            let store = RenderPackageStore::new(
+                self.overlay,
+                self.reader.inner().layout_package_store(),
+                self.reader.package_cache(),
+            );
+            SyncResolver::new_with_limits(store, resolver_limits())
         })
     }
 }
@@ -114,7 +241,7 @@ impl RpcService {
         message
     }
 
-    /// Render a Move value as JSON using the response's package cache and overlay.
+    /// Render a Move value as JSON.
     fn render_json(
         &self,
         struct_tag: &StructTag,
@@ -464,5 +591,154 @@ fn object_type_to_string(object_type: sui_types::base_types::ObjectType) -> Stri
         sui_types::base_types::ObjectType::Struct(move_object_type) => {
             move_object_type.to_canonical_string(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use move_binary_format::CompiledModule;
+    use move_binary_format::file_format::basic_test_module;
+    use move_core_types::identifier::Identifier;
+    use sui_types::MOVE_STDLIB_ADDRESS;
+    use sui_types::base_types::TransactionDigest;
+    use sui_types::error::SuiResult;
+    use sui_types::object::Object as StoredObject;
+    use sui_types::storage::PackageObject;
+
+    use super::*;
+
+    /// A module `<address>::<name>` that defines `struct Bar { x: u64 }`.
+    fn module(address: AccountAddress, name: &str) -> CompiledModule {
+        let mut module = basic_test_module();
+        module.address_identifiers[0] = address;
+        module.identifiers[0] = Identifier::new(name).unwrap();
+        module
+    }
+
+    /// The `0x1` system package at `version`, with one module per name in `modules`.
+    fn stdlib_package(version: u64, modules: &[&str]) -> StoredObject {
+        let modules: Vec<_> = modules
+            .iter()
+            .map(|name| module(MOVE_STDLIB_ADDRESS, name))
+            .collect();
+        StoredObject::new_system_package(
+            &modules,
+            SequenceNumber::from_u64(version),
+            vec![],
+            TransactionDigest::genesis_marker(),
+        )
+    }
+
+    /// A non-system package at `0x42` with one module `a`.
+    fn user_package() -> StoredObject {
+        StoredObject::new_package_for_testing(
+            &[module(AccountAddress::from_suffix(0x42), "a")],
+            TransactionDigest::genesis_marker(),
+            [],
+        )
+        .unwrap()
+    }
+
+    /// A backing store holding the latest version of each package, which a test can replace.
+    #[derive(Default)]
+    struct TestPackageStore {
+        packages: Mutex<BTreeMap<ObjectID, StoredObject>>,
+        reads: AtomicUsize,
+    }
+
+    impl TestPackageStore {
+        fn put(&self, package: StoredObject) {
+            self.packages.lock().unwrap().insert(package.id(), package);
+        }
+    }
+
+    impl BackingPackageStore for TestPackageStore {
+        fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self
+                .packages
+                .lock()
+                .unwrap()
+                .get(package_id)
+                .cloned()
+                .map(PackageObject::new))
+        }
+    }
+
+    /// Resolves the layout of `type_tag` in a render of its own, as one response does.
+    fn render_layout(
+        store: &TestPackageStore,
+        cache: &PackageCache,
+        overlay: Option<&ObjectSet>,
+        type_tag: &str,
+    ) -> sui_package_resolver::Result<MoveTypeLayout> {
+        SyncResolver::new(RenderPackageStore::new(overlay, Box::new(store), cache))
+            .type_layout(type_tag.parse().unwrap())
+    }
+
+    #[test]
+    fn render_uses_system_package_upgraded_in_store() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        render_layout(&store, &cache, None, "0x1::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x1::b::Bar").unwrap_err();
+
+        store.put(stdlib_package(2, &["a", "b"]));
+        render_layout(&store, &cache, None, "0x1::b::Bar").unwrap();
+    }
+
+    #[test]
+    fn renders_share_unchanged_system_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        let fetch = || {
+            RenderPackageStore::new(None, Box::new(&store), &cache)
+                .fetch(MOVE_STDLIB_ADDRESS)
+                .unwrap()
+        };
+
+        assert!(Arc::ptr_eq(&fetch(), &fetch()));
+    }
+
+    #[test]
+    fn renders_share_parsed_non_system_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(user_package());
+
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn render_prefers_latest_overlay_package_over_cached_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        render_layout(&store, &cache, None, "0x1::a::Bar").unwrap();
+        // An end-of-epoch checkpoint holds both the version a system package upgrade read and
+        // the version it wrote.
+        let mut overlay = ObjectSet::default();
+        overlay.insert(stdlib_package(1, &["a"]));
+        overlay.insert(stdlib_package(2, &["a", "b"]));
+
+        render_layout(&store, &cache, Some(&overlay), "0x1::b::Bar").unwrap();
+    }
+
+    #[test]
+    fn overlay_package_stays_out_of_shared_cache() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        let mut overlay = ObjectSet::default();
+        overlay.insert(user_package());
+
+        render_layout(&store, &cache, Some(&overlay), "0x42::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap_err();
     }
 }

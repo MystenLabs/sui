@@ -42,6 +42,7 @@ mysten-network.workspace = true
 sui-http.workspace = true
 sui-protocol-config.workspace = true
 sui-package-resolver.workspace = true
+moka.workspace = true
 move-binary-format.workspace = true
 move-core-types.workspace = true
 sui-transaction-builder.workspace = true

@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Package source for response-local layout resolution.
+//! Package source for RPC layout resolution.
 //!
 //! [`RpcStateReader::layout_package_store`] supplies packages from the typed
 //! [`RpcStoreSchema`] CFs. RPC rendering adds its overlay and parsed-package cache.

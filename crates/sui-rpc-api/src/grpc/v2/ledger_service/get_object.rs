@@ -196,7 +196,7 @@ pub fn get_object(
         validate_get_object_requests(std::slice::from_ref(&request), read_mask, false)?;
     let upper_bound = load_at_checkpoint_upper_bound(service, &requests)?;
     let (object_id, selector) = requests[0];
-    let render_context = RenderContext::empty(service.reader.inner());
+    let render_context = RenderContext::empty(&service.reader);
     let read = get_object_impl(
         service,
         object_id,
@@ -230,7 +230,7 @@ pub fn batch_get_objects(
     let (requests, read_mask) = validate_get_object_requests(&requests, read_mask, true)?;
 
     let upper_bound = load_at_checkpoint_upper_bound(service, &requests)?;
-    let render_context = RenderContext::empty(service.reader.inner());
+    let render_context = RenderContext::empty(&service.reader);
     let reads: Vec<_> = requests
         .iter()
         .map(|&(object_id, selector)| {

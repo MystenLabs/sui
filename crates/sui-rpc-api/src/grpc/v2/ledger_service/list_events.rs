@@ -636,7 +636,7 @@ fn render_event_chunk(
                     ),
                 )
             })?;
-        let render_context = RenderContext::empty(service.reader.inner());
+        let render_context = RenderContext::empty(&service.reader);
         let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
         sui_macros::fail_point_if!("corrupt_authenticated_event", || {
             if let Some(bcs) = proto_event.contents.as_mut() {
