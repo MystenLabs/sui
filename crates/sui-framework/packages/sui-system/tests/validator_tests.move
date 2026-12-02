@@ -532,16 +532,68 @@ fun validator_update_candidate_metadata_invalid_protocol_pubkey_length() {
     abort
 }
 
+#[test, expected_failure(abort_code = sui_system::validator::EInvalidProofOfPossessionLength)]
+fun validator_new_proof_of_possession_incorrect_length() {
+    let ctx = &mut tx_context::dummy();
+    let _validator = new_with_protocol_key(
+        validator_builder::valid_protocol_pubkey(),
+        vector::tabulate!(96, |_| 0),
+        ctx,
+    );
+
+    abort
+}
+
+#[test, expected_failure(abort_code = sui_system::validator::EInvalidProofOfPossessionLength)]
+fun validator_update_metadata_invalid_proof_of_possession_length() {
+    let ctx = &mut tx_context::dummy();
+    let mut validator = validator_builder::preset(0).build(ctx);
+
+    validator.update_next_epoch_protocol_pubkey(
+        validator_builder::valid_protocol_pubkey(),
+        vector::tabulate!(96, |_| 0),
+    );
+
+    abort
+}
+
+#[test, expected_failure(abort_code = sui_system::validator::EInvalidProofOfPossessionLength)]
+fun validator_update_candidate_metadata_invalid_proof_of_possession_length() {
+    let ctx = &mut tx_context::dummy();
+    let mut validator = validator_builder::preset(0).build(ctx);
+
+    validator.update_candidate_protocol_pubkey(
+        validator_builder::valid_protocol_pubkey(),
+        vector::tabulate!(96, |_| 0),
+    );
+
+    abort
+}
+
 /// Build a validator through `validator::new`, using preset 0 for every field except the
 /// protocol pubkey.
 fun new_with_protocol_pubkey(protocol_pubkey_bytes: vector<u8>, ctx: &mut TxContext): Validator {
+    new_with_protocol_key(
+        protocol_pubkey_bytes,
+        validator_preset::preset(0).proof_of_possession(),
+        ctx,
+    )
+}
+
+/// Build a validator through `validator::new`, using preset 0 for every field except the
+/// protocol pubkey and the proof of possession.
+fun new_with_protocol_key(
+    protocol_pubkey_bytes: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &mut TxContext,
+): Validator {
     let preset = validator_preset::preset(0);
     validator::new(
         preset.account_address(),
         protocol_pubkey_bytes,
         preset.network_pubkey_bytes(),
         preset.worker_pubkey_bytes(),
-        preset.proof_of_possession(),
+        proof_of_possession,
         preset.name(),
         preset.description(),
         preset.image_url(),

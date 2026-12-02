@@ -450,6 +450,8 @@ const MAINNET_USDB: &str =
 // Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
+//              Accept only the compressed encoding of BLS12-381 protocol public keys in
+//              validator metadata verification.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1282,6 +1284,11 @@ struct FeatureFlags {
     // If true perform consistent verification of metadata
     #[serde(skip_serializing_if = "is_false")]
     validator_metadata_verify_v2: bool,
+
+    // If true, validator metadata verification accepts only the compressed (96-byte) encoding
+    // of the BLS12-381 protocol public key.
+    #[serde(skip_serializing_if = "is_false")]
+    validator_metadata_require_compressed_protocol_pubkey: bool,
 
     // If true, defer transactions with unpaid consensus amplification
     // (where duplicate count exceeds gas_price / RGP + 1)
@@ -5153,6 +5160,8 @@ impl ProtocolConfig {
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
                     cfg.max_freeze_list_address_reads = Some(10_000);
+                    cfg.feature_flags
+                        .validator_metadata_require_compressed_protocol_pubkey = true;
                 }
                 // Use this template when making changes:
                 //

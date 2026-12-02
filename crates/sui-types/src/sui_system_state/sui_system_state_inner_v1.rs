@@ -17,7 +17,7 @@ use crate::multiaddr::Multiaddr;
 use crate::storage::ObjectStore;
 use crate::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use anyhow::Result;
-use fastcrypto::traits::ToFromBytes;
+use fastcrypto::traits::{ToFromBytes, VerifyingKey};
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 
@@ -123,8 +123,25 @@ impl VerifiedValidatorMetadataV1 {
 impl ValidatorMetadataV1 {
     /// Verify validator metadata and return a verified version (on success) or error code (on failure)
     pub fn verify(&self, metadata_v2: bool) -> Result<VerifiedValidatorMetadataV1, u64> {
-        let protocol_pubkey = AuthorityPublicKey::from_bytes(self.protocol_pubkey_bytes.as_ref())
-            .map_err(|_| E_METADATA_INVALID_PUBKEY)?;
+        self.verify_with_options(metadata_v2, false)
+    }
+
+    /// Verify validator metadata like [`Self::verify`]. If `require_compressed_protocol_pubkey`
+    /// is true, the current and next-epoch protocol public keys must be exactly
+    /// `AuthorityPublicKey::LENGTH` (96) bytes.
+    pub fn verify_with_options(
+        &self,
+        metadata_v2: bool,
+        require_compressed_protocol_pubkey: bool,
+    ) -> Result<VerifiedValidatorMetadataV1, u64> {
+        let parse_protocol_pubkey = |bytes: &[u8]| {
+            if require_compressed_protocol_pubkey && bytes.len() != AuthorityPublicKey::LENGTH {
+                return Err(E_METADATA_INVALID_PUBKEY);
+            }
+            AuthorityPublicKey::from_bytes(bytes).map_err(|_| E_METADATA_INVALID_PUBKEY)
+        };
+
+        let protocol_pubkey = parse_protocol_pubkey(&self.protocol_pubkey_bytes)?;
 
         // Verify proof of possession for the protocol key
         let pop = AuthoritySignature::from_bytes(self.proof_of_possession_bytes.as_ref())
@@ -164,10 +181,7 @@ impl ValidatorMetadataV1 {
 
         let next_epoch_protocol_pubkey = match self.next_epoch_protocol_pubkey_bytes.clone() {
             None => Ok::<Option<AuthorityPublicKey>, u64>(None),
-            Some(bytes) => Ok(Some(
-                AuthorityPublicKey::from_bytes(bytes.as_ref())
-                    .map_err(|_| E_METADATA_INVALID_PUBKEY)?,
-            )),
+            Some(bytes) => Ok(Some(parse_protocol_pubkey(&bytes)?)),
         }?;
 
         let next_epoch_pop = match self.next_epoch_proof_of_possession.clone() {
@@ -775,3 +789,7 @@ pub struct UnverifiedValidatorOperationCapV1 {
     pub id: ObjectID,
     pub authorizer_validator_address: SuiAddress,
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/validator_metadata_tests.rs"]
+mod validator_metadata_tests;
