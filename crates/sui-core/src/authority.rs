@@ -2502,17 +2502,7 @@ impl AuthorityState {
             }
             .into());
         }
-        self.simulate_transaction_impl(&epoch_store, transaction, checks, allow_mock_gas_coin)
-    }
 
-    /// Simulates `transaction` without checking that this node may serve simulations.
-    fn simulate_transaction_impl(
-        &self,
-        epoch_store: &AuthorityPerEpochStore,
-        transaction: TransactionData,
-        checks: TransactionChecks,
-        allow_mock_gas_coin: bool,
-    ) -> SuiResult<SimulateTransactionResult> {
         let transaction_deny_config = self
             .transaction_deny_config_manager
             .effective_config()

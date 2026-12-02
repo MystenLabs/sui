@@ -7,7 +7,10 @@ use crate::{
     static_programmable_transactions::{
         env::Env,
         linking::ast as A,
-        loading::ast::{self as L},
+        loading::{
+            ast::{self as L},
+            invariant_checks,
+        },
         metering::{self, translation_meter::TranslationMeter},
         typing::invariant_checks::linkage_consistency,
     },
@@ -77,6 +80,7 @@ pub(crate) fn transaction<Mode: ExecutionMode>(
         unified_linkage,
     };
     metering::loading::meter::<Mode::Error>(meter, &loaded_tx)?;
+    invariant_checks::transaction::<Mode>(&loaded_tx)?;
     Ok(loaded_tx)
 }
 

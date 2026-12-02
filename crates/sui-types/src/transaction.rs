@@ -3578,7 +3578,10 @@ impl TransactionDataAPI for TransactionDataV1 {
                 Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
                     *owner == self.sender()
                 }
-                _ => false,
+                Owner::ObjectOwner(_)
+                | Owner::Shared { .. }
+                | Owner::Immutable
+                | Owner::Party { .. } => false,
             };
             if !sender_owned {
                 return Err(invalid(format!(

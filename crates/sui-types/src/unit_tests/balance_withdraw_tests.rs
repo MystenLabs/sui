@@ -818,6 +818,23 @@ fn test_check_seize_auth_inputs_rejects_other_withdrawals() {
 }
 
 #[test]
+fn test_check_seize_auth_inputs_allows_gas_withdrawals() {
+    let sender = SuiAddress::random_for_testing_only();
+    let frozen = SuiAddress::random_for_testing_only();
+    let auth = seize_auth_object(GAS::type_tag(), frozen, sender);
+    let inputs = owned_inputs(&[&auth]);
+    let chain_id = ChainIdentifier::from(CheckpointDigest::default());
+    let gas_coin_reservation = ParsedObjectRefWithdrawal::new(ObjectID::random(), 0, 5000)
+        .encode(SequenceNumber::new(), chain_id);
+    // Gas from the sender's address balance, then from a coin reservation.
+    for payment in [vec![], vec![gas_coin_reservation]] {
+        let mut tx = seize_tx(sender, &[(frozen, &auth)]);
+        tx.gas_data_mut().payment = payment;
+        tx.check_seize_auth_inputs(&inputs, SEIZE_EPOCH).unwrap();
+    }
+}
+
+#[test]
 fn test_check_seize_auth_inputs_requires_later_epoch() {
     let sender = SuiAddress::random_for_testing_only();
     let frozen = SuiAddress::random_for_testing_only();

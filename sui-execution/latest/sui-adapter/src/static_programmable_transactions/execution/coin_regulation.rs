@@ -169,7 +169,7 @@ pub(crate) fn check_address_balance_seizes(
     address_balance_seizes: &AddressBalanceSeizes,
     events: &[AccumulatorEvent],
 ) -> Result<(), ExecutionError> {
-    let balance_types: BTreeMap<SuiAddress, (&TypeTag, TypeTag)> = seize_auths
+    let seize_balance_types: BTreeMap<SuiAddress, (&TypeTag, TypeTag)> = seize_auths
         .iter()
         .map(|(address, coin_type)| (*address, (coin_type, Balance::type_tag(coin_type.clone()))))
         .collect();
@@ -181,7 +181,7 @@ pub(crate) fn check_address_balance_seizes(
             continue;
         };
         let address = event.write.address.address;
-        let Some((coin_type, balance_type)) = balance_types.get(&address) else {
+        let Some((coin_type, balance_type)) = seize_balance_types.get(&address) else {
             continue;
         };
         if *balance_type != event.write.address.ty {

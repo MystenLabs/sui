@@ -1809,7 +1809,7 @@ fn withdrawal_funds_type(ty: &Type) -> Result<TypeTag, ExecutionError> {
 }
 
 /// The reservation of each `Seize` withdrawal, which signing backs with the frozen address's
-/// SeizeAuth and allows only without other withdrawals.
+/// SeizeAuth and allows only without other input withdrawals.
 fn address_balance_seizes(
     seize_auths: &SeizeAuths,
     withdrawals: &[T::WithdrawalInput],
@@ -1835,7 +1835,9 @@ fn address_balance_seizes(
             invariant_violation!("A seize withdraws a Balance<T>, got {funds_type}");
         };
         assert_invariant!(
-            seize_auths.get(&frozen_address) == Some(&coin_type),
+            seize_auths
+                .get(&frozen_address)
+                .is_some_and(|t| *t == coin_type),
             "A seize has the SeizeAuth for its address and type, as checked at signing"
         );
         let Ok(amount) = u128::try_from(withdrawal.amount) else {

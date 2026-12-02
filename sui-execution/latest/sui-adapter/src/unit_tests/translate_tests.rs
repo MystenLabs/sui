@@ -3,12 +3,17 @@
 
 use crate::execution_mode::Normal;
 use crate::static_programmable_transactions::loading::{
-    ast::WithdrawalSource, translate::withdrawal_source,
+    ast::{FundsWithdrawalArg, InputArg, InputType, Inputs, Type, WithdrawalSource},
+    invariant_checks::seize_withdrawals,
+    translate::withdrawal_source,
 };
+use move_core_types::{account_address::AccountAddress, u256::U256};
 use sui_protocol_config::ProtocolConfig;
 use sui_types::{
     base_types::{ObjectID, SuiAddress, TxContext},
     digests::TransactionDigest,
+    error::ExecutionErrorTrait,
+    execution_status::ExecutionErrorKind,
     transaction::WithdrawFrom,
 };
 
@@ -69,4 +74,33 @@ fn withdrawal_sources() {
         source,
         WithdrawalSource::Allowance { funder: f, id } if f == funder.into() && id == allowance
     ));
+}
+
+fn seize_input(frozen_address: AccountAddress) -> (InputArg, InputType) {
+    let withdrawal = InputArg::FundsWithdrawal(FundsWithdrawalArg {
+        from_compatibility_object: false,
+        ty: Type::U64,
+        source: WithdrawalSource::Seize {
+            frozen_address,
+            seize_auth: ObjectID::random(),
+        },
+        amount: U256::from(1u8),
+    });
+    (withdrawal, InputType::Fixed(Type::U64))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "at most one FrozenAddress withdrawal per frozen address")
+)]
+fn one_seize_per_frozen_address() {
+    let frozen = AccountAddress::random();
+    let other = AccountAddress::random();
+    let inputs: Inputs = vec![seize_input(frozen), seize_input(other)];
+    seize_withdrawals::verify::<Normal>(&inputs).unwrap();
+
+    let inputs: Inputs = vec![seize_input(frozen), seize_input(other), seize_input(frozen)];
+    let error = seize_withdrawals::verify::<Normal>(&inputs).unwrap_err();
+    assert_eq!(error.kind(), &ExecutionErrorKind::InvariantViolation);
 }

@@ -267,7 +267,10 @@ pub fn sender_seize_auths<'a>(
             Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
                 *owner == sender
             }
-            _ => false,
+            Owner::ObjectOwner(_)
+            | Owner::Shared { .. }
+            | Owner::Immutable
+            | Owner::Party { .. } => false,
         };
         if !sender_owned {
             continue;

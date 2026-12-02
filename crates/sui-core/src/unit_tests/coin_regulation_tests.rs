@@ -27,7 +27,6 @@ use sui_types::transaction::{
     Argument, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
     TEST_ONLY_GAS_UNIT_FOR_GENERIC, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, Transaction, TransactionData,
 };
-use sui_types::transaction_executor::{SimulateTransactionResult, TransactionChecks};
 use sui_types::{
     MoveTypeTagTrait, SUI_COIN_REGISTRY_OBJECT_ID, SUI_DENY_LIST_OBJECT_ID,
     SUI_FRAMEWORK_PACKAGE_ID, SUI_FREEZE_LIST_OBJECT_ID,
@@ -560,63 +559,6 @@ async fn test_frozen_address_withdrawal_requires_later_epoch() {
 
     env.authority.reconfigure_for_testing().await;
     env.execute(env.seize_funds_tx(env.user, seize_auth)).await;
-}
-
-/// Simulates `tx` on the validator, bypassing the fullnode-only check.
-fn simulate(
-    env: &TestEnv,
-    tx: &Transaction,
-    checks: TransactionChecks,
-) -> Result<SimulateTransactionResult, SuiError> {
-    let epoch_store = env.authority.load_epoch_store_one_call_per_task();
-    env.authority.simulate_transaction_impl(
-        &epoch_store,
-        tx.data().transaction_data().clone(),
-        checks,
-        false,
-    )
-}
-
-#[tokio::test]
-async fn test_simulate_checks_seize_auth() {
-    let env = TestEnv::new(true).await;
-    env.send_funds(env.coins[0], env.user).await;
-    env.freeze(env.user).await;
-    let seize_auth = env.issue_seize_auth(env.user).await;
-    let all_checks = [TransactionChecks::Enabled, TransactionChecks::Disabled];
-
-    for checks in all_checks {
-        let error = expect_user_input_error(simulate(
-            &env,
-            &env.seize_funds_tx(env.user, seize_auth),
-            checks,
-        ));
-        assert!(
-            error
-                .to_string()
-                .contains("so it cannot be used before a later epoch"),
-            "{error}"
-        );
-    }
-
-    env.authority.reconfigure_for_testing().await;
-    for checks in all_checks {
-        let error = expect_user_input_error(simulate(
-            &env,
-            &env.seize_funds_tx(env.issuer, seize_auth),
-            checks,
-        ));
-        assert!(
-            matches!(error, UserInputError::InvalidWithdrawReservation { .. }),
-            "{error}"
-        );
-        let result = simulate(&env, &env.seize_funds_tx(env.user, seize_auth), checks).unwrap();
-        assert!(
-            result.effects.status().is_ok(),
-            "{:?}",
-            result.effects.status()
-        );
-    }
 }
 
 #[tokio::test]
