@@ -45,7 +45,6 @@ use sui_types::full_checkpoint_content::ExecutedTransaction;
 use sui_types::full_checkpoint_content::LocallyExecutedTransaction;
 use sui_types::full_checkpoint_content::ObjectSet;
 use sui_types::transaction::TransactionDataAPI as _;
-use tokio::sync::mpsc;
 use tracing::trace;
 
 use super::ExecutedTransactionMatches;
@@ -527,14 +526,9 @@ impl SubscriptionMatcher {
                             trace!("successfully enqueued start frame for subscriber");
                             sub.checkpoints_since_frame = 0;
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            trace!("unable to enqueue start frame for closed subscriber");
-                            departed.push((id, SubscriptionTerminationReason::ClientClosed));
-                            continue;
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            trace!("unable to enqueue start frame for slow subscriber");
-                            departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+                        Err(reason) => {
+                            trace!(?reason, "unable to enqueue start frame for subscriber");
+                            departed.push((id, reason));
                             continue;
                         }
                     }
@@ -580,13 +574,9 @@ impl SubscriptionMatcher {
                     trace!("successfully enqueued update for subscriber");
                     sub.checkpoints_since_frame = 0;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    trace!("unable to enqueue update for closed subscriber");
-                    departed.push((id, SubscriptionTerminationReason::ClientClosed));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    trace!("unable to enqueue update for slow subscriber");
-                    departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+                Err(reason) => {
+                    trace!(?reason, "unable to enqueue update for subscriber");
+                    departed.push((id, reason));
                 }
             }
         }
@@ -976,13 +966,12 @@ impl ExecutedSubscriptionMatcher {
                     trace!("successfully enqueued executed watermark tick for subscriber");
                     sub.checkpoints_since_frame = 0;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    trace!("unable to enqueue executed watermark tick for closed subscriber");
-                    departed.push((id, SubscriptionTerminationReason::ClientClosed));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    trace!("unable to enqueue executed watermark tick for slow subscriber");
-                    departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+                Err(reason) => {
+                    trace!(
+                        ?reason,
+                        "unable to enqueue executed watermark tick for subscriber"
+                    );
+                    departed.push((id, reason));
                 }
             }
         }
@@ -1028,13 +1017,12 @@ fn deliver_executed_tx(
                     .map_or(cp, |highest| highest.max(cp)),
             );
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            trace!("unable to enqueue executed transaction update for closed subscriber");
-            departed.push((id, SubscriptionTerminationReason::ClientClosed));
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            trace!("unable to enqueue executed transaction update for slow subscriber");
-            departed.push((id, SubscriptionTerminationReason::SlowConsumer));
+        Err(reason) => {
+            trace!(
+                ?reason,
+                "unable to enqueue executed transaction update for subscriber"
+            );
+            departed.push((id, reason));
         }
     }
 }

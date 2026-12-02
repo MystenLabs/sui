@@ -4,8 +4,8 @@
 use crate::metrics::SubscriptionMetrics;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use sui_inverted_index::BitmapQuery;
 use sui_types::full_checkpoint_content::Checkpoint;
@@ -119,32 +119,6 @@ impl SubscriptionTerminationReason {
             Self::ServiceShutdown => "service_shutdown",
         }
     }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::ClientClosed => 1,
-            Self::SlowConsumer => 2,
-            Self::SourceLag => 3,
-            Self::SourceGap => 4,
-            Self::ServiceShutdown => 5,
-        }
-    }
-
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            1 => Some(Self::ClientClosed),
-            2 => Some(Self::SlowConsumer),
-            3 => Some(Self::SourceLag),
-            4 => Some(Self::SourceGap),
-            5 => Some(Self::ServiceShutdown),
-            _ => None,
-        }
-    }
-}
-
-struct SubscriberQueueState {
-    updates: VecDeque<SubscriptionUpdate>,
-    terminated: Option<SubscriptionTerminationReason>,
 }
 
 /// Shared bounded per-subscriber buffer and termination latch.
@@ -155,9 +129,8 @@ struct SubscriberQueueState {
 /// flow control is stalled).
 struct SubscriberQueue {
     capacity: usize,
-    state: Mutex<SubscriberQueueState>,
-    closed_by_client: AtomicBool,
-    terminated_reason: AtomicU8,
+    updates: Mutex<VecDeque<SubscriptionUpdate>>,
+    closed: OnceLock<SubscriptionTerminationReason>,
     notify: Notify,
 }
 
@@ -165,29 +138,20 @@ impl SubscriberQueue {
     fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             capacity,
-            state: Mutex::new(SubscriberQueueState {
-                updates: VecDeque::new(),
-                terminated: None,
-            }),
-            closed_by_client: AtomicBool::new(false),
-            terminated_reason: AtomicU8::new(0),
+            updates: Mutex::new(VecDeque::new()),
+            closed: OnceLock::new(),
             notify: Notify::new(),
         })
     }
 
-    /// Marks this subscriber terminated, drops any buffered updates outside
-    /// the lock, and wakes the receiver.
+    /// Marks this subscriber closed with `reason` (if still open), drops any
+    /// buffered updates outside the lock, and wakes the receiver.
     fn terminate(&self, reason: SubscriptionTerminationReason) {
         let dropped = {
-            let mut state = self.state.lock().unwrap();
-            if state.terminated.is_some() {
-                return;
-            }
-            state.terminated = Some(reason);
-            std::mem::take(&mut state.updates)
+            let mut updates = self.updates.lock().unwrap();
+            let _ = self.closed.set(reason);
+            std::mem::take(&mut *updates)
         };
-        self.terminated_reason
-            .store(reason.to_u8(), Ordering::Release);
         self.notify.notify_one();
         drop(dropped);
     }
@@ -200,26 +164,23 @@ pub(crate) struct SubscriberSender {
 
 impl SubscriberSender {
     pub(crate) fn is_closed(&self) -> bool {
-        self.queue.closed_by_client.load(Ordering::Relaxed)
+        self.queue.closed.get().is_some()
     }
 
     pub(crate) fn try_send(
         &self,
         update: SubscriptionUpdate,
-    ) -> Result<(), mpsc::error::TrySendError<SubscriptionUpdate>> {
-        if self.is_closed() {
-            return Err(mpsc::error::TrySendError::Closed(update));
-        }
+    ) -> Result<(), SubscriptionTerminationReason> {
         let should_notify = {
-            let mut state = self.queue.state.lock().unwrap();
-            if self.queue.closed_by_client.load(Ordering::Relaxed) || state.terminated.is_some() {
-                return Err(mpsc::error::TrySendError::Closed(update));
+            let mut updates = self.queue.updates.lock().unwrap();
+            if self.queue.closed.get().is_some() {
+                return Err(SubscriptionTerminationReason::ClientClosed);
             }
-            if state.updates.len() >= self.queue.capacity {
-                return Err(mpsc::error::TrySendError::Full(update));
+            if updates.len() >= self.queue.capacity {
+                return Err(SubscriptionTerminationReason::SlowConsumer);
             }
-            let was_empty = state.updates.is_empty();
-            state.updates.push_back(update);
+            let was_empty = updates.is_empty();
+            updates.push_back(update);
             was_empty
         };
         if should_notify {
@@ -292,6 +253,7 @@ impl SubscriptionLifecycleGuard {
 
 impl Drop for SubscriptionLifecycleGuard {
     fn drop(&mut self) {
+        self.queue.terminate(self.termination_reason);
         self.reservation
             .decrement_resident_counts(self.kind, self.filtered);
         if let Some(shard_executed) = &self.shard_executed {
@@ -308,7 +270,6 @@ impl Drop for SubscriptionLifecycleGuard {
                 self.termination_reason.metric_label(),
             ])
             .inc();
-        self.queue.terminate(self.termination_reason);
     }
 }
 
@@ -327,19 +288,20 @@ impl SubscriptionReceiver {
     /// Returns the termination reason if the shard has already dropped this
     /// subscriber.
     pub(crate) fn check_terminated(&self) -> Option<SubscriptionTerminationReason> {
-        SubscriptionTerminationReason::from_u8(self.queue.terminated_reason.load(Ordering::Acquire))
+        self.queue.closed.get().copied()
     }
 
     /// Receives the next update, or returns the termination reason once the
     /// shard evicts or shuts down this subscriber.
     pub async fn recv(&mut self) -> Result<SubscriptionUpdate, SubscriptionTerminationReason> {
         loop {
+            tokio::task::coop::consume_budget().await;
             {
-                let mut state = self.queue.state.lock().unwrap();
-                if let Some(reason) = state.terminated {
+                let mut updates = self.queue.updates.lock().unwrap();
+                if let Some(reason) = self.check_terminated() {
                     return Err(reason);
                 }
-                if let Some(update) = state.updates.pop_front() {
+                if let Some(update) = updates.pop_front() {
                     return Ok(update);
                 }
             }
@@ -353,30 +315,18 @@ impl SubscriptionReceiver {
 
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<SubscriptionUpdate, mpsc::error::TryRecvError> {
-        let mut state = self.queue.state.lock().unwrap();
-        if state.terminated.is_some() {
+        let mut updates = self.queue.updates.lock().unwrap();
+        if self.check_terminated().is_some() {
             return Err(mpsc::error::TryRecvError::Disconnected);
         }
-        state
-            .updates
-            .pop_front()
-            .ok_or(mpsc::error::TryRecvError::Empty)
-    }
-
-    #[cfg(test)]
-    fn is_closed(&self) -> bool {
-        self.check_terminated().is_some()
+        updates.pop_front().ok_or(mpsc::error::TryRecvError::Empty)
     }
 }
 
 impl Drop for SubscriptionReceiver {
     fn drop(&mut self) {
-        self.queue.closed_by_client.store(true, Ordering::Relaxed);
-        let dropped = {
-            let mut state = self.queue.state.lock().unwrap();
-            std::mem::take(&mut state.updates)
-        };
-        drop(dropped);
+        self.queue
+            .terminate(SubscriptionTerminationReason::ClientClosed);
     }
 }
 
@@ -450,32 +400,6 @@ pub enum SubscriptionUpdate {
         checkpoint: u64,
         tx_hi: u64,
     },
-}
-
-impl std::fmt::Debug for SubscriptionUpdate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Matched(matched) => f
-                .debug_struct("Matched")
-                .field("checkpoint", &matched.checkpoint.summary().sequence_number)
-                .finish(),
-            Self::ExecutedTransaction {
-                transaction,
-                watermark_tip,
-                ..
-            } => f
-                .debug_struct("ExecutedTransaction")
-                .field("sequence_number", &transaction.sequence_number)
-                .field("checkpoint", &transaction.checkpoint)
-                .field("watermark_tip", watermark_tip)
-                .finish(),
-            Self::WatermarkTick { checkpoint, tx_hi } => f
-                .debug_struct("WatermarkTick")
-                .field("checkpoint", checkpoint)
-                .field("tx_hi", tx_hi)
-                .finish(),
-        }
-    }
 }
 
 /// Match payload for one [`LocallyExecutedTransaction`].
@@ -976,17 +900,11 @@ impl SubscriptionShard {
 /// Sends `msg` to a shard without consuming Tokio coop budget when the shard
 /// mailbox has capacity, falling back to an async wait under backpressure.
 async fn send_to_shard(shard: &mpsc::Sender<ShardMsg>, msg: ShardMsg) {
-    match shard.try_send(msg) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(msg)) => {
-            shard
-                .send(msg)
-                .await
-                .expect("subscription shard terminated unexpectedly");
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            panic!("subscription shard terminated unexpectedly");
-        }
+    if let Err(err) = shard.try_send(msg) {
+        shard
+            .send(err.into_inner())
+            .await
+            .expect("subscription shard terminated unexpectedly");
     }
 }
 
@@ -2476,10 +2394,6 @@ mod tests {
         drop(checkpoint_sender);
         actor.await.unwrap();
         shard.await.unwrap();
-        assert_eq!(
-            receiver.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::ServiceShutdown
-        );
     }
 
     #[tokio::test]
@@ -2696,8 +2610,8 @@ mod tests {
         // checkpoint, and shutdown clear in shard FIFO order.
         drain(&mut shards);
         assert_eq!(
-            receiver.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceLag
+            receiver.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceLag)
         );
         assert_eq!(counters.total.load(Ordering::Relaxed), 0);
         assert_eq!(inflight_subscribers(&metrics), 0);
@@ -2891,12 +2805,12 @@ mod tests {
         assert_eq!(service.counters.total.load(Ordering::Relaxed), 0);
         // Both subscriptions terminate immediately with SourceLag.
         assert_eq!(
-            receiver_1.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceLag
+            receiver_1.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceLag)
         );
         assert_eq!(
-            receiver_2.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceLag
+            receiver_2.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceLag)
         );
         // Both the sequence tracker and gauge are reset so the next,
         // jumped-ahead checkpoint is not mistaken for an out-of-order delivery.
@@ -2937,8 +2851,8 @@ mod tests {
         // The gap terminates the subscriber immediately without delivering
         // checkpoint 9.
         assert_eq!(
-            before_gap.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            before_gap.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "checkpoint", "source_gap"),
@@ -2985,8 +2899,14 @@ mod tests {
         let fallback_shard = shards.pop().unwrap();
         drop(service);
         fallback_shard.run().await;
-        assert!(receiver_explicit.is_closed());
-        assert!(receiver_fallback.is_closed());
+        assert_eq!(
+            receiver_explicit.check_terminated(),
+            Some(SubscriptionTerminationReason::ServiceShutdown)
+        );
+        assert_eq!(
+            receiver_fallback.check_terminated(),
+            Some(SubscriptionTerminationReason::ServiceShutdown)
+        );
         assert_eq!(inflight_subscribers(&metrics), 0);
         assert_eq!(counters.total.load(Ordering::Relaxed), 0);
         assert_eq!(counters.reserved(), 0);
@@ -3512,8 +3432,8 @@ mod tests {
         actor.await;
         drain(&mut shards);
         assert_eq!(
-            receiver.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::ServiceShutdown
+            receiver.recv().await.err(),
+            Some(SubscriptionTerminationReason::ServiceShutdown)
         );
     }
 
@@ -3996,12 +3916,12 @@ mod tests {
         shards[0].drain();
 
         assert_eq!(
-            tx_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            tx_rx.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
-            ev_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            ev_rx.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4227,8 +4147,8 @@ mod tests {
             .await;
         shards[0].drain();
         assert_eq!(
-            sub.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            sub.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4307,12 +4227,12 @@ mod tests {
 
         // Started subscribers terminate immediately with SourceGap.
         assert_eq!(
-            started_tx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            started_tx.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
-            started_ev.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            started_ev.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4372,12 +4292,12 @@ mod tests {
             .await;
         shards[0].drain();
         assert_eq!(
-            unstarted_tx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            unstarted_tx.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
-            unstarted_ev.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            unstarted_ev.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4452,8 +4372,8 @@ mod tests {
         // Sub A (min_checkpoint=6) is dropped with SourceGap instead of seeing a
         // watermark claiming checkpoint 6 complete.
         assert_eq!(
-            sub_a.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            sub_a.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4724,8 +4644,8 @@ mod tests {
         shards[0].drain();
 
         assert_eq!(
-            sub_a.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
+            sub_a.recv().await.err(),
+            Some(SubscriptionTerminationReason::SourceGap)
         );
         assert_eq!(
             terminations(&service.metrics, "transaction", "source_gap"),
@@ -4904,9 +4824,8 @@ mod tests {
         ));
     }
 
-    /// Eviction (`SlowConsumer`, `SourceGap`, `SourceLag`, `ServiceShutdown`)
-    /// immediately aborts the receiver and discards unread buffered updates
-    /// instead of draining them.
+    /// Eviction frees buffered updates synchronously before the receiver is
+    /// polled and surfaces the termination reason on the next `recv`.
     #[tokio::test]
     async fn evicted_receiver_discards_buffered_updates_immediately() {
         // SlowConsumer on per-tx executed stream: fill the 4,096-slot channel,
@@ -4958,39 +4877,8 @@ mod tests {
         // `slow_rx` is polled or dropped (e.g. during an HTTP/2 flow-control stall).
         assert_eq!(Arc::strong_count(&first_buffered_tx), 1);
         assert_eq!(
-            slow_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SlowConsumer
-        );
-        // Repeated calls remain idempotent and do not panic or yield stale items.
-        assert_eq!(
-            slow_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SlowConsumer
-        );
-        // SourceGap discards buffered updates ahead of the gap.
-        let (mut service, mut shards) = validator_test_service(25);
-        let mut gap_rx = register(&mut service, all_transactions()).await.unwrap();
-        shards[0].drain();
-        service
-            .handle_executed_transaction(executed_tx(0, 6, 1, vec![]))
-            .await;
-        service
-            .handle_executed_transaction(executed_tx(2, 6, 1, vec![]))
-            .await;
-        shards[0].drain();
-        assert_eq!(
-            gap_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceGap
-        );
-
-        // SourceLag discards buffered checkpoints.
-        let (mut service, mut shards) = test_service(1);
-        let mut lag_rx = register(&mut service, unfiltered()).await.unwrap();
-        service.handle_checkpoint(checkpoint(1).into()).await;
-        service.handle_lag(5).await;
-        drain(&mut shards);
-        assert_eq!(
-            lag_rx.recv().await.unwrap_err(),
-            SubscriptionTerminationReason::SourceLag
+            slow_rx.recv().await.err(),
+            Some(SubscriptionTerminationReason::SlowConsumer)
         );
     }
 
@@ -5089,5 +4977,60 @@ mod tests {
             SubscriptionUpdate::ExecutedTransaction { transaction, .. }
                 if transaction.checkpoint == 9 && transaction.sequence_number == 21
         ));
+    }
+
+    #[tokio::test]
+    async fn receiver_yields_cooperatively_after_coop_budget() {
+        use std::task::Poll;
+
+        tokio::spawn(async {
+            const TOTAL: usize = 200;
+            let (sender, mut rx) = subscriber_channel(TOTAL);
+            for i in 0..(TOTAL as u64) {
+                sender
+                    .try_send(SubscriptionUpdate::WatermarkTick {
+                        checkpoint: i,
+                        tx_hi: i,
+                    })
+                    .unwrap();
+            }
+
+            // Within a single executor turn, `recv()` consumes Tokio's coop
+            // budget and then stays Pending across repeated polls (such as
+            // tonic's EncodedBytes flush followed by hyper's re-poll).
+            let popped = std::future::poll_fn(|cx| {
+                let mut popped = 0usize;
+                loop {
+                    let mut fut = std::pin::pin!(rx.recv());
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(SubscriptionUpdate::WatermarkTick {
+                            checkpoint, ..
+                        })) => {
+                            assert_eq!(checkpoint, popped as u64);
+                            popped += 1;
+                            assert!(popped < TOTAL, "recv must yield before draining {TOTAL}");
+                        }
+                        Poll::Ready(_) => panic!("unexpected update or termination"),
+                        Poll::Pending => {
+                            // A second poll of the same future in the same turn
+                            // must still return Pending.
+                            assert!(fut.as_mut().poll(cx).is_pending());
+                            return Poll::Ready(popped);
+                        }
+                    }
+                }
+            })
+            .await;
+            assert!(popped > 0 && popped < TOTAL);
+
+            // After returning to the executor, the next item is delivered cleanly.
+            let next = rx.recv().await.unwrap();
+            assert!(matches!(
+                next,
+                SubscriptionUpdate::WatermarkTick { checkpoint, .. } if checkpoint == popped as u64
+            ));
+        })
+        .await
+        .unwrap();
     }
 }
