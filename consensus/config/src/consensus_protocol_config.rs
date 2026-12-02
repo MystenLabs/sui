@@ -39,6 +39,8 @@ pub struct ConsensusProtocolConfig {
     shuffle_commit_blocks: bool,
     /// Whether consensus TLS offers X25519MLKEM768.
     tls_pq_key_exchange: bool,
+    /// Whether consensus TLS takes the certificate of a separate ML-DSA-44 key.
+    tls_pq_auth: bool,
 }
 
 impl Default for ConsensusProtocolConfig {
@@ -60,6 +62,7 @@ impl Default for ConsensusProtocolConfig {
 
             shuffle_commit_blocks: false,
             tls_pq_key_exchange: false,
+            tls_pq_auth: false,
         }
     }
 }
@@ -81,6 +84,7 @@ impl ConsensusProtocolConfig {
         leader_schedule_update_interval: u32,
         shuffle_commit_blocks: bool,
         tls_pq_key_exchange: bool,
+        tls_pq_auth: bool,
     ) -> Self {
         Self {
             protocol_version,
@@ -98,6 +102,7 @@ impl ConsensusProtocolConfig {
             leader_schedule_update_interval,
             shuffle_commit_blocks,
             tls_pq_key_exchange,
+            tls_pq_auth,
         }
     }
 
@@ -121,6 +126,7 @@ impl ConsensusProtocolConfig {
 
             shuffle_commit_blocks: true,
             tls_pq_key_exchange: true,
+            tls_pq_auth: true,
         }
     }
 
@@ -189,6 +195,10 @@ impl ConsensusProtocolConfig {
         self.tls_pq_key_exchange
     }
 
+    pub fn tls_pq_auth(&self) -> bool {
+        self.tls_pq_auth
+    }
+
     // Test setter methods
 
     pub fn set_gc_depth_for_testing(&mut self, val: u32) {
@@ -241,5 +251,9 @@ impl ConsensusProtocolConfig {
 
     pub fn set_tls_pq_key_exchange_for_testing(&mut self, val: bool) {
         self.tls_pq_key_exchange = val;
+    }
+
+    pub fn set_tls_pq_auth_for_testing(&mut self, val: bool) {
+        self.tls_pq_auth = val;
     }
 }

@@ -4,7 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use consensus_config::NetworkKeyPair;
+use consensus_config::{NetworkKeyPair, PqNetworkKey};
 use consensus_types::block::Round;
 use futures::StreamExt as _;
 use parking_lot::Mutex;
@@ -61,16 +61,20 @@ async fn send_and_receive_blocks_with_auth(
     #[values(false, true)] post_quantum: bool,
 ) {
     let (mut context, keys) = Context::new_for_test(4);
-    context
-        .protocol_config
-        .set_tls_pq_key_exchange_for_testing(post_quantum);
+    let config = &mut context.protocol_config;
+    config.set_tls_pq_key_exchange_for_testing(post_quantum);
+    config.set_tls_pq_auth_for_testing(post_quantum);
+    // With `post_quantum`, only authority 0 has an ML-DSA key, so 0 shows an ML-DSA cert and
+    // 1 an Ed25519 one.
+    let pq_key_0 = post_quantum.then_some(PqNetworkKey::MlDsa44([7; 32]));
+    let network_keypair_0 = keys[0].0.clone().with_pq_key(pq_key_0);
 
     let context_0 = Arc::new(
         context
             .clone()
             .with_authority_index(context.committee.to_authority_index(0).unwrap()),
     );
-    let mut manager_0 = manager_builder.build(context_0.clone(), keys[0].0.clone());
+    let mut manager_0 = manager_builder.build(context_0.clone(), network_keypair_0);
     let client_0 = manager_0.validator_client();
     let service_0 = service_with_own_blocks();
     manager_0.start_validator_server(service_0.clone()).await;
@@ -127,9 +131,9 @@ async fn send_and_receive_blocks_with_auth(
     // `Committee` is generated with the same random seed in Context::new_for_test(),
     // so the first 4 authorities are the same.
     let (mut context_4, keys_4) = Context::new_for_test(5);
-    context_4
-        .protocol_config
-        .set_tls_pq_key_exchange_for_testing(post_quantum);
+    let config = &mut context_4.protocol_config;
+    config.set_tls_pq_key_exchange_for_testing(post_quantum);
+    config.set_tls_pq_auth_for_testing(post_quantum);
     let context_4 = Arc::new(
         context_4
             .clone()

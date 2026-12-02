@@ -175,7 +175,7 @@ impl ChannelPool {
         let address = format!("https://{address}");
         let config = &self.context.parameters.tonic;
         let buffer_size = config.connection_buffer_size;
-        let tls = tls_options(&self.context);
+        let tls = tls_options(&self.context, &network_keypair);
         let client_tls_config = tls.client_config(
             peer_network_key.into_inner().clone(),
             None,

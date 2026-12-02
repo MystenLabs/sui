@@ -292,11 +292,13 @@ impl AuthorityAPI for NetworkAuthorityClient {
     }
 }
 
-/// The TLS options this protocol config asks for.
+/// The TLS options this protocol config asks for. No key, because clients of the validator
+/// gRPC service show no cert.
 pub fn tls_options(protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
     sui_tls::TlsOptions {
         pq_key_exchange: protocol_config.tls_pq_key_exchange(),
-        ..Default::default()
+        auth_keys: protocol_config.tls_pq_auth(),
+        auth_private_key: None,
     }
 }
 
