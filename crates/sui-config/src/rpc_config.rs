@@ -91,10 +91,21 @@ pub struct RpcConfig {
 
     /// Number of parallel shard tasks that evaluate subscription filters and
     /// deliver updates. Each subscriber lives on one shard; per-checkpoint
-    /// filter evaluation parallelizes across shards. Defaults to the host's
-    /// available parallelism.
+    /// filter evaluation parallelizes across shards. Defaults to
+    /// `worker-threads`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_shards: Option<u32>,
+
+    /// Number of worker threads of the Tokio runtime that serves RPC, separate
+    /// from the runtime that runs the rest of the node, so that RPC load cannot
+    /// take every core from execution and consensus. Blocking work that RPC
+    /// handlers offload with `spawn_blocking` runs on that runtime's blocking
+    /// pool, which this does not bound.
+    ///
+    /// Defaults to half of the available parallelism (which follows the
+    /// container CPU quota on Linux), at least 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_threads: Option<usize>,
 
     /// Configuration for rendering Objects based on the Display standard
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +265,19 @@ impl RpcConfig {
 
     pub fn enable_validator_rpc(&self) -> bool {
         self.enable_validator_rpc.unwrap_or(false)
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.worker_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get() / 2)
+            })
+            .max(1)
+    }
+
+    pub fn subscription_shards(&self) -> u32 {
+        self.subscription_shards
+            .unwrap_or_else(|| u32::try_from(self.worker_threads()).unwrap_or(u32::MAX))
     }
 
     pub fn display(&self) -> &DisplayConfig {
