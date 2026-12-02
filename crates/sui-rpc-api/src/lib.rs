@@ -77,6 +77,8 @@ pub struct RpcService {
     executor: Option<Arc<dyn TransactionExecutor>>,
     proposer_selector: Option<Arc<dyn ProposerSelector>>,
     subscription_service_handle: Option<SubscriptionServiceHandle>,
+    subscription_render_cache:
+        Option<Arc<grpc::v2::subscription_render_cache::SubscriptionRenderCache>>,
     chain_id: sui_types::digests::ChainIdentifier,
     server_version: Option<ServerVersion>,
     metrics: Option<Arc<RpcMetrics>>,
@@ -97,6 +99,7 @@ impl RpcService {
             executor: None,
             proposer_selector: None,
             subscription_service_handle: None,
+            subscription_render_cache: None,
             chain_id,
             server_version: None,
             metrics: None,
@@ -131,6 +134,9 @@ impl RpcService {
         subscription_service_handle: SubscriptionServiceHandle,
     ) {
         self.subscription_service_handle = Some(subscription_service_handle);
+        self.subscription_render_cache = Some(Arc::new(
+            grpc::v2::subscription_render_cache::SubscriptionRenderCache::new(),
+        ));
     }
 
     /// Serves from a validator. Its live state includes checkpoints whose
@@ -329,7 +335,7 @@ impl RpcService {
 
             if self.subscription_service_handle.is_some() {
                 let subscription_service =
-sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer::new(self.clone());
+                    grpc::v2::subscription_service::SubscriptionServiceServer::new(self.clone());
                 health_reporter
                     .set_service_status(
                         service_name(&subscription_service),

@@ -716,15 +716,11 @@ pub(crate) struct SubscriptionStreamMetrics {
 }
 
 impl SubscriptionStreamMetrics {
-    pub(crate) fn observe_frame<M: prost::Message>(
-        &self,
-        response: &M,
-        kind: SubscriptionFrameKind,
-    ) {
+    pub(crate) fn observe_frame(&self, encoded_bytes: usize, kind: SubscriptionFrameKind) {
         match kind {
             SubscriptionFrameKind::Payload => {
                 self.payload_messages.inc();
-                self.payload_bytes.observe(response.encoded_len() as f64);
+                self.payload_bytes.observe(encoded_bytes as f64);
             }
             SubscriptionFrameKind::Watermark => {
                 self.watermark_messages.inc();
@@ -1480,9 +1476,9 @@ mod tests {
         watermark: &M,
     ) {
         let stream_metrics = metrics.stream_metrics(type_label);
-        stream_metrics.observe_frame(payload, SubscriptionFrameKind::Payload);
+        stream_metrics.observe_frame(payload.encoded_len(), SubscriptionFrameKind::Payload);
         stream_metrics.observe_yield_wait(Duration::from_millis(1));
-        stream_metrics.observe_frame(watermark, SubscriptionFrameKind::Watermark);
+        stream_metrics.observe_frame(watermark.encoded_len(), SubscriptionFrameKind::Watermark);
         stream_metrics.observe_yield_wait(Duration::from_millis(2));
 
         assert_eq!(stream_metrics.payload_messages.get(), 1);
