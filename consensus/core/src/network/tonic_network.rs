@@ -109,7 +109,7 @@ impl TonicValidatorClient {
         peer: AuthorityIndex,
         timeout: Duration,
     ) -> ConsensusResult<ConsensusServiceClient<Channel>> {
-        self.get_client_from_pool(&self.channel_pool, peer, timeout, true)
+        self.get_client_from_pool(&self.channel_pool, peer, timeout)
             .await
     }
 
@@ -118,19 +118,16 @@ impl TonicValidatorClient {
         pool: &ChannelPool,
         peer: AuthorityIndex,
         timeout: Duration,
-        accept_compressed: bool,
     ) -> ConsensusResult<ConsensusServiceClient<Channel>> {
         let config = &self.context.parameters.tonic;
         let channel = pool
             .get_channel(self.network_keypair.clone(), peer, timeout)
             .await?;
-        let mut client = ConsensusServiceClient::new(channel)
+        let client = ConsensusServiceClient::new(channel)
             .max_encoding_message_size(config.message_size_limit)
             .max_decoding_message_size(config.message_size_limit)
-            .send_compressed(CompressionEncoding::Zstd);
-        if accept_compressed {
-            client = client.accept_compressed(CompressionEncoding::Zstd);
-        }
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd);
         Ok(client)
     }
 
@@ -150,9 +147,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         timeout: Duration,
     ) -> ConsensusResult<BlockStream> {
         let mut client = self
-            // Without zstd advertised, the peer sends its blocks uncompressed. Otherwise it compresses
-            // each block once per subscriber, which delays the block to later subscribers.
-            .get_client_from_pool(&self.subscription_channel_pool, peer, timeout, false)
+            .get_client_from_pool(&self.subscription_channel_pool, peer, timeout)
             .await?;
         // TODO: add sampled block acknowledgments for latency measurements.
         let request = Request::new(stream::once(async move {
