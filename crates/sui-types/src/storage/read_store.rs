@@ -878,8 +878,10 @@ pub trait RpcStateReader: ReadStore + super::RuntimeObjectResolver + Send + Sync
         self.get_latest_checkpoint_sequence_number()
     }
 
-    /// Returns the package source for response-local layout resolution. Readers whose
-    /// runtime package store is unavailable or uses a different read policy override this.
+    /// Returns the package source for layout resolution in RPC rendering. Renders keep parsed
+    /// packages from it for the life of the RPC service, so it must return the latest version of
+    /// each system package. Readers whose runtime package store is unavailable or uses a
+    /// different read policy override this.
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
         Box::new(self)
     }

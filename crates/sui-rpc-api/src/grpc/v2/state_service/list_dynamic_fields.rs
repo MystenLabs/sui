@@ -92,7 +92,7 @@ pub fn list_dynamic_fields(
         }),
     )?;
     let mut dynamic_fields = Vec::with_capacity(page_size);
-    let render_context = RenderContext::empty(service.reader.inner());
+    let render_context = RenderContext::empty(&service.reader);
     let mut size_bytes = 0;
     while let Some(key) = iter
         .next()

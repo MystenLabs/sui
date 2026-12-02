@@ -274,7 +274,7 @@ pub fn simulate_transaction(
         ));
     }
 
-    let render_context = RenderContext::new(service.reader.inner(), Some(&objects));
+    let render_context = RenderContext::new(&service.reader, Some(&objects));
     let transaction = if let Some(submask) = read_mask.subtree("transaction") {
         let mut message = ExecutedTransaction::default();
         let transaction = sui_sdk_types::Transaction::try_from(transaction)?;

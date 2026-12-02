@@ -18,6 +18,7 @@ use tap::Pipe;
 
 use crate::ErrorDetails;
 use crate::ErrorReason;
+use crate::grpc::v2::render::PackageCache;
 use crate::ledger_history::query_options::{
     above_latest_available, below_serving_floor, ledger_error_info,
 };
@@ -25,15 +26,23 @@ use crate::ledger_history::query_options::{
 #[derive(Clone)]
 pub struct StateReader {
     inner: Arc<dyn RpcStateReader>,
+    package_cache: PackageCache,
 }
 
 impl StateReader {
     pub fn new(inner: Arc<dyn RpcStateReader>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            package_cache: PackageCache::new(),
+        }
     }
 
     pub fn inner(&self) -> &Arc<dyn RpcStateReader> {
         &self.inner
+    }
+
+    pub(crate) fn package_cache(&self) -> &PackageCache {
+        &self.package_cache
     }
 
     #[tracing::instrument(skip(self))]

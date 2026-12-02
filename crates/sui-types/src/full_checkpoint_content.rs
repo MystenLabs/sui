@@ -202,6 +202,14 @@ impl ObjectSet {
         self.0.get(key)
     }
 
+    /// The highest version of `id` in the set.
+    pub fn get_latest(&self, id: &ObjectID) -> Option<&Object> {
+        self.0
+            .range(ObjectKey::min_for_id(id)..=ObjectKey::max_for_id(id))
+            .next_back()
+            .map(|(_, object)| object)
+    }
+
     pub fn insert(&mut self, object: Object) {
         self.0
             .insert(ObjectKey(object.id(), object.version()), object);

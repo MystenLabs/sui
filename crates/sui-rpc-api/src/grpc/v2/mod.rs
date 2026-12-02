@@ -11,4 +11,4 @@ mod state_service;
 mod subscription_service;
 mod transaction_execution_service;
 
-mod render;
+pub(crate) mod render;

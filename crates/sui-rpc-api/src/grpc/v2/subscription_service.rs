@@ -260,7 +260,7 @@ impl SubscriptionService for RpcService {
                                 .expect("matched event implies events")
                                 .data[ev as usize];
                             let render_context = RenderContext::new(
-                                service.reader.inner(),
+                                &service.reader,
                                 Some(checkpoint.object_set()),
                             );
                             let mut proto_event =
@@ -406,7 +406,7 @@ fn render_checkpoint_message(
     if let Some(tx_mask) = read_mask.subtree(Checkpoint::TRANSACTIONS_FIELD) {
         // One JSON budget for the whole checkpoint, as in `GetCheckpoint`.
         let mut json_budget = service.config.max_json_move_value_response_size();
-        let render_context = RenderContext::new(service.reader.inner(), Some(object_set));
+        let render_context = RenderContext::new(&service.reader, Some(object_set));
         for (message, tx) in checkpoint_message
             .transactions_mut()
             .iter_mut()
@@ -473,7 +473,7 @@ fn render_transaction_message(
     // a transaction's events exhaust `max_json_move_value_response_size`, the
     // remaining events have `json` there but not here.
     let mut json_budget = service.config.max_json_move_value_response_size();
-    let render_context = RenderContext::new(service.reader.inner(), Some(object_set));
+    let render_context = RenderContext::new(&service.reader, Some(object_set));
     service.annotate_checkpoint_transaction(
         &mut message,
         tx,

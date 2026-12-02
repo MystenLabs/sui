@@ -561,7 +561,7 @@ fn next_object_version_chunk(
     let reader = &service.reader;
     let limit = args.chunk_item_limit;
     let cancel = &args.cancel;
-    let render_context = RenderContext::empty(reader.inner());
+    let render_context = RenderContext::empty(reader);
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
