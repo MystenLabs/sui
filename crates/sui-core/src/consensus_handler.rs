@@ -649,7 +649,9 @@ impl CheckpointQueue {
         }
         let forced_drain = self.undrained_run_expired(commit.timestamp);
         if forced_drain {
-            assert_reachable!("checkpoint queue forced flush");
+            assert_reachable_gated!("checkpoint queue forced flush", |pc| pc
+                .checkpoint_queue_force_drain_ms()
+                .is_some());
         }
         let force = final_round || forced_drain;
         checkpoints.extend(self.flush(commit.timestamp, force));
