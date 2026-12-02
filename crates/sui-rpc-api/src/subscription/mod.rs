@@ -121,6 +121,12 @@ impl SubscriptionTerminationReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionRegistrationError {
+    AtCapacity,
+    ServiceUnavailable,
+}
+
 /// Shared bounded per-subscriber buffer and termination latch.
 ///
 /// Storing the buffer here lets shard-initiated termination clear and drop
@@ -615,7 +621,7 @@ impl SubscriptionServiceHandle {
     pub async fn register_subscription(
         &self,
         spec: SubscriptionSpec,
-    ) -> Option<SubscriptionReceiver> {
+    ) -> Result<SubscriptionReceiver, SubscriptionRegistrationError> {
         let reservation = match self.counters.try_reserve() {
             Some(reservation) => reservation,
             None => {
@@ -623,7 +629,7 @@ impl SubscriptionServiceHandle {
                     "failed to register new subscriber: hit maximum number of subscribers {}",
                     self.counters.limit
                 );
-                return None;
+                return Err(SubscriptionRegistrationError::AtCapacity);
             }
         };
 
@@ -633,9 +639,13 @@ impl SubscriptionServiceHandle {
             response_sender,
             reservation,
         };
-        self.admission_sender.send(request).ok()?;
+        self.admission_sender
+            .send(request)
+            .map_err(|_| SubscriptionRegistrationError::ServiceUnavailable)?;
 
-        response_receiver.await.ok()
+        response_receiver
+            .await
+            .map_err(|_| SubscriptionRegistrationError::ServiceUnavailable)
     }
 
     pub(crate) fn stream_metrics(
@@ -2223,11 +2233,17 @@ mod tests {
         )
         .await
         .expect("the final subscriber slot is already reserved");
-        assert!(rejected.is_none());
+        assert_eq!(
+            rejected.err(),
+            Some(SubscriptionRegistrationError::AtCapacity)
+        );
         assert_eq!(mailbox.len(), 1);
 
         drop(mailbox);
-        assert!(pending_registration.await.unwrap().is_none());
+        assert_eq!(
+            pending_registration.await.unwrap().err(),
+            Some(SubscriptionRegistrationError::ServiceUnavailable)
+        );
         assert_eq!(counters.reserved(), 2);
 
         drop(active_reservations);
@@ -2245,7 +2261,10 @@ mod tests {
             None,
         );
         assert!(handle.counters.try_reserve().is_none());
-        assert!(handle.register_subscription(unfiltered()).await.is_none());
+        assert_eq!(
+            handle.register_subscription(unfiltered()).await.err(),
+            Some(SubscriptionRegistrationError::AtCapacity)
+        );
         assert_eq!(handle.counters.reserved(), 0);
     }
 
@@ -2266,7 +2285,10 @@ mod tests {
         )
         .await
         .expect("a saturated service must reject before queueing");
-        assert!(result.is_none());
+        assert_eq!(
+            result.err(),
+            Some(SubscriptionRegistrationError::AtCapacity)
+        );
         assert!(matches!(
             mailbox.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -2288,7 +2310,10 @@ mod tests {
         };
 
         let result = handle.register_subscription(unfiltered()).await;
-        assert!(result.is_none());
+        assert_eq!(
+            result.err(),
+            Some(SubscriptionRegistrationError::ServiceUnavailable)
+        );
         assert_eq!(counters.reserved(), 0);
     }
 

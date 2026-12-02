@@ -73,6 +73,7 @@ use crate::subscription::PER_TX_SUBSCRIPTION_CHANNEL_SIZE;
 use crate::subscription::SubscriptionCheckpoint;
 use crate::subscription::SubscriptionKind;
 use crate::subscription::SubscriptionReceiver;
+use crate::subscription::SubscriptionRegistrationError;
 use crate::subscription::SubscriptionSpec;
 use crate::subscription::SubscriptionTerminationReason;
 use crate::subscription::SubscriptionTip;
@@ -839,7 +840,14 @@ async fn register(
     let receiver = handle
         .register_subscription(spec)
         .await
-        .ok_or_else(|| tonic::Status::unavailable("subscription service is unavailable"))?;
+        .map_err(|err| match err {
+            SubscriptionRegistrationError::AtCapacity => {
+                tonic::Status::resource_exhausted("subscription service is at capacity")
+            }
+            SubscriptionRegistrationError::ServiceUnavailable => {
+                tonic::Status::unavailable("subscription service is unavailable")
+            }
+        })?;
     let stream_metrics = handle.stream_metrics(kind);
     Ok((receiver, stream_metrics))
 }
@@ -1459,5 +1467,58 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn register_distinguishes_at_capacity_from_service_unavailable() {
+        let registry = prometheus::Registry::new();
+        let (channels, handle) =
+            crate::subscription::SubscriptionService::build_for_locally_built_checkpoints(
+                &registry,
+                Some(25),
+                Some(1),
+                Some(1),
+                Some(SubscriptionTip {
+                    checkpoint: 5,
+                    network_total_transactions: 50,
+                }),
+                None,
+            );
+        let mut service = crate::stub_store::StubStore::new().into_service();
+        service.with_subscription_service(handle);
+
+        let _held_stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .expect("first subscriber fits within capacity");
+
+        let at_cap = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .err()
+            .expect("second subscriber exceeds capacity");
+        assert_eq!(at_cap.code(), tonic::Code::ResourceExhausted);
+
+        drop(_held_stream);
+        drop(channels);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let err = service
+                .subscribe_transactions(
+                    tonic::Request::new(SubscribeTransactionsRequest::default()),
+                )
+                .await
+                .err();
+            if let Some(status) = err
+                && status.code() == tonic::Code::Unavailable
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "service did not report UNAVAILABLE after shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
