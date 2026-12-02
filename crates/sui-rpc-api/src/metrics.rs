@@ -836,10 +836,7 @@ mod tests {
     use prost_types::{
         FileDescriptorProto, FileDescriptorSet, MethodDescriptorProto, ServiceDescriptorProto,
     };
-    use sui_rpc::proto::sui::rpc::v2::{
-        ListTransactionsResponse, QueryEnd, SubscribeCheckpointsResponse, SubscribeEventsResponse,
-        SubscribeTransactionsResponse, Watermark,
-    };
+    use sui_rpc::proto::sui::rpc::v2::{ListTransactionsResponse, QueryEnd, Watermark};
 
     fn encode(set: FileDescriptorSet) -> Vec<u8> {
         let mut buf = Vec::with_capacity(set.encoded_len());
@@ -1469,16 +1466,16 @@ mod tests {
         assert_eq!(terminal_handles.first_frame.get_sample_count(), 1);
     }
 
-    fn assert_subscription_response_metrics<M: Message>(
+    fn assert_subscription_response_metrics(
         metrics: &SubscriptionMetrics,
         type_label: &'static str,
-        payload: &M,
-        watermark: &M,
+        payload_bytes: usize,
+        watermark_bytes: usize,
     ) {
         let stream_metrics = metrics.stream_metrics(type_label);
-        stream_metrics.observe_frame(payload.encoded_len(), SubscriptionFrameKind::Payload);
+        stream_metrics.observe_frame(payload_bytes, SubscriptionFrameKind::Payload);
         stream_metrics.observe_yield_wait(Duration::from_millis(1));
-        stream_metrics.observe_frame(watermark.encoded_len(), SubscriptionFrameKind::Watermark);
+        stream_metrics.observe_frame(watermark_bytes, SubscriptionFrameKind::Watermark);
         stream_metrics.observe_yield_wait(Duration::from_millis(2));
 
         assert_eq!(stream_metrics.payload_messages.get(), 1);
@@ -1486,7 +1483,7 @@ mod tests {
         assert_eq!(stream_metrics.payload_bytes.get_sample_count(), 1);
         assert_eq!(
             stream_metrics.payload_bytes.get_sample_sum(),
-            payload.encoded_len() as f64
+            payload_bytes as f64
         );
         assert_eq!(stream_metrics.yield_wait.get_sample_count(), 2);
     }
@@ -1496,36 +1493,9 @@ mod tests {
         let registry = Registry::new();
         let metrics = SubscriptionMetrics::new(&registry);
 
-        let mut checkpoint_payload = SubscribeCheckpointsResponse::default();
-        checkpoint_payload.cursor = Some(7);
-        checkpoint_payload.checkpoint = Some(Default::default());
-        let mut checkpoint_watermark = SubscribeCheckpointsResponse::default();
-        checkpoint_watermark.cursor = Some(8);
-        assert_subscription_response_metrics(
-            &metrics,
-            "checkpoint",
-            &checkpoint_payload,
-            &checkpoint_watermark,
-        );
-
-        let mut transaction_payload = SubscribeTransactionsResponse::default();
-        transaction_payload.transaction = Some(Default::default());
-        transaction_payload.watermark = Some(Watermark::default());
-        let mut transaction_watermark = SubscribeTransactionsResponse::default();
-        transaction_watermark.watermark = Some(Watermark::default());
-        assert_subscription_response_metrics(
-            &metrics,
-            "transaction",
-            &transaction_payload,
-            &transaction_watermark,
-        );
-
-        let mut event_payload = SubscribeEventsResponse::default();
-        event_payload.event = Some(Default::default());
-        event_payload.watermark = Some(Watermark::default());
-        let mut event_watermark = SubscribeEventsResponse::default();
-        event_watermark.watermark = Some(Watermark::default());
-        assert_subscription_response_metrics(&metrics, "event", &event_payload, &event_watermark);
+        assert_subscription_response_metrics(&metrics, "checkpoint", 128, 8);
+        assert_subscription_response_metrics(&metrics, "transaction", 256, 16);
+        assert_subscription_response_metrics(&metrics, "event", 64, 16);
     }
 
     /// Runs the metrics layer inside real servers wired like `sui-kv-rpc` and
