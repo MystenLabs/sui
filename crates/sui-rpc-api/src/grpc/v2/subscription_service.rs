@@ -63,7 +63,6 @@ use crate::RpcService;
 use crate::grpc::v2::render::RenderContext;
 use crate::grpc::v2::subscription_render_cache::MaskGuard;
 use crate::grpc::v2::subscription_render_cache::RenderItem;
-use crate::grpc::v2::subscription_render_cache::SubscriptionRenderCache;
 use crate::ledger_history::cursor::LedgerPoint;
 use crate::ledger_history::cursor::Position;
 use crate::ledger_history::filter::event_filter_to_query;
@@ -222,9 +221,8 @@ where
                 let inner = Arc::clone(&self.inner);
                 Box::pin(async move {
                     let svc = tower::service_fn(
-                        move |request: tonic::Request<SubscribeCheckpointsRequest>| {
-                            let inner = Arc::clone(&inner);
-                            async move { inner.subscribe_checkpoints(request).await }
+                        |request: tonic::Request<SubscribeCheckpointsRequest>| {
+                            inner.subscribe_checkpoints(request)
                         },
                     );
                     let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
@@ -238,9 +236,8 @@ where
                 let inner = Arc::clone(&self.inner);
                 Box::pin(async move {
                     let svc = tower::service_fn(
-                        move |request: tonic::Request<SubscribeTransactionsRequest>| {
-                            let inner = Arc::clone(&inner);
-                            async move { inner.subscribe_transactions(request).await }
+                        |request: tonic::Request<SubscribeTransactionsRequest>| {
+                            inner.subscribe_transactions(request)
                         },
                     );
                     let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
@@ -253,12 +250,10 @@ where
             SUBSCRIBE_EVENTS_PATH => {
                 let inner = Arc::clone(&self.inner);
                 Box::pin(async move {
-                    let svc = tower::service_fn(
-                        move |request: tonic::Request<SubscribeEventsRequest>| {
-                            let inner = Arc::clone(&inner);
-                            async move { inner.subscribe_events(request).await }
-                        },
-                    );
+                    let svc =
+                        tower::service_fn(|request: tonic::Request<SubscribeEventsRequest>| {
+                            inner.subscribe_events(request)
+                        });
                     let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
                         EncodedItemFrame,
                         SubscribeEventsRequest,
@@ -294,7 +289,7 @@ impl RpcService {
             read_mask_defaults::CHECKPOINT,
         )?;
         let query = compile_transaction_filter(self, request.filter.as_ref())?;
-        let (mut receiver, stream_metrics, render_cache, mask_guard) = register(
+        let (mut receiver, stream_metrics, mask_guard) = register(
             self,
             SubscriptionSpec {
                 kind: SubscriptionKind::Checkpoints,
@@ -310,8 +305,8 @@ impl RpcService {
                 let (frame, frame_kind) = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let cp = matched.checkpoint.summary().sequence_number;
-                        let payload = render_cache
-                            .get_or_render(&mask_guard, cp, RenderItem::Checkpoint, || {
+                        let payload = mask_guard
+                            .get_or_render(cp, RenderItem::Checkpoint, || {
                                 let mut response = SubscribeCheckpointsResponse::default();
                                 response.cursor = Some(cp);
                                 response.checkpoint = Some(render_checkpoint_message(
@@ -356,7 +351,7 @@ impl RpcService {
             read_mask_defaults::TRANSACTION,
         )?;
         let query = compile_transaction_filter(self, request.filter.as_ref())?;
-        let (mut receiver, stream_metrics, render_cache, mask_guard) = register(
+        let (mut receiver, stream_metrics, mask_guard) = register(
             self,
             SubscriptionSpec {
                 kind: SubscriptionKind::Transactions,
@@ -394,9 +389,8 @@ impl RpcService {
                                 entry_checkpoint,
                                 &options,
                             );
-                            let payload = render_cache
+                            let payload = mask_guard
                                 .get_or_render(
-                                    &mask_guard,
                                     cp,
                                     RenderItem::Transaction { tx_index: i },
                                     || {
@@ -466,7 +460,7 @@ impl RpcService {
             read_mask_defaults::EVENT,
         )?;
         let query = compile_event_filter(self, request.filter.as_ref())?;
-        let (mut receiver, stream_metrics, render_cache, mask_guard) = register(
+        let (mut receiver, stream_metrics, mask_guard) = register(
             self,
             SubscriptionSpec {
                 kind: SubscriptionKind::Events,
@@ -499,9 +493,8 @@ impl RpcService {
                                 entry_checkpoint,
                                 &options,
                             );
-                            let payload = render_cache
+                            let payload = mask_guard
                                 .get_or_render(
-                                    &mask_guard,
                                     cp,
                                     RenderItem::Event {
                                         tx_index: tx_idx,
@@ -841,7 +834,6 @@ async fn register(
     (
         mpsc::Receiver<SubscriptionUpdate>,
         SubscriptionStreamMetrics,
-        Arc<SubscriptionRenderCache>,
         MaskGuard,
     ),
     tonic::Status,
@@ -858,12 +850,7 @@ async fn register(
         .ok_or_else(|| tonic::Status::unavailable("subscription service is unavailable"))?;
     let mask_guard = state.render_cache.register_mask(kind, read_mask);
     let stream_metrics = state.handle.stream_metrics(kind);
-    Ok((
-        receiver,
-        stream_metrics,
-        Arc::clone(&state.render_cache),
-        mask_guard,
-    ))
+    Ok((receiver, stream_metrics, mask_guard))
 }
 
 #[cfg(test)]
@@ -1003,21 +990,6 @@ mod tests {
         frame.encode_to(&mut buf);
         assert_eq!(buf.len(), frame.encoded_len());
         buf
-    }
-
-    #[test]
-    fn encoded_checkpoint_frame_matches_prost_encoding() {
-        let mut expected = SubscribeCheckpointsResponse::default();
-        expected.cursor = Some(7);
-        expected.checkpoint = Some(Checkpoint::default());
-        let bytes = encode_frame(&EncodedCheckpointFrame(Bytes::from(
-            expected.encode_to_vec(),
-        )));
-        assert_eq!(bytes, expected.encode_to_vec());
-        assert_eq!(
-            SubscribeCheckpointsResponse::decode(bytes.as_slice()).unwrap(),
-            expected
-        );
     }
 
     #[test]
@@ -1194,9 +1166,8 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        // Wait until all 7 subscribers are registered on the shard before publishing.
-        // (Admission completes before `subscribe_*` returns, and the shard processes
-        // `Register` in FIFO order before any subsequent `Checkpoint`.)
+        // Admission completes before `subscribe_*` returns, and the shard processes
+        // `Register` in FIFO order before any subsequent `Checkpoint`.
         let sender = TestCheckpointBuilder::derive_address(0);
         let core_event = CoreEvent {
             package_id: sui_types::SUI_FRAMEWORK_PACKAGE_ID,

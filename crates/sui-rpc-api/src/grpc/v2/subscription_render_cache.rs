@@ -22,10 +22,10 @@
 //!   than blocking worker threads, so light-mask streams never wait on heavy
 //!   renders.
 //! - **Bounded slow-consumer memory:** completed entries live in an LRU
-//!   byte-weighted `moka` cache with a hard cap and an entry-size ceiling, and
-//!   misses far behind the observed checkpoint tip coalesce in-flight without
-//!   inserting into the completed cache, so slow consumers cannot evict hot
-//!   tip entries.
+//!   byte-weighted `moka` cache with an approximate byte cap and an entry-size
+//!   ceiling, and misses far behind the observed checkpoint tip coalesce
+//!   in-flight without inserting into the completed cache, so slow consumers
+//!   cannot evict hot tip entries.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,17 +40,15 @@ use tokio::sync::watch;
 
 use crate::subscription::SubscriptionKind;
 
-/// Total weighted byte cap for completed pre-encoded subscription payloads.
+/// Approximate weighted byte cap for completed pre-encoded subscription
+/// payloads. Single entries larger than one quarter of capacity coalesce
+/// in-flight without being inserted, so one huge checkpoint cannot flush the
+/// cache.
 const RENDER_CACHE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum size of a single cached entry (one quarter of capacity) so one
-/// unusually large checkpoint cannot flush the rest of the cache. Concurrent
-/// waiters still share an oversized render through the in-flight table.
-const MAX_CACHEABLE_ENTRY_BYTES: u64 = RENDER_CACHE_CAPACITY_BYTES / 4;
-
-/// Fixed per-entry weight added on top of payload bytes so empty or tiny
-/// frames still count against capacity and cannot accumulate unboundedly.
-const ENTRY_OVERHEAD_BYTES: usize = 128;
+/// Fixed per-entry weight added on top of payload bytes to account for map
+/// metadata and ensure empty or tiny frames still count against capacity.
+const ENTRY_OVERHEAD_BYTES: usize = 256;
 
 /// Maximum checkpoint lag behind the observed tip for which a cache miss is
 /// inserted into the completed cache. Lagging misses still coalesce in-flight
@@ -109,7 +107,8 @@ struct MaskTable {
     next_id: u64,
 }
 
-/// Active subscription's registration of its canonical read mask.
+/// Active subscription's handle to its interned canonical read mask and shared
+/// [`SubscriptionRenderCache`].
 ///
 /// Held for the lifetime of the stream so the cache knows how many live
 /// subscribers share this mask and reclaims the intern table entry once the
@@ -118,25 +117,94 @@ pub(crate) struct MaskGuard {
     id: u64,
     canonical: CanonicalMask,
     subscribers: Arc<AtomicUsize>,
-    table: Arc<Mutex<MaskTable>>,
+    cache: Arc<SubscriptionRenderCache>,
 }
 
 impl MaskGuard {
     fn is_shared(&self) -> bool {
         self.subscribers.load(Ordering::Relaxed) > 1
     }
+
+    /// Return the pre-encoded payload for `(checkpoint, item)` under this
+    /// stream's mask, sharing work across concurrent and subsequent subscribers
+    /// with equivalent masks.
+    pub(crate) async fn get_or_render(
+        &self,
+        checkpoint: u64,
+        item: RenderItem,
+        render: impl FnOnce() -> Bytes,
+    ) -> Bytes {
+        if !self.is_shared() {
+            return render();
+        }
+
+        let key = RenderCacheKey {
+            mask_id: self.id,
+            checkpoint,
+            item,
+        };
+        if let Some(bytes) = self.cache.completed.get(&key) {
+            return bytes;
+        }
+
+        enum Action {
+            Wait(watch::Receiver<Option<Bytes>>),
+            Lead(watch::Sender<Option<Bytes>>),
+        }
+
+        let action = {
+            let mut inflight = self.cache.inflight.lock().unwrap();
+            if let Some(bytes) = self.cache.completed.get(&key) {
+                return bytes;
+            }
+            if let Some(tx) = inflight.get(&key) {
+                Action::Wait(tx.subscribe())
+            } else {
+                let tx = watch::Sender::new(None);
+                inflight.insert(key, tx.clone());
+                Action::Lead(tx)
+            }
+        };
+
+        match action {
+            Action::Wait(mut rx) => match rx.wait_for(|value| value.is_some()).await {
+                Ok(guard) => guard.as_ref().expect("wait_for matched Some").clone(),
+                // The leader unwound before publishing; fall back to rendering directly.
+                Err(_) => render(),
+            },
+            Action::Lead(tx) => {
+                let _guard = InflightGuard {
+                    inflight: &self.cache.inflight,
+                    key,
+                };
+                let bytes = render();
+                let tip = self
+                    .cache
+                    .highest_checkpoint
+                    .fetch_max(checkpoint, Ordering::Relaxed)
+                    .max(checkpoint);
+                if (bytes.len() as u64) <= self.cache.max_entry_bytes
+                    && checkpoint.saturating_add(CACHE_CHECKPOINT_WINDOW) >= tip
+                {
+                    self.cache.completed.insert(key, bytes.clone());
+                }
+                tx.send_replace(Some(bytes.clone()));
+                bytes
+            }
+        }
+    }
 }
 
 impl Drop for MaskGuard {
     fn drop(&mut self) {
-        let mut table = self.table.lock().unwrap();
+        let mut table = self.cache.masks.lock().unwrap();
         if self.subscribers.fetch_sub(1, Ordering::Relaxed) == 1 {
             table.by_mask.remove(&self.canonical);
         }
     }
 }
 
-type InflightMap = HashMap<RenderCacheKey, Arc<watch::Sender<Option<Bytes>>>>;
+type InflightMap = HashMap<RenderCacheKey, watch::Sender<Option<Bytes>>>;
 
 /// Removes an in-flight entry when the leader finishes or unwinds on panic.
 struct InflightGuard<'a> {
@@ -155,22 +223,17 @@ impl Drop for InflightGuard<'_> {
 pub(crate) struct SubscriptionRenderCache {
     completed: moka::sync::Cache<RenderCacheKey, Bytes>,
     inflight: Mutex<InflightMap>,
-    masks: Arc<Mutex<MaskTable>>,
+    masks: Mutex<MaskTable>,
     highest_checkpoint: AtomicU64,
     max_entry_bytes: u64,
-    checkpoint_window: u64,
 }
 
 impl SubscriptionRenderCache {
     pub(crate) fn new() -> Self {
-        Self::with_limits(
-            RENDER_CACHE_CAPACITY_BYTES,
-            MAX_CACHEABLE_ENTRY_BYTES,
-            CACHE_CHECKPOINT_WINDOW,
-        )
+        Self::with_capacity(RENDER_CACHE_CAPACITY_BYTES)
     }
 
-    fn with_limits(capacity_bytes: u64, max_entry_bytes: u64, checkpoint_window: u64) -> Self {
+    fn with_capacity(capacity_bytes: u64) -> Self {
         // Subscription keys advance monotonically with checkpoint height, so
         // fresh tip entries always have lower historical read frequency than
         // older entries. LRU admits every fresh tip entry and evicts the
@@ -185,16 +248,19 @@ impl SubscriptionRenderCache {
         Self {
             completed,
             inflight: Mutex::new(HashMap::new()),
-            masks: Arc::new(Mutex::new(MaskTable::default())),
+            masks: Mutex::new(MaskTable::default()),
             highest_checkpoint: AtomicU64::new(0),
-            max_entry_bytes,
-            checkpoint_window,
+            max_entry_bytes: capacity_bytes / 4,
         }
     }
 
     /// Intern `mask` for `kind` and return a guard that keeps its active
     /// subscriber count incremented until the stream ends.
-    pub(crate) fn register_mask(&self, kind: SubscriptionKind, mask: &FieldMaskTree) -> MaskGuard {
+    pub(crate) fn register_mask(
+        self: &Arc<Self>,
+        kind: SubscriptionKind,
+        mask: &FieldMaskTree,
+    ) -> MaskGuard {
         let canonical = CanonicalMask::new(kind, mask);
         let (id, subscribers) = {
             let mut table = self.masks.lock().unwrap();
@@ -219,83 +285,7 @@ impl SubscriptionRenderCache {
             id,
             canonical,
             subscribers,
-            table: Arc::clone(&self.masks),
-        }
-    }
-
-    fn record_checkpoint(&self, checkpoint: u64) -> u64 {
-        let current = self.highest_checkpoint.load(Ordering::Relaxed);
-        if checkpoint > current {
-            self.highest_checkpoint
-                .fetch_max(checkpoint, Ordering::Relaxed)
-                .max(checkpoint)
-        } else {
-            current
-        }
-    }
-
-    /// Return the pre-encoded payload for `(mask, checkpoint, item)`, sharing
-    /// work across concurrent and subsequent subscribers with equivalent masks.
-    pub(crate) async fn get_or_render(
-        &self,
-        mask: &MaskGuard,
-        checkpoint: u64,
-        item: RenderItem,
-        render: impl FnOnce() -> Bytes,
-    ) -> Bytes {
-        if !mask.is_shared() {
-            return render();
-        }
-
-        let key = RenderCacheKey {
-            mask_id: mask.id,
-            checkpoint,
-            item,
-        };
-        if let Some(bytes) = self.completed.get(&key) {
-            return bytes;
-        }
-
-        enum Action {
-            Wait(watch::Receiver<Option<Bytes>>),
-            Lead(Arc<watch::Sender<Option<Bytes>>>),
-        }
-
-        let action = {
-            let mut inflight = self.inflight.lock().unwrap();
-            if let Some(bytes) = self.completed.get(&key) {
-                return bytes;
-            }
-            if let Some(tx) = inflight.get(&key) {
-                Action::Wait(tx.subscribe())
-            } else {
-                let tx = Arc::new(watch::Sender::new(None));
-                inflight.insert(key, Arc::clone(&tx));
-                Action::Lead(tx)
-            }
-        };
-
-        match action {
-            Action::Wait(mut rx) => match rx.wait_for(|value| value.is_some()).await {
-                Ok(guard) => guard.as_ref().expect("wait_for matched Some").clone(),
-                // The leader unwound before publishing; fall back to rendering directly.
-                Err(_) => render(),
-            },
-            Action::Lead(tx) => {
-                let _guard = InflightGuard {
-                    inflight: &self.inflight,
-                    key,
-                };
-                let bytes = render();
-                let tip = self.record_checkpoint(checkpoint);
-                if (bytes.len() as u64) <= self.max_entry_bytes
-                    && checkpoint.saturating_add(self.checkpoint_window) >= tip
-                {
-                    self.completed.insert(key, bytes.clone());
-                }
-                tx.send_replace(Some(bytes.clone()));
-                bytes
-            }
+            cache: Arc::clone(self),
         }
     }
 
@@ -345,7 +335,7 @@ mod tests {
 
     #[test]
     fn canonical_mask_normalizes_ordering_redundancy_and_wildcards() {
-        let cache = SubscriptionRenderCache::new();
+        let cache = Arc::new(SubscriptionRenderCache::new());
 
         // Different field orders and redundant nested paths map to one ID.
         let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest,effects"));
@@ -374,7 +364,7 @@ mod tests {
 
     #[test]
     fn mask_guard_reclaims_entry_when_last_subscriber_drops() {
-        let cache = SubscriptionRenderCache::new();
+        let cache = Arc::new(SubscriptionRenderCache::new());
 
         let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         assert!(!g1.is_shared());
@@ -395,19 +385,19 @@ mod tests {
 
     #[tokio::test]
     async fn lone_subscriber_bypasses_cache() {
-        let cache = SubscriptionRenderCache::new();
+        let cache = Arc::new(SubscriptionRenderCache::new());
         let guard = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let item = RenderItem::Transaction { tx_index: 0 };
         let renders = AtomicUsize::new(0);
 
-        let first = cache
-            .get_or_render(&guard, 10, item, || {
+        let first = guard
+            .get_or_render(10, item, || {
                 renders.fetch_add(1, Ordering::Relaxed);
                 Bytes::from_static(b"payload")
             })
             .await;
-        let second = cache
-            .get_or_render(&guard, 10, item, || {
+        let second = guard
+            .get_or_render(10, item, || {
                 renders.fetch_add(1, Ordering::Relaxed);
                 Bytes::from_static(b"payload")
             })
@@ -419,38 +409,12 @@ mod tests {
         assert!(cache.completed.get(&key_for(&guard, 10, item)).is_none());
     }
 
-    #[tokio::test]
-    async fn shared_mask_renders_once_and_serves_cached_bytes() {
-        let cache = SubscriptionRenderCache::new();
-        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest,effects"));
-        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("effects,digest"));
-        let item = RenderItem::Transaction { tx_index: 0 };
-        let renders = AtomicUsize::new(0);
-
-        let a = cache
-            .get_or_render(&g1, 10, item, || {
-                renders.fetch_add(1, Ordering::Relaxed);
-                Bytes::from_static(b"encoded-tx")
-            })
-            .await;
-        let b = cache
-            .get_or_render(&g2, 10, item, || {
-                renders.fetch_add(1, Ordering::Relaxed);
-                Bytes::from_static(b"should-not-run")
-            })
-            .await;
-
-        assert_eq!(a, Bytes::from_static(b"encoded-tx"));
-        assert_eq!(b, Bytes::from_static(b"encoded-tx"));
-        assert_eq!(renders.load(Ordering::Relaxed), 1);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_miss_coalesces_to_single_render() {
         let cache = Arc::new(SubscriptionRenderCache::new());
-        let g1 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
-        let g2 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
-        let g3 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
+        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
+        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
+        let g3 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let item = RenderItem::Transaction { tx_index: 3 };
         let key = key_for(&g1, 42, item);
 
@@ -458,12 +422,11 @@ mod tests {
         let entered_render = Arc::new(Barrier::new(2));
         let release_render = Arc::new(Barrier::new(2));
 
-        let c1 = Arc::clone(&cache);
         let r1 = Arc::clone(&renders);
         let entered = Arc::clone(&entered_render);
         let release = Arc::clone(&release_render);
         let leader = tokio::spawn(async move {
-            c1.get_or_render(&g1, 42, item, move || {
+            g1.get_or_render(42, item, move || {
                 r1.fetch_add(1, Ordering::SeqCst);
                 entered.wait();
                 release.wait();
@@ -477,14 +440,14 @@ mod tests {
         let followers: Vec<_> = [g2, g3]
             .into_iter()
             .map(|guard| {
-                let c = Arc::clone(&cache);
                 let r = Arc::clone(&renders);
                 tokio::spawn(async move {
-                    c.get_or_render(&guard, 42, item, move || {
-                        r.fetch_add(1, Ordering::SeqCst);
-                        Bytes::from_static(b"duplicate")
-                    })
-                    .await
+                    guard
+                        .get_or_render(42, item, move || {
+                            r.fetch_add(1, Ordering::SeqCst);
+                            Bytes::from_static(b"duplicate")
+                        })
+                        .await
                 })
             })
             .collect();
@@ -503,19 +466,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn panicked_leader_releases_inflight_slot_for_waiter() {
         let cache = Arc::new(SubscriptionRenderCache::new());
-        let g1 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
-        let g2 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
+        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
+        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let item = RenderItem::Transaction { tx_index: 0 };
         let key = key_for(&g1, 50, item);
 
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
-        let c1 = Arc::clone(&cache);
         let e1 = Arc::clone(&entered);
         let r1 = Arc::clone(&release);
         let leader = tokio::spawn(async move {
-            c1.get_or_render(&g1, 50, item, move || {
+            g1.get_or_render(50, item, move || {
                 e1.wait();
                 r1.wait();
                 panic!("simulated render failure");
@@ -525,9 +487,8 @@ mod tests {
 
         entered.wait();
 
-        let c2 = Arc::clone(&cache);
         let follower = tokio::spawn(async move {
-            c2.get_or_render(&g2, 50, item, || Bytes::from_static(b"recovered"))
+            g2.get_or_render(50, item, || Bytes::from_static(b"recovered"))
                 .await
         });
 
@@ -541,44 +502,44 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lagging_checkpoint_miss_coalesces_inflight_without_populating_cache() {
-        let cache = Arc::new(SubscriptionRenderCache::with_limits(1024, 512, 4));
+        let cache = Arc::new(SubscriptionRenderCache::new());
         let g1 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
-        let g2 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
+        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let item = RenderItem::Transaction { tx_index: 0 };
 
         // Advance tip to checkpoint 100 and cache its entry.
-        let _ = cache
-            .get_or_render(&g1, 100, item, || Bytes::from(vec![1u8; 400]))
+        let _ = g1
+            .get_or_render(100, item, || Bytes::from(vec![1u8; 400]))
             .await;
 
-        // Checkpoint 90 is outside the 4-checkpoint window behind tip 100: concurrent
+        // A checkpoint outside `CACHE_CHECKPOINT_WINDOW` behind tip 100: concurrent
         // lagging subscribers still coalesce in-flight, but the result is not inserted
         // into `completed`, leaving checkpoint 100 untouched.
-        let stale_key = key_for(&g1, 90, item);
+        let stale_cp = 100 - CACHE_CHECKPOINT_WINDOW - 1;
+        let stale_key = key_for(&g1, stale_cp, item);
         let renders = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
-        let c1 = Arc::clone(&cache);
         let g1_clone = Arc::clone(&g1);
         let r1 = Arc::clone(&renders);
         let e1 = Arc::clone(&entered);
         let rel1 = Arc::clone(&release);
         let leader = tokio::spawn(async move {
-            c1.get_or_render(&g1_clone, 90, item, move || {
-                r1.fetch_add(1, Ordering::SeqCst);
-                e1.wait();
-                rel1.wait();
-                Bytes::from(vec![2u8; 400])
-            })
-            .await
+            g1_clone
+                .get_or_render(stale_cp, item, move || {
+                    r1.fetch_add(1, Ordering::SeqCst);
+                    e1.wait();
+                    rel1.wait();
+                    Bytes::from(vec![2u8; 400])
+                })
+                .await
         });
 
         entered.wait();
-        let c2 = Arc::clone(&cache);
         let r2 = Arc::clone(&renders);
         let follower = tokio::spawn(async move {
-            c2.get_or_render(&g2, 90, item, move || {
+            g2.get_or_render(stale_cp, item, move || {
                 r2.fetch_add(1, Ordering::SeqCst);
                 Bytes::from(vec![3u8; 400])
             })
@@ -597,22 +558,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversized_entry_coalesces_inflight_without_caching() {
-        let cache = Arc::new(SubscriptionRenderCache::with_limits(1024, 256, 16));
-        let g1 = Arc::new(cache.register_mask(SubscriptionKind::Checkpoints, &mask("*")));
-        let g2 = Arc::new(cache.register_mask(SubscriptionKind::Checkpoints, &mask("*")));
+        let cache = Arc::new(SubscriptionRenderCache::with_capacity(1024));
+        let g1 = cache.register_mask(SubscriptionKind::Checkpoints, &mask("*"));
+        let g2 = cache.register_mask(SubscriptionKind::Checkpoints, &mask("*"));
 
         let big_key = key_for(&g1, 2, RenderItem::Checkpoint);
         let renders = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
-        let c1 = Arc::clone(&cache);
-        let g1_clone = Arc::clone(&g1);
         let r1 = Arc::clone(&renders);
         let e1 = Arc::clone(&entered);
         let rel1 = Arc::clone(&release);
         let leader = tokio::spawn(async move {
-            c1.get_or_render(&g1_clone, 2, RenderItem::Checkpoint, move || {
+            g1.get_or_render(2, RenderItem::Checkpoint, move || {
                 r1.fetch_add(1, Ordering::SeqCst);
                 e1.wait();
                 rel1.wait();
@@ -622,10 +581,9 @@ mod tests {
         });
 
         entered.wait();
-        let c2 = Arc::clone(&cache);
         let r2 = Arc::clone(&renders);
         let follower = tokio::spawn(async move {
-            c2.get_or_render(&g2, 2, RenderItem::Checkpoint, move || {
+            g2.get_or_render(2, RenderItem::Checkpoint, move || {
                 r2.fetch_add(1, Ordering::SeqCst);
                 Bytes::from(vec![0u8; 500])
             })
@@ -644,13 +602,13 @@ mod tests {
     #[tokio::test]
     async fn byte_capacity_bounds_resident_entries_including_empty_payloads() {
         let capacity = (ENTRY_OVERHEAD_BYTES * 4) as u64;
-        let cache = SubscriptionRenderCache::with_limits(capacity, capacity, 100);
+        let cache = Arc::new(SubscriptionRenderCache::with_capacity(capacity));
         let g1 = cache.register_mask(SubscriptionKind::Transactions, &FieldMaskTree::default());
         let _g2 = cache.register_mask(SubscriptionKind::Transactions, &FieldMaskTree::default());
 
         for tx_index in 0..32u32 {
-            let _ = cache
-                .get_or_render(&g1, 1, RenderItem::Transaction { tx_index }, Bytes::new)
+            let _ = g1
+                .get_or_render(1, RenderItem::Transaction { tx_index }, Bytes::new)
                 .await;
         }
         cache.completed.run_pending_tasks();
@@ -663,9 +621,9 @@ mod tests {
         let payload_len = 1024usize;
         let entry_weight = (payload_len + ENTRY_OVERHEAD_BYTES) as u64;
         let capacity = entry_weight * 50;
-        let cache = SubscriptionRenderCache::with_limits(capacity, entry_weight * 10, 100);
-        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
-        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
+        let cache = Arc::new(SubscriptionRenderCache::with_capacity(capacity));
+        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest,effects"));
+        let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("effects,digest"));
         let item = RenderItem::Transaction { tx_index: 0 };
 
         // Stream 500 increasing checkpoints past the 50-entry capacity, each read
@@ -673,12 +631,13 @@ mod tests {
         // arrive.
         let total = 500u64;
         for cp in 1..=total {
-            let _ = cache
-                .get_or_render(&g1, cp, item, || Bytes::from(vec![cp as u8; payload_len]))
+            let rendered = g1
+                .get_or_render(cp, item, || Bytes::from(vec![cp as u8; payload_len]))
                 .await;
-            let _ = cache
-                .get_or_render(&g2, cp, item, || panic!("expected cached entry at cp {cp}"))
+            let hit = g2
+                .get_or_render(cp, item, || panic!("expected cached entry at cp {cp}"))
                 .await;
+            assert_eq!(hit, rendered);
             if cp % 25 == 0 {
                 cache.completed.run_pending_tasks();
             }
