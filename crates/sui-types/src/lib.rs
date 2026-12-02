@@ -375,6 +375,7 @@ fn is_object_struct(
 mod tests {
     use super::*;
     use expect_test::expect;
+    use sui_protocol_config::ProtocolConfig;
 
     #[test]
     fn test_parse_sui_numeric_address() {
@@ -532,5 +533,42 @@ mod tests {
             "0x0000000000000000000000000000000000000000000000000000000000000002::dynamic_field::Field<address,0x000000000000000000000000000000000000000000000000000000000000dee9::custodian_v2::Account<0x0000000000000000000000000000000000000000000000000000000000000234::coin::COIN>>"
         ];
         expected.assert_eq(&result.to_canonical_string(/* with_prefix */ true));
+    }
+
+    // The clock is immutable, and accumulator settlement uses a non-exclusive system transaction.
+    // Neither should pay the exclusive mutable-input charge.
+    const IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE: &[ObjectID] =
+        &[SUI_CLOCK_OBJECT_ID, SUI_ACCUMULATOR_ROOT_OBJECT_ID];
+
+    #[test]
+    fn implicitly_read_system_objects_are_classified_for_input_charge() {
+        let config = ProtocolConfig::get_for_max_version_UNSAFE();
+        let charge_ids = config
+            .mutable_system_object_input_charge_ids()
+            .expect("latest protocol version configures mutable system object input charges");
+        assert!(
+            !charge_ids.is_empty(),
+            "latest protocol version configures at least one mutable system object input charge"
+        );
+
+        for id in charge_ids {
+            let object_id = ObjectID::from(*id);
+            assert!(
+                IMPLICITLY_READ_SYSTEM_OBJECTS.contains(&object_id),
+                "configured mutable system object input charge ID {id} is not implicitly read",
+            );
+        }
+
+        for object_id in IMPLICITLY_READ_SYSTEM_OBJECTS {
+            let is_charged = charge_ids.contains(&(*object_id).into());
+            let is_exempt =
+                IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE.contains(object_id);
+            assert_ne!(
+                is_charged, is_exempt,
+                "implicitly read system object {object_id} must be added to \
+                 mutable_system_object_input_charge_ids or \
+                 IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE"
+            );
+        }
     }
 }

@@ -259,7 +259,7 @@ task 10, line 418:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 created: object(10,0), object(10,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(4,1)
-gas summary: computation_cost: 1000000, storage_cost: 10655200,  storage_rebate: 3009299, non_refundable_storage_fee: 301
+gas summary: computation_cost: 251000000, storage_cost: 10655200,  storage_rebate: 3009299, non_refundable_storage_fee: 301
 
 task 11, lines 420-421:
 // The `CoinTypeKey` field.
@@ -385,7 +385,7 @@ task 24, line 471:
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(4,1) --type-args V2::m::One<V3::m::New> --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypePaused"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(4,1), object(10,0)
-gas summary: computation_cost: 1000000, storage_cost: 7364400,  storage_rebate: 7363664, non_refundable_storage_fee: 736
+gas summary: computation_cost: 251000000, storage_cost: 7364400,  storage_rebate: 7363664, non_refundable_storage_fee: 736
 
 task 25, lines 473-476:
 // Paused: Coin input, no frozen address involved.

@@ -268,7 +268,7 @@ task 9, line 175:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("shapes"), name: Identifier("One"), type_params: [Struct(StructTag { address: sui, module: Identifier("sui"), name: Identifier("SUI"), type_params: [] })] })] }, contents: [211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 created: object(9,0), object(9,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(2,1)
-gas summary: computation_cost: 1000000, storage_cost: 10814800,  storage_rebate: 3062494, non_refundable_storage_fee: 306
+gas summary: computation_cost: 251000000, storage_cost: 10814800,  storage_rebate: 3062494, non_refundable_storage_fee: 306
 
 task 10, lines 177-178:
 // The `CoinTypeKey` field.
@@ -387,7 +387,7 @@ task 22, line 223:
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(2,1) --type-args test::shapes::One<sui::sui::SUI> --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypePaused"), type_params: [Struct(StructTag { address: test, module: Identifier("shapes"), name: Identifier("One"), type_params: [Struct(StructTag { address: sui, module: Identifier("sui"), name: Identifier("SUI"), type_params: [] })] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(2,1), object(9,0)
-gas summary: computation_cost: 1000000, storage_cost: 7470800,  storage_rebate: 7470053, non_refundable_storage_fee: 747
+gas summary: computation_cost: 251000000, storage_cost: 7470800,  storage_rebate: 7470053, non_refundable_storage_fee: 747
 
 task 23, lines 225-228:
 // Paused: Coin input, no frozen address involved.

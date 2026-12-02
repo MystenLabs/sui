@@ -54,7 +54,7 @@ task 7, line 85:
 events: Event { package_id: test, transaction_module: Identifier("regulated_coin"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [86, 163, 88, 102, 71, 46, 22, 134, 82, 25, 20, 164, 177, 142, 141, 227, 113, 171, 169, 162, 100, 194, 127, 190, 186, 87, 230, 76, 83, 1, 252, 227] }
 created: object(7,0), object(7,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,0)
-gas summary: computation_cost: 1000000, storage_cost: 11628000,  storage_rebate: 4225177, non_refundable_storage_fee: 423
+gas summary: computation_cost: 251000000, storage_cost: 11628000,  storage_rebate: 4225177, non_refundable_storage_fee: 423
 
 task 8, line 87:
 //# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
@@ -66,13 +66,13 @@ task 9, line 89:
 events: Event { package_id: test, transaction_module: Identifier("regulated_coin"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressUnfrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [86, 163, 88, 102, 71, 46, 22, 134, 82, 25, 20, 164, 177, 142, 141, 227, 113, 171, 169, 162, 100, 194, 127, 190, 186, 87, 230, 76, 83, 1, 252, 227] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,0), object(7,0)
 deleted: object(7,1)
-gas summary: computation_cost: 1000000, storage_cost: 8458800,  storage_rebate: 11626837, non_refundable_storage_fee: 1163
+gas summary: computation_cost: 251000000, storage_cost: 8458800,  storage_rebate: 11626837, non_refundable_storage_fee: 1163
 
 task 10, line 91:
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypePaused"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(7,0)
-gas summary: computation_cost: 1000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
 task 11, line 93:
 //# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
@@ -83,7 +83,7 @@ task 12, line 95:
 //# run sui::coin_regulation::disable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypeUnpaused"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(7,0)
-gas summary: computation_cost: 1000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
 task 13, line 97:
 //# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
