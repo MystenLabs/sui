@@ -165,7 +165,8 @@ impl CommitFinalizer {
                 // to execute their finalized transactions.
                 // Commit metadata and uncommitted blocks can be persisted more lazily because they are recoverable.
                 // But for simplicity, all unpersisted commits and blocks are flushed to storage.
-                dag_state.flush();
+                drop(dag_state);
+                DagState::flush_without_holding_lock(&self.dag_state);
             }
             for commit in finalized_commits {
                 if let Err(e) = self.commit_sender.send(commit) {
@@ -1350,7 +1351,7 @@ mod tests {
         let dag_state = fixture.commit_finalizer.dag_state.clone();
         let store = dag_state.read().store();
         // Consensus has persisted the commits, but none has finalized yet.
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(&dag_state);
         for commit in committed_sub_dags.iter().take(3) {
             assert!(
                 fixture

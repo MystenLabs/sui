@@ -1101,7 +1101,7 @@ mod tests {
             .layers(1..=(NUM_ROUNDS as u32))
             .build()
             .persist_layers(dag_state.clone());
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(&dag_state);
         let all_blocks = dag_builder.all_blocks();
 
         // WHEN: Request 2 blocks from round 40, fetch missing ancestors enabled.

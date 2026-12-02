@@ -672,8 +672,9 @@ impl Proposer for ValidatorProposer {
                 );
         }
 
-        // Add the block directly to DagState (skipping BlockManager since our own blocks cannot be suspended)
-        self.dag_state.write().accept_block(verified_block.clone());
+        // Persist the block, then add it directly to DagState (skipping BlockManager since our own
+        // blocks cannot be suspended). Persisting first keeps it invisible to peers until then.
+        DagState::persist_and_accept_own_block(&self.dag_state, verified_block.clone());
 
         // Update proposed state of blocks in local DAG.
         if self.context.protocol_config.transaction_voting_enabled() {
@@ -684,9 +685,6 @@ impl Proposer for ValidatorProposer {
                 .write()
                 .link_causal_history(verified_block.reference());
         }
-
-        // Ensure the new block and its ancestors are persisted, before broadcasting it.
-        self.dag_state.write().flush();
 
         // Now acknowledge the transactions for their inclusion to block
         ack_transactions(verified_block.reference());

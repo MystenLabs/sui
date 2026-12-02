@@ -1522,7 +1522,7 @@ mod test {
         }
 
         // Flush the DAG state to storage.
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(&dag_state);
 
         // There were no commits prior to the core starting up but there was completed
         // rounds up to and including round 4. So we should commit leaders in round 1 & 2
@@ -1612,7 +1612,7 @@ mod test {
         fixture.core.try_commit(vec![]).ok();
 
         // Flush the DAG state to storage.
-        fixture.core.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&fixture.core.dag_state);
 
         // There were no commits prior to the core starting up but there was completed
         // rounds up to round 4. So we should commit leaders in round 1 & 2 as soon
@@ -1732,7 +1732,7 @@ mod test {
         assert!(fixture.core.try_propose(true).unwrap().is_none());
 
         // Flush the DAG state to storage.
-        fixture.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&fixture.dag_state);
 
         // Check no commits have been persisted to dag_state & store
         let last_commit = fixture.store.read_last_commit().unwrap();
@@ -1949,7 +1949,7 @@ mod test {
         );
 
         // Flush the DAG state to storage.
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(dag_state);
 
         // Check no commits have been persisted to dag_state & store
         let last_commit = store.read_last_commit().unwrap();
@@ -2043,7 +2043,7 @@ mod test {
         .await;
 
         // Flush the DAG state to storage.
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(&dag_state);
 
         // Check no commits have been persisted to dag_state or store.
         let last_commit = store.read_last_commit().unwrap();
@@ -2076,7 +2076,7 @@ mod test {
         );
 
         // Flush the DAG state to storage.
-        dag_state.write().flush();
+        DagState::flush_without_holding_lock(&dag_state);
 
         let last_commit = store
             .read_last_commit()
@@ -2362,7 +2362,7 @@ mod test {
             assert_eq!(core_fixture.core.last_proposed_round(), Some(4));
 
             // Flush the DAG state to storage.
-            core_fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&core_fixture.dag_state);
 
             // Check commits have been persisted to store
             let last_commit = core_fixture
@@ -3185,7 +3185,7 @@ mod test {
 
         for core_fixture in cores {
             // Flush the DAG state to storage.
-            core_fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&core_fixture.dag_state);
 
             // Check commits have been persisted to store
             let last_commit = core_fixture
@@ -3376,7 +3376,7 @@ mod test {
         assert_eq!(committed_sub_dags.len(), 4);
 
         // Flush the DAG state to storage.
-        core.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&core.dag_state);
 
         {
             println!("Case 1. Provide no certified commits. No commit should happen.");
@@ -3411,7 +3411,7 @@ mod test {
             .expect("Should not fail");
 
         // Flush the DAG state to storage.
-        core.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&core.dag_state);
 
         let commits = store.scan_commits((6..=10).into()).unwrap();
 
@@ -3469,7 +3469,7 @@ mod test {
         source_dag.write().accept_blocks(builder.all_blocks());
         let subdags =
             Linearizer::new(Arc::new(context.clone()), source_dag.clone()).handle_commit(leaders);
-        source_dag.write().flush();
+        DagState::flush_without_holding_lock(&source_dag);
         let certified_commits = source_store
             .scan_commits((1..=subdags.len() as u32).into())
             .unwrap()
@@ -3526,13 +3526,15 @@ mod test {
                 if std::thread::current().id() != test_thread {
                     return;
                 }
-                let mut dag = dag.write();
-                if dag.last_commit_index() != crash_before_index as u32 - 1 {
-                    return;
+                {
+                    let mut dag = dag.write();
+                    if dag.last_commit_index() != crash_before_index as u32 - 1 {
+                        return;
+                    }
+                    assert!(dag.contains_block(&accepted_leader));
+                    dag.add_finalized_commit(finalized_commit_ref, BTreeMap::new());
                 }
-                assert!(dag.contains_block(&accepted_leader));
-                dag.add_finalized_commit(finalized_commit_ref, BTreeMap::new());
-                dag.flush();
+                DagState::flush_without_holding_lock(&dag);
                 panic!("crash after certified block acceptance");
             });
             let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3580,7 +3582,7 @@ mod test {
                     .iter()
                     .all(|subdag| !subdag.decided_with_local_blocks)
             );
-            recovered.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&recovered.dag_state);
             let commits = store
                 .scan_commits((1..=certified_commits.len() as u32).into())
                 .unwrap();
@@ -3676,7 +3678,7 @@ mod test {
         );
 
         // The certified commits should be stored as-is.
-        core.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&core.dag_state);
         let commits = store.scan_commits((1..=5).into()).unwrap();
         assert_eq!(commits.len(), 5);
         for (i, commit) in commits.iter().enumerate() {
@@ -3766,7 +3768,7 @@ mod test {
         let source_subdags = source.try_commit_v3().unwrap();
         // Round 6 supplies direct votes for leader rounds through round 5.
         assert_eq!(source_subdags.len(), PREFIX_LAST_ROUND as usize);
-        source.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&source.dag_state);
         let source_commits = source_store
             .scan_commits((1..=PREFIX_LAST_ROUND).into())
             .unwrap();
@@ -3861,7 +3863,7 @@ mod test {
             source_scores_at_prefix
         );
 
-        receiver.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&receiver.dag_state);
         let receiver_commits = receiver_store
             .scan_commits((1..=PREFIX_LAST_ROUND).into())
             .unwrap();
@@ -3901,8 +3903,8 @@ mod test {
         );
         assert_eq!(receiver_continuation, source_continuation);
 
-        source.dag_state.write().flush();
-        receiver.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&source.dag_state);
+        DagState::flush_without_holding_lock(&receiver.dag_state);
         let first_continuation_index = PREFIX_LAST_ROUND + 1;
         let last_continuation_index = source_continuation.last().unwrap().commit_ref.index;
         let source_continuation_commits = source_store
@@ -4005,7 +4007,7 @@ mod test {
         // ancestor E1 must be excluded by the gc bound. This also exercises
         // accepting a committed block (E5) whose ancestor (E1) is gc'ed and
         // never accepted locally.
-        core.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&core.dag_state);
         let commits = store.scan_commits((1..=num_certified).into()).unwrap();
         assert_eq!(commits.len(), num_certified as usize);
         let authority_e = AuthorityIndex::new_for_test(4);
@@ -4062,7 +4064,7 @@ mod test {
                 fixture.core.current_reputation_scores(),
                 ReputationScores::default()
             );
-            fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&fixture.dag_state);
         }
 
         let fixture = CoreTestFixture::new_with_store(
@@ -4111,7 +4113,7 @@ mod test {
                 .accept_blocks(dag_builder.blocks(1..=12));
             let committed = fixture.core.try_commit_v3().unwrap();
             assert!(!committed.is_empty());
-            fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&fixture.dag_state);
             (
                 fixture.dag_state.read().last_commit_index(),
                 fixture.dag_state.read().last_committed_rounds(),
@@ -4393,7 +4395,7 @@ mod test {
             };
 
             // Flush the DAG state to storage.
-            core_fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&core_fixture.dag_state);
 
             // Check commits have been persisted to store
             let last_commit = core_fixture
@@ -4532,7 +4534,7 @@ mod test {
 
         for core_fixture in cores {
             // Flush the DAG state to storage.
-            core_fixture.dag_state.write().flush();
+            DagState::flush_without_holding_lock(&core_fixture.dag_state);
             // Check commits have been persisted to store
             let last_commit = core_fixture
                 .store
@@ -4630,7 +4632,7 @@ mod test {
         }
 
         // Flush the DAG state to storage.
-        core_fixture.dag_state.write().flush();
+        DagState::flush_without_holding_lock(&core_fixture.dag_state);
 
         // Check commits have been persisted to store
         let last_commit = core_fixture

@@ -15,6 +15,7 @@ use consensus_config::AuthorityIndex;
 use consensus_types::block::{BlockDigest, BlockRef, BlockTimestampMs, Round, TransactionIndex};
 use itertools::Itertools as _;
 use mysten_common::ZipDebugEqIteratorExt;
+use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 use tracing::{debug, error, info, trace};
 
@@ -108,6 +109,10 @@ pub struct DagState {
     // Persistent storage for blocks, commits and other consensus data.
     store: Arc<dyn Store>,
 
+    // Serializes store writes made outside the DagState lock, so batches reach storage in the
+    // order they were taken from the buffers above.
+    flush_lock: Arc<Mutex<()>>,
+
     // The number of cached rounds
     cached_rounds: Round,
 }
@@ -195,6 +200,7 @@ impl DagState {
             scoring_subdag,
             store: store.clone(),
             cached_rounds,
+            flush_lock: Arc::new(Mutex::new(())),
             evicted_rounds: vec![0; num_authorities],
         };
 
@@ -312,6 +318,32 @@ impl DagState {
 
     /// Accepts a block into DagState and keeps it in memory.
     pub(crate) fn accept_block(&mut self, block: VerifiedBlock) {
+        self.accept_block_internal(block, true);
+    }
+
+    /// Ensures this node does not accept or persist multiple blocks per slot for its own index.
+    // TODO: Move this check to core
+    fn assert_no_own_equivocation(&self, block: &VerifiedBlock) {
+        let block_ref = block.reference();
+        if block_ref.author == self.context.own_index {
+            let existing_blocks = self.get_uncommitted_blocks_at_slot(block_ref.into());
+            if !self
+                .context
+                .parameters
+                .internal
+                .skip_equivocation_validation
+            {
+                assert!(
+                    existing_blocks.is_empty(),
+                    "Block Rejected! Attempted to add block {block:#?} to own slot where \
+                    block(s) {existing_blocks:#?} already exists."
+                );
+            }
+        }
+    }
+
+    /// Accepts a block into the DAG. `buffer` is false only for a block that is already persisted.
+    fn accept_block_internal(&mut self, block: VerifiedBlock, buffer: bool) {
         assert_ne!(
             block.round(),
             0,
@@ -340,25 +372,11 @@ impl DagState {
             .with_label_values(&[hostname])
             .inc_by(block.timestamp_ms().saturating_sub(now));
 
-        // TODO: Move this check to core
-        // Ensure we don't write multiple blocks per slot for our own index
-        if block_ref.author == self.context.own_index {
-            let existing_blocks = self.get_uncommitted_blocks_at_slot(block_ref.into());
-            if !self
-                .context
-                .parameters
-                .internal
-                .skip_equivocation_validation
-            {
-                assert!(
-                    existing_blocks.is_empty(),
-                    "Block Rejected! Attempted to add block {block:#?} to own slot where \
-                    block(s) {existing_blocks:#?} already exists."
-                );
-            }
-        }
+        self.assert_no_own_equivocation(&block);
         self.update_block_metadata(&block);
-        self.blocks_to_write.push(block);
+        if buffer {
+            self.blocks_to_write.push(block);
+        }
         let source = if self.context.own_index == block_ref.author {
             "own"
         } else {
@@ -1228,6 +1246,19 @@ impl DagState {
         commit_round.saturating_sub(self.context.protocol_config.gc_depth())
     }
 
+    /// Writes buffered blocks and commits to storage while holding `&mut self`. Only for a
+    /// DagState that no other thread can flush, because it bypasses `flush_lock`.
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self) {
+        let Some(batch) = self.take_pending_writes() else {
+            return;
+        };
+        self.store
+            .write(batch)
+            .unwrap_or_else(|e| panic!("Failed to write to storage: {:?}", e));
+        self.cleanup_after_flush();
+    }
+
     /// Flushes unpersisted blocks, commits and commit info to storage.
     ///
     /// REQUIRED: when buffering a block, all of its ancestors and the latest commit which sets the GC round
@@ -1237,16 +1268,74 @@ impl DagState {
     ///
     /// After each flush, DagState becomes persisted in storage and it expected to recover
     /// all internal states from storage after restarts.
-    pub(crate) fn flush(&mut self) {
-        let _s = self
-            .context
+    ///
+    /// The DagState lock is held only to take the buffers and to evict afterwards, so a slow
+    /// store write does not block readers of the DAG, such as block handlers and the
+    /// synchronizer. Data buffered before this call is persisted when it returns.
+    pub(crate) fn flush_without_holding_lock(dag_state: &RwLock<DagState>) {
+        Self::write_pending(dag_state, None);
+    }
+
+    /// Writes `block`, this node's newly proposed block, to storage together with all buffered
+    /// data, and only then accepts it into the DAG.
+    ///
+    /// Peers read own blocks from DagState (subscriptions, fetches), so a proposed block must not
+    /// be visible there before it is persisted. Otherwise a crash during the write could lead to
+    /// proposing a different block for the same round after restart, which is an equivocation.
+    pub(crate) fn persist_and_accept_own_block(dag_state: &RwLock<DagState>, block: VerifiedBlock) {
+        Self::write_pending(dag_state, Some(block));
+    }
+
+    fn write_pending(dag_state: &RwLock<DagState>, own_block: Option<VerifiedBlock>) {
+        let (flush_lock, store, context) = {
+            let dag_state = dag_state.read();
+            (
+                dag_state.flush_lock.clone(),
+                dag_state.store.clone(),
+                dag_state.context.clone(),
+            )
+        };
+        // Taken before the buffers, so a concurrent flush that took earlier data finishes its
+        // write before this one starts.
+        let _flush_guard = flush_lock.lock();
+        let _s = context
             .metrics
             .node_metrics
             .scope_processing_time
             .with_label_values(&["DagState::flush"])
             .start_timer();
+        let mut batch = {
+            let mut dag_state = dag_state.write();
+            if let Some(block) = &own_block {
+                dag_state.assert_no_own_equivocation(block);
+            }
+            dag_state.take_pending_writes()
+        };
+        if let Some(block) = &own_block {
+            // The block's ancestors are either persisted or buffered, and so are in this batch.
+            batch
+                .get_or_insert_with(|| WriteBatch::new(vec![], vec![], vec![], vec![]))
+                .blocks
+                .push(block.clone());
+        }
+        if let Some(batch) = batch {
+            store
+                .write(batch)
+                .unwrap_or_else(|e| panic!("Failed to write to storage: {:?}", e));
+            context
+                .metrics
+                .node_metrics
+                .dag_state_store_write_count
+                .inc();
+        }
+        let mut dag_state = dag_state.write();
+        if let Some(block) = own_block {
+            dag_state.accept_block_internal(block, false);
+        }
+        dag_state.cleanup_after_flush();
+    }
 
-        // Flush buffered data to storage.
+    fn take_pending_writes(&mut self) -> Option<WriteBatch> {
         let pending_blocks = std::mem::take(&mut self.blocks_to_write);
         let pending_commits = std::mem::take(&mut self.commits_to_write);
         let pending_commit_info = std::mem::take(&mut self.commit_info_to_write);
@@ -1256,7 +1345,7 @@ impl DagState {
             && pending_commit_info.is_empty()
             && pending_finalized_commits.is_empty()
         {
-            return;
+            return None;
         }
 
         debug!(
@@ -1282,32 +1371,39 @@ impl DagState {
                 .map(|(commit_ref, _)| commit_ref.to_string())
                 .join(","),
         );
-        self.store
-            .write(WriteBatch::new(
-                pending_blocks,
-                pending_commits,
-                pending_commit_info,
-                pending_finalized_commits,
-            ))
-            .unwrap_or_else(|e| panic!("Failed to write to storage: {:?}", e));
-        self.context
-            .metrics
-            .node_metrics
-            .dag_state_store_write_count
-            .inc();
+        Some(WriteBatch::new(
+            pending_blocks,
+            pending_commits,
+            pending_commit_info,
+            pending_finalized_commits,
+        ))
+    }
 
-        // Clean up old cached data. After flushing, all cached blocks are guaranteed to be persisted.
+    /// Evicts cached data that has been persisted.
+    fn cleanup_after_flush(&mut self) {
+        // Blocks accepted after the last batch was taken are not persisted yet, and must stay
+        // cached so that they remain readable.
+        let unpersisted = self
+            .blocks_to_write
+            .iter()
+            .map(|b| b.reference())
+            .collect::<BTreeSet<_>>();
         for (authority_index, _) in self.context.committee.authorities() {
-            let eviction_round = self.calculate_authority_eviction_round(authority_index);
+            let mut eviction_round = self.calculate_authority_eviction_round(authority_index);
             while let Some(block_ref) = self.recent_refs_by_authority[authority_index].first() {
-                if block_ref.round <= eviction_round {
-                    self.recent_blocks.remove(block_ref);
-                    self.recent_refs_by_authority[authority_index].pop_first();
-                } else {
+                if block_ref.round > eviction_round {
                     break;
                 }
+                if unpersisted.contains(block_ref) {
+                    // Readers treat rounds <= evicted_rounds as uncached, so stop below this block.
+                    eviction_round = block_ref.round - 1;
+                    break;
+                }
+                self.recent_blocks.remove(block_ref);
+                self.recent_refs_by_authority[authority_index].pop_first();
             }
-            self.evicted_rounds[authority_index] = eviction_round;
+            self.evicted_rounds[authority_index] =
+                self.evicted_rounds[authority_index].max(eviction_round);
         }
 
         // Clean up old RoundInfo below gc_round.
@@ -2688,6 +2784,72 @@ mod test {
         // Then all should be found apart from the last one
         expected.insert(3, None);
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn test_flush_without_holding_lock() {
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.dag_state_cached_rounds = 2;
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = RwLock::new(DagState::new(context.clone(), store.clone()));
+
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=6).build();
+        let blocks = dag_builder.blocks(1..=6);
+        dag_state.write().accept_blocks(blocks.clone());
+
+        DagState::flush_without_holding_lock(&dag_state);
+
+        // All buffered blocks are persisted and remain readable after eviction.
+        let refs = blocks.iter().map(|b| b.reference()).collect::<Vec<_>>();
+        assert!(
+            store
+                .read_blocks(&refs)
+                .unwrap()
+                .iter()
+                .all(Option::is_some)
+        );
+        assert!(
+            dag_state
+                .read()
+                .get_blocks(&refs)
+                .iter()
+                .all(Option::is_some)
+        );
+
+        // A second flush with nothing buffered is a no-op.
+        DagState::flush_without_holding_lock(&dag_state);
+
+        // An own block is persisted together with buffered blocks before it is accepted.
+        dag_builder.layers(7..=7).build();
+        let round_7 = dag_builder.blocks(7..=7);
+        let (own, others): (Vec<_>, Vec<_>) = round_7
+            .into_iter()
+            .partition(|b| b.author() == context.own_index);
+        dag_state.write().accept_blocks(others.clone());
+        let own = own.into_iter().next().unwrap();
+        DagState::persist_and_accept_own_block(&dag_state, own.clone());
+
+        let refs = others
+            .iter()
+            .chain(std::iter::once(&own))
+            .map(|b| b.reference())
+            .collect::<Vec<_>>();
+        assert!(
+            store
+                .read_blocks(&refs)
+                .unwrap()
+                .iter()
+                .all(Option::is_some)
+        );
+        let dag_state = dag_state.read();
+        assert!(dag_state.contains_block(&own.reference()));
+        assert_eq!(
+            dag_state.get_last_proposed_block().unwrap().reference(),
+            own.reference()
+        );
+        assert!(dag_state.blocks_to_write.is_empty());
     }
 
     #[tokio::test]
