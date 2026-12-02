@@ -9,6 +9,7 @@ mod base_committer;
 mod block;
 mod block_manager;
 mod block_sync_service;
+mod block_timing;
 mod block_verifier;
 mod commit;
 mod commit_consumer;

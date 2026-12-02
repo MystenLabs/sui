@@ -406,6 +406,7 @@ struct ProposedEntry {
     /// See `proposers_metric_label`.
     proposers: &'static str,
     created: Instant,
+    timing: Option<(BlockRef, usize, u64)>,
 }
 
 // One Inner exists per epoch pool, behind an Arc<Mutex<_>>, so the unused Closed variant's
@@ -1046,6 +1047,13 @@ impl TakenTransactionsGuard {
                 tx_type: entry.tx_type,
                 proposers: entry.proposers,
                 created: entry.ack.created,
+                timing: (block_ref.digest.0[0] & 63 == 0).then(|| {
+                    (
+                        block_ref,
+                        next_index,
+                        entry.ack.created.elapsed().as_micros() as u64,
+                    )
+                }),
             });
             watches_to_drop.push(std::mem::take(&mut entry.processed));
             let start = next_index;
@@ -1512,6 +1520,21 @@ impl ConsensusTransactionPool {
                 .pool_commit_latency
                 .with_label_values(&[lane, entry.proposers]);
             histogram.observe(now.saturating_duration_since(entry.created).as_secs_f64());
+            if let Some((block_ref, transaction_index, admission_to_proposal_us)) = entry.timing {
+                tracing::info!(
+                    target: "ptn_consensus_timing",
+                    block_digest = ?block_ref.digest,
+                    round = block_ref.round,
+                    author = block_ref.author.value(),
+                    transaction_index,
+                    lane,
+                    tx_type = entry.tx_type,
+                    proposers = entry.proposers,
+                    admission_to_proposal_us,
+                    admission_to_consensus_us = now.saturating_duration_since(entry.created).as_micros() as u64,
+                    "PTN_CONSENSUS_TIMING"
+                );
+            }
         }
     }
 }

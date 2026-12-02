@@ -17,6 +17,7 @@ use parking_lot::RwLock;
 
 use crate::{
     BlockAPI, CommitIndex, CommittedSubDag, VerifiedBlock,
+    block_timing::{BlockTiming, wall_us},
     commit::DEFAULT_WAVE_LENGTH,
     context::Context,
     dag_state::DagState,
@@ -290,6 +291,15 @@ impl CommitFinalizer {
                 .filter(|block| block.author() == self.context.own_index)
             {
                 let latency_ms = utc_now.saturating_sub(block.timestamp_ms());
+                if let Some(timing) = BlockTiming::verified(block) {
+                    timing.record(
+                        &self.context,
+                        block.author(),
+                        "consensus_finalized",
+                        wall_us(),
+                        0,
+                    );
+                }
                 self.context
                     .metrics
                     .node_metrics

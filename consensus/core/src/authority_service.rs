@@ -1,7 +1,12 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -19,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::{
     block::{BlockAPI as _, ExtendedBlock, GENESIS_ROUND, SignedBlock, VerifiedBlock},
     block_sync_service::BlockSyncService,
+    block_timing::{BlockTiming, wall_us},
     block_verifier::BlockVerifier,
     commit::{CommitRange, TrustedCommit},
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
@@ -152,6 +158,8 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         peer: AuthorityIndex,
         serialized_block: ExtendedSerializedBlock,
     ) -> ConsensusResult<()> {
+        let timing_started = Instant::now();
+        let timing_started_wall = wall_us();
         fail_point_async!("consensus-rpc-response");
 
         let peer_hostname = &self.context.committee.authority(peer).hostname;
@@ -164,6 +172,19 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         };
         let signed_block: SignedBlock =
             bcs::from_bytes(&serialized_bytes).map_err(ConsensusError::MalformedBlock)?;
+        let deserialized_wall = wall_us();
+        let deserialized_elapsed = timing_started.elapsed().as_micros() as u64;
+        let timing = BlockTiming::serialized(&serialized_bytes);
+        if let Some(timing) = &timing {
+            timing.record(&self.context, peer, "handler_enter", timing_started_wall, 0);
+            timing.record(
+                &self.context,
+                peer,
+                "deserialized",
+                deserialized_wall,
+                deserialized_elapsed,
+            );
+        }
 
         // Reject blocks not produced by the peer.
         if peer != signed_block.author() {
@@ -210,6 +231,15 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
             })?;
 
         let block_ref = verified_block.reference();
+        if let Some(timing) = &timing {
+            timing.record(
+                &self.context,
+                peer,
+                "verified",
+                wall_us(),
+                timing_started.elapsed().as_micros() as u64,
+            );
+        }
         debug!("Received block {} via send block.", block_ref);
 
         self.context
@@ -284,11 +314,29 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         }
 
         // Send the block to Core to try accepting it into the DAG.
+        if let Some(timing) = &timing {
+            timing.record(
+                &self.context,
+                peer,
+                "core_dispatch_start",
+                wall_us(),
+                timing_started.elapsed().as_micros() as u64,
+            );
+        }
         let missing_ancestors = self
             .core_dispatcher
             .add_blocks(vec![verified_block.clone()])
             .await
             .map_err(|_| ConsensusError::Shutdown)?;
+        if let Some(timing) = &timing {
+            timing.record(
+                &self.context,
+                peer,
+                "core_dispatch_done",
+                wall_us(),
+                timing_started.elapsed().as_micros() as u64,
+            );
+        }
 
         // Schedule fetching missing ancestors from this peer in the background.
         if !missing_ancestors.is_empty() {
@@ -338,6 +386,15 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
             });
         }
 
+        if let Some(timing) = &timing {
+            timing.record(
+                &self.context,
+                peer,
+                "handler_done",
+                wall_us(),
+                timing_started.elapsed().as_micros() as u64,
+            );
+        }
         Ok(())
     }
 
