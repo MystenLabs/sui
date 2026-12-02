@@ -2955,9 +2955,9 @@ mod test {
         );
     }
 
-    // A v2 proposal keeps a leader ancestor which has the EXCLUDE state, like v3.
+    // A v2 proposal must not keep a leader ancestor which has the EXCLUDE state.
     #[tokio::test]
-    async fn test_smart_ancestor_selection_keeps_v2_leader() {
+    async fn test_smart_ancestor_selection_excludes_v2_leader() {
         telemetry_subscribers::init_for_testing();
         let (mut fixture, mut builder, excluded) = fixture_with_excluded_authority(false).await;
 
@@ -2990,11 +2990,8 @@ mod test {
         let proposed = fixture.core.try_propose(true).expect("No error").unwrap();
         assert_eq!(proposed.round(), 16);
         assert!(
-            proposed
-                .ancestors()
-                .iter()
-                .any(|a| a.author == excluded && a.round == 15),
-            "V2 must keep the EXCLUDE leader ancestor, which the proposer waited for"
+            proposed.ancestors().iter().all(|a| a.author != excluded),
+            "V2 must not keep the EXCLUDE ancestor, even when it is the leader"
         );
     }
 
