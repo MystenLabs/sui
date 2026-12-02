@@ -16,7 +16,7 @@ use crate::{
         DEFAULT_ADDRESS_SEED, SHORT_ADDRESS_SEED, keys, load_test_vectors, make_transaction_data,
         make_zklogin_tx,
     },
-    zk_login_authenticator::ZkLoginAuthenticator,
+    zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginCircuitMode},
     zk_login_util::DEFAULT_JWK_BYTES,
 };
 use fastcrypto::{
@@ -433,7 +433,7 @@ fn zklogin_in_multisig_works_with_both_addresses() {
         parsed,
         vec![],
         ZkLoginEnv::Test,
-        0, // v1 circuit mode only
+        ZkLoginCircuitMode::V1Only,
         true,
         true,
         true,
@@ -591,7 +591,7 @@ fn test_zklogin_public_identifier_additional_validation() {
         parsed.clone(),
         vec![],
         ZkLoginEnv::Test,
-        0, // v1 circuit mode only
+        ZkLoginCircuitMode::V1Only,
         true,
         true,
         true,
@@ -621,7 +621,7 @@ fn test_zklogin_public_identifier_additional_validation() {
         parsed,
         vec![],
         ZkLoginEnv::Test,
-        0, // v1 circuit mode only
+        ZkLoginCircuitMode::V1Only,
         true,
         true,
         true,

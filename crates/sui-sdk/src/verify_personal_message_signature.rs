@@ -28,7 +28,7 @@ pub async fn verify_personal_message_signature(
         },
     );
     match signature {
-        GenericSignature::ZkLoginAuthenticator(ref _sig) => {
+        GenericSignature::ZkLoginAuthenticator(_) | GenericSignature::ZkLoginAuthenticatorV2(_) => {
             if let Some(mut client) = client {
                 let message = Bcs::serialize(&message)?.with_name("PersonalMessage");
                 let user_signature =
