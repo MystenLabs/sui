@@ -285,7 +285,7 @@ impl Drop for SubscriptionLifecycleGuard {
 /// Shard-initiated termination (`FellBehind`, `SourceGap`, `SourceLag`,
 /// `ServiceShutdown`) clears buffered updates immediately on eviction and
 /// surfaces the termination reason on the next [`Self::recv`] or
-/// [`Self::check_terminated`] call.
+/// `check_terminated` call.
 pub struct SubscriptionReceiver {
     queue: Arc<SubscriberQueue>,
 }
