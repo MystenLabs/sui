@@ -19,7 +19,7 @@
 //! advances a configured number of checkpoints without a matching item (see
 //! `RpcConfig::subscription_watermark_interval`). Streams have no successful
 //! end: when the subscription service terminates a subscriber it ends the
-//! stream with a gRPC status (`RESOURCE_EXHAUSTED` for slow consumers,
+//! stream with a gRPC status (`RESOURCE_EXHAUSTED` when a stream falls behind,
 //! `ABORTED` for source gaps or lag, `UNAVAILABLE` on shutdown), and the client
 //! reconnects and backfills via List.
 
@@ -813,7 +813,7 @@ fn compile_event_filter(
 
 fn termination_status(reason: SubscriptionTerminationReason) -> tonic::Status {
     match reason {
-        SubscriptionTerminationReason::SlowConsumer => {
+        SubscriptionTerminationReason::FellBehind => {
             tonic::Status::resource_exhausted("subscription fell behind")
         }
         SubscriptionTerminationReason::SourceGap | SubscriptionTerminationReason::SourceLag => {
@@ -1168,8 +1168,8 @@ mod tests {
         producer.await.unwrap();
 
         // Prove closure came from the pre-start buffer cap, not a full
-        // subscriber channel (`slow_consumer` termination).
-        let slow_consumer = registry
+        // subscriber channel (`fell_behind` termination).
+        let fell_behind = registry
             .gather()
             .into_iter()
             .find(|family| family.name() == "subscription_terminations_total")
@@ -1183,18 +1183,18 @@ mod tests {
                     && metric
                         .get_label()
                         .iter()
-                        .any(|l| l.name() == "reason" && l.value() == "slow_consumer")
+                        .any(|l| l.name() == "reason" && l.value() == "fell_behind")
             })
             .map(|metric| metric.get_counter().value() as u64)
             .sum::<u64>();
-        assert_eq!(slow_consumer, 0);
+        assert_eq!(fell_behind, 0);
     }
 
     #[tokio::test]
     async fn executed_tx_eviction_aborts_stream_immediately_with_grpc_status() {
         use futures::StreamExt as _;
 
-        // SlowConsumer: overflow the per-tx channel without polling, then
+        // FellBehind: overflow the per-tx channel without polling, then
         // verify the very next item is RESOURCE_EXHAUSTED (no draining).
         let (service, channels, _registry) = validator_rpc_service();
         let mut stream = service
@@ -1220,7 +1220,7 @@ mod tests {
         {
             assert!(
                 Instant::now() < deadline,
-                "subscriber was not evicted as slow_consumer"
+                "subscriber was not evicted as fell_behind"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -1228,7 +1228,7 @@ mod tests {
             .await
             .expect("stream yields status promptly")
             .expect("stream yields error item")
-            .expect_err("slow consumer yields error status without draining 4096 buffered frames");
+            .expect_err("fell_behind yields error status without draining 4096 buffered frames");
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(stream.next().await.is_none());
 

@@ -1633,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn full_channel_records_one_slow_consumer_termination() {
+    fn full_channel_records_one_fell_behind_termination() {
         let mut matcher = SubscriptionMatcher::default();
         let metrics = metrics();
         let counters = Arc::new(SubscriberCounts::new(1));
@@ -1662,17 +1662,17 @@ mod tests {
         assert_eq!(counters.reserved(), 1);
 
         // The initial progress frame fills the channel, so the matched
-        // payload in the same dispatch classifies the subscriber as slow.
+        // payload in the same dispatch evicts the subscriber as fell_behind.
         dispatch(&mut matcher, &checkpoint(1, &[0]), NO_TICK);
         assert!(matcher.is_empty());
         assert_eq!(
             receiver.check_terminated(),
-            Some(SubscriptionTerminationReason::SlowConsumer)
+            Some(SubscriptionTerminationReason::FellBehind)
         );
         assert_eq!(
             metrics
                 .terminations_total
-                .with_label_values(&["transaction", "slow_consumer"])
+                .with_label_values(&["transaction", "fell_behind"])
                 .get(),
             1
         );
@@ -1690,7 +1690,7 @@ mod tests {
         assert_eq!(
             metrics
                 .terminations_total
-                .with_label_values(&["transaction", "slow_consumer"])
+                .with_label_values(&["transaction", "fell_behind"])
                 .get(),
             1
         );

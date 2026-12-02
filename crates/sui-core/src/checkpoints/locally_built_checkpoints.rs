@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use mysten_common::ZipDebugEqIteratorExt;
 use mysten_metrics::spawn_monitored_task;
 use parking_lot::Mutex;
+use prometheus::{IntCounter, Registry, register_int_counter_vec_with_registry};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -225,6 +226,8 @@ pub struct LocallyExecutedTransactionPublisher {
     /// draining back to half capacity), used to rate-limit drop warnings
     /// outside `self.state.lock()`.
     dropped_full_count: AtomicU64,
+    dropped_full_metric: IntCounter,
+    dropped_cancelled_metric: IntCounter,
 }
 
 struct CommitQueue {
@@ -255,7 +258,17 @@ impl LocallyExecutedTransactionPublisher {
         active_subscribers: Arc<AtomicUsize>,
         next_untouched_checkpoint: Arc<AtomicU64>,
         drained_seq: Arc<AtomicU64>,
+        registry: &Registry,
     ) -> Arc<Self> {
+        let drops_total = register_int_counter_vec_with_registry!(
+            "subscription_executed_tx_drops_total",
+            "Total locally executed transactions dropped by the validator publisher before reaching the subscription dispatcher, by reason.",
+            &["reason"],
+            registry,
+        )
+        .unwrap();
+        let dropped_full_metric = drops_total.with_label_values(&["mailbox_full"]);
+        let dropped_cancelled_metric = drops_total.with_label_values(&["cancelled"]);
         Arc::new(Self {
             state: Mutex::new(CommitQueue {
                 head_seq: 0,
@@ -267,6 +280,8 @@ impl LocallyExecutedTransactionPublisher {
             next_untouched_checkpoint,
             drained_seq,
             dropped_full_count: AtomicU64::new(0),
+            dropped_full_metric,
+            dropped_cancelled_metric,
         })
     }
 
@@ -311,6 +326,7 @@ impl LocallyExecutedTransactionPublisher {
     fn complete_slot(&self, sequence_number: u64, state: CommitSlotState) {
         let resume_free_capacity = self.sender.max_capacity() / 2;
         let mut dropped_full = 0u64;
+        let mut dropped_cancelled = 0u64;
         let mut first_dropped = None;
         {
             let mut queue = self.state.lock();
@@ -324,35 +340,45 @@ impl LocallyExecutedTransactionPublisher {
                 let slot = queue.slots.pop_front().unwrap();
                 queue.head_seq += 1;
                 advanced = true;
-                if let CommitSlotState::Ready(tx) = slot {
-                    if queue.dropping {
-                        if self.sender.is_closed() {
+                match slot {
+                    CommitSlotState::Ready(tx) => {
+                        if queue.dropping {
+                            if self.sender.is_closed() {
+                                queue.dropping = false;
+                                continue;
+                            }
+                            if self.sender.capacity() < resume_free_capacity {
+                                first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
+                                dropped_full += 1;
+                                continue;
+                            }
                             queue.dropping = false;
-                            continue;
                         }
-                        if self.sender.capacity() < resume_free_capacity {
-                            first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
-                            dropped_full += 1;
-                            continue;
+                        match self.sender.try_send(tx) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(tx)) => {
+                                queue.dropping = true;
+                                first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
+                                dropped_full += 1;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
-                        queue.dropping = false;
                     }
-                    match self.sender.try_send(tx) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(tx)) => {
-                            queue.dropping = true;
-                            first_dropped.get_or_insert((tx.sequence_number, tx.checkpoint));
-                            dropped_full += 1;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    CommitSlotState::Cancelled => {
+                        dropped_cancelled += 1;
                     }
+                    CommitSlotState::Pending => unreachable!(),
                 }
             }
             if advanced {
                 self.drained_seq.store(queue.head_seq, Ordering::Release);
             }
         }
+        if dropped_cancelled > 0 {
+            self.dropped_cancelled_metric.inc_by(dropped_cancelled);
+        }
         if let Some((sequence_number, checkpoint)) = first_dropped {
+            self.dropped_full_metric.inc_by(dropped_full);
             const DROP_LOG_INTERVAL: u64 = 1024;
             let prev = self
                 .dropped_full_count
@@ -411,6 +437,7 @@ mod tests {
         active: Arc<AtomicUsize>,
         next_untouched: Arc<AtomicU64>,
         drained_seq: Arc<AtomicU64>,
+        registry: Registry,
     }
 
     fn test_publisher(capacity: usize, active_count: usize) -> TestPublisher {
@@ -418,11 +445,13 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(active_count));
         let next_untouched = Arc::new(AtomicU64::new(0));
         let drained_seq = Arc::new(AtomicU64::new(0));
+        let registry = Registry::new();
         let publisher = LocallyExecutedTransactionPublisher::new(
             sender,
             Arc::clone(&active),
             Arc::clone(&next_untouched),
             Arc::clone(&drained_seq),
+            &registry,
         );
         TestPublisher {
             publisher,
@@ -430,7 +459,27 @@ mod tests {
             active,
             next_untouched,
             drained_seq,
+            registry,
         }
+    }
+
+    fn drops_metric(registry: &Registry, reason: &str) -> u64 {
+        registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "subscription_executed_tx_drops_total")
+            .expect("subscription_executed_tx_drops_total registered")
+            .get_metric()
+            .iter()
+            .find(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "reason" && label.value() == reason)
+            })
+            .unwrap_or_else(|| panic!("missing reason={reason} series"))
+            .get_counter()
+            .value() as u64
     }
 
     fn dummy_executed_tx(sender_idx: u8) -> (ExecutedTransaction, ObjectSet) {
@@ -502,6 +551,8 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![0, 2]);
         assert_eq!(fixture.drained_seq.load(Ordering::Acquire), 3);
+        assert_eq!(drops_metric(&fixture.registry, "cancelled"), 1);
+        assert_eq!(drops_metric(&fixture.registry, "mailbox_full"), 0);
     }
 
     #[test]
@@ -539,21 +590,15 @@ mod tests {
         // Seq 4 hits a full channel and starts a contiguous drop run.
         let (tx4, objs4) = dummy_executed_tx(4);
         fixture.publisher.reserve().publish(1, tx4, objs4);
-        assert_eq!(
-            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(drops_metric(&fixture.registry, "mailbox_full"), 1);
+        assert_eq!(drops_metric(&fixture.registry, "cancelled"), 0);
 
         // One free slot is below the low-water mark, so seq 5 is dropped even
         // though `try_send` would have succeeded.
         assert_eq!(fixture.receiver.try_recv().unwrap().sequence_number, 0);
         let (tx5, objs5) = dummy_executed_tx(5);
         fixture.publisher.reserve().publish(1, tx5, objs5);
-        assert_eq!(
-            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
-            2
-        );
-
+        assert_eq!(drops_metric(&fixture.registry, "mailbox_full"), 2);
         // Two free slots reach the low-water mark, so seq 6 is sent.
         assert_eq!(fixture.receiver.try_recv().unwrap().sequence_number, 1);
         let (tx6, objs6) = dummy_executed_tx(6);
@@ -588,10 +633,8 @@ mod tests {
         fixture.publisher.reserve().publish(1, tx5, objs5);
 
         assert!(!fixture.publisher.state.lock().dropping);
-        assert_eq!(
-            fixture.publisher.dropped_full_count.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(drops_metric(&fixture.registry, "mailbox_full"), 1);
+        assert_eq!(drops_metric(&fixture.registry, "cancelled"), 0);
         assert_eq!(fixture.drained_seq.load(Ordering::Acquire), 6);
     }
 

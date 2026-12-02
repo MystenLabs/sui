@@ -3242,6 +3242,7 @@ async fn build_validator_rpc_router(
         channels.active_tx_and_event_subscribers,
         channels.next_untouched_checkpoint,
         channels.drained_seq,
+        prometheus_registry,
     ));
 
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));

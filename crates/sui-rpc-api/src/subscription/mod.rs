@@ -99,7 +99,7 @@ impl SubscriptionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptionTerminationReason {
     ClientClosed,
-    SlowConsumer,
+    FellBehind,
     SourceLag,
     /// The locally built checkpoint stream or validator executed-transaction
     /// stream broke sequence or completed a checkpoint with missing
@@ -113,7 +113,7 @@ impl SubscriptionTerminationReason {
     fn metric_label(self) -> &'static str {
         match self {
             Self::ClientClosed => "client_closed",
-            Self::SlowConsumer => "slow_consumer",
+            Self::FellBehind => "fell_behind",
             Self::SourceLag => "source_lag",
             Self::SourceGap => "source_gap",
             Self::ServiceShutdown => "service_shutdown",
@@ -183,7 +183,7 @@ impl SubscriberSender {
                 return Err(SubscriptionTerminationReason::ClientClosed);
             }
             if updates.len() >= self.queue.capacity {
-                return Err(SubscriptionTerminationReason::SlowConsumer);
+                return Err(SubscriptionTerminationReason::FellBehind);
             }
             let was_empty = updates.is_empty();
             updates.push_back(update);
@@ -282,7 +282,7 @@ impl Drop for SubscriptionLifecycleGuard {
 /// Per-subscriber stream receiver returned by
 /// [`SubscriptionServiceHandle::register_subscription`].
 ///
-/// Shard-initiated termination (`SlowConsumer`, `SourceGap`, `SourceLag`,
+/// Shard-initiated termination (`FellBehind`, `SourceGap`, `SourceLag`,
 /// `ServiceShutdown`) clears buffered updates immediately on eviction and
 /// surfaces the termination reason on the next [`Self::recv`] or
 /// [`Self::check_terminated`] call.
@@ -784,6 +784,73 @@ pub struct ValidatorSubscriptionChannels {
     pub drained_seq: Arc<AtomicU64>,
 }
 
+struct ExecutedTxMailbox {
+    receiver: mpsc::Receiver<Arc<LocallyExecutedTransaction>>,
+    weak_sender: mpsc::WeakSender<Arc<LocallyExecutedTransaction>>,
+}
+
+/// Scrape-time Prometheus collector for the validator executed-transaction
+/// mailbox occupancy and dispatcher sequence lag.
+///
+/// Holding a `WeakSender` keeps shutdown semantics intact while reporting live
+/// occupancy and sequence lag even when the dispatcher task is stalled.
+struct ExecutedTxQueueCollector {
+    mailbox_sender: mpsc::WeakSender<Arc<LocallyExecutedTransaction>>,
+    drained_seq: Arc<AtomicU64>,
+    next_executed_tx_seq: Arc<AtomicU64>,
+    mailbox_len: prometheus::IntGauge,
+    dispatcher_lag: prometheus::IntGauge,
+}
+
+impl ExecutedTxQueueCollector {
+    fn new(
+        mailbox_sender: mpsc::WeakSender<Arc<LocallyExecutedTransaction>>,
+        drained_seq: Arc<AtomicU64>,
+        next_executed_tx_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            mailbox_sender,
+            drained_seq,
+            next_executed_tx_seq,
+            mailbox_len: prometheus::IntGauge::new(
+                "subscription_executed_tx_mailbox_len",
+                "Current number of locally executed transactions buffered in the subscription service mailbox.",
+            )
+            .unwrap(),
+            dispatcher_lag: prometheus::IntGauge::new(
+                "subscription_executed_tx_dispatcher_lag",
+                "Sequence lag between the executed-transaction publisher's drained sequence and the subscription dispatcher's next expected sequence.",
+            )
+            .unwrap(),
+        }
+    }
+}
+
+impl prometheus::core::Collector for ExecutedTxQueueCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        let mut descs = self.mailbox_len.desc();
+        descs.extend(self.dispatcher_lag.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mailbox_len = self.mailbox_sender.upgrade().map_or(0, |sender| {
+            sender.max_capacity().saturating_sub(sender.capacity())
+        });
+        self.mailbox_len.set(mailbox_len as i64);
+
+        let lag = self
+            .drained_seq
+            .load(Ordering::Acquire)
+            .saturating_sub(self.next_executed_tx_seq.load(Ordering::Acquire));
+        self.dispatcher_lag.set(lag as i64);
+
+        let mut families = self.mailbox_len.collect();
+        families.extend(self.dispatcher_lag.collect());
+        families
+    }
+}
+
 enum ShardMsg {
     /// A checkpoint plus its pre-extracted dimension keys.
     Checkpoint(SubscriptionCheckpoint, Arc<matcher::CheckpointKeys>),
@@ -968,6 +1035,8 @@ pub struct SubscriptionService {
     /// Next expected `LocallyExecutedTransaction::sequence_number` on
     /// `executed_tx_mailbox`.
     next_executed_tx_seq: u64,
+    /// Shared mirror of `next_executed_tx_seq` read by `ExecutedTxQueueCollector`.
+    next_executed_tx_seq_metric: Arc<AtomicU64>,
     /// Lowest checkpoint for which no transaction has reached the publish
     /// decision in this process (or been pre-committed before startup). Shared
     /// with `LocallyExecutedTransactionPublisher` in a `SeqCst` Dekker pair.
@@ -1057,8 +1126,12 @@ impl SubscriptionService {
         highest_committed_checkpoint: Option<u64>,
     ) -> (ValidatorSubscriptionChannels, SubscriptionServiceHandle) {
         let (checkpoint_sender, checkpoint_mailbox) = broadcast::channel(CHECKPOINT_MAILBOX_SIZE);
-        let (executed_tx_sender, executed_tx_mailbox) =
+        let (executed_tx_sender, executed_tx_receiver) =
             mpsc::channel(EXECUTED_TRANSACTION_MAILBOX_SIZE);
+        let executed_tx_mailbox = ExecutedTxMailbox {
+            receiver: executed_tx_receiver,
+            weak_sender: executed_tx_sender.downgrade(),
+        };
         let (handle, active_tx_and_event_subscribers, next_untouched_checkpoint, drained_seq) =
             Self::spawn(
                 registry,
@@ -1087,7 +1160,7 @@ impl SubscriptionService {
     fn spawn(
         registry: &prometheus::Registry,
         checkpoint_mailbox: CheckpointMailbox,
-        executed_tx_mailbox: Option<mpsc::Receiver<Arc<LocallyExecutedTransaction>>>,
+        executed_tx_mailbox: Option<ExecutedTxMailbox>,
         indexed_checkpoint: Option<IndexedCheckpointFn>,
         watermark_interval: Option<u32>,
         max_subscribers: Option<usize>,
@@ -1147,6 +1220,23 @@ impl SubscriptionService {
         let initial_untouched = highest_committed_checkpoint.map_or(0, |cp| cp.saturating_add(1));
         let next_untouched_checkpoint = Arc::new(AtomicU64::new(initial_untouched));
         let drained_seq = Arc::new(AtomicU64::new(0));
+        let next_executed_tx_seq_metric = Arc::new(AtomicU64::new(0));
+        let executed_tx_mailbox = executed_tx_mailbox.map(|mailbox| {
+            metrics
+                .executed_tx_gaps_total
+                .with_label_values(&["sequence_break"]);
+            metrics
+                .executed_tx_gaps_total
+                .with_label_values(&["tail_drop"]);
+            registry
+                .register(Box::new(ExecutedTxQueueCollector::new(
+                    mailbox.weak_sender,
+                    Arc::clone(&drained_seq),
+                    Arc::clone(&next_executed_tx_seq_metric),
+                )))
+                .unwrap();
+            mailbox.receiver
+        });
 
         tokio::spawn(
             Self {
@@ -1160,6 +1250,7 @@ impl SubscriptionService {
                 indexed_checkpoint,
                 last_checkpoint,
                 next_executed_tx_seq: 0,
+                next_executed_tx_seq_metric,
                 next_untouched_checkpoint: Arc::clone(&next_untouched_checkpoint),
                 drained_seq: Arc::clone(&drained_seq),
                 completed_tx_tip,
@@ -1183,6 +1274,12 @@ impl SubscriptionService {
 
     fn is_per_tx_mode(&self) -> bool {
         matches!(self.checkpoint_mailbox, CheckpointMailbox::LocallyBuilt(_))
+    }
+
+    fn set_next_executed_tx_seq(&mut self, seq: u64) {
+        self.next_executed_tx_seq = seq;
+        self.next_executed_tx_seq_metric
+            .store(seq, Ordering::Release);
     }
 
     /// Rate-limits executed-transaction stream gap warnings to one per
@@ -1398,10 +1495,10 @@ impl SubscriptionService {
                     }
                 }
             }
-            self.next_executed_tx_seq = latest_seq + 1;
+            self.set_next_executed_tx_seq(latest_seq + 1);
             return;
         }
-        self.next_executed_tx_seq = tx.sequence_number + 1;
+        self.set_next_executed_tx_seq(tx.sequence_number + 1);
         *self
             .emitted_tx_count_by_checkpoint
             .entry(tx.checkpoint)
@@ -1466,7 +1563,7 @@ impl SubscriptionService {
                     );
                 }
                 self.clear_tx_and_event_subscribers().await;
-                self.next_executed_tx_seq = drained;
+                self.set_next_executed_tx_seq(drained);
                 self.emitted_tx_count_by_checkpoint.clear();
             }
             self.pending_completed_checkpoints.pop_front();
@@ -1973,6 +2070,7 @@ mod tests {
             indexed_checkpoint,
             last_checkpoint: None,
             next_executed_tx_seq: 0,
+            next_executed_tx_seq_metric: Arc::new(AtomicU64::new(0)),
             next_untouched_checkpoint: Arc::new(AtomicU64::new(0)),
             drained_seq: Arc::new(AtomicU64::new(0)),
             completed_tx_tip: None,
@@ -4853,9 +4951,9 @@ mod tests {
     /// polled and surfaces the termination reason on the next `recv`.
     #[tokio::test]
     async fn evicted_receiver_discards_buffered_updates_immediately() {
-        // SlowConsumer on per-tx executed stream: fill the 4,096-slot channel,
+        // FellBehind on per-tx executed stream: fill the 4,096-slot channel,
         // overflow on the 4,097th item, and verify recv() immediately returns
-        // SlowConsumer without draining the buffered items.
+        // FellBehind without draining the buffered items.
         let (mut service, mut shards) = validator_test_service(25);
         let mut slow_rx = register(&mut service, all_transactions()).await.unwrap();
         shards[0].drain();
@@ -4895,7 +4993,7 @@ mod tests {
         service.handle_executed_transaction(overflow_tx).await;
         shards[0].drain();
         assert_eq!(
-            terminations(&service.metrics, "transaction", "slow_consumer"),
+            terminations(&service.metrics, "transaction", "fell_behind"),
             1
         );
         // Eviction released all buffered updates synchronously even before
@@ -4903,7 +5001,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&first_buffered_tx), 1);
         assert_eq!(
             slow_rx.recv().await.err(),
-            Some(SubscriptionTerminationReason::SlowConsumer)
+            Some(SubscriptionTerminationReason::FellBehind)
         );
     }
 
@@ -5057,5 +5155,149 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn validator_executed_tx_queue_metrics_track_mailbox_len_and_dispatcher_lag() {
+        // 1. Direct collector check for live non-zero mailbox occupancy without
+        // racing against a running dispatcher task.
+        let direct_registry = prometheus::Registry::new();
+        let (tx, mut rx_direct) = mpsc::channel(8);
+        let drained = Arc::new(AtomicU64::new(3));
+        let next_seq = Arc::new(AtomicU64::new(0));
+        direct_registry
+            .register(Box::new(ExecutedTxQueueCollector::new(
+                tx.downgrade(),
+                Arc::clone(&drained),
+                Arc::clone(&next_seq),
+            )))
+            .unwrap();
+        let gauge_in = |reg: &prometheus::Registry, name: &str| -> i64 {
+            reg.gather()
+                .into_iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("missing gauge {name}"))
+                .get_metric()[0]
+                .get_gauge()
+                .value() as i64
+        };
+        for seq in 0..3 {
+            tx.try_send(executed_tx(seq, 6, 1, vec![])).unwrap();
+        }
+        assert_eq!(
+            gauge_in(&direct_registry, "subscription_executed_tx_mailbox_len"),
+            3
+        );
+        assert_eq!(
+            gauge_in(&direct_registry, "subscription_executed_tx_dispatcher_lag"),
+            3
+        );
+        let _ = rx_direct.try_recv().unwrap();
+        next_seq.store(1, Ordering::Release);
+        assert_eq!(
+            gauge_in(&direct_registry, "subscription_executed_tx_mailbox_len"),
+            2
+        );
+        assert_eq!(
+            gauge_in(&direct_registry, "subscription_executed_tx_dispatcher_lag"),
+            2
+        );
+        drop(tx);
+        assert_eq!(
+            gauge_in(&direct_registry, "subscription_executed_tx_mailbox_len"),
+            0
+        );
+
+        // 2. End-to-end check on a live validator SubscriptionService.
+        let registry = prometheus::Registry::new();
+        let (channels, handle) = SubscriptionService::build_for_locally_built_checkpoints(
+            &registry,
+            Some(25),
+            None,
+            Some(1),
+            Some(VALIDATOR_START_TIP),
+            None,
+        );
+        let gap_counter = |kind: &str| -> u64 {
+            registry
+                .gather()
+                .into_iter()
+                .find(|family| family.name() == "subscription_executed_tx_gaps_total")
+                .expect("subscription_executed_tx_gaps_total registered")
+                .get_metric()
+                .iter()
+                .find(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == "kind" && label.value() == kind)
+                })
+                .unwrap_or_else(|| panic!("missing kind={kind} series"))
+                .get_counter()
+                .value() as u64
+        };
+
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_mailbox_len"),
+            0
+        );
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_dispatcher_lag"),
+            0
+        );
+        assert_eq!(gap_counter("sequence_break"), 0);
+        assert_eq!(gap_counter("tail_drop"), 0);
+
+        let mut rx = handle
+            .register_subscription(all_transactions())
+            .await
+            .unwrap();
+        let _ = rx.recv().await.unwrap();
+
+        channels.drained_seq.store(5, Ordering::Release);
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_dispatcher_lag"),
+            5
+        );
+
+        for seq in 0..3 {
+            channels
+                .executed_tx_sender
+                .send(executed_tx(seq, 6, 1, vec![]))
+                .await
+                .unwrap();
+        }
+        for expected_seq in 0..3 {
+            let update = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("executed tx delivered")
+                .unwrap();
+            assert!(matches!(
+                update,
+                SubscriptionUpdate::ExecutedTransaction { transaction, .. }
+                    if transaction.sequence_number == expected_seq
+            ));
+        }
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_mailbox_len"),
+            0
+        );
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_dispatcher_lag"),
+            2
+        );
+
+        // Dropping publisher channels must still shut down the service promptly
+        // (WeakSender inside the collector does not hold the mailbox open).
+        drop(channels);
+        let term = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("service shuts down promptly")
+            .err();
+        assert_eq!(term, Some(SubscriptionTerminationReason::ServiceShutdown));
+        assert_eq!(
+            gauge_in(&registry, "subscription_executed_tx_mailbox_len"),
+            0
+        );
     }
 }

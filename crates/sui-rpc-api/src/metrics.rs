@@ -1291,7 +1291,7 @@ mod tests {
             }
             for reason in [
                 "client_closed",
-                "slow_consumer",
+                "fell_behind",
                 "source_lag",
                 "service_shutdown",
             ] {
@@ -1410,7 +1410,7 @@ mod tests {
                     .flat_map(|type_label| {
                         [
                             "client_closed",
-                            "slow_consumer",
+                            "fell_behind",
                             "source_lag",
                             "service_shutdown",
                         ]
