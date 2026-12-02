@@ -296,6 +296,7 @@ impl AuthorityAPI for NetworkAuthorityClient {
 pub fn tls_options(protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
     sui_tls::TlsOptions {
         pq_key_exchange: protocol_config.tls_pq_key_exchange(),
+        ..Default::default()
     }
 }
 
@@ -328,8 +329,12 @@ pub fn make_network_authority_clients_with_tls(
             let key = maybe_network_key
                 .clone()
                 .ok_or_else(|| SuiError::from("network public key is not available"))?;
-            let tls_config =
-                tls.client_config(key, sui_tls::SUI_VALIDATOR_SERVER_NAME.to_string(), None);
+            let tls_config = tls.client_config(
+                key,
+                None,
+                sui_tls::SUI_VALIDATOR_SERVER_NAME.to_string(),
+                None,
+            );
             network_config
                 .connect_lazy(&address, tls_config)
                 .map_err(|e| e.to_string().into())

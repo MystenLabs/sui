@@ -14,6 +14,8 @@ use rustls::pki_types::UnixTime;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::auth::AuthPublicKey;
+
 static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[webpki::ring::ED25519];
 
 static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
@@ -28,6 +30,14 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
 pub trait Allower: std::fmt::Debug + Send + Sync {
     // TODO: change allower interface to use raw key bytes.
     fn allowed(&self, key: &Ed25519PublicKey) -> bool;
+
+    /// The key recorded for this peer next to its Ed25519 one, if any. A peer with one has to
+    /// show it. Asked on a full handshake only: rustls does not check the client's cert again
+    /// when a session is resumed. A `TlsOptions` config with a part on never resumes. With any
+    /// other config, build a new one when a recorded key changes.
+    fn auth_public_key(&self, _key: &Ed25519PublicKey) -> Option<AuthPublicKey> {
+        None
+    }
 }
 
 /// AllowAll will allow all public certificates to be validated, it fails open
@@ -71,11 +81,22 @@ impl Allower for AllowPublicKeys {
 pub struct ClientCertVerifier<A> {
     allower: A,
     name: String,
+    auth_keys: bool,
 }
 
 impl<A> ClientCertVerifier<A> {
     pub fn new(allower: A, name: String) -> Self {
-        Self { allower, name }
+        Self {
+            allower,
+            name,
+            auth_keys: false,
+        }
+    }
+
+    /// With `on`, takes the cert of a separate key from a client.
+    pub(crate) fn auth_keys(mut self, on: bool) -> Self {
+        self.auth_keys = on;
+        self
     }
 }
 
@@ -123,13 +144,17 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         now: UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
         // Step 1: Check this matches the key we expect
-        let public_key = public_key_from_certificate(end_entity)?;
+        let (public_key, auth_public_key) = peer_identity(end_entity, self.auth_keys)?;
         if !self.allower.allowed(&public_key) {
             return Err(rustls::Error::General(format!(
                 "invalid certificate: {:?} is not in the validator set",
                 public_key,
             )));
         }
+        check_auth_public_key(
+            self.allower.auth_public_key(&public_key).as_ref(),
+            auth_public_key.as_ref(),
+        )?;
 
         // Step 2: verify the certificate signature and server name with webpki.
         verify_self_signed_cert(
@@ -171,11 +196,27 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
 pub struct ServerCertVerifier {
     public_key: Ed25519PublicKey,
     name: String,
+    auth_keys: bool,
+    /// Recorded for the server. If set, the server has to show it.
+    auth_public_key: Option<AuthPublicKey>,
 }
 
 impl ServerCertVerifier {
     pub fn new(public_key: Ed25519PublicKey, name: String) -> Self {
-        Self { public_key, name }
+        Self {
+            public_key,
+            name,
+            auth_keys: false,
+            auth_public_key: None,
+        }
+    }
+
+    /// With `on`, takes the cert of a separate key from the server. `recorded` is the key
+    /// recorded for the server next to its Ed25519 one, if any.
+    pub(crate) fn auth_keys(mut self, on: bool, recorded: Option<AuthPublicKey>) -> Self {
+        self.auth_keys = on;
+        self.auth_public_key = recorded;
+        self
     }
 
     pub fn rustls_client_config_with_client_auth(
@@ -214,13 +255,14 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let public_key = public_key_from_certificate(end_entity)?;
+        let (public_key, auth_public_key) = peer_identity(end_entity, self.auth_keys)?;
         if public_key != self.public_key {
             return Err(rustls::Error::General(format!(
                 "invalid certificate: {:?} is not the expected server public key",
                 public_key,
             )));
         }
+        check_auth_public_key(self.auth_public_key.as_ref(), auth_public_key.as_ref())?;
 
         verify_self_signed_cert(
             end_entity,
@@ -331,14 +373,49 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
     }
 }
 
-/// Extracts the public key from a certificate.
+/// A peer with a recorded key has to show that key. The cert of its Ed25519 key does not pass.
+fn check_auth_public_key(
+    recorded: Option<&AuthPublicKey>,
+    shown: Option<&AuthPublicKey>,
+) -> Result<(), rustls::Error> {
+    if recorded.is_some() && recorded != shown {
+        return Err(rustls::Error::General(
+            "invalid certificate: not the key recorded for this peer".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts the public key from a certificate. For the cert of a separate key that is the
+/// Ed25519 key in the identity extension, after checking that key's signature over the cert's
+/// key.
+///
+/// Only for a cert one of the verifiers here took in a handshake: the cert's own signature
+/// is not checked.
 pub fn public_key_from_certificate(
     certificate: &CertificateDer,
 ) -> Result<Ed25519PublicKey, rustls::Error> {
+    peer_identity(certificate, true).map(|(public_key, _)| public_key)
+}
+
+/// The Ed25519 key a cert stands for, plus the cert's own key if that is a separate one. A
+/// cert with the identity extension is for a separate key, and only passes with `auth_keys`.
+fn peer_identity(
+    certificate: &CertificateDer,
+    auth_keys: bool,
+) -> Result<(Ed25519PublicKey, Option<AuthPublicKey>), rustls::Error> {
     use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
     let cert = X509Certificate::from_der(certificate.as_ref())
         .map_err(|e| rustls::Error::General(e.to_string()))?;
+    if let Some((public_key, auth_public_key)) = crate::auth::separate_key_identity(&cert.1)? {
+        if !auth_keys {
+            return Err(rustls::Error::General(
+                "invalid certificate: not for the Ed25519 key".into(),
+            ));
+        }
+        return Ok((public_key, Some(auth_public_key)));
+    }
     let spki = cert.1.public_key();
     let public_key_bytes =
         <ed25519::pkcs8::PublicKeyBytes as pkcs8::DecodePublicKey>::from_public_key_der(spki.raw)
@@ -346,5 +423,5 @@ pub fn public_key_from_certificate(
 
     let public_key = Ed25519PublicKey::from_bytes(public_key_bytes.as_ref())
         .map_err(|e| rustls::Error::General(format!("invalid ed25519 public key: {e}")))?;
-    Ok(public_key)
+    Ok((public_key, None))
 }

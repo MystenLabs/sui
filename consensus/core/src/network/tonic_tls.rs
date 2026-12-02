@@ -12,5 +12,6 @@ pub(crate) fn certificate_server_name(context: &Context) -> String {
 pub(crate) fn tls_options(context: &Context) -> TlsOptions {
     TlsOptions {
         pq_key_exchange: context.protocol_config.tls_pq_key_exchange(),
+        ..Default::default()
     }
 }

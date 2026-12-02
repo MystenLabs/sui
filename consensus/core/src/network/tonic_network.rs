@@ -510,6 +510,7 @@ impl ChannelPool {
                 .network_key
                 .clone()
                 .into_inner(),
+            None,
             certificate_server_name(&self.context),
             Some(network_keypair.private_key().into_inner()),
         );
