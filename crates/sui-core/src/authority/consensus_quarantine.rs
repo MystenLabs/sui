@@ -691,8 +691,10 @@ impl ConsensusOutputQuarantine {
         }
 
         // The held outputs belong to one run of undrained commits, and CheckpointQueue::
-        // push_commit drains the queue once a run spans the limit of commit time, so their
-        // commit timestamps span less than the limit. This bounds the span, not the wait.
+        // push_commit drains the queue once a run spans the limit of commit time. Commit
+        // timestamps never decrease, so the held span stays below the limit. The 2x threshold is
+        // a margin: a missing flush leaves the run unbounded, so it still crosses 2x. This
+        // bounds the span, not the wait.
         if !self.reported_undrained_hold
             && let Some(limit_ms) = epoch_store
                 .protocol_config()
