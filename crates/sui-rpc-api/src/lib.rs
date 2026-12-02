@@ -72,13 +72,17 @@ impl std::fmt::Display for ServerVersion {
 }
 
 #[derive(Clone)]
+pub(crate) struct SubscriptionServiceState {
+    pub(crate) handle: SubscriptionServiceHandle,
+    pub(crate) render_cache: Arc<grpc::v2::subscription_render_cache::SubscriptionRenderCache>,
+}
+
+#[derive(Clone)]
 pub struct RpcService {
     reader: StateReader,
     executor: Option<Arc<dyn TransactionExecutor>>,
     proposer_selector: Option<Arc<dyn ProposerSelector>>,
-    subscription_service_handle: Option<SubscriptionServiceHandle>,
-    subscription_render_cache:
-        Option<Arc<grpc::v2::subscription_render_cache::SubscriptionRenderCache>>,
+    subscription_service: Option<SubscriptionServiceState>,
     chain_id: sui_types::digests::ChainIdentifier,
     server_version: Option<ServerVersion>,
     metrics: Option<Arc<RpcMetrics>>,
@@ -98,8 +102,7 @@ impl RpcService {
             reader: StateReader::new(reader),
             executor: None,
             proposer_selector: None,
-            subscription_service_handle: None,
-            subscription_render_cache: None,
+            subscription_service: None,
             chain_id,
             server_version: None,
             metrics: None,
@@ -133,10 +136,12 @@ impl RpcService {
         &mut self,
         subscription_service_handle: SubscriptionServiceHandle,
     ) {
-        self.subscription_service_handle = Some(subscription_service_handle);
-        self.subscription_render_cache = Some(Arc::new(
-            grpc::v2::subscription_render_cache::SubscriptionRenderCache::new(),
-        ));
+        self.subscription_service = Some(SubscriptionServiceState {
+            handle: subscription_service_handle,
+            render_cache: Arc::new(
+                grpc::v2::subscription_render_cache::SubscriptionRenderCache::new(),
+            ),
+        });
     }
 
     /// Serves from a validator. Its live state includes checkpoints whose
@@ -333,7 +338,7 @@ impl RpcService {
                 services = services.add_service(service);
             }
 
-            if self.subscription_service_handle.is_some() {
+            if self.subscription_service.is_some() {
                 let subscription_service =
                     grpc::v2::subscription_service::SubscriptionServiceServer::new(self.clone());
                 health_reporter
