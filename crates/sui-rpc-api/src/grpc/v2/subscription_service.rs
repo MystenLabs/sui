@@ -40,7 +40,6 @@ use sui_rpc::proto::sui::rpc::v2::EventFilter;
 use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
 use sui_rpc::proto::sui::rpc::v2::ObjectSet as ProtoObjectSet;
 use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsRequest;
-use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
 use sui_rpc::proto::sui::rpc::v2::SubscribeEventsRequest;
 use sui_rpc::proto::sui::rpc::v2::SubscribeTransactionsRequest;
 use sui_rpc::proto::sui::rpc::v2::TransactionFilter;
@@ -84,56 +83,31 @@ const SUBSCRIBE_CHECKPOINTS_PATH: &str = "/sui.rpc.v2.SubscriptionService/Subscr
 const SUBSCRIBE_TRANSACTIONS_PATH: &str = "/sui.rpc.v2.SubscriptionService/SubscribeTransactions";
 const SUBSCRIBE_EVENTS_PATH: &str = "/sui.rpc.v2.SubscriptionService/SubscribeEvents";
 
-/// Wire-ready subscription response frame that writes pre-encoded payload bytes
-/// directly into tonic's send buffer without cloning or re-encoding the proto
-/// message per subscriber.
-trait EncodedFrame: Send + 'static {
-    fn encoded_len(&self) -> usize;
-    fn encode_to(&self, buf: &mut impl bytes::BufMut);
+/// Wire-compatible mirror of `SubscribeCheckpointsResponse` whose `checkpoint`
+/// field carries pre-encoded `Checkpoint` protobuf bytes so identical renders
+/// skip per-subscriber proto cloning and encoding.
+#[derive(prost::Message)]
+struct EncodedCheckpointsResponse {
+    #[prost(uint64, optional, tag = "1")]
+    cursor: Option<u64>,
+    #[prost(bytes = "bytes", optional, tag = "2")]
+    checkpoint: Option<Bytes>,
 }
 
-/// Complete wire-encoded `SubscribeCheckpointsResponse` frame.
-struct EncodedCheckpointFrame(Bytes);
-
-impl EncodedFrame for EncodedCheckpointFrame {
-    fn encoded_len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn encode_to(&self, buf: &mut impl bytes::BufMut) {
-        buf.put_slice(&self.0);
-    }
-}
-
-/// Pre-encoded frame for `SubscribeTransactionsResponse` and
+/// Wire-compatible mirror of `SubscribeTransactionsResponse` and
 /// `SubscribeEventsResponse`, both of which carry an optional embedded message
 /// in field 1 (`transaction` or `event`) and a per-subscriber `Watermark` in
 /// field 2.
-struct EncodedItemFrame {
+#[derive(prost::Message)]
+struct EncodedItemResponse {
+    #[prost(bytes = "bytes", optional, tag = "1")]
     payload: Option<Bytes>,
-    watermark: Watermark,
+    #[prost(message, optional, tag = "2")]
+    watermark: Option<Watermark>,
 }
 
-impl EncodedFrame for EncodedItemFrame {
-    fn encoded_len(&self) -> usize {
-        let payload_len = self.payload.as_ref().map_or(0, |bytes| {
-            prost::encoding::key_len(1)
-                + prost::encoding::encoded_len_varint(bytes.len() as u64)
-                + bytes.len()
-        });
-        payload_len + prost::encoding::message::encoded_len(2, &self.watermark)
-    }
-
-    fn encode_to(&self, buf: &mut impl bytes::BufMut) {
-        if let Some(bytes) = &self.payload {
-            prost::encoding::encode_key(1, prost::encoding::WireType::LengthDelimited, buf);
-            prost::encoding::encode_varint(bytes.len() as u64, buf);
-            buf.put_slice(bytes);
-        }
-        prost::encoding::message::encode(2, &self.watermark, buf);
-    }
-}
-
+/// Prost codec that reserves the full encoded message size up front so large
+/// pre-encoded payloads copy into tonic's send buffer without reallocating.
 struct PreEncodedCodec<E, D> {
     _marker: PhantomData<(E, D)>,
 }
@@ -150,20 +124,21 @@ struct PreEncodedEncoder<E> {
     _marker: PhantomData<E>,
 }
 
-impl<E: EncodedFrame> Encoder for PreEncodedEncoder<E> {
+impl<E: prost::Message + Send + 'static> Encoder for PreEncodedEncoder<E> {
     type Item = E;
     type Error = tonic::Status;
 
     fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
         buf.reserve(item.encoded_len());
-        item.encode_to(buf);
+        item.encode(buf)
+            .expect("EncodeBuf grows to fit reserved capacity");
         Ok(())
     }
 }
 
 impl<E, D> Codec for PreEncodedCodec<E, D>
 where
-    E: EncodedFrame,
+    E: prost::Message + Send + 'static,
     D: prost::Message + Default + Send + 'static,
 {
     type Encode = E;
@@ -225,10 +200,7 @@ where
                             inner.subscribe_checkpoints(request)
                         },
                     );
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
-                        EncodedCheckpointFrame,
-                        SubscribeCheckpointsRequest,
-                    >::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
@@ -240,10 +212,7 @@ where
                             inner.subscribe_transactions(request)
                         },
                     );
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
-                        EncodedItemFrame,
-                        SubscribeTransactionsRequest,
-                    >::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
@@ -254,26 +223,11 @@ where
                         tower::service_fn(|request: tonic::Request<SubscribeEventsRequest>| {
                             inner.subscribe_events(request)
                         });
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::<
-                        EncodedItemFrame,
-                        SubscribeEventsRequest,
-                    >::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
-            _ => Box::pin(async move {
-                let mut response = http::Response::new(tonic::body::Body::default());
-                let headers = response.headers_mut();
-                headers.insert(
-                    tonic::Status::GRPC_STATUS,
-                    (tonic::Code::Unimplemented as i32).into(),
-                );
-                headers.insert(
-                    http::header::CONTENT_TYPE,
-                    tonic::metadata::GRPC_CONTENT_TYPE,
-                );
-                Ok(response)
-            }),
+            _ => Box::pin(async { Ok(tonic::Status::unimplemented("").into_http()) }),
         }
     }
 }
@@ -282,7 +236,7 @@ impl RpcService {
     async fn subscribe_checkpoints(
         &self,
         request: tonic::Request<SubscribeCheckpointsRequest>,
-    ) -> Result<tonic::Response<BoxStream<EncodedCheckpointFrame>>, tonic::Status> {
+    ) -> Result<tonic::Response<BoxStream<EncodedCheckpointsResponse>>, tonic::Status> {
         let request = request.into_inner();
         let read_mask = read_mask_defaults::validate_read_mask::<Checkpoint>(
             request.read_mask,
@@ -305,33 +259,35 @@ impl RpcService {
                 let (frame, frame_kind) = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let cp = matched.checkpoint.summary().sequence_number;
-                        let payload = mask_guard
+                        let checkpoint = mask_guard
                             .get_or_render(cp, RenderItem::Checkpoint, || {
-                                let mut response = SubscribeCheckpointsResponse::default();
-                                response.cursor = Some(cp);
-                                response.checkpoint = Some(render_checkpoint_message(
-                                    &service,
-                                    &matched.checkpoint,
-                                    &read_mask,
-                                ));
-                                Bytes::from(response.encode_to_vec())
+                                Bytes::from(
+                                    render_checkpoint_message(
+                                        &service,
+                                        &matched.checkpoint,
+                                        &read_mask,
+                                    )
+                                    .encode_to_vec(),
+                                )
                             })
                             .await;
                         (
-                            EncodedCheckpointFrame(payload),
+                            EncodedCheckpointsResponse {
+                                cursor: Some(cp),
+                                checkpoint: Some(checkpoint),
+                            },
                             SubscriptionFrameKind::Payload,
                         )
                     }
-                    SubscriptionUpdate::WatermarkTick { checkpoint: cp, .. } => {
-                        let mut response = SubscribeCheckpointsResponse::default();
-                        response.cursor = Some(cp);
-                        (
-                            EncodedCheckpointFrame(Bytes::from(response.encode_to_vec())),
-                            SubscriptionFrameKind::Watermark,
-                        )
-                    }
+                    SubscriptionUpdate::WatermarkTick { checkpoint: cp, .. } => (
+                        EncodedCheckpointsResponse {
+                            cursor: Some(cp),
+                            checkpoint: None,
+                        },
+                        SubscriptionFrameKind::Watermark,
+                    ),
                 };
-                stream_metrics.observe_frame(frame.encoded_len(), frame_kind);
+                stream_metrics.observe_frame(&frame, frame_kind);
                 let yielded_at = Instant::now();
                 yield Ok(frame);
                 stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -344,7 +300,7 @@ impl RpcService {
     async fn subscribe_transactions(
         &self,
         request: tonic::Request<SubscribeTransactionsRequest>,
-    ) -> Result<tonic::Response<BoxStream<EncodedItemFrame>>, tonic::Status> {
+    ) -> Result<tonic::Response<BoxStream<EncodedItemResponse>>, tonic::Status> {
         let request = request.into_inner();
         let read_mask = read_mask_defaults::validate_read_mask::<ExecutedTransaction>(
             request.read_mask,
@@ -406,19 +362,16 @@ impl RpcService {
                                     },
                                 )
                                 .await;
-                            let frame = EncodedItemFrame {
+                            let frame = EncodedItemResponse {
                                 payload: Some(payload),
-                                watermark: transaction_item_watermark(
+                                watermark: Some(transaction_item_watermark(
                                     cp,
                                     tx_lo,
                                     i as u64,
                                     boundary,
-                                ),
+                                )),
                             };
-                            stream_metrics.observe_frame(
-                                frame.encoded_len(),
-                                SubscriptionFrameKind::Payload,
-                            );
+                            stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Payload);
                             let yielded_at = Instant::now();
                             yield Ok(frame);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -431,14 +384,11 @@ impl RpcService {
                             cp,
                             &options,
                         );
-                        let frame = EncodedItemFrame {
+                        let frame = EncodedItemResponse {
                             payload: None,
-                            watermark: transaction_tick_watermark(cp, tx_hi, boundary),
+                            watermark: Some(transaction_tick_watermark(cp, tx_hi, boundary)),
                         };
-                        stream_metrics.observe_frame(
-                            frame.encoded_len(),
-                            SubscriptionFrameKind::Watermark,
-                        );
+                        stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Watermark);
                         let yielded_at = Instant::now();
                         yield Ok(frame);
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -453,7 +403,7 @@ impl RpcService {
     async fn subscribe_events(
         &self,
         request: tonic::Request<SubscribeEventsRequest>,
-    ) -> Result<tonic::Response<BoxStream<EncodedItemFrame>>, tonic::Status> {
+    ) -> Result<tonic::Response<BoxStream<EncodedItemResponse>>, tonic::Status> {
         let request = request.into_inner();
         let read_mask = read_mask_defaults::validate_read_mask::<ProtoEvent>(
             request.read_mask,
@@ -514,20 +464,17 @@ impl RpcService {
                                     },
                                 )
                                 .await;
-                            let frame = EncodedItemFrame {
+                            let frame = EncodedItemResponse {
                                 payload: Some(payload),
-                                watermark: event_item_watermark(
+                                watermark: Some(event_item_watermark(
                                     cp,
                                     tx_lo,
                                     tx_idx as u64,
                                     ev,
                                     boundary,
-                                ),
+                                )),
                             };
-                            stream_metrics.observe_frame(
-                                frame.encoded_len(),
-                                SubscriptionFrameKind::Payload,
-                            );
+                            stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Payload);
                             let yielded_at = Instant::now();
                             yield Ok(frame);
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -540,14 +487,11 @@ impl RpcService {
                             cp,
                             &options,
                         );
-                        let frame = EncodedItemFrame {
+                        let frame = EncodedItemResponse {
                             payload: None,
-                            watermark: event_tick_watermark(cp, tx_hi, boundary),
+                            watermark: Some(event_tick_watermark(cp, tx_hi, boundary)),
                         };
-                        stream_metrics.observe_frame(
-                            frame.encoded_len(),
-                            SubscriptionFrameKind::Watermark,
-                        );
+                        stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Watermark);
                         let yielded_at = Instant::now();
                         yield Ok(frame);
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
@@ -985,13 +929,6 @@ mod tests {
         assert!(!second_ids.contains(&first_object));
     }
 
-    fn encode_frame(frame: &impl EncodedFrame) -> Vec<u8> {
-        let mut buf = Vec::new();
-        frame.encode_to(&mut buf);
-        assert_eq!(buf.len(), frame.encoded_len());
-        buf
-    }
-
     #[test]
     fn subscription_service_server_covers_all_proto_methods() {
         let paths = crate::metrics::grpc_method_paths_from_file_descriptor_sets(&[
@@ -1016,8 +953,35 @@ mod tests {
     }
 
     #[test]
-    fn encoded_item_frame_matches_prost_encoding() {
+    fn encoded_response_mirrors_match_prost_encoding() {
+        use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
         use sui_rpc::proto::sui::rpc::v2::SubscribeTransactionsResponse;
+
+        // Checkpoint watermark ticks, including cursor = 0 (must still emit field 1).
+        for cursor in [0u64, 1, 42, u64::MAX] {
+            let mut expected = SubscribeCheckpointsResponse::default();
+            expected.cursor = Some(cursor);
+            let frame = EncodedCheckpointsResponse {
+                cursor: Some(cursor),
+                checkpoint: None,
+            };
+            assert_eq!(frame.encode_to_vec(), expected.encode_to_vec());
+        }
+
+        // Checkpoint payloads: populated and empty (0-byte message must still emit field 2).
+        let mut cp = Checkpoint::default();
+        cp.sequence_number = Some(7);
+        cp.digest = Some("cp-digest".to_owned());
+        for checkpoint in [cp, Checkpoint::default()] {
+            let mut expected = SubscribeCheckpointsResponse::default();
+            expected.cursor = Some(7);
+            expected.checkpoint = Some(checkpoint.clone());
+            let frame = EncodedCheckpointsResponse {
+                cursor: Some(7),
+                checkpoint: Some(Bytes::from(checkpoint.encode_to_vec())),
+            };
+            assert_eq!(frame.encode_to_vec(), expected.encode_to_vec());
+        }
 
         let watermark = transaction_item_watermark(7, 30, 2, Some(6));
 
@@ -1029,43 +993,34 @@ mod tests {
         let mut expected_tx = SubscribeTransactionsResponse::default();
         expected_tx.transaction = Some(tx.clone());
         expected_tx.watermark = Some(watermark.clone());
-        let bytes = encode_frame(&EncodedItemFrame {
+        let tx_frame = EncodedItemResponse {
             payload: Some(Bytes::from(tx.encode_to_vec())),
-            watermark: watermark.clone(),
-        });
-        assert_eq!(bytes, expected_tx.encode_to_vec());
-        assert_eq!(
-            SubscribeTransactionsResponse::decode(bytes.as_slice()).unwrap(),
-            expected_tx
-        );
+            watermark: Some(watermark.clone()),
+        };
+        assert_eq!(tx_frame.encode_to_vec(), expected_tx.encode_to_vec());
 
-        // Empty ExecutedTransaction payload (0 bytes) must still emit field 1 as Some(default).
+        // Empty ExecutedTransaction payload (0 bytes) must still emit field 1.
         let mut expected_empty_tx = SubscribeTransactionsResponse::default();
         expected_empty_tx.transaction = Some(ExecutedTransaction::default());
         expected_empty_tx.watermark = Some(watermark.clone());
-        let empty_tx_bytes = encode_frame(&EncodedItemFrame {
+        let empty_tx_frame = EncodedItemResponse {
             payload: Some(Bytes::new()),
-            watermark: watermark.clone(),
-        });
-        assert_eq!(empty_tx_bytes, expected_empty_tx.encode_to_vec());
+            watermark: Some(watermark),
+        };
         assert_eq!(
-            SubscribeTransactionsResponse::decode(empty_tx_bytes.as_slice()).unwrap(),
-            expected_empty_tx
+            empty_tx_frame.encode_to_vec(),
+            expected_empty_tx.encode_to_vec()
         );
 
-        // Watermark-only tick (payload = None) must decode with transaction = None.
+        // Watermark-only tick (payload = None) omits field 1.
         let tick_wm = transaction_tick_watermark(7, 33, Some(7));
         let mut expected_tick = SubscribeTransactionsResponse::default();
         expected_tick.watermark = Some(tick_wm.clone());
-        let tick_bytes = encode_frame(&EncodedItemFrame {
+        let tick_frame = EncodedItemResponse {
             payload: None,
-            watermark: tick_wm,
-        });
-        assert_eq!(tick_bytes, expected_tick.encode_to_vec());
-        assert_eq!(
-            SubscribeTransactionsResponse::decode(tick_bytes.as_slice()).unwrap(),
-            expected_tick
-        );
+            watermark: Some(tick_wm),
+        };
+        assert_eq!(tick_frame.encode_to_vec(), expected_tick.encode_to_vec());
     }
 
     #[tokio::test]

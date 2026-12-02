@@ -503,7 +503,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lagging_checkpoint_miss_coalesces_inflight_without_populating_cache() {
         let cache = Arc::new(SubscriptionRenderCache::new());
-        let g1 = Arc::new(cache.register_mask(SubscriptionKind::Transactions, &mask("digest")));
+        let g1 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let g2 = cache.register_mask(SubscriptionKind::Transactions, &mask("digest"));
         let item = RenderItem::Transaction { tx_index: 0 };
 
@@ -515,25 +515,24 @@ mod tests {
         // A checkpoint outside `CACHE_CHECKPOINT_WINDOW` behind tip 100: concurrent
         // lagging subscribers still coalesce in-flight, but the result is not inserted
         // into `completed`, leaving checkpoint 100 untouched.
+        let tip_key = key_for(&g1, 100, item);
         let stale_cp = 100 - CACHE_CHECKPOINT_WINDOW - 1;
         let stale_key = key_for(&g1, stale_cp, item);
         let renders = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
 
-        let g1_clone = Arc::clone(&g1);
         let r1 = Arc::clone(&renders);
         let e1 = Arc::clone(&entered);
         let rel1 = Arc::clone(&release);
         let leader = tokio::spawn(async move {
-            g1_clone
-                .get_or_render(stale_cp, item, move || {
-                    r1.fetch_add(1, Ordering::SeqCst);
-                    e1.wait();
-                    rel1.wait();
-                    Bytes::from(vec![2u8; 400])
-                })
-                .await
+            g1.get_or_render(stale_cp, item, move || {
+                r1.fetch_add(1, Ordering::SeqCst);
+                e1.wait();
+                rel1.wait();
+                Bytes::from(vec![2u8; 400])
+            })
+            .await
         });
 
         entered.wait();
@@ -553,7 +552,7 @@ mod tests {
         assert_eq!(follower.await.unwrap(), Bytes::from(vec![2u8; 400]));
         assert_eq!(renders.load(Ordering::SeqCst), 1);
         assert!(cache.completed.get(&stale_key).is_none());
-        assert!(cache.completed.get(&key_for(&g1, 100, item)).is_some());
+        assert!(cache.completed.get(&tip_key).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -611,9 +610,7 @@ mod tests {
                 .get_or_render(1, RenderItem::Transaction { tx_index }, Bytes::new)
                 .await;
         }
-        cache.completed.run_pending_tasks();
-
-        assert!(cache.completed.entry_count() <= 4);
+        assert!(cache.cached_entry_count() <= 4);
     }
 
     #[tokio::test]
