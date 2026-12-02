@@ -89,6 +89,9 @@ pub(crate) struct TonicValidatorClient {
     context: Arc<Context>,
     network_keypair: NetworkKeyPair,
     channel_pool: Arc<ChannelPool>,
+    // Block subscriptions use their own connections, so large fetch responses on the same
+    // connection cannot queue ahead of newly proposed blocks in the TCP send buffer.
+    subscription_channel_pool: Arc<ChannelPool>,
 }
 
 impl TonicValidatorClient {
@@ -96,7 +99,8 @@ impl TonicValidatorClient {
         Self {
             context: context.clone(),
             network_keypair,
-            channel_pool: Arc::new(ChannelPool::new(context)),
+            channel_pool: Arc::new(ChannelPool::new(context.clone())),
+            subscription_channel_pool: Arc::new(ChannelPool::new(context)),
         }
     }
 
@@ -105,9 +109,18 @@ impl TonicValidatorClient {
         peer: AuthorityIndex,
         timeout: Duration,
     ) -> ConsensusResult<ConsensusServiceClient<Channel>> {
+        self.get_client_from_pool(&self.channel_pool, peer, timeout)
+            .await
+    }
+
+    async fn get_client_from_pool(
+        &self,
+        pool: &ChannelPool,
+        peer: AuthorityIndex,
+        timeout: Duration,
+    ) -> ConsensusResult<ConsensusServiceClient<Channel>> {
         let config = &self.context.parameters.tonic;
-        let channel = self
-            .channel_pool
+        let channel = pool
             .get_channel(self.network_keypair.clone(), peer, timeout)
             .await?;
         let client = ConsensusServiceClient::new(channel)
@@ -119,7 +132,8 @@ impl TonicValidatorClient {
     }
 
     pub(crate) fn update_peer_address(&self, peer: AuthorityIndex, address: Option<Multiaddr>) {
-        self.channel_pool.update_address(peer, address);
+        self.channel_pool.update_address(peer, address.clone());
+        self.subscription_channel_pool.update_address(peer, address);
     }
 }
 
@@ -132,7 +146,9 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         last_received: Round,
         timeout: Duration,
     ) -> ConsensusResult<BlockStream> {
-        let mut client = self.get_client(peer, timeout).await?;
+        let mut client = self
+            .get_client_from_pool(&self.subscription_channel_pool, peer, timeout)
+            .await?;
         // TODO: add sampled block acknowledgments for latency measurements.
         let request = Request::new(stream::once(async move {
             SubscribeBlocksRequest {
