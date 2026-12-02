@@ -377,6 +377,9 @@ where
         let scheduler_timeout = sleep_until(Instant::now() + PERIODIC_FETCH_INTERVAL);
 
         tokio::pin!(scheduler_timeout);
+        // Set when a kick arrives while a scheduler task is running, so the next run starts as soon
+        // as that task finishes instead of waiting for the periodic timer.
+        let mut kick_pending = false;
 
         loop {
             tokio::select! {
@@ -442,6 +445,7 @@ where
                             let timeout = if self.fetch_blocks_scheduler_task.is_empty() {
                                 Instant::now()
                             } else {
+                                kick_pending = true;
                                 Instant::now() + PERIODIC_FETCH_INTERVAL / 2
                             };
 
@@ -463,16 +467,21 @@ where
                 },
                 Some(result) = self.fetch_blocks_scheduler_task.join_next(), if !self.fetch_blocks_scheduler_task.is_empty() => {
                     Self::handle_task_result(result, "fetch blocks scheduler");
+                    if std::mem::take(&mut kick_pending) {
+                        scheduler_timeout.as_mut().reset(Instant::now());
+                    }
                 },
                 () = &mut scheduler_timeout => {
                     // we want to start a new task only if the previous one has already finished.
                     // TODO: consider starting backup fetches in parallel, when a fetch takes too long?
-                    if self.fetch_blocks_scheduler_task.is_empty()
-                        && let Err(err) = self.start_fetch_missing_blocks_task().await {
+                    if self.fetch_blocks_scheduler_task.is_empty() {
+                        kick_pending = false;
+                        if let Err(err) = self.start_fetch_missing_blocks_task().await {
                             debug!("Core is shutting down, synchronizer is shutting down: {err:?}");
                             self.shutdown_tasks().await;
                             return;
-                        };
+                        }
+                    }
 
                     scheduler_timeout
                         .as_mut()
