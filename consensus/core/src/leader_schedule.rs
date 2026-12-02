@@ -98,21 +98,26 @@ impl LeaderSchedule {
             .start_timer();
 
         let (reputation_scores, last_commit_index) = {
-            let dag_state = dag_state.read();
-            let reputation_scores = dag_state.calculate_scoring_subdag_scores();
-
-            let last_commit_index = dag_state.scoring_subdag_commit_range();
-
-            (reputation_scores, last_commit_index)
-        };
-
-        {
+            // Measured separately because DagState is shared with block handlers and flushes.
+            let lock_wait = self
+                .context
+                .metrics
+                .node_metrics
+                .scope_processing_time
+                .with_label_values(&["LeaderSchedule::update_leader_schedule::lock_wait"])
+                .start_timer();
             let mut dag_state = dag_state.write();
+            drop(lock_wait);
+
+            let reputation_scores = dag_state.calculate_scoring_subdag_scores();
+            let last_commit_index = dag_state.scoring_subdag_commit_range();
             // Clear scoring subdag as we have updated the leader schedule
             dag_state.clear_scoring_subdag();
             // Buffer score and last commit rounds in dag state to be persisted later
             dag_state.add_commit_info(reputation_scores.clone());
-        }
+
+            (reputation_scores, last_commit_index)
+        };
 
         self.update_leader_swap_table(LeaderSwapTable::new(
             self.context.clone(),
