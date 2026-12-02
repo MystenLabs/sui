@@ -4,7 +4,7 @@
 // Seizing from a Coin whose own ID is frozen. The frozen ID blocks the coin's owner even after the
 // owner is unfrozen.
 
-//# init --accounts A B --addresses test=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;

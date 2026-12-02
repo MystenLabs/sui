@@ -4,7 +4,7 @@
 // A live SeizeAuth, in an epoch after the freeze, lifts its frozen address's freeze for its type.
 // Simulator mode skips the signing check, so execution decides.
 
-//# init --accounts A B --addresses test=0x0 --simulator --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B --addresses test=0x0 --simulator
 
 //# publish --sender A
 module test::regulated_coin;

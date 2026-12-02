@@ -5,7 +5,7 @@
 // The freeze and the SeizeAuth name the type as V2::m::One<V3::m::New>.
 // Named by its defining IDs it is V1::m::One<V2::m::New>.
 
-//# init --accounts A B C --addresses V1=0x0 V2=0x0 V3=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B C --addresses V1=0x0 V2=0x0 V3=0x0
 
 //# publish --upgradeable --sender A
 #[allow(unused)]

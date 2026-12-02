@@ -4,7 +4,7 @@
 // Unfreezing waits for an epoch after the last SeizeAuth destroy, so a runtime withdrawal from a
 // seized object account cannot spend the seized balance before the seize settles.
 
-//# init --accounts A --addresses test=0x0 vault=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A --addresses test=0x0 vault=0x0
 
 //# publish --sender A
 module test::regulated_coin;
