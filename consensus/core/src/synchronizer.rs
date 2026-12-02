@@ -52,6 +52,11 @@ const FETCH_BLOCKS_CONCURRENCY: usize = 5;
 const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_000);
 const FETCH_FROM_PEERS_TIMEOUT: Duration = Duration::from_millis(4_000);
 
+/// Minimum time between the start of a failed fetch request and its retry. A failure that
+/// returns quickly, such as a connection reset, is retried after this delay instead of
+/// after the full request timeout.
+const FETCH_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
 const MAX_AUTHORITIES_TO_FETCH_PER_BLOCK: usize = 2;
 
 // Max number of peers to request missing blocks concurrently in periodic sync.
@@ -510,7 +515,6 @@ where
         commands_sender: Sender<Command>,
         round_tracker: Arc<RwLock<RoundTracker>>,
     ) {
-        const MAX_ATTEMPTS: u32 = 3;
         let mut requests = FuturesUnordered::new();
 
         loop {
@@ -520,7 +524,7 @@ where
 
                     requests.push(Self::fetch_blocks_request(network_client.clone(), peer.clone(), blocks_guard, fetch_after_rounds, true, FETCH_REQUEST_TIMEOUT, 0))
                 },
-                Some((response, blocks_guard, failed_attempts, _peer, fetch_after_rounds)) = requests.next() => {
+                Some((response, blocks_guard, _failed_attempts, _peer, _fetch_after_rounds)) = requests.next() => {
                     match response {
                         Ok(blocks) => {
                             if let Err(err) = Self::process_fetched_blocks(blocks,
@@ -539,14 +543,14 @@ where
                                 context.metrics.node_metrics.synchronizer_process_fetched_failures.with_label_values(&[peer.labelname(&context).as_str(), "live"]).inc();
                             }
                         },
-                        Err(_) => {
+                        Err(err) => {
                             context.metrics.node_metrics.synchronizer_fetch_failures.with_label_values(&[peer.labelname(&context).as_str(), "live"]).inc();
-                            if failed_attempts < MAX_ATTEMPTS {
-                                requests.push(Self::fetch_blocks_request(network_client.clone(), peer.clone(), blocks_guard, fetch_after_rounds, true, FETCH_REQUEST_TIMEOUT, failed_attempts))
-                            } else {
-                                warn!("Max attempts {MAX_ATTEMPTS} reached while trying to fetch blocks from peer {}.", peer.hostname(&context));
-                                // we don't necessarily need to do, but dropping the guard here to unlock the blocks
-                                drop(blocks_guard);
+                            debug!("Failed to fetch blocks from peer {}: {err}", peer.hostname(&context));
+                            // Release the fetch slots so periodic sync can fetch these blocks from
+                            // other peers, instead of retrying this peer while holding them.
+                            drop(blocks_guard);
+                            if let Err(TrySendError::Full(_)) = commands_sender.try_send(Command::KickOffScheduler) {
+                                warn!("Commands channel is full");
                             }
                         }
                     }
@@ -767,15 +771,11 @@ where
 
         let resp = match resp {
             Ok(Err(err)) => {
-                // Add a delay before retrying - if that is needed. If request has timed out then eventually
-                // this will be a no-op.
-                sleep_until(start + request_timeout).await;
+                sleep_until(start + FETCH_RETRY_BACKOFF.min(request_timeout)).await;
                 failed_attempts += 1;
                 Err(err)
             } // network error
             Err(err) => {
-                // timeout
-                sleep_until(start + request_timeout).await;
                 failed_attempts += 1;
                 Err(ConsensusError::NetworkRequestTimeout(err.to_string()))
             }
