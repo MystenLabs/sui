@@ -67,7 +67,7 @@ task 8, line 94:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6] }
 created: object(8,0), object(8,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3)
-gas summary: computation_cost: 1000000, storage_cost: 10290400,  storage_rebate: 4270773, non_refundable_storage_fee: 427
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 4270773, non_refundable_storage_fee: 427
 
 task 9, lines 96-98:
 // Clock frozen: a call that reads the Clock and moves the coin.
@@ -111,7 +111,7 @@ task 13, line 114:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] }
 created: object(13,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(8,0)
-gas summary: computation_cost: 1000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
 task 14, lines 116-118:
 // 0x2 frozen: a call into 0x2 with the coin as a type argument.
@@ -212,7 +212,7 @@ task 24, line 161:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [228, 212, 79, 218, 76, 188, 217, 244, 63, 98, 83, 163, 116, 55, 78, 112, 170, 89, 121, 194, 111, 80, 69, 131, 132, 117, 11, 161, 227, 72, 130, 215] }
 created: object(24,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(8,0)
-gas summary: computation_cost: 1000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
 task 25, lines 163-165:
 // Coin package frozen: a call into the coin's package with no type argument.
@@ -239,7 +239,7 @@ task 27, lines 172-173:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressUnfrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(8,0)
 deleted: object(13,0)
-gas summary: computation_cost: 1000000, storage_cost: 7121200,  storage_rebate: 10289371, non_refundable_storage_fee: 1029
+gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 10289371, non_refundable_storage_fee: 1029
 
 task 28, lines 175-177:
 // Only the coin package and the Clock frozen: a call into 0x2 with the coin as a type argument.
@@ -255,7 +255,7 @@ task 29, line 179:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressUnfrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [228, 212, 79, 218, 76, 188, 217, 244, 63, 98, 83, 163, 116, 55, 78, 112, 170, 89, 121, 194, 111, 80, 69, 131, 132, 117, 11, 161, 227, 72, 130, 215] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(8,0)
 deleted: object(24,0)
-gas summary: computation_cost: 1000000, storage_cost: 7121200,  storage_rebate: 10289371, non_refundable_storage_fee: 1029
+gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 10289371, non_refundable_storage_fee: 1029
 
 task 30, lines 181-183:
 // Only the Clock frozen again.

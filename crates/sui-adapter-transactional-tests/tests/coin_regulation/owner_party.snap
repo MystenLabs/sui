@@ -36,7 +36,7 @@ events: Event { package_id: sui, transaction_module: Identifier("coin_regulation
 created: object(3,0), object(3,1), object(3,2), object(3,3)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(1,5)
 unchanged_shared: 0x0000000000000000000000000000000000000000000000000000000000000403
-gas summary: computation_cost: 1000000, storage_cost: 14713600,  storage_rebate: 4361964, non_refundable_storage_fee: 436
+gas summary: computation_cost: 251000000, storage_cost: 14713600,  storage_rebate: 4361964, non_refundable_storage_fee: 436
 
 task 4, lines 47-51:
 // Control: C moves T out of and into its unfrozen party Coin.
@@ -81,7 +81,7 @@ task 8, lines 69-71:
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [240, 73, 205, 46, 99, 107, 174, 60, 172, 87, 77, 183, 141, 26, 218, 137, 142, 231, 86, 93, 139, 34, 84, 24, 27, 65, 52, 63, 162, 162, 211, 237] }
 created: object(8,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,2)
-gas summary: computation_cost: 1000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
 task 9, lines 73-77:
 // A sends a party Coin to the frozen C.

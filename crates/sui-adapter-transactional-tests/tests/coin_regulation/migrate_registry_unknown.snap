@@ -106,7 +106,7 @@ task 4, lines 49-51:
 events: Event { package_id: sui, transaction_module: Identifier("coin_registry"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("DenyCapMigrated"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [1, 49, 174, 246, 91, 244, 74, 91, 218, 145, 120, 187, 73, 236, 42, 169, 189, 110, 163, 78, 229, 27, 155, 250, 162, 103, 39, 134, 123, 221, 160, 221] }
 created: object(4,0), object(4,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000403, object(0,0), object(1,3), object(2,0)
-gas summary: computation_cost: 1000000, storage_cost: 13778800,  storage_rebate: 4969903, non_refundable_storage_fee: 497
+gas summary: computation_cost: 251000000, storage_cost: 13778800,  storage_rebate: 4969903, non_refundable_storage_fee: 497
 
 task 5, line 53:
 //# view-object 2,0
