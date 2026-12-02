@@ -476,10 +476,41 @@ impl DagState {
     /// Gets blocks by checking genesis, cached recent blocks in memory, then storage.
     /// An element is None when the corresponding block is not found.
     pub(crate) fn get_blocks(&self, block_refs: &[BlockRef]) -> Vec<Option<VerifiedBlock>> {
-        if block_refs.is_empty() {
-            return vec![];
-        }
+        let (mut blocks, missing) = self.get_blocks_from_memory(block_refs);
+        Self::fill_blocks_from_store(&self.store, &self.context, &mut blocks, missing);
+        blocks
+    }
 
+    /// Like `get_blocks`, but reads blocks missing from memory after releasing the DagState lock,
+    /// so storage reads do not block writers such as Core.
+    ///
+    /// A block missing from memory is either persisted already, because blocks are evicted only
+    /// after they are written, or not yet accepted. A block accepted after the lock is released
+    /// may be reported as not found, as if the call had happened earlier.
+    pub(crate) fn get_blocks_without_holding_lock(
+        dag_state: &RwLock<DagState>,
+        block_refs: &[BlockRef],
+    ) -> Vec<Option<VerifiedBlock>> {
+        let (mut blocks, missing, store, context) = {
+            let dag_state = dag_state.read();
+            let (blocks, missing) = dag_state.get_blocks_from_memory(block_refs);
+            (
+                blocks,
+                missing,
+                dag_state.store.clone(),
+                dag_state.context.clone(),
+            )
+        };
+        Self::fill_blocks_from_store(&store, &context, &mut blocks, missing);
+        blocks
+    }
+
+    /// Returns blocks found in genesis or the recent block cache, and the indexes and refs of
+    /// the other blocks.
+    fn get_blocks_from_memory(
+        &self,
+        block_refs: &[BlockRef],
+    ) -> (Vec<Option<VerifiedBlock>>, Vec<(usize, BlockRef)>) {
         let mut blocks = vec![None; block_refs.len()];
         let mut missing = Vec::new();
 
@@ -495,22 +526,29 @@ impl DagState {
                 blocks[index] = Some(block_info.block.clone());
                 continue;
             }
-            missing.push((index, block_ref));
+            missing.push((index, *block_ref));
         }
+        (blocks, missing)
+    }
 
+    fn fill_blocks_from_store(
+        store: &Arc<dyn Store>,
+        context: &Context,
+        blocks: &mut [Option<VerifiedBlock>],
+        missing: Vec<(usize, BlockRef)>,
+    ) {
         if missing.is_empty() {
-            return blocks;
+            return;
         }
 
         let missing_refs = missing
             .iter()
-            .map(|(_, block_ref)| **block_ref)
+            .map(|(_, block_ref)| *block_ref)
             .collect::<Vec<_>>();
-        let store_results = self
-            .store
+        let store_results = store
             .read_blocks(&missing_refs)
             .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e));
-        self.context
+        context
             .metrics
             .node_metrics
             .dag_state_store_read_count
@@ -520,8 +558,6 @@ impl DagState {
         for ((index, _), result) in missing.into_iter().zip_debug_eq(store_results) {
             blocks[index] = result;
         }
-
-        blocks
     }
 
     /// Gets all block infos in the slot.
@@ -2784,6 +2820,38 @@ mod test {
         // Then all should be found apart from the last one
         expected.insert(3, None);
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn test_get_blocks_without_holding_lock() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = RwLock::new(DagState::new(context.clone(), store.clone()));
+
+        // Round 1 blocks are only in the store, round 2 blocks only in the cache.
+        let flushed = (0..4)
+            .map(|author| VerifiedBlock::new_for_test(TestBlock::new(1, author).build()))
+            .collect::<Vec<_>>();
+        store
+            .write(WriteBatch::default().blocks(flushed.clone()))
+            .unwrap();
+        let cached = (0..4)
+            .map(|author| VerifiedBlock::new_for_test(TestBlock::new(2, author).build()))
+            .collect::<Vec<_>>();
+        dag_state.write().accept_blocks(cached.clone());
+        let unknown = VerifiedBlock::new_for_test(TestBlock::new(3, 0).build());
+
+        let refs = flushed
+            .iter()
+            .chain(cached.iter())
+            .chain(std::iter::once(&unknown))
+            .map(|b| b.reference())
+            .collect::<Vec<_>>();
+        let result = DagState::get_blocks_without_holding_lock(&dag_state, &refs);
+        assert_eq!(result, dag_state.read().get_blocks(&refs));
+        assert!(result[..8].iter().all(Option::is_some));
+        assert!(result[8].is_none());
     }
 
     #[tokio::test]

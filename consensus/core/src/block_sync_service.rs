@@ -122,9 +122,7 @@ impl BlockSyncService {
         let mut blocks = if fetch_after_rounds.is_empty() {
             self.read_blocks(&block_refs)?
         } else {
-            self.dag_state
-                .read()
-                .get_blocks(&block_refs)
+            DagState::get_blocks_without_holding_lock(&self.dag_state, &block_refs)
                 .into_iter()
                 .flatten()
                 .collect()
@@ -169,13 +167,13 @@ impl BlockSyncService {
                     included.extend(selected_ancestor_refs.iter().copied());
                     // Ancestors of recently accepted blocks are in the cache, like the
                     // requested blocks above.
-                    frontier = self
-                        .dag_state
-                        .read()
-                        .get_blocks(&selected_ancestor_refs)
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                    frontier = DagState::get_blocks_without_holding_lock(
+                        &self.dag_state,
+                        &selected_ancestor_refs,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect();
                     blocks.extend(frontier.iter().cloned());
                 }
             } else {
@@ -261,7 +259,8 @@ impl BlockSyncService {
         if !missing.is_empty() {
             let missing_refs: Vec<BlockRef> =
                 missing.iter().map(|(_, block_ref)| *block_ref).collect();
-            let cached_blocks = self.dag_state.read().get_blocks(&missing_refs);
+            let cached_blocks =
+                DagState::get_blocks_without_holding_lock(&self.dag_state, &missing_refs);
             for ((index, _), block) in missing.into_iter().zip_debug_eq(cached_blocks) {
                 blocks[index] = block;
             }
