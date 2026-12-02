@@ -200,6 +200,9 @@ pub enum RunSpec {
         // relative weight of slow transactions in the benchmark workload
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
         slow: Vec<u32>,
+        // relative weight of transactions shaped like mainnet arbitrage and market-maker bot PTBs
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
+        bot_ptb: Vec<u32>,
         // relative weight of conflicting transfer transactions in the benchmark workload
         // DEPRECATED: use composite instead (not deleting yet to avoid breaking stress docker)
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
@@ -247,6 +250,19 @@ pub enum RunSpec {
         // `shared_counter_max_tip`. Must be at least 1.0.
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [1.0], value_parser = parse_gas_price_multiplier)]
         shared_counter_gas_price_multiplier: Vec<f64>,
+        // Gas price for bot_ptb transactions as a multiple of the RGP, applied before
+        // `bot_ptb_max_tip`. Must be at least 1.0.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [1.0], value_parser = parse_gas_price_multiplier)]
+        bot_ptb_gas_price_multiplier: Vec<f64>,
+        // Maximum random gas price increment over the bot_ptb base gas price.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
+        bot_ptb_max_tip: Vec<u64>,
+        // Number of shared pools created in each of the bot_ptb packages.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [32], value_parser = clap::value_parser!(u64).range(1..))]
+        bot_ptb_num_pools: Vec<u64>,
+        // Probability that a bot_ptb transaction aborts in its last MoveCall.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0.85], value_parser = parse_probability)]
+        bot_ptb_abort_probability: Vec<f64>,
         // batch size use for batch payment workload
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [15])]
         batch_payment_size: Vec<u32>,
@@ -314,6 +330,15 @@ fn parse_gas_price_multiplier(s: &str) -> Result<f64, String> {
         Err(format!(
             "gas price multiplier must be at least 1.0, got {s}"
         ))
+    }
+}
+
+fn parse_probability(s: &str) -> Result<f64, String> {
+    let p: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&p) {
+        Ok(p)
+    } else {
+        Err(format!("probability must be between 0.0 and 1.0, got {s}"))
     }
 }
 

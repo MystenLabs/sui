@@ -7,6 +7,7 @@ use crate::options::{Opts, RunSpec};
 use crate::system_state_observer::SystemStateObserver;
 use crate::workloads::addr_bal_deposit::{AddrBalDepositConfig, AddrBalDepositWorkloadBuilder};
 use crate::workloads::batch_payment::BatchPaymentWorkloadBuilder;
+use crate::workloads::bot_ptb::{BotPtbConfig, BotPtbWorkloadBuilder};
 use crate::workloads::delegation::DelegationWorkloadBuilder;
 use crate::workloads::gas_double_spend::{GasDoubleSpendSubmission, GasDoubleSpendWorkloadBuilder};
 use crate::workloads::shared_counter::SharedCounterWorkloadBuilder;
@@ -46,6 +47,7 @@ pub struct WorkloadWeights {
     pub conflicting_transfer: u32,
     pub composite: u32,
     pub gas_double_spend: u32,
+    pub bot_ptb: u32,
 }
 
 pub struct WorkloadConfig {
@@ -71,6 +73,7 @@ pub struct WorkloadConfig {
     pub composite_config: Option<super::composite::CompositeWorkloadConfig>,
     pub deposit_target_addresses: Vec<SuiAddress>,
     pub deposit_seed_sui: u64,
+    pub bot_ptb_config: BotPtbConfig,
 }
 pub struct WorkloadConfiguration;
 
@@ -102,6 +105,11 @@ impl WorkloadConfiguration {
                 conflicting_transfer,
                 composite,
                 gas_double_spend,
+                bot_ptb,
+                bot_ptb_gas_price_multiplier,
+                bot_ptb_max_tip,
+                bot_ptb_num_pools,
+                bot_ptb_abort_probability,
                 shared_counter_hotness_factor,
                 num_shared_counters,
                 shared_counter_max_tip,
@@ -175,6 +183,7 @@ impl WorkloadConfiguration {
                             conflicting_transfer: conflicting_transfer[i],
                             composite: composite[i],
                             gas_double_spend: gas_double_spend[i],
+                            bot_ptb: bot_ptb[i],
                         },
                         large_transaction_size_bytes: large_transaction_size_bytes[i],
                         adversarial_cfg: AdversarialPayloadCfg::from_str(&adversarial_cfg[i])
@@ -216,6 +225,12 @@ impl WorkloadConfiguration {
                             })
                             .unwrap_or_default(),
                         deposit_seed_sui,
+                        bot_ptb_config: BotPtbConfig {
+                            gas_price_multiplier: bot_ptb_gas_price_multiplier[i],
+                            max_tip: bot_ptb_max_tip[i],
+                            num_pools: bot_ptb_num_pools[i],
+                            abort_probability: bot_ptb_abort_probability[i],
+                        },
                     };
                     let builders =
                         Self::create_workload_builders(config, system_state_observer.clone()).await;
@@ -308,6 +323,7 @@ impl WorkloadConfiguration {
             composite_config,
             deposit_target_addresses,
             deposit_seed_sui,
+            bot_ptb_config,
         }: WorkloadConfig,
         system_state_observer: Arc<SystemStateObserver>,
     ) -> Vec<Option<WorkloadBuilderInfo>> {
@@ -354,7 +370,8 @@ impl WorkloadConfiguration {
             + weights.slow
             + weights.conflicting_transfer
             + weights.composite
-            + weights.gas_double_spend;
+            + weights.gas_double_spend
+            + weights.bot_ptb;
         let mut workload_builders = vec![];
         let shared_workload = SharedCounterWorkloadBuilder::from(
             weights.shared_counter as f32 / total_weight as f32,
@@ -484,6 +501,17 @@ impl WorkloadConfiguration {
             group,
         );
         workload_builders.push(slow_workload);
+        let bot_ptb_workload = BotPtbWorkloadBuilder::from(
+            weights.bot_ptb as f32 / total_weight as f32,
+            target_qps,
+            num_workers,
+            in_flight_ratio,
+            bot_ptb_config,
+            reference_gas_price,
+            duration,
+            group,
+        );
+        workload_builders.push(bot_ptb_workload);
         if let Some(config) = composite_config {
             let composite_workload = CompositeWorkloadBuilder::from(
                 weights.composite as f32 / total_weight as f32,

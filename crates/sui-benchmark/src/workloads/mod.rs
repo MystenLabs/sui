@@ -4,6 +4,7 @@
 pub mod addr_bal_deposit;
 pub mod adversarial;
 pub mod batch_payment;
+pub mod bot_ptb;
 pub mod composite;
 pub mod delegation;
 pub mod expected_failure;

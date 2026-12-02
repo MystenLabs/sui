@@ -19,6 +19,7 @@ mod test {
     use sui_benchmark::system_state_observer::SystemStateObserver;
     use sui_benchmark::workloads::adversarial::AdversarialPayloadCfg;
     use sui_benchmark::workloads::benchmark_move_base_dir;
+    use sui_benchmark::workloads::bot_ptb::{BOT_PTB_STATS, BotPtbConfig};
     use sui_benchmark::workloads::composite::CompositeWorkloadConfig;
     use sui_benchmark::workloads::expected_failure::ExpectedFailurePayloadCfg;
     use sui_benchmark::workloads::gas_double_spend::GasDoubleSpendSubmission;
@@ -213,6 +214,56 @@ mod test {
             false,
         )
         .await;
+    }
+
+    /// Runs the mainnet-shaped bot PTB workload in isolation and asserts that its aborting
+    /// transactions are committed and charged gas rather than rejected before consensus.
+    #[sim_test(config = "test_config()")]
+    async fn test_simulated_load_bot_ptb() {
+        sui_protocol_config::ProtocolConfig::poison_get_for_min_version();
+        let test_cluster = build_test_cluster(4, 10_000, 1).await;
+        let mut simulated_load_config = SimulatedLoadConfig::default();
+        simulated_load_config.remote_env = false;
+        simulated_load_config.bot_ptb_weight = 1;
+        simulated_load_config.bot_ptb_config.gas_price_multiplier = 10.0;
+        simulated_load_config.bot_ptb_config.max_tip = 100;
+        simulated_load_config.shared_counter_weight = 0;
+        simulated_load_config.transfer_object_weight = 0;
+        simulated_load_config.delegation_weight = 0;
+        simulated_load_config.batch_payment_weight = 0;
+        simulated_load_config.shared_deletion_weight = 0;
+        simulated_load_config.randomness_weight = 0;
+        simulated_load_config.randomized_transaction_weight = 0;
+        simulated_load_config.slow_weight = 0;
+        simulated_load_config.composite_weight = 0;
+        simulated_load_config.gas_double_spend_weight = 0;
+        info!("Simulated load config: {:?}", simulated_load_config);
+
+        test_simulated_load_with_test_config(
+            test_cluster,
+            30,
+            simulated_load_config,
+            None,
+            None,
+            None::<fn(Arc<TestCluster>) -> std::future::Ready<()>>,
+            false,
+        )
+        .await;
+
+        let stats = &BOT_PTB_STATS;
+        let success = stats.success.load(Ordering::Relaxed);
+        let aborted = stats.aborted.load(Ordering::Relaxed);
+        let aborted_gas_charged = stats.aborted_gas_charged.load(Ordering::Relaxed);
+        let cancelled = stats.cancelled.load(Ordering::Relaxed);
+        let unexpected_failure = stats.unexpected_failure.load(Ordering::Relaxed);
+        info!(
+            success,
+            aborted, aborted_gas_charged, cancelled, unexpected_failure, "bot_ptb outcomes"
+        );
+        assert!(success > 0);
+        assert!(aborted > success);
+        assert_eq!(aborted_gas_charged, aborted);
+        assert_eq!(unexpected_failure, 0);
     }
 
     /// Tests conflicting transfer workload which creates contention by submitting
@@ -1427,6 +1478,8 @@ mod test {
         gas_double_spend_weight: u32,
         gas_double_spend_copies: usize,
         gas_double_spend_submission: GasDoubleSpendSubmission,
+        bot_ptb_weight: u32,
+        bot_ptb_config: BotPtbConfig,
     }
 
     impl Default for SimulatedLoadConfig {
@@ -1465,6 +1518,8 @@ mod test {
                 gas_double_spend_weight: 1,
                 gas_double_spend_copies: 2,
                 gas_double_spend_submission: GasDoubleSpendSubmission::default(),
+                bot_ptb_weight: 0,
+                bot_ptb_config: BotPtbConfig::default(),
             }
         }
     }
@@ -1682,6 +1737,7 @@ mod test {
             conflicting_transfer: config.conflicting_transfer_weight,
             composite: config.composite_weight,
             gas_double_spend: config.gas_double_spend_weight,
+            bot_ptb: config.bot_ptb_weight,
         };
 
         let workload_config = WorkloadConfig {
@@ -1707,6 +1763,7 @@ mod test {
             composite_config: config.composite_config,
             deposit_target_addresses: vec![],
             deposit_seed_sui: 0,
+            bot_ptb_config: config.bot_ptb_config,
         };
 
         let workloads_builders = WorkloadConfiguration::create_workload_builders(
