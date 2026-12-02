@@ -19,7 +19,7 @@
 //! - [`indexes`]: returns `Some(self)` so callers reach the
 //!   [`RpcIndexes`] impl through the same handle.
 //! - [`layout_package_store`]: supplies the package source in `layout.rs`
-//!   for response-local layout resolution.
+//!   for RPC rendering.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;

@@ -205,7 +205,7 @@ fn render_checkpoint(
                 // renders, each with its own `max_json_move_value_size` budget.
                 let mut json_budget = service.config.max_json_move_value_response_size();
                 let render_context =
-                    RenderContext::new(service.reader.inner(), Some(&checkpoint_data.object_set));
+                    RenderContext::new(&service.reader, Some(&checkpoint_data.object_set));
                 checkpoint.transactions = checkpoint_data
                     .transactions
                     .into_iter()

@@ -574,7 +574,7 @@ fn render_transaction_rows(
             let (transaction_read, object_set) = transaction_reads_and_objects
                 .next()
                 .expect("transaction reads and object sets match tx_seq rows");
-            let render_context = RenderContext::empty(service.reader.inner());
+            let render_context = RenderContext::empty(&service.reader);
             let transaction = render_executed_transaction(
                 service,
                 transaction_read,

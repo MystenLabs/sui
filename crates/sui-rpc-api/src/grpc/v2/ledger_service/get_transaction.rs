@@ -68,7 +68,7 @@ pub fn get_transaction(
         .inner()
         .get_latest_checkpoint()?
         .sequence_number;
-    let render_context = RenderContext::empty(service.reader.inner());
+    let render_context = RenderContext::empty(&service.reader);
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let (transaction_checkpoint, transaction) = read_transaction(
         service,
@@ -119,7 +119,7 @@ pub fn batch_get_transactions(
         .inner()
         .get_latest_checkpoint()?
         .sequence_number;
-    let render_context = RenderContext::empty(service.reader.inner());
+    let render_context = RenderContext::empty(&service.reader);
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
     let reads = digests
         .into_iter()

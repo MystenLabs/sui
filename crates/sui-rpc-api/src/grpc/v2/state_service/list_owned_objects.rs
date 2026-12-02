@@ -195,7 +195,7 @@ pub fn list_owned_objects(
     } else {
         Vec::new()
     };
-    let render_context = RenderContext::empty(reader);
+    let render_context = RenderContext::empty(&service.reader);
     let mut size_bytes = 0;
     let mut hit_limit = false;
     let mut last_key: Option<OwnedObjectKey> = None;

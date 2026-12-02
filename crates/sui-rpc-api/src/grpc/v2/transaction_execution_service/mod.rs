@@ -171,7 +171,7 @@ pub async fn execute_transaction(
             objects
         };
 
-        let render_context = RenderContext::new(service.reader.inner(), Some(&objects));
+        let render_context = RenderContext::new(&service.reader, Some(&objects));
         let events = read_mask
             .subtree(ExecutedTransaction::EVENTS_FIELD)
             .and_then(|mask| {

@@ -221,7 +221,7 @@ fn read_chunk(
         ObjectsScanState::Continue { pinned, bounds } => (pinned, bounds),
     };
 
-    let render_context = RenderContext::empty(reader);
+    let render_context = RenderContext::empty(&service.reader);
     let mut items = match &mut bounds {
         ScanBounds::ByType { lower, upper } => {
             let iter = pinned.indexes.objects_by_type_iter(
