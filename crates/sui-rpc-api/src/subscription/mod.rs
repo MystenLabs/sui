@@ -63,7 +63,7 @@ const INDEX_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub type IndexedCheckpointFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// Which item stream a subscriber asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SubscriptionKind {
     Checkpoints,
     Transactions,
