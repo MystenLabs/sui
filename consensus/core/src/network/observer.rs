@@ -178,6 +178,7 @@ impl ChannelPool {
         let tls = tls_options(&self.context);
         let client_tls_config = tls.client_config(
             peer_network_key.into_inner().clone(),
+            None,
             certificate_server_name(&self.context),
             Some(network_keypair.private_key().into_inner()),
         );

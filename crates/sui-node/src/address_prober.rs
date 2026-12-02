@@ -1020,6 +1020,7 @@ async fn probe_consensus_address(
     let server_name = format!("consensus_epoch_{epoch}");
     let client_tls_config = tls.client_config(
         target_key.clone().into_inner(),
+        None,
         server_name,
         Some(own_consensus_keypair.clone().private_key().into_inner()),
     );
