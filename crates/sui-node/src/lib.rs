@@ -87,7 +87,7 @@ use mysten_service::server_timing::server_timing_middleware;
 use sui_config::node::{DBCheckpointConfig, RunWithRange};
 use sui_config::node::{ForkCrashBehavior, ForkRecoveryConfig};
 use sui_config::transaction_deny_config::TransactionDenyRules;
-use sui_config::{ConsensusConfig, NodeConfig};
+use sui_config::{ConsensusConfig, NodeConfig, RpcConfig};
 use sui_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
@@ -344,6 +344,7 @@ impl SuiNode {
             config,
             registry_service,
             ServerVersion::new("sui-node", "unknown"),
+            None,
         )
         .await
     }
@@ -485,18 +486,23 @@ impl SuiNode {
 
     /// Returns a boxed future so that node startup is compiled in this crate rather than in every
     /// binary that starts a node.
+    ///
+    /// RPC servers and the tasks behind them run on `rpc_runtime` when it is given, and on the
+    /// current runtime otherwise.
     pub fn start_async(
         config: NodeConfig,
         registry_service: RegistryService,
         server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
     ) -> BoxFuture<'static, Result<Arc<SuiNode>>> {
-        Self::start_async_impl(config, registry_service, server_version).boxed()
+        Self::start_async_impl(config, registry_service, server_version, rpc_runtime).boxed()
     }
 
     async fn start_async_impl(
         config: NodeConfig,
         registry_service: RegistryService,
         server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<SuiNode>> {
         // Fail fast on config errors before starting any node components.
         if let Some(prober_config) = &config.address_prober {
@@ -914,15 +920,22 @@ impl SuiNode {
                 server_version,
                 node_role,
                 embedded_rpc_store.as_ref(),
+                rpc_runtime.as_ref(),
             )
             .await?;
 
         let locally_built_checkpoint_publisher = match locally_built_checkpoint_sender {
-            Some(sender) => Some(LocallyBuiltCheckpointPublisher::spawn(
-                state.clone(),
-                checkpoint_store.get_highest_executed_checkpoint_seq_number()?,
-                sender,
-            )),
+            Some(sender) => {
+                let highest_executed_checkpoint =
+                    checkpoint_store.get_highest_executed_checkpoint_seq_number()?;
+                Some(on_rpc_runtime(rpc_runtime.as_ref(), || {
+                    LocallyBuiltCheckpointPublisher::spawn(
+                        state.clone(),
+                        highest_executed_checkpoint,
+                        sender,
+                    )
+                }))
+            }
             None => None,
         };
 
@@ -2975,6 +2988,7 @@ async fn build_http_servers(
     server_version: ServerVersion,
     node_role: NodeRole,
     embedded_rpc_store: Option<&EmbeddedRpcStore>,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<(
     HttpServers,
     Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
@@ -2986,11 +3000,19 @@ async fn build_http_servers(
             return Ok((HttpServers::default(), None, None));
         };
         rpc_config.validate()?;
-        let (rpc_router, locally_built_checkpoint_sender) =
-            build_validator_rpc_router(state, store, config, prometheus_registry, server_version)
-                .await;
+        let (rpc_router, locally_built_checkpoint_sender) = build_validator_rpc_router(
+            state,
+            store,
+            config,
+            prometheus_registry,
+            server_version,
+            rpc_runtime,
+        )
+        .await;
         return Ok((
-            serve_rpc_router(config, rpc_config.http_address, rpc_router)?,
+            on_rpc_runtime(rpc_runtime, || {
+                serve_rpc_router(config, rpc_config.http_address, rpc_router)
+            })?,
             None,
             Some(locally_built_checkpoint_sender),
         ));
@@ -3018,20 +3040,25 @@ async fn build_http_servers(
         .rpc
         .as_ref()
         .and_then(|rpc| rpc.subscription_max_subscribers);
-    let subscription_shards = config.rpc.as_ref().and_then(|rpc| rpc.subscription_shards);
+    let subscription_shards = config.rpc().map_or_else(
+        || RpcConfig::default().subscription_shards(),
+        RpcConfig::subscription_shards,
+    );
     let initial_subscription_tip = state
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
     let (subscription_service_checkpoint_sender, subscription_service_handle) =
-        SubscriptionService::build(
-            prometheus_registry,
-            indexed_checkpoint,
-            subscription_watermark_interval,
-            subscription_max_subscribers,
-            subscription_shards,
-            initial_subscription_tip,
-        );
+        on_rpc_runtime(rpc_runtime, || {
+            SubscriptionService::build(
+                prometheus_registry,
+                indexed_checkpoint,
+                subscription_watermark_interval,
+                subscription_max_subscribers,
+                Some(subscription_shards),
+                initial_subscription_tip,
+            )
+        });
     let rpc_router = {
         // Serve the index read paths from the embedded rpc-store when it
         // is enabled. Raw chain data comes from the perpetual / checkpoint
@@ -3078,10 +3105,20 @@ async fn build_http_servers(
     }
 
     Ok((
-        serve_rpc_router(config, Some(http_address), rpc_router)?,
+        on_rpc_runtime(rpc_runtime, || {
+            serve_rpc_router(config, Some(http_address), rpc_router)
+        })?,
         Some(subscription_service_checkpoint_sender),
         None,
     ))
+}
+
+/// Runs `spawn` with `rpc_runtime`, when given, as the current runtime, so that the RPC tasks it
+/// spawns run there. `spawn` is synchronous because a runtime context cannot be held across an
+/// await point.
+fn on_rpc_runtime<T>(rpc_runtime: Option<&tokio::runtime::Handle>, spawn: impl FnOnce() -> T) -> T {
+    let _rpc_runtime_context = rpc_runtime.map(tokio::runtime::Handle::enter);
+    spawn()
 }
 
 /// Serves `rpc_router` over plain HTTP on `http_address` when it is given, and
@@ -3146,6 +3183,7 @@ async fn build_validator_rpc_router(
     config: &NodeConfig,
     prometheus_registry: &Registry,
     server_version: ServerVersion,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
 ) -> (
     axum::Router,
     tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
@@ -3154,12 +3192,14 @@ async fn build_validator_rpc_router(
     info!("starting validator rpc service with config: {rpc_config:?}");
 
     let (locally_built_checkpoint_sender, subscription_service_handle) =
-        SubscriptionService::build_for_locally_built_checkpoints(
-            prometheus_registry,
-            rpc_config.subscription_watermark_interval,
-            rpc_config.subscription_max_subscribers,
-            rpc_config.subscription_shards,
-        );
+        on_rpc_runtime(rpc_runtime, || {
+            SubscriptionService::build_for_locally_built_checkpoints(
+                prometheus_registry,
+                rpc_config.subscription_watermark_interval,
+                rpc_config.subscription_max_subscribers,
+                Some(rpc_config.subscription_shards()),
+            )
+        });
 
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
     rpc_service.with_server_version(server_version);
