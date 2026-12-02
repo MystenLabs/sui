@@ -679,6 +679,64 @@ async fn test_signing_rejects_mismatched_seize_auth() {
     );
 }
 
+/// Simulation, with and without transaction checks, applies the signing rules for a
+/// `FrozenAddress` withdrawal.
+#[sim_test]
+async fn test_simulate_checks_seize_auth() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let other = env.env.get_sender(2);
+    env.send_funds(env.coins[0], frozen).await;
+    env.send_funds(env.coins[1], other).await;
+    let (_, freeze_fx) = env.regulate("freeze_address", Some(frozen)).await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+    let all_checks = [TransactionChecks::Enabled, TransactionChecks::Disabled];
+
+    for checks in all_checks {
+        let tx = env
+            .seize_balance_tx(frozen, 400, env.coin_type.clone(), seize_auth)
+            .await;
+        let err = env.try_simulate(tx, checks).unwrap_err();
+        assert_eq!(
+            user_input_error(err),
+            UserInputError::InvalidWithdrawReservation {
+                error: format!(
+                    "Seize auth {seize_auth} is for a freeze in epoch {}, so it cannot be used \
+                     before a later epoch",
+                    freeze_fx.executed_epoch()
+                ),
+            },
+            "{checks:?}"
+        );
+    }
+
+    env.env.cluster.trigger_reconfiguration().await;
+    for checks in all_checks {
+        let tx = env
+            .seize_balance_tx(other, 400, env.coin_type.clone(), seize_auth)
+            .await;
+        let err = env.try_simulate(tx, checks).unwrap_err();
+        assert_eq!(
+            user_input_error(err),
+            UserInputError::InvalidWithdrawReservation {
+                error: format!("Seize auth {seize_auth} is for {frozen}, not {other}"),
+            },
+            "{checks:?}"
+        );
+        let tx = env
+            .seize_balance_tx(frozen, 400, env.coin_type.clone(), seize_auth)
+            .await;
+        let effects = env.simulate(tx, checks);
+        assert!(
+            effects.status().is_ok(),
+            "{checks:?}: {:?}",
+            effects.status()
+        );
+    }
+}
+
 /// The issuer splits from a frozen owner's coin with a `SeizeAuth` in an epoch after the freeze,
 /// then transfers the coin to itself.
 #[sim_test]
@@ -1507,14 +1565,21 @@ impl RegulatedCoinEnv {
     }
 
     fn simulate(&self, tx: TransactionData, checks: TransactionChecks) -> TransactionEffects {
+        self.try_simulate(tx, checks).unwrap()
+    }
+
+    fn try_simulate(
+        &self,
+        tx: TransactionData,
+        checks: TransactionChecks,
+    ) -> Result<TransactionEffects, SuiError> {
         self.env
             .cluster
             .fullnode_handle
             .sui_node
             .state()
             .simulate_transaction(tx, checks, false)
-            .unwrap()
-            .effects
+            .map(|result| result.effects)
     }
 
     /// Moves the issuer's `coin` into `recipient`'s address balance, settled on every node.

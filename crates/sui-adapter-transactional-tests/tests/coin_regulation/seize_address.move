@@ -128,3 +128,18 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(1,5)) object(1,5) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+
+//# programmable --sender C --inputs 10000000000 @C
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> sui::coin::send_funds<sui::sui::SUI>(Result(0), Input(1))
+
+//# create-checkpoint
+
+// A seize may pay gas from the sender's address balance.
+//# programmable --sender C --address-balance-gas --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(15,0)) object(15,0) @C
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+
+//# create-checkpoint
+
+//# view-funds sui::balance::Balance<test::regulated_coin::REGULATED_COIN> B

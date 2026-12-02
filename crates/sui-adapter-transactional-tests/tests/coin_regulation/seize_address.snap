@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 26 tasks
+processed 31 tasks
 
 // Seizing a frozen address's balance with a FrozenAddress withdrawal.
 
@@ -204,3 +204,33 @@ task 25, lines 127-130:
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 Error: Error checking transaction input objects: Invalid withdraw reservation: Specified seize auth object(1,5) is not a sui::coin_regulation::SeizeAuth
+
+task 26, lines 132-134:
+//# programmable --sender C --inputs 10000000000 @C
+//> 0: SplitCoins(Gas, [Input(0)]);
+//> sui::coin::send_funds<sui::sui::SUI>(Result(0), Input(1))
+mutated: object(0,2)
+accumulators_written: (object(26,0), C, sui::balance::Balance<sui::sui::SUI>, Merge, 10000000000)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 987901, non_refundable_storage_fee: 99
+
+task 27, line 136:
+//# create-checkpoint
+Checkpoint created: 2
+
+task 28, lines 138-141:
+// A seize may pay gas from the sender's address balance.
+//# programmable --sender C --address-balance-gas --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(15,0)) object(15,0) @C
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+mutated: object(15,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
+accumulators_written: (object(3,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(4,0), C, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10), (object(26,0), C, sui::balance::Balance<sui::sui::SUI>, Split, 1000217)
+gas summary: computation_cost: 1000000, storage_cost: 2166000,  storage_rebate: 2165783, non_refundable_storage_fee: 217
+
+task 29, line 143:
+//# create-checkpoint
+Checkpoint created: 3
+
+task 30, line 145:
+//# view-funds sui::balance::Balance<test::regulated_coin::REGULATED_COIN> B
+30
