@@ -393,3 +393,47 @@ fn mldsa65_bcs_variant_index_pinned() {
     let kp = mldsa65_random_keypair();
     assert_eq!(bcs::to_bytes(&kp.public()).unwrap()[0], 5);
 }
+
+#[test]
+fn mldsa65_fixed_signature_verifies_and_pins_bcs() {
+    use crate::signature::VerifyParams;
+    use crate::signature_verification::VerifiedDigestCache;
+    use std::sync::Arc;
+
+    // Signing here is hedged, so the signature comes from a file. @noble/post-quantum 0.6.1
+    // produced it from MLDSA65_TEST_SEED with rnd = [0x42; 32], over the Blake2b-256 digest
+    // of the intent message below.
+    let sig = Hex::decode(include_str!("mldsa65_signature.hex").trim()).unwrap();
+    assert_eq!(sig.len(), 3309);
+    let pk = SuiKeyPair::MLDSA65(MLDSA65KeyPair::from_bytes(&MLDSA65_TEST_SEED).unwrap()).public();
+    let address: SuiAddress = (&pk).into();
+    assert_eq!(address.to_string(), MLDSA65_TEST_ADDRESS);
+
+    let envelope = [&[0x07][..], &sig, pk.as_ref()].concat();
+    let generic = GenericSignature::from_bytes(&envelope).unwrap();
+    let msg = IntentMessage::new(Intent::sui_transaction(), Foo("mldsa65".to_string()));
+    generic
+        .verify_authenticator(
+            &msg,
+            address,
+            0,
+            &VerifyParams::default(),
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .unwrap();
+
+    // A standalone signature is one byte string: ULEB128(5262), then flag || sig || pk.
+    assert_eq!(
+        bcs::to_bytes(&generic).unwrap(),
+        [&[0x8e, 0x29][..], &envelope].concat()
+    );
+    // A multisig member is the enum tag, then the bytes with no length prefix.
+    assert_eq!(
+        bcs::to_bytes(&pk).unwrap(),
+        [&[5][..], pk.as_ref()].concat()
+    );
+    assert_eq!(
+        bcs::to_bytes(&generic.to_compressed().unwrap()).unwrap(),
+        [&[5][..], &sig].concat()
+    );
+}
