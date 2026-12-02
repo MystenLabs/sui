@@ -1248,11 +1248,11 @@ where
         results_tx: tokio::sync::mpsc::UnboundedSender<(BlocksGuard, Vec<Bytes>, PeerId)>,
     ) {
         // Preliminary truncation of missing blocks to fetch. Since each peer can have different
-        // number of missing blocks and the fetching is batched by peer, so keep more than max_blocks_per_fetch
+        // number of missing blocks and the fetching is batched by peer, so keep more than max_blocks_per_sync
         // per peer on average.
         let missing_blocks = missing_blocks
             .into_iter()
-            .take(2 * MAX_PERIODIC_SYNC_PEERS * context.parameters.max_blocks_per_fetch)
+            .take(2 * MAX_PERIODIC_SYNC_PEERS * context.parameters.max_blocks_per_sync)
             .collect::<Vec<_>>();
 
         // Maps authorities to the missing blocks they have.
@@ -1327,7 +1327,9 @@ where
                 .cloned()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
-                .take(context.parameters.max_blocks_per_fetch)
+                // The server returns at most max_blocks_per_sync blocks when block refs are
+                // specified. Locking more would block other fetches of refs that cannot be returned.
+                .take(context.parameters.max_blocks_per_sync)
                 .collect::<BTreeSet<_>>();
             let Some(peer) = Self::take_best_peer(&mut peers, &block_refs, &round_tracker) else {
                 debug_fatal!("No more peers left to fetch blocks!");
@@ -2122,23 +2124,26 @@ mod tests {
 
         // AND stub the requests for authority 1 & 2
         // Make the first authority timeout, so the second will be called. "We" are authority = 0, so
-        // we are skipped anyways. Stub all blocks since the full set is sent in one request.
-        // Only the first max_blocks_per_sync blocks will be processed by process_fetched_blocks.
-        mock_client
-            .stub_fetch_blocks(
-                stub_blocks.clone(),
-                AuthorityIndex::new_for_test(1),
-                Some(FETCH_REQUEST_TIMEOUT),
-            )
-            .await;
-        mock_client
-            .stub_fetch_blocks(stub_blocks.clone(), AuthorityIndex::new_for_test(2), None)
-            .await;
+        // we are skipped anyways. Only the first max_blocks_per_sync blocks are requested.
         let mut expected_blocks = stub_blocks
             .iter()
             .take(context.parameters.max_blocks_per_sync)
             .cloned()
             .collect::<Vec<_>>();
+        mock_client
+            .stub_fetch_blocks(
+                expected_blocks.clone(),
+                AuthorityIndex::new_for_test(1),
+                Some(FETCH_REQUEST_TIMEOUT),
+            )
+            .await;
+        mock_client
+            .stub_fetch_blocks(
+                expected_blocks.clone(),
+                AuthorityIndex::new_for_test(2),
+                None,
+            )
+            .await;
 
         // Now create some blocks to simulate a commit lag
         let round = context.parameters.commit_sync_batch_size * COMMIT_LAG_MULTIPLIER * 2;
