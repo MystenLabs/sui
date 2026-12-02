@@ -3880,6 +3880,10 @@ impl CommitIntervalObserver {
 mod staggering_signal_tests;
 
 #[cfg(test)]
+#[path = "unit_tests/consensus_handler_bench.rs"]
+mod consensus_handler_bench;
+
+#[cfg(test)]
 mod tests {
     use consensus_core::{
         BlockAPI, CommitDigest, CommitRef, CommittedSubDag, TestBlock, Transaction, VerifiedBlock,
