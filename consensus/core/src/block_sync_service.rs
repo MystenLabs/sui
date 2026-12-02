@@ -57,7 +57,8 @@ impl BlockSyncService {
     //    - Highest accepted rounds must be specified.
     //    - Missing block refs are optional.
     //    - fetch_missing_ancestors is false (default).
-    //    - response returns max_blocks_per_fetch blocks.
+    //    - response returns max_blocks_per_sync blocks when missing block refs are specified,
+    //      and max_blocks_per_fetch blocks otherwise.
     // 3. Commit sync:
     //    - Missing block refs are specified.
     //    - Highest accepted rounds are empty.
@@ -133,35 +134,49 @@ impl BlockSyncService {
         // Otherwise, fetch additional blocks depth-first from the requested block authorities.
         if blocks.len() < max_response_num_blocks && !fetch_after_rounds.is_empty() {
             if fetch_missing_ancestors {
-                // Get unique missing ancestor blocks of the requested blocks (validated to be non-empty).
-                // fetch_after_rounds will only be used to filter out already accepted blocks.
-                let missing_ancestors = blocks
+                // Walk missing ancestors breadth-first until the response is full. Returning only
+                // one level would make the requester spend another round trip per level of a gap.
+                // fetch_after_rounds is only used to filter out already accepted blocks.
+                let mut included = blocks
                     .iter()
-                    .flat_map(|block| block.ancestors().to_vec())
-                    .filter(|block_ref| fetch_after_rounds[block_ref.author] < block_ref.round)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                    .map(|b| b.reference())
+                    .collect::<BTreeSet<_>>();
+                let mut frontier = blocks.clone();
+                while blocks.len() < max_response_num_blocks && !frontier.is_empty() {
+                    let missing_ancestors = frontier
+                        .iter()
+                        .flat_map(|block| block.ancestors().to_vec())
+                        .filter(|block_ref| {
+                            fetch_after_rounds[block_ref.author] < block_ref.round
+                                && !included.contains(block_ref)
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>();
 
-                // If there are too many missing ancestors, randomly select a subset to avoid
-                // fetching duplicated blocks across peers.
-                let selected_num_blocks = max_response_num_blocks
-                    .saturating_sub(blocks.len())
-                    .min(missing_ancestors.len());
-                if selected_num_blocks > 0 {
+                    // If there are too many missing ancestors, randomly select a subset to avoid
+                    // fetching duplicated blocks across peers.
+                    let selected_num_blocks = max_response_num_blocks
+                        .saturating_sub(blocks.len())
+                        .min(missing_ancestors.len());
+                    if selected_num_blocks == 0 {
+                        break;
+                    }
                     let selected_ancestor_refs = missing_ancestors
                         .choose_multiple(&mut mysten_common::random::get_rng(), selected_num_blocks)
                         .copied()
                         .collect::<Vec<_>>();
+                    included.extend(selected_ancestor_refs.iter().copied());
                     // Ancestors of recently accepted blocks are in the cache, like the
                     // requested blocks above.
-                    let ancestor_blocks = self
+                    frontier = self
                         .dag_state
                         .read()
                         .get_blocks(&selected_ancestor_refs)
                         .into_iter()
-                        .flatten();
-                    blocks.extend(ancestor_blocks);
+                        .flatten()
+                        .collect();
+                    blocks.extend(frontier.iter().cloned());
                 }
             } else {
                 // Get additional blocks from authorities with missing block.
@@ -482,6 +497,46 @@ mod tests {
                 .map(|b| b.serialized().clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_blocks_live_sync_returns_ancestors_of_ancestors() {
+        let (service, dag_state, _store) = setup_service();
+
+        // A fully connected DAG of rounds 1..=3.
+        let mut all_blocks = Vec::new();
+        let mut previous: Vec<VerifiedBlock> = Vec::new();
+        for round in 1..=3 {
+            let blocks = (0..4)
+                .map(|author| {
+                    VerifiedBlock::new_for_test(
+                        TestBlock::new(round, author)
+                            .set_ancestors(previous.iter().map(|b| b.reference()).collect())
+                            .build(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            all_blocks.extend(blocks.iter().cloned());
+            previous = blocks;
+        }
+        dag_state.write().accept_blocks(all_blocks.clone());
+
+        // The requester has accepted nothing, so both ancestor levels are missing.
+        let requested = previous[0].reference();
+        let fetched = service
+            .fetch_blocks(vec![requested], vec![0; 4], true)
+            .await
+            .unwrap();
+
+        let mut expected = all_blocks
+            .iter()
+            .filter(|b| b.round() < 3 || b.reference() == requested)
+            .map(|b| b.serialized().clone())
+            .collect::<Vec<_>>();
+        let mut fetched = fetched;
+        expected.sort();
+        fetched.sort();
+        assert_eq!(fetched, expected);
     }
 
     #[tokio::test]
