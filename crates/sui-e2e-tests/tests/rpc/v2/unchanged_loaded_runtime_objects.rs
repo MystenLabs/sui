@@ -120,7 +120,7 @@ async fn test_unchanged_loaded_runtime_objects() {
 
     // TODO: The data that we get back from execute_transaction isn't complete since we still need
     // to pipe through the info from the validators
-    let _transaction = super::execute_transaction(&mut client, &txn).await;
+    let executed = super::execute_transaction(&mut client, &txn).await;
 
     let t = client
         .ledger_client()
@@ -141,9 +141,20 @@ async fn test_unchanged_loaded_runtime_objects() {
     );
 
     assert_eq!(t.effects().unchanged_consensus_objects().len(), 1);
+    let read_only_root = &t.effects().unchanged_consensus_objects()[0];
     assert_eq!(
-        t.effects().unchanged_consensus_objects()[0].object_id(),
+        read_only_root.object_id(),
         "0x0000000000000000000000000000000000000000000000000000000000000005"
+    );
+    assert!(
+        read_only_root
+            .object_type()
+            .ends_with("::sui_system::SuiSystemState"),
+        "{read_only_root:?}"
+    );
+    assert_eq!(
+        executed.effects().unchanged_consensus_objects(),
+        t.effects().unchanged_consensus_objects()
     );
 }
 

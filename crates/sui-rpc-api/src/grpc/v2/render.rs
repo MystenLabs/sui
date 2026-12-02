@@ -18,6 +18,7 @@ use sui_rpc::{
     merge::Merge,
     proto::sui::rpc::v2::{
         Bcs, Display, Event, ExecutedTransaction, Object, TransactionEffects, TransactionEvents,
+        unchanged_consensus_object::UnchangedConsensusObjectKind,
     },
 };
 use sui_types::base_types::{ObjectID, SequenceNumber};
@@ -497,54 +498,15 @@ impl RpcService {
         message
     }
 
-    /// Fill the effects fields that `TransactionEffects::merge_from` cannot: the
-    /// object types of changed and unchanged consensus objects, looked up in
-    /// `objects`, and the clever error of a Move abort.
+    /// Fill the effects fields that `TransactionEffects::merge_from` cannot: object types (see
+    /// `annotate_effects_object_types`) and the clever error of a Move abort.
     pub fn annotate_effects(
         &self,
         effects: &mut TransactionEffects,
         objects: &ObjectSet,
         mask: &FieldMaskTree,
     ) {
-        if mask.contains(TransactionEffects::CHANGED_OBJECTS_FIELD) {
-            for changed_object in effects.changed_objects.iter_mut() {
-                let Ok(object_id) = changed_object
-                    .object_id()
-                    .parse::<sui_types::base_types::ObjectID>()
-                else {
-                    continue;
-                };
-
-                if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
-                    object_id,
-                    changed_object
-                        .input_version_opt()
-                        .unwrap_or_else(|| changed_object.output_version())
-                        .into(),
-                )) {
-                    changed_object.set_object_type(object_type_to_string(object.into()));
-                }
-            }
-        }
-
-        if mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD) {
-            for unchanged_consensus_object in effects.unchanged_consensus_objects.iter_mut() {
-                let Ok(object_id) = unchanged_consensus_object
-                    .object_id()
-                    .parse::<sui_types::base_types::ObjectID>()
-                else {
-                    continue;
-                };
-
-                if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
-                    object_id,
-                    unchanged_consensus_object.version().into(),
-                )) {
-                    unchanged_consensus_object
-                        .set_object_type(object_type_to_string(object.into()));
-                }
-            }
-        }
+        annotate_effects_object_types(effects, objects, mask);
 
         // Try to render clever error info
         self.render_clever_error(effects);
@@ -585,6 +547,58 @@ impl RpcService {
     }
 }
 
+/// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
+/// of `effects`, from the object version each one names in `objects`.
+///
+/// Only a read-only root names a version the transaction loaded. The consensus-stream-ended kinds
+/// name the version at which the stream ended, `Cancelled` a sentinel version, and `PerEpochConfig`
+/// no version. Callers pass object sets of different scope, up to a whole checkpoint's, and a
+/// checkpoint-wide set can hold such a version because another transaction in the checkpoint wrote
+/// it. Those entries therefore get no type from any caller.
+fn annotate_effects_object_types(
+    effects: &mut TransactionEffects,
+    objects: &ObjectSet,
+    mask: &FieldMaskTree,
+) {
+    if mask.contains(TransactionEffects::CHANGED_OBJECTS_FIELD) {
+        for changed_object in effects.changed_objects.iter_mut() {
+            let Ok(object_id) = changed_object.object_id().parse::<ObjectID>() else {
+                continue;
+            };
+
+            if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
+                object_id,
+                changed_object
+                    .input_version_opt()
+                    .unwrap_or_else(|| changed_object.output_version())
+                    .into(),
+            )) {
+                changed_object.set_object_type(object_type_to_string(object.into()));
+            }
+        }
+    }
+
+    if mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD) {
+        // The `Merge` of effects fills every field of an unchanged consensus entry, so `kind` is
+        // set whichever of its fields the read mask selects.
+        for unchanged_consensus_object in effects.unchanged_consensus_objects.iter_mut() {
+            if unchanged_consensus_object.kind() != UnchangedConsensusObjectKind::ReadOnlyRoot {
+                continue;
+            }
+            let Ok(object_id) = unchanged_consensus_object.object_id().parse::<ObjectID>() else {
+                continue;
+            };
+
+            if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
+                object_id,
+                unchanged_consensus_object.version().into(),
+            )) {
+                unchanged_consensus_object.set_object_type(object_type_to_string(object.into()));
+            }
+        }
+    }
+}
+
 fn object_type_to_string(object_type: sui_types::base_types::ObjectType) -> String {
     match object_type {
         sui_types::base_types::ObjectType::Package => "package".to_owned(),
@@ -602,11 +616,18 @@ mod tests {
     use move_binary_format::CompiledModule;
     use move_binary_format::file_format::basic_test_module;
     use move_core_types::identifier::Identifier;
+    use prost_types::FieldMask;
+    use sui_rpc::field::FieldMaskUtil;
     use sui_types::MOVE_STDLIB_ADDRESS;
     use sui_types::base_types::TransactionDigest;
+    use sui_types::digests::ObjectDigest;
+    use sui_types::effects::UnchangedConsensusKind;
     use sui_types::error::SuiResult;
+    use sui_types::execution_status::ExecutionStatus;
+    use sui_types::gas::GasCostSummary;
     use sui_types::object::Object as StoredObject;
-    use sui_types::storage::PackageObject;
+    use sui_types::object::Owner;
+    use sui_types::storage::{ObjectKey, PackageObject};
 
     use super::*;
 
@@ -740,5 +761,68 @@ mod tests {
 
         render_layout(&store, &cache, Some(&overlay), "0x42::a::Bar").unwrap();
         render_layout(&store, &cache, None, "0x42::a::Bar").unwrap_err();
+    }
+
+    #[test]
+    fn only_read_only_root_unchanged_consensus_objects_get_object_type() {
+        let read_only_root = ObjectID::random();
+        let stream_ended = ObjectID::random();
+        let version = SequenceNumber::from_u64(7);
+        let effects = sui_types::effects::TransactionEffects::new_from_execution_v2(
+            ExecutionStatus::Success,
+            0,
+            GasCostSummary::default(),
+            vec![
+                (
+                    read_only_root,
+                    UnchangedConsensusKind::ReadOnlyRoot((version, ObjectDigest::MIN)),
+                ),
+                (
+                    stream_ended,
+                    UnchangedConsensusKind::MutateConsensusStreamEnded(version),
+                ),
+            ],
+            TransactionDigest::genesis_marker(),
+            SequenceNumber::from_u64(8),
+            BTreeMap::new(),
+            None,
+            None,
+            vec![],
+        );
+        // A checkpoint-wide set: it also holds the stream-ended object at the entry's version,
+        // as it does when another transaction in the checkpoint wrote that version.
+        let mut objects = ObjectSet::default();
+        for id in [read_only_root, stream_ended] {
+            objects.insert(StoredObject::with_id_owner_version_for_testing(
+                id,
+                version,
+                Owner::Shared {
+                    initial_shared_version: version,
+                },
+            ));
+        }
+        // The mask selects `object_type` without `kind`.
+        let mask = FieldMaskTree::from(FieldMask::from_str(
+            "unchanged_consensus_objects.object_type",
+        ));
+        let mut message = TransactionEffects::merge_from(&effects, &mask);
+
+        annotate_effects_object_types(&mut message, &objects, &mask);
+
+        let object_type = |id: ObjectID| {
+            message
+                .unchanged_consensus_objects
+                .iter()
+                .find(|object| object.object_id() == id.to_canonical_string(true))
+                .unwrap()
+                .object_type_opt()
+                .map(str::to_owned)
+        };
+        let read_only_root_object = objects.get(&ObjectKey(read_only_root, version)).unwrap();
+        assert_eq!(
+            object_type(read_only_root),
+            Some(object_type_to_string(read_only_root_object.into())),
+        );
+        assert_eq!(object_type(stream_ended), None);
     }
 }
