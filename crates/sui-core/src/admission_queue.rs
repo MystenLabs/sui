@@ -82,11 +82,21 @@ pub fn owned_object_conflict_error(object_id: ObjectID) -> SuiError {
     SuiErrorKind::OwnedObjectConflict { object_id }.into()
 }
 
+/// The queue rank of an entry with head priority. It exceeds every gas price a transaction
+/// can carry (`max_gas_price` is far below it), so a head entry is popped before all
+/// gas-priced entries, is never evicted by them, and outbids them on an owned gas object
+/// that both consume. Head entries rank equally, so they are FIFO among themselves. The rank is not a
+/// price, and is never reported to a client as one.
+pub const HEAD_PRIORITY_RANK: u64 = u64::MAX;
+
 pub trait AdmissionQueueEntry {
+    /// The entry's rank in the queue. This is the transactions' gas price, or
+    /// `HEAD_PRIORITY_RANK` for an entry with head priority. The value must not change
+    /// while the entry is queued.
     fn gas_price(&self) -> u64;
     fn transaction_keys(&self) -> impl Iterator<Item = ConsensusTransactionKey>;
     /// Keys this entry is deduped on, sorted with duplicates removed: two queued entries
-    /// sharing one can never both execute, so only the highest-priced is admitted. Both lanes
+    /// sharing one can never both execute, so only the highest-ranked is admitted. Both lanes
     /// supply [`gas_dedup_keys`], the gas payment objects being the only inputs that are
     /// unambiguously owned without a state read.
     fn dedup_keys(&self) -> &[DedupKey];
@@ -114,14 +124,15 @@ enum Outcome<E> {
     Inserted {
         /// False if an entry sharing one of the transaction keys was already queued.
         newly_inserted: bool,
-        /// The lowest-priced entries evicted to make room, cheapest first.
+        /// The lowest-ranked entries evicted to make room, cheapest first.
         evicted: Vec<E>,
         /// Queued entries this entry displaced from an owned object, with that object.
         replaced: Vec<(E, ObjectID)>,
-        /// The inserted entry's gas price.
-        gas_price: u64,
+        /// The gas price reported to the evicted entries, each raised to its own gas price.
+        /// See `reported_min_gas_price`.
+        min_gas_price: u64,
     },
-    /// Rejected: evicting the entries priced below this one cannot make room. A new bid
+    /// Rejected: evicting the entries ranked below this one cannot make room. A new bid
     /// must exceed `min_gas_price`.
     Rejected { entry: E, min_gas_price: u64 },
     /// Rejected: an owned gas object this entry consumes is already pending.
@@ -153,13 +164,16 @@ impl<E: AdmissionQueueEntry> InsertOutcome<E> {
                 newly_inserted,
                 evicted,
                 replaced,
-                gas_price,
+                min_gas_price,
             } => {
                 for (entry, object_id) in replaced {
                     entry.notify_replaced(object_id);
                 }
                 for entry in evicted {
-                    entry.notify_evicted(gas_price);
+                    // Evicted entries rank strictly below the evictor, so their rank is a
+                    // gas price.
+                    let own_gas_price = entry.gas_price();
+                    entry.notify_evicted(min_gas_price.max(own_gas_price));
                 }
                 Ok(newly_inserted)
             }
@@ -321,7 +335,7 @@ impl AdmissionQueueMetrics {
             .unwrap(),
             evictions: register_int_counter_with_registry!(
                 "admission_queue_evictions",
-                "Number of entries evicted from the admission queue by higher gas price transactions",
+                "Number of entries evicted from the admission queue by higher-ranked transactions (higher gas price or head priority)",
                 registry,
             )
             .unwrap(),
@@ -363,7 +377,7 @@ impl AdmissionQueueMetrics {
             .unwrap(),
             owned_object_replacements: register_int_counter_with_registry!(
                 "admission_queue_owned_object_replacements",
-                "Queued entries removed because a higher-priced transaction consumes one of their owned gas objects",
+                "Queued entries removed because a higher-ranked transaction (higher gas price or head priority) consumes one of their owned gas objects",
                 registry,
             )
             .unwrap(),
@@ -520,9 +534,10 @@ impl Totals {
     }
 }
 
-/// Bounded priority queue that orders transactions by gas price. Uses a BTreeMap
-/// for efficient access at both ends: lowest gas price (for eviction) and highest
-/// gas price (for draining to consensus). Entries at the same gas price are FIFO.
+/// Bounded priority queue that orders transactions by rank, which is the gas price except
+/// for head entries (see `HEAD_PRIORITY_RANK`). Uses a BTreeMap for efficient access at
+/// both ends: lowest rank (for eviction) and highest rank (for draining to consensus).
+/// Entries at the same rank are FIFO.
 pub struct PriorityAdmissionQueue<E: AdmissionQueueEntry> {
     capacity: usize,
     /// When set, this caps the serialized bytes of queued entries, which is the
@@ -532,12 +547,14 @@ pub struct PriorityAdmissionQueue<E: AdmissionQueueEntry> {
     map: BTreeMap<u64, VecDeque<E>>,
     /// Number of queue entries per transaction key, for duplicate detection.
     queued_keys: HashMap<ConsensusTransactionKey, u32>,
-    /// Gas price of the single queued entry consuming each owned gas object, keyed by
+    /// Rank of the single queued entry consuming each owned gas object, keyed by
     /// `(id, version)`. One object is consumable by one transaction, so there is at most
-    /// one holder, and a higher bid replaces it rather than stacking; its price is all
+    /// one holder, and a higher rank replaces it rather than stacking; its rank is all
     /// the holder lookups need.
     queued_dedup_objects: HashMap<DedupKey, u64>,
     totals: Totals,
+    /// The subset of `totals` held by head entries.
+    head_totals: Totals,
     metrics: Arc<AdmissionQueueMetrics>,
 }
 
@@ -550,12 +567,13 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             queued_keys: HashMap::new(),
             queued_dedup_objects: HashMap::new(),
             totals: Totals::default(),
+            head_totals: Totals::default(),
             metrics,
         }
     }
 
     /// Adds a cap on total queued serialized bytes. Entries are evicted lowest
-    /// gas price first to stay within it, on the same terms as the entry-count cap.
+    /// rank first to stay within it, on the same terms as the entry-count cap.
     pub fn with_byte_capacity(mut self, byte_capacity: Option<u64>) -> Self {
         self.byte_capacity = byte_capacity;
         self
@@ -589,18 +607,25 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             }
         }
         assert_eq!(self.totals, totals);
+        let mut head_totals = Totals::default();
+        for entry in self.map.get(&HEAD_PRIORITY_RANK).into_iter().flatten() {
+            head_totals.add(entry.byte_size() as u64);
+        }
+        assert_eq!(self.head_totals, head_totals);
         assert_eq!(self.queued_keys, queued_keys);
         assert_eq!(self.queued_dedup_objects, queued_dedup_objects);
     }
 
+    /// The lowest queued rank. This is `HEAD_PRIORITY_RANK`, not a price, when only head
+    /// entries are queued.
     pub fn min_gas_price(&self) -> Option<u64> {
         self.map.first_key_value().map(|(&k, _)| k)
     }
 
     /// On success, returns `Ok(true)` or `Ok(false)` to indicate whether the
     /// value was newly inserted. Returns `Err` if the entry does not fit and
-    /// evicting the entries priced below it cannot make room, or if a queued
-    /// entry consumes the same owned gas object at an equal or higher price.
+    /// evicting the entries ranked below it cannot make room, or if a queued
+    /// entry consumes the same owned gas object at an equal or higher rank.
     pub fn insert(&mut self, entry: E) -> SuiResult<bool> {
         self.try_insert(entry).notify()
     }
@@ -611,11 +636,12 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     ///
     /// A newcomer must strictly outbid the queued holder of each owned gas object it
     /// consumes. The holders it outbids leave the queue if it is admitted, so their room
-    /// counts toward the room it needs. If it still does not fit, it evicts the cheapest
-    /// queued entries, FIFO within a gas price, until it fits both capacities. Only
-    /// entries priced strictly below it can be evicted. Admission is decided before any
-    /// entry is removed, so a refusal leaves the queue unchanged, including the holders,
-    /// and reports the first queued gas price at or above the entry's.
+    /// counts toward the room it needs. If it still does not fit, it evicts the lowest-ranked
+    /// queued entries, FIFO within a rank, until it fits both capacities. Only entries
+    /// ranked strictly below it can be evicted. Admission is decided before any entry is
+    /// removed, so a refusal leaves the queue unchanged, including the holders, and reports
+    /// the first queued rank at or above the entry's, as a gas price (see
+    /// `reported_min_gas_price`).
     #[track_caller]
     pub fn try_insert(&mut self, entry: E) -> InsertOutcome<E> {
         let newly_inserted = !entry
@@ -624,7 +650,8 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         let gas_price = entry.gas_price();
 
         // A resubmission of a still-queued transaction ties against its own copy, so it is
-        // refused and the queued copy keeps its position.
+        // refused and the queued copy keeps its position. A resubmission must therefore not
+        // outrank its copy; see `contains_any_key`.
         let replaces_holders = match self.owned_conflict(entry.dedup_keys(), gas_price, false) {
             Ok(replaces_holders) => replaces_holders,
             Err(object_id) => {
@@ -643,7 +670,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
                 newly_inserted,
                 evicted: Vec::new(),
                 replaced: Vec::new(),
-                gas_price,
+                min_gas_price: self.reported_min_gas_price(gas_price, 0),
             });
         }
 
@@ -680,9 +707,16 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         }
         if !self.fits_after(freed, entry_bytes) {
             self.metrics.rejections.inc();
+            // A head newcomer's own rank is not a price, so it sets no floor.
+            let floor = if gas_price == HEAD_PRIORITY_RANK {
+                0
+            } else {
+                gas_price
+            };
             return InsertOutcome::new(Outcome::Rejected {
                 entry,
-                min_gas_price: blocking_price.unwrap_or(gas_price),
+                min_gas_price: self
+                    .reported_min_gas_price(blocking_price.unwrap_or(gas_price), floor),
             });
         }
 
@@ -693,13 +727,53 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         };
         let evicted: Vec<E> = (0..walked).map(|_| self.evict_lowest()).collect();
         self.metrics.evictions.inc_by(evicted.len() as u64);
+        // Each evicted entry raises this to its own gas price when it is notified.
+        let min_gas_price = self.reported_min_gas_price(gas_price, 0);
         self.push(entry, false);
         InsertOutcome::new(Outcome::Inserted {
             newly_inserted,
             evicted,
             replaced,
-            gas_price,
+            min_gas_price,
         })
+    }
+
+    /// The gas price reported to an entry outranked by an entry of `rank`. A gas-priced rank
+    /// is reported as is. The head rank is not a price, so it is reported as the highest
+    /// queued gas price, raised to `floor`.
+    fn reported_min_gas_price(&self, rank: u64, floor: u64) -> u64 {
+        if rank != HEAD_PRIORITY_RANK {
+            return rank;
+        }
+        self.map
+            .range(..HEAD_PRIORITY_RANK)
+            .next_back()
+            .map_or(floor, |(&price, _)| price.max(floor))
+    }
+
+    /// Whether head entries, with one more of `entry_bytes`, stay within `percent` of the
+    /// entry-count capacity and of the byte capacity.
+    /// One head entry is always allowed, so a small lane or a maximum-size bundle can still
+    /// get head rank.
+    pub fn head_quota_allows(&self, entry_bytes: u64, percent: u8) -> bool {
+        if self.head_totals.len == 0 {
+            return true;
+        }
+        let within = |used: u64, capacity: u64| {
+            u128::from(used) * 100 <= u128::from(capacity) * u128::from(percent)
+        };
+        within(self.head_totals.len as u64 + 1, self.capacity as u64)
+            && self
+                .byte_capacity
+                .is_none_or(|capacity| within(self.head_totals.bytes + entry_bytes, capacity))
+    }
+
+    /// Whether any of `keys` belongs to a queued entry.
+    pub fn contains_any_key<'a>(
+        &self,
+        mut keys: impl Iterator<Item = &'a ConsensusTransactionKey>,
+    ) -> bool {
+        keys.any(|key| self.queued_keys.contains_key(key))
     }
 
     /// Returns whether an entry of `entry_bytes` can be admitted after the queued
@@ -787,9 +861,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             // A recorded object always has its holder queued at the recorded price, so the
             // level exists while the record does; its absence means the bookkeeping drifted.
             let Some(deque) = self.map.get_mut(&gas_price) else {
-                debug_fatal!(
-                    "owned object recorded at gas price {gas_price} has no queued entries"
-                );
+                debug_fatal!("owned object recorded at rank {gas_price} has no queued entries");
                 continue;
             };
             let mut source = std::mem::take(deque);
@@ -818,8 +890,8 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         removed
     }
 
-    /// Pop up to `count` entries, highest gas price first.
-    /// Within the same gas price, entries are returned in FIFO order.
+    /// Pop up to `count` entries, highest rank first.
+    /// Within the same rank, entries are returned in FIFO order.
     pub fn pop_batch(&mut self, count: usize) -> Vec<E> {
         let mut remaining = count;
         self.pop_batch_while(|_| {
@@ -838,7 +910,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         self.pop_batch(len)
     }
 
-    /// Pop entries highest gas price first (FIFO within a price level) until
+    /// Pop entries highest rank first (FIFO within a rank) until
     /// `action` returns `Stop` or the queue is exhausted. `Skip`ped entries and
     /// the entry that stopped iteration stay queued. Popped entries are returned
     /// partitioned into those the callback chose to `Include` and those to
@@ -912,10 +984,10 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     }
 
     /// Reinserts an entry that was taken for a proposal whose block was dropped, at the
-    /// front of its price level so it reclaims the position it held before being drained.
+    /// front of its rank so it reclaims the position it held before being drained.
     /// The entry-count and byte capacities are bypassed because the entry was already
     /// admitted. While it was out with the proposer a conflicting entry may have been
-    /// queued on one of its owned objects: the higher gas price wins, and a tie is kept
+    /// queued on one of its owned objects: the higher rank wins, and a tie is kept
     /// for this returning entry since it held the object first. The outcome carries any
     /// displaced entry, or this entry when it is outbid, for the caller to notify outside
     /// the lock.
@@ -937,7 +1009,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             newly_inserted,
             evicted: Vec::new(),
             replaced,
-            gas_price,
+            min_gas_price: self.reported_min_gas_price(gas_price, 0),
         })
     }
 
@@ -953,6 +1025,9 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             debug_assert!(previous.is_none_or(|price| price == gas_price));
         }
         self.totals.add(entry.byte_size() as u64);
+        if entry.gas_price() == HEAD_PRIORITY_RANK {
+            self.head_totals.add(entry.byte_size() as u64);
+        }
         let deque = self.map.entry(gas_price).or_default();
         if front {
             deque.push_front(entry);
@@ -983,6 +1058,9 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     /// Every path that removes an entry calls this, so the totals stay consistent.
     fn untrack(&mut self, entry: &E) {
         self.totals.remove(entry.byte_size() as u64);
+        if entry.gas_price() == HEAD_PRIORITY_RANK {
+            self.head_totals.remove(entry.byte_size() as u64);
+        }
         self.remove_keys(entry);
     }
 
@@ -1381,6 +1459,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockOutcomeLog {
         evicted: Arc<Mutex<Vec<u64>>>,
+        /// The `min_gas_price` each evicted entry was notified with.
+        evicted_prices: Arc<Mutex<Vec<u64>>>,
         rejected: Arc<Mutex<Vec<u64>>>,
         replaced: Arc<Mutex<Vec<u64>>>,
     }
@@ -1486,9 +1566,10 @@ mod tests {
         fn byte_size(&self) -> usize {
             self.bytes
         }
-        fn notify_evicted(self, _min_gas_price: u64) {
+        fn notify_evicted(self, min_gas_price: u64) {
             *self.outcome.lock().unwrap() = Some("evicted");
             self.log.evicted.lock().unwrap().push(self.id);
+            self.log.evicted_prices.lock().unwrap().push(min_gas_price);
         }
         fn notify_rejected(self, _min_gas_price: u64) {
             *self.outcome.lock().unwrap() = Some("rejected");
@@ -1501,6 +1582,94 @@ mod tests {
         fn notify_owned_object_conflict(self, _object_id: ObjectID) {
             *self.outcome.lock().unwrap() = Some("conflict");
         }
+    }
+
+    #[test]
+    fn head_rank_evicts_gas_priced_entries_and_blocks_with_overload() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(100, 1000);
+        q.insert(sized_entry(1, 10, 300, &log)).unwrap();
+        q.insert(sized_entry(2, 20, 300, &log)).unwrap();
+        q.insert(sized_entry(3, 30, 300, &log)).unwrap();
+
+        // The evicted entries are told the highest gas price still queued, not the head rank.
+        q.insert(sized_entry(4, HEAD_PRIORITY_RANK, 700, &log))
+            .unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![30, 30]);
+
+        // Evicting every gas-priced entry cannot make room, so the walk reaches the head entry.
+        // The refusal reports the highest queued gas price, raised to the newcomer's own gas
+        // price. A head newcomer has no gas price to raise it to.
+        for (id, rank, min_gas_price) in [(5, 40, 40), (6, HEAD_PRIORITY_RANK, 30)] {
+            let error = q.insert(sized_entry(id, rank, 400, &log)).unwrap_err();
+            assert!(
+                matches!(
+                    error.as_inner(),
+                    SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion {
+                        min_gas_price: reported
+                    } if *reported == min_gas_price
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(*log.rejected.lock().unwrap(), vec![5, 6]);
+        assert_eq!(q.len(), 2);
+        q.assert_consistent();
+
+        let popped: Vec<u64> = q.pop_batch(2).into_iter().map(|entry| entry.id).collect();
+        assert_eq!(popped, vec![4, 3]);
+    }
+
+    #[test]
+    fn head_rank_eviction_reports_own_price_when_no_gas_priced_entry_remains() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(100, 600);
+        q.insert(sized_entry(1, 10, 300, &log)).unwrap();
+        q.insert(sized_entry(2, 20, 300, &log)).unwrap();
+        q.insert(sized_entry(3, HEAD_PRIORITY_RANK, 600, &log))
+            .unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![10, 20]);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn head_rank_eviction_reports_highest_queued_gas_price() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(3, 1000);
+        for (id, gas_price) in [(1, 10), (2, 20), (3, 30)] {
+            q.insert(sized_entry(id, gas_price, 1, &log)).unwrap();
+        }
+        // The first head entry is allowed even into a lane full of gas-priced entries.
+        assert!(q.head_quota_allows(1, 1));
+        q.insert(sized_entry(4, HEAD_PRIORITY_RANK, 1, &log))
+            .unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![30]);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn head_quota_bounds_head_entries_by_count_and_bytes() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(4, 1000);
+        // The first head entry is always allowed.
+        assert!(q.head_quota_allows(1000, 1));
+        q.insert(sized_entry(1, HEAD_PRIORITY_RANK, 100, &log))
+            .unwrap();
+        // Gas-priced entries do not count against the quota.
+        q.insert(sized_entry(2, 10, 100, &log)).unwrap();
+        assert!(q.head_quota_allows(400, 50));
+        assert!(!q.head_quota_allows(401, 50));
+        q.insert(sized_entry(3, HEAD_PRIORITY_RANK, 100, &log))
+            .unwrap();
+        // Two of four entries are head entries, so a third would exceed 50% of the count.
+        assert!(!q.head_quota_allows(1, 50));
+        assert!(q.head_quota_allows(1, 75));
+        q.pop_batch(1);
+        assert!(q.head_quota_allows(1, 50));
+        q.assert_consistent();
     }
 
     #[test]

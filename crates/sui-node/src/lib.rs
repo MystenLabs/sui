@@ -987,6 +987,17 @@ impl SuiNode {
             .set(config.supported_protocol_versions.unwrap().max.as_u64() as i64);
 
         let consensus_adapter_metrics = OnceLock::new();
+        if !config
+            .consensus_transaction_pool
+            .priority_submission
+            .allowed_senders
+            .is_empty()
+            && !config.consensus_transaction_pool.enabled
+        {
+            warn!(
+                "consensus-transaction-pool.priority-submission has allowed senders but the transaction pool is disabled; their transactions will be ordered by gas price"
+            );
+        }
         let transaction_pool_context = config.consensus_transaction_pool.enabled.then(|| {
             Arc::new(TransactionPoolContext::new(
                 Arc::new(AdmissionQueueMetrics::new(
@@ -998,6 +1009,10 @@ impl SuiNode {
                     })
                     .clone(),
                 state.get_cache_writer().clone(),
+                config
+                    .consensus_transaction_pool
+                    .priority_submission
+                    .clone(),
             ))
         });
         let node_role = epoch_store.node_role();

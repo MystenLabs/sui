@@ -306,6 +306,10 @@ pub const DEFAULT_MAX_PENDING_USER_BYTES: u64 = 256 * 1024 * 1024;
 /// pool's user-lane capacities when `staggered-held-quota-percent` is unset.
 pub const DEFAULT_STAGGERED_HELD_QUOTA_PERCENT: u8 = 75;
 
+/// Head-priority entries may occupy this percentage of the consensus transaction pool's
+/// user-lane capacities when `priority-submission.head-quota-percent` is unset.
+pub const DEFAULT_PRIORITY_HEAD_QUOTA_PERCENT: u8 = 50;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ConsensusTransactionPoolConfig {
@@ -338,7 +342,8 @@ pub struct ConsensusTransactionPoolConfig {
 
     /// Cap on the total serialized bytes of queued user-lane entries, enforced
     /// alongside `max_pending_transactions`. Entries are evicted lowest gas price
-    /// first to stay within it. Defaults to 256 MiB when unset; 0 disables the cap.
+    /// first to stay within it, and head-priority entries are never evicted. Defaults to
+    /// 256 MiB when unset; 0 disables the cap.
     /// A non-zero value below `max_transactions_in_block_bytes` is raised to it, so
     /// that a maximum-size bundle can always be admitted to an empty queue.
     pub max_pending_user_bytes: Option<u64>,
@@ -349,6 +354,48 @@ pub struct ConsensusTransactionPoolConfig {
     /// submissions that this validator proposes without a hold, which cannot evict held
     /// entries at the same gas price. Defaults to 75. Must be between 1 and 100.
     pub staggered_held_quota_percent: Option<u8>,
+
+    /// Controls which senders' transactions get head priority, which places them ahead of
+    /// every gas-priced entry in the user lane.
+    #[serde(default)]
+    pub priority_submission: PrioritySubmissionConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PrioritySubmissionConfig {
+    /// Senders whose transactions get head priority in this validator's transaction pool:
+    /// they are queued ahead of every gas-priced transaction, regardless of gas price. A
+    /// submission group (one transaction of a batch, or a whole soft bundle) gets head
+    /// priority only when every transaction in it is sent by one of these addresses.
+    /// Transaction signatures are verified before this check, so the sender is
+    /// authenticated. Other groups, and every group when the set is empty (the default), are
+    /// ordered by gas price. Head priority affects only this validator's pool: its proposal
+    /// order, and which gas-priced entries it evicts or refuses when full. It does not affect
+    /// ordering after consensus. Head entries are FIFO whatever their gas price, so an allowed
+    /// sender cannot replace a transaction queued with head rank on an owned gas coin by
+    /// paying more; the later transaction is refused until the first leaves the pool. A
+    /// transaction queued at its gas price (over quota, or in a group with another sender)
+    /// can still be replaced.
+    #[serde(default)]
+    pub allowed_senders: BTreeSet<SuiAddress>,
+
+    /// Percentage of `max_pending_transactions` and of `max_pending_user_bytes` that
+    /// head-priority entries may occupy. A submission from allowed senders over the quota is
+    /// queued at its gas price instead. The quota bounds queued head entries only: `take()`
+    /// proposes head entries first, so traffic from allowed senders at or above this
+    /// validator's proposal rate can still fill every proposal and starve gas-priced entries.
+    /// One head entry is always allowed. Entries out with the proposer are not counted, so a
+    /// dropped proposal can push head entries over the quota by up to one block's worth.
+    /// Defaults to 50. Must be between 1 and 100.
+    pub head_quota_percent: Option<u8>,
+}
+
+impl PrioritySubmissionConfig {
+    pub fn head_quota_percent(&self) -> u8 {
+        self.head_quota_percent
+            .unwrap_or(DEFAULT_PRIORITY_HEAD_QUOTA_PERCENT)
+    }
 }
 
 impl Default for ConsensusTransactionPoolConfig {
@@ -361,6 +408,7 @@ impl Default for ConsensusTransactionPoolConfig {
             max_queue_age_secs: None,
             max_pending_user_bytes: None,
             staggered_held_quota_percent: None,
+            priority_submission: PrioritySubmissionConfig::default(),
         }
     }
 }
@@ -408,6 +456,11 @@ impl ConsensusTransactionPoolConfig {
         anyhow::ensure!(
             (1..=100).contains(&percent),
             "consensus-transaction-pool.staggered-held-quota-percent ({percent}) must be between 1 and 100",
+        );
+        let percent = self.priority_submission.head_quota_percent();
+        anyhow::ensure!(
+            (1..=100).contains(&percent),
+            "consensus-transaction-pool.priority-submission.head-quota-percent ({percent}) must be between 1 and 100",
         );
         Ok(())
     }
@@ -1972,13 +2025,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::time::Duration;
 
     use fastcrypto::traits::KeyPair;
     use rand::{SeedableRng, rngs::StdRng};
     use sui_keys::keypair_file::{write_authority_keypair_to_file, write_keypair_to_file};
-    use sui_types::base_types::ObjectID;
+    use sui_types::base_types::{ObjectID, SuiAddress};
     use sui_types::crypto::{AuthorityKeyPair, NetworkKeyPair, SuiKeyPair, get_key_pair_from_rng};
 
     use super::{
@@ -2017,6 +2071,32 @@ mod tests {
                 .rpc_store_bitmap_periodic_compaction_days,
             None
         );
+    }
+
+    #[test]
+    fn priority_submission_defaults_off_and_deserializes() {
+        let omitted: ConsensusTransactionPoolConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(omitted.priority_submission.allowed_senders.is_empty());
+
+        let sender = SuiAddress::from(ObjectID::from_single_byte(7));
+        let enabled: ConsensusTransactionPoolConfig = serde_yaml::from_str(&format!(
+            "priority-submission:\n  allowed-senders:\n    - \"{sender}\""
+        ))
+        .unwrap();
+        assert_eq!(
+            enabled.priority_submission.allowed_senders,
+            BTreeSet::from([sender])
+        );
+        assert_eq!(enabled.priority_submission.head_quota_percent(), 50);
+        assert!(enabled.validate().is_ok());
+
+        for (percent, valid) in [(0, false), (1, true), (100, true), (101, false)] {
+            let config: ConsensusTransactionPoolConfig = serde_yaml::from_str(&format!(
+                "priority-submission:\n  head-quota-percent: {percent}"
+            ))
+            .unwrap();
+            assert_eq!(config.validate().is_ok(), valid, "percent {percent}");
+        }
     }
 
     #[test]

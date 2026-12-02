@@ -8,7 +8,7 @@
 //! proposal time via the `consensus_core::TransactionPool` trait.
 //!
 //! Producers feed the pool from three directions: the validator gRPC service
-//! inserts user transactions ([`TransactionPoolContext::try_insert`]), the
+//! inserts user transactions (through [`TransactionPoolContext`]), the
 //! `ConsensusAdapter` submits system transactions and pings through
 //! [`TransactionPoolClient`], and each submission is resolved when the proposer
 //! includes it in a block (or with an error on eviction or epoch end).
@@ -18,8 +18,8 @@
 //! [`TransactionPoolContext`], and closes it before stopping consensus.
 
 use crate::admission_queue::{
-    AdmissionQueueEntry, AdmissionQueueMetrics, DedupKey, PopAction, PriorityAdmissionQueue,
-    gas_dedup_keys, owned_object_conflict_error,
+    AdmissionQueueEntry, AdmissionQueueMetrics, DedupKey, HEAD_PRIORITY_RANK, PopAction,
+    PriorityAdmissionQueue, gas_dedup_keys, owned_object_conflict_error,
 };
 use crate::authority::AuthorityState;
 use crate::authority::authority_per_epoch_store::{
@@ -49,6 +49,7 @@ use std::sync::Weak;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use sui_config::node::DEFAULT_STAGGERED_HELD_QUOTA_PERCENT;
+use sui_config::node::PrioritySubmissionConfig;
 use sui_macros::fail_point_if;
 use sui_types::base_types::{EpochId, ObjectID, ObjectRef};
 use sui_types::digests::TransactionDigest;
@@ -72,6 +73,37 @@ const SYSTEM_LANE_WARN_THRESHOLD: usize = 10_000;
 // proposer before the block is built. After a long proposal pause, the remaining
 // expired entries are resolved by later proposals.
 const MAX_EXPIRED_PER_PROPOSAL: usize = 1_000;
+
+/// How a user submission is ordered in the user lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmissionPriority {
+    /// Ordered by the transactions' gas price.
+    GasPrice,
+    /// Ordered ahead of every `GasPrice` entry regardless of gas price. See
+    /// `HEAD_PRIORITY_RANK`.
+    Head,
+}
+
+/// What the pool did with an entry submitted with `SubmissionPriority::Head`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadPriorityOutcome {
+    /// Admitted with head rank.
+    Admitted,
+    /// Shares a transaction with a queued entry, so it was queued at its gas price.
+    Duplicate,
+    /// Head entries were at their quota, so it was queued at its gas price.
+    OverQuota,
+}
+
+impl HeadPriorityOutcome {
+    pub(crate) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Duplicate => "duplicate",
+            Self::OverQuota => "over_quota",
+        }
+    }
+}
 
 /// Resolves with the submission's final consensus positions once the proposer
 /// includes it in a block, or with an error on eviction or epoch end.
@@ -226,6 +258,7 @@ struct PoolEntry {
     dedup_keys: Vec<DedupKey>,
     total_bytes: usize,
     gas_price: u64,
+    priority: SubmissionPriority,
     tx_type: &'static str, // tx label for metrics
     /// See `proposers_metric_label`.
     proposers: &'static str,
@@ -268,7 +301,10 @@ fn all_processed(watches: &mut [ProcessedWatch]) -> Option<ProcessedMethod> {
 
 impl AdmissionQueueEntry for PoolEntry {
     fn gas_price(&self) -> u64 {
-        self.gas_price
+        match self.priority {
+            SubmissionPriority::GasPrice => self.gas_price,
+            SubmissionPriority::Head => HEAD_PRIORITY_RANK,
+        }
     }
 
     fn transaction_keys(&self) -> impl Iterator<Item = ConsensusTransactionKey> {
@@ -418,8 +454,8 @@ enum Inner {
 
 /// A single epoch's transaction pool, drained by the consensus proposer through the
 /// `consensus_core::TransactionPool` impl below. `take()` drains pings (zero block
-/// space), then the system lane FIFO, then the user lane in gas-price order —
-/// user transactions never delay system ones.
+/// space), then the system lane FIFO, then the user lane in rank order (head-priority
+/// entries, then gas price) — user transactions never delay system ones.
 ///
 /// Backpressure for user RPCs is provided solely by the capacity limit of the
 /// `user` priority queue; staggered (held) entries are additionally bounded by the
@@ -433,6 +469,8 @@ pub struct ConsensusTransactionPool {
     /// When set, user-lane entries queued for at least this long are resolved with a
     /// retriable error at proposal time.
     max_queue_age: Option<Duration>,
+    /// Percentage of the user lane's capacities that head entries may occupy.
+    head_quota_percent: u8,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -445,9 +483,12 @@ impl ConsensusTransactionPool {
         max_queue_age: Option<Duration>,
         max_pending_user_bytes: Option<u64>,
         staggered_held_quota_percent: u8,
+        head_quota_percent: u8,
         metrics: Arc<AdmissionQueueMetrics>,
         adapter_metrics: ConsensusAdapterMetrics,
     ) -> Self {
+        // `ConsensusTransactionPoolConfig::validate` enforces this at startup.
+        debug_assert!((1..=100).contains(&head_quota_percent));
         assert!(
             max_pending_transactions > 0,
             "consensus transaction pool max_pending_transactions must be > 0"
@@ -499,6 +540,7 @@ impl ConsensusTransactionPool {
             metrics: metrics.clone(),
             adapter_metrics,
             max_queue_age,
+            head_quota_percent,
             stagger_quota: StaggerQuota::new(
                 max_pending_transactions,
                 max_pending_user_bytes,
@@ -533,6 +575,7 @@ impl ConsensusTransactionPool {
             None,
             None,
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            100,
             metrics,
             ConsensusAdapterMetrics::new_test(),
         )
@@ -542,22 +585,50 @@ impl ConsensusTransactionPool {
         self.epoch_store.epoch()
     }
 
-    /// Inserts user transactions to the pool. Returns the receiver for their
-    /// eventual positions, and bool indicating whether all transactions in the
-    /// group were newly inserted.
-    /// Fails fast on epoch mismatch, a closed pool/user lane, block-limit
-    /// violations, when outbid by the eviction policy, or when a queued entry
-    /// holds the same owned gas object at an equal or higher price. A later
-    /// higher-priced entry on that gas object resolves the receiver with the
-    /// conflict error.
-    /// `gas_price` is the entry's priority in the user lane (proposed first, and
-    /// outbids lower prices when the lane is full).
-    pub fn try_insert(
+    /// Calls `try_insert_with_priority` at gas-price priority and drops the head outcome.
+    #[cfg(test)]
+    pub(crate) fn try_insert(
         &self,
         caller_epoch: EpochId,
         gas_price: u64,
         transactions: Vec<ConsensusTransaction>,
     ) -> SuiResult<(PositionReceiver, bool)> {
+        self.try_insert_with_priority(
+            caller_epoch,
+            gas_price,
+            SubmissionPriority::GasPrice,
+            transactions,
+        )
+        .map(|(receiver, newly_inserted, _)| (receiver, newly_inserted))
+    }
+
+    /// Inserts user transactions to the pool. Returns the receiver for their eventual
+    /// positions, a bool indicating whether all transactions in the group were newly
+    /// inserted, and, for a `Head` submission, whether it got head rank.
+    /// Fails fast on epoch mismatch, a closed pool/user lane, block-limit violations, when
+    /// outbid by the eviction policy, or when a queued entry holds the same owned gas object
+    /// at an equal or higher rank. A later higher-ranked entry on that gas object resolves
+    /// the receiver with the conflict error.
+    /// A `GasPrice` entry ranks by `gas_price`, which must be below `HEAD_PRIORITY_RANK`
+    /// (higher ranks are proposed first, and outbid lower ranks when the lane is full). A
+    /// `Head` entry is ranked ahead of every gas-priced entry. A `Head` entry
+    /// falls to its gas price when it shares a transaction with a queued entry, so that it
+    /// cannot displace its copy, or when head entries are at their quota. A copy taken by
+    /// the proposer is not checked here. While the original request is alive, the handler's
+    /// in-flight digest guard refuses the resubmission. After the original request is
+    /// cancelled, the guard refuses it only for the recent-submission dedup window, so a
+    /// later `Head` copy can outrank a taken copy that returns from a dropped proposal.
+    pub(crate) fn try_insert_with_priority(
+        &self,
+        caller_epoch: EpochId,
+        gas_price: u64,
+        priority: SubmissionPriority,
+        transactions: Vec<ConsensusTransaction>,
+    ) -> SuiResult<(PositionReceiver, bool, Option<HeadPriorityOutcome>)> {
+        // The handler bounds gas prices by `max_gas_price`, far below the head rank. The
+        // clamp keeps a gas-priced entry out of the head rank if a caller does not.
+        debug_assert!(gas_price < HEAD_PRIORITY_RANK);
+        let gas_price = gas_price.min(HEAD_PRIORITY_RANK - 1);
         // Check whether the transactions were already processed by consensus or
         // checkpoint execution.
         let keys = transactions
@@ -596,11 +667,12 @@ impl ConsensusTransactionPool {
         )?;
         let stagger_delay = staggered_slot.as_ref().map(|slot| slot.delay());
         let (sender, receiver) = oneshot::channel();
-        let entry = PoolEntry {
+        let mut entry = PoolEntry {
             transactions: serialized,
             dedup_keys,
             total_bytes,
             gas_price,
+            priority,
             tx_type,
             proposers: proposers_metric_label(&transactions, &self.epoch_store),
             ack: PendingAck::new(EntryAck::User(sender), keys),
@@ -621,6 +693,21 @@ impl ConsensusTransactionPool {
                 return Err(error);
             }
         };
+        let head_outcome = (priority == SubmissionPriority::Head).then(|| {
+            // A resubmission must not outrank its queued copy, so a bundle sharing any queued
+            // key falls to its gas price. Copies out with the proposer are not checked.
+            let outcome = if user.contains_any_key(entry.ack.keys.iter()) {
+                HeadPriorityOutcome::Duplicate
+            } else if !user.head_quota_allows(total_bytes as u64, self.head_quota_percent) {
+                HeadPriorityOutcome::OverQuota
+            } else {
+                HeadPriorityOutcome::Admitted
+            };
+            if outcome != HeadPriorityOutcome::Admitted {
+                entry.priority = SubmissionPriority::GasPrice;
+            }
+            outcome
+        });
         let outcome = user.try_insert(entry);
         drop(inner);
 
@@ -638,7 +725,7 @@ impl ConsensusTransactionPool {
             .pool_bytes
             .with_label_values(&["user"])
             .add(total_bytes as i64);
-        Ok((receiver, newly_inserted))
+        Ok((receiver, newly_inserted, head_outcome))
     }
 
     /// Queues a submission from the `ConsensusAdapter` path. An empty slice is a
@@ -691,6 +778,7 @@ impl ConsensusTransactionPool {
             dedup_keys: Vec::new(),
             total_bytes,
             gas_price: 0,
+            priority: SubmissionPriority::GasPrice,
             tx_type: tx_type_label(transactions),
             proposers: "na",
             ack: PendingAck::new(
@@ -1011,8 +1099,8 @@ impl TakenEntry {
 /// position/inclusion ack, while dropping the guard uninvoked (failed proposal or
 /// shutdown) returns the entries to the front of their lanes in their original
 /// order. A returning entry that conflicts on an owned gas object with a newer,
-/// strictly higher-priced entry is resolved with the conflict error instead, and
-/// on an equal price it displaces the newer entry. All paths serialize on the
+/// strictly higher-ranked entry is resolved with the conflict error instead, and
+/// on an equal rank it displaces the newer entry. All paths serialize on the
 /// pool mutex, so they compose correctly with `close()` running in between.
 struct TakenTransactionsGuard {
     epoch: EpochId,
@@ -1584,6 +1672,7 @@ pub struct TransactionPoolContext {
     metrics: Arc<AdmissionQueueMetrics>,
     adapter_metrics: ConsensusAdapterMetrics,
     cache_writer: Arc<dyn ExecutionCacheWrite>,
+    priority_submission: PrioritySubmissionConfig,
 }
 
 impl TransactionPoolContext {
@@ -1591,6 +1680,7 @@ impl TransactionPoolContext {
         metrics: Arc<AdmissionQueueMetrics>,
         adapter_metrics: ConsensusAdapterMetrics,
         cache_writer: Arc<dyn ExecutionCacheWrite>,
+        priority_submission: PrioritySubmissionConfig,
     ) -> Self {
         let (state, _) = watch::channel(PoolState::Absent);
         Self {
@@ -1598,6 +1688,32 @@ impl TransactionPoolContext {
             metrics,
             adapter_metrics,
             cache_writer,
+            priority_submission,
+        }
+    }
+
+    /// The priority a submission group receives: head priority when every transaction in
+    /// the group is sent by an allowed sender, and gas-price ordering otherwise. Callers must
+    /// pass transactions whose signatures are verified, since the signature is what
+    /// authenticates the sender.
+    pub(crate) fn submission_priority(
+        &self,
+        transactions: &[ConsensusTransaction],
+    ) -> SubmissionPriority {
+        let allowed = &self.priority_submission.allowed_senders;
+        let all_allowed = !transactions.is_empty()
+            && transactions
+                .iter()
+                .all(|transaction| match &transaction.kind {
+                    ConsensusTransactionKind::UserTransactionV2(tx) => {
+                        allowed.contains(&tx.tx().data().transaction_data().sender())
+                    }
+                    _ => false,
+                });
+        if all_allowed {
+            SubmissionPriority::Head
+        } else {
+            SubmissionPriority::GasPrice
         }
     }
 
@@ -1615,15 +1731,19 @@ impl TransactionPoolContext {
         drop(self.state.send_replace(PoolState::Unavailable(epoch)));
     }
 
-    pub async fn try_insert(
+    pub(crate) async fn try_insert(
         &self,
         epoch: EpochId,
         gas_price: u64,
+        priority: SubmissionPriority,
         transactions: Vec<ConsensusTransaction>,
-    ) -> SuiResult<(PositionReceiver, bool)> {
-        self.wait_for_pool(epoch)
-            .await?
-            .try_insert(epoch, gas_price, transactions)
+    ) -> SuiResult<(PositionReceiver, bool, Option<HeadPriorityOutcome>)> {
+        self.wait_for_pool(epoch).await?.try_insert_with_priority(
+            epoch,
+            gas_price,
+            priority,
+            transactions,
+        )
     }
 
     /// Resolves the pool for `caller_epoch`. Waits while the state is absent or older
@@ -1710,7 +1830,21 @@ impl TransactionPoolContext {
         metrics: Arc<AdmissionQueueMetrics>,
         cache_writer: Arc<dyn ExecutionCacheWrite>,
     ) -> Self {
-        Self::new(metrics, ConsensusAdapterMetrics::new_test(), cache_writer)
+        Self::new(
+            metrics,
+            ConsensusAdapterMetrics::new_test(),
+            cache_writer,
+            PrioritySubmissionConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_priority_senders(
+        mut self,
+        senders: impl IntoIterator<Item = sui_types::base_types::SuiAddress>,
+    ) -> Self {
+        self.priority_submission.allowed_senders = senders.into_iter().collect();
+        self
     }
 }
 
@@ -1839,6 +1973,7 @@ mod tests {
             max_queue_age,
             None,
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            100,
             Arc::new(AdmissionQueueMetrics::new_for_tests()),
             ConsensusAdapterMetrics::new_test(),
         ));
@@ -1884,7 +2019,13 @@ mod tests {
 
     /// A user transaction paying with `gas_object_ref`, which need not exist.
     fn user_transaction_with_gas(gas_object_ref: ObjectRef) -> ConsensusTransaction {
-        let (sender, keypair) = get_key_pair::<AccountKeyPair>();
+        user_transaction_from(get_key_pair::<AccountKeyPair>(), gas_object_ref)
+    }
+
+    fn user_transaction_from(
+        (sender, keypair): (SuiAddress, AccountKeyPair),
+        gas_object_ref: ObjectRef,
+    ) -> ConsensusTransaction {
         let transaction = crate::test_utils::make_transfer_sui_transaction(
             gas_object_ref,
             sender,
@@ -1939,6 +2080,7 @@ mod tests {
             None,
             Some(1),
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            100,
             Arc::new(AdmissionQueueMetrics::new_for_tests()),
             ConsensusAdapterMetrics::new_test(),
         );
@@ -2100,6 +2242,7 @@ mod tests {
             dedup_keys: Vec::new(),
             total_bytes: serialized.len(),
             gas_price: 1,
+            priority: SubmissionPriority::GasPrice,
             tx_type: tx_type_label(std::slice::from_ref(&consensus_transaction)),
             proposers: "na",
             ack: PendingAck::new(EntryAck::User(sender), vec![consensus_transaction.key()]),
@@ -2564,6 +2707,377 @@ mod tests {
                 .as_inner(),
             SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion { min_gas_price: 10 }
         ));
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_entries_are_proposed_first_in_fifo_order() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let insert = |gas_price, priority| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                priority,
+                vec![user_transaction(&state)],
+            )
+            .unwrap()
+            .0
+        };
+        let low = insert(1_000, SubmissionPriority::GasPrice);
+        let first_head = insert(1, SubmissionPriority::Head);
+        let second_head = insert(1, SubmissionPriority::Head);
+        let high = insert(2_000, SubmissionPriority::GasPrice);
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 4);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [first_head, second_head, high, low] {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_over_quota_falls_to_gas_price() {
+        let state = TestAuthorityBuilder::new().build().await;
+        // 50% of capacity 4 lets two head entries in.
+        let pool = ConsensusTransactionPool::new(
+            state.epoch_store_for_testing().clone(),
+            state.get_cache_writer().clone(),
+            4,
+            None,
+            None,
+            None,
+            DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            50,
+            Arc::new(AdmissionQueueMetrics::new_for_tests()),
+            ConsensusAdapterMetrics::new_test(),
+        );
+        let epoch = pool.epoch();
+        let head = |gas_price| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                SubmissionPriority::Head,
+                vec![user_transaction(&state)],
+            )
+            .unwrap()
+        };
+        let mut heads = Vec::new();
+        for _ in 0..2 {
+            let (receiver, _, outcome) = head(1);
+            assert_eq!(outcome, Some(HeadPriorityOutcome::Admitted));
+            heads.push(receiver);
+        }
+        let (gas_priced, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        let (over_quota, _, outcome) = head(10);
+        assert_eq!(outcome, Some(HeadPriorityOutcome::OverQuota));
+
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in heads.into_iter().chain([gas_priced, over_quota]) {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_entries_evict_and_report_gas_prices_not_rank() {
+        let (state, pool) = test_state_and_pool(2).await;
+        let epoch = pool.epoch();
+        let min_gas_price =
+            |result: SuiResult<Vec<ConsensusPosition>>| match result.unwrap_err().into_inner() {
+                SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion {
+                    min_gas_price,
+                } => min_gas_price,
+                other => panic!("expected an outbid error, got {other:?}"),
+            };
+        let gas = |gas_price| pool.try_insert(epoch, gas_price, vec![user_transaction(&state)]);
+        let head = || {
+            pool.try_insert_with_priority(
+                epoch,
+                1,
+                SubmissionPriority::Head,
+                vec![user_transaction(&state)],
+            )
+        };
+
+        let (cheap, _) = gas(500).unwrap();
+        let (expensive, _) = gas(900).unwrap();
+        // The evicted entry is told the highest queued gas price, not the head rank.
+        let (first_head, _, _) = head().unwrap();
+        assert_eq!(min_gas_price(cheap.await.unwrap()), 900);
+        // A refusal below the highest gas price still reports that price.
+        assert_eq!(min_gas_price(gas(600).map(|_| Vec::new())), 900);
+        // With no gas-priced entry left, the evicted entry is told its own gas price.
+        let (second_head, _, _) = head().unwrap();
+        assert_eq!(min_gas_price(expensive.await.unwrap()), 900);
+        // With only head entries queued, a refused gas-priced entry is told its own gas price.
+        // Head entries fill the lane, so a third head submission is over quota, falls to its gas
+        // price, and is refused like any gas-priced entry.
+        assert_eq!(
+            min_gas_price(gas(u64::MAX - 1).map(|_| Vec::new())),
+            u64::MAX - 1
+        );
+        assert_eq!(min_gas_price(head().map(|_| Vec::new())), 1);
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 2);
+        ack(block(1));
+        assert_eq!(first_head.await.unwrap().unwrap()[0].index, 0);
+        assert_eq!(second_head.await.unwrap().unwrap()[0].index, 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_owned_gas_conflicts() {
+        let (_state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let gas_object_ref = random_object_ref();
+        let insert = |priority, transaction: &ConsensusTransaction| {
+            pool.try_insert_with_priority(epoch, 1_000, priority, vec![transaction.clone()])
+        };
+        let is_conflict = |error: SuiError| {
+            matches!(
+                error.as_inner(),
+                SuiErrorKind::OwnedObjectConflict { object_id } if *object_id == gas_object_ref.0
+            )
+        };
+
+        // A head entry replaces a gas-priced holder of its gas object.
+        let gas_priced = user_transaction_with_gas(gas_object_ref);
+        let (gas_priced_receiver, _, _) =
+            insert(SubmissionPriority::GasPrice, &gas_priced).unwrap();
+        let head = user_transaction_with_gas(gas_object_ref);
+        let (mut head_receiver, _, outcome) = insert(SubmissionPriority::Head, &head).unwrap();
+        assert_eq!(outcome, Some(HeadPriorityOutcome::Admitted));
+        assert!(is_conflict(gas_priced_receiver.await.unwrap().unwrap_err()));
+
+        // A second head entry ties with the head holder and is refused, so head entries stay
+        // FIFO.
+        let later_head = user_transaction_with_gas(gas_object_ref);
+        assert!(is_conflict(
+            insert(SubmissionPriority::Head, &later_head).unwrap_err()
+        ));
+        assert!(head_receiver.try_recv().is_err());
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_resubmission_does_not_replace_queued_copy() {
+        let (_state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let transaction = user_transaction_with_gas(random_object_ref());
+        let (mut queued, _) = pool
+            .try_insert(epoch, 1_000, vec![transaction.clone()])
+            .unwrap();
+        let error = pool
+            .try_insert_with_priority(epoch, 1_000, SubmissionPriority::Head, vec![transaction])
+            .unwrap_err();
+        assert!(matches!(
+            error.as_inner(),
+            SuiErrorKind::OwnedObjectConflict { .. }
+        ));
+        assert!(queued.try_recv().is_err());
+        assert_eq!(pool.queue_depth("user"), 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_resubmission_without_owned_gas_keeps_its_copy_rank() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        // `transaction()` has no owned gas, so a resubmission is queued beside its copy rather
+        // than conflicting with it. It must not outrank the copy.
+        let (copy, _) = pool.try_insert(epoch, 10, vec![transaction()]).unwrap();
+        let (higher, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        let (resubmission, newly_inserted, outcome) = pool
+            .try_insert_with_priority(epoch, 10, SubmissionPriority::Head, vec![transaction()])
+            .unwrap();
+        assert!(!newly_inserted);
+        assert_eq!(outcome, Some(HeadPriorityOutcome::Duplicate));
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 3);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [higher, copy, resubmission] {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2]);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_bundle_sharing_a_queued_transaction_is_downgraded_whole() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        // `transaction()` has no owned gas, so the bundle does not conflict with its queued
+        // copy. Only the other member is new, yet the whole bundle keeps the gas-price rank.
+        let (_copy, _) = pool.try_insert(epoch, 10, vec![transaction()]).unwrap();
+        let (higher, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        let (bundle, _, outcome) = pool
+            .try_insert_with_priority(
+                epoch,
+                10,
+                SubmissionPriority::Head,
+                vec![user_transaction(&state), transaction()],
+            )
+            .unwrap();
+        assert_eq!(outcome, Some(HeadPriorityOutcome::Duplicate));
+
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        ack(block(1));
+        assert_eq!(higher.await.unwrap().unwrap()[0].index, 0);
+        assert!(bundle.await.unwrap().unwrap()[0].index > 0);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn reinserted_gas_priced_entry_loses_its_gas_to_a_head_entry() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let (sender, _) = get_key_pair::<AccountKeyPair>();
+        let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let gas_object_ref = gas_object.compute_object_reference();
+        state.insert_genesis_object(gas_object);
+
+        let (gas_priced, _) = pool
+            .try_insert(
+                epoch,
+                1_000,
+                vec![user_transaction_with_gas(gas_object_ref)],
+            )
+            .unwrap();
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        let (head, _, _) = pool
+            .try_insert_with_priority(
+                epoch,
+                1,
+                SubmissionPriority::Head,
+                vec![user_transaction_with_gas(gas_object_ref)],
+            )
+            .unwrap();
+        // The dropped ack reinserts the gas-priced entry, which is outranked on its gas.
+        drop(ack);
+        assert!(matches!(
+            gas_priced.await.unwrap().unwrap_err().as_inner(),
+            SuiErrorKind::OwnedObjectConflict { object_id } if *object_id == gas_object_ref.0
+        ));
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 1);
+        ack(block(1));
+        assert_eq!(head.await.unwrap().unwrap()[0].index, 0);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_entry_keeps_its_rank_after_dropped_ack() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let (head, _, _) = pool
+            .try_insert_with_priority(epoch, 1, SubmissionPriority::Head, vec![transaction()])
+            .unwrap();
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        drop(ack);
+        let (mut gas_priced, _) = pool
+            .try_insert(epoch, 2_000, vec![user_transaction(&state)])
+            .unwrap();
+
+        let (_, ack, _) = pool.take(1, usize::MAX);
+        ack(block(1));
+        assert_eq!(head.await.unwrap().unwrap()[0].index, 0);
+        assert!(gas_priced.try_recv().is_err());
+        assert_eq!(pool.queue_depth("user"), 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn submission_priority_requires_every_sender_to_be_allowed() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let allowed_key = get_key_pair::<AccountKeyPair>();
+        let allowed_sender = allowed_key.0;
+        let allowed = user_transaction_from(allowed_key, random_object_ref());
+        let other = user_transaction_with_gas(random_object_ref());
+        let context = |senders: Vec<SuiAddress>| {
+            TransactionPoolContext::new_for_tests(
+                Arc::new(AdmissionQueueMetrics::new_for_tests()),
+                state.get_cache_writer().clone(),
+            )
+            .with_priority_senders(senders)
+        };
+
+        let empty = context(vec![]);
+        assert_eq!(
+            empty.submission_priority(std::slice::from_ref(&allowed)),
+            SubmissionPriority::GasPrice
+        );
+
+        let configured = context(vec![allowed_sender]);
+        let cases = [
+            (vec![allowed.clone()], SubmissionPriority::Head),
+            (
+                vec![allowed.clone(), allowed.clone()],
+                SubmissionPriority::Head,
+            ),
+            (vec![other.clone()], SubmissionPriority::GasPrice),
+            (vec![allowed.clone(), other], SubmissionPriority::GasPrice),
+            (vec![transaction()], SubmissionPriority::GasPrice),
+            (vec![], SubmissionPriority::GasPrice),
+        ];
+        for (i, (group, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(configured.submission_priority(&group), expected, "case {i}");
+        }
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn head_priority_entries_are_fifo_whatever_their_gas_price() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let (sender, _) = get_key_pair::<AccountKeyPair>();
+        let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let gas_object_ref = gas_object.compute_object_reference();
+        state.insert_genesis_object(gas_object);
+        let head = |gas_price, transaction| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                SubmissionPriority::Head,
+                vec![transaction],
+            )
+        };
+
+        let (cheap, _, _) = head(1, user_transaction(&state)).unwrap();
+        let (expensive, _, _) = head(1_000, user_transaction(&state)).unwrap();
+        // A later head entry does not outbid an earlier one on its gas, whatever its price.
+        let (holder, _, _) = head(1, user_transaction_with_gas(gas_object_ref)).unwrap();
+        assert!(matches!(
+            head(1_000, user_transaction_with_gas(gas_object_ref))
+                .unwrap_err()
+                .as_inner(),
+            SuiErrorKind::OwnedObjectConflict { .. }
+        ));
+
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [cheap, expensive, holder] {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2]);
         pool.close();
     }
 
