@@ -139,7 +139,9 @@ changes to the protocol. In this repository a change is always Tier 3 if it does
 - changes `crates/sui-types/tests/snapshots/format__sui.yaml.snap` or any BCS-serialized type;
 - changes the result of executing any transaction, or the contents of checkpoints or effects;
 - changes the schema or key encoding of a persisted table;
-- adds or changes a gRPC, JSON-RPC, GraphQL, CLI, or Rust SDK interface;
+- adds or changes a gRPC, JSON-RPC, GraphQL, or Rust SDK interface, or a command or flag of a
+  user-facing CLI such as `sui`. Flags of internal tools, such as the `stress` benchmark and test
+  binaries, do not make a change Tier 3;
 - changes a system package in `crates/sui-framework/packages/`.
 
 When the choice between two tiers is unclear, pick the higher tier.
