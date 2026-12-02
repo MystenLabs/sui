@@ -1,7 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeSet, fmt::Display};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    fmt::Display,
+};
 
 use consensus_core::{BlockAPI, CommitRef, VerifiedBlock};
 use consensus_types::block::{BlockRef, TransactionIndex};
@@ -65,20 +68,7 @@ impl ConsensusCommitAPI for consensus_core::CommittedSubDag {
     }
 
     fn transactions(&self) -> Vec<(BlockRef, Vec<ParsedTransaction>)> {
-        let no_transaction = vec![];
-        self.blocks
-            .iter()
-            .map(|block| {
-                let rejected_transactions = self
-                    .rejected_transactions_by_block
-                    .get(&block.reference())
-                    .unwrap_or(&no_transaction);
-                (
-                    block.reference(),
-                    parse_block_transactions(block, rejected_transactions),
-                )
-            })
-            .collect()
+        parse_commit_transactions(&self.blocks, &self.rejected_transactions_by_block).0
     }
 
     fn rejected_transactions_digest(&self) -> Digest {
@@ -106,31 +96,195 @@ impl ConsensusCommitAPI for consensus_core::CommittedSubDag {
     }
 }
 
-pub(crate) fn parse_block_transactions(
-    block: &VerifiedBlock,
-    rejected_transactions: &[TransactionIndex],
-) -> Vec<ParsedTransaction> {
-    let round = block.round();
-    let authority = block.author().value() as AuthorityIndex;
+const TRACKING_ID_LEN: usize = 8;
 
-    let rejected_transaction_indices = BTreeSet::from_iter(rejected_transactions.iter().cloned());
-    block
-        .transactions()
-        .iter().enumerate()
-        .map(|(index, tx)| {
-            let transaction = match bcs::from_bytes::<ConsensusTransaction>(tx.data()) {
+/// Parses all transactions of a commit, returning them with the number of BCS decodes performed.
+/// Copies of a transaction whose serialized bytes after the leading `tracking_id` are identical,
+/// the common case for one transaction submitted through several validators, are decoded once
+/// per commit and cloned from the first copy. Copies whose claims or signatures differ have
+/// different bytes and are decoded separately. The digest is computed before the first clone so
+/// that every copy carries it.
+fn parse_commit_transactions(
+    blocks: &[VerifiedBlock],
+    rejected_transactions_by_block: &BTreeMap<BlockRef, Vec<TransactionIndex>>,
+) -> (Vec<(BlockRef, Vec<ParsedTransaction>)>, usize) {
+    let num_transactions = blocks.iter().map(|b| b.transactions().len()).sum();
+    let mut first_copy: HashMap<&[u8], (usize, usize)> = HashMap::with_capacity(num_transactions);
+    let mut decodes = 0;
+    let mut output: Vec<(BlockRef, Vec<ParsedTransaction>)> = Vec::with_capacity(blocks.len());
+    for (block_index, block) in blocks.iter().enumerate() {
+        let round = block.round();
+        let authority = block.author().value() as AuthorityIndex;
+        let rejected_transaction_indices: BTreeSet<TransactionIndex> =
+            rejected_transactions_by_block
+                .get(&block.reference())
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+        let mut decode = |data: &[u8]| {
+            decodes += 1;
+            match bcs::from_bytes::<ConsensusTransaction>(data) {
                 Ok(transaction) => transaction,
                 Err(err) => {
-                    panic!("Failed to deserialize sequenced consensus transaction(this should not happen) {err} from {authority} at {round}");
+                    panic!(
+                        "Failed to deserialize sequenced consensus transaction(this should not happen) {err} from {authority} at {round}"
+                    );
+                }
+            }
+        };
+        let mut parsed: Vec<ParsedTransaction> = Vec::with_capacity(block.transactions().len());
+        for (index, tx) in block.transactions().iter().enumerate() {
+            let data = tx.data();
+            let transaction = match data.split_first_chunk::<TRACKING_ID_LEN>() {
+                Some((tracking_id, payload)) => match first_copy.entry(payload) {
+                    Entry::Occupied(entry) => {
+                        let (source_block, source_index) = *entry.get();
+                        let source = if source_block == block_index {
+                            &parsed[source_index]
+                        } else {
+                            &output[source_block].1[source_index]
+                        };
+                        if let Some(tx) = source.transaction.kind.as_user_transaction() {
+                            tx.digest();
+                        }
+                        let mut transaction = source.transaction.clone();
+                        transaction.tracking_id = *tracking_id;
+                        transaction
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert((block_index, index));
+                        decode(data)
+                    }
                 },
+                None => decode(data),
             };
             // System transactions are always accepted; only user transactions can be rejected.
-            let rejected = transaction.is_user_transaction() && rejected_transaction_indices.contains(&(index as TransactionIndex));
-            ParsedTransaction {
+            let rejected = transaction.is_user_transaction()
+                && rejected_transaction_indices.contains(&(index as TransactionIndex));
+            parsed.push(ParsedTransaction {
                 transaction,
                 rejected,
-                serialized_len: tx.data().len(),
+                serialized_len: data.len(),
+            });
+        }
+        output.push((block.reference(), parsed));
+    }
+    (output, decodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use consensus_core::{CommitDigest, CommittedSubDag, TestBlock, Transaction};
+    use fastcrypto::traits::KeyPair as _;
+    use sui_types::{
+        base_types::{AuthorityName, SuiAddress, random_object_ref},
+        crypto::{AccountKeyPair, AuthorityKeyPair, get_key_pair},
+        messages_consensus::ConsensusTransaction,
+        transaction::{PlainTransactionWithClaims, TransactionData, VerifiedTransaction},
+        utils::to_sender_signed_transaction,
+    };
+
+    use super::*;
+
+    fn user_transaction(amount: u64) -> PlainTransactionWithClaims {
+        let (sender, keypair): (SuiAddress, AccountKeyPair) = get_key_pair();
+        let data = TransactionData::new_transfer_sui(
+            SuiAddress::ZERO,
+            sender,
+            Some(amount),
+            random_object_ref(),
+            1_000_000,
+            1_000,
+        );
+        let tx = VerifiedTransaction::new_unchecked(to_sender_signed_transaction(data, &keypair));
+        PlainTransactionWithClaims::no_aliases(tx.into_inner())
+    }
+
+    fn authority_name() -> AuthorityName {
+        let (_, keypair): (_, AuthorityKeyPair) = get_key_pair();
+        keypair.public().into()
+    }
+
+    #[test]
+    fn test_tracking_id_is_bcs_prefix() {
+        let tx = ConsensusTransaction::new_user_transaction_v2_message(
+            &authority_name(),
+            user_transaction(1),
+        );
+        let bytes = bcs::to_bytes(&tx).unwrap();
+        assert_eq!(&bytes[..TRACKING_ID_LEN], &tx.tracking_id);
+    }
+
+    #[test]
+    fn test_parse_shares_decoding_across_copies() {
+        let name_a = authority_name();
+        let name_b = authority_name();
+        let shared = user_transaction(1);
+        let first = ConsensusTransaction::new_user_transaction_v2_message(&name_a, shared.clone());
+        let first_copy = ConsensusTransaction::new_user_transaction_v2_message(&name_b, shared);
+        assert_ne!(first.tracking_id, first_copy.tracking_id);
+        let second =
+            ConsensusTransaction::new_user_transaction_v2_message(&name_a, user_transaction(2));
+        let end_of_publish = ConsensusTransaction::new_end_of_publish(name_a);
+        let block_txs = |txs: &[&ConsensusTransaction]| {
+            txs.iter()
+                .map(|tx| Transaction::new(bcs::to_bytes(tx).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let blocks = vec![
+            VerifiedBlock::new_for_test(
+                TestBlock::new(10, 0)
+                    .set_transactions(block_txs(&[&first, &second, &first_copy]))
+                    .build(),
+            ),
+            VerifiedBlock::new_for_test(
+                TestBlock::new(10, 1)
+                    .set_transactions(block_txs(&[&first_copy, &end_of_publish, &first]))
+                    .build(),
+            ),
+        ];
+        let expected: Vec<Vec<&ConsensusTransaction>> = vec![
+            vec![&first, &second, &first_copy],
+            vec![&first_copy, &end_of_publish, &first],
+        ];
+        let leader = blocks[0].reference();
+        let second_block = blocks[1].reference();
+        let mut commit =
+            CommittedSubDag::new(leader, blocks, 0, CommitRef::new(1, CommitDigest::MIN));
+        commit
+            .rejected_transactions_by_block
+            .insert(second_block, vec![2]);
+
+        let (parsed, decodes) =
+            parse_commit_transactions(&commit.blocks, &commit.rejected_transactions_by_block);
+        assert_eq!(decodes, 3);
+        assert_eq!(parsed.len(), expected.len());
+        for (block_index, ((_, parsed_block), expected_block)) in
+            parsed.iter().zip_eq(expected).enumerate()
+        {
+            assert_eq!(parsed_block.len(), expected_block.len());
+            for (tx_index, (parsed, expected)) in
+                parsed_block.iter().zip_eq(expected_block).enumerate()
+            {
+                let expected_bytes = bcs::to_bytes(expected).unwrap();
+                assert_eq!(bcs::to_bytes(&parsed.transaction).unwrap(), expected_bytes);
+                assert_eq!(parsed.transaction.tracking_id, expected.tracking_id);
+                assert_eq!(parsed.transaction.key(), expected.key());
+                assert_eq!(parsed.serialized_len, expected_bytes.len());
+                assert_eq!(parsed.rejected, block_index == 1 && tx_index == 2);
+                if let Some(tx) = expected.kind.as_user_transaction() {
+                    assert_eq!(
+                        parsed
+                            .transaction
+                            .kind
+                            .as_user_transaction()
+                            .unwrap()
+                            .digest(),
+                        tx.digest()
+                    );
+                }
             }
-        })
-        .collect()
+        }
+    }
 }
