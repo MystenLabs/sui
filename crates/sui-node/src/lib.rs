@@ -94,7 +94,6 @@ use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
 use sui_core::authority::submitted_transaction_cache::SubmittedTransactionCacheMetrics;
 use sui_core::authority_aggregator::AuthorityAggregator;
-use sui_core::authority_client::tls_options;
 use sui_core::authority_server::{UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
 use sui_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetrics;
 use sui_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
@@ -504,6 +503,8 @@ impl SuiNode {
             prober_config.validate()?;
         }
         config.consensus_transaction_pool.validate()?;
+        // Reads the seed, so a bad one panics here and not when the node joins the committee.
+        let _ = config.pq_network_key();
 
         let mut config = config.clone();
         if config.supported_protocol_versions.is_none() {
@@ -1055,7 +1056,7 @@ impl SuiNode {
                     epoch_store.epoch(),
                     epoch_store.epoch_start_state().get_consensus_committee(),
                     components.consensus_manager.clone(),
-                    tls_options(epoch_store.protocol_config()),
+                    tls_options(&config, epoch_store.protocol_config()),
                 );
             }
             Some(handle)
@@ -1571,7 +1572,7 @@ impl SuiNode {
                 epoch_store.epoch(),
                 epoch_store.epoch_start_state().get_consensus_committee(),
                 consensus_manager.clone(),
-                tls_options(epoch_store.protocol_config()),
+                tls_options(&self.config, epoch_store.protocol_config()),
             );
         }
     }
@@ -1820,7 +1821,7 @@ impl SuiNode {
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
     ) -> Result<(ValidatorGrpcServer, Option<AdmissionQueueContext>)> {
         // Not re-read every epoch: the server is kept while the node stays a validator.
-        let tls = tls_options(epoch_store.protocol_config());
+        let tls = tls_options(config, epoch_store.protocol_config());
         let overload_config = &config.authority_overload_config;
         let admission_queue =
             if transaction_pool_context.is_none() && overload_config.admission_queue_enabled {
@@ -2925,6 +2926,15 @@ impl ValidatorGrpcServer {
                 ),
             }
         }
+    }
+}
+
+fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
+    sui_tls::TlsOptions {
+        auth_private_key: config.pq_network_key().map(|pq_key| match pq_key {
+            consensus_config::PqNetworkKey::MlDsa44(seed) => sui_tls::AuthPrivateKey::MlDsa44(seed),
+        }),
+        ..sui_core::authority_client::tls_options(protocol_config)
     }
 }
 

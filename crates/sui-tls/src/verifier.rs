@@ -23,6 +23,28 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     mapping: &[(rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS)],
 };
 
+/// The above plus ML-DSA-44, which webpki has for aws-lc-rs only.
+static AUTH_KEY_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ED25519, webpki::aws_lc_rs::ML_DSA_44],
+    mapping: &[
+        (rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS),
+        (
+            rustls::SignatureScheme::ML_DSA_44,
+            &[webpki::aws_lc_rs::ML_DSA_44],
+        ),
+    ],
+};
+
+/// What a verifier lists in the handshake and takes from a peer. A peer only shows the cert of
+/// its separate key if the scheme of that key is listed.
+fn algorithms(auth_keys: bool) -> &'static WebPkiSupportedAlgorithms {
+    if auth_keys {
+        &AUTH_KEY_ALGORITHMS
+    } else {
+        &SUPPORTED_ALGORITHMS
+    }
+}
+
 /// The Allower trait provides an interface for callers to inject decsions whether
 /// to allow a cert to be verified or not.  This does not prform actual cert validation
 /// it only acts as a gatekeeper to decide if we should even try.  For example, we may want
@@ -93,7 +115,8 @@ impl<A> ClientCertVerifier<A> {
         }
     }
 
-    /// With `on`, takes the cert of a separate key from a client.
+    /// With `on`, takes the cert of a separate key from a client and lists ML-DSA-44 next to
+    /// Ed25519 for it.
     pub(crate) fn auth_keys(mut self, on: bool) -> Self {
         self.auth_keys = on;
         self
@@ -133,7 +156,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         &[]
     }
 
-    // Verifies this is a valid ed25519 self-signed certificate
+    // Verifies this is a valid ed25519 self-signed certificate, or an ML-DSA-44 one with `auth_keys`
     // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
     //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
     // 2. we call webpki's certificate verification
@@ -163,6 +186,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
             webpki::KeyUsage::client_auth(),
             &self.name,
             now,
+            algorithms(self.auth_keys).all,
         )
         .map(|_| rustls::server::danger::ClientCertVerified::assertion())
     }
@@ -173,7 +197,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn verify_tls13_signature(
@@ -182,11 +206,11 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        algorithms(self.auth_keys).supported_schemes()
     }
 }
 
@@ -211,8 +235,9 @@ impl ServerCertVerifier {
         }
     }
 
-    /// With `on`, takes the cert of a separate key from the server. `recorded` is the key
-    /// recorded for the server next to its Ed25519 one, if any.
+    /// With `on`, takes the cert of a separate key from the server and lists ML-DSA-44 next to
+    /// Ed25519 for it. `recorded` is the key recorded for the server next to its Ed25519 one,
+    /// if any.
     pub(crate) fn auth_keys(mut self, on: bool, recorded: Option<AuthPublicKey>) -> Self {
         self.auth_keys = on;
         self.auth_public_key = recorded;
@@ -270,6 +295,7 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
             webpki::KeyUsage::server_auth(),
             &self.name,
             now,
+            algorithms(self.auth_keys).all,
         )
         .map(|_| rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -280,7 +306,7 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn verify_tls13_signature(
@@ -289,15 +315,15 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        algorithms(self.auth_keys).supported_schemes()
     }
 }
 
-// Verifies this is a valid ed25519 self-signed certificate
+// Verifies this is a valid self-signed certificate signed with one of `supported_sig_algs`
 // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
 //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
 // 2. we call webpki's certificate verification
@@ -307,6 +333,7 @@ fn verify_self_signed_cert(
     usage: webpki::KeyUsage,
     name: &str,
     now: UnixTime,
+    supported_sig_algs: &[&dyn SignatureVerificationAlgorithm],
 ) -> Result<(), rustls::Error> {
     // Check we're receiving correctly signed data with the expected key
     // Step 1: prepare arguments
@@ -315,7 +342,7 @@ fn verify_self_signed_cert(
     // Step 2: call verification from webpki
     let verified_cert = cert
         .verify_for_usage(
-            SUPPORTED_SIG_ALGS,
+            supported_sig_algs,
             &trustroots,
             chain,
             now,

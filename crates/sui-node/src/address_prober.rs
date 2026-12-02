@@ -505,7 +505,7 @@ struct AddressProberEventLoop {
     // Node-lifetime inputs.
     network: Network,
     discovery: DiscoverySender,
-    /// This node's consensus network keypair, used as the client cert for consensus probes.
+    /// This node's consensus network keypair, the client identity of consensus probes.
     own_consensus_keypair: ConsensusNetworkKeyPair,
     own_peer_id: PeerId,
     own_consensus_key: ConsensusNetworkPublicKey,
