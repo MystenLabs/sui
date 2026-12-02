@@ -983,6 +983,7 @@ where
                     .inc();
                 let total_requested = missing_blocks.len();
                 let process_context = context.clone();
+                let round_tracker_for_fetch = round_tracker.clone();
 
                 // Responses are processed as they arrive, so blocks from a fast peer do not wait
                 // for slower peers in the same run.
@@ -1012,6 +1013,7 @@ where
                             missing_blocks,
                             dag_state,
                             peers_pool,
+                            round_tracker_for_fetch,
                             results_tx,
                         )
                         .await;
@@ -1208,6 +1210,28 @@ where
         vec![(blocks_guard, serialized_blocks, peer)]
     }
 
+    /// Removes and returns the peer known to have accepted the most of `block_refs`. A random peer
+    /// may not have received a recent block yet, while the authors of blocks referencing it have.
+    /// Ties keep the existing (shuffled) order.
+    fn take_best_peer(
+        peers: &mut Vec<PeerId>,
+        block_refs: &BTreeSet<BlockRef>,
+        round_tracker: &RwLock<RoundTracker>,
+    ) -> Option<PeerId> {
+        let round_tracker = round_tracker.read();
+        let (index, _) = peers.iter().enumerate().max_by_key(|(i, peer)| {
+            let score = match peer {
+                PeerId::Validator(index) => block_refs
+                    .iter()
+                    .filter(|block_ref| round_tracker.has_accepted(*index, block_ref))
+                    .count(),
+                _ => 0,
+            };
+            (score, std::cmp::Reverse(*i))
+        })?;
+        Some(peers.remove(index))
+    }
+
     /// Fetches the `missing_blocks` from peers. Requests the same number of authorities with missing blocks from each peer.
     /// Each response from peer can contain the requested blocks, and additional blocks from the last accepted round for
     /// authorities with missing blocks.
@@ -1220,6 +1244,7 @@ where
         missing_blocks: BTreeSet<BlockRef>,
         dag_state: Arc<RwLock<DagState>>,
         peers_pool: Arc<PeersPool>,
+        round_tracker: Arc<RwLock<RoundTracker>>,
         results_tx: tokio::sync::mpsc::UnboundedSender<(BlocksGuard, Vec<Bytes>, PeerId)>,
     ) {
         // Preliminary truncation of missing blocks to fetch. Since each peer can have different
@@ -1281,7 +1306,6 @@ where
             peers.shuffle(&mut ThreadRng::default());
         }
 
-        let mut peers = peers.into_iter();
         let mut request_futures = FuturesUnordered::new();
 
         // Shuffle the authorities for each request.
@@ -1295,11 +1319,6 @@ where
 
         // Send the fetch requests
         for batch in authorities.chunks(num_authorities_per_peer) {
-            let Some(peer) = peers.next() else {
-                debug_fatal!("No more peers left to fetch blocks!");
-                break;
-            };
-            let peer_name = peer.hostname(&context);
             // Fetch from the lowest round missing blocks to ensure progress.
             // This may reduce efficiency and increase the chance of duplicated data transfer in edge cases.
             let block_refs = batch
@@ -1310,6 +1329,11 @@ where
                 .into_iter()
                 .take(context.parameters.max_blocks_per_fetch)
                 .collect::<BTreeSet<_>>();
+            let Some(peer) = Self::take_best_peer(&mut peers, &block_refs, &round_tracker) else {
+                debug_fatal!("No more peers left to fetch blocks!");
+                break;
+            };
+            let peer_name = peer.hostname(&context);
 
             // lock the blocks to be fetched. If no lock can be acquired for any of the blocks then don't bother
             if let Some(blocks_guard) = inflight_blocks.lock_blocks(block_refs, peer.clone()) {
@@ -1353,7 +1377,7 @@ where
                             let peer_name = peer.labelname(&context);
                             context.metrics.node_metrics.synchronizer_fetch_failures.with_label_values(&[peer_name.as_str(), "periodic"]).inc();
                             // try again if there is any peer left
-                            if let Some(next_peer) = peers.next() {
+                            if let Some(next_peer) = Self::take_best_peer(&mut peers, &blocks_guard.block_refs, &round_tracker) {
                                 // do best effort to lock guards. If we can't lock then don't bother at this run.
                                 if let Some(blocks_guard) = inflight_blocks.swap_locks(blocks_guard, next_peer.clone()) {
                                     info!(
@@ -1412,7 +1436,7 @@ mod tests {
     use crate::commit::{CommitVote, TrustedCommit};
     use crate::{
         CommitDigest, CommitIndex,
-        block::{TestBlock, VerifiedBlock},
+        block::{ExtendedBlock, TestBlock, VerifiedBlock},
         block_verifier::NoopBlockVerifier,
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
@@ -1922,6 +1946,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn take_best_peer_prefers_peers_that_accepted_the_blocks() {
+        type TestSynchronizer = Synchronizer<
+            NoopBlockVerifier,
+            MockCoreThreadDispatcher,
+            MockNetworkClient,
+            MockNetworkClient,
+        >;
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let round_tracker = RwLock::new(RoundTracker::new(context.clone(), vec![]));
+
+        // Authority 2 proposed a block at round 6 referencing authority 3's round 5 block.
+        let missing = VerifiedBlock::new_for_test(TestBlock::new(5, 3).build());
+        let referencing = VerifiedBlock::new_for_test(
+            TestBlock::new(6, 2)
+                .set_ancestors(vec![missing.reference()])
+                .build(),
+        );
+        round_tracker
+            .write()
+            .update_from_verified_block(&ExtendedBlock {
+                block: referencing,
+                excluded_ancestors: vec![],
+            });
+
+        let block_refs = BTreeSet::from([missing.reference()]);
+        let mut peers = (1..=3)
+            .map(|i| PeerId::Validator(AuthorityIndex::new_for_test(i)))
+            .collect::<Vec<_>>();
+
+        let best = TestSynchronizer::take_best_peer(&mut peers, &block_refs, &round_tracker);
+        assert_eq!(
+            best,
+            Some(PeerId::Validator(AuthorityIndex::new_for_test(2)))
+        );
+        // Without information, the existing order is kept.
+        let next = TestSynchronizer::take_best_peer(&mut peers, &block_refs, &round_tracker);
+        assert_eq!(
+            next,
+            Some(PeerId::Validator(AuthorityIndex::new_for_test(1)))
+        );
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn fetch_blocks_from_peers_returns_when_no_requests_are_pending() {
         type TestSynchronizer = Synchronizer<
@@ -1944,6 +2012,7 @@ mod tests {
         ));
         let peers_pool = Arc::new(PeersPool::new(context.clone()));
         let inflight_blocks = InflightBlocksMap::new();
+        let round_tracker = Arc::new(RwLock::new(RoundTracker::new(context.clone(), vec![])));
 
         // One missing block per authority 1, 2 & 3, so each peer gets assigned one of them.
         let blocks = (1..=3)
@@ -1976,6 +2045,7 @@ mod tests {
             missing_blocks.clone(),
             dag_state.clone(),
             peers_pool.clone(),
+            round_tracker.clone(),
             results_tx,
         )
         .await;
@@ -2011,6 +2081,7 @@ mod tests {
             missing_blocks,
             dag_state,
             peers_pool,
+            round_tracker,
             results_tx,
         )
         .await;

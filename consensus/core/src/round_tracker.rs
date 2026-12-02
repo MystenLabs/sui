@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use consensus_config::{AuthorityIndex, Committee};
-use consensus_types::block::Round;
+use consensus_types::block::{BlockRef, Round};
 use itertools::Itertools;
 use mysten_common::ZipDebugEqIteratorExt;
 use tracing::{debug, trace};
@@ -116,6 +116,13 @@ impl RoundTracker {
     ) {
         self.probed_accepted_rounds = accepted_rounds;
         self.probed_received_rounds = received_rounds;
+    }
+
+    /// Returns true if `peer` is known to have accepted `block_ref`'s round from its author,
+    /// based on received blocks or round probes.
+    pub(crate) fn has_accepted(&self, peer: AuthorityIndex, block_ref: &BlockRef) -> bool {
+        self.block_accepted_rounds[peer][block_ref.author] >= block_ref.round
+            || self.probed_accepted_rounds[peer][block_ref.author] >= block_ref.round
     }
 
     /// Returns the highest received round per authority tracked locally.
