@@ -183,10 +183,9 @@ impl ValidatorNetworkClient for TonicValidatorClient {
             })
             .take_while(|item| futures::future::ready(item.is_some()))
             .map(|item| item.expect("terminated by take_while"));
-        let rate_limited_stream =
-            tokio_stream::StreamExt::throttle(stream, self.context.parameters.min_round_delay / 2)
-                .boxed();
-        Ok(rate_limited_stream)
+        // No throttling: blocks bunched by a delayed predecessor must not be held back further.
+        // The subscriber processes one block at a time, which bounds a flooding peer.
+        Ok(stream.boxed())
     }
 
     async fn fetch_blocks(
@@ -675,10 +674,7 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
                     .inc_by(prost::Message::encoded_len(&response) as u64);
                 Ok(response)
             });
-        let rate_limited_stream =
-            tokio_stream::StreamExt::throttle(stream, self.context.parameters.min_round_delay / 2)
-                .boxed();
-        Ok(Response::new(rate_limited_stream))
+        Ok(Response::new(stream.boxed()))
     }
 
     type FetchBlocksStream = Iter<std::vec::IntoIter<Result<FetchBlocksResponse, tonic::Status>>>;
