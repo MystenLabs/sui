@@ -15,7 +15,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
 use crate::{
-    block::VerifiedBlock,
+    block::{BlockAPI as _, VerifiedBlock},
     commit::CertifiedCommits,
     context::Context,
     core::Core,
@@ -26,6 +26,9 @@ use crate::{
 };
 
 const CORE_THREAD_COMMANDS_CHANNEL_SIZE: usize = 2000;
+
+/// Maximum number of queued AddBlocks commands processed together.
+const MAX_ADD_BLOCKS_COMMANDS_PER_BATCH: usize = 100;
 
 enum CoreThreadCommand {
     /// Add blocks to be processed and accepted
@@ -106,6 +109,88 @@ impl CoreThread {
         result
     }
 
+    /// Adds the blocks of several AddBlocks commands to Core in one call. Each sender receives the
+    /// missing ancestors of its own blocks, so callers fetch them only from peers that have them.
+    fn add_blocks_batch(
+        &mut self,
+        mut batch: Vec<(Vec<VerifiedBlock>, oneshot::Sender<BTreeSet<BlockRef>>)>,
+    ) -> ConsensusResult<()> {
+        if batch.len() == 1 {
+            let (blocks, sender) = batch.pop().unwrap();
+            let missing_block_refs = self.core.add_blocks(blocks)?;
+            sender.send(missing_block_refs).ok();
+            return Ok(());
+        }
+        let all_blocks = batch
+            .iter()
+            .flat_map(|(blocks, _)| blocks.iter().cloned())
+            .collect();
+        let missing_block_refs = self.core.add_blocks(all_blocks)?;
+        for (blocks, sender) in batch {
+            let own_missing = blocks
+                .iter()
+                .flat_map(|block| block.ancestors().iter())
+                .filter(|ancestor| missing_block_refs.contains(ancestor))
+                .copied()
+                .collect();
+            sender.send(own_missing).ok();
+        }
+        Ok(())
+    }
+
+    /// Processes one command. Returns a command that was dequeued while batching and must be
+    /// processed next.
+    fn process_command(
+        &mut self,
+        command: CoreThreadCommand,
+    ) -> ConsensusResult<Option<CoreThreadCommand>> {
+        self.context.metrics.node_metrics.core_lock_dequeued.inc();
+        let mut next_command = None;
+        match command {
+            CoreThreadCommand::AddBlocks(blocks, sender) => {
+                let _scope = monitored_scope("CoreThread::loop::add_blocks");
+                // Merge queued AddBlocks commands, so commit and proposal are attempted
+                // once per batch instead of once per block. A command of another kind
+                // ends the batch and is processed next, preserving order.
+                let mut batch = vec![(blocks, sender)];
+                while batch.len() < MAX_ADD_BLOCKS_COMMANDS_PER_BATCH {
+                    match self.receiver.try_recv() {
+                        Ok(CoreThreadCommand::AddBlocks(blocks, sender)) => {
+                            self.context.metrics.node_metrics.core_lock_dequeued.inc();
+                            batch.push((blocks, sender));
+                        }
+                        Ok(command) => {
+                            next_command = Some(command);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                self.add_blocks_batch(batch)?;
+            }
+            CoreThreadCommand::CheckBlockRefs(block_refs, sender) => {
+                let _scope = monitored_scope("CoreThread::loop::check_block_refs");
+                let missing_block_refs = self.core.check_block_refs(block_refs)?;
+                sender.send(missing_block_refs).ok();
+            }
+            CoreThreadCommand::AddCertifiedCommits(commits, sender) => {
+                let _scope = monitored_scope("CoreThread::loop::add_certified_commits");
+                let missing_block_refs = self.core.add_certified_commits(commits)?;
+                sender.send(missing_block_refs).ok();
+            }
+            CoreThreadCommand::NewBlock(round, sender, force) => {
+                let _scope = monitored_scope("CoreThread::loop::new_block");
+                self.core.new_block(round, force)?;
+                sender.send(()).ok();
+            }
+            CoreThreadCommand::GetMissing(sender) => {
+                let _scope = monitored_scope("CoreThread::loop::get_missing");
+                sender.send(self.core.get_missing_blocks()).ok();
+            }
+        }
+        Ok(next_command)
+    }
+
     async fn run_inner(&mut self) -> ConsensusResult<()> {
         tracing::debug!("Started core thread");
 
@@ -115,32 +200,9 @@ impl CoreThread {
                     let Some(command) = command else {
                         break;
                     };
-                    self.context.metrics.node_metrics.core_lock_dequeued.inc();
-                    match command {
-                        CoreThreadCommand::AddBlocks(blocks, sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::add_blocks");
-                            let missing_block_refs = self.core.add_blocks(blocks)?;
-                            sender.send(missing_block_refs).ok();
-                        }
-                        CoreThreadCommand::CheckBlockRefs(block_refs, sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::check_block_refs");
-                            let missing_block_refs = self.core.check_block_refs(block_refs)?;
-                            sender.send(missing_block_refs).ok();
-                        }
-                        CoreThreadCommand::AddCertifiedCommits(commits, sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::add_certified_commits");
-                            let missing_block_refs = self.core.add_certified_commits(commits)?;
-                            sender.send(missing_block_refs).ok();
-                        }
-                        CoreThreadCommand::NewBlock(round, sender, force) => {
-                            let _scope = monitored_scope("CoreThread::loop::new_block");
-                            self.core.new_block(round, force)?;
-                            sender.send(()).ok();
-                        }
-                        CoreThreadCommand::GetMissing(sender) => {
-                            let _scope = monitored_scope("CoreThread::loop::get_missing");
-                            sender.send(self.core.get_missing_blocks()).ok();
-                        }
+                    let mut next_command = Some(command);
+                    while let Some(command) = next_command.take() {
+                        next_command = self.process_command(command)?;
                     }
                 }
                 _ = self.rx_last_known_proposed_round.changed() => {
@@ -469,6 +531,90 @@ mod test {
         // Try to send some commands
         assert!(dispatcher_1.add_blocks(vec![]).await.is_err());
         assert!(dispatcher_2.add_blocks(vec![]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_batched_add_blocks_return_own_missing_ancestors() {
+        telemetry_subscribers::init_for_testing();
+        let (context, mut key_pairs) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
+        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
+        let (_transaction_client, tx_receiver, priority_tx_receiver) =
+            TransactionClient::new(context.clone());
+        let transaction_pool = Arc::new(TransactionConsumerPool::new(TransactionConsumer::new(
+            tx_receiver,
+            priority_tx_receiver,
+            context.clone(),
+        )));
+        let transaction_vote_tracker = TransactionVoteTracker::new(
+            context.clone(),
+            Arc::new(NoopBlockVerifier {}),
+            dag_state.clone(),
+        );
+        let (signals, signal_receivers) = CoreSignals::new(context.clone());
+        let _block_receiver = signal_receivers.block_broadcast_receiver();
+        let (commit_consumer, _commit_receiver) = CommitConsumerArgs::new(0, 0);
+        let commit_observer = CommitObserver::new(
+            context.clone(),
+            commit_consumer,
+            dag_state.clone(),
+            transaction_vote_tracker.clone(),
+        )
+        .await;
+        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+            context.clone(),
+            dag_state.clone(),
+        ));
+        let round_tracker = Arc::new(RwLock::new(RoundTracker::new(context.clone(), vec![])));
+        let core = Core::new_validator(
+            context.clone(),
+            leader_schedule,
+            transaction_pool,
+            transaction_vote_tracker,
+            block_manager,
+            commit_observer,
+            signals,
+            key_pairs.remove(context.own_index.value()).1,
+            dag_state.clone(),
+            false,
+            round_tracker,
+        );
+        let (core_dispatcher, handle) =
+            ChannelCoreThreadDispatcher::start(context.clone(), &dag_state, core);
+
+        let genesis = genesis_blocks(&context)
+            .iter()
+            .map(|b| b.reference())
+            .collect::<Vec<_>>();
+        // Round 1 blocks of authorities 1 and 2. Neither is sent to Core.
+        let missing_1 = VerifiedBlock::new_for_test(
+            TestBlock::new(1, 1).set_ancestors(genesis.clone()).build(),
+        );
+        let missing_2 = VerifiedBlock::new_for_test(
+            TestBlock::new(1, 2).set_ancestors(genesis.clone()).build(),
+        );
+        let block_a = VerifiedBlock::new_for_test(
+            TestBlock::new(2, 1)
+                .set_ancestors(vec![missing_1.reference()])
+                .build(),
+        );
+        let block_b = VerifiedBlock::new_for_test(
+            TestBlock::new(2, 2)
+                .set_ancestors(vec![missing_2.reference()])
+                .build(),
+        );
+
+        // Both commands are queued before the core thread runs, so they are processed together.
+        let (missing_a, missing_b) = tokio::join!(
+            core_dispatcher.add_blocks(vec![block_a]),
+            core_dispatcher.add_blocks(vec![block_b]),
+        );
+        assert_eq!(missing_a.unwrap(), BTreeSet::from([missing_1.reference()]));
+        assert_eq!(missing_b.unwrap(), BTreeSet::from([missing_2.reference()]));
+
+        handle.stop().await;
     }
 
     #[tokio::test]
