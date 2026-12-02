@@ -27,6 +27,11 @@ pub struct Parameters {
     #[serde(default = "Parameters::default_leader_timeout")]
     pub leader_timeout: Duration,
 
+    /// When enabled, the leader timeout adapts to recently observed waits for the leader, between
+    /// half of `leader_timeout` and `leader_timeout`.
+    #[serde(default = "Parameters::default_adaptive_leader_timeout")]
+    pub adaptive_leader_timeout: bool,
+
     /// Minimum delay between rounds, to avoid generating too many rounds when latency is low.
     /// This is especially necessary for tests running locally.
     /// If setting a non-default value, it should be set low enough to avoid reducing
@@ -126,6 +131,10 @@ pub struct Parameters {
 impl Parameters {
     pub(crate) fn default_leader_timeout() -> Duration {
         Duration::from_millis(200)
+    }
+
+    pub(crate) fn default_adaptive_leader_timeout() -> bool {
+        true
     }
 
     pub(crate) fn default_min_round_delay() -> Duration {
@@ -229,6 +238,7 @@ impl Default for Parameters {
         Self {
             db_path: PathBuf::default(),
             leader_timeout: Parameters::default_leader_timeout(),
+            adaptive_leader_timeout: Parameters::default_adaptive_leader_timeout(),
             min_round_delay: Parameters::default_min_round_delay(),
             max_forward_time_drift: Parameters::default_max_forward_time_drift(),
             max_blocks_per_sync: Parameters::default_max_blocks_per_sync(),

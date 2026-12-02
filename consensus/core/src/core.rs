@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
     vec,
 };
 
@@ -17,7 +18,10 @@ use mysten_metrics::monitored_mpsc::UnboundedReceiver;
 use mysten_metrics::monitored_scope;
 use parking_lot::RwLock;
 use sui_macros::fail_point;
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    sync::{broadcast, watch},
+    time::Instant,
+};
 use tracing::{debug, info, trace, warn};
 
 #[cfg(test)]
@@ -43,6 +47,7 @@ use crate::{
     leader_schedule::LeaderSchedule,
     leader_schedule_v3::LeaderScheduleV3,
     leader_scoring::ReputationScores,
+    leader_timeout::LeaderWaitEstimator,
     proposer::{ProposalLeaderWaiter, Proposer, ValidatorProposer},
     round_tracker::RoundTracker,
     transaction::TransactionPool,
@@ -85,6 +90,8 @@ pub(crate) struct Core {
     /// Block proposal engine for Validator nodes only.
     /// Validators have a proposer to create blocks, Observers have None (they only receive blocks).
     proposer: Option<Box<dyn Proposer>>,
+    /// Adapts the leader timeout to recent proposal waits, when enabled on a validator.
+    leader_wait_estimator: Option<LeaderWaitEstimator>,
 }
 
 impl Core {
@@ -185,6 +192,10 @@ impl Core {
             leader_waiter,
         )) as Box<dyn Proposer>);
 
+        let leader_wait_estimator = context
+            .parameters
+            .adaptive_leader_timeout
+            .then(|| LeaderWaitEstimator::new(context.parameters.leader_timeout));
         let mut core = Self {
             context,
             last_signaled_round,
@@ -198,6 +209,7 @@ impl Core {
             signals,
             dag_state,
             proposer,
+            leader_wait_estimator,
         };
 
         // Initialize propagation scores for the proposer before recovery.
@@ -264,6 +276,7 @@ impl Core {
             signals,
             dag_state,
             proposer: None,
+            leader_wait_estimator: None,
         }
         .recover_observer()
     }
@@ -598,6 +611,12 @@ impl Core {
         if let Some(proposer) = &mut self.proposer
             && let Some(extended_block) = proposer.try_new_block(force)
         {
+            if let Some(estimator) = &mut self.leader_wait_estimator {
+                let wait = Instant::now()
+                    .saturating_duration_since(self.dag_state.read().threshold_clock_quorum_ts());
+                estimator.observe(wait, force);
+                self.signals.set_leader_timeout(estimator.timeout());
+            }
             self.signals.new_block(extended_block.clone())?;
             self.signals
                 .new_accepted_block(extended_block.block.clone());
@@ -1116,6 +1135,7 @@ pub(crate) struct CoreSignals {
     tx_block_broadcast: broadcast::Sender<ExtendedBlock>,
     tx_accepted_block_broadcast: broadcast::Sender<VerifiedBlock>,
     new_round_sender: watch::Sender<Round>,
+    leader_timeout_sender: watch::Sender<Duration>,
     context: Arc<Context>,
 }
 
@@ -1132,11 +1152,14 @@ impl CoreSignals {
                 2 * context.parameters.dag_state_cached_rounds as usize * context.committee.size(),
             );
         let (new_round_sender, new_round_receiver) = watch::channel(0);
+        let (leader_timeout_sender, leader_timeout_receiver) =
+            watch::channel(context.parameters.leader_timeout);
 
         let me = Self {
             tx_block_broadcast,
             tx_accepted_block_broadcast,
             new_round_sender,
+            leader_timeout_sender,
             context,
         };
 
@@ -1144,6 +1167,7 @@ impl CoreSignals {
             rx_block_broadcast,
             rx_accepted_block_broadcast,
             new_round_receiver,
+            leader_timeout_receiver,
         };
 
         (me, receivers)
@@ -1186,6 +1210,20 @@ impl CoreSignals {
     pub(crate) fn new_round(&mut self, round_number: Round) {
         let _ = self.new_round_sender.send_replace(round_number);
     }
+
+    /// Sets the leader timeout used from the next round on.
+    pub(crate) fn set_leader_timeout(&self, timeout: Duration) {
+        self.leader_timeout_sender.send_if_modified(|current| {
+            let modified = *current != timeout;
+            *current = timeout;
+            modified
+        });
+        self.context
+            .metrics
+            .node_metrics
+            .leader_timeout_ms
+            .set(timeout.as_millis() as i64);
+    }
 }
 
 /// Receivers of signals from Core.
@@ -1194,6 +1232,7 @@ pub(crate) struct CoreSignalsReceivers {
     rx_block_broadcast: broadcast::Receiver<ExtendedBlock>,
     rx_accepted_block_broadcast: broadcast::Receiver<VerifiedBlock>,
     new_round_receiver: watch::Receiver<Round>,
+    leader_timeout_receiver: watch::Receiver<Duration>,
 }
 
 impl CoreSignalsReceivers {
@@ -1207,6 +1246,10 @@ impl CoreSignalsReceivers {
 
     pub(crate) fn new_round_receiver(&self) -> watch::Receiver<Round> {
         self.new_round_receiver.clone()
+    }
+
+    pub(crate) fn leader_timeout_receiver(&self) -> watch::Receiver<Duration> {
+        self.leader_timeout_receiver.clone()
     }
 }
 

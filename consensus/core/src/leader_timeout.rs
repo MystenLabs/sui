@@ -1,6 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use consensus_types::block::Round;
 use tokio::{
@@ -18,6 +18,49 @@ use crate::{
     task::join_and_propagate_panic,
 };
 
+/// Number of recent proposal waits used to compute the adaptive leader timeout.
+const LEADER_WAIT_WINDOW: usize = 100;
+/// Minimum number of samples before the leader timeout adapts.
+const LEADER_WAIT_MIN_SAMPLES: usize = 20;
+
+/// Computes the leader timeout from recent waits between a round's quorum and the proposal.
+/// The timeout is twice the 90th percentile of recent waits, bounded to
+/// [`leader_timeout` / 2, `leader_timeout`]. A late but alive leader usually arrives well within
+/// that bound, while a missing leader is given up on sooner than the fixed `leader_timeout`.
+pub(crate) struct LeaderWaitEstimator {
+    samples: VecDeque<Duration>,
+    max_timeout: Duration,
+}
+
+impl LeaderWaitEstimator {
+    pub(crate) fn new(max_timeout: Duration) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(LEADER_WAIT_WINDOW),
+            max_timeout,
+        }
+    }
+
+    /// Records the wait of a proposal. `forced` proposals were made because the timeout expired
+    /// and are recorded as a full `max_timeout` wait.
+    pub(crate) fn observe(&mut self, wait: Duration, forced: bool) {
+        if self.samples.len() == LEADER_WAIT_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples
+            .push_back(if forced { self.max_timeout } else { wait });
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        if self.samples.len() < LEADER_WAIT_MIN_SAMPLES {
+            return self.max_timeout;
+        }
+        let mut sorted = self.samples.iter().copied().collect::<Vec<_>>();
+        sorted.sort();
+        let p90 = sorted[(sorted.len() * 9 / 10).min(sorted.len() - 1)];
+        (p90 * 2).clamp(self.max_timeout / 2, self.max_timeout)
+    }
+}
+
 pub(crate) struct LeaderTimeoutTaskHandle {
     handle: JoinHandle<()>,
     stop: Sender<()>,
@@ -33,7 +76,7 @@ impl LeaderTimeoutTaskHandle {
 pub(crate) struct LeaderTimeoutTask<D: CoreThreadDispatcher> {
     dispatcher: Arc<D>,
     new_round_receiver: watch::Receiver<Round>,
-    leader_timeout: Duration,
+    leader_timeout_receiver: watch::Receiver<Duration>,
     min_round_delay: Duration,
     stop: Receiver<()>,
 }
@@ -49,7 +92,7 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
             dispatcher,
             stop,
             new_round_receiver: signals_receivers.new_round_receiver(),
-            leader_timeout: context.parameters.leader_timeout,
+            leader_timeout_receiver: signals_receivers.leader_timeout_receiver(),
             min_round_delay: context.parameters.min_round_delay,
         };
         let handle = tokio::spawn(async move { me.run().await });
@@ -67,7 +110,7 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
         let mut max_leader_round_timed_out = false;
         let timer_start = Instant::now();
         let min_leader_timeout = sleep_until(timer_start + self.min_round_delay);
-        let max_leader_timeout = sleep_until(timer_start + self.leader_timeout);
+        let max_leader_timeout = sleep_until(timer_start + *self.leader_timeout_receiver.borrow());
 
         tokio::pin!(min_leader_timeout);
         tokio::pin!(max_leader_timeout);
@@ -113,7 +156,7 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
                     .reset(now + self.min_round_delay);
                     max_leader_timeout
                     .as_mut()
-                    .reset(now + self.leader_timeout);
+                    .reset(now + *self.leader_timeout_receiver.borrow());
                 },
                 _ = &mut self.stop => {
                     debug!("Stop signal has been received, now shutting down");
@@ -121,6 +164,41 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod estimator_tests {
+    use std::time::Duration;
+
+    use super::LeaderWaitEstimator;
+
+    #[test]
+    fn leader_wait_estimator_bounds() {
+        let max = Duration::from_millis(200);
+        let mut estimator = LeaderWaitEstimator::new(max);
+
+        // Too few samples keeps the configured timeout.
+        estimator.observe(Duration::from_millis(10), false);
+        assert_eq!(estimator.timeout(), max);
+
+        // Fast leaders lower the timeout to its floor.
+        for _ in 0..100 {
+            estimator.observe(Duration::from_millis(10), false);
+        }
+        assert_eq!(estimator.timeout(), max / 2);
+
+        // Waits of 70ms give a timeout of twice the 90th percentile.
+        for _ in 0..100 {
+            estimator.observe(Duration::from_millis(70), false);
+        }
+        assert_eq!(estimator.timeout(), Duration::from_millis(140));
+
+        // Frequent forced proposals raise the timeout back to the configured value.
+        for _ in 0..20 {
+            estimator.observe(Duration::ZERO, true);
+        }
+        assert_eq!(estimator.timeout(), max);
     }
 }
 

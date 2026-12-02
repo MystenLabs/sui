@@ -194,6 +194,7 @@ pub(crate) struct NodeMetrics {
     pub(crate) commit_round_advancement_interval: Histogram,
     pub(crate) last_decided_leader_round: IntGauge,
     pub(crate) leader_timeout_total: IntCounterVec,
+    pub(crate) leader_timeout_ms: IntGauge,
     pub(crate) smart_selection_wait: IntCounter,
     pub(crate) ancestor_state_change_by_authority: IntCounterVec,
     pub(crate) ancestor_exclusion_suppressed_by_stake_threshold: IntGauge,
@@ -666,6 +667,11 @@ impl NodeMetrics {
                 "leader_timeout_total",
                 "Total number of leader timeouts, either when the min round time has passed, or max leader timeout",
                 &["timeout_type"],
+                registry,
+            ).unwrap(),
+            leader_timeout_ms: register_int_gauge_with_registry!(
+                "leader_timeout_ms",
+                "The current leader timeout, which adapts to recent proposal waits when enabled.",
                 registry,
             ).unwrap(),
             smart_selection_wait: register_int_counter_with_registry!(
