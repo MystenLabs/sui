@@ -50,6 +50,7 @@ use tracing::trace;
 
 use super::ExecutedTransactionMatches;
 use super::MatchedCheckpoint;
+use super::SubscriberSender;
 use super::SubscriptionCheckpoint;
 use super::SubscriptionKind;
 use super::SubscriptionLifecycleGuard;
@@ -253,7 +254,7 @@ fn compile_term(term: &BitmapTerm) -> CompiledTerm {
 
 struct Subscriber {
     spec: SubscriptionSpec,
-    sender: mpsc::Sender<SubscriptionUpdate>,
+    sender: SubscriberSender,
     guard: SubscriptionLifecycleGuard,
     /// Checkpoints processed since this subscriber last received any frame.
     checkpoints_since_frame: u32,
@@ -294,7 +295,7 @@ impl SubscriptionMatcher {
     pub(crate) fn insert(
         &mut self,
         spec: SubscriptionSpec,
-        sender: mpsc::Sender<SubscriptionUpdate>,
+        sender: SubscriberSender,
         guard: SubscriptionLifecycleGuard,
         needs_start_frame: bool,
     ) -> u64 {
@@ -607,7 +608,7 @@ pub(crate) struct ExecutedTxEntry {
 
 struct ExecutedSubscriber {
     spec: SubscriptionSpec,
-    sender: mpsc::Sender<SubscriptionUpdate>,
+    sender: SubscriberSender,
     guard: SubscriptionLifecycleGuard,
     checkpoints_since_frame: u32,
     needs_start_frame: bool,
@@ -643,7 +644,7 @@ impl ExecutedSubscriptionMatcher {
     pub(crate) fn insert(
         &mut self,
         spec: SubscriptionSpec,
-        sender: mpsc::Sender<SubscriptionUpdate>,
+        sender: SubscriberSender,
         guard: SubscriptionLifecycleGuard,
         needs_start_frame: bool,
         entry: Option<ExecutedTxEntry>,
@@ -1096,6 +1097,8 @@ mod tests {
     use crate::ledger_history::filter::transaction_filter_to_query;
     use crate::metrics::SubscriptionMetrics;
     use crate::subscription::SubscriberCounts;
+    use crate::subscription::SubscriptionReceiver;
+    use crate::subscription::subscriber_channel;
     use move_core_types::account_address::AccountAddress;
     use move_core_types::identifier::Identifier;
     use move_core_types::language_storage::StructTag;
@@ -1193,14 +1196,15 @@ mod tests {
         kind: SubscriptionKind,
         query: Option<BitmapQuery>,
         metrics: &SubscriptionMetrics,
-    ) -> mpsc::Receiver<SubscriptionUpdate> {
-        let (sender, receiver) = mpsc::channel(16);
+    ) -> SubscriptionReceiver {
+        let (sender, receiver) = subscriber_channel(16);
         let filtered = query.is_some();
         let counters = Arc::new(SubscriberCounts::new(1));
         let reservation = counters
             .try_reserve()
             .expect("test subscription requires subscriber capacity");
-        let guard = SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics, None);
+        let guard =
+            SubscriptionLifecycleGuard::new(kind, filtered, reservation, metrics, None, &sender);
         let spec = SubscriptionSpec { kind, query };
         let needs_start_frame = spec.needs_start_frame();
         matcher.insert(spec, sender, guard, needs_start_frame);
@@ -1235,7 +1239,7 @@ mod tests {
         Arc::new(builder.build_checkpoint()).into()
     }
 
-    fn recv_matches(receiver: &mut mpsc::Receiver<SubscriptionUpdate>) -> SubscriptionMatches {
+    fn recv_matches(receiver: &mut SubscriptionReceiver) -> SubscriptionMatches {
         match receiver.try_recv().expect("expected a delivered update") {
             SubscriptionUpdate::Matched(matched) => matched.matches,
             SubscriptionUpdate::ExecutedTransaction { .. } => {
@@ -1245,7 +1249,7 @@ mod tests {
         }
     }
 
-    fn recv_tick(receiver: &mut mpsc::Receiver<SubscriptionUpdate>) -> (u64, u64) {
+    fn recv_tick(receiver: &mut SubscriptionReceiver) -> (u64, u64) {
         match receiver.try_recv().expect("expected a delivered update") {
             SubscriptionUpdate::WatermarkTick { checkpoint, tx_hi } => (checkpoint, tx_hi),
             SubscriptionUpdate::Matched(_) => panic!("expected a tick, got a match"),
@@ -1255,10 +1259,7 @@ mod tests {
         }
     }
 
-    fn recv_start_tick(
-        receiver: &mut mpsc::Receiver<SubscriptionUpdate>,
-        checkpoint: &SubscriptionCheckpoint,
-    ) {
+    fn recv_start_tick(receiver: &mut SubscriptionReceiver, checkpoint: &SubscriptionCheckpoint) {
         let cp = checkpoint.summary().sequence_number;
         assert!(cp > 0, "a start tick requires a pre-checkpoint position");
         let tx_lo = checkpoint.summary().network_total_transactions
@@ -1652,13 +1653,14 @@ mod tests {
             .try_reserve()
             .expect("test subscription requires subscriber capacity");
         let query = tx_query(vec![sender_literal(addr(0), false)]);
-        let (sender, _receiver) = mpsc::channel(1);
+        let (sender, receiver) = subscriber_channel(1);
         let guard = SubscriptionLifecycleGuard::new(
             SubscriptionKind::Transactions,
             true,
             reservation,
             &metrics,
             None,
+            &sender,
         );
         matcher.insert(
             SubscriptionSpec {
@@ -1675,6 +1677,10 @@ mod tests {
         // payload in the same dispatch classifies the subscriber as slow.
         dispatch(&mut matcher, &checkpoint(1, &[0]), NO_TICK);
         assert!(matcher.is_empty());
+        assert_eq!(
+            receiver.check_terminated(),
+            Some(SubscriptionTerminationReason::SlowConsumer)
+        );
         assert_eq!(
             metrics
                 .terminations_total

@@ -18,8 +18,10 @@
 //! a checkpoint payload. Further progress-only frames are emitted when a stream
 //! advances a configured number of checkpoints without a matching item (see
 //! `RpcConfig::subscription_watermark_interval`). Streams have no successful
-//! end: when the subscription actor drops a subscriber (lag or backpressure),
-//! the stream simply closes and the client reconnects, backfilling via List.
+//! end: when the subscription service terminates a subscriber it ends the
+//! stream with a gRPC status (`RESOURCE_EXHAUSTED` for slow consumers,
+//! `ABORTED` for source gaps or lag, `UNAVAILABLE` on shutdown), and the client
+//! reconnects and backfills via List.
 
 use mysten_common::ZipDebugEqIteratorExt;
 use std::collections::VecDeque;
@@ -46,7 +48,6 @@ use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServi
 use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::full_checkpoint_content::LocallyExecutedTransaction;
-use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
 
 use crate::RpcError;
@@ -68,7 +69,9 @@ use crate::subscription::ExecutedTransactionMatches;
 use crate::subscription::PER_TX_SUBSCRIPTION_CHANNEL_SIZE;
 use crate::subscription::SubscriptionCheckpoint;
 use crate::subscription::SubscriptionKind;
+use crate::subscription::SubscriptionReceiver;
 use crate::subscription::SubscriptionSpec;
+use crate::subscription::SubscriptionTerminationReason;
 use crate::subscription::SubscriptionTip;
 use crate::subscription::SubscriptionUpdate;
 #[tonic::async_trait]
@@ -94,7 +97,16 @@ impl SubscriptionService for RpcService {
 
         let service = self.clone();
         let response = Box::pin(async_stream::stream! {
-            while let Some(update) = receiver.recv().await {
+            loop {
+                let update = match receiver.recv().await {
+                    Ok(update) => update,
+                    Err(reason) => {
+                        if let Some(status) = termination_status(reason) {
+                            yield Err(status);
+                        }
+                        break;
+                    }
+                };
                 let mut response = SubscribeCheckpointsResponse::default();
                 let frame_kind = match update {
                     SubscriptionUpdate::Matched(matched) => {
@@ -151,7 +163,17 @@ impl SubscriptionService for RpcService {
             let mut entry_checkpoint = None;
             let mut pending_before_start: VecDeque<Arc<LocallyExecutedTransaction>> =
                 VecDeque::new();
-            while let Some(update) = receiver.recv().await {
+            'stream: loop {
+                let update = match receiver.recv().await {
+                    Ok(update) => update,
+                    Err(reason) => {
+                        pending_before_start.clear();
+                        if let Some(status) = termination_status(reason) {
+                            yield Err(status);
+                        }
+                        break 'stream;
+                    }
+                };
                 let drain_tip = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let checkpoint = &matched.checkpoint;
@@ -166,6 +188,12 @@ impl SubscriptionService for RpcService {
                         let tx_hi = checkpoint.summary().network_total_transactions;
                         let tx_lo = tx_hi - checkpoint.transactions().len() as u64;
                         for i in indices {
+                            if let Some(reason) = receiver.check_terminated() {
+                                if let Some(status) = termination_status(reason) {
+                                    yield Err(status);
+                                }
+                                break 'stream;
+                            }
                             // An item never proves its own checkpoint
                             // complete (list_transactions semantics).
                             boundary = advance_covered_bound_before_checkpoint(
@@ -213,7 +241,11 @@ impl SubscriptionService for RpcService {
                                 "executed transaction subscription exceeded pre-start buffer limit; \
                                  closing stream"
                             );
-                            break;
+                            pending_before_start.clear();
+                            yield Err(tonic::Status::aborted(
+                                "subscription pre-start buffer exceeded while awaiting checkpoint completion; reconnect",
+                            ));
+                            break 'stream;
                         }
                         pending_before_start.push_back(transaction);
                         watermark_tip
@@ -248,6 +280,13 @@ impl SubscriptionService for RpcService {
                         &options,
                     );
                     while let Some(transaction) = pending_before_start.pop_front() {
+                        if let Some(reason) = receiver.check_terminated() {
+                            pending_before_start.clear();
+                            if let Some(status) = termination_status(reason) {
+                                yield Err(status);
+                            }
+                            break 'stream;
+                        }
                         let mut response = SubscribeTransactionsResponse::default();
                         response.transaction = Some(render_executed_transaction_message(
                             &service,
@@ -303,7 +342,17 @@ impl SubscriptionService for RpcService {
                 Arc<LocallyExecutedTransaction>,
                 ExecutedTransactionMatches,
             )> = VecDeque::new();
-            while let Some(update) = receiver.recv().await {
+            'stream: loop {
+                let update = match receiver.recv().await {
+                    Ok(update) => update,
+                    Err(reason) => {
+                        pending_before_start.clear();
+                        if let Some(status) = termination_status(reason) {
+                            yield Err(status);
+                        }
+                        break 'stream;
+                    }
+                };
                 let drain_tip = match update {
                     SubscriptionUpdate::Matched(matched) => {
                         let checkpoint = &matched.checkpoint;
@@ -315,6 +364,12 @@ impl SubscriptionService for RpcService {
                         let tx_hi = checkpoint.summary().network_total_transactions;
                         let tx_lo = tx_hi - checkpoint.transactions().len() as u64;
                         for (tx_idx, ev) in pairs {
+                            if let Some(reason) = receiver.check_terminated() {
+                                if let Some(status) = termination_status(reason) {
+                                    yield Err(status);
+                                }
+                                break 'stream;
+                            }
                             let tx = &checkpoint.transactions()[tx_idx as usize];
                             boundary = advance_covered_bound_before_checkpoint(
                                 boundary,
@@ -363,7 +418,11 @@ impl SubscriptionService for RpcService {
                                 "executed event subscription exceeded pre-start buffer limit; \
                                  closing stream"
                             );
-                            break;
+                            pending_before_start.clear();
+                            yield Err(tonic::Status::aborted(
+                                "subscription pre-start buffer exceeded while awaiting checkpoint completion; reconnect",
+                            ));
+                            break 'stream;
                         }
                         pending_before_start.push_back((transaction, matches));
                         watermark_tip
@@ -403,6 +462,13 @@ impl SubscriptionService for RpcService {
                             continue;
                         };
                         for ev in event_indices {
+                            if let Some(reason) = receiver.check_terminated() {
+                                pending_before_start.clear();
+                                if let Some(status) = termination_status(reason) {
+                                    yield Err(status);
+                                }
+                                break 'stream;
+                            }
                             let proto_event = render_event_message(
                                 &service,
                                 &transaction.transaction,
@@ -700,16 +766,27 @@ fn compile_event_filter(
         .transpose()
 }
 
+fn termination_status(reason: SubscriptionTerminationReason) -> Option<tonic::Status> {
+    match reason {
+        SubscriptionTerminationReason::SlowConsumer => Some(tonic::Status::resource_exhausted(
+            "subscription fell behind",
+        )),
+        SubscriptionTerminationReason::SourceGap | SubscriptionTerminationReason::SourceLag => {
+            Some(tonic::Status::aborted(
+                "subscription stream had a gap; reconnect and backfill",
+            ))
+        }
+        SubscriptionTerminationReason::ServiceShutdown => Some(tonic::Status::unavailable(
+            "subscription service shutting down",
+        )),
+        SubscriptionTerminationReason::ClientClosed => None,
+    }
+}
+
 async fn register(
     service: &RpcService,
     spec: SubscriptionSpec,
-) -> Result<
-    (
-        mpsc::Receiver<SubscriptionUpdate>,
-        SubscriptionStreamMetrics,
-    ),
-    tonic::Status,
-> {
+) -> Result<(SubscriptionReceiver, SubscriptionStreamMetrics), tonic::Status> {
     let handle = service
         .subscription_service_handle
         .as_ref()
@@ -1032,7 +1109,10 @@ mod tests {
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await
             .expect("stream closes promptly once pre-start cap is reached");
-        assert!(result.is_none());
+        let status = result
+            .expect("stream yields terminal error status")
+            .expect_err("pre-start buffer overflow returns error status");
+        assert_eq!(status.code(), tonic::Code::Aborted);
         producer.await.unwrap();
 
         // Prove closure came from the pre-start buffer cap, not a full
@@ -1056,5 +1136,252 @@ mod tests {
             .map(|metric| metric.get_counter().value() as u64)
             .sum::<u64>();
         assert_eq!(slow_consumer, 0);
+    }
+
+    #[tokio::test]
+    async fn executed_tx_eviction_aborts_stream_immediately_with_grpc_status() {
+        use futures::StreamExt as _;
+
+        // SourceGap: buffer items without polling the stream, trigger a gap,
+        // and verify the very next stream item is ABORTED (no draining).
+        let (service, channels, _registry) = validator_rpc_service();
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        // Do not read the eager start tick or seq 0; push seq 0 then seq 2 (gap).
+        let tx0 = dummy_locally_executed_tx(0, 6, 1);
+        let tx2 = dummy_locally_executed_tx(2, 6, 1);
+        channels.executed_tx_sender.send(tx0).await.unwrap();
+        channels.executed_tx_sender.send(tx2).await.unwrap();
+        // Wait until the shard processes the gap and terminates the subscriber.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while channels
+            .active_tx_and_event_subscribers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "subscriber was not evicted on gap"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream yields status promptly")
+            .expect("stream yields error item")
+            .expect_err("source gap yields error status without draining buffered frames");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(stream.next().await.is_none());
+
+        // SlowConsumer: overflow the per-tx channel without polling, then
+        // verify the very next item is RESOURCE_EXHAUSTED (no draining).
+        let (service, channels, _registry) = validator_rpc_service();
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let tx_template = dummy_locally_executed_tx(0, 6, 1);
+        for seq in 0..=(PER_TX_SUBSCRIPTION_CHANNEL_SIZE as u64) {
+            let tx = Arc::new(LocallyExecutedTransaction {
+                sequence_number: seq,
+                checkpoint: 6,
+                transaction: tx_template.transaction.clone(),
+                object_set: tx_template.object_set.clone(),
+            });
+            channels.executed_tx_sender.send(tx).await.unwrap();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while channels
+            .active_tx_and_event_subscribers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "subscriber was not evicted as slow_consumer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream yields status promptly")
+            .expect("stream yields error item")
+            .expect_err("slow consumer yields error status without draining 4096 buffered frames");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(stream.next().await.is_none());
+
+        // ServiceShutdown: dropping the publisher channels ends active streams
+        // with UNAVAILABLE.
+        let (service, channels, _registry) = validator_rpc_service();
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let active_subs = Arc::clone(&channels.active_tx_and_event_subscribers);
+        drop(channels);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while active_subs.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "subscriber was not terminated on shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream yields status promptly")
+            .expect("stream yields error item")
+            .expect_err("shutdown yields UNAVAILABLE");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn executed_tx_termination_wakes_pending_stream_and_aborts_mid_drain() {
+        use futures::StreamExt as _;
+
+        // 1. A stream already parked in `stream.next()` wakes up and yields
+        // ABORTED when a sequence break arrives.
+        let (service, channels, _registry) = validator_rpc_service();
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        // Consume the eager start tick so the next poll parks on `recv()`.
+        let start_frame = stream.next().await.unwrap().unwrap();
+        assert!(start_frame.transaction.is_none());
+
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut next_fut)
+                .await
+                .is_err(),
+            "stream should be pending awaiting updates"
+        );
+        // Sequence break (expected 0, received 2) terminates the waiting stream.
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(2, 6, 1))
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), next_fut)
+            .await
+            .expect("waiting stream wakes promptly on sequence break")
+            .expect("stream yields error item")
+            .expect_err("sequence break yields ABORTED");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(stream.next().await.is_none());
+
+        // 2. Mid-drain termination inside `pending_before_start`: buffer two
+        // cp-7 txs ahead of cp-6, release cp-6, read the start tick and tx1,
+        // then trigger a gap before reading tx2; the next poll must yield
+        // ABORTED via `check_terminated()` instead of rendering tx2.
+        let (service, channels, _registry) = validator_rpc_service();
+        channels
+            .next_untouched_checkpoint
+            .fetch_max(7, std::sync::atomic::Ordering::SeqCst);
+        let mut stream = service
+            .subscribe_transactions(tonic::Request::new(SubscribeTransactionsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(0, 6, 1))
+            .await
+            .unwrap();
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(1, 7, 1))
+            .await
+            .unwrap();
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(2, 7, 2))
+            .await
+            .unwrap();
+        // Drive until tx1 and tx2 are buffered in `pending_before_start`.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream.next())
+                .await
+                .is_err()
+        );
+        channels
+            .checkpoint_sender
+            .send(dummy_locally_built_cp(6, 51, 1, 1))
+            .unwrap();
+        let start_frame = stream.next().await.unwrap().unwrap();
+        assert!(start_frame.transaction.is_none());
+        let tx1_frame = stream.next().await.unwrap().unwrap();
+        assert!(tx1_frame.transaction.is_some());
+        // Trigger a sequence break while tx2 is still sitting in `pending_before_start`.
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(5, 7, 1))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while channels
+            .active_tx_and_event_subscribers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "subscriber was not evicted on gap"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("mid-drain eviction yields promptly")
+            .expect("stream yields error item")
+            .expect_err("mid-drain eviction aborts before rendering tx2");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(stream.next().await.is_none());
+
+        // 3. `subscribe_events` aborts immediately with ABORTED on SourceGap.
+        let (service, channels, _registry) = validator_rpc_service();
+        let mut event_stream = service
+            .subscribe_events(tonic::Request::new(SubscribeEventsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(0, 6, 1))
+            .await
+            .unwrap();
+        channels
+            .executed_tx_sender
+            .send(dummy_locally_executed_tx(2, 6, 1))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while channels
+            .active_tx_and_event_subscribers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "event subscriber was not evicted on gap"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), event_stream.next())
+            .await
+            .expect("event stream yields status promptly")
+            .expect("event stream yields error item")
+            .expect_err("event stream yields ABORTED without draining buffered frames");
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert!(event_stream.next().await.is_none());
     }
 }
