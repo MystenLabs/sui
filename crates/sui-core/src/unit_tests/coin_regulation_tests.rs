@@ -175,11 +175,18 @@ impl TestEnv {
 
     fn issuer_tx(&self, ptb: ProgrammableTransactionBuilder) -> Transaction {
         let rgp = self.authority.reference_gas_price_for_testing().unwrap();
+        let mutable_system_object_input_charge = self
+            .authority
+            .epoch_store_for_testing()
+            .protocol_config()
+            .mutable_system_object_input_charge_as_option()
+            .unwrap_or_default();
         let data = TransactionData::new_programmable(
             self.issuer,
             vec![self.object_ref(&self.issuer_gas)],
             ptb.finish(),
-            TEST_ONLY_GAS_UNIT_FOR_GENERIC * rgp,
+            (TEST_ONLY_GAS_UNIT_FOR_GENERIC * rgp)
+                .saturating_add(mutable_system_object_input_charge),
             rgp,
         );
         Transaction::from_data_and_signer(data, vec![&self.issuer_key])
