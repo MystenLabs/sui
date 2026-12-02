@@ -54,6 +54,7 @@ async fn test_soft_bundle_rejects_mixed_gas_prices() {
             bcs::to_bytes(&signed_tx2).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     let error = validator_client

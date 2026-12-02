@@ -66,7 +66,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tracing::{debug, error, info, instrument};
 
 use crate::admission_queue::{AdmissionQueueContext, AdmissionQueueManager};
-use crate::consensus_transaction_pool::TransactionPoolContext;
+use crate::consensus_transaction_pool::{SubmissionPriority, TransactionPoolContext};
 use crate::gasless_rate_limiter::GaslessRateLimiter;
 use crate::{
     authority::{AuthorityState, consensus_tx_status_cache::ConsensusTxStatus},
@@ -216,6 +216,7 @@ pub struct ValidatorServiceMetrics {
     x_forwarded_for_num_hops: Gauge,
     pub gasless_rate_limited_count: IntCounter,
     pub gasless_submission_outcomes: IntCounterVec,
+    priority_submission_outcomes: IntCounterVec,
 }
 
 impl ValidatorServiceMetrics {
@@ -390,6 +391,13 @@ impl ValidatorServiceMetrics {
             gasless_submission_outcomes: register_int_counter_vec_with_registry!(
                 "validator_service_gasless_submission_outcomes",
                 "Number of valid gasless transaction submissions by outcome",
+                &["outcome"],
+                registry,
+            )
+            .unwrap(),
+            priority_submission_outcomes: register_int_counter_vec_with_registry!(
+                "validator_service_priority_submission_outcomes",
+                "Admission attempts of submission groups (a transaction or a soft bundle) that requested head priority, by outcome; a retry at epoch end counts again",
                 &["outcome"],
                 registry,
             )
@@ -1415,12 +1423,24 @@ impl ValidatorService {
                 .collect::<Vec<_>>()
         };
 
+        let count_not_pool_mode = |groups: u64| {
+            if request.priority && !is_ping_request {
+                metrics
+                    .priority_submission_outcomes
+                    .with_label_values(&["not_pool_mode"])
+                    .inc_by(groups);
+            }
+        };
+
         // Collect one result per submission group WITHOUT short-circuiting. An
         // already-processing transaction is reported per-tx as a retriable below;
         // any other error fails the whole request, after all groups have settled.
         // Soft bundles submit as a single group; individual transactions submit one group each.
         let group_results = match submit_mode {
             UserSubmissionMode::Direct => {
+                // Every group is submitted, since the results are joined without
+                // short-circuiting.
+                count_not_pool_mode(tx_groups.len() as u64);
                 let futures = tx_groups.into_iter().map(|txns| {
                     debug!(
                         "handle_submit_transaction: submitting consensus transactions ({}): {}",
@@ -1446,6 +1466,7 @@ impl ValidatorService {
                 let aq = context.load();
                 let mut receivers = Vec::with_capacity(tx_groups.len());
                 for txns in tx_groups {
+                    count_not_pool_mode(1);
                     let gas_price = Self::extract_gas_price(&txns);
                     match aq.try_insert(gas_price, txns, submitter_client_addr).await {
                         Ok((rx, newly_inserted)) => {
@@ -1494,20 +1515,43 @@ impl ValidatorService {
 
                 let mut receivers = Vec::with_capacity(tx_groups.len());
                 for txns in tx_groups {
+                    let priority = context.submission_priority(request.priority, &txns);
+                    if request.priority && priority == SubmissionPriority::GasPrice {
+                        metrics
+                            .priority_submission_outcomes
+                            .with_label_values(&["sender_not_allowed"])
+                            .inc();
+                    }
                     // Gas-price-based DoS accounting; pull-mode user transactions bypass
                     // the recording in ConsensusAdapter::submit_and_wait_inner, so record
                     // here instead.
                     epoch_store.record_submitted_user_transactions(&txns, submitter_client_addr);
                     let gas_price = Self::extract_gas_price(&txns);
                     let result = context
-                        .try_insert(epoch_store.epoch(), gas_price, txns)
+                        .try_insert(epoch_store.epoch(), gas_price, priority, txns)
                         .await;
-                    if let Ok((_, false)) = &result {
+                    if let Ok((_, false, _)) = &result {
                         // Duplicate of an in-flight submission; flag the request as spam. The
                         // per-tx result is still Submitted, so this is tracked separately.
                         duplicate_at_admission = true;
                     }
-                    receivers.push(result.map(|(receiver, _)| receiver));
+                    if priority == SubmissionPriority::Head {
+                        let outcome = match &result {
+                            Ok((_, _, Some(outcome))) => outcome.metric_label(),
+                            Ok((_, _, None)) => {
+                                debug_fatal!("head-priority insert reported no outcome");
+                                "admitted"
+                            }
+                            // `refused` counts every admission error, including outbid
+                            // errors, owned-object conflicts and processed transactions.
+                            Err(_) => "refused",
+                        };
+                        metrics
+                            .priority_submission_outcomes
+                            .with_label_values(&[outcome])
+                            .inc();
+                    }
+                    receivers.push(result.map(|(receiver, _, _)| receiver));
                 }
                 let halted_rejections = context
                     .adapter_metrics()
