@@ -3483,7 +3483,9 @@ impl From<crate::effects::EffectsObjectChange> for ChangedObject {
 
 impl From<crate::effects::AccumulatorWriteV1> for AccumulatorWrite {
     fn from(value: crate::effects::AccumulatorWriteV1) -> Self {
+        use crate::effects::AccumulatorValue;
         use accumulator_write::AccumulatorOperation;
+        use accumulator_write::AccumulatorValue as ValueKind;
 
         let mut message = Self::default();
 
@@ -3494,10 +3496,25 @@ impl From<crate::effects::AccumulatorWriteV1> for AccumulatorWrite {
             crate::effects::AccumulatorOperation::Split => AccumulatorOperation::Split,
         });
         match value.value {
-            crate::effects::AccumulatorValue::Integer(value) => message.set_integer_value(value),
-            //TODO unsupported value types
-            crate::effects::AccumulatorValue::IntegerTuple(_, _)
-            | crate::effects::AccumulatorValue::EventDigest(_) => {}
+            AccumulatorValue::Integer(value) => {
+                message.set_value_kind(ValueKind::Integer);
+                message.set_integer_value(value);
+            }
+            AccumulatorValue::IntegerTuple(first, second) => {
+                message.set_value_kind(ValueKind::IntegerTuple);
+                message.integer_tuple = vec![first, second];
+            }
+            AccumulatorValue::EventDigest(entries) => {
+                message.set_value_kind(ValueKind::EventDigest);
+                message.event_digest_value = entries
+                    .into_iter()
+                    .map(|(event_index, digest)| {
+                        EventDigestEntry::default()
+                            .with_event_index(event_index)
+                            .with_digest(digest.to_string())
+                    })
+                    .collect();
+            }
         }
 
         message
@@ -3823,5 +3840,59 @@ mod tests {
             crate::effects::TransactionEffects::V1(effects).into();
 
         assert_eq!(proto.lamport_version, Some(lamport_version));
+    }
+
+    /// For every value kind, rendering an accumulator write to proto must produce the same message
+    /// as the SDK's own `sui_sdk_types` -> proto conversion, and parsing it back with the SDK must
+    /// yield the same value as the direct native -> `sui_sdk_types` conversion.
+    #[test]
+    fn accumulator_write_changed_object_round_trips_through_sdk() {
+        use crate::base_types::{ObjectID, SuiAddress};
+        use crate::digests::Digest;
+        use crate::effects::{
+            AccumulatorAddress, AccumulatorOperation, AccumulatorValue, AccumulatorWriteV1,
+            EffectsObjectChange, IDOperation, ObjectIn, ObjectOut,
+        };
+        use nonempty::nonempty;
+
+        let address = AccumulatorAddress::new(
+            SuiAddress::random_for_testing_only(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
+        );
+        let values = [
+            AccumulatorValue::Integer(u64::MAX),
+            AccumulatorValue::IntegerTuple(7, u64::MAX),
+            AccumulatorValue::EventDigest(nonempty![(0, Digest::random()), (3, Digest::random())]),
+        ];
+
+        for value in values {
+            for operation in [AccumulatorOperation::Merge, AccumulatorOperation::Split] {
+                let object_id = ObjectID::random();
+                let change = EffectsObjectChange {
+                    input_state: ObjectIn::NotExist,
+                    output_state: ObjectOut::AccumulatorWriteV1(AccumulatorWriteV1 {
+                        address: address.clone(),
+                        operation,
+                        value: value.clone(),
+                    }),
+                    id_operation: IDOperation::None,
+                };
+
+                let expected = sui_sdk_types::ChangedObject {
+                    object_id: object_id.into(),
+                    input_state: change.input_state.clone().into(),
+                    output_state: change.output_state.clone().into(),
+                    id_operation: change.id_operation.into(),
+                };
+
+                let mut proto = super::ChangedObject::from(change);
+                proto.object_id = Some(object_id.to_canonical_string(true));
+                let actual = sui_sdk_types::ChangedObject::try_from(&proto)
+                    .unwrap_or_else(|e| panic!("{value:?}: {e}"));
+
+                assert_eq!(actual, expected, "{value:?}");
+                assert_eq!(proto, super::ChangedObject::from(expected), "{value:?}");
+            }
+        }
     }
 }
