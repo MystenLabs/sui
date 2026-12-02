@@ -982,75 +982,85 @@ where
                     .fetch_blocks_scheduler_inflight
                     .inc();
                 let total_requested = missing_blocks.len();
+                let process_context = context.clone();
 
-                let results = if missing_blocks.is_empty() {
-                    let _scope = monitored_scope("BlockSync::Periodic::HighestAcceptedRounds");
-                    // Fetch blocks from a random peer using highest accepted rounds (commit sync failover)
-                    Self::fetch_blocks_with_fetch_after_rounds(
-                        context.clone(),
-                        blocks_to_fetch.clone(),
-                        network_client,
-                        dag_state,
-                        peers_pool,
-                    )
-                    .await
-                } else {
-                    let _scope = monitored_scope("BlockSync::Periodic::MissingBlocks");
-                    // Fetch blocks from 1 to MAX_PERIODIC_SYNC_PEERS peers
-                    Self::fetch_blocks_from_peers(
-                        context.clone(),
-                        blocks_to_fetch.clone(),
-                        network_client,
-                        missing_blocks,
-                        dag_state,
-                        peers_pool,
-                    )
-                    .await
-                };
-                context
-                    .metrics
-                    .node_metrics
-                    .fetch_blocks_scheduler_inflight
-                    .dec();
-                if results.is_empty() {
-                    return;
-                }
-
-                fail_point_async!("consensus-delay");
-
-                // Now process the returned results
-                let mut total_fetched = 0;
-                for (blocks_guard, fetched_blocks, peer) in results {
-                    total_fetched += fetched_blocks.len();
-
-                    if let Err(err) = Self::process_fetched_blocks(
-                        fetched_blocks,
-                        peer.clone(),
-                        blocks_guard,
-                        core_dispatcher.clone(),
-                        block_verifier.clone(),
-                        transaction_vote_tracker.clone(),
-                        commit_vote_monitor.clone(),
-                        context.clone(),
-                        commands_sender.clone(),
-                        round_tracker.clone(),
-                        "periodic",
-                    )
-                    .await
-                    {
-                        warn!(
-                            "Error occurred while processing fetched blocks from peer {:?}: {err}",
-                            peer
-                        );
-                        let peer_name = peer.labelname(&context);
-                        context
-                            .metrics
-                            .node_metrics
-                            .synchronizer_process_fetched_failures
-                            .with_label_values(&[peer_name.as_str(), "periodic"])
-                            .inc();
+                // Responses are processed as they arrive, so blocks from a fast peer do not wait
+                // for slower peers in the same run.
+                let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
+                let fetch = async move {
+                    if missing_blocks.is_empty() {
+                        let _scope = monitored_scope("BlockSync::Periodic::HighestAcceptedRounds");
+                        // Fetch blocks from a random peer using highest accepted rounds (commit sync failover)
+                        for result in Self::fetch_blocks_with_fetch_after_rounds(
+                            context.clone(),
+                            blocks_to_fetch.clone(),
+                            network_client,
+                            dag_state,
+                            peers_pool,
+                        )
+                        .await
+                        {
+                            results_tx.send(result).ok();
+                        }
+                    } else {
+                        let _scope = monitored_scope("BlockSync::Periodic::MissingBlocks");
+                        // Fetch blocks from 1 to MAX_PERIODIC_SYNC_PEERS peers
+                        Self::fetch_blocks_from_peers(
+                            context.clone(),
+                            blocks_to_fetch.clone(),
+                            network_client,
+                            missing_blocks,
+                            dag_state,
+                            peers_pool,
+                            results_tx,
+                        )
+                        .await;
                     }
-                }
+                    context
+                        .metrics
+                        .node_metrics
+                        .fetch_blocks_scheduler_inflight
+                        .dec();
+                };
+
+                let process = async {
+                    let mut total_fetched = 0;
+                    while let Some((blocks_guard, fetched_blocks, peer)) = results_rx.recv().await {
+                        fail_point_async!("consensus-delay");
+                        total_fetched += fetched_blocks.len();
+
+                        if let Err(err) = Self::process_fetched_blocks(
+                            fetched_blocks,
+                            peer.clone(),
+                            blocks_guard,
+                            core_dispatcher.clone(),
+                            block_verifier.clone(),
+                            transaction_vote_tracker.clone(),
+                            commit_vote_monitor.clone(),
+                            process_context.clone(),
+                            commands_sender.clone(),
+                            round_tracker.clone(),
+                            "periodic",
+                        )
+                        .await
+                        {
+                            warn!(
+                                "Error occurred while processing fetched blocks from peer {:?}: {err}",
+                                peer
+                            );
+                            let peer_name = peer.labelname(&process_context);
+                            process_context
+                                .metrics
+                                .node_metrics
+                                .synchronizer_process_fetched_failures
+                                .with_label_values(&[peer_name.as_str(), "periodic"])
+                                .inc();
+                        }
+                    }
+                    total_fetched
+                };
+
+                let ((), total_fetched) = tokio::join!(fetch, process);
 
                 debug!(
                     "Total blocks requested to fetch: {}, total fetched: {}",
@@ -1210,7 +1220,8 @@ where
         missing_blocks: BTreeSet<BlockRef>,
         dag_state: Arc<RwLock<DagState>>,
         peers_pool: Arc<PeersPool>,
-    ) -> Vec<(BlocksGuard, Vec<Bytes>, PeerId)> {
+        results_tx: tokio::sync::mpsc::UnboundedSender<(BlocksGuard, Vec<Bytes>, PeerId)>,
+    ) {
         // Preliminary truncation of missing blocks to fetch. Since each peer can have different
         // number of missing blocks and the fetching is batched by peer, so keep more than max_blocks_per_fetch
         // per peer on average.
@@ -1326,7 +1337,6 @@ where
             }
         }
 
-        let mut results = Vec::new();
         let fetcher_timeout = sleep(FETCH_FROM_PEERS_TIMEOUT);
 
         tokio::pin!(fetcher_timeout);
@@ -1337,7 +1347,7 @@ where
                 Some((response, blocks_guard, _failed_attempts, peer, fetch_after_rounds)) = request_futures.next() => {
                     match response {
                         Ok(fetched_blocks) => {
-                            results.push((blocks_guard, fetched_blocks, peer));
+                            results_tx.send((blocks_guard, fetched_blocks, peer)).ok();
                         },
                         Err(_) => {
                             let peer_name = peer.labelname(&context);
@@ -1380,8 +1390,6 @@ where
                 }
             }
         }
-
-        results
     }
 }
 
@@ -1960,15 +1968,21 @@ mod tests {
 
         // WHEN
         let start = tokio::time::Instant::now();
-        let results = TestSynchronizer::fetch_blocks_from_peers(
+        let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
+        TestSynchronizer::fetch_blocks_from_peers(
             context.clone(),
             inflight_blocks.clone(),
             network_client.clone(),
             missing_blocks.clone(),
             dag_state.clone(),
             peers_pool.clone(),
+            results_tx,
         )
         .await;
+        let mut results = Vec::new();
+        while let Some(result) = results_rx.recv().await {
+            results.push(result);
+        }
 
         // THEN the successful results are returned once the failed request completes, without
         // waiting for the overall timeout.
@@ -1989,18 +2003,20 @@ mod tests {
             .collect::<Vec<_>>();
 
         let start = tokio::time::Instant::now();
-        let results = TestSynchronizer::fetch_blocks_from_peers(
+        let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
+        TestSynchronizer::fetch_blocks_from_peers(
             context,
             inflight_blocks.clone(),
             network_client,
             missing_blocks,
             dag_state,
             peers_pool,
+            results_tx,
         )
         .await;
 
         // THEN no request is made and the method returns immediately.
-        assert!(results.is_empty());
+        assert!(results_rx.recv().await.is_none());
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
