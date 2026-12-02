@@ -313,6 +313,11 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
             });
         }
 
+        // Skipping the Core round trip matters because Core is a single queue shared by all peers.
+        if excluded_ancestors.is_empty() {
+            return Ok(());
+        }
+
         // Schedule fetching missing soft links from this peer in the background.
         let missing_excluded_ancestors = self
             .core_dispatcher
