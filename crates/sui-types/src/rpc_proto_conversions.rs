@@ -3842,8 +3842,9 @@ mod tests {
         assert_eq!(proto.lamport_version, Some(lamport_version));
     }
 
-    /// Rendering an accumulator write to proto and parsing it back with the SDK must yield the
-    /// same value as the direct native -> `sui_sdk_types` conversion, for every value kind.
+    /// For every value kind, rendering an accumulator write to proto must produce the same message
+    /// as the SDK's own `sui_sdk_types` -> proto conversion, and parsing it back with the SDK must
+    /// yield the same value as the direct native -> `sui_sdk_types` conversion.
     #[test]
     fn accumulator_write_changed_object_round_trips_through_sdk() {
         use crate::base_types::{ObjectID, SuiAddress};
@@ -3890,6 +3891,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{value:?}: {e}"));
 
                 assert_eq!(actual, expected, "{value:?}");
+                assert_eq!(proto, super::ChangedObject::from(expected), "{value:?}");
             }
         }
     }
