@@ -1,13 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use consensus_config::AuthorityIndex;
 use consensus_types::block::BlockRef;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -83,9 +81,9 @@ pub(crate) struct ScoringSubdag {
     pub(crate) commit_range: Option<CommitRange>,
     // Only includes committed leaders for now.
     // TODO: Include skipped leaders as well
-    pub(crate) leaders: HashSet<BlockRef>,
+    pub(crate) leaders: FxHashSet<BlockRef>,
     // Maps each vote to its slot in `voters`.
-    pub(crate) votes: BTreeMap<BlockRef, usize>,
+    pub(crate) votes: FxHashMap<BlockRef, usize>,
     // One bitset per vote of the authorities whose strongly linked blocks include the vote,
     // `words_per_vote` words each. A flat vector keeps clearing cheap at a schedule change.
     voters: Vec<u64>,
@@ -101,15 +99,15 @@ impl ScoringSubdag {
         Self {
             context,
             commit_range: None,
-            leaders: HashSet::new(),
-            votes: BTreeMap::new(),
+            leaders: FxHashSet::default(),
+            votes: FxHashMap::default(),
             voters: Vec::new(),
             words_per_vote: num_authorities.div_ceil(64),
             scores_per_authority: vec![0; num_authorities],
         }
     }
 
-    pub(crate) fn add_subdags(&mut self, committed_subdags: Vec<CommittedSubDag>) {
+    pub(crate) fn add_subdags(&mut self, committed_subdags: &[CommittedSubDag]) {
         let _s = self
             .context
             .metrics
@@ -134,7 +132,7 @@ impl ScoringSubdag {
 
             // Check each block in subdag. Blocks are in order so we should traverse the
             // oldest blocks first
-            for block in subdag.blocks {
+            for block in &subdag.blocks {
                 for ancestor in block.ancestors() {
                     // Weak links may point to blocks with lower round numbers
                     // than strong links.
@@ -305,7 +303,7 @@ mod tests {
         let mut scoring_subdag = ScoringSubdag::new(context.clone());
 
         for (sub_dag, _commit) in dag_builder.get_sub_dag_and_commits(1..=4) {
-            scoring_subdag.add_subdags(vec![sub_dag]);
+            scoring_subdag.add_subdags(&[sub_dag]);
         }
 
         let scores = scoring_subdag.calculate_distributed_vote_scores();
@@ -316,7 +314,7 @@ mod tests {
     /// Computes distributed vote scores with a set of voters per vote, as an independent
     /// reference for the running scores in `ScoringSubdag`.
     fn reference_scores(context: &Context, subdags: &[CommittedSubDag]) -> Vec<u64> {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet, HashSet};
         let mut leaders = HashSet::new();
         let mut votes = BTreeMap::<BlockRef, BTreeSet<AuthorityIndex>>::new();
         for subdag in subdags {
@@ -375,7 +373,7 @@ mod tests {
 
         let mut scoring_subdag = ScoringSubdag::new(context.clone());
         for subdag in &subdags {
-            scoring_subdag.add_subdags(vec![subdag.clone()]);
+            scoring_subdag.add_subdags(std::slice::from_ref(subdag));
         }
         let expected = reference_scores(&context, &subdags);
         assert!(expected.iter().any(|score| *score > 0));
@@ -390,7 +388,7 @@ mod tests {
         scoring_subdag.clear();
         assert!(scoring_subdag.is_empty());
         for subdag in &subdags {
-            scoring_subdag.add_subdags(vec![subdag.clone()]);
+            scoring_subdag.add_subdags(std::slice::from_ref(subdag));
         }
         assert_eq!(
             scoring_subdag

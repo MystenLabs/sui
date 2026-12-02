@@ -135,7 +135,7 @@ impl CommitObserver {
 
         self.dag_state
             .write()
-            .add_scoring_subdags(committed_sub_dags.clone());
+            .add_scoring_subdags(&committed_sub_dags);
 
         Ok(committed_sub_dags)
     }

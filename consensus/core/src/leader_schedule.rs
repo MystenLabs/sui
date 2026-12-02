@@ -662,7 +662,7 @@ mod tests {
             context.clock.timestamp_utc_ms(),
             CommitRef::new(1, CommitDigest::MIN),
         )];
-        dag_state.write().add_scoring_subdags(unscored_subdags);
+        dag_state.write().add_scoring_subdags(&unscored_subdags);
 
         let commits_until_leader_schedule_update =
             leader_schedule.commits_until_leader_schedule_update(dag_state.clone());
@@ -760,7 +760,7 @@ mod tests {
 
         let mut dag_state_write = dag_state.write();
         dag_state_write.set_last_commit(last_commit);
-        dag_state_write.add_scoring_subdags(unscored_subdags);
+        dag_state_write.add_scoring_subdags(&unscored_subdags);
         drop(dag_state_write);
 
         assert_eq!(

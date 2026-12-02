@@ -36,6 +36,7 @@ parking_lot.workspace = true
 prometheus.workspace = true
 prost.workspace = true
 rand.workspace = true
+rustc-hash.workspace = true
 rustls.workspace = true
 serde.workspace = true
 shared-crypto.workspace = true

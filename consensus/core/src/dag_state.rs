@@ -179,7 +179,7 @@ impl DagState {
             unscored_committed_subdags.len()
         );
 
-        scoring_subdag.add_subdags(std::mem::take(&mut unscored_committed_subdags));
+        scoring_subdag.add_subdags(&std::mem::take(&mut unscored_committed_subdags));
 
         let mut state = Self {
             context: context.clone(),
@@ -1433,7 +1433,7 @@ impl DagState {
             .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e))
     }
 
-    pub(crate) fn add_scoring_subdags(&mut self, scoring_subdags: Vec<CommittedSubDag>) {
+    pub(crate) fn add_scoring_subdags(&mut self, scoring_subdags: &[CommittedSubDag]) {
         self.scoring_subdag.add_subdags(scoring_subdags);
     }
 

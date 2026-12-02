@@ -3692,6 +3692,7 @@ dependencies = [
  "quinn-proto",
  "rand 0.8.5",
  "rstest",
+ "rustc-hash 2.1.1",
  "rustls",
  "serde",
  "shared-crypto",
