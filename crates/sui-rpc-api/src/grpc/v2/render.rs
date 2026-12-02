@@ -550,11 +550,11 @@ impl RpcService {
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
 /// of `effects`, from the object version each one names in `objects`.
 ///
-/// The other unchanged consensus kinds (consensus stream ended, cancelled, per-epoch config) name
-/// an object version the transaction never loaded. Callers pass object sets of different scope,
-/// either one transaction's objects or a whole checkpoint's, and a checkpoint-wide set holds such
-/// a version only when another transaction in the checkpoint wrote it. Those entries therefore
-/// get no type from any caller.
+/// Only a read-only root names a version the transaction loaded. The consensus-stream-ended kinds
+/// name the version at which the stream ended, `Cancelled` a sentinel version, and `PerEpochConfig`
+/// no version. Callers pass object sets of different scope, up to a whole checkpoint's, and a
+/// checkpoint-wide set can hold such a version because another transaction in the checkpoint wrote
+/// it. Those entries therefore get no type from any caller.
 fn annotate_effects_object_types(
     effects: &mut TransactionEffects,
     objects: &ObjectSet,
