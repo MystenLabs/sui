@@ -1141,6 +1141,7 @@ mod test {
 
         let suppressed_nodes: Arc<Mutex<HashSet<sui_simulator::task::NodeId>>> = Default::default();
         let suppressed_nodes_clone = suppressed_nodes.clone();
+        let suppressed_nodes_for_replay = suppressed_nodes.clone();
         register_fail_point("backpressure-suppressed-by-rebuild", move || {
             suppressed_nodes_clone
                 .lock()
@@ -1168,12 +1169,20 @@ mod test {
             Default::default();
         register_fail_point_async("before-handle-consensus-commit", move || {
             let node_id = sui_simulator::current_simnode_id();
-            let delay = !original_nodes.contains(&node_id) && {
-                let mut delayed_commits = delayed_commits.lock().unwrap();
-                let count = delayed_commits.entry(node_id).or_default();
-                *count += 1;
-                *count <= 20
-            };
+            // Once rebuild suppression is observed, stop delaying replay. Otherwise,
+            // execution can drain the cache between commits and prevent backpressure
+            // from pausing the consensus handler after the rebuild.
+            let delay = !original_nodes.contains(&node_id)
+                && !suppressed_nodes_for_replay
+                    .lock()
+                    .unwrap()
+                    .contains(&node_id)
+                && {
+                    let mut delayed_commits = delayed_commits.lock().unwrap();
+                    let count = delayed_commits.entry(node_id).or_default();
+                    *count += 1;
+                    *count <= 20
+                };
             async move {
                 if delay {
                     tokio::time::sleep(Duration::from_millis(200)).await;
