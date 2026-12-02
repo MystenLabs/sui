@@ -42,6 +42,7 @@ use super::{
 };
 use crate::{
     CommitIndex,
+    block_timing::{BlockTiming, wall_us},
     commit::CommitRange,
     context::Context,
     error::{ConsensusError, ConsensusResult},
@@ -169,10 +170,24 @@ impl ValidatorNetworkClient for TonicValidatorClient {
             .map(move |b| match b {
                 Ok(response) => {
                     match interpret_subscription_block(response.block, slim_enabled) {
-                        Ok(block) => Some(ExtendedSerializedBlock {
-                            block,
-                            excluded_ancestors: response.excluded_ancestors,
-                        }),
+                        Ok(block) => {
+                            let arrived = wall_us();
+                            if let SerializedBlockForm::Full(bytes) = &block {
+                                if let Some(timing) = BlockTiming::serialized(bytes) {
+                                    timing.record(
+                                        &metrics_context,
+                                        peer,
+                                        "grpc_received",
+                                        arrived,
+                                        0,
+                                    );
+                                }
+                            }
+                            Some(ExtendedSerializedBlock {
+                                block,
+                                excluded_ancestors: response.excluded_ancestors,
+                            })
+                        }
                         // A payload that does not frame as an envelope is a peer or
                         // configuration fault, not an invalid block. Ending the stream
                         // here, before anything is delivered, keeps the subscriber's
@@ -201,7 +216,19 @@ impl ValidatorNetworkClient for TonicValidatorClient {
             .map(|item| item.expect("terminated by take_while"));
         // No throttling: blocks bunched by a delayed predecessor must not be held back further.
         // The subscriber processes one block at a time, which bounds a flooding peer.
-        Ok(stream.boxed())
+        let timing_context = self.context.clone();
+        let timed_stream = stream
+            .map(move |block| {
+                let delivered = wall_us();
+                if let SerializedBlockForm::Full(bytes) = &block.block {
+                    if let Some(timing) = BlockTiming::serialized(bytes) {
+                        timing.record(&timing_context, peer, "subscriber_delivered", delivered, 0);
+                    }
+                }
+                block
+            })
+            .boxed();
+        Ok(timed_stream)
     }
 
     async fn fetch_blocks(
@@ -212,6 +239,8 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         fetch_missing_ancestors: bool,
         timeout: Duration,
     ) -> ConsensusResult<Vec<Bytes>> {
+        let fetch_started = Instant::now();
+        let requested_blocks = block_refs.len();
         let mut client = self.get_client(peer, timeout).await?;
         let max_allowed_bytes =
             max_fetch_blocks_response_bytes(&self.context, &block_refs, &fetch_after_rounds);
@@ -248,7 +277,17 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         loop {
             match stream.message().await {
                 Ok(Some(response)) => {
+                    let arrived = wall_us();
                     for b in &response.blocks {
+                        if let Some(timing) = BlockTiming::serialized(b) {
+                            timing.record(
+                                &self.context,
+                                peer,
+                                "fetch_received",
+                                arrived,
+                                fetch_started.elapsed().as_micros() as u64,
+                            );
+                        }
                         total_fetched_bytes += b.len();
                     }
                     blocks.extend(response.blocks);
@@ -280,6 +319,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
                 }
             }
         }
+        info!(target: "ptn_block_timing", local = self.context.own_index.value(), peer = peer.value(), requested_blocks, received_blocks = blocks.len(), bytes = total_fetched_bytes, elapsed_us = fetch_started.elapsed().as_micros() as u64, "PTN_BLOCK_FETCH");
         Ok(blocks)
     }
 
@@ -668,6 +708,12 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
             .await
             .map_err(|e| tonic::Status::internal(format!("{e:?}")))?
             .map(move |block| {
+                let dequeued = wall_us();
+                if let SerializedBlockForm::Full(bytes) = &block.block {
+                    if let Some(timing) = BlockTiming::serialized(bytes) {
+                        timing.record(&context, peer_index, "sender_dequeued", dequeued, 0);
+                    }
+                }
                 let label = match &block.block {
                     SerializedBlockForm::Full(_) => "full",
                     SerializedBlockForm::Slim(_) => "slim",
@@ -690,7 +736,32 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
                     .inc_by(prost::Message::encoded_len(&response) as u64);
                 Ok(response)
             });
-        Ok(Response::new(stream.boxed()))
+        let timing_context = self.context.clone();
+        let timed_stream = stream
+            .map(move |response| {
+                let handed_off = wall_us();
+                if let Ok(response) = &response {
+                    if let Ok(SerializedBlockForm::Full(bytes)) = interpret_subscription_block(
+                        response.block.clone(),
+                        timing_context
+                            .protocol_config
+                            .slim_block_propagation_enabled(),
+                    ) {
+                        if let Some(timing) = BlockTiming::serialized(&bytes) {
+                            timing.record(
+                                &timing_context,
+                                peer_index,
+                                "grpc_send_handoff",
+                                handed_off,
+                                0,
+                            );
+                        }
+                    }
+                }
+                response
+            })
+            .boxed();
+        Ok(Response::new(timed_stream))
     }
 
     type FetchBlocksStream = Iter<std::vec::IntoIter<Result<FetchBlocksResponse, tonic::Status>>>;
@@ -730,6 +801,12 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
             )
             .await
             .map_err(|e| tonic::Status::internal(format!("{e:?}")))?;
+        let ready = wall_us();
+        for bytes in &blocks {
+            if let Some(timing) = BlockTiming::serialized(bytes) {
+                timing.record(&self.context, peer_index, "fetch_response_ready", ready, 0);
+            }
+        }
         let responses: std::vec::IntoIter<Result<FetchBlocksResponse, tonic::Status>> =
             chunk_blocks(blocks, MAX_FETCH_RESPONSE_BYTES)
                 .into_iter()

@@ -15,6 +15,7 @@ use crate::{
         Block, BlockAPI, BlockTransactionVotes, BlockV1, BlockV2, BlockV3, ExtendedBlock,
         GENESIS_ROUND, SignedBlock, Slot, VerifiedBlock, max_transaction_vote_targets,
     },
+    block_timing::{BlockTiming, wall_us},
     context::Context,
     dag_state::DagState,
     leader_schedule_v3::NextCommitLeaderSchedule,
@@ -654,6 +655,16 @@ impl Proposer for ValidatorProposer {
             .observe(serialized.len() as f64);
         // Own blocks are assumed to be valid.
         let verified_block = VerifiedBlock::new_verified(signed_block, serialized);
+        let block_timing = BlockTiming::verified(&verified_block);
+        if let Some(timing) = &block_timing {
+            timing.record(
+                &self.context,
+                self.context.own_index,
+                "proposal_built",
+                wall_us(),
+                0,
+            );
+        }
 
         // Record the interval from last proposal.
         let last_proposed_block = self.last_proposed_block();
@@ -684,6 +695,16 @@ impl Proposer for ValidatorProposer {
             self.dag_state
                 .write()
                 .link_causal_history(verified_block.reference());
+        }
+
+        if let Some(timing) = &block_timing {
+            timing.record(
+                &self.context,
+                self.context.own_index,
+                "proposal_persisted",
+                wall_us(),
+                0,
+            );
         }
 
         // Now acknowledge the transactions for their inclusion to block

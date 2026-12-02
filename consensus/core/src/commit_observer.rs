@@ -10,6 +10,7 @@ use tracing::info;
 use crate::{
     CommitConsumerArgs, CommittedSubDag, ConsumerMonitor,
     block::{BlockAPI, VerifiedBlock},
+    block_timing::{BlockTiming, wall_us},
     commit::{CommitAPI, load_committed_subdag_from_store},
     commit_consumer::ReplayMode,
     commit_finalizer::{CommitFinalizer, CommitFinalizerHandle},
@@ -359,6 +360,15 @@ impl CommitObserver {
             .observe(commit.blocks.len() as f64);
 
         for block in &commit.blocks {
+            if let Some(timing) = BlockTiming::verified(block) {
+                timing.record(
+                    &self.context,
+                    block.author(),
+                    "consensus_committed",
+                    wall_us(),
+                    0,
+                );
+            }
             let latency_ms = utc_now.saturating_sub(block.timestamp_ms());
             metrics
                 .block_commit_latency
