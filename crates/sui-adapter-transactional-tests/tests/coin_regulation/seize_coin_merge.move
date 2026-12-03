@@ -3,7 +3,7 @@
 
 // Merging with a seized coin passes in either direction. Coins split from it are ordinary coins.
 
-//# init --accounts A B C --addresses test=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B C --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;

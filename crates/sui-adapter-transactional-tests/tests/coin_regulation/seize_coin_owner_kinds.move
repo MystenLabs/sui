@@ -5,7 +5,7 @@
 // object-owned Coins cannot be seized. A SeizeAuth for the ID of the sender's own Coin lifts that
 // ID's freeze.
 
-//# init --accounts A B C --addresses test=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B C --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;

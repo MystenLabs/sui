@@ -3,7 +3,7 @@
 
 // Seizing a frozen address's Coin. The seizer may split, merge, or transfer it.
 
-//# init --accounts A B --addresses test=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;

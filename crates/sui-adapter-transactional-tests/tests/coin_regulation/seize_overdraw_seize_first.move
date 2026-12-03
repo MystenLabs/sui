@@ -4,7 +4,7 @@
 // A runtime withdrawal from a seized object cannot overdraw it when it lands in the same
 // checkpoint as the seize.
 
-//# init --accounts A --addresses test=0x0 vault=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A --addresses test=0x0 vault=0x0
 
 //# publish --sender A
 module test::regulated_coin;

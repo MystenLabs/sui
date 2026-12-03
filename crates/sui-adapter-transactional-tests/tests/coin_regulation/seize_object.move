@@ -3,7 +3,7 @@
 
 // Seizing a frozen object's balance with a FrozenAddress withdrawal.
 
-//# init --accounts A --addresses test=0x0 vault=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A --addresses test=0x0 vault=0x0
 
 //# publish --sender A
 module test::regulated_coin;

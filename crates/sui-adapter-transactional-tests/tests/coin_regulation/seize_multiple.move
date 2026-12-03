@@ -4,7 +4,7 @@
 // Seizes across coin types and frozen addresses. A SeizeAuth<T> lifts its address's freeze only for
 // T, and one transaction may seize from several frozen addresses and by coin and balance at once.
 
-//# init --accounts A B C --addresses test=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B C --addresses test=0x0
 
 //# publish --sender A
 module test::coin_a {

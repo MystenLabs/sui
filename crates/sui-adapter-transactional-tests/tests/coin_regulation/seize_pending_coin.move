@@ -3,7 +3,7 @@
 
 // A Coin sent to an object's ID and not received is seized through a SeizeAuth for that ID.
 
-//# init --accounts A B --addresses test=0x0 vault=0x0 --enable-feature-flags create_freeze_list --enable-feature-flags enable_coin_regulation
+//# init --accounts A B --addresses test=0x0 vault=0x0
 
 //# publish --sender A
 module test::regulated_coin;
