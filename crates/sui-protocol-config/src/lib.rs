@@ -452,6 +452,7 @@ const MAINNET_USDB: &str =
 //              Enable coin regulation.
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
 //              validator metadata verification.
+//              Enable ML-DSA-65 account signatures on mainnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5162,6 +5163,7 @@ impl ProtocolConfig {
                     cfg.max_freeze_list_address_reads = Some(10_000);
                     cfg.feature_flags
                         .validator_metadata_require_compressed_protocol_pubkey = true;
+                    cfg.feature_flags.mldsa65_auth = true;
                 }
                 // Use this template when making changes:
                 //
