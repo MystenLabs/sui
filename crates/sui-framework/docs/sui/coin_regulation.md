@@ -39,7 +39,7 @@ unfrozen only in an epoch after the last <code><a href="../sui/coin_regulation.m
 -  [Function `is_permanently_frozen`](#sui_coin_regulation_is_permanently_frozen)
 -  [Function `is_global_pause_enabled`](#sui_coin_regulation_is_global_pause_enabled)
 -  [Function `seize_auths`](#sui_coin_regulation_seize_auths)
--  [Function `allow_global_pause`](#sui_coin_regulation_allow_global_pause)
+-  [Function `compliance_cap_allow_global_pause`](#sui_coin_regulation_compliance_cap_allow_global_pause)
 -  [Function `seize_auth_frozen_address`](#sui_coin_regulation_seize_auth_frozen_address)
 -  [Function `seize_auth_frozen_epoch`](#sui_coin_regulation_seize_auth_frozen_epoch)
 -  [Function `new_compliance_cap`](#sui_coin_regulation_new_compliance_cap)
@@ -140,7 +140,7 @@ keeps its object ID.
 <dd>
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>: bool</code>
+<code>allow_global_pause: bool</code>
 </dt>
 <dd>
  Whether this cap may globally pause <code>T</code>.
@@ -990,7 +990,7 @@ Globally pause <code>T</code>. Aborts if <code>cap</code> does not allow global 
     cap: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt;,
     _ctx: &<b>mut</b> TxContext,
 ) {
-    <b>assert</b>!(cap.<a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>, <a href="../sui/coin_regulation.md#sui_coin_regulation_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
+    <b>assert</b>!(cap.allow_global_pause, <a href="../sui/coin_regulation.md#sui_coin_regulation_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
     list.<a href="../sui/coin_regulation.md#sui_coin_regulation_coin_type_state_mut_or_add">coin_type_state_mut_or_add</a>&lt;T&gt;().paused = <b>true</b>;
     <a href="../sui/event.md#sui_event_emit">event::emit</a>(<a href="../sui/coin_regulation.md#sui_coin_regulation_CoinTypePaused">CoinTypePaused</a>&lt;T&gt;());
 }
@@ -1021,7 +1021,7 @@ Lift the global pause of <code>T</code>. Aborts if <code>cap</code> does not all
     cap: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt;,
     _ctx: &<b>mut</b> TxContext,
 ) {
-    <b>assert</b>!(cap.<a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>, <a href="../sui/coin_regulation.md#sui_coin_regulation_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
+    <b>assert</b>!(cap.allow_global_pause, <a href="../sui/coin_regulation.md#sui_coin_regulation_EGlobalPauseNotAllowed">EGlobalPauseNotAllowed</a>);
     df::get_mut_do!(&<b>mut</b> list.id, <a href="../sui/coin_regulation.md#sui_coin_regulation_CoinTypeKey">CoinTypeKey</a>&lt;T&gt;(), |state: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_CoinTypeState">CoinTypeState</a>| {
         state.paused = <b>false</b>
     });
@@ -1143,14 +1143,14 @@ The IDs of the outstanding <code><a href="../sui/coin_regulation.md#sui_coin_reg
 
 </details>
 
-<a name="sui_coin_regulation_allow_global_pause"></a>
+<a name="sui_coin_regulation_compliance_cap_allow_global_pause"></a>
 
-## Function `allow_global_pause`
+## Function `compliance_cap_allow_global_pause`
 
 Whether <code>cap</code> may globally pause <code>T</code>.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>&lt;T&gt;(cap: &<a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">sui::coin_regulation::ComplianceCap</a>&lt;T&gt;): bool
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_compliance_cap_allow_global_pause">compliance_cap_allow_global_pause</a>&lt;T&gt;(cap: &<a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">sui::coin_regulation::ComplianceCap</a>&lt;T&gt;): bool
 </code></pre>
 
 
@@ -1159,8 +1159,8 @@ Whether <code>cap</code> may globally pause <code>T</code>.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>&lt;T&gt;(cap: &<a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt;): bool {
-    cap.<a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_compliance_cap_allow_global_pause">compliance_cap_allow_global_pause</a>&lt;T&gt;(cap: &<a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt;): bool {
+    cap.allow_global_pause
 }
 </code></pre>
 
@@ -1225,7 +1225,7 @@ The epoch in which <code>frozen_address</code> was frozen. Seizing is only allow
 A new <code><a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a></code> for <code>T</code>, for a coin created through the coin registry.
 
 
-<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_new_compliance_cap">new_compliance_cap</a>&lt;T&gt;(<a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>: bool, ctx: &<b>mut</b> <a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>): <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">sui::coin_regulation::ComplianceCap</a>&lt;T&gt;
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_new_compliance_cap">new_compliance_cap</a>&lt;T&gt;(allow_global_pause: bool, ctx: &<b>mut</b> <a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>): <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">sui::coin_regulation::ComplianceCap</a>&lt;T&gt;
 </code></pre>
 
 
@@ -1235,10 +1235,10 @@ A new <code><a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap
 
 
 <pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_new_compliance_cap">new_compliance_cap</a>&lt;T&gt;(
-    <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>: bool,
+    allow_global_pause: bool,
     ctx: &<b>mut</b> TxContext,
 ): <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt; {
-    <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a> { id: <a href="../sui/object.md#sui_object_new">object::new</a>(ctx), <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a> }
+    <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a> { id: <a href="../sui/object.md#sui_object_new">object::new</a>(ctx), allow_global_pause }
 }
 </code></pre>
 
@@ -1275,8 +1275,8 @@ list.
     <b>assert</b>!(!df::exists(&list.id, key), <a href="../sui/coin_regulation.md#sui_coin_regulation_ECoinTypeStateExists">ECoinTypeStateExists</a>);
     <b>let</b> paused = <a href="../sui/coin.md#sui_coin_deny_list_v2_is_global_pause_enabled_next_epoch">coin::deny_list_v2_is_global_pause_enabled_next_epoch</a>&lt;T&gt;(<a href="../sui/deny_list.md#sui_deny_list">deny_list</a>);
     df::add(&<b>mut</b> list.id, key, <a href="../sui/coin_regulation.md#sui_coin_regulation_CoinTypeState">CoinTypeState</a> { paused, num_frozen_addresses: 0 });
-    <b>let</b> (id, <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a>) = <a href="../sui/coin.md#sui_coin_destroy_deny_cap_v2">coin::destroy_deny_cap_v2</a>(cap);
-    <b>let</b> cap = <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt; { id, <a href="../sui/coin_regulation.md#sui_coin_regulation_allow_global_pause">allow_global_pause</a> };
+    <b>let</b> (id, allow_global_pause) = <a href="../sui/coin.md#sui_coin_destroy_deny_cap_v2">coin::destroy_deny_cap_v2</a>(cap);
+    <b>let</b> cap = <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">ComplianceCap</a>&lt;T&gt; { id, allow_global_pause };
     frozen_addresses.do!(|addr| {
         <b>if</b> (
             <a href="../sui/coin.md#sui_coin_deny_list_v2_contains_next_epoch">coin::deny_list_v2_contains_next_epoch</a>&lt;T&gt;(<a href="../sui/deny_list.md#sui_deny_list">deny_list</a>, addr)

@@ -14,6 +14,7 @@ use sui::event;
 use sui::party::Party;
 use sui::vec_set::{Self, VecSet};
 
+public use fun compliance_cap_allow_global_pause as ComplianceCap.allow_global_pause;
 public use fun seize_auth_frozen_address as SeizeAuth.frozen_address;
 public use fun seize_auth_frozen_epoch as SeizeAuth.frozen_epoch;
 
@@ -38,7 +39,8 @@ const ECoinTypeStateExists: vector<u8> = "The coin type already has freeze list 
 #[error(code = 8)]
 const ETooManyFreezes: vector<u8> = "Too many addresses frozen in this transaction.";
 #[error(code = 9)]
-const ESeizeAuthNotSingleOwner: vector<u8> = "A SeizeAuth can only be transferred to a single-owner party.";
+const ESeizeAuthNotSingleOwner: vector<u8> =
+    "A SeizeAuth can only be transferred to a single-owner party.";
 
 /// The maximum number of addresses newly frozen by `freeze_address` or `permanently_freeze_address`
 /// in one transaction.
@@ -312,7 +314,7 @@ public fun seize_auths<T>(list: &FreezeList, addr: address): vector<ID> {
 }
 
 /// Whether `cap` may globally pause `T`.
-public fun allow_global_pause<T>(cap: &ComplianceCap<T>): bool {
+public fun compliance_cap_allow_global_pause<T>(cap: &ComplianceCap<T>): bool {
     cap.allow_global_pause
 }
 

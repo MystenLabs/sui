@@ -2269,7 +2269,7 @@ is_global_pause_enabled
 seize_auths
 	public fun
 	0x2::coin_regulation
-allow_global_pause
+compliance_cap_allow_global_pause
 	public fun
 	0x2::coin_regulation
 seize_auth_frozen_address
