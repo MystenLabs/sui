@@ -305,6 +305,7 @@ pub struct AuthorityMetrics {
     pub(crate) staggered_submission_excess_copies: Histogram,
     pub(crate) staggered_submission_signal_band: IntGauge,
     pub(crate) staggered_submission_active: IntGauge,
+    pub(crate) staggered_submission_node_config_enabled: IntGauge,
     pub(crate) staggered_submission_signal_transitions: IntCounterVec,
     pub(crate) staggered_submission_commit_copies: IntCounterVec,
     pub(crate) staggered_submission_band_duration_commits: HistogramVec,
@@ -638,6 +639,12 @@ impl AuthorityMetrics {
             staggered_submission_active: register_int_gauge_with_registry!(
                 "staggered_submission_active",
                 "1 if this validator staggers submissions of transactions without allowed proposers, else 0. It stays 0 while the signal runs in dry run.",
+                registry,
+            )
+            .unwrap(),
+            staggered_submission_node_config_enabled: register_int_gauge_with_registry!(
+                "staggered_submission_node_config_enabled",
+                "The gauge is 1 when the node config property enable-staggered-submission-signal is true and 0 otherwise. Staggering also requires the staggered_submission_signal protocol flag.",
                 registry,
             )
             .unwrap(),
@@ -2847,6 +2854,9 @@ impl AuthorityState {
         Self::check_protocol_version(supported_protocol_versions, epoch_store.protocol_version());
 
         let metrics = Arc::new(AuthorityMetrics::new(prometheus_registry));
+        metrics
+            .staggered_submission_node_config_enabled
+            .set(config.enable_staggered_submission_signal as i64);
         let (tx_ready_certificates, rx_ready_certificates) = unbounded_channel();
         let execution_scheduler = Arc::new(ExecutionScheduler::new(
             execution_cache_trait_pointers.object_cache_reader.clone(),

@@ -49,6 +49,28 @@ async fn setup_with_min_consensus_user_transactions_per_commit(
     TestConsensusHandlerSetup<CheckpointServiceNoop>,
     ConsensusTransaction,
 ) {
+    setup_with_options(
+        gas_price,
+        proposer_epoch,
+        defer_unpaid_amplification,
+        min_consensus_user_transactions_per_commit,
+        true,
+    )
+    .await
+}
+
+/// `enable_staggered_submission_signal` sets the node config property of the same name.
+async fn setup_with_options(
+    gas_price: u64,
+    proposer_epoch: Option<u64>,
+    defer_unpaid_amplification: bool,
+    min_consensus_user_transactions_per_commit: u64,
+    enable_staggered_submission_signal: bool,
+) -> (
+    Arc<AuthorityState>,
+    TestConsensusHandlerSetup<CheckpointServiceNoop>,
+    ConsensusTransaction,
+) {
     let (sender, keypair) = deterministic_random_account_key();
     let gas = Object::with_id_owner_for_testing(ObjectID::random(), sender);
     let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
@@ -62,6 +84,7 @@ async fn setup_with_min_consensus_user_transactions_per_commit(
         .with_starting_objects(std::slice::from_ref(&gas))
         .with_reference_gas_price(1)
         .with_protocol_config(config)
+        .with_enable_staggered_submission_signal(enable_staggered_submission_signal)
         .build()
         .await;
 
@@ -395,4 +418,30 @@ async fn within_commit_eviction_preserves_known_counts_and_ignores_system_messag
             .collect::<Vec<_>>(),
         vec![4]
     );
+}
+
+#[tokio::test]
+async fn node_config_gates_staggering() {
+    for enabled in [true, false] {
+        let (state, mut setup, transaction) = setup_with_options(1, None, false, 0, enabled).await;
+        assert_eq!(
+            state.metrics.staggered_submission_node_config_enabled.get(),
+            enabled as i64,
+        );
+        let epoch_store = state.epoch_store_for_testing();
+        let min_excess_copies = epoch_store
+            .staggered_submission()
+            .config()
+            .min_excess_copies;
+        commit_copies(&mut setup, &transaction, 1, 1).await;
+        commit_copies(&mut setup, &transaction, 2, min_excess_copies as usize + 2).await;
+        // The signal escalates as in `late_copies_activate_band_two`. Staggering follows
+        // it only when the node config enables it.
+        assert_eq!(setup.metrics.staggered_submission_signal_band.get(), 2);
+        assert_eq!(
+            setup.metrics.staggered_submission_active.get(),
+            enabled as i64
+        );
+        assert_eq!(epoch_store.staggered_submission().is_active(), enabled);
+    }
 }

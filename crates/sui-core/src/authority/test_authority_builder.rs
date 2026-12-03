@@ -69,6 +69,7 @@ pub struct TestAuthorityBuilder<'a> {
     chain_override: Option<Chain>,
     dev_inspect_disabled: bool,
     recent_submission_dedup_window_ms: Option<u64>,
+    enable_staggered_submission_signal: Option<bool>,
 }
 
 impl<'a> TestAuthorityBuilder<'a> {
@@ -192,6 +193,15 @@ impl<'a> TestAuthorityBuilder<'a> {
         self
     }
 
+    pub fn with_enable_staggered_submission_signal(mut self, enabled: bool) -> Self {
+        assert!(
+            self.enable_staggered_submission_signal
+                .replace(enabled)
+                .is_none()
+        );
+        self
+    }
+
     pub async fn build(self) -> Arc<AuthorityState> {
         // `_guard` must be declared here so it is not dropped before
         // `AuthorityPerEpochStore::new` is called
@@ -252,6 +262,9 @@ impl<'a> TestAuthorityBuilder<'a> {
 
         if let Some(cache_config) = self.cache_config {
             config.execution_cache = cache_config;
+        }
+        if let Some(enabled) = self.enable_staggered_submission_signal {
+            config.enable_staggered_submission_signal = enabled;
         }
 
         let keypair = if let Some(keypair) = self.node_keypair {
