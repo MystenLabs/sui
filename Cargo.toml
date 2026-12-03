@@ -701,13 +701,13 @@ move-abstract-stack = { path = "external-crates/move/crates/move-abstract-stack"
 move-analyzer = { path = "external-crates/move/crates/move-analyzer" }
 move-trace-format = { path = "external-crates/move/crates/move-trace-format" }
 
-fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
-fastcrypto-threshold = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
-fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f", package = "fastcrypto-zkp" }
-fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f", features = [
+fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "b2164c4a18c8cfb36bcb0be8e0b215c516035632" }
+fastcrypto-threshold = { git = "https://github.com/MystenLabs/fastcrypto", rev = "b2164c4a18c8cfb36bcb0be8e0b215c516035632" }
+fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "b2164c4a18c8cfb36bcb0be8e0b215c516035632", package = "fastcrypto-zkp" }
+fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "b2164c4a18c8cfb36bcb0be8e0b215c516035632", features = [
   "experimental",
 ] }
-fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
+fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "b2164c4a18c8cfb36bcb0be8e0b215c516035632" }
 passkey-types = { version = "0.4.0" }
 passkey-client = { version = "0.4.0" }
 passkey-authenticator = { version = "0.4.0" }
@@ -729,9 +729,9 @@ anemo-cli = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab
 anemo-tower = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
 
 # core-types from the new sdk for use in gRPC
-sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "598fa9832363e50bed11f8d2435be16b550b745b", features = [ "hash", "serde" ] }
-sui-crypto = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "598fa9832363e50bed11f8d2435be16b550b745b", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin", "mldsa65" ] }
-sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "598fa9832363e50bed11f8d2435be16b550b745b", features = [ "unstable" ] }
+sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "1890f9e42241fa58988fafcaa2cb9925cfe6d7dc", features = [ "hash", "serde" ] }
+sui-crypto = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "1890f9e42241fa58988fafcaa2cb9925cfe6d7dc", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin", "mldsa65" ] }
+sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "1890f9e42241fa58988fafcaa2cb9925cfe6d7dc", features = [ "unstable" ] }
 
 ### Workspace Members ###
 anemo-benchmark = { path = "crates/anemo-benchmark" }
