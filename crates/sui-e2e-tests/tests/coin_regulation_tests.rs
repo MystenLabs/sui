@@ -51,13 +51,13 @@ use test_cluster::{TestCluster, TestClusterBuilder};
 use tonic::IntoRequest;
 
 /// The FreezeList must be created by the end-of-epoch transaction when a chain upgrades to
-/// protocol version 145, since only freshly-created networks get it at genesis.
+/// protocol version 146, since only freshly-created networks get it at genesis.
 #[sim_test]
 async fn test_create_freeze_list_object_at_upgrade() {
     let test_cluster = TestClusterBuilder::new()
-        .with_protocol_version(144.into())
+        .with_protocol_version(145.into())
         .with_epoch_duration_ms(10000)
-        .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(144, 145))
+        .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(145, 146))
         .build()
         .await;
 
@@ -74,7 +74,7 @@ async fn test_create_freeze_list_object_at_upgrade() {
         });
     }
 
-    test_cluster.wait_for_protocol_version(145.into()).await;
+    test_cluster.wait_for_protocol_version(146.into()).await;
     // The upgrade completes in epoch 1, whose end-of-epoch transaction creates the FreezeList.
     test_cluster.wait_for_epoch_all_nodes(2).await;
 
@@ -417,7 +417,7 @@ async fn test_migration_end_to_end() {
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 }
 
-/// A chain upgrades from protocol version 144 to 145, which enables coin regulation. In the
+/// A chain upgrades from protocol version 145 to 146, which enables coin regulation. In the
 /// upgrade epoch the FreezeList does not exist yet, so the legacy deny list decides, every node
 /// agrees on the effects, and no effects list the FreezeList. Once it exists, a freeze is enforced.
 #[sim_test]
@@ -426,9 +426,9 @@ async fn test_regulated_coin_in_upgrade_epoch() {
         .with_num_validators(4)
         .with_test_cluster_builder_cb(Box::new(|builder| {
             builder
-                .with_protocol_version(144.into())
+                .with_protocol_version(145.into())
                 .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
-                    144, 145,
+                    145, 146,
                 ))
                 .disable_fullnode_pruning()
         }));
@@ -444,13 +444,13 @@ async fn test_regulated_coin_in_upgrade_epoch() {
         coin_type: coin_type_name.clone(),
     };
 
-    assert_epoch_state(&env.env, 0, 144, false);
+    assert_epoch_state(&env.env, 0, 145, false);
     env.transfer_coin(issuer, env.coins[0], denied).await;
     env.legacy_deny(denied).await;
 
     env.env.cluster.trigger_reconfiguration().await;
     env.env.update_all_gas().await;
-    assert_epoch_state(&env.env, 1, 145, false);
+    assert_epoch_state(&env.env, 1, 146, false);
 
     let mut upgrade_epoch_fx = vec![];
     let tx = env
@@ -527,11 +527,11 @@ async fn test_regulated_coin_in_upgrade_epoch() {
         &env.coin_type,
         &[(clean, COIN_VALUE - 40), (issuer, 40)],
     );
-    assert_epoch_state(&env.env, 1, 145, false);
+    assert_epoch_state(&env.env, 1, 146, false);
 
     env.env.cluster.trigger_reconfiguration().await;
     env.env.update_all_gas().await;
-    assert_epoch_state(&env.env, 2, 145, true);
+    assert_epoch_state(&env.env, 2, 146, true);
 
     // The deny list entry written in the upgrade epoch is in force.
     let tx = env
@@ -2655,7 +2655,7 @@ fn assert_balance_writes(
 }
 
 /// Asserts every node's epoch and protocol version, and whether the FreezeList exists there.
-/// The coin regulation flags are on from version 145.
+/// The coin regulation flags are on from version 146.
 fn assert_epoch_state(env: &TestEnv, epoch: u64, protocol_version: u64, freeze_list: bool) {
     for handle in env.cluster.all_node_handles() {
         handle.with(|node| {
@@ -2664,7 +2664,7 @@ fn assert_epoch_state(env: &TestEnv, epoch: u64, protocol_version: u64, freeze_l
             assert_eq!(epoch_store.epoch(), epoch);
             let config = epoch_store.protocol_config();
             assert_eq!(config.version.as_u64(), protocol_version);
-            let enabled = protocol_version >= 145;
+            let enabled = protocol_version >= 146;
             assert_eq!(config.create_freeze_list(), enabled);
             assert_eq!(config.enable_coin_regulation(), enabled);
             assert_eq!(epoch_store.freeze_list_exists(), freeze_list);
