@@ -216,14 +216,18 @@ pub(crate) fn seized_coins<'a>(
     seize_auths: &SeizeAuths,
     sender: SuiAddress,
     inputs: impl IntoIterator<Item = &'a Object>,
-) -> SeizedCoins {
+) -> Result<SeizedCoins, ExecutionError> {
     let mut seized_coins = SeizedCoins::new();
     for object in inputs {
         if seized_coin_address(seize_auths, sender, object).is_some() {
-            seized_coins.insert(object.id());
+            let is_new = seized_coins.insert(object.id());
+            assert_invariant!(
+                is_new,
+                "An object is an input at most once, as checked at signing"
+            );
         }
     }
-    seized_coins
+    Ok(seized_coins)
 }
 
 /// Drops from `coin_owners` the coin types migrated from the legacy deny list as of the assigned

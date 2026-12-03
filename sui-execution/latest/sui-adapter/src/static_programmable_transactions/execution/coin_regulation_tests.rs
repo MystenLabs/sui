@@ -433,8 +433,20 @@ impl SeizeFixture {
 
     fn seized_coins_in(&self, epoch: EpochId) -> SeizedCoins {
         let seize_auths = sender_seize_auths(self.sender, epoch, self.inputs.values());
-        seized_coins(&seize_auths, self.sender, self.inputs.values())
+        seized_coins(&seize_auths, self.sender, self.inputs.values()).unwrap()
     }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "An object is an input at most once")
+)]
+fn duplicate_seized_coin_is_an_invariant_violation() {
+    let f = SeizeFixture::by_owner();
+    let seize_auths = sender_seize_auths(f.sender, SEIZE_EPOCH, f.inputs.values());
+    let error = seized_coins(&seize_auths, f.sender, [&f.coin, &f.coin]).unwrap_err();
+    assert_eq!(error.kind(), &ExecutionErrorKind::InvariantViolation);
 }
 
 #[test]

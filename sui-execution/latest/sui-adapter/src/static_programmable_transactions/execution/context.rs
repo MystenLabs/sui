@@ -371,7 +371,7 @@ where
             let sender = tx_context.sender();
             let seize_auths =
                 sender_seize_auths(sender, tx_context.epoch(), input_objects.iter().copied());
-            let seized_coins = coin_regulation::seized_coins(&seize_auths, sender, input_objects);
+            let seized_coins = coin_regulation::seized_coins(&seize_auths, sender, input_objects)?;
             (seize_auths, seized_coins)
         };
         let address_balance_seizes =
