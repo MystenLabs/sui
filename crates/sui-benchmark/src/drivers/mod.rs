@@ -343,7 +343,7 @@ impl BenchmarkStats {
             ",",
         )));
         row.add_cell(Cell::new(format_num_with_separators(
-            self.total_gas_used * 60 * 60 / self.duration.as_secs(),
+            self.total_gas_used * 60 * 60 / self.duration.as_secs().max(1),
             3,
             ",",
         )));
@@ -413,8 +413,8 @@ impl BenchmarkCmp<'_> {
         ]
     }
     pub fn cmp_tps(&self) -> Comparison {
-        let old_tps = self.old.num_success_txes / self.old.duration.as_secs();
-        let new_tps = self.new.num_success_txes / self.new.duration.as_secs();
+        let old_tps = self.old.num_success_txes / self.old.duration.as_secs().max(1);
+        let new_tps = self.new.num_success_txes / self.new.duration.as_secs().max(1);
         let diff = new_tps as i64 - old_tps as i64;
         let diff_ratio = diff as f64 / old_tps as f64;
         let speedup = 1.0 + diff_ratio;
@@ -429,30 +429,18 @@ impl BenchmarkCmp<'_> {
     }
     pub fn cmp_error_rate(&self) -> Comparison {
         // A batched-only run in which nothing executed has no transactions at all.
-        let error_rate = |s: &BenchmarkStats| {
-            let total = s.num_error_txes + s.num_success_txes;
-            if total == 0 {
-                0.0
-            } else {
-                s.num_error_txes as f64 / total as f64
-            }
+        let error_percent = |s: &BenchmarkStats| {
+            100.0 * s.num_error_txes as f64 / (s.num_error_txes + s.num_success_txes).max(1) as f64
         };
-        let old_error_rate = error_rate(self.old);
-        let new_error_rate = error_rate(self.new);
-        let diff_ratio = if old_error_rate > 0.0 {
-            (new_error_rate - old_error_rate) / old_error_rate
-        } else if new_error_rate > 0.0 {
-            f64::INFINITY
-        } else {
-            0.0
-        };
+        let old = error_percent(self.old);
+        let new = error_percent(self.new);
+        let diff_ratio = if new == old { 0.0 } else { (new - old) / old };
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "error_rate".to_string(),
-            old_value: format!("{:.2}", old_error_rate),
-            new_value: format!("{:.2}", new_error_rate),
-            // In percentage points, since Comparison::diff is an integer.
-            diff: ((new_error_rate - old_error_rate) * 100.0).round() as i64,
+            old_value: format!("{old:.2}%"),
+            new_value: format!("{new:.2}%"),
+            diff: (new - old).round() as i64,
             diff_ratio,
             speedup,
         }
