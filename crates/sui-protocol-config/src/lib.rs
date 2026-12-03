@@ -453,6 +453,7 @@ const MAINNET_USDB: &str =
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
 //              validator metadata verification.
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
+//              Reject ML-DSA-65 in the legacy multisig format.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -868,6 +869,10 @@ struct FeatureFlags {
     // multisig members.
     #[serde(skip_serializing_if = "is_false")]
     mldsa65_auth: bool,
+
+    // Reject ML-DSA-65 in the legacy multisig format, which sui-rust-sdk cannot represent.
+    #[serde(skip_serializing_if = "is_false")]
+    reject_mldsa65_in_legacy_multisig: bool,
 
     // Reject an overflowing x-coordinate r + n in `secp256r1_ecrecover` instead of wrapping it.
     #[serde(skip_serializing_if = "is_false")]
@@ -5172,6 +5177,7 @@ impl ProtocolConfig {
                 }
                 145 => {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
+                    cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
                     cfg.max_freeze_list_address_reads = Some(10_000);

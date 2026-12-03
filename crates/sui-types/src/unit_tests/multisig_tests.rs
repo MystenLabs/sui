@@ -794,9 +794,26 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     }
 
     config.set_mldsa65_auth_for_testing(true);
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(false);
     for tx in &signed {
         tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
             .unwrap();
+    }
+
+    // With `reject_mldsa65_in_legacy_multisig`, only the legacy format (signed[1]) is rejected.
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(true);
+    for (i, tx) in signed.iter().enumerate() {
+        let result = tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config));
+        if i == 1 {
+            assert!(matches!(
+                result.unwrap_err().into_inner(),
+                crate::error::SuiErrorKind::UserInputError {
+                    error: crate::error::UserInputError::Unsupported(msg)
+                } if msg.contains("legacy multisig")
+            ));
+        } else {
+            result.unwrap();
+        }
     }
 }
 

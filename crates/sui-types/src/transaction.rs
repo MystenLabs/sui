@@ -4532,6 +4532,15 @@ impl SenderSignedData {
                     if multisig.uses_mldsa65() && !config.mldsa65_auth() {
                         return Err(mldsa65_multisig_unsupported());
                     }
+                    // The SDKs cannot represent ML-DSA-65 in the legacy format.
+                    if multisig.uses_mldsa65() && config.reject_mldsa65_in_legacy_multisig() {
+                        return Err(SuiErrorKind::UserInputError {
+                            error: UserInputError::Unsupported(
+                                "ML-DSA-65 is not supported in legacy multisig".to_string(),
+                            ),
+                        }
+                        .into());
+                    }
                 }
             }
         }
