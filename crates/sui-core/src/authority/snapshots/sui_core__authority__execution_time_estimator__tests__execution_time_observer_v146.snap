@@ -1,0 +1,157 @@
+---
+source: crates/sui-core/src/authority/execution_time_estimator.rs
+expression: snapshot_data
+---
+protocol_version: 146
+consensus_observations:
+  - - MakeMoveVec
+    - observations:
+        - - 0
+          - ~
+        - - 4
+          - secs: 0
+            nanos: 28000000
+        - - 5
+          - secs: 0
+            nanos: 19000000
+        - - 1
+          - secs: 0
+            nanos: 25000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 25000000
+  - - MergeCoins
+    - observations:
+        - - 6
+          - secs: 0
+            nanos: 63000000
+        - - 1
+          - secs: 0
+            nanos: 21000000
+        - - 2
+          - secs: 0
+            nanos: 32000000
+        - - 7
+          - secs: 0
+            nanos: 0
+      stake_weighted_median:
+        secs: 0
+        nanos: 32000000
+  - - SplitCoins
+    - observations:
+        - - 0
+          - ~
+        - - 3
+          - secs: 0
+            nanos: 78000000
+        - - 7
+          - secs: 0
+            nanos: 70000000
+        - - 3
+          - secs: 0
+            nanos: 61000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 70000000
+  - - TransferObjects
+    - observations:
+        - - 5
+          - secs: 0
+            nanos: 91000000
+        - - 0
+          - ~
+        - - 0
+          - ~
+        - - 3
+          - secs: 0
+            nanos: 38000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 91000000
+  - - Upgrade
+    - observations:
+        - - 7
+          - secs: 0
+            nanos: 996000000
+        - - 4
+          - secs: 0
+            nanos: 295000000
+        - - 10
+          - secs: 0
+            nanos: 920000000
+        - - 7
+          - secs: 0
+            nanos: 756000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 920000000
+  - - MoveEntryPoint:
+        package: "0x0000000000000000000000000000000000000000000000000000000000000001"
+        module: coin
+        function: transfer
+        type_arguments: []
+    - observations:
+        - - 7
+          - secs: 0
+            nanos: 404000000
+        - - 6
+          - secs: 0
+            nanos: 162000000
+        - - 9
+          - secs: 0
+            nanos: 268000000
+        - - 7
+          - secs: 0
+            nanos: 346000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 346000000
+  - - MoveEntryPoint:
+        package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+        module: nft
+        function: mint
+        type_arguments: []
+    - observations:
+        - - 10
+          - secs: 0
+            nanos: 428000000
+        - - 10
+          - secs: 0
+            nanos: 253000000
+        - - 8
+          - secs: 0
+            nanos: 453000000
+        - - 8
+          - secs: 0
+            nanos: 499000000
+      stake_weighted_median:
+        secs: 0
+        nanos: 453000000
+transaction_estimates:
+  - - coin_transfer_call
+    - secs: 0
+      nanos: 346000000
+  - - mixed_move_calls
+    - secs: 0
+      nanos: 799000000
+  - - native_commands_with_observations
+    - secs: 0
+      nanos: 436000000
+  - - transfer_objects_5_items
+    - secs: 0
+      nanos: 546000000
+  - - split_coins_2_amounts
+    - secs: 0
+      nanos: 210000000
+  - - merge_coins_1_sources
+    - secs: 0
+      nanos: 64000000
+  - - make_move_vec_2_elements
+    - secs: 0
+      nanos: 75000000
+  - - mixed_commands
+    - secs: 0
+      nanos: 414000000
+  - - upgrade_package
+    - secs: 0
+      nanos: 920000000

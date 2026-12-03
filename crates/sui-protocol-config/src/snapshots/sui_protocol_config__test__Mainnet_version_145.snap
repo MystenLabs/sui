@@ -84,7 +84,6 @@ feature_flags:
   mldsa65_auth: true
   reject_mldsa65_in_legacy_multisig: true
   secp256r1_ecrecover_checks_x_below_p: true
-  secp256r1_strict_public_keys: true
   complete_effects_size_estimate: true
   authority_capabilities_v2: true
   rethrow_serialization_type_layout_errors: true
@@ -172,7 +171,6 @@ feature_flags:
   split_checkpoints_in_consensus_handler: true
   consensus_always_accept_system_transactions: true
   validator_metadata_verify_v2: true
-  validator_metadata_require_compressed_protocol_pubkey: true
   defer_owned_object_double_spend: true
   allowed_proposers: true
   staggered_submission_signal: true
@@ -199,8 +197,6 @@ feature_flags:
   disable_effects_tx_dependencies: true
   merge_colliding_deferrals: true
   disable_id_leak_verifier: true
-  create_freeze_list: true
-  enable_coin_regulation: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000
@@ -281,7 +277,6 @@ max_meter_ticks_per_package: 16000000
 object_runtime_max_num_cached_objects: 1000
 object_runtime_max_num_cached_objects_system_tx: 16000
 object_runtime_max_loaded_child_value_size: 5000000
-max_freeze_list_address_reads: 10000
 object_runtime_max_num_store_entries: 1000
 object_runtime_max_num_store_entries_system_tx: 16000
 base_tx_cost_fixed: 1000
@@ -291,10 +286,6 @@ package_publish_cost_per_byte: 80
 package_publish_charge_fixed: 1000000000
 package_publish_charge_per_module: 10000000
 package_publish_charge_per_dependency: 10000000
-mutable_system_object_input_charge_ids:
-  - 00000000000000000000000000000000000000000000000000000000000000cf
-  - 00000000000000000000000000000000000000000000000000000000000000fa
-mutable_system_object_input_charge: 250000000
 obj_access_cost_read_per_byte: 15
 obj_access_cost_read_per_package_kb: 154
 obj_access_cost_mutate_per_byte: 40
