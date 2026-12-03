@@ -78,12 +78,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --split-release)
             fetch '+refs/heads/releases/*:refs/remotes/origin/releases/*'
-            set_split "$(git -C "$sui_dir" for-each-ref --sort=-version:refname --count=1 \
-                --format='%(refname)' 'refs/remotes/origin/releases/sui-v*-release')"
-            [[ -n $split_rev ]] || { echo "no origin/releases/sui-v*-release branch" >&2; exit 1; }
+            release=$(git -C "$sui_dir" for-each-ref --sort=-version:refname --count=1 \
+                --format='%(refname)' 'refs/remotes/origin/releases/sui-v*-release')
+            [[ -n $release ]] || { echo "no origin/releases/sui-v*-release branch" >&2; exit 1; }
+            set_split "$release"
             shift
             ;;
         *) break ;;
+    esac
+done
+for arg in "$@"; do
+    case $arg in
+        --split | --split-merge-base | --split-release) echo "$usage" >&2; exit 1 ;;
     esac
 done
 

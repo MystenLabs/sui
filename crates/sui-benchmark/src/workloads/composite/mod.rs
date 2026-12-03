@@ -1743,10 +1743,8 @@ impl Payload for CompositePayload {
             transactions.push(self.generate_multisig_transaction(rgp, current_epoch));
         }
 
-        // Validators reject every gasless SUI transfer on a chain whose allowlist leaves SUI out,
-        // and a batch with a gasless tx forgoes soft-bundle submission, so such chains get none.
-        // The draw comes before the allowlist check, so the allowlist does not change the rng
-        // stream of a config whose gasless_probability is 0.
+        // Validators reject gasless SUI transfers unless the allowlist has SUI. The draw comes
+        // before that check so the allowlist does not change the rng stream at probability 0.
         if !address_balance_gas_disabled
             && !gasless_disabled(system_state.protocol_config.as_ref())
             && rng.gen_bool(self.config.gasless_probability as f64)
