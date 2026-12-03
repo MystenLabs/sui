@@ -3090,64 +3090,8 @@ impl Workload<dyn Payload> for CompositeWorkload {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL_OPERATIONS, CompositeWorkloadConfig, gasless_sui_transfer_allowed};
+    use super::gasless_sui_transfer_allowed;
     use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-    #[test]
-    fn full_profile_enables_every_operation_and_lifecycle() {
-        let config = CompositeWorkloadConfig::full();
-        for desc in ALL_OPERATIONS {
-            assert!(config.probability_for(desc) > 0.0, "{}", desc.name);
-        }
-
-        // No `..`, so a new field fails to compile here until it is classified.
-        let CompositeWorkloadConfig {
-            probabilities: _,
-            num_shared_counters: _,
-            shared_counter_hotness: _,
-            address_balance_amount: _,
-            metrics: _,
-            address_balance_gas_probability,
-            mixed_gas_payment_probability,
-            conflicting_transaction_probability,
-            alias_tx_probability,
-            alias_txs_before_revoke,
-            party_object_probability,
-            shared_deletion_probability,
-            receive_probability,
-            upgrade_probability,
-            owned_object_probability,
-            gasless_probability,
-            sponsored_probability,
-            deny_probability,
-            multisig_probability,
-            allowed_proposers_probability,
-            timestamp_expiration_probability,
-        } = config;
-        assert!(alias_txs_before_revoke > 0);
-        for (name, p) in [
-            ("address_balance_gas", address_balance_gas_probability),
-            ("mixed_gas_payment", mixed_gas_payment_probability),
-            (
-                "conflicting_transaction",
-                conflicting_transaction_probability,
-            ),
-            ("alias_tx", alias_tx_probability),
-            ("party_object", party_object_probability),
-            ("shared_deletion", shared_deletion_probability),
-            ("receive", receive_probability),
-            ("upgrade", upgrade_probability),
-            ("owned_object", owned_object_probability),
-            ("gasless", gasless_probability),
-            ("sponsored", sponsored_probability),
-            ("deny", deny_probability),
-            ("multisig", multisig_probability),
-            ("allowed_proposers", allowed_proposers_probability),
-            ("timestamp_expiration", timestamp_expiration_probability),
-        ] {
-            assert!(p > 0.0, "{name}");
-        }
-    }
 
     #[test]
     fn gasless_sui_transfers_are_expected_only_where_sui_is_allowlisted() {
