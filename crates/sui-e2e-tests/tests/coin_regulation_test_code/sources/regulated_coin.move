@@ -3,9 +3,15 @@
 
 module coin_regulation_test_code::regulated_coin;
 
+use sui::balance;
 use sui::coin;
 
 public struct REGULATED_COIN has drop {}
+
+/// An object account: its ID holds a `Balance<REGULATED_COIN>` in the accumulator.
+public struct Vault has key {
+    id: UID,
+}
 
 const NUM_COINS: u64 = 8;
 
@@ -24,4 +30,13 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
     transfer::public_transfer(deny_cap, ctx.sender());
     transfer::public_freeze_object(treasury_cap);
     transfer::public_freeze_object(metadata);
+}
+
+public fun new_vault(ctx: &mut TxContext) {
+    transfer::transfer(Vault { id: object::new(ctx) }, ctx.sender());
+}
+
+public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
+    let withdrawal = balance::withdraw_funds_from_object<REGULATED_COIN>(&mut vault.id, amount);
+    balance::redeem_funds(withdrawal).send_funds(recipient);
 }

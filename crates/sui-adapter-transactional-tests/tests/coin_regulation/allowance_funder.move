@@ -74,3 +74,15 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C object(8,0)
 //> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));
+
+// Control: C's SeizeAuth for B is live in this epoch.
+//# programmable --sender C --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0) @C
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+
+// A seize may not share a transaction with an allowance withdrawal.
+//# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0)
+//> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));
+//> 2: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(4));
+//> 3: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(2), Input(3));

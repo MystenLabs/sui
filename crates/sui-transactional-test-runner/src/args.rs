@@ -907,7 +907,10 @@ impl SuiValue {
                     Balance::maybe_get_balance_type_param(&type_tag).ok_or_else(|| {
                         anyhow::anyhow!("seize only supports Balance<T> types, got: {}", type_tag)
                     })?;
-                let seize_auth = Self::resolve_object(fake_id, None, test_adapter)?.id();
+                let seize_auth = match test_adapter.fake_to_real_object_id(fake_id) {
+                    Some(id) => id,
+                    None => bail!("INVALID TEST. Unknown object, object({})", fake_id),
+                };
                 CallArg::FundsWithdrawal(FundsWithdrawalArg::balance_from_frozen_address(
                     amount,
                     inner_type,
