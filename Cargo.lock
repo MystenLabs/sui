@@ -5445,7 +5445,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto"
 version = "0.1.12"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5509,7 +5509,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-derive"
 version = "0.1.5"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "quote",
  "syn 2.0.117",
@@ -5518,7 +5518,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-pq"
 version = "0.1.0"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "bincode 1.3.3",
  "digest 0.10.7",
@@ -5535,7 +5535,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-threshold"
 version = "0.1.1"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "bcs",
  "digest 0.10.7",
@@ -5556,7 +5556,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-vdf"
 version = "0.1.1"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "bcs",
  "fastcrypto",
@@ -5573,7 +5573,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-zkp"
 version = "0.1.5"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=a7e5734c6078ec8cc8cfb57ace0364a591f42894#a7e5734c6078ec8cc8cfb57ace0364a591f42894"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=2c63cf392404222cd651a9569b30ab5326ada14f#2c63cf392404222cd651a9569b30ab5326ada14f"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -9287,9 +9287,9 @@ dependencies = [
 
 [[package]]
 name = "mysten-mldsa-native-rs"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5231855e373e808df1b5e3db04233163ece09bec5866fbd8035cc2a7cdfdd831"
+checksum = "55f032af88096efb243ec0437d9d3221e99bd36dccff6b76b2935154b30f3312"
 dependencies = [
  "cc",
  "cpufeatures 0.2.9",
