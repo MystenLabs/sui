@@ -998,6 +998,12 @@ impl Signer<Signature> for Secp256r1KeyPair {
 //
 // ML-DSA-65 Sui Signature port
 //
+/// An ML-DSA-65 (FIPS 204) user signature, encoded as `flag || signature || public key`.
+///
+/// Like the other schemes, it signs the Blake2b-256 digest of the intent message, and the FIPS 204
+/// context string is empty: the intent is what separates Sui's domains. An ML-DSA-65 key used for
+/// Sui must therefore not sign for any other protocol, since a signature it makes there could be
+/// valid on Sui.
 // Boxed: the 5,262-byte envelope would otherwise dominate every enum carrying a `Signature`.
 #[derive(Clone, Debug, JsonSchema, PartialEq, Eq, Hash)]
 pub struct MLDSA65SuiSignature(
