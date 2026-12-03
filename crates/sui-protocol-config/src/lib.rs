@@ -5179,7 +5179,6 @@ impl ProtocolConfig {
                 }
                 145 => {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
-                    // Devnet (v139) and testnet (v143) already have it.
                     cfg.feature_flags.mldsa65_auth = true;
                     cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
                     cfg.feature_flags.create_freeze_list = true;
