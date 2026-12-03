@@ -719,7 +719,8 @@ fn test_multisig_mldsa65_hybrid() {
 }
 
 /// Flag off rejects any ML-DSA-65 part of a multisig, in both formats, even
-/// when only the classical member signs.
+/// when only the classical member signs. Flag on accepts it in both formats,
+/// until `reject_mldsa65_in_legacy_multisig` closes the legacy format.
 #[test]
 fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
@@ -756,9 +757,10 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     let mldsa_sig = GenericSignature::from(Signature::new_secure(&intent_msg, &mldsa_kp))
         .to_compressed()
         .unwrap();
+    let legacy_multisig = MultiSigLegacy::combine(vec![ed_sig.clone()], legacy_pk).unwrap();
     let signed = [
-        GenericSignature::MultiSig(MultiSig::combine(vec![ed_sig.clone()], multisig_pk).unwrap()),
-        GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(vec![ed_sig], legacy_pk).unwrap()),
+        GenericSignature::MultiSig(MultiSig::combine(vec![ed_sig], multisig_pk).unwrap()),
+        GenericSignature::MultiSigLegacy(legacy_multisig.clone()),
         GenericSignature::MultiSig(MultiSig::insecure_new(vec![mldsa_sig], 1, classical_pk)),
     ]
     .map(|sig| SenderSignedData::new(tx_data.clone(), vec![sig]));
@@ -781,8 +783,51 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     }
 
     config.set_mldsa65_auth_for_testing(true);
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(false);
     for tx in &signed {
         tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
             .unwrap();
     }
+
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(true);
+    let [upgraded, legacy, unchecked] = &signed;
+    for tx in [upgraded, unchecked] {
+        tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+            .unwrap();
+    }
+    let err = legacy
+        .validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.into_inner(),
+            crate::error::SuiErrorKind::UserInputError {
+                error: crate::error::UserInputError::Unsupported(msg)
+            } if msg.contains("legacy multisig format")
+        ),
+        "expected Unsupported for the legacy format once it rejects ML-DSA-65"
+    );
+
+    // The same authenticator in the upgraded format passes the check and verifies for the
+    // same sender, so the committee keeps its address.
+    let converted = MultiSig::try_from(legacy_multisig).unwrap();
+    assert_eq!(SuiAddress::from(converted.get_pk()), sender);
+    SenderSignedData::new(
+        tx_data.clone(),
+        vec![GenericSignature::MultiSig(converted.clone())],
+    )
+    .validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+    .unwrap();
+    converted
+        .verify_claims(
+            &intent_msg,
+            sender,
+            &VerifyParams {
+                accept_mldsa65_in_multisig: true,
+                additional_multisig_checks: true,
+                ..Default::default()
+            },
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .unwrap();
 }
