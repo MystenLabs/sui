@@ -2248,6 +2248,9 @@ destroy_seize_auth
 transfer_seize_auth
 	public fun
 	0x2::coin_regulation
+party_transfer_seize_auth
+	public fun
+	0x2::coin_regulation
 enable_global_pause
 	public fun
 	0x2::coin_regulation
@@ -2269,10 +2272,10 @@ seize_auths
 allow_global_pause
 	public fun
 	0x2::coin_regulation
-frozen_address
+seize_auth_frozen_address
 	public fun
 	0x2::coin_regulation
-frozen_epoch
+seize_auth_frozen_epoch
 	public fun
 	0x2::coin_regulation
 new_compliance_cap

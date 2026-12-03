@@ -1721,6 +1721,49 @@ async fn test_seize_with_address_balance_gas_short_of_either_reservation() {
     assert_balances_on_all_nodes(&env.env, &env.coin_type, &expected);
 }
 
+/// A `SeizeAuth` party-transferred to its holder is a consensus input. It seizes a coin and an
+/// address balance, and once it is destroyed its address can be unfrozen.
+#[sim_test]
+async fn test_seize_with_party_seize_auth() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    env.send_funds(env.coins[0], frozen).await;
+    env.transfer_coin(issuer, env.coins[1], frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+    env.party_transfer_seize_auth(seize_auth).await;
+    let owner = env.object(seize_auth).await.owner.clone();
+    assert!(
+        matches!(owner, Owner::ConsensusAddressOwner { owner, .. } if owner == issuer),
+        "{owner:?}"
+    );
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let tx = env
+        .seize_transfer_tx(env.coins[1], seize_auth, issuer)
+        .await;
+    env.execute_ok(tx).await;
+    assert_coin(&env, env.coins[1], issuer, COIN_VALUE).await;
+
+    env.env.update_all_gas().await;
+    let gas = env.env.get_gas_for_sender(issuer)[0];
+    let tx = env
+        .seize_and_destroy_tx(frozen, 400, seize_auth, false, gas)
+        .await;
+    let (digest, effects) = env.execute_ok(tx).await;
+    env.env
+        .cluster
+        .wait_for_tx_settlement_all_nodes(&[digest])
+        .await;
+    assert_effects_match_on_all_nodes(&env.env, &[&effects]);
+    assert_balances_on_all_nodes(&env.env, &env.coin_type, &[(frozen, 600), (issuer, 400)]);
+
+    env.env.cluster.trigger_reconfiguration().await;
+    env.regulate("unfreeze_address", Some(frozen)).await;
+}
+
 /// The value of each coin minted by the test package.
 const COIN_VALUE: u64 = 1_000;
 
@@ -2079,10 +2122,9 @@ impl RegulatedCoinEnv {
         coin_type: TypeTag,
         seize_auth: ObjectID,
     ) -> TransactionData {
-        let seize_auth_ref = self.object_ref(seize_auth).await;
+        let seize_auth_arg = self.object_arg(seize_auth).await;
         let ptb = builder.ptb_builder_mut();
-        ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth_ref))
-            .unwrap();
+        ptb.obj(seize_auth_arg).unwrap();
         let withdrawal = ptb
             .funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
                 amount,
@@ -2143,10 +2185,10 @@ impl RegulatedCoinEnv {
         recipient: SuiAddress,
     ) -> TransactionData {
         let coin = self.object_arg(coin).await;
-        let seize_auth = self.object_ref(seize_auth).await;
+        let seize_auth = self.object_arg(seize_auth).await;
         let mut builder = self.env.tx_builder(self.issuer);
         let ptb = builder.ptb_builder_mut();
-        ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
+        ptb.obj(seize_auth).unwrap();
         let coin = ptb.obj(coin).unwrap();
         ptb.transfer_arg(recipient, coin);
         builder.build()
@@ -2241,6 +2283,31 @@ impl RegulatedCoinEnv {
             ident_str!("public_party_transfer").to_owned(),
             vec![coin_type],
             vec![coin, party],
+        );
+        let tx = builder.build();
+        self.execute_ok(tx).await;
+    }
+
+    /// Party-transfers the issuer's `seize_auth` to the issuer.
+    async fn party_transfer_seize_auth(&mut self, seize_auth: ObjectID) {
+        let seize_auth = self.object_ref(seize_auth).await;
+        let mut builder = self.env.tx_builder(self.issuer);
+        let ptb = builder.ptb_builder_mut();
+        let seize_auth = ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
+        let owner = ptb.pure(self.issuer).unwrap();
+        let party = ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("party").to_owned(),
+            ident_str!("single_owner").to_owned(),
+            vec![],
+            vec![owner],
+        );
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("coin_regulation").to_owned(),
+            ident_str!("party_transfer_seize_auth").to_owned(),
+            vec![self.coin_type.clone()],
+            vec![seize_auth, party],
         );
         let tx = builder.build();
         self.execute_ok(tx).await;
@@ -2408,7 +2475,7 @@ impl RegulatedCoinEnv {
         unfreeze: bool,
         gas: ObjectRef,
     ) -> TransactionData {
-        let seize_auth_ref = self.object_ref(seize_auth).await;
+        let seize_auth_arg = self.object_arg(seize_auth).await;
         let freeze_list = self.shared_mut_arg(SUI_FREEZE_LIST_OBJECT_ID).await;
         let cap = self.object_ref(self.cap).await;
         let mut builder = self.env.tx_builder_with_gas(self.issuer, gas);
@@ -2423,9 +2490,7 @@ impl RegulatedCoinEnv {
             .unwrap();
         redeem_and_send(ptb, self.coin_type.clone(), withdrawal, self.issuer);
         let freeze_list = ptb.obj(freeze_list).unwrap();
-        let seize_auth = ptb
-            .obj(ObjectArg::ImmOrOwnedObject(seize_auth_ref))
-            .unwrap();
+        let seize_auth = ptb.obj(seize_auth_arg).unwrap();
         ptb.programmable_move_call(
             SUI_FRAMEWORK_PACKAGE_ID,
             ident_str!("coin_regulation").to_owned(),

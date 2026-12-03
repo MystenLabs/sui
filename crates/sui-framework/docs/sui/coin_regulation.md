@@ -32,6 +32,7 @@ unfrozen only in an epoch after the last <code><a href="../sui/coin_regulation.m
 -  [Function `issue_seize_auth`](#sui_coin_regulation_issue_seize_auth)
 -  [Function `destroy_seize_auth`](#sui_coin_regulation_destroy_seize_auth)
 -  [Function `transfer_seize_auth`](#sui_coin_regulation_transfer_seize_auth)
+-  [Function `party_transfer_seize_auth`](#sui_coin_regulation_party_transfer_seize_auth)
 -  [Function `enable_global_pause`](#sui_coin_regulation_enable_global_pause)
 -  [Function `disable_global_pause`](#sui_coin_regulation_disable_global_pause)
 -  [Function `is_frozen`](#sui_coin_regulation_is_frozen)
@@ -39,8 +40,8 @@ unfrozen only in an epoch after the last <code><a href="../sui/coin_regulation.m
 -  [Function `is_global_pause_enabled`](#sui_coin_regulation_is_global_pause_enabled)
 -  [Function `seize_auths`](#sui_coin_regulation_seize_auths)
 -  [Function `allow_global_pause`](#sui_coin_regulation_allow_global_pause)
--  [Function `frozen_address`](#sui_coin_regulation_frozen_address)
--  [Function `frozen_epoch`](#sui_coin_regulation_frozen_epoch)
+-  [Function `seize_auth_frozen_address`](#sui_coin_regulation_seize_auth_frozen_address)
+-  [Function `seize_auth_frozen_epoch`](#sui_coin_regulation_seize_auth_frozen_epoch)
 -  [Function `new_compliance_cap`](#sui_coin_regulation_new_compliance_cap)
 -  [Function `migrate_from_deny_list`](#sui_coin_regulation_migrate_from_deny_list)
 -  [Function `create`](#sui_coin_regulation_create)
@@ -153,7 +154,7 @@ keeps its object ID.
 
 ## Struct `SeizeAuth`
 
-Authorizes seizing coin type <code>T</code> from <code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a></code>.
+Authorizes seizing coin type <code>T</code> from <code>frozen_address</code>.
 
 
 <pre><code><b>public</b> <b>struct</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;<b>phantom</b> T&gt; <b>has</b> key
@@ -172,16 +173,16 @@ Authorizes seizing coin type <code>T</code> from <code><a href="../sui/coin_regu
 <dd>
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>: <b>address</b></code>
+<code>frozen_address: <b>address</b></code>
 </dt>
 <dd>
  The address this authorizes seizing from.
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: u64</code>
+<code>frozen_epoch: u64</code>
 </dt>
 <dd>
- The epoch in which <code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a></code> was frozen.
+ The epoch in which <code>frozen_address</code> was frozen.
 </dd>
 </dl>
 
@@ -297,7 +298,7 @@ The value under <code><a href="../sui/coin_regulation.md#sui_coin_regulation_Fro
  The IDs of the outstanding <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a></code>s for this address.
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: u64</code>
+<code>frozen_epoch: u64</code>
 </dt>
 <dd>
  The epoch in which this address was frozen.
@@ -420,7 +421,7 @@ Event: the address was permanently frozen for <code>T</code>.
 
 ## Struct `SeizeAuthIssued`
 
-Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;</code> was issued for <code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a></code>.
+Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;</code> was issued for <code>frozen_address</code>.
 
 
 <pre><code><b>public</b> <b>struct</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthIssued">SeizeAuthIssued</a>&lt;<b>phantom</b> T&gt; <b>has</b> <b>copy</b>, drop
@@ -440,7 +441,7 @@ Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth"
  The ID of the issued <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a></code>.
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>: <b>address</b></code>
+<code>frozen_address: <b>address</b></code>
 </dt>
 <dd>
  The address it authorizes seizing from.
@@ -454,7 +455,7 @@ Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth"
 
 ## Struct `SeizeAuthDestroyed`
 
-Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;</code> for <code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a></code> was destroyed.
+Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;</code> for <code>frozen_address</code> was destroyed.
 
 
 <pre><code><b>public</b> <b>struct</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthDestroyed">SeizeAuthDestroyed</a>&lt;<b>phantom</b> T&gt; <b>has</b> <b>copy</b>, drop
@@ -474,7 +475,7 @@ Event: a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth"
  The ID of the destroyed <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a></code>.
 </dd>
 <dt>
-<code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>: <b>address</b></code>
+<code>frozen_address: <b>address</b></code>
 </dt>
 <dd>
  The address it authorized seizing from.
@@ -701,6 +702,16 @@ Variant <code>Permanent</code>
 
 
 
+<a name="sui_coin_regulation_ESeizeAuthNotSingleOwner"></a>
+
+
+
+<pre><code>#[error]
+<b>const</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_ESeizeAuthNotSingleOwner">ESeizeAuthNotSingleOwner</a>: vector&lt;u8&gt; = b"A <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a> can only be transferred to a single-owner <a href="../sui/party.md#sui_party">party</a>.";
+</code></pre>
+
+
+
 <a name="sui_coin_regulation_MAX_FREEZES_PER_TRANSACTION"></a>
 
 The maximum number of addresses newly frozen by <code><a href="../sui/coin_regulation.md#sui_coin_regulation_freeze_address">freeze_address</a></code> or <code><a href="../sui/coin_regulation.md#sui_coin_regulation_permanently_freeze_address">permanently_freeze_address</a></code>
@@ -770,7 +781,7 @@ Unfreeze <code>addr</code> for <code>T</code>. Aborts unless <code>addr</code> i
 ) {
     <b>let</b> key = <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressKey">FrozenAddressKey</a>&lt;T&gt;(addr);
     <b>assert</b>!(df::exists(&list.id, key), <a href="../sui/coin_regulation.md#sui_coin_regulation_ENotFrozen">ENotFrozen</a>);
-    <b>let</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressState">FrozenAddressState</a> { <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auths">seize_auths</a>, <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: _, unfreeze_lock } = df::remove(
+    <b>let</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressState">FrozenAddressState</a> { <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auths">seize_auths</a>, frozen_epoch: _, unfreeze_lock } = df::remove(
         &<b>mut</b> list.id,
         key,
     );
@@ -857,12 +868,12 @@ Issue a <code><a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">
     <b>let</b> state: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressState">FrozenAddressState</a> = df::borrow_mut(&<b>mut</b> list.id, key);
     <b>let</b> auth = <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt; {
         id: <a href="../sui/object.md#sui_object_new">object::new</a>(ctx),
-        <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>: addr,
-        <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: state.<a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>,
+        frozen_address: addr,
+        frozen_epoch: state.frozen_epoch,
     };
     <b>let</b> id = <a href="../sui/object.md#sui_object_id">object::id</a>(&auth);
     state.<a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auths">seize_auths</a>.insert(id);
-    <a href="../sui/event.md#sui_event_emit">event::emit</a>(<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthIssued">SeizeAuthIssued</a>&lt;T&gt; { id, <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>: addr });
+    <a href="../sui/event.md#sui_event_emit">event::emit</a>(<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthIssued">SeizeAuthIssued</a>&lt;T&gt; { id, frozen_address: addr });
     auth
 }
 </code></pre>
@@ -888,18 +899,18 @@ Destroy <code>auth</code> and remove it from its address's outstanding <code><a 
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_destroy_seize_auth">destroy_seize_auth</a>&lt;T&gt;(list: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_FreezeList">FreezeList</a>, auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;, ctx: &<b>mut</b> TxContext) {
-    <b>let</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a> { id, <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>, <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: _ } = auth;
+    <b>let</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a> { id, frozen_address, frozen_epoch: _ } = auth;
     <b>let</b> auth_id = id.to_inner();
     <b>let</b> state: &<b>mut</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressState">FrozenAddressState</a> = df::borrow_mut(
         &<b>mut</b> list.id,
-        <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressKey">FrozenAddressKey</a>&lt;T&gt;(<a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>),
+        <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressKey">FrozenAddressKey</a>&lt;T&gt;(frozen_address),
     );
     state.<a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auths">seize_auths</a>.remove(&auth_id);
     <b>if</b> (state.unfreeze_lock != UnfreezeLock::Permanent) {
         state.unfreeze_lock = UnfreezeLock::UntilEpoch(ctx.epoch() + 1);
     };
     id.delete();
-    <a href="../sui/event.md#sui_event_emit">event::emit</a>(<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthDestroyed">SeizeAuthDestroyed</a>&lt;T&gt; { id: auth_id, <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a> });
+    <a href="../sui/event.md#sui_event_emit">event::emit</a>(<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuthDestroyed">SeizeAuthDestroyed</a>&lt;T&gt; { id: auth_id, frozen_address });
 }
 </code></pre>
 
@@ -925,6 +936,32 @@ Transfer <code>auth</code> to <code>recipient</code>.
 
 <pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_transfer_seize_auth">transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;, recipient: <b>address</b>) {
     <a href="../sui/transfer.md#sui_transfer_transfer">transfer::transfer</a>(auth, recipient)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_coin_regulation_party_transfer_seize_auth"></a>
+
+## Function `party_transfer_seize_auth`
+
+Transfer <code>auth</code> to <code><a href="../sui/party.md#sui_party">party</a></code>. Aborts if <code><a href="../sui/party.md#sui_party">party</a></code> does not have a single owner.
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_party_transfer_seize_auth">party_transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;, <a href="../sui/party.md#sui_party">party</a>: <a href="../sui/party.md#sui_party_Party">sui::party::Party</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_party_transfer_seize_auth">party_transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;, <a href="../sui/party.md#sui_party">party</a>: Party) {
+    <b>assert</b>!(<a href="../sui/party.md#sui_party">party</a>.is_single_owner(), <a href="../sui/coin_regulation.md#sui_coin_regulation_ESeizeAuthNotSingleOwner">ESeizeAuthNotSingleOwner</a>);
+    <a href="../sui/transfer.md#sui_transfer_party_transfer">transfer::party_transfer</a>(auth, <a href="../sui/party.md#sui_party">party</a>)
 }
 </code></pre>
 
@@ -1131,14 +1168,14 @@ Whether <code>cap</code> may globally pause <code>T</code>.
 
 </details>
 
-<a name="sui_coin_regulation_frozen_address"></a>
+<a name="sui_coin_regulation_seize_auth_frozen_address"></a>
 
-## Function `frozen_address`
+## Function `seize_auth_frozen_address`
 
 The address <code>auth</code> authorizes seizing from.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;): <b>address</b>
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auth_frozen_address">seize_auth_frozen_address</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;): <b>address</b>
 </code></pre>
 
 
@@ -1147,8 +1184,8 @@ The address <code>auth</code> authorizes seizing from.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;): <b>address</b> {
-    auth.<a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a>
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auth_frozen_address">seize_auth_frozen_address</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;): <b>address</b> {
+    auth.frozen_address
 }
 </code></pre>
 
@@ -1156,14 +1193,14 @@ The address <code>auth</code> authorizes seizing from.
 
 </details>
 
-<a name="sui_coin_regulation_frozen_epoch"></a>
+<a name="sui_coin_regulation_seize_auth_frozen_epoch"></a>
 
-## Function `frozen_epoch`
+## Function `seize_auth_frozen_epoch`
 
-The epoch in which <code><a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_address">frozen_address</a></code> was frozen. Seizing is only allowed in a later epoch.
+The epoch in which <code>frozen_address</code> was frozen. Seizing is only allowed in a later epoch.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;): u64
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auth_frozen_epoch">seize_auth_frozen_epoch</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;): u64
 </code></pre>
 
 
@@ -1172,8 +1209,8 @@ The epoch in which <code><a href="../sui/coin_regulation.md#sui_coin_regulation_
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;): u64 {
-    auth.<a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auth_frozen_epoch">seize_auth_frozen_epoch</a>&lt;T&gt;(auth: &<a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;): u64 {
+    auth.frozen_epoch
 }
 </code></pre>
 
@@ -1313,7 +1350,7 @@ Freeze <code>addr</code> for <code>T</code> and count it in <code>T</code>'s sta
         key,
         <a href="../sui/coin_regulation.md#sui_coin_regulation_FrozenAddressState">FrozenAddressState</a> {
             <a href="../sui/coin_regulation.md#sui_coin_regulation_seize_auths">seize_auths</a>: <a href="../sui/vec_set.md#sui_vec_set_empty">vec_set::empty</a>(),
-            <a href="../sui/coin_regulation.md#sui_coin_regulation_frozen_epoch">frozen_epoch</a>: ctx.epoch(),
+            frozen_epoch: ctx.epoch(),
             unfreeze_lock,
         },
     );

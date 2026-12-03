@@ -157,5 +157,5 @@ Epoch advanced: 2
 task 23, lines 112-113:
 // Aborts: the vault's SeizeAuth for B is outstanding.
 //# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(1,3) @B --type-args test::regulated_coin::REGULATED_COIN --sender A
-Error: Transaction Effects Status: Move Abort in sui::coin_regulation::unfreeze_address (function index 1) at offset 32 at line 169 with clever code 3
-Debug of error: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("coin_regulation") }, function: 1, instruction: 32, function_name: Some("unfreeze_address") }, 13835903206062161927) at command Some(0)
+Error: Transaction Effects Status: Move Abort in sui::coin_regulation::unfreeze_address (function index 1) at offset 32 at line 175 with clever code 3
+Debug of error: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("coin_regulation") }, function: 1, instruction: 32, function_name: Some("unfreeze_address") }, 13835903231831965703) at command Some(0)
