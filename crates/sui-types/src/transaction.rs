@@ -3523,6 +3523,8 @@ impl TransactionDataAPI for TransactionDataV1 {
         epoch: EpochId,
     ) -> UserInputResult<()> {
         let invalid = |error: String| UserInputError::InvalidWithdrawReservation { error };
+        // One per address keeps `SeizeAuths` keyed by address. Keying it by address and `T` would
+        // lift the limit.
         let mut frozen_addresses = BTreeSet::new();
         for object in input_objects.iter().filter_map(|input| input.as_object()) {
             let Some((_, frozen, _)) = parse_seize_auth(object) else {
