@@ -449,6 +449,7 @@ const MAINNET_USDB: &str =
 //              duplicates included, that it requires.
 // Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
 //              Reject ML-DSA-65 members in the legacy multisig format.
+//              Enable ML-DSA-65 account signatures on mainnet.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
@@ -5178,6 +5179,8 @@ impl ProtocolConfig {
                 }
                 145 => {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
+                    // Devnet (v139) and testnet (v143) already have it.
+                    cfg.feature_flags.mldsa65_auth = true;
                     cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
