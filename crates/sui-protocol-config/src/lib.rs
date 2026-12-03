@@ -448,6 +448,7 @@ const MAINNET_USDB: &str =
 //              windows. Add a minimum number of user transactions per consensus commit,
 //              duplicates included, that it requires.
 // Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
+//              Reject ML-DSA-65 members in the legacy multisig format.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
@@ -868,6 +869,11 @@ struct FeatureFlags {
     // multisig members.
     #[serde(skip_serializing_if = "is_false")]
     mldsa65_auth: bool,
+
+    // Reject ML-DSA-65 members in the deprecated legacy multisig format. The upgraded format
+    // still accepts them under `mldsa65_auth`.
+    #[serde(skip_serializing_if = "is_false")]
+    reject_mldsa65_in_legacy_multisig: bool,
 
     // Reject an overflowing x-coordinate r + n in `secp256r1_ecrecover` instead of wrapping it.
     #[serde(skip_serializing_if = "is_false")]
@@ -5172,6 +5178,7 @@ impl ProtocolConfig {
                 }
                 145 => {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
+                    cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
                     cfg.max_freeze_list_address_reads = Some(10_000);
