@@ -770,9 +770,10 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     let mldsa_sig = GenericSignature::from(Signature::new_secure(&intent_msg, &mldsa_kp))
         .to_compressed()
         .unwrap();
+    let legacy_multisig = MultiSigLegacy::combine(vec![ed_sig.clone()], legacy_pk).unwrap();
     let signed = [
-        GenericSignature::MultiSig(MultiSig::combine(vec![ed_sig.clone()], multisig_pk).unwrap()),
-        GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(vec![ed_sig], legacy_pk).unwrap()),
+        GenericSignature::MultiSig(MultiSig::combine(vec![ed_sig], multisig_pk).unwrap()),
+        GenericSignature::MultiSigLegacy(legacy_multisig.clone()),
         GenericSignature::MultiSig(MultiSig::insecure_new(vec![mldsa_sig], 1, classical_pk)),
     ]
     .map(|sig| SenderSignedData::new(tx_data.clone(), vec![sig]));
@@ -819,6 +820,29 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
         ),
         "expected Unsupported for the legacy format once it rejects ML-DSA-65"
     );
+
+    // The same authenticator in the upgraded format passes the check and verifies for the
+    // same sender, so the committee keeps its address.
+    let converted = MultiSig::try_from(legacy_multisig).unwrap();
+    assert_eq!(SuiAddress::from(converted.get_pk()), sender);
+    SenderSignedData::new(
+        tx_data.clone(),
+        vec![GenericSignature::MultiSig(converted.clone())],
+    )
+    .validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+    .unwrap();
+    converted
+        .verify_claims(
+            &intent_msg,
+            sender,
+            &VerifyParams {
+                accept_mldsa65_in_multisig: true,
+                additional_multisig_checks: true,
+                ..Default::default()
+            },
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .unwrap();
 }
 
 fn verify_personal_message(
