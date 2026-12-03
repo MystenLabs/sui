@@ -160,65 +160,56 @@ async fn main() -> Result<()> {
                 .await
         })
     });
-    let joined = handle.join();
-    if let Err(err) = joined {
-        Err(anyhow!("Failed to join client runtime: {:?}", err))
-    } else {
-        // send signal to stop the server runtime
-        bench_setup
-            .shutdown_notifier
-            .send(())
-            .expect("Failed to stop server runtime");
-        bench_setup
-            .server_handle
-            .join()
-            .expect("Failed to join the server handle");
-        match joined {
-            Ok(result) => match result {
-                Ok((benchmark_stats, stress_stats)) => {
-                    let benchmark_table = benchmark_stats.to_table();
-                    eprintln!("Benchmark Report:");
-                    eprintln!("{}", benchmark_table);
+    let result = handle
+        .join()
+        .map_err(|err| anyhow!("Failed to join client runtime: {:?}", err))?;
+    // send signal to stop the server runtime
+    bench_setup
+        .shutdown_notifier
+        .send(())
+        .expect("Failed to stop server runtime");
+    bench_setup
+        .server_handle
+        .join()
+        .expect("Failed to join the server handle");
+    let (benchmark_stats, stress_stats) = result?;
+    let benchmark_table = benchmark_stats.to_table();
+    eprintln!("Benchmark Report:");
+    eprintln!("{}", benchmark_table);
 
-                    if stress_stat_collection {
-                        eprintln!("Stress Performance Report:");
-                        let stress_stats_table = stress_stats.to_table();
-                        eprintln!("{}", stress_stats_table);
-                    }
-
-                    if !prev_benchmark_stats_path.is_empty() {
-                        let data = std::fs::read_to_string(&prev_benchmark_stats_path)?;
-                        let prev_stats: BenchmarkStats = serde_json::from_str(&data)?;
-                        let cmp = BenchmarkCmp {
-                            new: &benchmark_stats,
-                            old: &prev_stats,
-                        };
-                        let cmp_table = cmp.to_table();
-                        eprintln!(
-                            "Benchmark Comparison Report[{}]:",
-                            prev_benchmark_stats_path
-                        );
-                        eprintln!("{}", cmp_table);
-                    }
-                    if !curr_benchmark_stats_path.is_empty() {
-                        let serialized = serde_json::to_string(&benchmark_stats)?;
-                        std::fs::write(curr_benchmark_stats_path, serialized)?;
-                    }
-
-                    if let Some(min_tps) = min_tps {
-                        let actual_tps = benchmark_stats.num_success_txes as f64
-                            / benchmark_stats.duration.as_secs_f64().max(1.0);
-                        if actual_tps < min_tps {
-                            return Err(anyhow!(
-                                "TPS {actual_tps:.2} is below minimum threshold {min_tps}"
-                            ));
-                        }
-                    }
-                }
-                Err(e) => return Err(e),
-            },
-            Err(_) => unreachable!("a join error returned above"),
-        }
-        Ok(())
+    if stress_stat_collection {
+        eprintln!("Stress Performance Report:");
+        let stress_stats_table = stress_stats.to_table();
+        eprintln!("{}", stress_stats_table);
     }
+
+    if !prev_benchmark_stats_path.is_empty() {
+        let data = std::fs::read_to_string(&prev_benchmark_stats_path)?;
+        let prev_stats: BenchmarkStats = serde_json::from_str(&data)?;
+        let cmp = BenchmarkCmp {
+            new: &benchmark_stats,
+            old: &prev_stats,
+        };
+        let cmp_table = cmp.to_table();
+        eprintln!(
+            "Benchmark Comparison Report[{}]:",
+            prev_benchmark_stats_path
+        );
+        eprintln!("{}", cmp_table);
+    }
+    if !curr_benchmark_stats_path.is_empty() {
+        let serialized = serde_json::to_string(&benchmark_stats)?;
+        std::fs::write(curr_benchmark_stats_path, serialized)?;
+    }
+
+    if let Some(min_tps) = min_tps {
+        let actual_tps = benchmark_stats.num_success_txes as f64
+            / benchmark_stats.duration.as_secs_f64().max(1.0);
+        if actual_tps < min_tps {
+            return Err(anyhow!(
+                "TPS {actual_tps:.2} is below minimum threshold {min_tps}"
+            ));
+        }
+    }
+    Ok(())
 }
