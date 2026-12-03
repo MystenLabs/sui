@@ -13,6 +13,8 @@ seed: 1
 # Pauses are derp's default (1/200 of scheduling choices, 10us..100ms); spelled out here.
 pause: { chance: 1/200, for: 10us..100ms }
 stop-after: 1200s        # the stress clients normally end the run first
+# Any death the run did not inject fails it, a restarted node's included.
+fail-on-death: on
 # stress builds Move packages from this checkout's crates and examples, at paths
 # fixed when it was compiled, and backtraces read the binaries under target.
 # A relative entry is resolved from this file.
