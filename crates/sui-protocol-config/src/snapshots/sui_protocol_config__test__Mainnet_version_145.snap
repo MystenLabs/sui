@@ -81,6 +81,7 @@ feature_flags:
   soft_bundle: true
   enable_coin_deny_list_v2: true
   passkey_auth: true
+  mldsa65_auth: true
   reject_mldsa65_in_legacy_multisig: true
   secp256r1_ecrecover_checks_x_below_p: true
   secp256r1_strict_public_keys: true

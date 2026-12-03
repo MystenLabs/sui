@@ -454,6 +454,7 @@ const MAINNET_USDB: &str =
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
 //              validator metadata verification.
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
+//              Enable ML-DSA-65 account signatures on mainnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5189,6 +5190,7 @@ impl ProtocolConfig {
                         AccountAddress::from_hex_literal("0xcf").unwrap(),
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
+                    cfg.feature_flags.mldsa65_auth = true;
                 }
                 // Use this template when making changes:
                 //
