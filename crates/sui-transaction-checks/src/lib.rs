@@ -5,6 +5,10 @@ pub mod deny;
 
 pub use checked::*;
 
+#[cfg(test)]
+#[path = "unit_tests/check_objects_tests.rs"]
+mod check_objects_tests;
+
 #[sui_macros::with_checked_arithmetic]
 mod checked {
     use std::collections::{BTreeMap, HashSet};
@@ -30,6 +34,7 @@ mod checked {
     };
     use sui_types::{
         base_types::{SequenceNumber, SuiAddress},
+        coin_regulation::{seized_coin_address, sender_seize_auths},
         coin_reservation::ParsedDigest,
         error::SuiError,
         fp_bail, fp_ensure,
@@ -200,12 +205,13 @@ mod checked {
             gas,
             transaction,
         )?;
-        check_objects(transaction, input_objects, protocol_config)?;
-        check_replay_protection(transaction, input_objects)?;
         // Unlike allowances, nothing in Move authorizes a seize, so certificates are checked too.
+        // `check_objects` relies on it allowing one SeizeAuth per frozen address.
         if protocol_config.enable_coin_regulation() {
             transaction.check_seize_auth_inputs(input_objects, epoch)?;
         }
+        check_objects(transaction, input_objects, protocol_config, epoch)?;
+        check_replay_protection(transaction, input_objects)?;
 
         if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
             check_gasless_object_inputs(input_objects, protocol_config)?;
@@ -420,12 +426,14 @@ mod checked {
     }
 
     /// Check all the objects used in the transaction against the database, and ensure
-    /// that they are all the correct version and number.
+    /// that they are all the correct version and number. An owned coin that the sender seizes may
+    /// belong to another address.
     #[instrument(level = "trace", skip_all)]
-    fn check_objects(
+    pub(crate) fn check_objects(
         transaction: &TransactionData,
         objects: &InputObjects,
         protocol_config: &ProtocolConfig,
+        epoch: EpochId,
     ) -> UserInputResult<()> {
         // We require that mutable objects cannot show up more than once.
         let mut used_objects: HashSet<SuiAddress> = HashSet::new();
@@ -458,6 +466,12 @@ mod checked {
 
         let gas_coins: HashSet<ObjectID> =
             HashSet::from_iter(transaction.gas().iter().map(|obj_ref| obj_ref.0));
+        // The SeizeAuths that let the sender use coins of frozen addresses or frozen coin IDs.
+        let seize_auths = sender_seize_auths(
+            transaction.sender(),
+            epoch,
+            objects.iter().filter_map(|o| o.as_object()),
+        );
         for object in objects.iter() {
             let input_object_kind = object.input_object_kind;
 
@@ -466,6 +480,15 @@ mod checked {
                     // For Gas Object, we check the object is owned by gas owner
                     let owner_address = if gas_coins.contains(&object.id()) {
                         transaction.gas_owner()
+                    } else if protocol_config.enable_coin_regulation()
+                        && let Owner::AddressOwner(coin_owner)
+                        | Owner::ConsensusAddressOwner {
+                            owner: coin_owner, ..
+                        } = &object.owner
+                        && seized_coin_address(&seize_auths, transaction.sender(), object).is_some()
+                    {
+                        // The sender's SeizeAuth stands in for the coin owner's signature.
+                        *coin_owner
                     } else {
                         transaction.sender()
                     };

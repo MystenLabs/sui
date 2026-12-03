@@ -15,7 +15,7 @@ use crate::{
         execution::{
             self,
             balance_tracking::{self, ObjectData},
-            coin_regulation::{self, AddressBalanceSeizes},
+            coin_regulation::{self, AddressBalanceSeizes, SeizedCoins},
             trace_utils,
             values::{Local, Locals, Value},
         },
@@ -284,6 +284,7 @@ where
     /// The sender's usable SeizeAuth inputs
     seize_auths: SeizeAuths,
     address_balance_seizes: AddressBalanceSeizes,
+    seized_coins: SeizedCoins,
 }
 
 impl Locations {
@@ -365,9 +366,13 @@ where
             .iter()
             .map(|(_, m)| env.read_object(&m.id))
             .collect::<Result<Vec<_>, _>>()?;
-        let seize_auths = {
+        let (seize_auths, seized_coins) = {
             let tx_context = tx_context.borrow();
-            sender_seize_auths(tx_context.sender(), tx_context.epoch(), input_objects)
+            let sender = tx_context.sender();
+            let seize_auths =
+                sender_seize_auths(sender, tx_context.epoch(), input_objects.iter().copied());
+            let seized_coins = coin_regulation::seized_coins(&seize_auths, sender, input_objects)?;
+            (seize_auths, seized_coins)
         };
         let address_balance_seizes =
             address_balance_seizes(&seize_auths, &input_withdrawal_metadata)?;
@@ -477,6 +482,7 @@ where
             gas_coin_transfer: None,
             seize_auths,
             address_balance_seizes,
+            seized_coins,
         })
     }
 
@@ -575,7 +581,10 @@ where
                 )?;
             } else if owner.is_shared() {
                 by_value_shared_objects.insert(id);
-            } else if matches!(owner, Owner::ConsensusAddressOwner { .. }) {
+            } else if matches!(owner, Owner::ConsensusAddressOwner { .. })
+                && !self.seized_coins.contains(&id)
+            {
+                // The sender may use a seized coin, which it does not own.
                 consensus_owner_objects.insert(id, owner.clone());
             }
         }

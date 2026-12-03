@@ -8,6 +8,7 @@ use crate::digests::TransactionDigest;
 use crate::gas_coin::GAS;
 use crate::in_memory_storage::InMemoryStorage;
 use crate::object::{MoveObject, Object, Owner};
+use crate::parse_sui_type_tag;
 use crate::storage::{BackingPackageStore, PackageObject};
 use std::collections::BTreeMap;
 
@@ -336,4 +337,62 @@ fn sender_seize_auths_are_owned_by_the_sender_and_usable() {
             (d, GAS::type_tag())
         ])
     );
+}
+
+fn coin_object(coin_type: &TypeTag, coin_id: ObjectID, owner: Owner) -> Object {
+    Object::new_move(
+        MoveObject::new_coin(coin_type.clone(), SequenceNumber::from_u64(1), coin_id, 10),
+        owner,
+        TransactionDigest::genesis_marker(),
+    )
+}
+
+#[test]
+fn seized_coin_address_is_the_owner_or_id_with_a_seize_auth() {
+    let sender: SuiAddress = id("0x1550e5").into();
+    let frozen: SuiAddress = id("0xb0b").into();
+    let frozen_coin_id = id("0xc01");
+    let rc = parse_sui_type_tag("0x123::rc::RC").unwrap();
+    let other_type = parse_sui_type_tag("0x123::other::OTHER").unwrap();
+    let seize_auths = SeizeAuths::from([(frozen, rc.clone()), (frozen_coin_id.into(), rc.clone())]);
+    let seized = |object: Object| seized_coin_address(&seize_auths, sender, &object);
+    let consensus = |owner| Owner::ConsensusAddressOwner {
+        start_version: SequenceNumber::from_u64(1),
+        owner,
+    };
+    let shared = Owner::Shared {
+        initial_shared_version: SequenceNumber::from_u64(1),
+    };
+
+    for owner in [Owner::AddressOwner(frozen), consensus(frozen)] {
+        assert_eq!(seized(coin_object(&rc, id("0xc02"), owner)), Some(frozen));
+    }
+    for owner in [Owner::AddressOwner(alice()), shared.clone()] {
+        assert_eq!(
+            seized(coin_object(&rc, frozen_coin_id, owner)),
+            Some(frozen_coin_id.into())
+        );
+    }
+    assert_eq!(
+        seized(coin_object(
+            &rc,
+            frozen_coin_id,
+            Owner::AddressOwner(frozen)
+        )),
+        Some(frozen)
+    );
+
+    let not_seized = [
+        coin_object(&other_type, id("0xc03"), Owner::AddressOwner(frozen)),
+        coin_object(&rc, id("0xc04"), Owner::AddressOwner(alice())),
+        coin_object(&rc, id("0xc05"), shared),
+        coin_object(&rc, frozen_coin_id, Owner::ObjectOwner(frozen)),
+        coin_object(&rc, frozen_coin_id, Owner::Immutable),
+        coin_object(&rc, frozen_coin_id, Owner::AddressOwner(sender)),
+        coin_object(&rc, frozen_coin_id, consensus(sender)),
+        seize_auth_object(frozen, 0, Owner::AddressOwner(frozen)),
+    ];
+    for object in not_seized {
+        assert_eq!(seized(object), None);
+    }
 }

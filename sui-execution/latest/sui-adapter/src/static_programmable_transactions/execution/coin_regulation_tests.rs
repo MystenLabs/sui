@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::coin_regulation::{
-    AddressBalanceSeizes, check_address_balance_seizes, check_address_reads, check_touched_types,
-    touched_coin_types,
+    AddressBalanceSeizes, SeizedCoins, check_address_balance_seizes, check_address_reads,
+    check_touched_types, seized_coins, touched_coin_types,
 };
 use move_binary_format::errors::VMError;
 use move_core_types::vm_status::StatusCode;
@@ -19,10 +19,10 @@ use sui_types::{
     accumulator_event::AccumulatorEvent,
     accumulator_root::AccumulatorValue as AccumulatorRootValue,
     balance::Balance,
-    base_types::{SequenceNumber, SuiAddress},
+    base_types::{EpochId, ObjectID, SequenceNumber, SuiAddress},
     coin_regulation::{
         CoinTypeKey, CoinTypeState, FreezeListField, FrozenAddressKey, FrozenAddressState,
-        SeizeAuths, UnfreezeLock, coin_type_name,
+        SeizeAuth, SeizeAuths, UnfreezeLock, coin_type_name, sender_seize_auths,
     },
     collection_types::VecSet,
     digests::TransactionDigest,
@@ -30,9 +30,10 @@ use sui_types::{
     error::{ExecutionError, VMMemoryLimitExceededSubStatusCode},
     execution_status::ExecutionErrorKind,
     gas_coin::GAS,
+    id::UID,
     in_memory_storage::InMemoryStorage,
     metrics::ExecutionMetrics,
-    object::{Object, Owner},
+    object::{MoveObject, Object, Owner},
     parse_sui_type_tag,
 };
 
@@ -338,4 +339,184 @@ fn address_balance_seize_splits_are_limited_by_the_reservation() {
     check(vec![merge(y, &a, 5), split(y, &b, 5)]).unwrap();
     assert_denied(check(vec![split(y, &a, 1)]), y, &a);
     assert_denied(check(vec![split(y, &a, 0)]), y, &a);
+}
+
+/// An epoch after the freeze recorded by `seize_auth`.
+const SEIZE_EPOCH: EpochId = 1;
+
+fn seize_auth(coin_type: &TypeTag, frozen: SuiAddress, owner: SuiAddress) -> Object {
+    seize_auth_at(coin_type, frozen, owner, 0)
+}
+
+fn seize_auth_at(
+    coin_type: &TypeTag,
+    frozen: SuiAddress,
+    owner: SuiAddress,
+    frozen_epoch: EpochId,
+) -> Object {
+    let auth = SeizeAuth {
+        id: UID::new(ObjectID::random()),
+        frozen_address: frozen,
+        frozen_epoch,
+    };
+    let object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            SeizeAuth::type_(coin_type.clone()).into(),
+            false,
+            SequenceNumber::from_u64(1),
+            bcs::to_bytes(&auth).unwrap(),
+            256,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        object,
+        Owner::AddressOwner(owner),
+        TransactionDigest::genesis_marker(),
+    )
+}
+
+struct SeizeFixture {
+    sender: SuiAddress,
+    owner: SuiAddress,
+    coin_type: TypeTag,
+    coin: Object,
+    inputs: BTreeMap<ObjectID, Object>,
+}
+
+impl SeizeFixture {
+    /// An address-owned coin, and a sender-owned SeizeAuth for each of `frozen`.
+    fn new(frozen: impl Fn(SuiAddress, &Object) -> Vec<SuiAddress>) -> Self {
+        Self::owned_as(Owner::AddressOwner, frozen)
+    }
+
+    /// A coin with owner `coin_owner(owner)`, and a sender-owned SeizeAuth for each of
+    /// `frozen(owner, coin)`.
+    fn owned_as(
+        coin_owner: impl Fn(SuiAddress) -> Owner,
+        frozen: impl Fn(SuiAddress, &Object) -> Vec<SuiAddress>,
+    ) -> Self {
+        let sender = SuiAddress::random_for_testing_only();
+        let owner = SuiAddress::random_for_testing_only();
+        let coin_type = coin("A");
+        let coin = Object::new_move(
+            MoveObject::new_coin(
+                coin_type.clone(),
+                SequenceNumber::from_u64(1),
+                ObjectID::random(),
+                10,
+            ),
+            coin_owner(owner),
+            TransactionDigest::genesis_marker(),
+        );
+        let mut inputs = BTreeMap::from([(coin.id(), coin.clone())]);
+        for addr in frozen(owner, &coin) {
+            let auth = seize_auth(&coin_type, addr, sender);
+            inputs.insert(auth.id(), auth);
+        }
+        Self {
+            sender,
+            owner,
+            coin_type,
+            coin,
+            inputs,
+        }
+    }
+
+    fn by_owner() -> Self {
+        Self::new(|owner, _| vec![owner])
+    }
+
+    fn seized_coins(&self) -> SeizedCoins {
+        self.seized_coins_in(SEIZE_EPOCH)
+    }
+
+    fn seized_coins_in(&self, epoch: EpochId) -> SeizedCoins {
+        let seize_auths = sender_seize_auths(self.sender, epoch, self.inputs.values());
+        seized_coins(&seize_auths, self.sender, self.inputs.values()).unwrap()
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "An object is an input at most once")
+)]
+fn duplicate_seized_coin_is_an_invariant_violation() {
+    let f = SeizeFixture::by_owner();
+    let seize_auths = sender_seize_auths(f.sender, SEIZE_EPOCH, f.inputs.values());
+    let error = seized_coins(&seize_auths, f.sender, [&f.coin, &f.coin]).unwrap_err();
+    assert_eq!(error.kind(), &ExecutionErrorKind::InvariantViolation);
+}
+
+#[test]
+fn unauthorized_coins_are_not_seized_coins() {
+    // No SeizeAuth for the owner, or one owned by someone other than the sender.
+    let none = SeizeFixture::new(|_, _| vec![]);
+    assert!(none.seized_coins().is_empty());
+
+    let mut foreign = SeizeFixture::by_owner();
+    for input in foreign.inputs.values_mut() {
+        if input.id() != foreign.coin.id() {
+            input.owner = Owner::AddressOwner(foreign.owner);
+        }
+    }
+    assert!(foreign.seized_coins().is_empty());
+
+    let mut sender_owned = SeizeFixture::by_owner();
+    sender_owned
+        .inputs
+        .get_mut(&sender_owned.coin.id())
+        .unwrap()
+        .owner = Owner::AddressOwner(sender_owned.sender);
+    assert!(sender_owned.seized_coins().is_empty());
+}
+
+#[test]
+fn seize_auths_authorize_coins_only_after_the_freeze_epoch() {
+    let f = SeizeFixture::new(|_, _| vec![]);
+    let mut inputs = f.inputs.clone();
+    let auth = seize_auth_at(&f.coin_type, f.owner, f.sender, 5);
+    inputs.insert(auth.id(), auth);
+    let f = SeizeFixture { inputs, ..f };
+    for epoch in [4, 5] {
+        assert!(f.seized_coins_in(epoch).is_empty());
+    }
+    assert_eq!(f.seized_coins_in(6), SeizedCoins::from([f.coin.id()]));
+}
+
+fn consensus_owned(owner: SuiAddress) -> Owner {
+    Owner::ConsensusAddressOwner {
+        start_version: SequenceNumber::from_u64(1),
+        owner,
+    }
+}
+
+fn shared(_: SuiAddress) -> Owner {
+    Owner::Shared {
+        initial_shared_version: SequenceNumber::from_u64(1),
+    }
+}
+
+#[test]
+fn seizable_owner_kinds() {
+    for coin_owner in [Owner::AddressOwner, consensus_owned] {
+        for frozen in [
+            |owner, _: &Object| vec![owner],
+            |_, coin: &Object| vec![coin.id().into()],
+        ] {
+            let f = SeizeFixture::owned_as(coin_owner, frozen);
+            assert_eq!(f.seized_coins(), SeizedCoins::from([f.coin.id()]));
+        }
+    }
+
+    let f = SeizeFixture::owned_as(shared, |owner, _| vec![owner]);
+    assert!(f.seized_coins().is_empty());
+    let f = SeizeFixture::owned_as(shared, |_, coin| vec![coin.id().into()]);
+    assert_eq!(f.seized_coins(), SeizedCoins::from([f.coin.id()]));
+
+    for coin_owner in [|_| Owner::Immutable, Owner::ObjectOwner] {
+        let f = SeizeFixture::owned_as(coin_owner, |owner, coin| vec![owner, coin.id().into()]);
+        assert!(f.seized_coins().is_empty());
+    }
 }

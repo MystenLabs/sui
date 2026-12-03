@@ -290,6 +290,39 @@ pub fn sender_seize_auths<'a>(
     seize_auths
 }
 
+/// The SeizeAuth address that lets `sender` seize `object`, a `Coin<T>` that `sender` does not
+/// own: its owner or its ID, whichever has a `SeizeAuth<T>`.
+pub fn seized_coin_address(
+    seize_auths: &SeizeAuths,
+    sender: SuiAddress,
+    object: &Object,
+) -> Option<SuiAddress> {
+    let owner = match &object.owner {
+        Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
+            if *owner == sender {
+                return None;
+            }
+            Some(*owner)
+        }
+        // Any sender can use a shared coin, so only its ID can be seized.
+        Owner::Shared { .. } => None,
+        Owner::ObjectOwner(_) | Owner::Immutable | Owner::Party { .. } => return None,
+    };
+    let coin_type = object.coin_type_maybe()?;
+    let has_seize_auth =
+        |address: &SuiAddress| seize_auths.get(address).is_some_and(|t| *t == coin_type);
+    if let Some(owner) = owner
+        && has_seize_auth(&owner)
+    {
+        return Some(owner);
+    }
+    let id = SuiAddress::from(object.id());
+    if has_seize_auth(&id) {
+        return Some(id);
+    }
+    None
+}
+
 /// Returns the `T`, frozen address, and `frozen_epoch` of a `SeizeAuth<T>` object, or `None` for any
 /// other object. Does not check the object's owner.
 pub fn parse_seize_auth(object: &Object) -> Option<(&TypeTag, SuiAddress, EpochId)> {

@@ -16767,6 +16767,7 @@ dependencies = [
 name = "sui-transaction-checks"
 version = "0.1.0"
 dependencies = [
+ "bcs",
  "fastcrypto-zkp",
  "sui-config",
  "sui-execution",

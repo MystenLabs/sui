@@ -24,7 +24,7 @@ use sui_types::error::{SuiError, SuiErrorKind, UserInputError};
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{
-    Argument, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
+    Argument, Command, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
     TEST_ONLY_GAS_UNIT_FOR_GENERIC, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, Transaction, TransactionData,
 };
 use sui_types::{
@@ -571,6 +571,112 @@ async fn test_frozen_address_withdrawal_is_exempt() {
     env.authority.reconfigure_for_testing().await;
 
     vote_transaction(&env.authority, env.seize_funds_tx(frozen, seize_auth)).unwrap();
+}
+
+/// The issuer splits 1 from `coin` (owned by the user) or, with `transfer`, also transfers it to
+/// the issuer, with `extra` as additional inputs.
+fn seize_coin_tx(env: &TestEnv, coin: ObjectID, transfer: bool, extra: &[ObjectID]) -> Transaction {
+    let mut ptb = ProgrammableTransactionBuilder::new();
+    let coin = ptb
+        .obj(ObjectArg::ImmOrOwnedObject(env.object_ref(&coin)))
+        .unwrap();
+    for id in extra {
+        ptb.obj(ObjectArg::ImmOrOwnedObject(env.object_ref(id)))
+            .unwrap();
+    }
+    let amount = ptb.pure(1u64).unwrap();
+    let split = ptb.command(Command::SplitCoins(coin, vec![amount]));
+    ptb.transfer_arg(env.issuer, split);
+    if transfer {
+        ptb.transfer_arg(env.issuer, coin);
+    }
+    env.issuer_tx(ptb)
+}
+
+#[tokio::test]
+async fn test_seize_auth_authorizes_frozen_coin_input() {
+    let env = TestEnv::new(true).await;
+    let coin = env.coins[0];
+    env.execute(env.transfer_tx(coin, env.user, &[])).await;
+    env.freeze(env.user).await;
+
+    let error = expect_user_input_error(vote_transaction(
+        &env.authority,
+        seize_coin_tx(&env, coin, false, &[]),
+    ));
+    assert!(
+        matches!(error, UserInputError::IncorrectUserSignature { .. }),
+        "{error:?}"
+    );
+
+    let seize_auth = env.issue_seize_auth(env.user).await;
+    let error = expect_user_input_error(vote_transaction(
+        &env.authority,
+        seize_coin_tx(&env, coin, false, &[seize_auth]),
+    ));
+    assert!(
+        matches!(error, UserInputError::IncorrectUserSignature { .. }),
+        "{error:?}"
+    );
+
+    env.authority.reconfigure_for_testing().await;
+    let value_before = env
+        .authority
+        .get_object(&coin)
+        .unwrap()
+        .get_coin_value_unsafe();
+    env.execute(seize_coin_tx(&env, coin, false, &[seize_auth]))
+        .await;
+    let after = env.authority.get_object(&coin).unwrap();
+    assert_eq!(after.owner, Owner::AddressOwner(env.user));
+    assert_eq!(after.get_coin_value_unsafe(), value_before - 1);
+
+    env.execute(seize_coin_tx(&env, coin, true, &[seize_auth]))
+        .await;
+    let after = env.authority.get_object(&coin).unwrap();
+    assert_eq!(after.owner, Owner::AddressOwner(env.issuer));
+}
+
+#[tokio::test]
+async fn test_seize_auth_for_other_address_does_not_authorize_coin_input() {
+    let env = TestEnv::new(true).await;
+    let coin = env.coins[0];
+    env.execute(env.transfer_tx(coin, env.user, &[])).await;
+    env.freeze(env.user).await;
+    env.freeze(env.coins[1].into()).await;
+    let seize_auth = env.issue_seize_auth(env.coins[1].into()).await;
+    env.authority.reconfigure_for_testing().await;
+    let error = expect_user_input_error(vote_transaction(
+        &env.authority,
+        seize_coin_tx(&env, coin, false, &[seize_auth]),
+    ));
+    assert!(
+        matches!(error, UserInputError::IncorrectUserSignature { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_seized_coin_exempts_only_authorizing_addresses() {
+    let env = TestEnv::new(true).await;
+    let coin = env.coins[0];
+    env.execute(env.transfer_tx(coin, env.user, &[])).await;
+    env.freeze(env.user).await;
+    env.freeze(coin.into()).await;
+    let for_coin = env.issue_seize_auth(coin.into()).await;
+    env.authority.reconfigure_for_testing().await;
+
+    assert_denied(
+        &env,
+        seize_coin_tx(&env, coin, false, &[for_coin]),
+        env.user,
+    );
+    let for_user = env.issue_seize_auth(env.user).await;
+    vote_transaction(
+        &env.authority,
+        seize_coin_tx(&env, coin, false, &[for_coin, for_user]),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
