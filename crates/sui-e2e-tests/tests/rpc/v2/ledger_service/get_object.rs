@@ -577,8 +577,8 @@ async fn get_object_at_checkpoint_below_available_floor() {
         .await
         .unwrap();
 
-    // The clock changes in every checkpoint, so the prune deletes the version each checkpoint
-    // below the last pruned one ended with.
+    // The prune below deletes the clock's version at the end of the checkpoint before the last
+    // pruned one.
     let id: Address = "0x6".parse().unwrap();
 
     // An object created and deleted in checkpoints the prune below covers.
@@ -623,20 +623,27 @@ async fn get_object_at_checkpoint_below_available_floor() {
     }
 
     let tip = halt_chain(&cluster).await;
-    let pruned_to = tip - 1;
 
+    // Prune through a checkpoint that changes the clock. One without a consensus commit prologue
+    // does not.
     let version_at = |outcome: ObjectOutcome| outcome.unwrap().version.unwrap();
-    let before_end = version_at(single_outcome(
-        client
-            .get_object(at_checkpoint_request(id, pruned_to - 1))
-            .await,
-    ));
-    let at_end = version_at(single_outcome(
-        client
-            .get_object(at_checkpoint_request(id, pruned_to))
-            .await,
-    ));
-    assert!(before_end < at_end, "the clock changes in every checkpoint");
+    let mut pruned_to = tip - 1;
+    let (before_end, at_end) = loop {
+        let before_end = version_at(single_outcome(
+            client
+                .get_object(at_checkpoint_request(id, pruned_to - 1))
+                .await,
+        ));
+        let at_end = version_at(single_outcome(
+            client
+                .get_object(at_checkpoint_request(id, pruned_to))
+                .await,
+        ));
+        if before_end < at_end {
+            break (before_end, at_end);
+        }
+        pruned_to -= 1;
+    };
 
     prune_through(&cluster, pruned_to, false).await;
 
