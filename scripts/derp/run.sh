@@ -7,20 +7,28 @@
 # DERP (https://github.com/mlogan/derp): build the binaries with rooms for the
 # rewriter, make the genesis, and run run.yaml under the supervisor.
 #
-#   scripts/derp/run.sh [--split REV] [derp run options...]
+#   scripts/derp/run.sh [--split REV | --split-merge-base | --split-release]
+#                       [derp run options...]
 #
 # --split REV makes a split cluster: the hosts in SPLIT_HOSTS (default
 # "validator1 validator3 fullnode1") run sui-node built at REV, and the rest
 # run this checkout's build. REV is checked out in a worktree that run.sh
 # makes under ~/.cache/sui-derp-split and built into target/derp-split.
 # REV's `sui` makes the genesis at REV's max protocol version. The run is
-# refused unless that version is released (no later than the last version in
-# sui-framework-snapshot's manifest) and has the same protocol-config snapshot
-# here, because main changes its unreleased version in place. Stress always
-# runs this checkout's build, so its Move packages must link against REV's
-# framework.
+# refused unless REV's sui-framework-snapshot manifest has that version and
+# this checkout has the same protocol-config snapshot for it, because main
+# changes its unreleased version in place. Stress always runs this checkout's
+# build, so its Move packages must link against REV's framework.
 #
-# DERP_DIR is the DERP checkout (default ~/repos/derp), SCRATCH the run's
+# --split-merge-base uses this branch's merge base with origin/main as REV. It
+# skips the manifest check: the two sides differ only by this branch's commits,
+# so a refused snapshot or a fork means the branch changes that version.
+# --split-release uses the head of the newest origin/releases/sui-v*-release.
+# Both fetch the refs they need first.
+#
+# DERP comes from Homebrew: run.sh installs the latest release of
+# mlogan/derp/derp on first use, and `brew upgrade mlogan/derp/derp` updates
+# it. DERP_DIR names a DERP checkout to build and use instead. SCRATCH is the run's
 # directory (default scripts/derp/scratch: host directories, stdout.N and
 # stderr.N per process), SUI_CARGO_FLAGS extra flags for the builds (such as
 # --no-default-features, for the system allocator and a seeded heap).
@@ -36,21 +44,42 @@ set -euo pipefail
 unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
 sui_dir=$(cd "$here/../.." && pwd)
-derp=$(cd "${DERP_DIR:-$HOME/repos/derp}" && pwd)
 scratch=${SCRATCH:-$here/scratch}
 venv=$here/.venv
 validators="validator1 validator2 validator3 validator4"
 hosts="$validators fullnode1 observer-fullnode1"
 split_hosts=${SPLIT_HOSTS:-validator1 validator3 fullnode1}
-usage="usage: run.sh [--split REV] [derp run options...]"
+usage="usage: run.sh [--split REV | --split-merge-base | --split-release] [derp run options...]"
 
 split_rev=
+check_released=1
+set_split() {
+    [[ -z $split_rev ]] || { echo "$usage" >&2; exit 1; }
+    split_rev=$1
+}
+fetch() {
+    git -C "$sui_dir" fetch -q origin "$@" \
+        || echo "could not fetch from origin; using the local refs" >&2
+}
 while [[ $# -gt 0 ]]; do
     case $1 in
         --split)
             [[ $# -ge 2 ]] || { echo "$usage" >&2; exit 1; }
-            split_rev=$2
+            set_split "$2"
             shift 2
+            ;;
+        --split-merge-base)
+            fetch main
+            set_split "$(git -C "$sui_dir" merge-base HEAD origin/main)"
+            check_released=0
+            shift
+            ;;
+        --split-release)
+            fetch '+refs/heads/releases/*:refs/remotes/origin/releases/*'
+            set_split "$(git -C "$sui_dir" for-each-ref --sort=-version:refname --count=1 \
+                --format='%(refname)' 'refs/remotes/origin/releases/sui-v*-release')"
+            [[ -n $split_rev ]] || { echo "no origin/releases/sui-v*-release branch" >&2; exit 1; }
+            shift
             ;;
         *) break ;;
     esac
@@ -69,11 +98,14 @@ if [[ -n $split_rev ]]; then
     genesis_version=$(git -C "$sui_dir" show "$split_sha:crates/sui-protocol-config/src/lib.rs" \
         | sed -n 's/^const MAX_PROTOCOL_VERSION: u64 = \([0-9][0-9]*\);$/\1/p')
     [[ $genesis_version =~ ^[0-9]+$ ]] || { echo "no MAX_PROTOCOL_VERSION found at $split_sha" >&2; exit 1; }
-    released=$("${PYTHON:-/usr/bin/python3}" -c 'import json, sys; print(max(map(int, json.load(sys.stdin))))' \
-        < "$sui_dir/crates/sui-framework-snapshot/manifest.json")
-    if (( genesis_version > released )); then
-        echo "protocol version $genesis_version of $split_sha is not released (latest: $released)" >&2
-        exit 1
+    if [[ $check_released == 1 ]]; then
+        # A release branch adds its version to its own manifest; main's lags.
+        released=$(git -C "$sui_dir" show "$split_sha:crates/sui-framework-snapshot/manifest.json" \
+            | "${PYTHON:-/usr/bin/python3}" -c 'import json, sys; print(max(map(int, json.load(sys.stdin))))')
+        if (( genesis_version > released )); then
+            echo "protocol version $genesis_version is not in $split_sha's framework manifest (latest: $released)" >&2
+            exit 1
+        fi
     fi
     snap=crates/sui-protocol-config/src/snapshots/sui_protocol_config__test__version_$genesis_version.snap
     git -C "$sui_dir" cat-file -e "$split_sha:$snap" 2>/dev/null \
@@ -105,8 +137,19 @@ if [[ -n $split_rev ]]; then
     fi
 fi
 
-(cd "$derp" && CARGO_TARGET_DIR=$derp/target cargo build --release --workspace)
-derp_bin=$derp/target/release/derp
+if [[ -n ${DERP_DIR:-} ]]; then
+    derp=$(cd "$DERP_DIR" && pwd)
+    (cd "$derp" && CARGO_TARGET_DIR=$derp/target cargo build --release --workspace)
+    derp_bin=$derp/target/release/derp
+else
+    command -v brew >/dev/null || { echo "install Homebrew, or set DERP_DIR to a DERP checkout" >&2; exit 1; }
+    if ! brew list --formula mlogan/derp/derp >/dev/null 2>&1; then
+        brew tap mlogan/derp https://github.com/mlogan/derp
+        brew install mlogan/derp/derp
+    fi
+    derp_bin=$(brew --prefix)/bin/derp
+fi
+echo "using $("$derp_bin" --version) at $derp_bin"
 
 flags=${SUI_CARGO_FLAGS:-}
 suffix=
