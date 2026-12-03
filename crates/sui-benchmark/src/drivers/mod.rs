@@ -429,18 +429,30 @@ impl BenchmarkCmp<'_> {
     }
     pub fn cmp_error_rate(&self) -> Comparison {
         // A batched-only run in which nothing executed has no transactions at all.
-        let old_error_rate =
-            self.old.num_error_txes / (self.old.num_error_txes + self.old.num_success_txes).max(1);
-        let new_error_rate =
-            self.new.num_error_txes / (self.new.num_error_txes + self.new.num_success_txes).max(1);
-        let diff = new_error_rate as i64 - old_error_rate as i64;
-        let diff_ratio = diff as f64 / old_error_rate as f64;
+        let error_rate = |s: &BenchmarkStats| {
+            let total = s.num_error_txes + s.num_success_txes;
+            if total == 0 {
+                0.0
+            } else {
+                s.num_error_txes as f64 / total as f64
+            }
+        };
+        let old_error_rate = error_rate(self.old);
+        let new_error_rate = error_rate(self.new);
+        let diff_ratio = if old_error_rate > 0.0 {
+            (new_error_rate - old_error_rate) / old_error_rate
+        } else if new_error_rate > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "error_rate".to_string(),
             old_value: format!("{:.2}", old_error_rate),
             new_value: format!("{:.2}", new_error_rate),
-            diff,
+            // In percentage points, since Comparison::diff is an integer.
+            diff: ((new_error_rate - old_error_rate) * 100.0).round() as i64,
             diff_ratio,
             speedup,
         }

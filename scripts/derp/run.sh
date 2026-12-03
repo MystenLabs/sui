@@ -54,7 +54,7 @@ usage="usage: run.sh [--split REV | --split-merge-base | --split-release] [derp 
 split_rev=
 check_released=1
 set_split() {
-    [[ -z $split_rev ]] || { echo "$usage" >&2; exit 1; }
+    [[ -z $split_rev && -n $1 ]] || { echo "$usage" >&2; exit 1; }
     split_rev=$1
 }
 fetch() {
@@ -70,7 +70,9 @@ while [[ $# -gt 0 ]]; do
             ;;
         --split-merge-base)
             fetch main
-            set_split "$(git -C "$sui_dir" merge-base HEAD origin/main)"
+            base=$(git -C "$sui_dir" merge-base HEAD origin/main) \
+                || { echo "no merge base with origin/main" >&2; exit 1; }
+            set_split "$base"
             check_released=0
             shift
             ;;
