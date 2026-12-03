@@ -1126,7 +1126,7 @@ mod test {
             _ => panic!(),
         }
 
-        init_test_cluster_builder(4, epoch_duration_ms)
+        init_test_cluster_builder_without_small_checkpoints(4, epoch_duration_ms)
             .with_authority_overload_config(AuthorityOverloadConfig {
                 // Disable system overload checks for the test - during tests with crashes,
                 // it is possible for overload protection to trigger due to validators
@@ -1147,6 +1147,7 @@ mod test {
     async fn test_backpressure() {
         sui_protocol_config::ProtocolConfig::poison_get_for_min_version();
 
+        ProtocolConfig::enable_small_checkpoint_tx_limits_in_tests();
         let test_cluster = build_backpressure_test_cluster(10000).await;
         test_simulated_load(test_cluster, 60).await;
     }
@@ -1157,6 +1158,7 @@ mod test {
     async fn test_backpressure_restarts() {
         sui_protocol_config::ProtocolConfig::poison_get_for_min_version();
 
+        // Checkpoints of 2-3 transactions make this test exceed the CI time limit.
         let test_cluster = build_backpressure_test_cluster(330_000).await;
 
         let suppressed_nodes: Arc<Mutex<HashSet<sui_simulator::task::NodeId>>> = Default::default();
@@ -1396,6 +1398,16 @@ mod test {
         default_epoch_duration_ms: u64,
     ) -> TestClusterBuilder {
         ProtocolConfig::enable_small_checkpoint_tx_limits_in_tests();
+        init_test_cluster_builder_without_small_checkpoints(
+            default_num_validators,
+            default_epoch_duration_ms,
+        )
+    }
+
+    fn init_test_cluster_builder_without_small_checkpoints(
+        default_num_validators: usize,
+        default_epoch_duration_ms: u64,
+    ) -> TestClusterBuilder {
         let mut builder = TestClusterBuilder::new()
             .with_num_validators(get_var(
                 "SIM_STRESS_TEST_NUM_VALIDATORS",
