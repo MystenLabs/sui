@@ -701,13 +701,13 @@ move-abstract-stack = { path = "external-crates/move/crates/move-abstract-stack"
 move-analyzer = { path = "external-crates/move/crates/move-analyzer" }
 move-trace-format = { path = "external-crates/move/crates/move-trace-format" }
 
-fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "8fddec2bebe5466eecf68784af7cf20486547ec6" }
-fastcrypto-threshold = { git = "https://github.com/MystenLabs/fastcrypto", rev = "8fddec2bebe5466eecf68784af7cf20486547ec6" }
-fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "8fddec2bebe5466eecf68784af7cf20486547ec6", package = "fastcrypto-zkp" }
-fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "8fddec2bebe5466eecf68784af7cf20486547ec6", features = [
+fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
+fastcrypto-threshold = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
+fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f", package = "fastcrypto-zkp" }
+fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f", features = [
   "experimental",
 ] }
-fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "8fddec2bebe5466eecf68784af7cf20486547ec6" }
+fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "2c63cf392404222cd651a9569b30ab5326ada14f" }
 passkey-types = { version = "0.4.0" }
 passkey-client = { version = "0.4.0" }
 passkey-authenticator = { version = "0.4.0" }
