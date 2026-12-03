@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 145;
+const MAX_PROTOCOL_VERSION: u64 = 146;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -447,14 +447,14 @@ const MAINNET_USDB: &str =
 //              which doubles its excess floor to 1,200 copies and makes the exit dwell ten
 //              windows. Add a minimum number of user transactions per consensus commit,
 //              duplicates included, that it requires.
-// Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
-//              Reject ML-DSA-65 members in the legacy multisig format.
+// Version 145: Reject ML-DSA-65 members in the legacy multisig format.
+//              Enable ML-DSA-65 account signatures on mainnet.
+// Version 146: Reject secp256r1 public keys in the SEC1 compact encoding.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
 //              validator metadata verification.
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
-//              Enable ML-DSA-65 account signatures on mainnet.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 
@@ -5203,8 +5203,11 @@ impl ProtocolConfig {
                     }
                 }
                 145 => {
-                    cfg.feature_flags.secp256r1_strict_public_keys = true;
                     cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
+                    cfg.feature_flags.mldsa65_auth = true;
+                }
+                146 => {
+                    cfg.feature_flags.secp256r1_strict_public_keys = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
                     cfg.max_freeze_list_address_reads = Some(10_000);
@@ -5215,7 +5218,6 @@ impl ProtocolConfig {
                         AccountAddress::from_hex_literal("0xcf").unwrap(),
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
-                    cfg.feature_flags.mldsa65_auth = true;
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
                 }
                 // Use this template when making changes:

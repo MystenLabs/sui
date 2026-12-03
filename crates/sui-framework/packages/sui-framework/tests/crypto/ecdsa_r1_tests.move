@@ -79,7 +79,7 @@ fun test_secp256r1_verify_success_with_nonrecoverable_sig() {
 }
 
 // The key above in the SEC1 compact encoding 0x05 || x, which decodes to the same key. Since
-// protocol version 145 it is rejected.
+// protocol version 146 it is rejected.
 #[test]
 fun test_secp256r1_verify_rejects_compact_public_key() {
     let msg = b"Hello, world!";
