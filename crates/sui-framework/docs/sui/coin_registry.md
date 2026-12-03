@@ -964,7 +964,7 @@ This action is irreversible.
 ## Function `make_compliance_regulated`
 
 Make the currency regulated by <code><a href="../sui/coin_regulation.md#sui_coin_regulation">coin_regulation</a></code> on init and return its <code>ComplianceCap</code>.
-Aborts if the currency is already regulated or coin regulation is not enabled.
+Aborts if the currency is already regulated.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_registry.md#sui_coin_registry_make_compliance_regulated">make_compliance_regulated</a>&lt;T&gt;(init: &<b>mut</b> <a href="../sui/coin_registry.md#sui_coin_registry_CurrencyInitializer">sui::coin_registry::CurrencyInitializer</a>&lt;T&gt;, allow_global_pause: bool, ctx: &<b>mut</b> <a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>): <a href="../sui/coin_regulation.md#sui_coin_regulation_ComplianceCap">sui::coin_regulation::ComplianceCap</a>&lt;T&gt;
