@@ -11,7 +11,6 @@ use sui::coin::{Self, DenyCapV2};
 use sui::deny_list::DenyList;
 use sui::dynamic_field as df;
 use sui::event;
-use sui::party::Party;
 use sui::vec_set::{Self, VecSet};
 
 public use fun compliance_cap_allow_global_pause as ComplianceCap.allow_global_pause;
@@ -38,9 +37,6 @@ const EUnfreezeTooEarly: vector<u8> =
 const ECoinTypeStateExists: vector<u8> = "The coin type already has freeze list state.";
 #[error(code = 8)]
 const ETooManyFreezes: vector<u8> = "Too many addresses frozen in this transaction.";
-#[error(code = 9)]
-const ESeizeAuthNotSingleOwner: vector<u8> =
-    "A SeizeAuth can only be transferred to a single-owner party.";
 
 /// The maximum number of addresses newly frozen by `freeze_address` or `permanently_freeze_address`
 /// in one transaction.
@@ -247,12 +243,6 @@ public fun destroy_seize_auth<T>(list: &mut FreezeList, auth: SeizeAuth<T>, ctx:
 /// Transfer `auth` to `recipient`.
 public fun transfer_seize_auth<T>(auth: SeizeAuth<T>, recipient: address) {
     transfer::transfer(auth, recipient)
-}
-
-/// Transfer `auth` to `party`. Aborts if `party` does not have a single owner.
-public fun party_transfer_seize_auth<T>(auth: SeizeAuth<T>, party: Party) {
-    assert!(party.is_single_owner(), ESeizeAuthNotSingleOwner);
-    transfer::party_transfer(auth, party)
 }
 
 // === Global pause ===

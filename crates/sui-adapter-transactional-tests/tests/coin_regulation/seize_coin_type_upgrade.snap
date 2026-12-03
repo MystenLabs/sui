@@ -107,8 +107,8 @@ task 13, lines 427-431:
 //> 0: sui::coin_regulation::destroy_seize_auth<V2::m::One<V3::m::New>>(Input(0), Input(2));
 //> 1: sui::coin_regulation::unfreeze_address<V2::m::One<V3::m::New>>(Input(0), Input(1), Input(3));
 //> TransferObjects([Input(4)], Input(5))
-Error: Transaction Effects Status: Move Abort in sui::coin_regulation::unfreeze_address (function index 1) at offset 62 at line 180 with clever code 6
-Debug of error: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("coin_regulation") }, function: 1, instruction: 62, function_name: Some("unfreeze_address") }, 13836747678237327373) at command Some(1)
+Error: Transaction Effects Status: Move Abort in sui::coin_regulation::unfreeze_address (function index 1) at offset 62 at line 176 with clever code 6
+Debug of error: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("coin_regulation") }, function: 1, instruction: 62, function_name: Some("unfreeze_address") }, 13836747661057458189) at command Some(1)
 
 task 14, line 433:
 //# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(7,0) --type-args V2::m::One<V3::m::New> --sender A
