@@ -732,8 +732,8 @@ fn test_multisig_mldsa65_hybrid() {
 }
 
 /// Flag off rejects any ML-DSA-65 part of a multisig, in both formats, even
-/// when only the classical member signs. Flag on accepts it in the upgraded
-/// format only.
+/// when only the classical member signs. Flag on accepts it in both formats,
+/// until `reject_mldsa65_in_legacy_multisig` closes the legacy format.
 #[test]
 fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
@@ -795,6 +795,13 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
     }
 
     config.set_mldsa65_auth_for_testing(true);
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(false);
+    for tx in &signed {
+        tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+            .unwrap();
+    }
+
+    config.set_reject_mldsa65_in_legacy_multisig_for_testing(true);
     let [upgraded, legacy, unchecked] = &signed;
     for tx in [upgraded, unchecked] {
         tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
@@ -810,7 +817,7 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
                 error: crate::error::UserInputError::Unsupported(msg)
             } if msg.contains("legacy multisig format")
         ),
-        "expected Unsupported for the legacy format with mldsa65_auth on"
+        "expected Unsupported for the legacy format once it rejects ML-DSA-65"
     );
 }
 

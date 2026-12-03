@@ -4529,18 +4529,23 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::MultiSigLegacy(multisig) => {
-                    // The deprecated format stays limited to the classical schemes, which
-                    // is all the SDKs encode for it. The same address can sign in the
-                    // upgraded format.
                     if multisig.uses_mldsa65() {
-                        return Err(SuiErrorKind::UserInputError {
-                            error: UserInputError::Unsupported(
-                                "ML-DSA-65 multisig members are not supported in the legacy \
-                                 multisig format"
-                                    .to_string(),
-                            ),
+                        if !config.mldsa65_auth() {
+                            return Err(mldsa65_multisig_unsupported());
                         }
-                        .into());
+                        // The deprecated format stays limited to the classical schemes,
+                        // which is all the SDKs encode for it. The same address can sign
+                        // in the upgraded format.
+                        if config.reject_mldsa65_in_legacy_multisig() {
+                            return Err(SuiErrorKind::UserInputError {
+                                error: UserInputError::Unsupported(
+                                    "ML-DSA-65 multisig members are not supported in the \
+                                     legacy multisig format"
+                                        .to_string(),
+                                ),
+                            }
+                            .into());
+                        }
                     }
                 }
             }
