@@ -449,12 +449,12 @@ const MAINNET_USDB: &str =
 //              duplicates included, that it requires.
 // Version 145: Reject secp256r1 public keys in the SEC1 compact encoding.
 //              Reject ML-DSA-65 members in the legacy multisig format.
-//              Enable ML-DSA-65 account signatures on mainnet.
 //              Create the FreezeList system object.
 //              Enable coin regulation.
 //              Accept only the compressed encoding of BLS12-381 protocol public keys in
 //              validator metadata verification.
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
+//              Enable ML-DSA-65 account signatures on mainnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5179,7 +5179,6 @@ impl ProtocolConfig {
                 }
                 145 => {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
-                    cfg.feature_flags.mldsa65_auth = true;
                     cfg.feature_flags.reject_mldsa65_in_legacy_multisig = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
@@ -5191,6 +5190,7 @@ impl ProtocolConfig {
                         AccountAddress::from_hex_literal("0xcf").unwrap(),
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
+                    cfg.feature_flags.mldsa65_auth = true;
                 }
                 // Use this template when making changes:
                 //
