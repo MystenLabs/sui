@@ -191,7 +191,7 @@ pub use crate::checkpoints::checkpoint_executor::utils::{
 
 use sui_types::coin_regulation::{
     coin_type_name, get_latest_coin_type_state, has_latest_coin_type_state,
-    is_latest_address_frozen, sender_seize_auths,
+    is_latest_address_frozen, parse_seize_auth, sender_seize_auths,
 };
 #[cfg(msim)]
 use sui_types::committee::CommitteeTrait;
@@ -1445,7 +1445,40 @@ impl AuthorityState {
         // in the consensus handler. Validation still runs to prevent spam transactions with
         // invalid object versions, and is necessary to handle recently created objects.
         self.get_cache_writer()
-            .validate_owned_object_versions(&owned_objects)
+            .validate_owned_object_versions(&owned_objects)?;
+
+        self.check_seize_auths_for_frozen_addresses(&checked_input_objects, epoch_store)
+    }
+
+    /// Fails with an invariant violation if a `SeizeAuth<T>` input is for an address that is not
+    /// frozen for `T`, since an unfreeze is permitted only after all of the address's SeizeAuths are
+    /// destroyed. Owned inputs must already be checked as live, since an old version can outlive its
+    /// SeizeAuth.
+    fn check_seize_auths_for_frozen_addresses(
+        &self,
+        checked_input_objects: &CheckedInputObjects,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> SuiResult<()> {
+        if !epoch_store.protocol_config().enable_coin_regulation()
+            || !epoch_store.freeze_list_exists()
+        {
+            return Ok(());
+        }
+        let object_store = self.get_object_store();
+        for object in checked_input_objects.inner().iter_objects() {
+            let Some((coin_type, frozen, _)) = parse_seize_auth(object) else {
+                continue;
+            };
+            if !is_latest_address_frozen(object_store.as_ref(), coin_type, frozen)? {
+                debug_fatal!(
+                    "SeizeAuth {} is for {frozen}, which is not frozen for {}",
+                    object.id(),
+                    coin_type_name(coin_type)
+                );
+                return Err(SuiErrorKind::ExecutionInvariantViolation.into());
+            }
+        }
+        Ok(())
     }
 
     /// Used for early client validation check for transactions before submission to server.
