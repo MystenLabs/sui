@@ -32,7 +32,6 @@ unfrozen only in an epoch after the last <code><a href="../sui/coin_regulation.m
 -  [Function `issue_seize_auth`](#sui_coin_regulation_issue_seize_auth)
 -  [Function `destroy_seize_auth`](#sui_coin_regulation_destroy_seize_auth)
 -  [Function `transfer_seize_auth`](#sui_coin_regulation_transfer_seize_auth)
--  [Function `party_transfer_seize_auth`](#sui_coin_regulation_party_transfer_seize_auth)
 -  [Function `enable_global_pause`](#sui_coin_regulation_enable_global_pause)
 -  [Function `disable_global_pause`](#sui_coin_regulation_disable_global_pause)
 -  [Function `is_frozen`](#sui_coin_regulation_is_frozen)
@@ -702,16 +701,6 @@ Variant <code>Permanent</code>
 
 
 
-<a name="sui_coin_regulation_ESeizeAuthNotSingleOwner"></a>
-
-
-
-<pre><code>#[error]
-<b>const</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_ESeizeAuthNotSingleOwner">ESeizeAuthNotSingleOwner</a>: vector&lt;u8&gt; = b"A <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a> can only be transferred to a single-owner <a href="../sui/party.md#sui_party">party</a>.";
-</code></pre>
-
-
-
 <a name="sui_coin_regulation_MAX_FREEZES_PER_TRANSACTION"></a>
 
 The maximum number of addresses newly frozen by <code><a href="../sui/coin_regulation.md#sui_coin_regulation_freeze_address">freeze_address</a></code> or <code><a href="../sui/coin_regulation.md#sui_coin_regulation_permanently_freeze_address">permanently_freeze_address</a></code>
@@ -936,32 +925,6 @@ Transfer <code>auth</code> to <code>recipient</code>.
 
 <pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_transfer_seize_auth">transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;, recipient: <b>address</b>) {
     <a href="../sui/transfer.md#sui_transfer_transfer">transfer::transfer</a>(auth, recipient)
-}
-</code></pre>
-
-
-
-</details>
-
-<a name="sui_coin_regulation_party_transfer_seize_auth"></a>
-
-## Function `party_transfer_seize_auth`
-
-Transfer <code>auth</code> to <code><a href="../sui/party.md#sui_party">party</a></code>. Aborts if <code><a href="../sui/party.md#sui_party">party</a></code> does not have a single owner.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_party_transfer_seize_auth">party_transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">sui::coin_regulation::SeizeAuth</a>&lt;T&gt;, <a href="../sui/party.md#sui_party">party</a>: <a href="../sui/party.md#sui_party_Party">sui::party::Party</a>)
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/coin_regulation.md#sui_coin_regulation_party_transfer_seize_auth">party_transfer_seize_auth</a>&lt;T&gt;(auth: <a href="../sui/coin_regulation.md#sui_coin_regulation_SeizeAuth">SeizeAuth</a>&lt;T&gt;, <a href="../sui/party.md#sui_party">party</a>: Party) {
-    <b>assert</b>!(<a href="../sui/party.md#sui_party">party</a>.is_single_owner(), <a href="../sui/coin_regulation.md#sui_coin_regulation_ESeizeAuthNotSingleOwner">ESeizeAuthNotSingleOwner</a>);
-    <a href="../sui/transfer.md#sui_transfer_party_transfer">transfer::party_transfer</a>(auth, <a href="../sui/party.md#sui_party">party</a>)
 }
 </code></pre>
 

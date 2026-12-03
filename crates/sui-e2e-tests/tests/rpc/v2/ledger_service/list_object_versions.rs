@@ -539,9 +539,17 @@ async fn list_object_versions_from_oldest_retained_version() {
         .await
         .unwrap();
 
-    // The clock changes in every checkpoint, so the prune deletes the versions each checkpoint
-    // below the last pruned one ended with.
+    // A checkpoint without a consensus commit prologue does not change the clock, so wait for
+    // enough checkpoints to leave at least two clock versions to prune.
     let clock = SUI_CLOCK_OBJECT_ID;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while fullnode_highest_executed(&cluster) < 6 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the fullnode to execute checkpoint 6"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let tip = halt_chain(&cluster).await;
     let mut whole_history = request(clock);
     whole_history.options.get_or_insert_default().limit = Some(1_000);
@@ -553,8 +561,10 @@ async fn list_object_versions_from_oldest_retained_version() {
         "versions listed out of order or twice: {history:?}"
     );
     // Every checkpoint ends with a version the listing has.
+    let mut clock_versions = Vec::new();
     for checkpoint in 0..=tip {
         let version = version_at_checkpoint(&mut client, clock, checkpoint).await;
+        clock_versions.push(version);
         assert!(
             history.contains(&version),
             "{version}, the clock's version at checkpoint {checkpoint}, is not in {history:?}"
@@ -564,9 +574,13 @@ async fn list_object_versions_from_oldest_retained_version() {
     // ends at the boundary below every version, bounded by its checkpoint K, one below the floor
     // the prune sets and one at it.
     let unknown = ObjectID::random();
-    assert!(tip >= 3, "{tip}");
+    // The last checkpoint that a change to the clock follows.
+    let pruned_to = clock_versions
+        .iter()
+        .rposition(|version| version < clock_versions.last().unwrap())
+        .unwrap() as u64;
     let mut minted_before_creation = Vec::new();
-    for bounding_checkpoint in [tip - 2, tip - 1] {
+    for bounding_checkpoint in [pruned_to - 1, pruned_to] {
         let mut listing = request(unknown);
         listing.end_checkpoint = Some(bounding_checkpoint + 1);
         let listed = list(&mut client, listing).await;
@@ -578,7 +592,6 @@ async fn list_object_versions_from_oldest_retained_version() {
         minted_before_creation.extend(listed.end_cursor);
     }
 
-    let pruned_to = tip - 1;
     prune_through(&cluster, pruned_to, false).await;
     let oldest = version_at_checkpoint(&mut client, clock, pruned_to).await;
     let retained: Vec<u64> = history

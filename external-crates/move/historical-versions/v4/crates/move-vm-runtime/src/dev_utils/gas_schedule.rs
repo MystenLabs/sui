@@ -7,30 +7,28 @@
 //! It is important to note that the cost schedule defined in this file does not track hashing
 //! operations or other native operations; the cost of each native operation will be returned by the
 //! native function itself.
-use crate::shared::{
-    gas::{GasMeter, SimpleInstruction},
-    safe_ops::{SafeArithmetic as _, SafeIndex as _},
-    views::{SizeConfig, ValueView},
-};
 use move_binary_format::{
-    errors::PartialVMResult,
-    file_format::{
-        Bytecode, ConstantPoolIndex, FieldHandleIndex, FieldInstantiationIndex,
-        FunctionHandleIndex, FunctionInstantiationIndex, SignatureIndex,
-        StructDefInstantiationIndex, StructDefinitionIndex, VariantHandleIndex,
-        VariantInstantiationHandleIndex, VariantJumpTableIndex,
-    },
-    file_format_common::{Opcodes, instruction_key},
+    errors::{PartialVMError, PartialVMResult},
     partial_vm_error,
 };
-use move_core_types::{
-    gas_algebra::{
-        AbstractMemorySize, GasQuantity, InternalGas, InternalGasUnit, ToUnit, ToUnitFractional,
-    },
-    u256,
+use move_core_types::gas_algebra::{
+    AbstractMemorySize, GasQuantity, InternalGas, InternalGasUnit, ToUnit, ToUnitFractional,
 };
+
+use crate::{
+    jit::execution::ast::Type,
+    shared::{
+        gas::{GasMeter, SimpleInstruction},
+        views::{SizeConfig, ValueView},
+    },
+};
+
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::{
+    collections::BTreeMap,
+    ops::{Add, Bound},
+    sync::LazyLock,
+};
 
 pub enum GasUnit {}
 
@@ -54,55 +52,103 @@ pub const REFERENCE_SIZE: AbstractMemorySize = AbstractMemorySize::new(8);
 /// The size of a struct in bytes
 pub const STRUCT_SIZE: AbstractMemorySize = AbstractMemorySize::new(2);
 
-/// Default size config for gas metering when running Move unit tests.
-const MOVE_TEST_SIZE_CONFIG: SizeConfig = SizeConfig {
-    traverse_references: false,
-    include_vector_size: false,
-};
+/// The size of a vector (without its containing data) in bytes
+pub const VEC_SIZE: AbstractMemorySize = AbstractMemorySize::new(8);
 
-/// The cost tables, keyed by the serialized form of the bytecode instruction.  We use the
-/// serialized form as opposed to the instruction enum itself as the key since this will be the
-/// on-chain representation of bytecode instructions in the future.
+pub const INSTRUCTION_TIER_DEFAULT: u64 = 1;
+
+pub const STACK_HEIGHT_TIER_DEFAULT: u64 = 1;
+pub const STACK_SIZE_TIER_DEFAULT: u64 = 1;
+
+pub const NATIVE_FUNCTION_THRESHOLD: u64 = 700;
+
+// The cost table holds the tiers and curves for instruction costs.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
 pub struct CostTable {
-    pub instruction_table: Vec<GasCost>,
+    pub instruction_tiers: BTreeMap<u64, u64>,
+    pub stack_height_tiers: BTreeMap<u64, u64>,
+    pub stack_size_tiers: BTreeMap<u64, u64>,
 }
 
 impl CostTable {
-    #[inline]
-    pub fn instruction_cost(&self, instr_index: u8) -> PartialVMResult<&GasCost> {
-        // The instruction index starts at 1.
-        debug_assert!(instr_index > 0 && instr_index <= (self.instruction_table.len() as u8));
-        self.instruction_table
-            .safe_get(instr_index.safe_sub(1)? as usize)
+    fn get_current_and_future_tier(
+        tiers: &BTreeMap<u64, u64>,
+        current: u64,
+        default: u64,
+    ) -> (u64, Option<u64>) {
+        let current_cost = tiers
+            .get(&current)
+            .or_else(|| tiers.range(..current).next_back().map(|(_, v)| v))
+            .unwrap_or(&default);
+        let next_tier_start = tiers
+            .range::<u64, _>((Bound::Excluded(current), Bound::Unbounded))
+            .next()
+            .map(|(next_tier_start, _)| *next_tier_start);
+        (*current_cost, next_tier_start)
+    }
+
+    pub fn instruction_tier(&self, instr_count: u64) -> (u64, Option<u64>) {
+        Self::get_current_and_future_tier(
+            &self.instruction_tiers,
+            instr_count,
+            INSTRUCTION_TIER_DEFAULT,
+        )
+    }
+
+    pub fn stack_height_tier(&self, stack_height: u64) -> (u64, Option<u64>) {
+        Self::get_current_and_future_tier(
+            &self.stack_height_tiers,
+            stack_height,
+            STACK_HEIGHT_TIER_DEFAULT,
+        )
+    }
+
+    pub fn stack_size_tier(&self, stack_size: u64) -> (u64, Option<u64>) {
+        Self::get_current_and_future_tier(
+            &self.stack_size_tiers,
+            stack_size,
+            STACK_SIZE_TIER_DEFAULT,
+        )
     }
 }
 
 /// The  `GasCost` tracks:
 /// - instruction cost: how much time/computational power is needed to perform the instruction
 /// - memory cost: how much memory is required for the instruction, and storage overhead
+/// - stack height: how high is the stack growing (regardless of size in bytes)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GasCost {
     pub instruction_gas: u64,
     pub memory_gas: u64,
+    pub stack_height_gas: u64,
 }
 
 impl GasCost {
-    pub fn new(instruction_gas: u64, memory_gas: u64) -> Self {
+    pub fn new(instruction_gas: u64, memory_gas: u64, stack_height_gas: u64) -> Self {
         Self {
             instruction_gas,
             memory_gas,
+            stack_height_gas,
         }
     }
 
     /// Convert a GasCost to a total gas charge in `InternalGas`.
     #[inline]
-    pub fn total(&self) -> PartialVMResult<u64> {
-        self.instruction_gas.safe_add(self.memory_gas)
+    pub fn total(&self) -> u64 {
+        self.instruction_gas
+            .add(self.memory_gas)
+            .add(self.stack_height_gas)
+    }
+
+    #[inline]
+    pub fn total_internal(&self) -> InternalGas {
+        GasQuantity::new(
+            self.instruction_gas
+                .add(self.memory_gas)
+                .add(self.stack_height_gas),
+        )
     }
 }
-
-static ZERO_COST_SCHEDULE: LazyLock<CostTable> = LazyLock::new(zero_cost_schedule);
 
 /// The Move VM implementation of state for gas metering.
 ///
@@ -114,6 +160,25 @@ pub struct GasStatus<'a> {
     cost_table: &'a CostTable,
     gas_left: InternalGas,
     charge: bool,
+
+    // The current height of the operand stack, and the maximal height that it has reached.
+    stack_height_high_water_mark: u64,
+    stack_height_current: u64,
+    stack_height_next_tier_start: Option<u64>,
+    stack_height_current_tier_mult: u64,
+
+    // The current (abstract) size  of the operand stack and the maximal size that it has reached.
+    stack_size_high_water_mark: u64,
+    stack_size_current: u64,
+    stack_size_next_tier_start: Option<u64>,
+    stack_size_current_tier_mult: u64,
+
+    // The total number of bytecode instructions that have been executed in the transaction.
+    instructions_executed: u64,
+    instructions_next_tier_start: Option<u64>,
+    instructions_current_tier_mult: u64,
+
+    num_native_calls: u64,
 }
 
 impl<'a> GasStatus<'a> {
@@ -122,10 +187,28 @@ impl<'a> GasStatus<'a> {
     /// Charge for every operation and fail when there is no more gas to pay for operations.
     /// This is the instantiation that must be used when executing a user script.
     pub fn new(cost_table: &'a CostTable, gas_left: Gas) -> Self {
+        let (stack_height_current_tier_mult, stack_height_next_tier_start) =
+            cost_table.stack_height_tier(0);
+        let (stack_size_current_tier_mult, stack_size_next_tier_start) =
+            cost_table.stack_size_tier(0);
+        let (instructions_current_tier_mult, instructions_next_tier_start) =
+            cost_table.instruction_tier(0);
         Self {
             gas_left: gas_left.to_unit(),
             cost_table,
             charge: true,
+            stack_height_high_water_mark: 0,
+            stack_height_current: 0,
+            stack_size_high_water_mark: 0,
+            stack_size_current: 0,
+            instructions_executed: 0,
+            stack_height_current_tier_mult,
+            stack_size_current_tier_mult,
+            instructions_current_tier_mult,
+            stack_height_next_tier_start,
+            stack_size_next_tier_start,
+            instructions_next_tier_start,
+            num_native_calls: 0,
         }
     }
 
@@ -138,7 +221,131 @@ impl<'a> GasStatus<'a> {
             gas_left: InternalGas::new(0),
             cost_table: &ZERO_COST_SCHEDULE,
             charge: false,
+            stack_height_high_water_mark: 0,
+            stack_height_current: 0,
+            stack_size_high_water_mark: 0,
+            stack_size_current: 0,
+            instructions_executed: 0,
+            stack_height_current_tier_mult: 0,
+            stack_size_current_tier_mult: 0,
+            instructions_current_tier_mult: 0,
+            stack_height_next_tier_start: None,
+            stack_size_next_tier_start: None,
+            instructions_next_tier_start: None,
+            num_native_calls: 0,
         }
+    }
+
+    pub fn push_stack(&mut self, pushes: u64) -> PartialVMResult<()> {
+        match self.stack_height_current.checked_add(pushes) {
+            // We should never hit this.
+            None => return Err(partial_vm_error!(ARITHMETIC_OVERFLOW)),
+            Some(new_height) => {
+                if new_height > self.stack_height_high_water_mark {
+                    self.stack_height_high_water_mark = new_height;
+                }
+                self.stack_height_current = new_height;
+            }
+        }
+
+        if let Some(stack_height_tier_next) = self.stack_height_next_tier_start
+            && self.stack_height_current > stack_height_tier_next
+        {
+            let (next_mul, next_tier) =
+                self.cost_table.stack_height_tier(self.stack_height_current);
+            self.stack_height_current_tier_mult = next_mul;
+            self.stack_height_next_tier_start = next_tier;
+        }
+
+        Ok(())
+    }
+
+    pub fn pop_stack(&mut self, pops: u64) {
+        self.stack_height_current = self.stack_height_current.saturating_sub(pops);
+    }
+
+    pub fn increase_instruction_count(&mut self, amount: u64) -> PartialVMResult<()> {
+        match self.instructions_executed.checked_add(amount) {
+            None => return Err(partial_vm_error!(PC_OVERFLOW)),
+            Some(new_pc) => {
+                self.instructions_executed = new_pc;
+            }
+        }
+
+        if let Some(instr_tier_next) = self.instructions_next_tier_start
+            && self.instructions_executed > instr_tier_next
+        {
+            let (instr_cost, next_tier) =
+                self.cost_table.instruction_tier(self.instructions_executed);
+            self.instructions_current_tier_mult = instr_cost;
+            self.instructions_next_tier_start = next_tier;
+        }
+
+        Ok(())
+    }
+
+    pub fn increase_stack_size(&mut self, size_amount: u64) -> PartialVMResult<()> {
+        match self.stack_size_current.checked_add(size_amount) {
+            None => return Err(partial_vm_error!(ARITHMETIC_OVERFLOW)),
+            Some(new_size) => {
+                if new_size > self.stack_size_high_water_mark {
+                    self.stack_size_high_water_mark = new_size;
+                }
+                self.stack_size_current = new_size;
+            }
+        }
+
+        if let Some(stack_size_tier_next) = self.stack_size_next_tier_start
+            && self.stack_size_current > stack_size_tier_next
+        {
+            let (next_mul, next_tier) = self.cost_table.stack_size_tier(self.stack_size_current);
+            self.stack_size_current_tier_mult = next_mul;
+            self.stack_size_next_tier_start = next_tier;
+        }
+
+        Ok(())
+    }
+
+    pub fn decrease_stack_size(&mut self, size_amount: u64) {
+        let new_size = self.stack_size_current.saturating_sub(size_amount);
+        if new_size > self.stack_size_high_water_mark {
+            self.stack_size_high_water_mark = new_size;
+        }
+        self.stack_size_current = new_size;
+    }
+
+    /// Given: pushes + pops + increase + decrease in size for an instruction charge for the
+    /// execution of the instruction.
+    pub fn charge(
+        &mut self,
+        num_instructions: u64,
+        pushes: u64,
+        pops: u64,
+        incr_size: u64,
+        _decr_size: u64,
+    ) -> PartialVMResult<()> {
+        self.push_stack(pushes)?;
+        self.increase_instruction_count(num_instructions)?;
+        self.increase_stack_size(incr_size)?;
+
+        self.deduct_gas(
+            GasCost::new(
+                self.instructions_current_tier_mult
+                    .checked_mul(num_instructions)
+                    .ok_or_else(|| partial_vm_error!(ARITHMETIC_OVERFLOW))?,
+                self.stack_size_current_tier_mult
+                    .checked_mul(incr_size)
+                    .ok_or_else(|| partial_vm_error!(ARITHMETIC_OVERFLOW))?,
+                self.stack_height_current_tier_mult
+                    .checked_mul(pushes)
+                    .ok_or_else(|| partial_vm_error!(ARITHMETIC_OVERFLOW))?,
+            )
+            .total_internal(),
+        )?;
+
+        // self.decrease_stack_size(decr_size);
+        self.pop_stack(pops);
+        Ok(())
     }
 
     /// Return the `CostTable` behind this `GasStatus`.
@@ -169,273 +376,311 @@ impl<'a> GasStatus<'a> {
         }
     }
 
-    fn charge_instr(&mut self, opcode: Opcodes) -> PartialVMResult<()> {
-        self.deduct_gas(
-            self.cost_table
-                .instruction_cost(opcode as u8)?
-                .total()?
-                .into(),
-        )
-    }
-
-    /// Charge an instruction over data with a given size and fail if not enough gas units are left.
-    fn charge_instr_with_size(
-        &mut self,
-        opcode: Opcodes,
-        size: AbstractMemorySize,
-    ) -> PartialVMResult<()> {
-        // Make sure that the size is always non-zero
-        let size = std::cmp::max(1, u64::from(size));
-        self.deduct_gas(
-            InternalGas::new(self.cost_table.instruction_cost(opcode as u8)?.total()?)
-                .saturating_mul(size),
-        )
-    }
-
     pub fn set_metering(&mut self, enabled: bool) {
         self.charge = enabled
     }
 }
 
-fn get_simple_instruction_opcode(instr: SimpleInstruction) -> Opcodes {
-    use Opcodes::*;
+/// Returns a tuple of (<pops>, <pushes>, <stack_size_decrease>, <stack_size_increase>)
+fn get_simple_instruction_stack_change(
+    instr: SimpleInstruction,
+) -> PartialVMResult<(u64, u64, AbstractMemorySize, AbstractMemorySize)> {
     use SimpleInstruction::*;
 
-    match instr {
-        Nop => NOP,
-        Ret => RET,
-
-        BrTrue => BR_TRUE,
-        BrFalse => BR_FALSE,
-        Branch => BRANCH,
-
-        LdU8 => LD_U8,
-        LdU64 => LD_U64,
-        LdU128 => LD_U128,
-        LdTrue => LD_TRUE,
-        LdFalse => LD_FALSE,
-
-        FreezeRef => FREEZE_REF,
-        MutBorrowLoc => MUT_BORROW_LOC,
-        ImmBorrowLoc => IMM_BORROW_LOC,
-        ImmBorrowField => IMM_BORROW_FIELD,
-        MutBorrowField => MUT_BORROW_FIELD,
-        ImmBorrowFieldGeneric => IMM_BORROW_FIELD_GENERIC,
-        MutBorrowFieldGeneric => MUT_BORROW_FIELD_GENERIC,
-
-        CastU8 => CAST_U8,
-        CastU64 => CAST_U64,
-        CastU128 => CAST_U128,
-
-        Add => ADD,
-        Sub => SUB,
-        Mul => MUL,
-        Mod => MOD,
-        Div => DIV,
-
-        BitOr => BIT_OR,
-        BitAnd => BIT_AND,
-        Xor => XOR,
-        Shl => SHL,
-        Shr => SHR,
-
-        Or => OR,
-        And => AND,
-        Not => NOT,
-
-        Lt => LT,
-        Gt => GT,
-        Le => LE,
-        Ge => GE,
-
-        Abort => ABORT,
-        LdU16 => LD_U16,
-        LdU32 => LD_U32,
-        LdU256 => LD_U256,
-        CastU16 => CAST_U16,
-        CastU32 => CAST_U32,
-        CastU256 => CAST_U256,
-    }
+    Ok(match instr {
+        // NB: The `Ret` pops are accounted for in `Call` instructions, so we say `Ret` has no pops.
+        Nop | Ret => (0, 0, 0.into(), 0.into()),
+        BrTrue | BrFalse => (1, 0, Type::Bool.size()?, 0.into()),
+        Branch => (0, 0, 0.into(), 0.into()),
+        LdU8 => (0, 1, 0.into(), Type::U8.size()?),
+        LdU16 => (0, 1, 0.into(), Type::U16.size()?),
+        LdU32 => (0, 1, 0.into(), Type::U32.size()?),
+        LdU64 => (0, 1, 0.into(), Type::U64.size()?),
+        LdU128 => (0, 1, 0.into(), Type::U128.size()?),
+        LdU256 => (0, 1, 0.into(), Type::U256.size()?),
+        LdTrue | LdFalse => (0, 1, 0.into(), Type::Bool.size()?),
+        FreezeRef => (1, 1, REFERENCE_SIZE, REFERENCE_SIZE),
+        ImmBorrowLoc | MutBorrowLoc => (0, 1, 0.into(), REFERENCE_SIZE),
+        ImmBorrowField | MutBorrowField | ImmBorrowFieldGeneric | MutBorrowFieldGeneric => {
+            (1, 1, REFERENCE_SIZE, REFERENCE_SIZE)
+        }
+        // Since we don't have the size of the value being cast here we take a conservative
+        // over-approximation: it is _always_ getting cast from the smallest integer type.
+        CastU8 => (1, 1, Type::U8.size()?, Type::U8.size()?),
+        CastU16 => (1, 1, Type::U8.size()?, Type::U16.size()?),
+        CastU32 => (1, 1, Type::U8.size()?, Type::U32.size()?),
+        CastU64 => (1, 1, Type::U8.size()?, Type::U64.size()?),
+        CastU128 => (1, 1, Type::U8.size()?, Type::U128.size()?),
+        CastU256 => (1, 1, Type::U8.size()?, Type::U256.size()?),
+        // NB: We don't know the size of what integers we're dealing with, so we conservatively
+        // over-approximate by popping the smallest integers, and push the largest.
+        Add | Sub | Mul | Mod | Div => (
+            2,
+            1,
+            Type::U8.size()? + Type::U8.size()?,
+            Type::U256.size()?,
+        ),
+        BitOr | BitAnd | Xor => (
+            2,
+            1,
+            Type::U8.size()? + Type::U8.size()?,
+            Type::U256.size()?,
+        ),
+        Shl | Shr => (
+            2,
+            1,
+            Type::U8.size()? + Type::U8.size()?,
+            Type::U256.size()?,
+        ),
+        Or | And => (
+            2,
+            1,
+            Type::Bool.size()? + Type::Bool.size()?,
+            Type::Bool.size()?,
+        ),
+        Lt | Gt | Le | Ge => (
+            2,
+            1,
+            Type::U8.size()? + Type::U8.size()?,
+            Type::Bool.size()?,
+        ),
+        Not => (1, 1, Type::Bool.size()?, Type::Bool.size()?),
+        Abort => (1, 0, Type::U64.size()?, 0.into()),
+    })
 }
 
-impl GasMeter for GasStatus<'_> {
+impl<'b> GasMeter for GasStatus<'b> {
     /// Charge an instruction and fail if not enough gas units are left.
     fn charge_simple_instr(&mut self, instr: SimpleInstruction) -> PartialVMResult<()> {
-        self.charge_instr(get_simple_instruction_opcode(instr))
+        let (pops, pushes, pop_size, push_size) = get_simple_instruction_stack_change(instr)?;
+        self.charge(1, pushes, pops, push_size.into(), pop_size.into())
     }
 
-    fn charge_pop(&mut self, _popped_val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr(Opcodes::POP)
+    fn charge_pop(&mut self, popped_val: impl ValueView) -> PartialVMResult<()> {
+        let decr_size = abstract_memory_size(popped_val)?;
+        self.charge(1, 0, 1, 0, decr_size.into())
     }
 
     fn charge_native_function(
         &mut self,
         amount: InternalGas,
-        _ret_vals: Option<impl ExactSizeIterator<Item = impl ValueView>>,
+        ret_vals: Option<impl ExactSizeIterator<Item = impl ValueView>>,
     ) -> PartialVMResult<()> {
-        self.deduct_gas(amount)
+        // Charge for the number of pushes on to the stack that the return of this function is
+        // going to cause.
+        let pushes = ret_vals
+            .as_ref()
+            .map(|ret_vals| ret_vals.len())
+            .unwrap_or(0) as u64;
+        // Calculate the number of bytes that are getting pushed onto the stack.
+        let size_increase = match ret_vals {
+            Some(mut ret_vals) => ret_vals.try_fold(AbstractMemorySize::zero(), |acc, elem| {
+                Ok::<_, PartialVMError>(acc + abstract_memory_size(elem)?)
+            })?,
+            None => AbstractMemorySize::zero(),
+        };
+        // Charge for the stack operations. We don't count this as an "instruction" since we
+        // already accounted for the `Call` instruction in the
+        // `charge_native_function_before_execution` call.
+        // The amount returned by the native function is viewed as the "virtual" instruction cost
+        // for the native function, and will be charged and contribute to the overall cost tier of
+        // the transaction accordingly.
+        self.num_native_calls = self.num_native_calls.saturating_add(1);
+        if self.num_native_calls > NATIVE_FUNCTION_THRESHOLD {
+            self.charge(amount.into(), pushes, 0, size_increase.into(), 0)
+        } else {
+            self.charge(0, pushes, 0, size_increase.into(), 0)?;
+            self.deduct_gas(amount)
+        }
     }
 
     fn charge_native_function_before_execution(
         &mut self,
-        _args: impl ExactSizeIterator<Item = impl ValueView>,
+        mut args: impl ExactSizeIterator<Item = impl ValueView>,
     ) -> PartialVMResult<()> {
-        Ok(())
+        // Determine the number of pops that are going to be needed for this function call, and
+        // charge for them.
+        let pops = args.len() as u64;
+        // Calculate the size decrease of the stack from the above pops.
+        let stack_reduction_size = args.try_fold(AbstractMemorySize::new(pops), |acc, elem| {
+            Ok::<_, PartialVMError>(acc + abstract_memory_size(elem)?)
+        })?;
+        // Track that this is going to be popping from the operand stack. We also increment the
+        // instruction count as we need to account for the `Call` bytecode that initiated this
+        // native call.
+        self.charge(1, 0, pops, 0, stack_reduction_size.into())
     }
 
     fn charge_call(
         &mut self,
-        args: impl ExactSizeIterator<Item = impl ValueView>,
+        mut args: impl ExactSizeIterator<Item = impl ValueView>,
         _num_locals: u64,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::CALL, (args.len() as u64 + 1).into())
+        // We will have to perform this many pops for the call.
+        let pops = args.len() as u64;
+        // Size stays the same -- we're just moving it from the operand stack to the locals. But
+        // the size on the operand stack is reduced by sum_{args} arg.size().
+        let stack_reduction_size = args.try_fold(AbstractMemorySize::new(0), |acc, elem| {
+            Ok::<_, PartialVMError>(acc + abstract_memory_size(elem)?)
+        })?;
+        self.charge(1, 0, pops, 0, stack_reduction_size.into())
     }
 
     fn charge_call_generic(
         &mut self,
-        args: impl ExactSizeIterator<Item = impl ValueView>,
+        mut args: impl ExactSizeIterator<Item = impl ValueView>,
         _num_locals: u64,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::CALL_GENERIC, (args.len() as u64).into())
+        // We have to perform this many pops from the operand stack for this function call.
+        let pops = args.len() as u64;
+        // Calculate the size reduction on the operand stack.
+        let stack_reduction_size = args.try_fold(AbstractMemorySize::new(0), |acc, elem| {
+            Ok::<_, PartialVMError>(acc + abstract_memory_size(elem)?)
+        })?;
+        // Charge for the pops, no pushes, and account for the stack size decrease. Also track the
+        // `CallGeneric` instruction we must have encountered for this.
+        self.charge(1, 0, pops, 0, stack_reduction_size.into())
     }
 
     fn charge_ld_const(&mut self, size: u64) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::LD_CONST, size.into())
+        // Charge for the load from the locals onto the stack.
+        self.charge(1, 1, 0, size, 0)
     }
 
     fn charge_ld_const_after_deserialization(
         &mut self,
         _val: impl ValueView,
     ) -> PartialVMResult<()> {
+        // We already charged for this based on the bytes that we're loading so don't charge again.
         Ok(())
     }
 
     fn charge_copy_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::COPY_LOC,
-            val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        // Charge for the copy of the local onto the stack.
+        let incr_size = abstract_memory_size(val)?;
+        self.charge(1, 1, 0, incr_size.into(), 0)
     }
 
     fn charge_move_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::MOVE_LOC,
-            val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        // Charge for the move of the local on to the stack. Note that we charge here since we
+        // aren't tracking the local size (at least not yet). If we were, this should be a net-zero
+        // operation in terms of memory usage.
+        let incr_size = abstract_memory_size(val)?;
+        self.charge(1, 1, 0, incr_size.into(), 0)
     }
 
     fn charge_store_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::ST_LOC,
-            val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        // Charge for the storing of the value on the stack into a local. Note here that if we were
+        // also accounting for the size of the locals that this would be a net-zero operation in
+        // terms of memory.
+        let decr_size = abstract_memory_size(val)?;
+        self.charge(1, 0, 1, 0, decr_size.into())
     }
 
     fn charge_pack(
         &mut self,
-        is_generic: bool,
-        mut args: impl ExactSizeIterator<Item = impl ValueView>,
+        _is_generic: bool,
+        args: impl ExactSizeIterator<Item = impl ValueView>,
     ) -> PartialVMResult<()> {
-        let field_count = AbstractMemorySize::new(args.len() as u64);
-        let size = args.try_fold(field_count, |acc, val| -> PartialVMResult<_> {
-            Ok(acc + val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?)
-        })?;
-        self.charge_instr_with_size(
-            if is_generic {
-                Opcodes::PACK_GENERIC
-            } else {
-                Opcodes::PACK
-            },
-            size,
-        )
+        // We perform `num_fields` number of pops.
+        let num_fields = args.len() as u64;
+        // The actual amount of memory on the stack is staying the same with the addition of some
+        // extra size for the struct, so the size doesn't really change much.
+        self.charge(1, 1, num_fields, STRUCT_SIZE.into(), 0)
     }
 
     fn charge_unpack(
         &mut self,
-        is_generic: bool,
-        mut args: impl ExactSizeIterator<Item = impl ValueView>,
+        _is_generic: bool,
+        args: impl ExactSizeIterator<Item = impl ValueView>,
     ) -> PartialVMResult<()> {
-        let field_count = AbstractMemorySize::new(args.len() as u64);
-        let size = args.try_fold(field_count, |acc, val| -> PartialVMResult<_> {
-            Ok(acc + val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?)
-        })?;
-        self.charge_instr_with_size(
-            if is_generic {
-                Opcodes::UNPACK_GENERIC
-            } else {
-                Opcodes::UNPACK
-            },
-            size,
-        )
+        // We perform `num_fields` number of pushes.
+        let num_fields = args.len() as u64;
+        self.charge(1, num_fields, 1, 0, STRUCT_SIZE.into())
     }
 
     fn charge_variant_switch(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::VARIANT_SWITCH,
-            val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        let decr_size = abstract_memory_size(val)?;
+        self.charge(1, 0, 1, 0, decr_size.into())
     }
 
     fn charge_read_ref(&mut self, ref_val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::READ_REF,
-            ref_val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        // We read the reference so we are decreasing the size of the stack by the size of the
+        // reference, and adding to it the size of the value that has been read from that
+        // reference.
+        let incr_size = abstract_memory_size(ref_val)?;
+        self.charge(1, 1, 1, incr_size.into(), REFERENCE_SIZE.into())
     }
 
     fn charge_write_ref(
         &mut self,
         new_val: impl ValueView,
-        _old_val: impl ValueView,
+        old_val: impl ValueView,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::WRITE_REF,
-            new_val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
-        )
+        // TODO(tzakian): We should account for this elsewhere as the owner of data the
+        // reference points to won't be on the stack. For now though, we treat it as adding to the
+        // stack size.
+        let incr_size = abstract_memory_size(new_val)?;
+        let decr_size = abstract_memory_size(old_val)?;
+        self.charge(1, 1, 2, incr_size.into(), decr_size.into())
     }
 
     fn charge_eq(&mut self, lhs: impl ValueView, rhs: impl ValueView) -> PartialVMResult<()> {
-        let size = lhs.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?
-            + rhs.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?;
-        self.charge_instr_with_size(Opcodes::EQ, size)
+        let size_reduction =
+            abstract_memory_size_with_traversal(lhs)? + abstract_memory_size_with_traversal(rhs)?;
+        self.charge(
+            1,
+            1,
+            2,
+            (Type::Bool.size()? + size_reduction).into(),
+            size_reduction.into(),
+        )
     }
 
     fn charge_neq(&mut self, lhs: impl ValueView, rhs: impl ValueView) -> PartialVMResult<()> {
-        let size = lhs.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?
-            + rhs.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?;
-        self.charge_instr_with_size(Opcodes::NEQ, size)
+        let size_reduction =
+            abstract_memory_size_with_traversal(lhs)? + abstract_memory_size_with_traversal(rhs)?;
+        self.charge(
+            1,
+            1,
+            2,
+            (Type::Bool.size()? + size_reduction).into(),
+            size_reduction.into(),
+        )
     }
 
     fn charge_vec_pack<'a>(
         &mut self,
         args: impl ExactSizeIterator<Item = impl ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::VEC_PACK, (args.len() as u64).into())
+        // We will perform `num_args` number of pops.
+        let num_args = args.len() as u64;
+        // The amount of data on the stack stays constant except we have some extra metadata for
+        // the vector to hold the length of the vector.
+        self.charge(1, 1, num_args, VEC_SIZE.into(), 0)
     }
 
     fn charge_vec_len(&mut self) -> PartialVMResult<()> {
-        self.charge_instr(Opcodes::VEC_LEN)
+        self.charge(1, 1, 1, Type::U64.size()?.into(), REFERENCE_SIZE.into())
     }
 
-    fn charge_vec_borrow(&mut self, is_mut: bool, _is_success: bool) -> PartialVMResult<()> {
-        use Opcodes::*;
-
-        self.charge_instr(if is_mut {
-            VEC_MUT_BORROW
-        } else {
-            VEC_IMM_BORROW
-        })
-    }
-
-    fn charge_vec_push_back(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(
-            Opcodes::VEC_PUSH_BACK,
-            val.abstract_memory_size(&MOVE_TEST_SIZE_CONFIG)?,
+    fn charge_vec_borrow(&mut self, _is_mut: bool, _is_success: bool) -> PartialVMResult<()> {
+        self.charge(
+            1,
+            1,
+            2,
+            REFERENCE_SIZE.into(),
+            (REFERENCE_SIZE + Type::U64.size()?).into(),
         )
     }
 
+    fn charge_vec_push_back(&mut self, _val: impl ValueView) -> PartialVMResult<()> {
+        // The value was already on the stack, so we aren't increasing the number of bytes on the stack.
+        self.charge(1, 0, 2, 0, REFERENCE_SIZE.into())
+    }
+
     fn charge_vec_pop_back(&mut self, _val: Option<impl ValueView>) -> PartialVMResult<()> {
-        self.charge_instr(Opcodes::VEC_POP_BACK)
+        self.charge(1, 1, 1, 0, REFERENCE_SIZE.into())
     }
 
     fn charge_vec_unpack(
@@ -443,11 +688,15 @@ impl GasMeter for GasStatus<'_> {
         expect_num_elements: u64,
         _elems: impl ExactSizeIterator<Item = impl ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::VEC_UNPACK, expect_num_elements.into())
+        // Charge for the pushes
+        let pushes = expect_num_elements;
+        // The stack size stays pretty much the same modulo the additional vector size
+        self.charge(1, pushes, 1, 0, VEC_SIZE.into())
     }
 
     fn charge_vec_swap(&mut self) -> PartialVMResult<()> {
-        self.charge_instr(Opcodes::VEC_SWAP)
+        let size_decrease = REFERENCE_SIZE + Type::U64.size()? + Type::U64.size()?;
+        self.charge(1, 1, 1, 0, size_decrease.into())
     }
 
     fn charge_drop_frame(
@@ -457,382 +706,83 @@ impl GasMeter for GasStatus<'_> {
         Ok(())
     }
 
-    /// Returns the gas left
     fn remaining_gas(&self) -> InternalGas {
         self.gas_left
     }
 }
 
-pub fn new_from_instructions(mut instrs: Vec<(Bytecode, GasCost)>) -> CostTable {
-    instrs.sort_by_key(|cost| instruction_key(&cost.0));
-
-    if cfg!(debug_assertions) {
-        let mut instructions_covered = 0;
-        for (index, (instr, _)) in instrs.iter().enumerate() {
-            let key = instruction_key(instr);
-            if index == (key - 1) as usize {
-                instructions_covered += 1;
-            }
-        }
-        debug_assert!(
-            instructions_covered == Bytecode::VARIANT_COUNT,
-            "all instructions must be in the cost table"
-        );
-    }
-    let instruction_table = instrs
-        .into_iter()
-        .map(|(_, cost)| cost)
-        .collect::<Vec<GasCost>>();
-    CostTable { instruction_table }
-}
-
-pub fn zero_cost_instruction_table() -> Vec<(Bytecode, GasCost)> {
-    use Bytecode::*;
-
-    vec![
-        (
-            MoveToDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            MoveToGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            MoveFromDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            MoveFromGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (BrTrue(0), GasCost::new(0, 0)),
-        (WriteRef, GasCost::new(0, 0)),
-        (Mul, GasCost::new(0, 0)),
-        (MoveLoc(0), GasCost::new(0, 0)),
-        (And, GasCost::new(0, 0)),
-        (Pop, GasCost::new(0, 0)),
-        (BitAnd, GasCost::new(0, 0)),
-        (ReadRef, GasCost::new(0, 0)),
-        (Sub, GasCost::new(0, 0)),
-        (MutBorrowField(FieldHandleIndex::new(0)), GasCost::new(0, 0)),
-        (
-            MutBorrowFieldGeneric(FieldInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (ImmBorrowField(FieldHandleIndex::new(0)), GasCost::new(0, 0)),
-        (
-            ImmBorrowFieldGeneric(FieldInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (Add, GasCost::new(0, 0)),
-        (CopyLoc(0), GasCost::new(0, 0)),
-        (StLoc(0), GasCost::new(0, 0)),
-        (Ret, GasCost::new(0, 0)),
-        (Lt, GasCost::new(0, 0)),
-        (LdU8(0), GasCost::new(0, 0)),
-        (LdU64(0), GasCost::new(0, 0)),
-        (LdU128(Box::new(0)), GasCost::new(0, 0)),
-        (CastU8, GasCost::new(0, 0)),
-        (CastU64, GasCost::new(0, 0)),
-        (CastU128, GasCost::new(0, 0)),
-        (Abort, GasCost::new(0, 0)),
-        (MutBorrowLoc(0), GasCost::new(0, 0)),
-        (ImmBorrowLoc(0), GasCost::new(0, 0)),
-        (LdConst(ConstantPoolIndex::new(0)), GasCost::new(0, 0)),
-        (Ge, GasCost::new(0, 0)),
-        (Xor, GasCost::new(0, 0)),
-        (Shl, GasCost::new(0, 0)),
-        (Shr, GasCost::new(0, 0)),
-        (Neq, GasCost::new(0, 0)),
-        (Not, GasCost::new(0, 0)),
-        (Call(FunctionHandleIndex::new(0)), GasCost::new(0, 0)),
-        (
-            CallGeneric(FunctionInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (Le, GasCost::new(0, 0)),
-        (Branch(0), GasCost::new(0, 0)),
-        (Unpack(StructDefinitionIndex::new(0)), GasCost::new(0, 0)),
-        (
-            UnpackGeneric(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (Or, GasCost::new(0, 0)),
-        (LdFalse, GasCost::new(0, 0)),
-        (LdTrue, GasCost::new(0, 0)),
-        (Mod, GasCost::new(0, 0)),
-        (BrFalse(0), GasCost::new(0, 0)),
-        (
-            ExistsDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            ExistsGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (BitOr, GasCost::new(0, 0)),
-        (FreezeRef, GasCost::new(0, 0)),
-        (
-            MutBorrowGlobalDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            MutBorrowGlobalGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            ImmBorrowGlobalDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            ImmBorrowGlobalGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (Div, GasCost::new(0, 0)),
-        (Eq, GasCost::new(0, 0)),
-        (Gt, GasCost::new(0, 0)),
-        (Pack(StructDefinitionIndex::new(0)), GasCost::new(0, 0)),
-        (
-            PackGeneric(StructDefInstantiationIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (Nop, GasCost::new(0, 0)),
-        (VecPack(SignatureIndex::new(0), 0), GasCost::new(0, 0)),
-        (VecLen(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (VecImmBorrow(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (VecMutBorrow(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (VecPushBack(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (VecPopBack(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (VecUnpack(SignatureIndex::new(0), 0), GasCost::new(0, 0)),
-        (VecSwap(SignatureIndex::new(0)), GasCost::new(0, 0)),
-        (LdU16(0), GasCost::new(0, 0)),
-        (LdU32(0), GasCost::new(0, 0)),
-        (LdU256(Box::new(u256::U256::zero())), GasCost::new(0, 0)),
-        (CastU16, GasCost::new(0, 0)),
-        (CastU32, GasCost::new(0, 0)),
-        (CastU256, GasCost::new(0, 0)),
-        (PackVariant(VariantHandleIndex::new(0)), GasCost::new(0, 0)),
-        (
-            PackVariantGeneric(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariant(VariantHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariantImmRef(VariantHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariantMutRef(VariantHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariantGeneric(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariantGenericImmRef(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            UnpackVariantGenericMutRef(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-        (
-            VariantSwitch(VariantJumpTableIndex::new(0)),
-            GasCost::new(0, 0),
-        ),
-    ]
-}
-
-// Only used for genesis and for tests where we need a cost table and
-// don't have a genesis storage state.
 pub fn zero_cost_schedule() -> CostTable {
-    // The actual costs for the instructions in this table _DO NOT MATTER_. This is only used
-    // for genesis and testing, and for these cases we don't need to worry
-    // about the actual gas for instructions.  The only thing we care about is having an entry
-    // in the gas schedule for each instruction.
-    let instrs = zero_cost_instruction_table();
-    new_from_instructions(instrs)
+    let mut zero_tier = BTreeMap::new();
+    zero_tier.insert(0, 0);
+    CostTable {
+        instruction_tiers: zero_tier.clone(),
+        stack_size_tiers: zero_tier.clone(),
+        stack_height_tiers: zero_tier,
+    }
 }
 
 pub fn unit_cost_schedule() -> CostTable {
-    new_from_instructions(
-        zero_cost_instruction_table()
-            .into_iter()
-            .map(|(bytecode, _)| (bytecode, GasCost::new(1, 1)))
-            .collect(),
-    )
+    let mut unit_tier = BTreeMap::new();
+    unit_tier.insert(0, 1);
+    CostTable {
+        instruction_tiers: unit_tier.clone(),
+        stack_size_tiers: unit_tier.clone(),
+        stack_height_tiers: unit_tier,
+    }
 }
 
-pub fn bytecode_instruction_costs() -> Vec<(Bytecode, GasCost)> {
-    use Bytecode::*;
-    vec![
-        (
-            MoveToDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(13, 1),
-        ),
-        (
-            MoveToGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(27, 1),
-        ),
-        (
-            MoveFromDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(459, 1),
-        ),
-        (
-            MoveFromGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(13, 1),
-        ),
-        (BrTrue(0), GasCost::new(1, 1)),
-        (WriteRef, GasCost::new(1, 1)),
-        (Mul, GasCost::new(1, 1)),
-        (MoveLoc(0), GasCost::new(1, 1)),
-        (And, GasCost::new(1, 1)),
-        (Pop, GasCost::new(1, 1)),
-        (BitAnd, GasCost::new(2, 1)),
-        (ReadRef, GasCost::new(1, 1)),
-        (Sub, GasCost::new(1, 1)),
-        (MutBorrowField(FieldHandleIndex::new(0)), GasCost::new(1, 1)),
-        (
-            MutBorrowFieldGeneric(FieldInstantiationIndex::new(0)),
-            GasCost::new(1, 1),
-        ),
-        (ImmBorrowField(FieldHandleIndex::new(0)), GasCost::new(1, 1)),
-        (
-            ImmBorrowFieldGeneric(FieldInstantiationIndex::new(0)),
-            GasCost::new(1, 1),
-        ),
-        (Add, GasCost::new(1, 1)),
-        (CopyLoc(0), GasCost::new(1, 1)),
-        (StLoc(0), GasCost::new(1, 1)),
-        (Ret, GasCost::new(638, 1)),
-        (Lt, GasCost::new(1, 1)),
-        (LdU8(0), GasCost::new(1, 1)),
-        (LdU64(0), GasCost::new(1, 1)),
-        (LdU128(Box::new(0)), GasCost::new(1, 1)),
-        (CastU8, GasCost::new(2, 1)),
-        (CastU64, GasCost::new(1, 1)),
-        (CastU128, GasCost::new(1, 1)),
-        (Abort, GasCost::new(1, 1)),
-        (MutBorrowLoc(0), GasCost::new(2, 1)),
-        (ImmBorrowLoc(0), GasCost::new(1, 1)),
-        (LdConst(ConstantPoolIndex::new(0)), GasCost::new(1, 1)),
-        (Ge, GasCost::new(1, 1)),
-        (Xor, GasCost::new(1, 1)),
-        (Shl, GasCost::new(2, 1)),
-        (Shr, GasCost::new(1, 1)),
-        (Neq, GasCost::new(1, 1)),
-        (Not, GasCost::new(1, 1)),
-        (Call(FunctionHandleIndex::new(0)), GasCost::new(1132, 1)),
-        (
-            CallGeneric(FunctionInstantiationIndex::new(0)),
-            GasCost::new(582, 1),
-        ),
-        (Le, GasCost::new(2, 1)),
-        (Branch(0), GasCost::new(1, 1)),
-        (Unpack(StructDefinitionIndex::new(0)), GasCost::new(2, 1)),
-        (
-            UnpackGeneric(StructDefInstantiationIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (Or, GasCost::new(2, 1)),
-        (LdFalse, GasCost::new(1, 1)),
-        (LdTrue, GasCost::new(1, 1)),
-        (Mod, GasCost::new(1, 1)),
-        (BrFalse(0), GasCost::new(1, 1)),
-        (
-            ExistsDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(41, 1),
-        ),
-        (
-            ExistsGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(34, 1),
-        ),
-        (BitOr, GasCost::new(2, 1)),
-        (FreezeRef, GasCost::new(1, 1)),
-        (
-            MutBorrowGlobalDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(21, 1),
-        ),
-        (
-            MutBorrowGlobalGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(15, 1),
-        ),
-        (
-            ImmBorrowGlobalDeprecated(StructDefinitionIndex::new(0)),
-            GasCost::new(23, 1),
-        ),
-        (
-            ImmBorrowGlobalGenericDeprecated(StructDefInstantiationIndex::new(0)),
-            GasCost::new(14, 1),
-        ),
-        (Div, GasCost::new(3, 1)),
-        (Eq, GasCost::new(1, 1)),
-        (Gt, GasCost::new(1, 1)),
-        (Pack(StructDefinitionIndex::new(0)), GasCost::new(2, 1)),
-        (
-            PackGeneric(StructDefInstantiationIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (Nop, GasCost::new(1, 1)),
-        (VecPack(SignatureIndex::new(0), 0), GasCost::new(84, 1)),
-        (VecLen(SignatureIndex::new(0)), GasCost::new(98, 1)),
-        (VecImmBorrow(SignatureIndex::new(0)), GasCost::new(1334, 1)),
-        (VecMutBorrow(SignatureIndex::new(0)), GasCost::new(1902, 1)),
-        (VecPushBack(SignatureIndex::new(0)), GasCost::new(53, 1)),
-        (VecPopBack(SignatureIndex::new(0)), GasCost::new(227, 1)),
-        (VecUnpack(SignatureIndex::new(0), 0), GasCost::new(572, 1)),
-        (VecSwap(SignatureIndex::new(0)), GasCost::new(1436, 1)),
-        (LdU16(0), GasCost::new(1, 1)),
-        (LdU32(0), GasCost::new(1, 1)),
-        (LdU256(Box::new(u256::U256::zero())), GasCost::new(1, 1)),
-        (CastU16, GasCost::new(2, 1)),
-        (CastU32, GasCost::new(2, 1)),
-        (CastU256, GasCost::new(2, 1)),
-        (PackVariant(VariantHandleIndex::new(0)), GasCost::new(2, 1)),
-        (
-            PackVariantGeneric(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariant(VariantHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariantImmRef(VariantHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariantMutRef(VariantHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariantGeneric(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariantGenericImmRef(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            UnpackVariantGenericMutRef(VariantInstantiationHandleIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
-        (
-            VariantSwitch(VariantJumpTableIndex::new(0)),
-            GasCost::new(2, 1),
-        ),
+pub fn initial_cost_schedule() -> CostTable {
+    let instruction_tiers: BTreeMap<u64, u64> = vec![
+        (0, 1),
+        (1000, 2),
+        (2000, 4),
+        (2500, 16),
+        (3000, 256), // After this all instructions get charged this amount.
     ]
+    .into_iter()
+    .collect();
+
+    let stack_height_tiers: BTreeMap<u64, u64> = vec![
+        (0, 1),
+        (200, 2),
+        (400, 4),
+        (800, 16),
+        (1200, 256), // After this all increases to the stack height get charged this amount.
+    ]
+    .into_iter()
+    .collect();
+
+    let stack_size_tiers: BTreeMap<u64, u64> = vec![
+        (0, 1),
+        (5000, 2),
+        (7000, 4),
+        (10000, 16),
+        (15000, 256), // After this all increases to the stack height get charged this amount.
+    ]
+    .into_iter()
+    .collect();
+
+    CostTable {
+        instruction_tiers,
+        stack_size_tiers,
+        stack_height_tiers,
+    }
 }
 
-pub static INITIAL_COST_SCHEDULE: LazyLock<CostTable> = LazyLock::new(|| {
-    let mut instrs = bytecode_instruction_costs();
-    // Note that the DiemVM is expecting the table sorted by instruction order.
-    instrs.sort_by_key(|cost| instruction_key(&cost.0));
+fn abstract_memory_size(v: impl ValueView) -> PartialVMResult<AbstractMemorySize> {
+    v.abstract_memory_size(&SizeConfig {
+        include_vector_size: true,
+        traverse_references: false,
+    })
+}
 
-    new_from_instructions(instrs)
-});
+fn abstract_memory_size_with_traversal(v: impl ValueView) -> PartialVMResult<AbstractMemorySize> {
+    v.abstract_memory_size(&SizeConfig {
+        include_vector_size: true,
+        traverse_references: true,
+    })
+}
+
+static ZERO_COST_SCHEDULE: LazyLock<CostTable> = LazyLock::new(zero_cost_schedule);
+
+pub static INITIAL_COST_SCHEDULE: LazyLock<CostTable> = LazyLock::new(initial_cost_schedule);

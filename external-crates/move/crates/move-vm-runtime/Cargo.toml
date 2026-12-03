@@ -59,7 +59,6 @@ fuzzing = ["move-core-types/fuzzing"]
 failpoints = ["fail/failpoints"]
 testing = []
 lazy_natives = []
-tiered-gas = []
 tracing = [
     "move-vm-config/tracing",
 ]
