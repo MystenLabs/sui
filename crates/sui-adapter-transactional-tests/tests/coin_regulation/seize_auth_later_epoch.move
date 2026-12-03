@@ -144,3 +144,8 @@ public fun split_wrapped(
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+
+// Frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
+//# programmable --sender B --inputs withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1) object(9,0) @A
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

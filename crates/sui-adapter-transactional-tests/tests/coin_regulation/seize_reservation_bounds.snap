@@ -1,0 +1,183 @@
+---
+source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
+---
+processed 27 tasks
+
+// A seizing transaction may split from the frozen address up to its seize's reservation, redeemed or not.
+
+init:
+A: object(0,0)
+
+task 1, lines 8-55:
+//# publish --sender A
+created: object(1,0), object(1,1), object(1,2), object(1,3), object(1,4), object(1,5)
+mutated: object(0,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000403
+gas summary: computation_cost: 1031000000, storage_cost: 23940000,  storage_rebate: 0, non_refundable_storage_fee: 0
+
+task 2, line 57:
+//# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
+created: object(2,0), object(2,1)
+mutated: 0x000000000000000000000000000000000000000000000000000000000000000c, object(0,0)
+deleted: object(1,2)
+gas summary: computation_cost: 1000000, storage_cost: 8094000,  storage_rebate: 4217578, non_refundable_storage_fee: 422
+
+task 3, line 59:
+//# run test::regulated_coin::new_vault --sender A
+created: object(3,0)
+mutated: object(0,0)
+gas summary: computation_cost: 1000000, storage_cost: 2325600,  storage_rebate: 987901, non_refundable_storage_fee: 99
+
+task 4, line 61:
+//# run test::regulated_coin::new_vault --sender A
+created: object(4,0)
+mutated: object(0,0)
+gas summary: computation_cost: 1000000, storage_cost: 2325600,  storage_rebate: 987901, non_refundable_storage_fee: 99
+
+task 5, lines 63-66:
+//# programmable --sender A --inputs object(3,0) object(4,0) object(1,5) 200 100
+//> 0: SplitCoins(Input(2), [Input(3), Input(4)]);
+//> 1: test::regulated_coin::fund(Input(0), NestedResult(0,0));
+//> 2: test::regulated_coin::fund(Input(1), NestedResult(0,1));
+mutated: object(0,0), object(1,5), object(3,0), object(4,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000403
+accumulators_written: (object(5,0), fake(3,0), sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 200), (object(5,1), fake(4,0), sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 100)
+gas summary: computation_cost: 1000000, storage_cost: 5137600,  storage_rebate: 5137086, non_refundable_storage_fee: 514
+
+task 6, line 68:
+//# create-checkpoint
+Checkpoint created: 1
+
+task 9, line 74:
+//# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [119, 105, 253, 118, 151, 216, 17, 148, 156, 118, 244, 138, 41, 73, 210, 207, 154, 131, 7, 120, 222, 117, 95, 200, 254, 160, 234, 239, 150, 130, 204, 221] }
+created: object(9,0), object(9,1)
+mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3)
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 2887711, non_refundable_storage_fee: 289
+
+task 10, line 76:
+//# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault2 --type-args test::regulated_coin::REGULATED_COIN --sender A
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [181, 207, 156, 110, 67, 194, 42, 115, 16, 105, 47, 50, 169, 40, 228, 167, 209, 173, 236, 238, 161, 102, 235, 11, 54, 7, 210, 135, 129, 167, 142, 224] }
+created: object(10,0)
+mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(9,0)
+gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
+
+task 11, lines 78-80:
+//# programmable --sender A --inputs object(0xcf) object(1,3) @vault @A
+//> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
+//> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [222, 77, 145, 127, 53, 23, 212, 93, 118, 12, 209, 27, 94, 249, 188, 191, 35, 85, 139, 91, 250, 51, 236, 76, 230, 190, 127, 0, 106, 38, 211, 176, 119, 105, 253, 118, 151, 216, 17, 148, 156, 118, 244, 138, 41, 73, 210, 207, 154, 131, 7, 120, 222, 117, 95, 200, 254, 160, 234, 239, 150, 130, 204, 221] }
+created: object(11,0)
+mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(9,1)
+gas summary: computation_cost: 251000000, storage_cost: 9849600,  storage_rebate: 7439656, non_refundable_storage_fee: 744
+
+task 12, lines 82-84:
+//# programmable --sender A --inputs object(0xcf) object(1,3) @vault2 @A
+//> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
+//> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [130, 242, 31, 253, 211, 63, 34, 87, 109, 224, 89, 59, 127, 251, 215, 205, 140, 37, 86, 192, 84, 156, 49, 253, 92, 207, 121, 186, 123, 172, 146, 117, 181, 207, 156, 110, 67, 194, 42, 115, 16, 105, 47, 50, 169, 40, 228, 167, 209, 173, 236, 238, 161, 102, 235, 11, 54, 7, 210, 135, 129, 167, 142, 224] }
+created: object(12,0)
+mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(10,0)
+gas summary: computation_cost: 251000000, storage_cost: 9849600,  storage_rebate: 7439656, non_refundable_storage_fee: 744
+
+task 13, line 86:
+//# advance-epoch
+Epoch advanced: 1
+
+task 14, lines 88-92:
+// Denied: the redeemed seize and the runtime withdrawal split 80 against a reservation of 40.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(11,0)) object(11,0) @A object(3,0) 40
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+//> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
+Error: Transaction Effects Status: Address vault is denied for coin test::regulated_coin::REGULATED_COIN
+Debug of error: AddressDeniedForCoin { address: vault, coin_type: "test::regulated_coin::REGULATED_COIN" } at command None
+
+task 15, lines 94-99:
+// Denied: 60 of the seize and 41 from the object exceed the reservation of 100 by one.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(11,0)) object(11,0) @A object(3,0) 60u256 41
+//> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
+//> 1: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Result(0));
+//> 2: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(1), Input(2));
+//> test::regulated_coin::withdraw_to(Input(3), Input(5), Input(2))
+Error: Transaction Effects Status: Address vault is denied for coin test::regulated_coin::REGULATED_COIN
+Debug of error: AddressDeniedForCoin { address: vault, coin_type: "test::regulated_coin::REGULATED_COIN" } at command None
+
+task 16, lines 101-103:
+// Denied: a reservation from vault does not cover a split from vault2.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@vault,object(11,0)) object(11,0) object(12,0) object(4,0) 10 @A
+//> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(5))
+Error: Transaction Effects Status: Address vault2 is denied for coin test::regulated_coin::REGULATED_COIN
+Debug of error: AddressDeniedForCoin { address: vault2, coin_type: "test::regulated_coin::REGULATED_COIN" } at command None
+
+task 17, lines 105-107:
+// A seize that no command redeems splits nothing.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(200,@vault,object(11,0)) object(11,0) @A
+//> sui::tx_context::sender()
+mutated: object(0,0), object(11,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
+gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
+
+task 18, lines 109-114:
+// 60 of the seize and 40 from the object fill the reservation of 100.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(11,0)) object(11,0) @A object(3,0) 60u256 40
+//> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
+//> 1: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Result(0));
+//> 2: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(1), Input(2));
+//> test::regulated_coin::withdraw_to(Input(3), Input(5), Input(2))
+mutated: object(0,0), object(3,0), object(11,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000acc
+accumulators_written: (object(5,0), vault, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 100), (object(18,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 100)
+gas summary: computation_cost: 1000000, storage_cost: 4491600,  storage_rebate: 4491151, non_refundable_storage_fee: 449
+
+task 19, line 116:
+//# create-checkpoint
+Checkpoint created: 2
+
+task 20, lines 118-120:
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(101,@vault,object(11,0)) object(11,0) @A
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 101 but only 100 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
+
+task 21, lines 122-128:
+// A runtime withdrawal joined into part of the seize is redeemed as one split within the reservation.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 30u256 20
+//> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
+//> 1: test::regulated_coin::withdrawal(Input(3), Input(5));
+//> 2: sui::funds_accumulator::withdrawal_join<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Result(0), Result(1));
+//> 3: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Result(0));
+//> 4: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(3), Input(2));
+mutated: object(0,0), object(3,0), object(11,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000acc
+accumulators_written: (object(5,0), vault, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 50), (object(18,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 50)
+gas summary: computation_cost: 1000000, storage_cost: 4491600,  storage_rebate: 4491151, non_refundable_storage_fee: 449
+
+task 22, line 130:
+//# create-checkpoint
+Checkpoint created: 3
+
+task 23, lines 132-134:
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(51,@vault,object(11,0)) object(11,0) @A
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 51 but only 50 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
+
+task 24, lines 136-138:
+// An unredeemed seize covers a runtime withdrawal of its whole reservation.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 50
+//> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
+mutated: object(0,0), object(3,0), object(11,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000acc
+accumulators_written: (object(5,0), vault, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 50), (object(18,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 50)
+gas summary: computation_cost: 1000000, storage_cost: 4491600,  storage_rebate: 4491151, non_refundable_storage_fee: 449
+
+task 25, line 140:
+//# create-checkpoint
+Checkpoint created: 4
+
+task 26, lines 142-144:
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1,@vault,object(11,0)) object(11,0) @A
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 1 but only 0 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
