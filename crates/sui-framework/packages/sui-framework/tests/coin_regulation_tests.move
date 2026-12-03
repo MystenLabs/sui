@@ -290,6 +290,36 @@ fun unfreeze_in_epoch_after_destroy() {
     teardown(scenario, list, cap);
 }
 
+#[test, expected_failure(abort_code = coin_regulation::EUnfreezeTooEarly)]
+fun unfreeze_in_epoch_of_last_destroy_aborts() {
+    let (mut scenario, mut list, mut cap) = setup(false);
+    list.freeze_address(&mut cap, ALICE, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    let auth1 = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
+    let auth2 = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
+    list.destroy_seize_auth(auth1, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    list.destroy_seize_auth(auth2, scenario.ctx());
+    list.unfreeze_address(&mut cap, ALICE, scenario.ctx());
+    abort
+}
+
+#[test]
+fun unfreeze_in_epoch_after_last_destroy() {
+    let (mut scenario, mut list, mut cap) = setup(false);
+    list.freeze_address(&mut cap, ALICE, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    let auth1 = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
+    let auth2 = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
+    list.destroy_seize_auth(auth1, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    list.destroy_seize_auth(auth2, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    list.unfreeze_address(&mut cap, ALICE, scenario.ctx());
+    assert!(!list.is_frozen<TEST>(ALICE));
+    teardown(scenario, list, cap);
+}
+
 #[test]
 fun destroy_one_of_two_seize_auths() {
     let (mut scenario, mut list, mut cap) = setup(false);
@@ -388,6 +418,19 @@ fun seize_auth_copies_frozen_epoch() {
     assert_eq!(bob_auth.frozen_epoch(), 1);
     list.destroy_seize_auth(alice_auth, scenario.ctx());
     list.destroy_seize_auth(bob_auth, scenario.ctx());
+    teardown(scenario, list, cap);
+}
+
+#[test]
+fun refreeze_records_new_frozen_epoch() {
+    let (mut scenario, mut list, mut cap) = setup(false);
+    list.freeze_address(&mut cap, ALICE, scenario.ctx());
+    list.unfreeze_address(&mut cap, ALICE, scenario.ctx());
+    let mut list = next_epoch(&mut scenario, list);
+    list.freeze_address(&mut cap, ALICE, scenario.ctx());
+    let auth = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
+    assert_eq!(auth.frozen_epoch(), 1);
+    list.destroy_seize_auth(auth, scenario.ctx());
     teardown(scenario, list, cap);
 }
 

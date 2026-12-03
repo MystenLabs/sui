@@ -14,6 +14,7 @@ use sui_rpc::field::{FieldMask, FieldMaskUtil};
 use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc::proto::sui::rpc::v2::state_service_client::StateServiceClient;
 use sui_rpc::proto::sui::rpc::v2::{GetObjectRequest, ListOwnedObjectsRequest};
+use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::accumulator_root::EmptyUnsettledObjectFunds;
 use sui_types::balance::Balance;
 use sui_types::base_types::{FullObjectRef, ObjectID, ObjectRef, SuiAddress, SystemObjectVersions};
@@ -483,7 +484,7 @@ async fn test_regulated_coin_in_upgrade_epoch() {
     let (_, effects) = env.send_funds(env.coins[4], clean).await;
     upgrade_epoch_fx.push(effects);
     let gas = env.env.get_gas_for_sender(clean)[0];
-    let tx = env.send_balance_tx(clean, 40, issuer, gas);
+    let tx = env.send_balance_tx(env.coin_type.clone(), clean, 40, issuer, gas);
     let (withdraw, effects) = env.execute_ok(tx).await;
     assert_balance_writes(
         &effects,
@@ -499,7 +500,7 @@ async fn test_regulated_coin_in_upgrade_epoch() {
         .wait_for_tx_settlement_all_nodes(&[withdraw])
         .await;
     let gas = env.env.get_gas_for_sender(issuer)[0];
-    let tx = env.send_balance_tx(issuer, 40, denied, gas);
+    let tx = env.send_balance_tx(env.coin_type.clone(), issuer, 40, denied, gas);
     let (_, effects) = env.execute(tx).await;
     assert_eq!(execution_error(&effects), denied_for_coin(denied));
     upgrade_epoch_fx.push(effects);
@@ -970,15 +971,32 @@ async fn test_seize_object_account_balance() {
 }
 
 /// A runtime withdrawal from a vault and the vault's freeze land in one commit, and the epoch
-/// changes right after. In the next epoch the seizable balance is what the withdrawal left.
+/// changes later. In the next epoch the seizable balance is what the withdrawal left.
 #[sim_test]
 async fn test_seize_object_account_after_withdrawal_in_freeze_epoch() {
+    seize_after_withdrawal_in_freeze_epoch(false).await;
+}
+
+/// As `test_seize_object_account_after_withdrawal_in_freeze_epoch`, for a vault that was frozen
+/// and unfrozen in an earlier epoch. The seize waits for the epoch after the refreeze.
+#[sim_test]
+async fn test_seize_wait_restarts_on_refreeze() {
+    seize_after_withdrawal_in_freeze_epoch(true).await;
+}
+
+async fn seize_after_withdrawal_in_freeze_epoch(refreeze: bool) {
     let mut env = RegulatedCoinEnv::new().await;
     env.migrate(vec![]).await;
     let issuer = env.issuer;
     let vault_id = env.new_vault().await;
     let vault = SuiAddress::from(vault_id);
     env.send_funds(env.coins[0], vault).await;
+    if refreeze {
+        env.regulate("freeze_address", Some(vault)).await;
+        env.regulate("unfreeze_address", Some(vault)).await;
+        env.env.cluster.trigger_reconfiguration().await;
+        env.env.update_all_gas().await;
+    }
 
     let gas = env.env.get_gas_for_sender(issuer);
     let withdraw = env.withdraw_to_tx(vault_id, 30, issuer, gas[0]).await;
@@ -1006,6 +1024,23 @@ async fn test_seize_object_account_after_withdrawal_in_freeze_epoch() {
         .0
         .0;
 
+    let left = COIN_VALUE - 30;
+    env.env.update_all_gas().await;
+    let tx = env
+        .seize_balance_tx(vault, left, env.coin_type.clone(), seize_auth)
+        .await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::InvalidWithdrawReservation {
+            error: format!(
+                "Seize auth {seize_auth} is for a freeze in epoch {}, so it cannot be used before \
+                 a later epoch",
+                freeze_fx.executed_epoch()
+            ),
+        }
+    );
+
     env.env.cluster.trigger_reconfiguration().await;
     env.env.update_all_gas().await;
 
@@ -1016,7 +1051,6 @@ async fn test_seize_object_account_after_withdrawal_in_freeze_epoch() {
     let UserInputError::InvalidWithdrawReservation { error } = user_input_error(err) else {
         panic!("expected an invalid withdraw reservation");
     };
-    let left = COIN_VALUE - 30;
     assert!(
         error.contains(&format!(
             "requires {COIN_VALUE} but only {left} is available"
@@ -1120,7 +1154,8 @@ async fn two_seizes_exceed_balance(mut env: RegulatedCoinEnv, frozen: SuiAddress
 /// One soft bundle holds a seize of a vault's whole balance that also destroys its `SeizeAuth`
 /// and unfreezes the vault, followed by a runtime withdrawal from the vault. The unfreeze aborts
 /// in the epoch of the destroy, so neither spends the balance. In the next epoch the vault is
-/// unfrozen and its owner withdraws what the seize left.
+/// unfrozen and its owner withdraws what the seize left. A new fullnode executes every one of
+/// these transactions as the validators did.
 #[sim_test]
 async fn test_seize_unfreeze_then_object_withdrawal_in_one_commit() {
     let mut env = RegulatedCoinEnv::new().await;
@@ -1134,50 +1169,20 @@ async fn test_seize_unfreeze_then_object_withdrawal_in_one_commit() {
     env.env.cluster.trigger_reconfiguration().await;
     env.env.update_all_gas().await;
 
-    let gas = env.env.get_gas_for_sender(issuer);
-    let seize = env
-        .seize_and_destroy_tx(vault, COIN_VALUE, seize_auth, true, gas[0])
-        .await;
-    let withdraw = env
-        .withdraw_to_tx(vault_id, COIN_VALUE, issuer, gas[1])
-        .await;
-    let wallet = &env.env.cluster.wallet;
-    let txs = [
-        wallet.sign_transaction(&seize).await,
-        wallet.sign_transaction(&withdraw).await,
-    ];
-    let digests = [*txs[0].digest(), *txs[1].digest()];
-    let [seize_outcomes, withdraw_outcomes] =
-        <[_; 2]>::try_from(soft_bundle_outcomes(&env.env.cluster, &txs).await).unwrap();
-    let seize_fx = agreed_effects(&digests[0], &seize_outcomes).unwrap();
-    let withdraw_fx = agreed_effects(&digests[1], &withdraw_outcomes).unwrap();
-    assert_unfreeze_too_early(&seize_fx);
-    assert_eq!(
-        execution_error(&withdraw_fx),
-        ExecutionErrorKind::AddressDeniedForCoin {
-            address: vault,
-            coin_type: env.coin_type_name(),
-        }
-    );
-    env.env
-        .cluster
-        .wait_for_tx_settlement_all_nodes(&digests)
-        .await;
-    assert_in_one_commit(&env.env.cluster.fullnode_handle.sui_node.state(), &digests);
-    assert_effects_match_on_all_nodes(&env.env, &[&seize_fx, &withdraw_fx]);
+    let bundle_fx =
+        seize_unfreeze_then_object_withdrawal(&mut env, vault_id, COIN_VALUE, seize_auth).await;
     assert_balances_on_all_nodes(
         &env.env,
         &env.coin_type,
         &[(vault, COIN_VALUE), (issuer, 0)],
     );
-    env.env.update_all_gas().await;
 
     let seized = COIN_VALUE * 3 / 5;
     let gas = env.env.get_gas_for_sender(issuer)[0];
     let tx = env
         .seize_and_destroy_tx(vault, seized, seize_auth, false, gas)
         .await;
-    env.execute_ok(tx).await;
+    let (_, seize_fx) = env.execute_ok(tx).await;
     let tx = env.regulation_tx("unfreeze_address", Some(vault)).await;
     let (_, effects) = env.execute(tx).await;
     assert_unfreeze_too_early(&effects);
@@ -1189,7 +1194,7 @@ async fn test_seize_unfreeze_then_object_withdrawal_in_one_commit() {
     let tx = env
         .withdraw_to_tx(vault_id, COIN_VALUE - seized, issuer, gas)
         .await;
-    let (withdraw, _) = env.execute_ok(tx).await;
+    let (withdraw, withdraw_fx) = env.execute_ok(tx).await;
     env.env
         .cluster
         .wait_for_tx_settlement_all_nodes(&[withdraw])
@@ -1198,6 +1203,360 @@ async fn test_seize_unfreeze_then_object_withdrawal_in_one_commit() {
         &env.env,
         &env.coin_type,
         &[(vault, 0), (issuer, COIN_VALUE)],
+    );
+
+    let expected = [&bundle_fx[0], &bundle_fx[1], &seize_fx, &withdraw_fx];
+    let digests: Vec<_> = expected.iter().map(|fx| *fx.transaction_digest()).collect();
+    let new_fullnode = env.env.cluster.spawn_new_fullnode().await.sui_node;
+    let synced = new_fullnode
+        .state()
+        .get_transaction_cache_reader()
+        .notify_read_executed_effects("", &digests)
+        .await;
+    for (synced, expected) in synced.iter().zip_debug_eq(expected) {
+        assert_eq!(synced, expected);
+    }
+}
+
+/// As `test_seize_unfreeze_then_object_withdrawal_in_one_commit`, with two `SeizeAuth`s destroyed
+/// in different epochs. The unfreeze waits for the epoch after the second destroy.
+#[sim_test]
+async fn test_seize_unfreeze_waits_for_last_destroy() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let vault_id = env.new_vault().await;
+    let vault = SuiAddress::from(vault_id);
+    env.send_funds(env.coins[0], vault).await;
+    env.regulate("freeze_address", Some(vault)).await;
+    let first_auth = env.issue_seize_auth(vault, issuer).await;
+    let second_auth = env.issue_seize_auth(vault, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+    env.env.update_all_gas().await;
+
+    let gas = env.env.get_gas_for_sender(issuer)[0];
+    let tx = env
+        .seize_and_destroy_tx(vault, 1, first_auth, false, gas)
+        .await;
+    env.execute_ok(tx).await;
+    env.env.cluster.trigger_reconfiguration().await;
+    env.env.update_all_gas().await;
+
+    seize_unfreeze_then_object_withdrawal(&mut env, vault_id, COIN_VALUE - 1, second_auth).await;
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(vault, COIN_VALUE - 1), (issuer, 1)],
+    );
+}
+
+/// Sends, in one commit, the issuer's seize of `amount` from `vault` that destroys `seize_auth`
+/// and unfreezes the vault, then a runtime withdrawal of `amount`. Fails unless the unfreeze
+/// aborts and the withdrawal is denied.
+async fn seize_unfreeze_then_object_withdrawal(
+    env: &mut RegulatedCoinEnv,
+    vault_id: ObjectID,
+    amount: u64,
+    seize_auth: ObjectID,
+) -> [TransactionEffects; 2] {
+    let issuer = env.issuer;
+    let vault = SuiAddress::from(vault_id);
+    let gas = env.env.get_gas_for_sender(issuer);
+    let seize = env
+        .seize_and_destroy_tx(vault, amount, seize_auth, true, gas[0])
+        .await;
+    let withdraw = env.withdraw_to_tx(vault_id, amount, issuer, gas[1]).await;
+    let effects = execute_in_one_commit(env, [seize, withdraw]).await;
+    let [seize_fx, withdraw_fx] = &effects;
+    assert_unfreeze_too_early(seize_fx);
+    assert_eq!(
+        execution_error(withdraw_fx),
+        ExecutionErrorKind::AddressDeniedForCoin {
+            address: vault,
+            coin_type: env.coin_type_name(),
+        }
+    );
+    env.env.update_all_gas().await;
+    effects
+}
+
+/// A runtime withdrawal under a seize's reservation and a second seize of a vault land in one
+/// commit and together exceed its balance. The scheduler admits the first reservation and fails
+/// the second, and every node settles the remainder.
+#[sim_test]
+async fn test_reserved_withdrawal_then_seize_exceed_object_balance() {
+    reserved_withdrawal_and_seize_exceed_balance(true).await;
+}
+
+/// As `test_reserved_withdrawal_then_seize_exceed_object_balance`, with the seize first.
+#[sim_test]
+async fn test_seize_then_reserved_withdrawal_exceed_object_balance() {
+    reserved_withdrawal_and_seize_exceed_balance(false).await;
+}
+
+async fn reserved_withdrawal_and_seize_exceed_balance(withdrawal_first: bool) {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let vault_id = env.new_vault().await;
+    let vault = SuiAddress::from(vault_id);
+    let amount = COIN_VALUE * 3 / 5;
+    env.send_funds(env.coins[0], vault).await;
+    env.regulate("freeze_address", Some(vault)).await;
+    let withdraw_auth = env.issue_seize_auth(vault, issuer).await;
+    let seize_auth = env.issue_seize_auth(vault, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let withdraw = env
+        .reserve_and_withdraw_tx(vault_id, amount, Some(amount), withdraw_auth, gas[0])
+        .await;
+    let seize = env
+        .seize_balance_tx_with_gas(vault, amount, env.coin_type.clone(), seize_auth, gas[1])
+        .await;
+    let txs = if withdrawal_first {
+        [withdraw, seize]
+    } else {
+        [seize, withdraw]
+    };
+    let [first_fx, second_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(first_fx.status().is_ok(), "{:?}", first_fx.status());
+    assert_balance_writes(
+        &first_fx,
+        &env.coin_type,
+        &[
+            (vault, AccumulatorOperation::Split, amount),
+            (issuer, AccumulatorOperation::Merge, amount),
+        ],
+    );
+    assert_eq!(
+        execution_error(&second_fx),
+        ExecutionErrorKind::InsufficientFundsForWithdraw
+    );
+    assert_balance_writes(&second_fx, &env.coin_type, &[]);
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(vault, COIN_VALUE - amount), (issuer, amount)],
+    );
+}
+
+/// Runtime withdrawals under two seizes' reservations of a shared vault land in one commit and
+/// together take its whole balance. Both execute and every node settles the vault to zero.
+#[sim_test]
+async fn test_reserved_withdrawals_take_shared_vault_balance() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let vault_id = env.new_shared_vault().await;
+    let vault = SuiAddress::from(vault_id);
+    let first = COIN_VALUE * 3 / 5;
+    let second = COIN_VALUE - first;
+    env.send_funds(env.coins[0], vault).await;
+    env.regulate("freeze_address", Some(vault)).await;
+    let first_auth = env.issue_seize_auth(vault, issuer).await;
+    let second_auth = env.issue_seize_auth(vault, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let txs = [
+        env.reserve_and_withdraw_tx(vault_id, first, Some(first), first_auth, gas[0])
+            .await,
+        env.reserve_and_withdraw_tx(vault_id, second, Some(second), second_auth, gas[1])
+            .await,
+    ];
+    let effects = execute_in_one_commit(&env, txs).await;
+    for (effects, amount) in effects.iter().zip_debug_eq([first, second]) {
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+        assert_balance_writes(
+            effects,
+            &env.coin_type,
+            &[
+                (vault, AccumulatorOperation::Split, amount),
+                (issuer, AccumulatorOperation::Merge, amount),
+            ],
+        );
+    }
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(vault, 0), (issuer, COIN_VALUE)],
+    );
+}
+
+/// A seize that no command redeems holds its whole reservation for the commit. A second seize in
+/// the same commit fails, and settlement leaves the balance unchanged.
+#[sim_test]
+async fn test_unredeemed_seize_holds_its_reservation() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let vault_id = env.new_vault().await;
+    let vault = SuiAddress::from(vault_id);
+    env.send_funds(env.coins[0], vault).await;
+    env.regulate("freeze_address", Some(vault)).await;
+    let reserve_auth = env.issue_seize_auth(vault, issuer).await;
+    let seize_auth = env.issue_seize_auth(vault, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let txs = [
+        env.reserve_and_withdraw_tx(vault_id, COIN_VALUE, None, reserve_auth, gas[0])
+            .await,
+        env.seize_balance_tx_with_gas(vault, 1, env.coin_type.clone(), seize_auth, gas[1])
+            .await,
+    ];
+    let [reserve_fx, seize_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(reserve_fx.status().is_ok(), "{:?}", reserve_fx.status());
+    assert_balance_writes(&reserve_fx, &env.coin_type, &[]);
+    assert_eq!(
+        execution_error(&seize_fx),
+        ExecutionErrorKind::InsufficientFundsForWithdraw
+    );
+    assert_balance_writes(&seize_fx, &env.coin_type, &[]);
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(vault, COIN_VALUE), (issuer, 0)],
+    );
+}
+
+/// Two seizes that together take a frozen address's whole balance land in one commit. Both
+/// execute and every node settles the sum.
+#[sim_test]
+async fn test_two_seizes_in_one_commit_take_whole_balance() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let first = COIN_VALUE * 3 / 5;
+    let second = COIN_VALUE - first;
+    env.send_funds(env.coins[0], frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let first_auth = env.issue_seize_auth(frozen, issuer).await;
+    let second_auth = env.issue_seize_auth(frozen, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let coin_type = env.coin_type.clone();
+    let txs = [
+        env.seize_balance_tx_with_gas(frozen, first, coin_type.clone(), first_auth, gas[0])
+            .await,
+        env.seize_balance_tx_with_gas(frozen, second, coin_type, second_auth, gas[1])
+            .await,
+    ];
+    let effects = execute_in_one_commit(&env, txs).await;
+    for (effects, amount) in effects.iter().zip_debug_eq([first, second]) {
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+        assert_balance_writes(
+            effects,
+            &env.coin_type,
+            &[
+                (frozen, AccumulatorOperation::Split, amount),
+                (issuer, AccumulatorOperation::Merge, amount),
+            ],
+        );
+    }
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(frozen, 0), (issuer, COIN_VALUE)],
+    );
+}
+
+/// A deposit to a frozen address and a seize of its settled balance land in one commit. Both
+/// execute and the address keeps the deposit. Signing rejects a seize of the deposit too, since
+/// it checks the settled balance.
+#[sim_test]
+async fn test_deposit_and_seize_in_one_commit() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    env.send_funds(env.coins[0], frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let deposit_auth = env.issue_seize_auth(frozen, issuer).await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let tx = env
+        .seize_balance_tx(frozen, 2 * COIN_VALUE, env.coin_type.clone(), seize_auth)
+        .await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    let UserInputError::InvalidWithdrawReservation { error } = user_input_error(err) else {
+        panic!("expected an invalid withdraw reservation");
+    };
+    assert!(
+        error.contains(&format!(
+            "requires {} but only {COIN_VALUE} is available",
+            2 * COIN_VALUE
+        )),
+        "{error}"
+    );
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let txs = [
+        env.deposit_tx(env.coins[1], frozen, deposit_auth, gas[0])
+            .await,
+        env.seize_balance_tx_with_gas(
+            frozen,
+            COIN_VALUE,
+            env.coin_type.clone(),
+            seize_auth,
+            gas[1],
+        )
+        .await,
+    ];
+    let effects = execute_in_one_commit(&env, txs).await;
+    for effects in &effects {
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(frozen, COIN_VALUE), (issuer, COIN_VALUE)],
+    );
+}
+
+/// An address that migration froze can be seized from the epoch after the migration.
+#[sim_test]
+async fn test_seize_address_frozen_by_migration() {
+    let mut env = RegulatedCoinEnv::new().await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    env.send_funds(env.coins[0], frozen).await;
+    env.legacy_deny(frozen).await;
+    let migrate_fx = env.migrate(vec![frozen]).await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+
+    let tx = env
+        .seize_balance_tx(frozen, COIN_VALUE, env.coin_type.clone(), seize_auth)
+        .await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::InvalidWithdrawReservation {
+            error: format!(
+                "Seize auth {seize_auth} is for a freeze in epoch {}, so it cannot be used before \
+                 a later epoch",
+                migrate_fx.executed_epoch()
+            ),
+        }
+    );
+
+    env.env.cluster.trigger_reconfiguration().await;
+    let tx = env
+        .seize_balance_tx(frozen, COIN_VALUE, env.coin_type.clone(), seize_auth)
+        .await;
+    let (seize, _) = env.execute_ok(tx).await;
+    env.env
+        .cluster
+        .wait_for_tx_settlement_all_nodes(&[seize])
+        .await;
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(frozen, 0), (issuer, COIN_VALUE)],
     );
 }
 
@@ -1299,8 +1658,74 @@ async fn test_shared_coin_seized_by_id_and_merged_away() {
     assert_coin(&env, env.coins[1], issuer, COIN_VALUE + COIN_VALUE / 2).await;
 }
 
+/// A seize that pays gas from the issuer's address balance sends two reservations through the
+/// scheduler: the issuer's SUI and the frozen address's coin. In one commit, an earlier seize that
+/// takes the coin fails it, and so does an earlier spend of the issuer's SUI. Either way the
+/// frozen address keeps what the failed seize asked for.
+#[sim_test]
+async fn test_seize_with_address_balance_gas_short_of_either_reservation() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let other = env.env.get_sender(2);
+    let amount = COIN_VALUE * 3 / 5;
+    env.send_funds(env.coins[0], frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let mut auths = vec![];
+    for _ in 0..3 {
+        auths.push(env.issue_seize_auth(frozen, issuer).await);
+    }
+    env.env
+        .fund_one_address_balance(issuer, 100 * ADDRESS_BALANCE_GAS_BUDGET)
+        .await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer)[0];
+    let txs = [
+        env.seize_balance_tx_with_gas(frozen, amount, env.coin_type.clone(), auths[0], gas)
+            .await,
+        env.seize_balance_tx_with_address_balance_gas(frozen, amount, auths[1], 0)
+            .await,
+    ];
+    let [first_fx, short_coin_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(first_fx.status().is_ok(), "{:?}", first_fx.status());
+    assert_eq!(
+        execution_error(&short_coin_fx),
+        ExecutionErrorKind::InsufficientFundsForWithdraw
+    );
+    let expected = [(frozen, COIN_VALUE - amount), (issuer, amount)];
+    assert_balances_on_all_nodes(&env.env, &env.coin_type, &expected);
+    env.env.update_all_gas().await;
+
+    let sui = {
+        let state = env.env.cluster.fullnode_handle.sui_node.state();
+        get_balance(
+            state.get_runtime_object_resolver().as_ref(),
+            issuer,
+            GAS::type_tag(),
+        )
+    };
+    let gas = env.env.get_gas_for_sender(issuer)[0];
+    let txs = [
+        env.send_balance_tx(GAS::type_tag(), issuer, sui - 1_000, other, gas),
+        env.seize_balance_tx_with_address_balance_gas(frozen, 1, auths[2], 1)
+            .await,
+    ];
+    let [spend_fx, short_sui_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(spend_fx.status().is_ok(), "{:?}", spend_fx.status());
+    assert_eq!(
+        execution_error(&short_sui_fx),
+        ExecutionErrorKind::InsufficientFundsForWithdraw
+    );
+    assert_balances_on_all_nodes(&env.env, &env.coin_type, &expected);
+}
+
 /// The value of each coin minted by the test package.
 const COIN_VALUE: u64 = 1_000;
+
+/// The gas budget of a transaction that pays gas from an address balance.
+const ADDRESS_BALANCE_GAS_BUDGET: u64 = 10_000_000;
 
 struct RegulatedCoinEnv {
     env: TestEnv,
@@ -1611,8 +2036,50 @@ impl RegulatedCoinEnv {
         seize_auth: ObjectID,
         gas: ObjectRef,
     ) -> TransactionData {
+        let builder = self.env.tx_builder_with_gas(self.issuer, gas);
+        self.seize_balance_tx_with_builder(builder, frozen, amount, coin_type, seize_auth)
+            .await
+    }
+
+    /// As `seize_balance_tx`, paying gas from the issuer's SUI address balance. Each `nonce` gives
+    /// a distinct transaction.
+    async fn seize_balance_tx_with_address_balance_gas(
+        &self,
+        frozen: SuiAddress,
+        amount: u64,
+        seize_auth: ObjectID,
+        nonce: u32,
+    ) -> TransactionData {
+        let epoch = self
+            .env
+            .cluster
+            .fullnode_handle
+            .sui_node
+            .with(|node| node.state().epoch_store_for_testing().epoch());
+        let builder = self
+            .env
+            .tx_builder_with_gas_objects(self.issuer, vec![])
+            .with_address_balance_gas(self.env.chain_id, epoch, nonce)
+            .with_gas_budget(ADDRESS_BALANCE_GAS_BUDGET);
+        self.seize_balance_tx_with_builder(
+            builder,
+            frozen,
+            amount,
+            self.coin_type.clone(),
+            seize_auth,
+        )
+        .await
+    }
+
+    async fn seize_balance_tx_with_builder(
+        &self,
+        mut builder: TestTransactionBuilder,
+        frozen: SuiAddress,
+        amount: u64,
+        coin_type: TypeTag,
+        seize_auth: ObjectID,
+    ) -> TransactionData {
         let seize_auth_ref = self.object_ref(seize_auth).await;
-        let mut builder = self.env.tx_builder_with_gas(self.issuer, gas);
         let ptb = builder.ptb_builder_mut();
         ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth_ref))
             .unwrap();
@@ -1682,6 +2149,74 @@ impl RegulatedCoinEnv {
         ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
         let coin = ptb.obj(coin).unwrap();
         ptb.transfer_arg(recipient, coin);
+        builder.build()
+    }
+
+    /// Builds the issuer's PTB that reserves `reserve` from `vault` with a seize that it never
+    /// redeems, and that withdraws `withdraw`, if any, from `vault` at runtime.
+    async fn reserve_and_withdraw_tx(
+        &self,
+        vault: ObjectID,
+        reserve: u64,
+        withdraw: Option<u64>,
+        seize_auth: ObjectID,
+        gas: ObjectRef,
+    ) -> TransactionData {
+        let vault_arg = self.object_arg(vault).await;
+        let seize_auth_ref = self.object_ref(seize_auth).await;
+        let mut builder = self.env.tx_builder_with_gas(self.issuer, gas);
+        let ptb = builder.ptb_builder_mut();
+        ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth_ref))
+            .unwrap();
+        ptb.funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
+            reserve,
+            self.coin_type.clone(),
+            vault.into(),
+            seize_auth,
+        ))
+        .unwrap();
+        if let Some(amount) = withdraw {
+            let args = vec![
+                ptb.obj(vault_arg).unwrap(),
+                ptb.pure(amount).unwrap(),
+                ptb.pure(self.issuer).unwrap(),
+            ];
+            ptb.programmable_move_call(
+                self.package,
+                ident_str!("regulated_coin").to_owned(),
+                ident_str!("withdraw_to").to_owned(),
+                vec![],
+                args,
+            );
+        }
+        builder.build()
+    }
+
+    /// Builds the issuer's deposit of its `coin` into `recipient`'s address balance, with
+    /// `seize_auth` as an input.
+    async fn deposit_tx(
+        &self,
+        coin: ObjectID,
+        recipient: SuiAddress,
+        seize_auth: ObjectID,
+        gas: ObjectRef,
+    ) -> TransactionData {
+        let coin = self.object_ref(coin).await;
+        let seize_auth = self.object_ref(seize_auth).await;
+        let mut builder = self.env.tx_builder_with_gas(self.issuer, gas);
+        let ptb = builder.ptb_builder_mut();
+        ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
+        let args = vec![
+            ptb.obj(ObjectArg::ImmOrOwnedObject(coin)).unwrap(),
+            ptb.pure(recipient).unwrap(),
+        ];
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("coin").to_owned(),
+            ident_str!("send_funds").to_owned(),
+            vec![self.coin_type.clone()],
+            args,
+        );
         builder.build()
     }
 
@@ -1801,9 +2336,11 @@ impl RegulatedCoinEnv {
         (digest, effects)
     }
 
-    /// Builds `sender`'s transfer of `amount` from its address balance to `recipient`'s.
+    /// Builds `sender`'s transfer of `amount` of `coin_type` from its address balance to
+    /// `recipient`'s.
     fn send_balance_tx(
         &self,
+        coin_type: TypeTag,
         sender: SuiAddress,
         amount: u64,
         recipient: SuiAddress,
@@ -1814,34 +2351,11 @@ impl RegulatedCoinEnv {
         let withdrawal = ptb
             .funds_withdrawal(FundsWithdrawalArg::balance_from_sender(
                 amount,
-                self.coin_type.clone(),
+                coin_type.clone(),
             ))
             .unwrap();
-        self.redeem_and_send(ptb, withdrawal, recipient);
+        redeem_and_send(ptb, coin_type, withdrawal, recipient);
         builder.build()
-    }
-
-    fn redeem_and_send(
-        &self,
-        ptb: &mut ProgrammableTransactionBuilder,
-        withdrawal: Argument,
-        recipient: SuiAddress,
-    ) {
-        let balance = ptb.programmable_move_call(
-            SUI_FRAMEWORK_PACKAGE_ID,
-            ident_str!("balance").to_owned(),
-            ident_str!("redeem_funds").to_owned(),
-            vec![self.coin_type.clone()],
-            vec![withdrawal],
-        );
-        let recipient = ptb.pure(recipient).unwrap();
-        ptb.programmable_move_call(
-            SUI_FRAMEWORK_PACKAGE_ID,
-            ident_str!("balance").to_owned(),
-            ident_str!("send_funds").to_owned(),
-            vec![self.coin_type.clone()],
-            vec![balance, recipient],
-        );
     }
 
     /// Builds one PTB of the issuer that freezes `addr`, issues a `SeizeAuth` for it, and
@@ -1907,7 +2421,7 @@ impl RegulatedCoinEnv {
                 seize_auth,
             ))
             .unwrap();
-        self.redeem_and_send(ptb, withdrawal, self.issuer);
+        redeem_and_send(ptb, self.coin_type.clone(), withdrawal, self.issuer);
         let freeze_list = ptb.obj(freeze_list).unwrap();
         let seize_auth = ptb
             .obj(ObjectArg::ImmOrOwnedObject(seize_auth_ref))
@@ -1935,10 +2449,18 @@ impl RegulatedCoinEnv {
 
     /// Creates a `Vault` owned by the issuer.
     async fn new_vault(&mut self) -> ObjectID {
+        self.create_vault("new_vault").await
+    }
+
+    async fn new_shared_vault(&mut self) -> ObjectID {
+        self.create_vault("new_shared_vault").await
+    }
+
+    async fn create_vault(&mut self, function: &'static str) -> ObjectID {
         let tx = self
             .env
             .tx_builder(self.issuer)
-            .move_call(self.package, "regulated_coin", "new_vault", vec![])
+            .move_call(self.package, "regulated_coin", function, vec![])
             .build();
         let (_, effects) = self.execute_ok(tx).await;
         let [((id, _, _), _)] = effects.created()[..] else {
@@ -1956,7 +2478,7 @@ impl RegulatedCoinEnv {
         recipient: SuiAddress,
         gas: ObjectRef,
     ) -> TransactionData {
-        let vault = self.object_ref(vault).await;
+        let vault = self.object_arg(vault).await;
         self.env
             .tx_builder_with_gas(self.issuer, gas)
             .move_call(
@@ -1964,13 +2486,36 @@ impl RegulatedCoinEnv {
                 "regulated_coin",
                 "withdraw_to",
                 vec![
-                    CallArg::Object(ObjectArg::ImmOrOwnedObject(vault)),
+                    CallArg::Object(vault),
                     CallArg::Pure(bcs::to_bytes(&amount).unwrap()),
                     CallArg::Pure(bcs::to_bytes(&recipient).unwrap()),
                 ],
             )
             .build()
     }
+}
+
+fn redeem_and_send(
+    ptb: &mut ProgrammableTransactionBuilder,
+    coin_type: TypeTag,
+    withdrawal: Argument,
+    recipient: SuiAddress,
+) {
+    let balance = ptb.programmable_move_call(
+        SUI_FRAMEWORK_PACKAGE_ID,
+        ident_str!("balance").to_owned(),
+        ident_str!("redeem_funds").to_owned(),
+        vec![coin_type.clone()],
+        vec![withdrawal],
+    );
+    let recipient = ptb.pure(recipient).unwrap();
+    ptb.programmable_move_call(
+        SUI_FRAMEWORK_PACKAGE_ID,
+        ident_str!("balance").to_owned(),
+        ident_str!("send_funds").to_owned(),
+        vec![coin_type],
+        vec![balance, recipient],
+    );
 }
 
 fn assert_unfreeze_too_early(effects: &TransactionEffects) {

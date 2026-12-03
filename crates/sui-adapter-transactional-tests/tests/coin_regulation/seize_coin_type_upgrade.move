@@ -409,7 +409,7 @@ module V3::m {
 
 //# advance-epoch
 
-// Address balance seize, with the type named through the later package IDs.
+// Rejected: address balances are keyed by defining IDs, so this names an empty balance.
 //# programmable --sender A --inputs seize<sui::balance::Balance<V2::m::One<V3::m::New>>>(40,@B,object(7,0)) object(7,0) @A
 //> 0: sui::balance::redeem_funds<V2::m::One<V3::m::New>>(Input(0));
 //> 1: sui::balance::send_funds<V2::m::One<V3::m::New>>(Result(0), Input(2));
