@@ -11,7 +11,12 @@ use sui::coin::{Self, DenyCapV2};
 use sui::deny_list::DenyList;
 use sui::dynamic_field as df;
 use sui::event;
+use sui::party::Party;
 use sui::vec_set::{Self, VecSet};
+
+public use fun compliance_cap_allow_global_pause as ComplianceCap.allow_global_pause;
+public use fun seize_auth_frozen_address as SeizeAuth.frozen_address;
+public use fun seize_auth_frozen_epoch as SeizeAuth.frozen_epoch;
 
 #[error(code = 0)]
 const ENotSystemAddress: vector<u8> = "Only the system can create the freeze list.";
@@ -33,6 +38,9 @@ const EUnfreezeTooEarly: vector<u8> =
 const ECoinTypeStateExists: vector<u8> = "The coin type already has freeze list state.";
 #[error(code = 8)]
 const ETooManyFreezes: vector<u8> = "Too many addresses frozen in this transaction.";
+#[error(code = 9)]
+const ESeizeAuthNotSingleOwner: vector<u8> =
+    "A SeizeAuth can only be transferred to a single-owner party.";
 
 /// The maximum number of addresses newly frozen by `freeze_address` or `permanently_freeze_address`
 /// in one transaction.
@@ -241,6 +249,12 @@ public fun transfer_seize_auth<T>(auth: SeizeAuth<T>, recipient: address) {
     transfer::transfer(auth, recipient)
 }
 
+/// Transfer `auth` to `party`. Aborts if `party` does not have a single owner.
+public fun party_transfer_seize_auth<T>(auth: SeizeAuth<T>, party: Party) {
+    assert!(party.is_single_owner(), ESeizeAuthNotSingleOwner);
+    transfer::party_transfer(auth, party)
+}
+
 // === Global pause ===
 
 /// Globally pause `T`. Aborts if `cap` does not allow global pause.
@@ -300,17 +314,17 @@ public fun seize_auths<T>(list: &FreezeList, addr: address): vector<ID> {
 }
 
 /// Whether `cap` may globally pause `T`.
-public fun allow_global_pause<T>(cap: &ComplianceCap<T>): bool {
+public fun compliance_cap_allow_global_pause<T>(cap: &ComplianceCap<T>): bool {
     cap.allow_global_pause
 }
 
 /// The address `auth` authorizes seizing from.
-public fun frozen_address<T>(auth: &SeizeAuth<T>): address {
+public fun seize_auth_frozen_address<T>(auth: &SeizeAuth<T>): address {
     auth.frozen_address
 }
 
 /// The epoch in which `frozen_address` was frozen. Seizing is only allowed in a later epoch.
-public fun frozen_epoch<T>(auth: &SeizeAuth<T>): u64 {
+public fun seize_auth_frozen_epoch<T>(auth: &SeizeAuth<T>): u64 {
     auth.frozen_epoch
 }
 
