@@ -115,7 +115,7 @@ fn withdrawal_input(w: &T::WithdrawalInput) -> anyhow::Result<()> {
     );
     // The source and the type must agree on the withdrawal's kind.
     match &w.source {
-        T::WithdrawalSource::Direct { .. } => {
+        T::WithdrawalSource::Direct { .. } | T::WithdrawalSource::Seize { .. } => {
             anyhow::ensure!(
                 dt.qualified_ident() == RESOLVED_WITHDRAWAL_STRUCT,
                 "direct withdrawal input must be sui::funds_accumulator::Withdrawal, got {:?}",

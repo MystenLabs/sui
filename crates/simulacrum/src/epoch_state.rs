@@ -171,6 +171,7 @@ impl EpochState {
         let checked_input_objects = sui_transaction_checks::check_transaction_input(
             &self.protocol_config,
             self.epoch_start_state.reference_gas_price(),
+            self.epoch_start_state.epoch(),
             transaction.data().transaction_data(),
             input_objects,
             &receiving_objects,

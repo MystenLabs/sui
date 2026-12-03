@@ -472,7 +472,7 @@ async fn test_paused_coin_rejected() {
 }
 
 #[tokio::test]
-async fn test_seize_auth_does_not_exempt_frozen_address() {
+async fn test_seize_auth_lifts_freeze_from_a_later_epoch() {
     let env = TestEnv::new(true).await;
     env.freeze(env.issuer).await;
     let seize_auth = env.issue_seize_auth(env.issuer).await;
@@ -481,6 +481,96 @@ async fn test_seize_auth_does_not_exempt_frozen_address() {
         env.transfer_tx(env.coins[0], env.user, &[seize_auth]),
         env.issuer,
     );
+    env.authority.reconfigure_for_testing().await;
+    env.execute(env.transfer_tx(env.coins[0], env.user, &[seize_auth]))
+        .await;
+}
+
+impl TestEnv {
+    /// Sends `coin` to the address balance of `recipient`.
+    async fn send_funds(&self, coin: ObjectID, recipient: SuiAddress) {
+        let mut ptb = ProgrammableTransactionBuilder::new();
+        let coin = ptb
+            .obj(ObjectArg::ImmOrOwnedObject(self.object_ref(&coin)))
+            .unwrap();
+        let recipient = ptb.pure(recipient).unwrap();
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("coin").to_owned(),
+            ident_str!("send_funds").to_owned(),
+            vec![self.coin_type()],
+            vec![coin, recipient],
+        );
+        let effects = self.execute(self.issuer_tx(ptb)).await;
+        self.authority
+            .settle_accumulator_for_testing(&[effects], None)
+            .await;
+    }
+
+    /// The issuer seizes 1 from the address balance of `frozen` into its own.
+    fn seize_funds_tx(&self, frozen: SuiAddress, seize_auth: ObjectID) -> Transaction {
+        let mut ptb = ProgrammableTransactionBuilder::new();
+        let withdrawal = ptb
+            .funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
+                1,
+                self.coin_type(),
+                frozen,
+                seize_auth,
+            ))
+            .unwrap();
+        ptb.obj(ObjectArg::ImmOrOwnedObject(self.object_ref(&seize_auth)))
+            .unwrap();
+        let balance = ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("balance").to_owned(),
+            ident_str!("redeem_funds").to_owned(),
+            vec![self.coin_type()],
+            vec![withdrawal],
+        );
+        let recipient = ptb.pure(self.issuer).unwrap();
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("balance").to_owned(),
+            ident_str!("send_funds").to_owned(),
+            vec![self.coin_type()],
+            vec![balance, recipient],
+        );
+        self.issuer_tx(ptb)
+    }
+}
+
+#[tokio::test]
+async fn test_frozen_address_withdrawal_requires_later_epoch() {
+    let env = TestEnv::new(true).await;
+    env.send_funds(env.coins[0], env.user).await;
+    env.freeze(env.user).await;
+    let seize_auth = env.issue_seize_auth(env.user).await;
+
+    let error = expect_user_input_error(vote_transaction(
+        &env.authority,
+        env.seize_funds_tx(env.user, seize_auth),
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains("so it cannot be used before a later epoch"),
+        "{error}"
+    );
+
+    env.authority.reconfigure_for_testing().await;
+    env.execute(env.seize_funds_tx(env.user, seize_auth)).await;
+}
+
+#[tokio::test]
+async fn test_frozen_address_withdrawal_is_exempt() {
+    let env = TestEnv::new(true).await;
+    let frozen: SuiAddress = env.coins[1].into();
+    env.send_funds(env.coins[0], frozen).await;
+    env.freeze(frozen).await;
+    let seize_auth = env.issue_seize_auth(frozen).await;
+    env.authority.reconfigure_for_testing().await;
+
+    vote_transaction(&env.authority, env.seize_funds_tx(frozen, seize_auth)).unwrap();
 }
 
 #[tokio::test]

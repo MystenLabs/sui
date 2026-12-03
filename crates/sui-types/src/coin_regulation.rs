@@ -7,19 +7,25 @@
 //! field ID is a pure function of the coin type, or of the coin type and address. Execution reads
 //! them bounded by the FreezeList version assigned to the transaction; signing reads the latest.
 
-use crate::base_types::{ObjectID, SequenceNumber, SuiAddress};
+use crate::balance::Balance;
+use crate::base_types::{EpochId, ObjectID, SequenceNumber, SuiAddress};
 use crate::collection_types::VecSet;
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::SuiResult;
+use crate::id::UID;
+use crate::object::{Object, Owner};
 use crate::storage::{ObjectStore, RuntimeObjectResolver};
 use crate::{MoveTypeTagTrait, SUI_FRAMEWORK_ADDRESS, SUI_FREEZE_LIST_OBJECT_ID};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
+use mysten_common::debug_fatal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const COIN_REGULATION_MODULE_NAME: &IdentStr = ident_str!("coin_regulation");
+pub const SEIZE_AUTH_STRUCT_NAME: &IdentStr = ident_str!("SeizeAuth");
 const COIN_TYPE_KEY_STRUCT_NAME: &IdentStr = ident_str!("CoinTypeKey");
 const FROZEN_ADDRESS_KEY_STRUCT_NAME: &IdentStr = ident_str!("FrozenAddressKey");
 
@@ -59,6 +65,14 @@ pub enum UnfreezeLock {
     Permanent,
 }
 
+/// Mirror of the Move struct `sui::coin_regulation::SeizeAuth<T>`.
+#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
+pub struct SeizeAuth {
+    pub id: UID,
+    pub frozen_address: SuiAddress,
+    pub frozen_epoch: u64,
+}
+
 fn coin_regulation_struct(name: &IdentStr, type_params: Vec<TypeTag>) -> StructTag {
     StructTag {
         address: SUI_FRAMEWORK_ADDRESS,
@@ -83,6 +97,19 @@ impl MoveTypeTagTrait for FrozenAddressState {
             ident_str!("FrozenAddressState"),
             vec![],
         )))
+    }
+}
+
+impl SeizeAuth {
+    pub fn type_(coin_type: TypeTag) -> StructTag {
+        coin_regulation_struct(SEIZE_AUTH_STRUCT_NAME, vec![coin_type])
+    }
+
+    pub fn is_seize_auth(s: &StructTag) -> bool {
+        s.address == SUI_FRAMEWORK_ADDRESS
+            && s.module.as_ident_str() == COIN_REGULATION_MODULE_NAME
+            && s.name.as_ident_str() == SEIZE_AUTH_STRUCT_NAME
+            && s.type_params.len() == 1
     }
 }
 
@@ -207,6 +234,81 @@ pub fn is_latest_address_frozen(
     Ok(FrozenAddressKey::field(coin_type, addr)
         .into_unbounded_id()?
         .exists(store))
+}
+
+/// Whether `object` is a `SeizeAuth<T>` for `frozen_address`, where `balance_type` is `Balance<T>`.
+pub fn is_seize_auth_for(
+    object: &Object,
+    frozen_address: SuiAddress,
+    balance_type: &TypeTag,
+) -> bool {
+    let Some(coin_type) = Balance::maybe_get_balance_type_param(balance_type) else {
+        return false;
+    };
+    let Some((auth_coin_type, frozen, _)) = parse_seize_auth(object) else {
+        return false;
+    };
+    frozen == frozen_address && *auth_coin_type == coin_type
+}
+
+/// The `T` of each usable `SeizeAuth<T>`, by its frozen address. A SeizeAuth lifts its frozen
+/// address's freeze for `T`. Signing allows one SeizeAuth per frozen address in a transaction.
+pub type SeizeAuths = BTreeMap<SuiAddress, TypeTag>;
+
+/// The SeizeAuths in `inputs` that `sender` owns and can use in `epoch`.
+pub fn sender_seize_auths<'a>(
+    sender: SuiAddress,
+    epoch: EpochId,
+    inputs: impl IntoIterator<Item = &'a Object>,
+) -> SeizeAuths {
+    let mut seize_auths = SeizeAuths::new();
+    for input in inputs {
+        let sender_owned = match &input.owner {
+            Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
+                *owner == sender
+            }
+            Owner::ObjectOwner(_)
+            | Owner::Shared { .. }
+            | Owner::Immutable
+            | Owner::Party { .. } => false,
+        };
+        if !sender_owned {
+            continue;
+        }
+        let Some((coin_type, frozen_address, frozen_epoch)) = parse_seize_auth(input) else {
+            continue;
+        };
+        // See `check_seize_auth_inputs` for why a SeizeAuth waits an epoch.
+        if frozen_epoch < epoch {
+            let prev = seize_auths.insert(frozen_address, coin_type.clone());
+            debug_assert!(
+                prev.is_none(),
+                "Signing allows one SeizeAuth per frozen address"
+            );
+        }
+    }
+    seize_auths
+}
+
+/// Returns the `T`, frozen address, and `frozen_epoch` of a `SeizeAuth<T>` object, or `None` for any
+/// other object. Does not check the object's owner.
+pub fn parse_seize_auth(object: &Object) -> Option<(&TypeTag, SuiAddress, EpochId)> {
+    let move_obj = object.data.try_as_move()?;
+    let tag = move_obj.type_().other()?;
+    if !SeizeAuth::is_seize_auth(tag) {
+        return None;
+    }
+    let [coin_type] = tag.type_params.as_slice() else {
+        return None;
+    };
+    let Ok(auth) = bcs::from_bytes::<SeizeAuth>(move_obj.contents()) else {
+        debug_fatal!(
+            "seize auth {} did not match the `SeizeAuth` rust type",
+            object.id()
+        );
+        return None;
+    };
+    Some((coin_type, auth.frozen_address, auth.frozen_epoch))
 }
 
 #[cfg(test)]

@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::balance::Balance;
-use crate::base_types::EpochId;
+use crate::base_types::{EpochId, MoveObjectType};
 use crate::digests::TransactionDigest;
 use crate::gas_coin::GAS;
 use crate::in_memory_storage::InMemoryStorage;
-use crate::object::{Object, Owner};
+use crate::object::{MoveObject, Object, Owner};
 use crate::storage::{BackingPackageStore, PackageObject};
 use std::collections::BTreeMap;
 
@@ -36,6 +36,24 @@ where
     Object::new_move(
         field,
         Owner::ObjectOwner(SUI_FREEZE_LIST_OBJECT_ID.into()),
+        TransactionDigest::genesis_marker(),
+    )
+}
+
+fn move_object(type_: StructTag, contents: Vec<u8>) -> Object {
+    let object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            MoveObjectType::from(type_),
+            false,
+            SequenceNumber::from_u64(1),
+            contents,
+            256,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        object,
+        Owner::AddressOwner(alice()),
         TransactionDigest::genesis_marker(),
     )
 }
@@ -237,4 +255,85 @@ fn has_coin_type_state_reads() {
     assert!(!has_coin_type_state(&store, version, &without_state).unwrap());
     assert!(has_latest_coin_type_state(&store, &with_state).unwrap());
     assert!(!has_latest_coin_type_state(&store, &without_state).unwrap());
+}
+
+#[test]
+fn parse_seize_auth_objects() {
+    let auth = SeizeAuth {
+        id: UID::new(id("0x5e12e")),
+        frozen_address: alice(),
+        frozen_epoch: 3,
+    };
+    let contents = bcs::to_bytes(&auth).unwrap();
+
+    let object = move_object(SeizeAuth::type_(balance_of_sui()), contents.clone());
+    assert_eq!(
+        parse_seize_auth(&object),
+        Some((&balance_of_sui(), alice(), 3))
+    );
+
+    let cap = coin_regulation_struct(ident_str!("ComplianceCap"), vec![GAS::type_tag()]);
+    assert_eq!(parse_seize_auth(&move_object(cap, contents.clone())), None);
+
+    let mut elsewhere = SeizeAuth::type_(GAS::type_tag());
+    elsewhere.address = id("0x123").into();
+    assert_eq!(parse_seize_auth(&move_object(elsewhere, contents)), None);
+
+    let coin = Object::new_move(
+        MoveObject::new_coin(GAS::type_tag(), SequenceNumber::from_u64(1), id("0xc0"), 10),
+        Owner::AddressOwner(alice()),
+        TransactionDigest::genesis_marker(),
+    );
+    assert_eq!(parse_seize_auth(&coin), None);
+}
+
+fn seize_auth_object(frozen: SuiAddress, frozen_epoch: EpochId, owner: Owner) -> Object {
+    let auth = SeizeAuth {
+        id: UID::new(ObjectID::random()),
+        frozen_address: frozen,
+        frozen_epoch,
+    };
+    let mut object = move_object(
+        SeizeAuth::type_(GAS::type_tag()),
+        bcs::to_bytes(&auth).unwrap(),
+    );
+    object.owner = owner;
+    object
+}
+
+#[test]
+fn sender_seize_auths_are_owned_by_the_sender_and_usable() {
+    let sender = alice();
+    let other = id("0x0b").into();
+    let (a, b, c, d) = (
+        id("0xa").into(),
+        id("0xb").into(),
+        id("0xc").into(),
+        id("0xd").into(),
+    );
+    let inputs = [
+        seize_auth_object(a, 1, Owner::AddressOwner(sender)),
+        seize_auth_object(
+            b,
+            1,
+            Owner::ConsensusAddressOwner {
+                start_version: SequenceNumber::from_u64(1),
+                owner: sender,
+            },
+        ),
+        seize_auth_object(c, 1, Owner::AddressOwner(other)),
+        seize_auth_object(d, 2, Owner::AddressOwner(sender)),
+    ];
+    assert_eq!(
+        sender_seize_auths(sender, 2, &inputs),
+        SeizeAuths::from([(a, GAS::type_tag()), (b, GAS::type_tag())])
+    );
+    assert_eq!(
+        sender_seize_auths(sender, 3, &inputs),
+        SeizeAuths::from([
+            (a, GAS::type_tag()),
+            (b, GAS::type_tag()),
+            (d, GAS::type_tag())
+        ])
+    );
 }

@@ -345,7 +345,9 @@ where
         funds_type: Type,
     ) -> Result<Type, Mode::Error> {
         match source {
-            L::WithdrawalSource::Direct { .. } => self.withdrawal_type(funds_type),
+            L::WithdrawalSource::Direct { .. } | L::WithdrawalSource::Seize { .. } => {
+                self.withdrawal_type(funds_type)
+            }
             L::WithdrawalSource::Allowance { .. } => self.allowance_withdrawal_type(funds_type),
         }
     }

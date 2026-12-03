@@ -26,6 +26,7 @@ use mysten_common::debug_fatal;
 use sui_types::TypeTag;
 use sui_types::allowance::parse_allowance_object;
 use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
+use sui_types::coin_regulation::is_seize_auth_for;
 use sui_types::effects::{AccumulatorOperation, AccumulatorValue};
 use sui_types::error::{ExecutionError, SuiResult};
 use sui_types::execution::DynamicallyLoadedObjectMetadata;
@@ -714,13 +715,27 @@ impl InvariantChecker {
             authenticated_for_mutation.insert_authenticated_object(id, kind)?;
         }
 
+        // A SeizeAuth authorizes Splits from an address that no signer owns, whether or not an
+        // object has that ID. Such a Split source is not walked, and its Splits are authorized
+        // below.
+        let is_seize_backed = |key: &(SuiAddress, TypeTag)| {
+            let Some(id) = store.post_execution_check_inputs.seize_auth_ids.get(key) else {
+                return false;
+            };
+            let Some(seize_auth) = store.input_objects.get(id) else {
+                return false;
+            };
+            is_seize_auth_for(seize_auth, key.0, &key.1)
+        };
         let object_funds_split_sources = store
             .execution_results
             .accumulator_events
             .iter()
             .filter_map(|event| {
+                let key = (event.write.address.address, event.write.address.ty.clone());
                 (matches!(&event.write.operation, AccumulatorOperation::Split)
-                    && matches!(&event.write.value, AccumulatorValue::Integer(_)))
+                    && matches!(&event.write.value, AccumulatorValue::Integer(_))
+                    && !is_seize_backed(&key))
                 .then_some(ObjectID::from(event.write.address.address))
             })
             .collect::<BTreeSet<_>>();
@@ -856,7 +871,8 @@ impl InvariantChecker {
             // Authorized if it is:
             // - A merge/deposit (anyone can deposit)
             // - A withdrawal
-            //   - with a corresponding input reservation (the signer's or allowance-backed)
+            //   - with a corresponding input reservation (the signer's, allowance-backed, or
+            //     SeizeAuth-backed)
             //   - from an object authenticated for mutation
             //   - for the gas payment (potentially from a GasCoin send_funds transfer)
             let authorized = match event.write.operation {
@@ -865,7 +881,8 @@ impl InvariantChecker {
                     let is_authorized_input_reservation = input_reservations.contains_key(&key)
                         && (address == *sender
                             || address == *gas_owner
-                            || is_allowance_backed(&key));
+                            || is_allowance_backed(&key)
+                            || is_seize_backed(&key));
                     is_authorized_input_reservation
                         || authenticated_for_mutation.is_authenticated_as_object(address)
                         || (*type_tag == sui_balance_type
@@ -876,8 +893,9 @@ impl InvariantChecker {
             assert!(
                 authorized,
                 "Unauthenticated funds-accumulator Split at address {address} for type \
-                 {type_tag}: no signer or allowance-backed input reservation, address is not an \
-                 authenticated object, and it is not the final gas payment address balance"
+                 {type_tag}: no signer, allowance-backed, or SeizeAuth-backed input reservation, \
+                 address is not an authenticated object, and it is not the final gas payment \
+                 address balance"
             );
         }
 

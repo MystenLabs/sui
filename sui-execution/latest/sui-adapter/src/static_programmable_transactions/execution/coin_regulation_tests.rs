@@ -1,7 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::coin_regulation::{check_address_reads, check_touched_types, touched_coin_types};
+use super::coin_regulation::{
+    AddressBalanceSeizes, check_address_balance_seizes, check_address_reads, check_touched_types,
+    touched_coin_types,
+};
 use move_binary_format::errors::VMError;
 use move_core_types::vm_status::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
@@ -13,13 +16,17 @@ use sui_move_natives::object_runtime::BalanceTracking;
 use sui_protocol_config::ProtocolConfig;
 use sui_types::{
     MoveTypeTagTrait, SUI_FREEZE_LIST_OBJECT_ID, TypeTag,
+    accumulator_event::AccumulatorEvent,
+    accumulator_root::AccumulatorValue as AccumulatorRootValue,
+    balance::Balance,
     base_types::{SequenceNumber, SuiAddress},
     coin_regulation::{
         CoinTypeKey, CoinTypeState, FreezeListField, FrozenAddressKey, FrozenAddressState,
-        UnfreezeLock, coin_type_name,
+        SeizeAuths, UnfreezeLock, coin_type_name,
     },
     collection_types::VecSet,
     digests::TransactionDigest,
+    effects::{AccumulatorAddress, AccumulatorOperation, AccumulatorValue, AccumulatorWriteV1},
     error::{ExecutionError, VMMemoryLimitExceededSubStatusCode},
     execution_status::ExecutionErrorKind,
     gas_coin::GAS,
@@ -79,6 +86,16 @@ fn check_with_limit(
     addresses: &[SuiAddress],
     max_reads: u64,
 ) -> Result<(), ExecutionError> {
+    check_with(store, touched, addresses, &SeizeAuths::new(), max_reads)
+}
+
+fn check_with(
+    store: &InMemoryStorage,
+    touched: &[&TypeTag],
+    addresses: &[SuiAddress],
+    seize_auths: &SeizeAuths,
+    max_reads: u64,
+) -> Result<(), ExecutionError> {
     let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
     config.set_max_freeze_list_address_reads_for_testing(max_reads);
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
@@ -87,6 +104,7 @@ fn check_with_limit(
         VERSION,
         &touched.iter().copied().collect(),
         &addresses.iter().copied().collect(),
+        seize_auths,
         &config,
         &metrics.limits_metrics,
     )
@@ -100,6 +118,15 @@ fn check(
     check_with_limit(store, touched, addresses, u64::MAX)
 }
 
+fn check_seizing(
+    store: &InMemoryStorage,
+    touched: &[&TypeTag],
+    addresses: &[SuiAddress],
+    seize_auths: &SeizeAuths,
+) -> Result<(), ExecutionError> {
+    check_with(store, touched, addresses, seize_auths, u64::MAX)
+}
+
 fn assert_read_limit(result: Result<(), ExecutionError>) {
     let err = result.unwrap_err();
     let Some(source) = err.source() else {
@@ -111,6 +138,31 @@ fn assert_read_limit(result: Result<(), ExecutionError>) {
         vm_error.sub_status(),
         Some(VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED as u64)
     );
+}
+
+fn split(address: SuiAddress, coin_type: &TypeTag, amount: u64) -> AccumulatorEvent {
+    balance_event(address, coin_type, AccumulatorOperation::Split, amount)
+}
+
+fn merge(address: SuiAddress, coin_type: &TypeTag, amount: u64) -> AccumulatorEvent {
+    balance_event(address, coin_type, AccumulatorOperation::Merge, amount)
+}
+
+fn balance_event(
+    address: SuiAddress,
+    coin_type: &TypeTag,
+    operation: AccumulatorOperation,
+    amount: u64,
+) -> AccumulatorEvent {
+    let balance_type = Balance::type_tag(coin_type.clone());
+    AccumulatorEvent::new(
+        AccumulatorRootValue::get_field_id(address, &balance_type).unwrap(),
+        AccumulatorWriteV1 {
+            address: AccumulatorAddress::new(address, balance_type),
+            operation,
+            value: AccumulatorValue::Integer(amount),
+        },
+    )
 }
 
 fn assert_paused(result: Result<(), ExecutionError>, coin_type: &TypeTag) {
@@ -249,4 +301,41 @@ fn address_reads_fail_at_the_limit() {
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
     check_address_reads(&config, &metrics.limits_metrics, 5).unwrap();
     assert_read_limit(check_address_reads(&config, &metrics.limits_metrics, 6));
+}
+
+#[test]
+fn seize_exempts_only_its_address_and_type() {
+    let x = SuiAddress::random_for_testing_only();
+    let y = SuiAddress::random_for_testing_only();
+    let (a, b) = (coin("A"), coin("B"));
+    let mut objects = vec![];
+    regulate(&mut objects, &a, false, &[x, y]);
+    regulate(&mut objects, &b, false, &[x]);
+    let store = InMemoryStorage::new(objects);
+    let seize_auths = SeizeAuths::from([(x, a.clone())]);
+    check_seizing(&store, &[&a], &[x], &seize_auths).unwrap();
+    assert_denied(check_seizing(&store, &[&a], &[x, y], &seize_auths), y, &a);
+    assert_denied(check_seizing(&store, &[&b], &[x], &seize_auths), x, &b);
+}
+
+#[test]
+fn address_balance_seize_splits_are_limited_by_the_reservation() {
+    let (x, y) = (
+        SuiAddress::random_for_testing_only(),
+        SuiAddress::random_for_testing_only(),
+    );
+    let (a, b) = (coin("A"), coin("B"));
+    let seize_auths = SeizeAuths::from([(x, a.clone()), (y, a.clone())]);
+    let seizes = AddressBalanceSeizes::from([(x, 10)]);
+    let check = |events: Vec<AccumulatorEvent>| {
+        check_address_balance_seizes(&seize_auths, &seizes, &events)
+    };
+    check(vec![]).unwrap();
+    check(vec![split(x, &a, 4), split(x, &a, 6)]).unwrap();
+    check(vec![split(x, &a, 10), merge(x, &a, 5), split(x, &b, 5)]).unwrap();
+    assert_denied(check(vec![split(x, &a, 10), split(x, &a, 1)]), x, &a);
+    // A SeizeAuth without an address balance seize allows no Splits of its type.
+    check(vec![merge(y, &a, 5), split(y, &b, 5)]).unwrap();
+    assert_denied(check(vec![split(y, &a, 1)]), y, &a);
+    assert_denied(check(vec![split(y, &a, 0)]), y, &a);
 }
