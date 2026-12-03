@@ -14317,8 +14317,8 @@ dependencies = [
 
 [[package]]
 name = "sui-crypto"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=598fa9832363e50bed11f8d2435be16b550b745b#598fa9832363e50bed11f8d2435be16b550b745b"
+version = "0.5.0"
+source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=e0130f12015041c2ae15cd57443fbee141d789e9#e0130f12015041c2ae15cd57443fbee141d789e9"
 dependencies = [
  "ark-bn254",
  "ark-ff 0.4.2",
@@ -16156,8 +16156,8 @@ dependencies = [
 
 [[package]]
 name = "sui-rpc"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=598fa9832363e50bed11f8d2435be16b550b745b#598fa9832363e50bed11f8d2435be16b550b745b"
+version = "0.5.0"
+source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=e0130f12015041c2ae15cd57443fbee141d789e9#e0130f12015041c2ae15cd57443fbee141d789e9"
 dependencies = [
  "base64 0.22.1",
  "bcs",
@@ -16344,8 +16344,8 @@ dependencies = [
 
 [[package]]
 name = "sui-sdk-types"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=598fa9832363e50bed11f8d2435be16b550b745b#598fa9832363e50bed11f8d2435be16b550b745b"
+version = "0.5.0"
+source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=e0130f12015041c2ae15cd57443fbee141d789e9#e0130f12015041c2ae15cd57443fbee141d789e9"
 dependencies = [
  "base64ct",
  "bcs",
