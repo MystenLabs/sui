@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 21 tasks
+processed 24 tasks
 
 // Seizes across coin types and frozen addresses. A SeizeAuth<T> lifts its address's freeze only for
 // T, and one transaction may seize from several frozen addresses and by coin and balance at once.
@@ -191,3 +191,31 @@ Contents: sui::coin::Coin<test::coin_a::COIN_A> {
         value: 90u64,
     },
 }
+
+task 21, lines 127-130:
+// A SeizeAuth<COIN_B> for B, issued after the freeze epoch.
+//# programmable --sender A --inputs object(0xcf) object(1,8) @B @A
+//> 0: sui::coin_regulation::issue_seize_auth<test::coin_b::COIN_B>(Input(0), Input(1), Input(2));
+//> sui::coin_regulation::transfer_seize_auth<test::coin_b::COIN_B>(Result(0), Input(3))
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("coin_b"), name: Identifier("COIN_B"), type_params: [] })] }, contents: [12, 162, 198, 95, 138, 132, 254, 195, 51, 91, 174, 105, 246, 166, 121, 243, 49, 213, 16, 144, 230, 44, 104, 75, 202, 35, 193, 112, 141, 248, 50, 75, 211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
+created: object(21,0)
+mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,8), object(8,1)
+gas summary: computation_cost: 251000000, storage_cost: 9484800,  storage_rebate: 7196480, non_refundable_storage_fee: 720
+
+task 22, lines 132-136:
+// Denied: a transaction may name one SeizeAuth per frozen address, even for different types.
+//# programmable --sender A --inputs object(10,0) object(21,0) object(4,0) object(4,1) 1 @A
+//> 0: SplitCoins(Input(2), [Input(4)]);
+//> 1: SplitCoins(Input(3), [Input(4)]);
+//> TransferObjects([Result(0), Result(1)], Input(5))
+Error: Error checking transaction input objects: Invalid withdraw reservation: A transaction may have at most one seize auth per frozen address, but has more than one for @B
+
+task 23, lines 138-141:
+// B's COIN_B is seized in its own transaction.
+//# programmable --sender A --inputs object(21,0) object(4,1) 1 @A
+//> 0: SplitCoins(Input(1), [Input(2)]);
+//> TransferObjects([Result(0)], Input(3))
+created: object(23,0)
+mutated: object(0,0), object(4,1), object(21,0)
+unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
+gas summary: computation_cost: 1000000, storage_cost: 5738000,  storage_rebate: 4384761, non_refundable_storage_fee: 439

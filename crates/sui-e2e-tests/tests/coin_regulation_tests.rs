@@ -17,6 +17,7 @@ use sui_rpc::proto::sui::rpc::v2::{GetObjectRequest, ListOwnedObjectsRequest};
 use sui_types::accumulator_root::EmptyUnsettledObjectFunds;
 use sui_types::balance::Balance;
 use sui_types::base_types::{FullObjectRef, ObjectID, ObjectRef, SuiAddress, SystemObjectVersions};
+use sui_types::coin::Coin;
 use sui_types::coin_regulation::coin_type_name;
 use sui_types::digests::TransactionDigest;
 use sui_types::effects::{
@@ -35,9 +36,9 @@ use sui_types::object::Owner;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use sui_types::transaction::{
-    Argument, CallArg, CheckedInputObjects, FundsWithdrawalArg, InputObjectKind, InputObjects,
-    ObjectArg, ObjectReadResult, ObjectReadResultKind, SharedObjectMutability, Transaction,
-    TransactionData, TransactionDataAPI,
+    Argument, CallArg, CheckedInputObjects, Command, FundsWithdrawalArg, InputObjectKind,
+    InputObjects, ObjectArg, ObjectReadResult, ObjectReadResultKind, SharedObjectMutability,
+    Transaction, TransactionData, TransactionDataAPI,
 };
 use sui_types::transaction_executor::TransactionChecks;
 use sui_types::{
@@ -1200,6 +1201,104 @@ async fn test_seize_unfreeze_then_object_withdrawal_in_one_commit() {
     );
 }
 
+/// Two `SeizeAuth` holders use a frozen owner's party coin in one commit. The owner's own use is
+/// rejected at signing, so it never shares a commit with a seize. A party coin has no owned-object
+/// lock, so both seizes are sequenced. When both split, both execute and the coin keeps its owner.
+/// When the first transfers the coin to itself, the coin leaves consensus and the second fails.
+#[sim_test]
+async fn test_seize_auth_holders_share_party_coin() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let other = env.env.get_sender(2);
+    let coin = env.coins[0];
+    env.party_transfer(coin, frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let issuer_auth = env.issue_seize_auth(frozen, issuer).await;
+    let other_auth = env.issue_seize_auth(frozen, other).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let frozen_gas = env.env.get_gas_for_sender(frozen)[0];
+    let tx = env.split_coin_tx(frozen, coin, 100, None, frozen_gas).await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::AddressDeniedForCoin {
+            address: frozen,
+            coin_type: env.coin_type_name(),
+        }
+    );
+
+    let issuer_gas = env.env.get_gas_for_sender(issuer)[0];
+    let other_gas = env.env.get_gas_for_sender(other)[0];
+    let txs = [
+        env.split_coin_tx(issuer, coin, 100, Some(issuer_auth), issuer_gas)
+            .await,
+        env.split_coin_tx(other, coin, 100, Some(other_auth), other_gas)
+            .await,
+    ];
+    let effects = execute_in_one_commit(&env, txs).await;
+    for effects in &effects {
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+    let object = env.object(coin).await;
+    assert!(
+        matches!(object.owner, Owner::ConsensusAddressOwner { owner, .. } if owner == frozen),
+        "{:?}",
+        object.owner
+    );
+    assert_eq!(
+        object.data.try_as_move().unwrap().get_coin_value_unsafe(),
+        COIN_VALUE - 200
+    );
+    env.env.update_all_gas().await;
+
+    let other_gas = env.env.get_gas_for_sender(other)[0];
+    let txs = [
+        env.seize_transfer_tx(coin, issuer_auth, issuer).await,
+        env.split_coin_tx(other, coin, 100, Some(other_auth), other_gas)
+            .await,
+    ];
+    let [transfer_fx, split_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(transfer_fx.status().is_ok(), "{:?}", transfer_fx.status());
+    assert_eq!(
+        execution_error(&split_fx),
+        ExecutionErrorKind::InputObjectDeleted
+    );
+    assert_coin(&env, coin, issuer, COIN_VALUE - 200).await;
+}
+
+/// Two holders of `SeizeAuth`s for a shared coin's ID use the coin in one commit. The first
+/// merges it into a coin of its own, which deletes it, and the second fails.
+#[sim_test]
+async fn test_shared_coin_seized_by_id_and_merged_away() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let other = env.env.get_sender(2);
+    let coin = env.new_shared_coin(env.coins[0], COIN_VALUE / 2).await;
+    let coin_address = SuiAddress::from(coin);
+    env.regulate("freeze_address", Some(coin_address)).await;
+    let issuer_auth = env.issue_seize_auth(coin_address, issuer).await;
+    let other_auth = env.issue_seize_auth(coin_address, other).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let other_gas = env.env.get_gas_for_sender(other)[0];
+    let txs = [
+        env.seize_merge_tx(env.coins[1], coin, issuer_auth).await,
+        env.split_coin_tx(other, coin, 100, Some(other_auth), other_gas)
+            .await,
+    ];
+    let [merge_fx, split_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(merge_fx.status().is_ok(), "{:?}", merge_fx.status());
+    assert_eq!(
+        execution_error(&split_fx),
+        ExecutionErrorKind::InputObjectDeleted
+    );
+    assert_coin(&env, env.coins[1], issuer, COIN_VALUE + COIN_VALUE / 2).await;
+}
+
 /// The value of each coin minted by the test package.
 const COIN_VALUE: u64 = 1_000;
 
@@ -1287,6 +1386,25 @@ impl RegulatedCoinEnv {
         } = self.object(id).await.owner
         else {
             panic!("{id} is not shared");
+        };
+        ObjectArg::SharedObject {
+            id,
+            initial_shared_version,
+            mutability: SharedObjectMutability::Mutable,
+        }
+    }
+
+    /// A mutable argument for the object `id`, which may be owned, shared, or party-owned.
+    async fn object_arg(&self, id: ObjectID) -> ObjectArg {
+        let initial_shared_version = match self.object(id).await.owner {
+            Owner::Shared {
+                initial_shared_version,
+            } => initial_shared_version,
+            Owner::ConsensusAddressOwner { start_version, .. }
+            | Owner::Party { start_version, .. } => start_version,
+            Owner::AddressOwner(_) | Owner::ObjectOwner(_) | Owner::Immutable => {
+                return ObjectArg::ImmOrOwnedObject(self.object_ref(id).await);
+            }
         };
         ObjectArg::SharedObject {
             id,
@@ -1533,7 +1651,7 @@ impl RegulatedCoinEnv {
         seize_auth: Option<ObjectID>,
         gas: ObjectRef,
     ) -> TransactionData {
-        let coin = self.object_ref(coin).await;
+        let coin = self.object_arg(coin).await;
         let seize_auth = match seize_auth {
             Some(id) => Some(self.object_ref(id).await),
             None => None,
@@ -1543,7 +1661,10 @@ impl RegulatedCoinEnv {
         if let Some(seize_auth) = seize_auth {
             ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
         }
-        ptb.split_coin(sender, coin, vec![amount]);
+        let coin = ptb.obj(coin).unwrap();
+        let amount = ptb.pure(amount).unwrap();
+        let split = ptb.command(Command::SplitCoins(coin, vec![amount]));
+        ptb.transfer_arg(sender, split);
         builder.build()
     }
 
@@ -1554,13 +1675,82 @@ impl RegulatedCoinEnv {
         seize_auth: ObjectID,
         recipient: SuiAddress,
     ) -> TransactionData {
-        let coin = self.object_ref(coin).await;
+        let coin = self.object_arg(coin).await;
         let seize_auth = self.object_ref(seize_auth).await;
         let mut builder = self.env.tx_builder(self.issuer);
         let ptb = builder.ptb_builder_mut();
         ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
-        ptb.transfer_object(recipient, FullObjectRef::from_fastpath_ref(coin))
-            .unwrap();
+        let coin = ptb.obj(coin).unwrap();
+        ptb.transfer_arg(recipient, coin);
+        builder.build()
+    }
+
+    /// Makes the issuer's `coin` a party object of `owner` alone.
+    async fn party_transfer(&mut self, coin: ObjectID, owner: SuiAddress) {
+        let coin = self.object_ref(coin).await;
+        let mut builder = self.env.tx_builder(self.issuer);
+        let ptb = builder.ptb_builder_mut();
+        let coin = ptb.obj(ObjectArg::ImmOrOwnedObject(coin)).unwrap();
+        let owner = ptb.pure(owner).unwrap();
+        let party = ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("party").to_owned(),
+            ident_str!("single_owner").to_owned(),
+            vec![],
+            vec![owner],
+        );
+        let coin_type = TypeTag::Struct(Box::new(Coin::type_(self.coin_type.clone())));
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("transfer").to_owned(),
+            ident_str!("public_party_transfer").to_owned(),
+            vec![coin_type],
+            vec![coin, party],
+        );
+        let tx = builder.build();
+        self.execute_ok(tx).await;
+    }
+
+    /// Splits `amount` from the issuer's `coin` into a new shared coin.
+    async fn new_shared_coin(&mut self, coin: ObjectID, amount: u64) -> ObjectID {
+        let coin = self.object_ref(coin).await;
+        let coin_type = TypeTag::Struct(Box::new(Coin::type_(self.coin_type.clone())));
+        let mut builder = self.env.tx_builder(self.issuer);
+        let ptb = builder.ptb_builder_mut();
+        let coin = ptb.obj(ObjectArg::ImmOrOwnedObject(coin)).unwrap();
+        let amount = ptb.pure(amount).unwrap();
+        let split = ptb.command(Command::SplitCoins(coin, vec![amount]));
+        ptb.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            ident_str!("transfer").to_owned(),
+            ident_str!("public_share_object").to_owned(),
+            vec![coin_type],
+            vec![split],
+        );
+        let tx = builder.build();
+        let (_, effects) = self.execute_ok(tx).await;
+        let [((id, _, _), _)] = effects.created()[..] else {
+            panic!("expected one shared coin: {effects:?}");
+        };
+        id
+    }
+
+    /// Builds the issuer's merge of `coin`, which `seize_auth` authorizes, into its own `target`.
+    async fn seize_merge_tx(
+        &self,
+        target: ObjectID,
+        coin: ObjectID,
+        seize_auth: ObjectID,
+    ) -> TransactionData {
+        let target = self.object_ref(target).await;
+        let coin = self.object_arg(coin).await;
+        let seize_auth = self.object_ref(seize_auth).await;
+        let mut builder = self.env.tx_builder(self.issuer);
+        let ptb = builder.ptb_builder_mut();
+        ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
+        let target = ptb.obj(ObjectArg::ImmOrOwnedObject(target)).unwrap();
+        let coin = ptb.obj(coin).unwrap();
+        ptb.command(Command::MergeCoins(target, vec![coin]));
         builder.build()
     }
 
@@ -1955,6 +2145,32 @@ async fn assert_coin(env: &RegulatedCoinEnv, coin: ObjectID, owner: SuiAddress, 
         object.data.try_as_move().unwrap().get_coin_value_unsafe(),
         value
     );
+}
+
+/// Submits `txs` in one soft bundle and returns the effects that every validator agreed on. Fails
+/// unless every transaction executed, in one commit, with the same effects on every node.
+async fn execute_in_one_commit<const N: usize>(
+    env: &RegulatedCoinEnv,
+    txs: [TransactionData; N],
+) -> [TransactionEffects; N] {
+    let mut signed = vec![];
+    for tx in &txs {
+        signed.push(env.env.cluster.wallet.sign_transaction(tx).await);
+    }
+    let digests: Vec<_> = signed.iter().map(|tx| *tx.digest()).collect();
+    let outcomes = soft_bundle_outcomes(&env.env.cluster, &signed).await;
+    let effects: Vec<_> = digests
+        .iter()
+        .zip_debug_eq(&outcomes)
+        .map(|(digest, outcomes)| agreed_effects(digest, outcomes).unwrap())
+        .collect();
+    env.env
+        .cluster
+        .wait_for_tx_settlement_all_nodes(&digests)
+        .await;
+    assert_in_one_commit(&env.env.cluster.fullnode_handle.sui_node.state(), &digests);
+    assert_effects_match_on_all_nodes(&env.env, &effects.iter().collect::<Vec<_>>());
+    effects.try_into().unwrap()
 }
 
 /// Returns the effects that every validator reported for `digest`, or `None` if every validator

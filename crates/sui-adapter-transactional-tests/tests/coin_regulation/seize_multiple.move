@@ -123,3 +123,19 @@ module test::coin_b {
 //> sui::balance::send_funds<test::coin_a::COIN_A>(Result(2), Input(4))
 
 //# view-object 4,0
+
+// A SeizeAuth<COIN_B> for B, issued after the freeze epoch.
+//# programmable --sender A --inputs object(0xcf) object(1,8) @B @A
+//> 0: sui::coin_regulation::issue_seize_auth<test::coin_b::COIN_B>(Input(0), Input(1), Input(2));
+//> sui::coin_regulation::transfer_seize_auth<test::coin_b::COIN_B>(Result(0), Input(3))
+
+// Denied: a transaction may name one SeizeAuth per frozen address, even for different types.
+//# programmable --sender A --inputs object(10,0) object(21,0) object(4,0) object(4,1) 1 @A
+//> 0: SplitCoins(Input(2), [Input(4)]);
+//> 1: SplitCoins(Input(3), [Input(4)]);
+//> TransferObjects([Result(0), Result(1)], Input(5))
+
+// B's COIN_B is seized in its own transaction.
+//# programmable --sender A --inputs object(21,0) object(4,1) 1 @A
+//> 0: SplitCoins(Input(1), [Input(2)]);
+//> TransferObjects([Result(0)], Input(3))
