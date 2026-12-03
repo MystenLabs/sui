@@ -1101,12 +1101,12 @@ impl FullNodeProxy {
     }
 }
 
-/// A non-retriable error reporting the transaction's own inputs as consumed is the signature of
-/// a resubmission: the transaction committed, but the client never saw the result.
-fn indicates_already_executed(err: &impl std::fmt::Debug) -> bool {
+/// A consumed input can follow fullnode-internal retries, even on the first client call.
+/// Other input-check failures only warrant recovery after an earlier ambiguous response.
+fn indicates_already_executed(err: &impl std::fmt::Debug, outcome_unknown: bool) -> bool {
     let err_str = format!("{:?}", err);
-    err_str.contains("Error checking transaction input objects")
-        || err_str.contains("is unavailable for consumption")
+    err_str.contains("is unavailable for consumption")
+        || (outcome_unknown && err_str.contains("Error checking transaction input objects"))
 }
 
 fn is_retryable_sdk_error(err: &impl std::fmt::Debug) -> bool {
@@ -1220,11 +1220,10 @@ impl ValidatorProxy for FullNodeProxy {
                 }
                 Err(err) => {
                     if !is_retryable_sdk_error(&err) {
-                        // Only worth looking up when an earlier attempt left the outcome unknown.
-                        // Workloads submit conflicting transactions on purpose, so a first-attempt
-                        // rejection is the transaction being refused, not a lost response.
-                        if outcome_unknown
-                            && indicates_already_executed(&err)
+                        // A fullnode can commit while retrying internally, then reject the inputs
+                        // it consumed before its local checkpoint execution catches up. Recover
+                        // only this digest's effects; genuine conflicts still return an error.
+                        if indicates_already_executed(&err, outcome_unknown)
                             && let Some(effects) = self.await_executed_effects(&tx_digest).await
                         {
                             return Ok(effects);
