@@ -329,7 +329,8 @@ impl RpcService {
 
             if self.subscription_service_handle.is_some() {
                 let subscription_service =
-sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer::new(self.clone());
+                    sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer::new(self.clone())
+                        .send_compressed(tonic::codec::CompressionEncoding::Zstd);
                 health_reporter
                     .set_service_status(
                         service_name(&subscription_service),
