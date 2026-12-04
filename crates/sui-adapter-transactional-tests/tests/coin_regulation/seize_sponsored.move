@@ -1,8 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A sponsored seize uses a SeizeAuth of the sender, not of the sponsor. The frozen address may
-// sponsor a seize from itself, but may not send one with its sponsor's SeizeAuth.
+// A sponsored seize uses a SeizeAuth of the sender, not of the sponsor. The frozen address may not
+// sponsor a seize from itself, or send one with its sponsor's SeizeAuth.
 
 //# init --accounts A B C --addresses test=0x0
 
@@ -70,7 +70,7 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 
-// The frozen address sponsors a seize from itself.
+// Rejected: the frozen address sponsors a seize from itself.
 //# programmable --sender A --sponsor B --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(7,0)) object(7,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

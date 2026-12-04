@@ -3,8 +3,8 @@ source: external-crates/move/crates/move-transactional-test-runner/src/framework
 ---
 processed 15 tasks
 
-// A sponsored seize uses a SeizeAuth of the sender, not of the sponsor. The frozen address may
-// sponsor a seize from itself, but may not send one with its sponsor's SeizeAuth.
+// A sponsored seize uses a SeizeAuth of the sender, not of the sponsor. The frozen address may not
+// sponsor a seize from itself, or send one with its sponsor's SeizeAuth.
 
 init:
 A: object(0,0), B: object(0,1), C: object(0,2)
@@ -100,14 +100,11 @@ accumulators_written: (object(3,0), B, sui::balance::Balance<test::regulated_coi
 gas summary: computation_cost: 1000000, storage_cost: 2166000,  storage_rebate: 2165783, non_refundable_storage_fee: 217
 
 task 13, lines 73-76:
-// The frozen address sponsors a seize from itself.
+// Rejected: the frozen address sponsors a seize from itself.
 //# programmable --sender A --sponsor B --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(7,0)) object(7,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-mutated: object(0,1), object(7,0)
-unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-accumulators_written: (object(3,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(10,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10)
-gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 2165783, non_refundable_storage_fee: 217
+Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
 task 14, lines 78-81:
 // Rejected: the frozen address sends, and the seizer sponsors with its SeizeAuth.

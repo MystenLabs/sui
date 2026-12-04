@@ -4,7 +4,8 @@
 module coin_regulation_test_code::regulated_coin;
 
 use sui::balance;
-use sui::coin;
+use sui::coin::{Self, Coin};
+use sui::transfer::Receiving;
 
 public struct REGULATED_COIN has drop {}
 
@@ -43,4 +44,12 @@ public fun new_shared_vault(ctx: &mut TxContext) {
 public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
     let withdrawal = balance::withdraw_funds_from_object<REGULATED_COIN>(&mut vault.id, amount);
     balance::redeem_funds(withdrawal).send_funds(recipient);
+}
+
+public fun receive_coin(
+    vault: &mut Vault,
+    coin: Receiving<Coin<REGULATED_COIN>>,
+    recipient: address,
+) {
+    transfer::public_transfer(transfer::public_receive(&mut vault.id, coin), recipient);
 }

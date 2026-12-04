@@ -15,8 +15,8 @@ use sui_types::{
 
 /// What a user PTB read and wrote, from which its `BalanceTracking` is built.
 pub(crate) struct ObjectData<'a> {
-    /// The sender, the sponsor, and each declared withdrawal's funder and allowance ID, whether or
-    /// not the withdrawal is redeemed.
+    /// The sender, the sponsor, each declared withdrawal's funder and allowance ID, and each
+    /// `Receiving` input's ID, whether or not the withdrawal is redeemed or the object received.
     pub transaction_addresses: Vec<SuiAddress>,
     /// Object inputs, including the gas coin, with their owners at the start of the transaction.
     pub inputs: Vec<(ObjectID, Owner)>,

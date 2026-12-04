@@ -69,6 +69,7 @@ pub fn verify<Mode: ExecutionMode>(
         withdrawals: _,
         pure,
         receiving,
+        receiving_ids: _,
         withdrawal_compatibility_conversions: _,
         original_command_len: _,
         commands,

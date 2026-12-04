@@ -1,8 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A Coin received from an object, under a frozen parent ID or a frozen coin ID. Simulator mode
-// skips the signing check, so execution decides.
+// A Coin received or named as Receiving, under a frozen parent ID or a frozen coin ID. Simulator
+// mode skips the signing check, so execution decides.
 
 //# init --accounts A --addresses test=0x0 --simulator
 
@@ -90,3 +90,14 @@ public fun receive(
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: sui::object::id_address<test::regulated_coin::Parent>(Input(2));
 //> TransferObjects([Result(0)], Result(1))
+
+// A names a Coin whose ID is frozen without receiving it, and moves T.
+//# programmable --sender A --inputs receiving(4,2) object(1,5) 1 @A
+//> 0: SplitCoins(Input(1), [Input(2)]);
+//> TransferObjects([Result(0)], Input(3))
+
+// A names a Coin sent to the frozen parent without receiving it, and moves T. Execution does not
+// read the owner of an object it does not receive.
+//# programmable --sender A --inputs receiving(4,1) object(1,5) 1 @A
+//> 0: SplitCoins(Input(1), [Input(2)]);
+//> TransferObjects([Result(0)], Input(3))

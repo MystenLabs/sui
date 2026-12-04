@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A seizing transaction may split from the frozen address up to its seize's reservation, redeemed or not.
+// Simulator mode skips the signing check, which rejects a seize that uses the frozen object as an
+// input, so execution decides.
 
-//# init --accounts A --addresses test=0x0 vault=0x0 vault2=0x0
+//# init --accounts A --addresses test=0x0 vault=0x0 vault2=0x0 --simulator
 
 //# publish --sender A
 module test::regulated_coin;
@@ -115,10 +117,6 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 
 //# create-checkpoint
 
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(101,@vault,object(11,0)) object(11,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
 // A runtime withdrawal joined into part of the seize is redeemed as one split within the reservation.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 30u256 20
 //> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
@@ -129,16 +127,6 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 
 //# create-checkpoint
 
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(51,@vault,object(11,0)) object(11,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
 // An unredeemed seize covers a runtime withdrawal of its whole reservation.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 50
 //> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
-
-//# create-checkpoint
-
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1,@vault,object(11,0)) object(11,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

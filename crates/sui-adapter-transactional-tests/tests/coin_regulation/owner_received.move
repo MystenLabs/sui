@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A Coin received from an object, under a frozen parent ID or a frozen coin ID.
+// A Coin received or named as Receiving, under a frozen parent ID or a frozen coin ID.
 
 //# init --accounts A --addresses test=0x0
 
@@ -89,3 +89,8 @@ public fun receive(
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: sui::object::id_address<test::regulated_coin::Parent>(Input(2));
 //> TransferObjects([Result(0)], Result(1))
+
+// A names a Coin sent to the frozen parent without receiving it.
+//# programmable --sender A --inputs receiving(4,1) 0 @A
+//> 0: SplitCoins(Gas, [Input(1)]);
+//> TransferObjects([Result(0)], Input(2))
