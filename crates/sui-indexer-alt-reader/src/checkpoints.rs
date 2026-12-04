@@ -5,79 +5,223 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use async_graphql::dataloader::Loader;
+use bytes::Bytes;
 use futures::future::try_join_all;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::sui::rpc::v2 as proto;
 use sui_types::crypto::AuthorityQuorumSignInfo;
-use sui_types::messages_checkpoint::CheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 
 use crate::error::Error;
 use crate::ledger_grpc_reader::LedgerGrpcReader;
 
-/// Key for fetching a checkpoint's content by its sequence number.
+/// Key for fetching a checkpoint's summary and validator signature by its sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CheckpointKey(pub u64);
+pub struct CheckpointSummaryKey(pub u64);
+
+/// Key for fetching a checkpoint's BCS-serialized contents by its sequence number. Contents are
+/// loaded separately from the summary because they grow with the checkpoint's transactions and
+/// their signatures, and can be orders of magnitude larger than the summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CheckpointContentsKey(pub u64);
 
 #[async_trait::async_trait]
-impl Loader<CheckpointKey> for LedgerGrpcReader {
-    type Value = (
-        CheckpointSummary,
-        CheckpointContents,
-        AuthorityQuorumSignInfo<true>,
-    );
+impl Loader<CheckpointSummaryKey> for LedgerGrpcReader {
+    type Value = (CheckpointSummary, AuthorityQuorumSignInfo<true>);
     type Error = Error;
 
     async fn load(
         &self,
-        keys: &[CheckpointKey],
-    ) -> Result<HashMap<CheckpointKey, Self::Value>, Error> {
-        if keys.is_empty() {
-            return Ok(HashMap::new());
-        }
-
+        keys: &[CheckpointSummaryKey],
+    ) -> Result<HashMap<CheckpointSummaryKey, Self::Value>, Error> {
         let futures = keys.iter().map(|key| async {
-            let request = proto::GetCheckpointRequest::by_sequence_number(key.0).with_read_mask(
-                FieldMask::from_paths(["summary.bcs", "signature", "contents.bcs"]),
-            );
+            let Some(checkpoint) = self
+                .get_checkpoint_fields(key.0, &["summary.bcs", "signature"])
+                .await?
+            else {
+                return Ok(None);
+            };
 
-            match self.get_checkpoint(request).await {
-                Ok(response) => {
-                    let checkpoint = response.checkpoint.context("No checkpoint returned")?;
+            let summary: CheckpointSummary = checkpoint
+                .summary
+                .as_ref()
+                .and_then(|s| s.bcs.as_ref())
+                .context("Missing summary.bcs")?
+                .deserialize()
+                .context("Failed to deserialize checkpoint summary")?;
 
-                    let summary: CheckpointSummary = checkpoint
-                        .summary
-                        .as_ref()
-                        .and_then(|s| s.bcs.as_ref())
-                        .context("Missing summary.bcs")?
-                        .deserialize()
-                        .context("Failed to deserialize checkpoint summary")?;
+            let sdk_signature = sui_sdk_types::ValidatorAggregatedSignature::try_from(
+                checkpoint.signature.as_ref().context("Missing signature")?,
+            )
+            .context("Failed to parse signature")?;
 
-                    let contents: CheckpointContents = checkpoint
-                        .contents
-                        .as_ref()
-                        .and_then(|c| c.bcs.as_ref())
-                        .context("Missing contents.bcs")?
-                        .deserialize()
-                        .context("Failed to deserialize checkpoint contents")?;
-
-                    let signature: AuthorityQuorumSignInfo<true> = {
-                        let sdk_sig = sui_sdk_types::ValidatorAggregatedSignature::try_from(
-                            checkpoint.signature.as_ref().context("Missing signature")?,
-                        )
-                        .context("Failed to parse signature")?;
-                        AuthorityQuorumSignInfo::from(sdk_sig)
-                    };
-
-                    Ok(Some((*key, (summary, contents, signature))))
-                }
-                Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
-                Err(e) => Err(Error::from(e)),
-            }
+            Ok::<_, Error>(Some((
+                *key,
+                (summary, AuthorityQuorumSignInfo::from(sdk_signature)),
+            )))
         });
 
         let results: Vec<_> = try_join_all(futures).await?;
         Ok(results.into_iter().flatten().collect())
+    }
+}
+
+#[async_trait::async_trait]
+impl Loader<CheckpointContentsKey> for LedgerGrpcReader {
+    /// The `CheckpointContents` BCS bytes exactly as the ledger service returned them. They are
+    /// not deserialized, because callers only pass them through.
+    type Value = Bytes;
+    type Error = Error;
+
+    async fn load(
+        &self,
+        keys: &[CheckpointContentsKey],
+    ) -> Result<HashMap<CheckpointContentsKey, Self::Value>, Error> {
+        let futures = keys.iter().map(|key| async {
+            let Some(checkpoint) = self.get_checkpoint_fields(key.0, &["contents.bcs"]).await?
+            else {
+                return Ok(None);
+            };
+
+            let contents = checkpoint
+                .contents
+                .and_then(|c| c.bcs)
+                .and_then(|bcs| bcs.value)
+                .context("Missing contents.bcs")?;
+
+            Ok::<_, Error>(Some((*key, contents)))
+        });
+
+        let results: Vec<_> = try_join_all(futures).await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+}
+
+impl LedgerGrpcReader {
+    /// Fetch the fields named by `paths` of the checkpoint at `sequence_number`, or `None` if the
+    /// ledger service does not have that checkpoint.
+    async fn get_checkpoint_fields(
+        &self,
+        sequence_number: u64,
+        paths: &[&str],
+    ) -> Result<Option<proto::Checkpoint>, Error> {
+        let request = proto::GetCheckpointRequest::by_sequence_number(sequence_number)
+            .with_read_mask(FieldMask::from_paths(paths));
+
+        match self.get_checkpoint(request).await {
+            Ok(response) => Ok(Some(response.checkpoint.context("No checkpoint returned")?)),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(e) => Err(Error::from(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sui_types::digests::CheckpointContentsDigest;
+    use sui_types::gas::GasCostSummary;
+    use sui_types::messages_checkpoint::CheckpointContents;
+
+    use super::*;
+    use crate::kv_loader::KvLoader;
+    use crate::ledger_grpc_reader::test_support::mock_reader;
+
+    fn summary(sequence_number: u64) -> CheckpointSummary {
+        CheckpointSummary {
+            epoch: 0,
+            sequence_number,
+            network_total_transactions: 0,
+            content_digest: CheckpointContentsDigest::new([0; 32]),
+            previous_digest: None,
+            epoch_rolling_gas_cost_summary: GasCostSummary::default(),
+            timestamp_ms: 0,
+            checkpoint_commitments: vec![],
+            end_of_epoch_data: None,
+            version_specific_data: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_load_does_not_request_contents() {
+        let (reader, mock, server) = mock_reader().await;
+        let summary = summary(7);
+        mock.set_checkpoint(summary.clone());
+
+        let loader = KvLoader::new(reader);
+        let (loaded, _) = loader
+            .load_one_checkpoint_summary(7)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(loaded, summary);
+        assert_eq!(
+            mock.checkpoint_read_masks(),
+            vec![vec!["summary.bcs".to_owned(), "signature".to_owned()]],
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn contents_load_requests_only_contents() {
+        let (reader, mock, server) = mock_reader().await;
+        let contents = CheckpointContents::new_with_digests_only_for_tests(vec![]);
+        mock.set_checkpoint(summary(7));
+        mock.set_checkpoint_contents(contents.clone());
+
+        let loader = KvLoader::new(reader);
+        let loaded = loader
+            .load_one_checkpoint_contents_bcs(7)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(loaded.as_ref(), bcs::to_bytes(&contents).unwrap());
+        assert_eq!(
+            mock.checkpoint_read_masks(),
+            vec![vec!["contents.bcs".to_owned()]],
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_checkpoint_loads_as_none() {
+        let (reader, _mock, server) = mock_reader().await;
+
+        let loader = KvLoader::new(reader);
+        assert!(
+            loader
+                .load_one_checkpoint_summary(7)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            loader
+                .load_one_checkpoint_contents_bcs(7)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
+    }
+
+    /// A response without contents fails only the contents load; the summary still loads.
+    #[tokio::test]
+    async fn missing_contents_fail_only_the_contents_load() {
+        let (reader, mock, server) = mock_reader().await;
+        mock.set_checkpoint(summary(7));
+
+        let loader = KvLoader::new(reader);
+        assert!(
+            loader
+                .load_one_checkpoint_summary(7)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(loader.load_one_checkpoint_contents_bcs(7).await.is_err());
+        server.abort();
     }
 }

@@ -773,12 +773,15 @@ pub(crate) mod test_support {
     use sui_rpc::proto::sui::rpc::v2::BatchGetTransactionsResponse;
     use sui_rpc::proto::sui::rpc::v2::Bcs;
     use sui_rpc::proto::sui::rpc::v2::Checkpoint;
+    use sui_rpc::proto::sui::rpc::v2::CheckpointContents;
     use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
     use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
     use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
     use sui_rpc::proto::sui::rpc::v2::GetObjectResult;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
+    use sui_types::crypto::AggregateAuthoritySignature;
+    use sui_types::messages_checkpoint::CheckpointContents as NativeCheckpointContents;
     use sui_types::messages_checkpoint::CheckpointSummary;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -827,17 +830,20 @@ pub(crate) mod test_support {
     }
 
     /// A minimal in-process `LedgerService` that records the shape of every
-    /// `BatchGetTransactions`/`BatchGetObjects` call it receives. `BatchGetTransactions`
-    /// responds with an empty result set, `BatchGetObjects` with the results set by
-    /// [`Self::set_object_results`], and `GetCheckpoint` with the summary set by
-    /// [`Self::set_checkpoint`]. Every other RPC falls back to the generated trait's default
-    /// `unimplemented` behavior.
+    /// `BatchGetTransactions`/`BatchGetObjects`/`GetCheckpoint` call it receives.
+    /// `BatchGetTransactions` responds with an empty result set, `BatchGetObjects` with the
+    /// results set by [`Self::set_object_results`], and `GetCheckpoint` with the fields its read
+    /// mask requests out of the summary set by [`Self::set_checkpoint`], the contents set by
+    /// [`Self::set_checkpoint_contents`], and a placeholder validator signature. Every other RPC
+    /// falls back to the generated trait's default `unimplemented` behavior.
     #[derive(Clone, Default)]
     pub(crate) struct MockLedgerServer {
         transaction_batches: Arc<Mutex<Vec<Vec<String>>>>,
         object_batches: Arc<Mutex<Vec<Vec<GetObjectRequest>>>>,
         object_results: Arc<Mutex<Vec<GetObjectResult>>>,
         checkpoint: Arc<Mutex<Option<CheckpointSummary>>>,
+        checkpoint_contents: Arc<Mutex<Option<NativeCheckpointContents>>>,
+        checkpoint_read_masks: Arc<Mutex<Vec<Vec<String>>>>,
     }
 
     impl MockLedgerServer {
@@ -855,6 +861,12 @@ pub(crate) mod test_support {
         /// `NOT_FOUND`.
         pub(crate) fn set_checkpoint(&self, summary: CheckpointSummary) {
             *self.checkpoint.lock().unwrap() = Some(summary);
+        }
+
+        /// The checkpoint contents `GetCheckpoint` responds with when its read mask requests
+        /// `contents.bcs`. Until set, responses omit contents.
+        pub(crate) fn set_checkpoint_contents(&self, contents: NativeCheckpointContents) {
+            *self.checkpoint_contents.lock().unwrap() = Some(contents);
         }
 
         pub(crate) async fn start(&self) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
@@ -879,6 +891,11 @@ pub(crate) mod test_support {
 
         pub(crate) fn object_batches(&self) -> Vec<Vec<GetObjectRequest>> {
             self.object_batches.lock().unwrap().clone()
+        }
+
+        /// The read mask paths of every `GetCheckpoint` call received so far.
+        pub(crate) fn checkpoint_read_masks(&self) -> Vec<Vec<String>> {
+            self.checkpoint_read_masks.lock().unwrap().clone()
         }
     }
 
@@ -910,18 +927,60 @@ pub(crate) mod test_support {
 
         async fn get_checkpoint(
             &self,
-            _request: Request<GetCheckpointRequest>,
+            request: Request<GetCheckpointRequest>,
         ) -> Result<Response<GetCheckpointResponse>, Status> {
+            let paths = request
+                .into_inner()
+                .read_mask
+                .map(|mask| mask.paths)
+                .unwrap_or_default();
+            self.checkpoint_read_masks
+                .lock()
+                .unwrap()
+                .push(paths.clone());
+
             let summary = self
                 .checkpoint
                 .lock()
                 .unwrap()
                 .clone()
                 .ok_or_else(|| Status::not_found("no checkpoint set"))?;
-            let mut proto_summary = sui_rpc::proto::sui::rpc::v2::CheckpointSummary::default();
-            proto_summary.bcs = Some(Bcs::serialize(&summary).unwrap());
+
             let mut checkpoint = Checkpoint::default();
-            checkpoint.summary = Some(proto_summary);
+            for path in &paths {
+                match path.as_str() {
+                    "summary.bcs" => {
+                        let mut proto_summary =
+                            sui_rpc::proto::sui::rpc::v2::CheckpointSummary::default();
+                        proto_summary.bcs = Some(Bcs::serialize(&summary).unwrap());
+                        checkpoint.summary = Some(proto_summary);
+                    }
+                    "signature" => {
+                        // The default bytes are the G1 infinity point, which parses as an
+                        // aggregate signature (all-zero bytes do not).
+                        let signature: [u8; 48] = AggregateAuthoritySignature::default()
+                            .as_ref()
+                            .try_into()
+                            .unwrap();
+                        let signature = sui_sdk_types::ValidatorAggregatedSignature {
+                            epoch: summary.epoch,
+                            signature: sui_sdk_types::Bls12381Signature::new(signature),
+                            bitmap: sui_sdk_types::Bitmap::default(),
+                        };
+                        checkpoint.signature = Some(signature.into());
+                    }
+                    "contents.bcs" => {
+                        let contents = self.checkpoint_contents.lock().unwrap().clone();
+                        checkpoint.contents = contents.map(|contents| {
+                            let mut proto_contents = CheckpointContents::default();
+                            proto_contents.bcs = Some(Bcs::serialize(&contents).unwrap());
+                            proto_contents
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
             let mut response = GetCheckpointResponse::default();
             response.checkpoint = Some(checkpoint);
             Ok(Response::new(response))
