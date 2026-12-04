@@ -150,7 +150,7 @@ impl DagState {
         // LeaderScheduleV3 instead of the scoring subdag, and last_committed_rounds
         // only matter above gc_round, so they are recovered from the bounded commit
         // scan below together with block committed statuses.
-        if !context.protocol_config.enable_v3()
+        if !context.protocol_config.multi_leader_commits()
             && let Some(last_commit) = last_commit.as_ref()
         {
             store
@@ -273,7 +273,7 @@ impl DagState {
                 // gc_round will not recover its highest committed round accurately.
                 // This is fine because nothing on the v3 path reads last_committed_rounds at
                 // or below gc_round.
-                if context.protocol_config.enable_v3() {
+                if context.protocol_config.multi_leader_commits() {
                     for block_ref in commit.blocks() {
                         state.last_committed_rounds[block_ref.author] = max(
                             state.last_committed_rounds[block_ref.author],
@@ -560,6 +560,20 @@ impl DagState {
             blocks.push(block_info.block.clone())
         }
         blocks
+    }
+
+    /// Number of blocks held in memory for a round, which must be above the GC round.
+    pub(crate) fn num_blocks_at_round(&self, round: Round) -> usize {
+        self.recent_blocks
+            .range((
+                Included(BlockRef::new(round, AuthorityIndex::ZERO, BlockDigest::MIN)),
+                Excluded(BlockRef::new(
+                    round + 1,
+                    AuthorityIndex::ZERO,
+                    BlockDigest::MIN,
+                )),
+            ))
+            .count()
     }
 
     #[cfg(test)]

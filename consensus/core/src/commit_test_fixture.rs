@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::Included;
 use std::sync::Arc;
 
-use consensus_config::{AuthorityIndex, Stake};
+use consensus_config::{AuthorityIndex, MultiLeaderConfig, Stake};
 use consensus_types::block::{BlockDigest, BlockRef};
 use consensus_types::block::{Round, TransactionIndex};
 use mysten_metrics::monitored_mpsc::unbounded_channel;
@@ -26,7 +26,9 @@ use crate::{
     commit_finalizer::CommitFinalizer,
     context::Context,
     dag_state::DagState,
+    flex_committer::FlexCommitter,
     leader_schedule::{LeaderSchedule, LeaderSwapTable},
+    leader_schedule_v3::LeaderScheduleV3,
     linearizer::Linearizer,
     storage::mem_store::MemStore,
     transaction_vote_tracker::TransactionVoteTracker,
@@ -46,6 +48,9 @@ pub struct CommitTestFixture {
     dag_state: Arc<RwLock<DagState>>,
     block_manager: BlockManager,
     committer: UniversalCommitter,
+    /// Set when the context has multi-leader commits. Commits are then built by FlexCommitter
+    /// from the leaders LeaderScheduleV3 allows, similar to Core::try_commit_v3().
+    multi_leader: Option<(FlexCommitter, LeaderScheduleV3)>,
 }
 
 impl CommitTestFixture {
@@ -65,6 +70,13 @@ impl CommitTestFixture {
             UniversalCommitterBuilder::new(context.clone(), leader_schedule, dag_state.clone())
                 .with_pipeline(true)
                 .build();
+
+        let multi_leader = context.protocol_config.multi_leader_commits().then(|| {
+            (
+                FlexCommitter::new(context.clone(), dag_state.clone()),
+                LeaderScheduleV3::new(context.clone(), vec![0; context.committee.size()]),
+            )
+        });
 
         let block_manager = BlockManager::new(context.clone(), dag_state.clone());
 
@@ -90,6 +102,7 @@ impl CommitTestFixture {
             dag_state,
             block_manager,
             committer,
+            multi_leader,
         }
     }
 
@@ -117,6 +130,29 @@ impl CommitTestFixture {
         }
         // Skipping equivocation validation is necessary when testing with equivocators.
         // Also it is ok when only testing the commit code path.
+        context.parameters.internal.skip_equivocation_validation = true;
+        Arc::new(context.with_authority_index(AuthorityIndex::new_for_test(authority_index)))
+    }
+
+    /// Same as `context_with_options()`, with multi-leader commits on the v2 fault model.
+    /// The leader schedule is recomputed every `leader_schedule_update_interval` commits.
+    pub fn multi_leader_context_with_options(
+        num_authorities: usize,
+        authority_index: u32,
+        gc_depth: Option<u32>,
+        multi_leader: MultiLeaderConfig,
+        leader_schedule_update_interval: u32,
+    ) -> Arc<Context> {
+        let (mut context, _keys) = Context::new_for_test(num_authorities);
+        if let Some(gc_depth) = gc_depth {
+            context.protocol_config.set_gc_depth_for_testing(gc_depth);
+        }
+        context
+            .protocol_config
+            .set_multi_leader_for_testing(Some(multi_leader));
+        context
+            .protocol_config
+            .set_leader_schedule_update_interval_for_testing(leader_schedule_update_interval);
         context.parameters.internal.skip_equivocation_validation = true;
         Arc::new(context.with_authority_index(AuthorityIndex::new_for_test(authority_index)))
     }
@@ -170,6 +206,10 @@ impl CommitTestFixture {
         &mut self,
         last_decided: crate::block::Slot,
     ) -> (Vec<CommittedSubDag>, crate::block::Slot, usize) {
+        if self.multi_leader.is_some() {
+            // FlexCommitter keeps its own position, and skipped slots produce no output.
+            return (self.try_commit_multi_leader().await, last_decided, 0);
+        }
         let sequence = self.committer.try_decide(last_decided);
         let new_last_decided = sequence
             .last()
@@ -181,6 +221,77 @@ impl CommitTestFixture {
             .count();
         let finalized = self.process_commits(sequence).await;
         (finalized, new_last_decided, skipped)
+    }
+
+    /// Builds every commit the DAG allows with multi-leader commits and processes them
+    /// through the commit finalizer, similar to Core::try_commit_v3(), Core::post_commit()
+    /// and CommitFinalizer::run().
+    async fn try_commit_multi_leader(&mut self) -> Vec<CommittedSubDag> {
+        let mut finalized_commits = vec![];
+        loop {
+            let (committer, leader_schedule) = self.multi_leader.as_mut().unwrap();
+            let next_commit_leaders = leader_schedule.next_commit_leader_schedule();
+            let Some((commit, subdag)) = committer.try_commit(next_commit_leaders) else {
+                break;
+            };
+            if !self.context.protocol_config.enable_v3() {
+                self.assert_leaders_have_certificates(&subdag);
+            }
+            self.dag_state.write().add_commit(commit);
+            // The GC round may have advanced with the commit.
+            self.block_manager
+                .try_unsuspend_blocks_for_latest_gc_round();
+            self.multi_leader
+                .as_mut()
+                .unwrap()
+                .1
+                .add_commit(subdag.clone());
+
+            assert!(subdag.decided_with_local_blocks);
+            let finalized = self.commit_finalizer.process_commit(subdag).await.unwrap();
+            finalized_commits.extend(finalized);
+        }
+        finalized_commits
+    }
+
+    /// Checks what the v2 CommitFinalizer relies on when a commit has several leaders: each
+    /// committed leader has a certificate in the local DAG, which is a block two rounds
+    /// above the leader with a quorum of votes for it among its ancestors.
+    ///
+    /// The voters have the leader in their history, and so every block which the leader
+    /// brings into the commit. Their votes on the transactions of these blocks are therefore
+    /// cast already, and they are in the local DAG. This is why a transaction without any
+    /// reject vote seen locally can be finalized as soon as the commit is decided.
+    ///
+    /// Must be called before the commit is added to DagState.
+    fn assert_leaders_have_certificates(&self, subdag: &CommittedSubDag) {
+        let dag_state = self.dag_state.read();
+        let committee = &self.context.committee;
+        let leader_round = subdag.leader.round;
+        let voting_blocks = dag_state.get_uncommitted_blocks_at_round(leader_round + 1);
+        let decision_blocks = dag_state.get_uncommitted_blocks_at_round(leader_round + 2);
+        for leader in subdag.blocks.iter().filter(|b| b.round() == leader_round) {
+            let votes: BTreeSet<BlockRef> = voting_blocks
+                .iter()
+                .filter(|block| block.ancestors().contains(&leader.reference()))
+                .map(|block| block.reference())
+                .collect();
+            let has_certificate = decision_blocks.iter().any(|block| {
+                let voters: BTreeSet<AuthorityIndex> = block
+                    .ancestors()
+                    .iter()
+                    .filter(|ancestor| votes.contains(ancestor))
+                    .map(|ancestor| ancestor.author)
+                    .collect();
+                let stake: Stake = voters.iter().map(|voter| committee.stake(*voter)).sum();
+                committee.reached_quorum(stake)
+            });
+            assert!(
+                has_certificate,
+                "Committed leader {} has no certificate in the local DAG",
+                leader.reference()
+            );
+        }
     }
 
     /// Process decided leaders through linearizer and commit finalizer,

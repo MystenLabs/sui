@@ -281,7 +281,11 @@ impl BaseCommitter {
     /// Decide the status of a target leader from the specified anchor. We commit
     /// the target leader if it has a certified link to the anchor. Otherwise, we
     /// skip the target leader.
-    fn decide_leader_from_anchor(&self, anchor: &VerifiedBlock, leader_slot: Slot) -> LeaderStatus {
+    pub(crate) fn decide_leader_from_anchor(
+        &self,
+        anchor: &VerifiedBlock,
+        leader_slot: Slot,
+    ) -> LeaderStatus {
         // Get the block(s) proposed by the leader. There could be more than one leader block
         // in the slot from a Byzantine authority.
         let leader_blocks = self

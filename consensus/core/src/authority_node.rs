@@ -1291,6 +1291,279 @@ mod tests {
         }
     }
 
+    /// PROTOTYPE: multi-leader commits on the v2 fault model, with a committee of 7
+    /// authorities and an observer over the real network.
+    ///
+    /// Every node must output the same commits, each transaction exactly once. One authority
+    /// is stopped and restarted from its store, so it has to catch up through commit sync.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_multi_leader_committee() {
+        // Leaders must hold 40% of stake, so 3 of the 7 authorities lead every round.
+        run_multi_leader_committee(consensus_config::MultiLeaderConfig::new(40), 8930).await;
+    }
+
+    /// Same as `test_multi_leader_committee`, with 5 of the 7 authorities allowed to lead, in
+    /// two groups of 3 which take turns every round.
+    ///
+    /// The allowed leaders hold 70% of stake and not all of it, so that the schedule can drop
+    /// the authority which is stopped. With every authority allowed, the others wait for it
+    /// up to the leader timeout in every round its group leads, for as long as it is down.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_multi_leader_committee_with_leader_groups() {
+        use consensus_config::{LeaderRotationConfig, MultiLeaderConfig};
+
+        run_multi_leader_committee(
+            MultiLeaderConfig::new(70).with_rotation(LeaderRotationConfig::new(40, 1)),
+            8931,
+        )
+        .await;
+    }
+
+    async fn run_multi_leader_committee(
+        multi_leader: consensus_config::MultiLeaderConfig,
+        observer_server_port: u16,
+    ) {
+        use itertools::Itertools as _;
+
+        use crate::{CommitIndex, CommitRef};
+
+        telemetry_subscribers::init_for_testing();
+        let db_registry = Registry::new();
+        DBMetrics::init(RegistryService::new(db_registry));
+
+        const NUM_OF_AUTHORITIES: usize = 7;
+        let network_type = NetworkType::Tonic;
+        let (committee, keypairs) = local_committee_and_keys(0, [1; NUM_OF_AUTHORITIES].to_vec());
+        let mut protocol_config = ConsensusProtocolConfig::for_testing();
+        protocol_config.set_gc_depth_for_testing(10);
+        // The leaders are recomputed every 12 commits, as configured for Sui.
+        protocol_config.set_multi_leader_for_testing(Some(multi_leader));
+        protocol_config.set_leader_schedule_update_interval_for_testing(12);
+
+        let temp_dirs = (0..NUM_OF_AUTHORITIES)
+            .map(|_| TempDir::new().unwrap())
+            .collect::<Vec<_>>();
+        let mut commit_receivers = Vec::new();
+        let mut authorities = Vec::new();
+        let mut boot_counters = [0; NUM_OF_AUTHORITIES];
+        for (index, _) in committee.authorities() {
+            let (authority, commit_receiver) = make_authority_with_observer_server(
+                index,
+                &temp_dirs[index.value()],
+                committee.clone(),
+                keypairs.clone(),
+                network_type,
+                boot_counters[index],
+                protocol_config.clone(),
+                (index.value() == 0).then_some(observer_server_port),
+            )
+            .await;
+            boot_counters[index] += 1;
+            commit_receivers.push(commit_receiver);
+            authorities.push(authority);
+        }
+
+        // An observer which connects to authority 0.
+        let observer_temp_dir = TempDir::new().unwrap();
+        let mut rng = StdRng::from_seed([99; 32]);
+        let observer_parameters = Parameters {
+            db_path: observer_temp_dir.path().to_path_buf(),
+            observer: ObserverParameters {
+                peers: vec![PeerRecord {
+                    public_key: committee
+                        .authority(committee.to_authority_index(0).unwrap())
+                        .network_key
+                        .clone(),
+                    address: format!("/ip4/127.0.0.1/udp/{observer_server_port}")
+                        .parse()
+                        .unwrap(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (observer_commit_consumer, observer_commit_receiver) = CommitConsumerArgs::new(0, 0);
+        let observer = ConsensusAuthority::start(
+            network_type,
+            0,
+            committee.clone(),
+            observer_parameters,
+            protocol_config.clone(),
+            None,
+            consensus_config::NetworkKeyPair::generate(&mut rng),
+            Arc::new(Clock::default()),
+            Arc::new(NoopTransactionVerifier {}),
+            None,
+            observer_commit_consumer,
+            Registry::new(),
+            0,
+            None,
+        )
+        .await;
+        assert!(observer.context().is_observer());
+        commit_receivers.push(observer_commit_receiver);
+        sleep(Duration::from_secs(5)).await;
+
+        // What one node output: commit reference and number of leaders, by commit index.
+        type Output = BTreeMap<CommitIndex, (CommitRef, usize)>;
+
+        // Reads commits from a node until it has output all of `expected_transactions`
+        // and the commit `until_index`. No transaction may be output twice.
+        async fn read_commits(
+            receiver: &mut UnboundedReceiver<CommittedSubDag>,
+            output: &mut Output,
+            expected_transactions: &mut BTreeSet<Vec<u8>>,
+            until_index: CommitIndex,
+        ) {
+            while !expected_transactions.is_empty()
+                || output.last_key_value().map_or(0, |(index, _)| *index) < until_index
+            {
+                let subdag = timeout(Duration::from_secs(20), receiver.recv())
+                    .await
+                    .expect("Timed out waiting for a commit")
+                    .expect("Commit channel closed");
+                let num_leaders = subdag
+                    .blocks
+                    .iter()
+                    .filter(|b| b.round() == subdag.leader.round)
+                    .count();
+                assert!(
+                    output
+                        .insert(subdag.commit_ref.index, (subdag.commit_ref, num_leaders))
+                        .is_none()
+                );
+                for block in &subdag.blocks {
+                    for transaction in block.transactions() {
+                        assert!(
+                            expected_transactions.remove(transaction.data()),
+                            "Transaction not submitted or already output: {:?}",
+                            transaction.data()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Phase 1: every node outputs the transactions submitted to different authorities.
+        let mut submitted_transactions = BTreeSet::<Vec<u8>>::new();
+        for i in 0..30u8 {
+            let transaction = vec![i; 16];
+            submitted_transactions.insert(transaction.clone());
+            authorities[i as usize % authorities.len()]
+                .transaction_client()
+                .submit(vec![transaction], Priority::Normal)
+                .await
+                .unwrap();
+        }
+        let mut outputs = vec![Output::new(); commit_receivers.len()];
+        for (receiver, output) in commit_receivers.iter_mut().zip_eq(outputs.iter_mut()) {
+            let mut expected_transactions = submitted_transactions.clone();
+            read_commits(receiver, output, &mut expected_transactions, 0).await;
+        }
+
+        // Phase 2: authority 1 stops. The others keep committing without it, while more
+        // transactions are submitted to them.
+        let stopped = committee.to_authority_index(1).unwrap();
+        authorities.remove(stopped.value()).stop().await;
+        let mut later_transactions = BTreeSet::<Vec<u8>>::new();
+        for i in 100..130u8 {
+            let transaction = vec![i; 16];
+            later_transactions.insert(transaction.clone());
+            authorities[i as usize % authorities.len()]
+                .transaction_client()
+                .submit(vec![transaction], Priority::Normal)
+                .await
+                .unwrap();
+        }
+        sleep(Duration::from_secs(5)).await;
+
+        // Phase 3: authority 1 restarts from its store and catches up. Its new commit
+        // receiver replays its commits from the first one.
+        let (authority, commit_receiver) = make_authority(
+            stopped,
+            &temp_dirs[stopped.value()],
+            committee.clone(),
+            keypairs.clone(),
+            network_type,
+            boot_counters[stopped],
+            protocol_config.clone(),
+        )
+        .await;
+        commit_receivers[stopped.value()] = commit_receiver;
+        outputs[stopped.value()] = Output::new();
+        authorities.insert(stopped.value(), authority);
+        sleep(Duration::from_secs(5)).await;
+
+        // Authority 0 sets how far everyone must get: past the commits it has output by now.
+        let mut expected_transactions = later_transactions.clone();
+        read_commits(
+            &mut commit_receivers[0],
+            &mut outputs[0],
+            &mut expected_transactions,
+            0,
+        )
+        .await;
+        let until_index = *outputs[0].last_key_value().unwrap().0 + 20;
+        for (i, (receiver, output)) in commit_receivers
+            .iter_mut()
+            .zip_eq(outputs.iter_mut())
+            .enumerate()
+        {
+            // The restarted authority replays the transactions of phase 1 as well.
+            let mut expected_transactions = if i == 0 {
+                BTreeSet::new()
+            } else if i == stopped.value() {
+                submitted_transactions
+                    .union(&later_transactions)
+                    .cloned()
+                    .collect()
+            } else {
+                later_transactions.clone()
+            };
+            read_commits(receiver, output, &mut expected_transactions, until_index).await;
+        }
+
+        // All nodes output the same commits.
+        for (i, output) in outputs.iter().enumerate() {
+            for index in 1..=until_index {
+                assert_eq!(
+                    output.get(&index),
+                    outputs[0].get(&index),
+                    "Node {i} differs from authority 0 at commit {index}"
+                );
+            }
+        }
+        let num_leaders: Vec<usize> = outputs[0].values().map(|(_, leaders)| *leaders).collect();
+        assert!(num_leaders.iter().all(|n| (1..=3).contains(n)));
+        let num_multi_leader_commits = num_leaders.iter().filter(|n| **n > 1).count();
+        assert!(num_multi_leader_commits > num_leaders.len() / 2);
+
+        let metrics = &authorities[0].context().metrics.node_metrics;
+        println!(
+            "Authority 0: {} commits, {:.2} leaders per commit, rounds decided directly {}, \
+             rounds which needed an anchor {}, forced proposals {}",
+            num_leaders.len(),
+            num_leaders.iter().sum::<usize>() as f64 / num_leaders.len() as f64,
+            metrics
+                .decided_leader_rounds_total
+                .with_label_values(&["direct"])
+                .get(),
+            metrics
+                .decided_leader_rounds_total
+                .with_label_values(&["indirect"])
+                .get(),
+            metrics
+                .leader_timeout_total
+                .with_label_values(&["true"])
+                .get(),
+        );
+
+        observer.stop().await;
+        for authority in authorities {
+            authority.stop().await;
+        }
+    }
+
     // TODO: create a fixture
     async fn make_authority(
         index: AuthorityIndex,

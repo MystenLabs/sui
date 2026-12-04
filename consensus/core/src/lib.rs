@@ -6,6 +6,7 @@ mod ancestor;
 mod authority_node;
 mod authority_service;
 mod base_committer;
+mod base_slot_decider;
 mod block;
 mod block_manager;
 mod block_sync_service;

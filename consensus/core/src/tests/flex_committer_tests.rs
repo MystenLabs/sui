@@ -38,6 +38,7 @@ fn next_commit_leader_schedule(allowed: Vec<AuthorityIndex>) -> NextCommitLeader
         next_commit_index: 1,
         min_next_leader_round: 1,
         allowed_leaders: allowed,
+        ..Default::default()
     }
 }
 
@@ -54,6 +55,7 @@ fn schedule(
             .iter()
             .map(|a| AuthorityIndex::new_for_test(*a))
             .collect(),
+        ..Default::default()
     }
 }
 

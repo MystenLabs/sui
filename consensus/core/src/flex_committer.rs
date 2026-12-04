@@ -14,6 +14,7 @@ use rand::{SeedableRng as _, rngs::StdRng, seq::SliceRandom as _};
 
 use crate::{
     BlockAPI, VerifiedBlock,
+    base_slot_decider::{BaseSlotDecider, DirectRuleInputs},
     block::Slot,
     commit::{
         Commit, CommitAPI, CommittedSubDag, Decision, LeaderStatus, TrustedCommit,
@@ -29,18 +30,82 @@ use crate::{
 #[path = "tests/flex_committer_tests.rs"]
 mod flex_committer_tests;
 
+#[cfg(test)]
+#[path = "tests/flex_committer_v2_rule_tests.rs"]
+mod flex_committer_v2_rule_tests;
+
+/// The commit rule which decides leader slots. FlexCommitter does not depend on the rule,
+/// only on how far above a leader its anchor block must be.
+enum SlotDecider {
+    /// 2-round rule of Mysticeti v3. Needs the v3 fault model (5f+3c+1).
+    V3(LeaderSlotDecider),
+    /// 3-round rule of Mysticeti v2. Safe with the v2 fault model (3f+1).
+    V2(BaseSlotDecider),
+}
+
+impl SlotDecider {
+    /// Applies the direct rule to `leader_slots`, which are all in `leader_round`. Returns
+    /// one status per slot, in the same order.
+    fn try_direct_decide_round(
+        &self,
+        leader_round: Round,
+        leader_slots: &[Slot],
+    ) -> Vec<LeaderStatus> {
+        match self {
+            Self::V3(decider) => leader_slots
+                .iter()
+                .map(|slot| decider.try_direct_decide(*slot))
+                .collect(),
+            Self::V2(decider) => decider.try_direct_decide_round(leader_round, leader_slots),
+        }
+    }
+
+    fn try_indirect_decide(
+        &self,
+        anchor_block: &VerifiedBlock,
+        leader_slots: &[Slot],
+    ) -> Vec<LeaderStatus> {
+        match self {
+            Self::V3(decider) => decider.try_indirect_decide(anchor_block, leader_slots),
+            Self::V2(decider) => decider.try_indirect_decide(anchor_block, leader_slots),
+        }
+    }
+
+    /// Minimum number of rounds between a leader and the anchor block which decides it
+    /// indirectly.
+    fn indirect_commit_depth(&self) -> Round {
+        match self {
+            Self::V3(_) => INDIRECT_COMMIT_DEPTH,
+            Self::V2(_) => BaseSlotDecider::INDIRECT_COMMIT_DEPTH,
+        }
+    }
+
+    /// A value which changes whenever the direct rule can give a new answer for the slots
+    /// of `leader_round`. None when the rule is cheap enough to run on every attempt.
+    fn direct_rule_inputs(&self, leader_round: Round) -> Option<DirectRuleInputs> {
+        match self {
+            Self::V3(_) => None,
+            Self::V2(decider) => Some(decider.direct_rule_inputs(leader_round)),
+        }
+    }
+}
+
 /// FlexCommitter supports committing multiple and varying number of leaders per round,
 /// based on DagState and the schedule for next commit leaders.
 pub(crate) struct FlexCommitter {
     context: Arc<Context>,
     dag_state: Arc<RwLock<DagState>>,
-    slot_decider: LeaderSlotDecider,
+    slot_decider: SlotDecider,
     pending_commit_state: PendingCommitState,
 }
 
 impl FlexCommitter {
     pub(crate) fn new(context: Arc<Context>, dag_state: Arc<RwLock<DagState>>) -> Self {
-        let slot_decider = LeaderSlotDecider::new(context.clone(), dag_state.clone());
+        let slot_decider = if context.protocol_config.enable_v3() {
+            SlotDecider::V3(LeaderSlotDecider::new(context.clone(), dag_state.clone()))
+        } else {
+            SlotDecider::V2(BaseSlotDecider::new(context.clone(), dag_state.clone()))
+        };
         Self {
             context,
             dag_state,
@@ -79,16 +144,15 @@ impl FlexCommitter {
                 current.min_next_leader_round, next_commit_leaders.min_next_leader_round,
                 "minimum leader round must not change at the same commit index"
             );
-            assert_eq!(
-                current.allowed_leaders, next_commit_leaders.allowed_leaders,
-                "leader schedule must not change at the same commit index"
+            assert!(
+                current.has_same_leaders(&next_commit_leaders),
+                "leader schedule must not change at the same commit index: {current:?} vs {next_commit_leaders:?}"
             );
             return;
         }
         let current_commit_index = current.next_commit_index;
         let current_min_next_leader_round = current.min_next_leader_round;
-        let leader_schedule_changed =
-            current.allowed_leaders != next_commit_leaders.allowed_leaders;
+        let leader_schedule_changed = !current.has_same_leaders(&next_commit_leaders);
         assert!(
             current_commit_index < next_commit_leaders.next_commit_index,
             "next_commit_index should only move forward: {} vs {}",
@@ -113,6 +177,7 @@ impl FlexCommitter {
             self.pending_commit_state = PendingCommitState {
                 next_commit_leaders,
                 rounds: VecDeque::new(),
+                direct_rule_inputs: BTreeMap::new(),
             };
             return;
         }
@@ -126,6 +191,9 @@ impl FlexCommitter {
         {
             self.pending_commit_state.rounds.pop_front();
         }
+        self.pending_commit_state
+            .direct_rule_inputs
+            .retain(|round, _| *round >= min_next_leader_round);
         if let Some(first) = self.pending_commit_state.rounds.front() {
             assert_eq!(first.round, min_next_leader_round);
         }
@@ -148,6 +216,24 @@ impl FlexCommitter {
         let highest_accepted_round = self.dag_state.read().highest_accepted_round();
 
         for leader_round in min_next_leader_round..highest_accepted_round {
+            // The v2 rule scans two rounds of the DAG, so do not run it again for a round
+            // until a block is accepted in one of the rounds it reads.
+            let direct_rule_inputs = self.slot_decider.direct_rule_inputs(leader_round);
+            if direct_rule_inputs.is_some()
+                && self
+                    .pending_commit_state
+                    .direct_rule_inputs
+                    .get(&leader_round)
+                    == direct_rule_inputs.as_ref()
+            {
+                continue;
+            }
+            if let Some(inputs) = direct_rule_inputs {
+                self.pending_commit_state
+                    .direct_rule_inputs
+                    .insert(leader_round, inputs);
+            }
+
             let round_state = self
                 .pending_commit_state
                 .get_or_create_round_state(leader_round);
@@ -162,8 +248,13 @@ impl FlexCommitter {
                     }
                 })
                 .collect::<Vec<_>>();
-            for slot in slots_to_decide {
-                let status = self.slot_decider.try_direct_decide(slot);
+            if slots_to_decide.is_empty() {
+                continue;
+            }
+            let statuses = self
+                .slot_decider
+                .try_direct_decide_round(leader_round, &slots_to_decide);
+            for (slot, status) in slots_to_decide.into_iter().zip_eq(statuses) {
                 if status.is_decided() {
                     tracing::debug!("Direct decision for slot {slot}: {status}");
                 }
@@ -178,13 +269,14 @@ impl FlexCommitter {
             .next_commit_leaders
             .min_next_leader_round;
         let highest_accepted_round = self.dag_state.read().highest_accepted_round();
+        let indirect_commit_depth = self.slot_decider.indirect_commit_depth();
         // Decide leaders from highest to lowest round, because lower rounds need anchor blocks in
         // higher rounds to be decided first.
         for round in (min_next_leader_round
-            ..=(highest_accepted_round.saturating_sub(INDIRECT_COMMIT_DEPTH)))
+            ..=(highest_accepted_round.saturating_sub(indirect_commit_depth)))
             .rev()
         {
-            let Some(anchor_block) = self.find_anchor_block(round + INDIRECT_COMMIT_DEPTH) else {
+            let Some(anchor_block) = self.find_anchor_block(round + indirect_commit_depth) else {
                 // Skip when there is no anchor block for this round yet.
                 continue;
             };
@@ -277,6 +369,23 @@ impl FlexCommitter {
             if round_state.round > commit_leader_round {
                 break;
             }
+            // A round which needed the indirect rule was committed several rounds late,
+            // and held back the commits of the rounds after it.
+            let round_decision = if round_state
+                .leader_slots
+                .iter()
+                .any(|s| s.decision == Some(Decision::Indirect))
+            {
+                "indirect"
+            } else {
+                "direct"
+            };
+            self.context
+                .metrics
+                .node_metrics
+                .decided_leader_rounds_total
+                .with_label_values(&[round_decision])
+                .inc();
             for leader_slot in &round_state.leader_slots {
                 let (authority, outcome) = match &leader_slot.leader_status {
                     LeaderStatus::Commit(block) => (block.author(), "commit"),
@@ -487,6 +596,9 @@ struct PendingCommitState {
     next_commit_leaders: NextCommitLeaderSchedule,
     // Intermediate state per round.
     rounds: VecDeque<RoundState>,
+    // Per leader round, the inputs the direct rule last ran with. See
+    // `SlotDecider::direct_rule_inputs()`. Empty with a rule that always runs.
+    direct_rule_inputs: BTreeMap<Round, DirectRuleInputs>,
 }
 
 impl PendingCommitState {
@@ -511,7 +623,7 @@ impl PendingCommitState {
             let mut seed_bytes = [0u8; 32];
             seed_bytes[28..].copy_from_slice(&r.to_le_bytes());
             let mut rng = StdRng::from_seed(seed_bytes);
-            let mut leaders = self.next_commit_leaders.allowed_leaders.clone();
+            let mut leaders = self.next_commit_leaders.leaders_at(r).to_vec();
             leaders.shuffle(&mut rng);
             let leader_slots: Vec<LeaderSlot> = leaders
                 .into_iter()

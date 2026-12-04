@@ -185,6 +185,7 @@ pub(crate) struct NodeMetrics {
     pub(crate) observer_subscription_suspended: IntGauge,
     pub(crate) verified_blocks: IntCounterVec,
     pub(crate) committed_leaders_total: IntCounterVec,
+    pub(crate) decided_leader_rounds_total: IntCounterVec,
     pub(crate) last_committed_authority_round: IntGaugeVec,
     pub(crate) last_committed_leader_round: IntGauge,
     pub(crate) last_commit_index: IntGauge,
@@ -209,6 +210,9 @@ pub(crate) struct NodeMetrics {
     pub(crate) leader_schedule_normalized_scores: GaugeVec,
     pub(crate) leader_schedule_last_num_leaders: IntGauge,
     pub(crate) leader_schedule_average_num_leaders: Gauge,
+    pub(crate) leader_schedule_num_allowed_leaders: IntGauge,
+    pub(crate) leader_schedule_num_leader_groups: IntGauge,
+    pub(crate) leader_schedule_allowed_leaders_added_total: IntCounter,
     pub(crate) scope_processing_time: HistogramVec,
     pub(crate) sub_dags_per_commit_count: Histogram,
     pub(crate) block_suspensions: IntCounterVec,
@@ -629,6 +633,12 @@ impl NodeMetrics {
                 &["authority", "commit_type"],
                 registry,
             ).unwrap(),
+            decided_leader_rounds_total: register_int_counter_vec_with_registry!(
+                "decided_leader_rounds_total",
+                "FlexCommitter leader rounds decided locally, by whether every leader slot of the round was decided with the direct rule or at least one needed the indirect rule",
+                &["decision"],
+                registry,
+            ).unwrap(),
             last_committed_authority_round: register_int_gauge_vec_with_registry!(
                 "last_committed_authority_round",
                 "The last round committed by authority.",
@@ -748,6 +758,21 @@ impl NodeMetrics {
             leader_schedule_average_num_leaders: register_gauge_with_registry!(
                 "leader_schedule_average_num_leaders",
                 "LeaderScheduleV3 moving average of the number of leaders per commit across the scoring window",
+                registry,
+            ).unwrap(),
+            leader_schedule_num_allowed_leaders: register_int_gauge_with_registry!(
+                "leader_schedule_num_allowed_leaders",
+                "LeaderScheduleV3 number of authorities allowed to be leaders in the next commit",
+                registry,
+            ).unwrap(),
+            leader_schedule_num_leader_groups: register_int_gauge_with_registry!(
+                "leader_schedule_num_leader_groups",
+                "LeaderScheduleV3 number of groups of allowed leaders which lead in turns. 0 when every allowed leader leads every round",
+                registry,
+            ).unwrap(),
+            leader_schedule_allowed_leaders_added_total: register_int_counter_with_registry!(
+                "leader_schedule_allowed_leaders_added_total",
+                "LeaderScheduleV3 number of authorities that entered the set of allowed leaders on schedule updates",
                 registry,
             ).unwrap(),
             scope_processing_time: register_histogram_vec_with_registry!(

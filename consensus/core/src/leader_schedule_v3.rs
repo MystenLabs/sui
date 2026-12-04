@@ -117,8 +117,57 @@ impl LeaderScheduleV3 {
             scores_entries: VecDeque::with_capacity(window_size),
             current_schedule: NextCommitLeaderSchedule::default(),
         };
+        schedule.warn_if_leaders_can_all_be_faulty();
         schedule.current_schedule = schedule.compute_next_commit_leader_schedule();
+        schedule.report_schedule_metrics();
         schedule
+    }
+
+    fn report_schedule_metrics(&self) {
+        let metrics = &self.context.metrics.node_metrics;
+        metrics
+            .leader_schedule_num_allowed_leaders
+            .set(self.current_schedule.num_leaders() as i64);
+        metrics
+            .leader_schedule_num_leader_groups
+            .set(self.current_schedule.leader_groups.len() as i64);
+    }
+
+    /// The allowed leaders only change when a commit is added, and a round is committed only
+    /// when one of its leaders is. So if every allowed leader is faulty, no round commits and
+    /// they are never replaced. The allowed leaders must therefore hold more stake than can
+    /// be faulty. This also holds with the rotation of leader groups: a faulty group holds
+    /// back only its own rounds, but some group must have a leader which can be committed.
+    ///
+    /// PROTOTYPE: this only warns, so that smaller sets of leaders can be measured.
+    fn warn_if_leaders_can_all_be_faulty(&self) {
+        let Some(multi_leader) = self.context.protocol_config.multi_leader() else {
+            return;
+        };
+        let committee = &self.context.committee;
+        let min_leader_stake = committee.total_stake() - self.max_excluded_stake();
+        // Operators compare this line across nodes: a node without it, or with other
+        // values, builds different commits from the same blocks.
+        let rotation = match &multi_leader.rotation {
+            Some(rotation) => format!(
+                "they lead in groups of at least {}% of stake, {} round(s) per group",
+                rotation.group_stake_share_pct, rotation.rounds_per_group
+            ),
+            None => "all of them lead every round".to_string(),
+        };
+        tracing::info!(
+            "Multi-leader commits with the v2 commit rule are on for epoch {}: leaders hold at \
+             least {}% of stake, {rotation}",
+            committee.epoch(),
+            multi_leader.leader_stake_share_pct,
+        );
+        if min_leader_stake < committee.validity_threshold() {
+            tracing::warn!(
+                "Multi-leader schedule guarantees only {min_leader_stake} of leader stake, below \
+                 the validity threshold {}. Consensus stalls for good if all leaders are faulty.",
+                committee.validity_threshold(),
+            );
+        }
     }
 
     /// Index of the next commit to be added — one past the last commit in
@@ -171,11 +220,94 @@ impl LeaderScheduleV3 {
 
     pub(crate) fn compute_next_commit_leader_schedule(&self) -> NextCommitLeaderSchedule {
         let allowed_leaders = self.select_allowed_leaders_with_fixed_config();
+        let (leader_groups, rounds_per_group) = self.split_into_leader_groups(&allowed_leaders);
         NextCommitLeaderSchedule {
             next_commit_index: self.next_commit_index(),
             min_next_leader_round: self.min_next_leader_round(),
             allowed_leaders,
+            leader_groups,
+            rounds_per_group,
         }
+    }
+
+    /// Splits the allowed leaders into the groups which lead in turns, when the rotation of
+    /// leader groups is configured. Returns no group otherwise.
+    ///
+    /// The allowed leaders are put in an order which is fixed for the epoch, then cut into
+    /// consecutive groups which each hold at least the configured share of stake. So every
+    /// allowed leader is in a group, and leads within one full turn of the groups. When the
+    /// last group is short of stake, it is completed with leaders from the start of the
+    /// order, which then lead in two groups.
+    ///
+    /// The order does not depend on the scores or on the last commit. A proposer learns a
+    /// new schedule about two rounds after the first round it applies to, and until then it
+    /// waits for the leaders of the old schedule. With a fixed order the groups of the two
+    /// schedules only differ where the set of allowed leaders changed.
+    fn split_into_leader_groups(
+        &self,
+        allowed_leaders: &[AuthorityIndex],
+    ) -> (Vec<Vec<AuthorityIndex>>, u32) {
+        let Some(rotation) = self
+            .context
+            .protocol_config
+            .multi_leader()
+            .and_then(|config| config.rotation.as_ref())
+        else {
+            return (vec![], 0);
+        };
+        let committee = &self.context.committee;
+        let group_stake = (rotation.group_stake_share_pct * committee.total_stake()).div_ceil(100);
+
+        let mut ordered: Vec<AuthorityIndex> =
+            committee.authorities().map(|(index, _)| index).collect();
+        ordered.shuffle(&mut StdRng::from_seed(self.epoch_seed()));
+        ordered.retain(|leader| allowed_leaders.contains(leader));
+
+        let mut groups = vec![];
+        let mut group = vec![];
+        let mut stake = 0;
+        for leader in &ordered {
+            group.push(*leader);
+            stake += committee.stake(*leader);
+            if stake >= group_stake {
+                groups.push(std::mem::take(&mut group));
+                stake = 0;
+            }
+        }
+        if !group.is_empty() {
+            for leader in &ordered {
+                if stake >= group_stake {
+                    break;
+                }
+                if !group.contains(leader) {
+                    group.push(*leader);
+                    stake += committee.stake(*leader);
+                }
+            }
+            groups.push(group);
+        }
+        (groups, rotation.rounds_per_group)
+    }
+
+    /// Seed for the shuffle which orders authorities of equal score. It is the digest of the
+    /// last commit, so every node which computes the schedule after the same commit gets
+    /// the same result.
+    fn schedule_seed(&self) -> [u8; 32] {
+        self.pending_commits
+            .back()
+            .map(|c| c.commit_ref.digest.into_inner())
+            // No pending commits yet — use the per-epoch seed so the
+            // initialization shuffle differs across epochs instead of
+            // always defaulting to all-zeros.
+            .unwrap_or_else(|| self.epoch_seed())
+    }
+
+    /// Seed which is the same on every node for the whole epoch.
+    fn epoch_seed(&self) -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&self.context.epoch_start_timestamp_ms.to_le_bytes());
+        seed[8..16].copy_from_slice(&self.context.committee.epoch().to_le_bytes());
+        seed
     }
 
     /// Returns the set of authorities allowed to be leaders, based on current
@@ -201,29 +333,14 @@ impl LeaderScheduleV3 {
             .collect();
 
         // Shuffle deterministically.
-        let seed_bytes = self
-            .pending_commits
-            .back()
-            .map(|c| c.commit_ref.digest.into_inner())
-            .unwrap_or_else(|| {
-                // No pending commits yet — derive a per-epoch seed so the
-                // initialization shuffle differs across epochs instead of
-                // always defaulting to all-zeros.
-                let mut seed = [0u8; 32];
-                seed[..8].copy_from_slice(&self.context.epoch_start_timestamp_ms.to_le_bytes());
-                seed[8..16].copy_from_slice(&self.context.committee.epoch().to_le_bytes());
-                seed
-            });
-        let mut rng = StdRng::from_seed(seed_bytes);
+        let mut rng = StdRng::from_seed(self.schedule_seed());
         by_score.shuffle(&mut rng);
 
         // Use stable sort to produce deterministic order of authorities with the same score.
         by_score.sort_by_key(|a| std::cmp::Reverse(a.1));
 
         let mut accumulated_bad_stake = 0u64;
-        let cutoff = (self.context.protocol_config.bad_nodes_stake_threshold()
-            * self.context.committee.total_stake())
-            / 100;
+        let cutoff = self.max_excluded_stake();
         while let Some((idx, _)) = by_score.last() {
             let stake = self.context.committee.stake(*idx);
             if accumulated_bad_stake + stake > cutoff {
@@ -234,6 +351,19 @@ impl LeaderScheduleV3 {
         }
 
         by_score.into_iter().map(|(idx, _)| idx).collect()
+    }
+
+    /// Maximum stake the lowest scoring authorities can hold together while being excluded
+    /// from the leaders.
+    fn max_excluded_stake(&self) -> u64 {
+        let excluded_stake_pct = match self.context.protocol_config.multi_leader() {
+            // Multi-leader on v2 is configured by the stake the leaders must hold, because
+            // its set of leaders is meant to be much smaller than `bad_nodes_stake_threshold`
+            // allows. That threshold also drives ancestor selection, so it is left alone.
+            Some(config) => 100 - config.leader_stake_share_pct,
+            None => self.context.protocol_config.bad_nodes_stake_threshold(),
+        };
+        (excluded_stake_pct * self.context.committee.total_stake()) / 100
     }
 
     /// On each `add_commit(C)`, if there are already 3 commits buffered in pending_commits,
@@ -438,7 +568,18 @@ impl LeaderScheduleV3 {
             .is_multiple_of(interval);
         if on_boundary {
             // Boundary: full recompute, including allowed_leaders.
-            self.current_schedule = self.compute_next_commit_leader_schedule();
+            let next_schedule = self.compute_next_commit_leader_schedule();
+            let metrics = &self.context.metrics.node_metrics;
+            let num_added = next_schedule
+                .allowed_leaders
+                .iter()
+                .filter(|leader| !self.current_schedule.allowed_leaders.contains(leader))
+                .count();
+            metrics
+                .leader_schedule_allowed_leaders_added_total
+                .inc_by(num_added as u64);
+            self.current_schedule = next_schedule;
+            self.report_schedule_metrics();
         } else {
             // Off-boundary: only the per-commit fields move; skip the
             // expensive allowed-leaders selection.
@@ -586,12 +727,41 @@ pub(crate) struct NextCommitLeaderSchedule {
     pub(crate) min_next_leader_round: Round,
     // Authorities allowed to be leaders.
     pub(crate) allowed_leaders: Vec<AuthorityIndex>,
+    // Groups of the allowed leaders which lead in turns by round number. Empty when every
+    // allowed leader leads every round.
+    pub(crate) leader_groups: Vec<Vec<AuthorityIndex>>,
+    // Number of consecutive rounds which one group leads. Not used without groups.
+    pub(crate) rounds_per_group: u32,
 }
 
 impl NextCommitLeaderSchedule {
     // Number of authorities allowed to be leaders in the next commit.
     pub(crate) fn num_leaders(&self) -> usize {
         self.allowed_leaders.len()
+    }
+
+    /// Leaders of a round.
+    ///
+    /// With groups, the group of a round comes from the round number alone. So the leaders
+    /// change from round to round without a commit, and a group which is entirely faulty
+    /// cannot keep the leadership.
+    pub(crate) fn leaders_at(&self, round: Round) -> &[AuthorityIndex] {
+        if self.leader_groups.is_empty() {
+            return &self.allowed_leaders;
+        }
+        let turn = (round / self.rounds_per_group.max(1)) as usize;
+        &self.leader_groups[turn % self.leader_groups.len()]
+    }
+
+    /// Whether the two schedules give every round the same leaders.
+    ///
+    /// With groups the order of the allowed leaders does not matter: it follows the scores,
+    /// which change at every update, while the groups only follow the set.
+    pub(crate) fn has_same_leaders(&self, other: &NextCommitLeaderSchedule) -> bool {
+        if self.leader_groups.is_empty() && other.leader_groups.is_empty() {
+            return self.allowed_leaders == other.allowed_leaders;
+        }
+        self.leader_groups == other.leader_groups && self.rounds_per_group == other.rounds_per_group
     }
 }
 
@@ -1640,5 +1810,236 @@ mod tests {
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
         assert_eq!(schedule.total_scores_per_authority()[0], s0 * s1);
+    }
+
+    /// Context for multi-leader on v2 where the allowed leaders hold at least
+    /// `leader_stake_share_pct` of stake and lead in groups.
+    fn rotation_context(
+        stakes: Vec<u64>,
+        leader_stake_share_pct: u64,
+        group_stake_share_pct: u64,
+        rounds_per_group: u32,
+    ) -> Arc<Context> {
+        use consensus_config::{LeaderRotationConfig, MultiLeaderConfig};
+
+        let (mut ctx, _) = Context::new_for_test(stakes.len());
+        let (committee, _) = local_committee_and_keys(0, stakes);
+        ctx = ctx.with_committee(committee);
+        ctx.protocol_config.set_multi_leader_for_testing(Some(
+            MultiLeaderConfig::new(leader_stake_share_pct).with_rotation(
+                LeaderRotationConfig::new(group_stake_share_pct, rounds_per_group),
+            ),
+        ));
+        Arc::new(ctx)
+    }
+
+    #[tokio::test]
+    async fn test_no_leader_groups_without_rotation() {
+        use consensus_config::MultiLeaderConfig;
+
+        let (mut ctx, _) = Context::new_for_test(7);
+        ctx.protocol_config
+            .set_multi_leader_for_testing(Some(MultiLeaderConfig::new(40)));
+        let schedule = LeaderScheduleV3::new(Arc::new(ctx), vec![0; 7]);
+
+        let next = schedule.next_commit_leader_schedule();
+        assert!(next.leader_groups.is_empty());
+        assert_eq!(next.num_leaders(), 3);
+        for round in 1..20 {
+            assert_eq!(next.leaders_at(round), next.allowed_leaders.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_groups_cover_allowed_leaders_and_hold_stake() {
+        struct Case {
+            stakes: Vec<u64>,
+            leader_stake_share_pct: u64,
+            group_stake_share_pct: u64,
+            rounds_per_group: u32,
+            expected_num_groups: usize,
+        }
+        let cases = [
+            // 7 allowed leaders, groups of 3 (3/10 = 30%), the last one completed from the
+            // start of the list.
+            Case {
+                stakes: vec![1; 10],
+                leader_stake_share_pct: 70,
+                group_stake_share_pct: 30,
+                rounds_per_group: 1,
+                expected_num_groups: 3,
+            },
+            // All 4 allowed, one leader per round.
+            Case {
+                stakes: vec![1; 4],
+                leader_stake_share_pct: 100,
+                group_stake_share_pct: 25,
+                rounds_per_group: 1,
+                expected_num_groups: 4,
+            },
+            // A group as large as the allowed set is a single group.
+            Case {
+                stakes: vec![1; 7],
+                leader_stake_share_pct: 70,
+                group_stake_share_pct: 70,
+                rounds_per_group: 2,
+                expected_num_groups: 1,
+            },
+            // 20 allowed leaders, groups of 5.
+            Case {
+                stakes: vec![1; 20],
+                leader_stake_share_pct: 100,
+                group_stake_share_pct: 25,
+                rounds_per_group: 3,
+                expected_num_groups: 4,
+            },
+        ];
+
+        for (i, case) in cases.into_iter().enumerate() {
+            let num_authorities = case.stakes.len();
+            let context = rotation_context(
+                case.stakes,
+                case.leader_stake_share_pct,
+                case.group_stake_share_pct,
+                case.rounds_per_group,
+            );
+            let committee = &context.committee;
+            let schedule = LeaderScheduleV3::new(context.clone(), vec![0; num_authorities]);
+            let next = schedule.next_commit_leader_schedule();
+            assert_eq!(
+                next.leader_groups.len(),
+                case.expected_num_groups,
+                "case {i}"
+            );
+            assert_eq!(next.rounds_per_group, case.rounds_per_group, "case {i}");
+
+            // Every group holds the configured share of stake, and has no leader twice.
+            let group_stake = (case.group_stake_share_pct * committee.total_stake()).div_ceil(100);
+            let mut num_groups_per_leader: BTreeMap<AuthorityIndex, usize> = BTreeMap::new();
+            for group in &next.leader_groups {
+                let stake: u64 = group.iter().map(|leader| committee.stake(*leader)).sum();
+                assert!(stake >= group_stake, "case {i}: {group:?} holds {stake}");
+                for leader in group {
+                    *num_groups_per_leader.entry(*leader).or_default() += 1;
+                }
+                let distinct: BTreeSet<_> = group.iter().collect();
+                assert_eq!(distinct.len(), group.len(), "case {i}: {group:?}");
+            }
+            // Every allowed leader is in a group, nobody else is, and nobody is in more than
+            // two groups.
+            let allowed: BTreeSet<_> = next.allowed_leaders.iter().copied().collect();
+            let grouped: BTreeSet<_> = num_groups_per_leader.keys().copied().collect();
+            assert_eq!(grouped, allowed, "case {i}");
+            assert!(num_groups_per_leader.values().all(|n| *n <= 2), "case {i}");
+
+            // The group of a round follows the round number, and every allowed leader leads
+            // within one full turn of the groups, from any round.
+            let turn = case.rounds_per_group * next.leader_groups.len() as u32;
+            for start in 1..=(2 * turn) {
+                let mut leading = BTreeSet::new();
+                for round in start..(start + turn) {
+                    let group = (round / case.rounds_per_group) as usize % next.leader_groups.len();
+                    assert_eq!(next.leaders_at(round), next.leader_groups[group].as_slice());
+                    leading.extend(next.leaders_at(round).iter().copied());
+                }
+                assert_eq!(leading, allowed, "case {i}, rounds from {start}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_groups_follow_stake() {
+        // Authority 0 holds 40% of stake, so it is a group of 30% alone. The other six hold
+        // 10% each and need three per group.
+        let context = rotation_context(vec![4, 1, 1, 1, 1, 1, 1], 100, 30, 1);
+        let schedule = LeaderScheduleV3::new(context, vec![0; 7]);
+        let next = schedule.next_commit_leader_schedule();
+
+        let big = AuthorityIndex::new_for_test(0);
+        for group in &next.leader_groups {
+            if group.contains(&big) {
+                // The group closes as soon as it holds 30%. Authority 0 can follow up to two
+                // of the small ones.
+                assert!(group.len() <= 3, "{group:?}");
+                assert_eq!(group.last(), Some(&big), "{group:?}");
+            } else {
+                assert_eq!(group.len(), 3, "{group:?}");
+            }
+        }
+        assert!(next.leader_groups.iter().any(|group| group.contains(&big)));
+    }
+
+    #[tokio::test]
+    async fn test_leader_groups_depend_on_the_allowed_set_only() {
+        use itertools::Itertools as _;
+
+        let groups_with_scores = |scores: Vec<u64>| {
+            let context = rotation_context(vec![1; 10], 70, 30, 1);
+            LeaderScheduleV3::new(context, scores).next_commit_leader_schedule()
+        };
+        let as_sets = |schedule: &NextCommitLeaderSchedule| -> Vec<BTreeSet<AuthorityIndex>> {
+            schedule
+                .leader_groups
+                .iter()
+                .map(|group| group.iter().copied().collect())
+                .collect()
+        };
+
+        // Authorities 0 to 6 are allowed in both schedules, with scores in another order.
+        let first = groups_with_scores(vec![10, 10, 10, 10, 10, 10, 10, 0, 0, 0]);
+        let reordered = groups_with_scores(vec![10, 20, 30, 40, 50, 60, 70, 0, 0, 0]);
+        assert_ne!(first.allowed_leaders, reordered.allowed_leaders);
+        assert_eq!(
+            first.allowed_leaders.iter().collect::<BTreeSet<_>>(),
+            reordered.allowed_leaders.iter().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(first.leader_groups, reordered.leader_groups);
+        assert!(first.has_same_leaders(&reordered));
+
+        // Authority 7 takes the place of authority 6. The groups are cut from the same
+        // order, so apart from the last one, which is completed from the start of the
+        // order, a group loses at most one leader and gains at most one.
+        let replaced = groups_with_scores(vec![10, 10, 10, 10, 10, 10, 0, 10, 0, 0]);
+        assert!(!first.has_same_leaders(&replaced));
+        let (before, after) = (as_sets(&first), as_sets(&replaced));
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip_eq(after.iter()).take(before.len() - 1) {
+            assert!(
+                old.symmetric_difference(new).count() <= 2,
+                "{old:?} became {new:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leader_groups_are_recovered_by_replay() {
+        let (mut ctx, _) = Context::new_for_test(4);
+        ctx.protocol_config
+            .set_leader_schedule_window_size_for_testing(5);
+        ctx.protocol_config
+            .set_leader_schedule_update_interval_for_testing(12);
+        ctx.protocol_config.set_multi_leader_for_testing(Some(
+            consensus_config::MultiLeaderConfig::new(100)
+                .with_rotation(consensus_config::LeaderRotationConfig::new(50, 2)),
+        ));
+        let context = Arc::new(ctx);
+        let commits = make_uniform_chain_commits(23);
+
+        let mut live = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
+        for commit in &commits {
+            live.add_commit(commit.clone());
+        }
+        let replay_start = LeaderScheduleV3::replay_start(&context, 23);
+        let mut replayed = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
+        for commit in commits.iter().skip((replay_start - 1) as usize).cloned() {
+            replayed.add_commit(commit);
+        }
+
+        let live_next = live.next_commit_leader_schedule();
+        let replay_next = replayed.next_commit_leader_schedule();
+        assert_eq!(live_next.leader_groups.len(), 2);
+        assert!(live_next.has_same_leaders(&replay_next));
+        // A second computation from the same state gives the same groups.
+        assert!(live_next.has_same_leaders(&live.compute_next_commit_leader_schedule()));
     }
 }

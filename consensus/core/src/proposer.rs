@@ -139,9 +139,9 @@ impl ValidatorProposer {
             .with_label_values(&["ValidatorProposer::smart_ancestors_to_propose"])
             .start_timer();
 
-        // Only v3 keeps a leader ancestor which has the EXCLUDE state. This limit keeps v2
-        // ancestor selection the same as before v3.
-        let leader_slots: &[Slot] = if self.context.protocol_config.enable_v3() {
+        // Only multi-leader commits keep a leader ancestor which has the EXCLUDE state. This
+        // limit keeps single leader v2 ancestor selection the same as before v3.
+        let leader_slots: &[Slot] = if self.context.protocol_config.multi_leader_commits() {
             leader_slots
         } else {
             &[]
@@ -469,13 +469,25 @@ impl Proposer for ValidatorProposer {
         // - Leader slots are empty when the quorum round is no greater than last committed leader round,
         //   because of async process or recovery.
         // - Record accepted time for each block, to decide the last leader and the amount of time waiting for it.
-        if !self.context.protocol_config.enable_v3() {
+        //
+        // PROTOTYPE: with several leaders per round, the wait is recorded under one fixed
+        // label instead of the leader's hostname. It is the time from the quorum of the
+        // previous round to this proposal, which is what the single leader metric measures.
+        let leader_wait_label = if !self.context.protocol_config.multi_leader_commits() {
             let leader_slot = leader_slots.first().unwrap();
-            let leader_authority = &self
-                .context
-                .committee
-                .authority(leader_slot.authority)
-                .hostname;
+            Some(
+                self.context
+                    .committee
+                    .authority(leader_slot.authority)
+                    .hostname
+                    .as_str(),
+            )
+        } else if !self.context.protocol_config.enable_v3() && !leader_slots.is_empty() {
+            Some("all-leaders")
+        } else {
+            None
+        };
+        if let Some(leader_authority) = leader_wait_label {
             self.context
                 .metrics
                 .node_metrics
@@ -823,7 +835,7 @@ impl ProposalLeaderWaiter {
                     return vec![];
                 }
                 schedule
-                    .allowed_leaders
+                    .leaders_at(round)
                     .iter()
                     .map(|leader| Slot::new(round, *leader))
                     .collect()
@@ -897,6 +909,7 @@ mod tests {
                 AuthorityIndex::new_for_test(0),
                 AuthorityIndex::new_for_test(2),
             ],
+            ..Default::default()
         });
 
         assert!(waiter.leader_slots_to_wait_for(3).is_empty());
@@ -915,6 +928,7 @@ mod tests {
                 AuthorityIndex::new_for_test(1),
                 AuthorityIndex::new_for_test(3),
             ],
+            ..Default::default()
         });
 
         assert_eq!(
@@ -924,6 +938,41 @@ mod tests {
                 Slot::new(4, AuthorityIndex::new_for_test(3)),
             ]
         );
+    }
+
+    #[test]
+    fn proposal_leader_waiter_v3_waits_for_the_group_of_the_round() {
+        let authority = AuthorityIndex::new_for_test;
+        let waiter = ProposalLeaderWaiter::V3(NextCommitLeaderSchedule {
+            next_commit_index: 1,
+            min_next_leader_round: 4,
+            allowed_leaders: vec![authority(0), authority(1), authority(2), authority(3)],
+            leader_groups: vec![
+                vec![authority(0), authority(1)],
+                vec![authority(2)],
+                vec![authority(3), authority(0)],
+            ],
+            rounds_per_group: 2,
+        });
+
+        // The group of a round is (round / 2) % 3: rounds 4 and 5 have group 2, rounds 6
+        // and 7 have group 0, rounds 8 and 9 have group 1.
+        assert!(waiter.leader_slots_to_wait_for(3).is_empty());
+        for (round, leaders) in [
+            (4, vec![3, 0]),
+            (5, vec![3, 0]),
+            (6, vec![0, 1]),
+            (7, vec![0, 1]),
+            (8, vec![2]),
+            (9, vec![2]),
+            (10, vec![3, 0]),
+        ] {
+            let expected: Vec<Slot> = leaders
+                .into_iter()
+                .map(|leader| Slot::new(round, authority(leader)))
+                .collect();
+            assert_eq!(waiter.leader_slots_to_wait_for(round), expected);
+        }
     }
 
     fn test_votes(round: Round, author: u32) -> BlockTransactionVotes {

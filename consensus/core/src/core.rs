@@ -105,7 +105,7 @@ impl Core {
         let last_decided_leader = dag_state.read().last_commit_leader();
         let number_of_leaders = context.protocol_config.num_leaders_per_round().unwrap_or(1);
 
-        let leader_schedule_v3 = if context.protocol_config.enable_v3() {
+        let leader_schedule_v3 = if context.protocol_config.multi_leader_commits() {
             Some(LeaderScheduleV3::from_store(
                 context.clone(),
                 dag_state.clone(),
@@ -114,7 +114,7 @@ impl Core {
             None
         };
 
-        let flex_committer = if context.protocol_config.enable_v3() {
+        let flex_committer = if context.protocol_config.multi_leader_commits() {
             Some(FlexCommitter::new(context.clone(), dag_state.clone()))
         } else {
             None
@@ -222,7 +222,7 @@ impl Core {
         let last_decided_leader = dag_state.read().last_commit_leader();
         let number_of_leaders = context.protocol_config.num_leaders_per_round().unwrap_or(1);
 
-        let leader_schedule_v3 = if context.protocol_config.enable_v3() {
+        let leader_schedule_v3 = if context.protocol_config.multi_leader_commits() {
             Some(LeaderScheduleV3::from_store(
                 context.clone(),
                 dag_state.clone(),
@@ -231,7 +231,7 @@ impl Core {
             None
         };
 
-        let flex_committer = if context.protocol_config.enable_v3() {
+        let flex_committer = if context.protocol_config.multi_leader_commits() {
             Some(FlexCommitter::new(context.clone(), dag_state.clone()))
         } else {
             None
@@ -449,7 +449,7 @@ impl Core {
         // commits when helping peers sync commits.
         let (_, missing_block_refs) = self.accept_blocks(votes);
 
-        if self.context.protocol_config.enable_v3() {
+        if self.context.protocol_config.multi_leader_commits() {
             self.process_certified_commits(commits)?;
             self.try_commit_v3()?;
         } else {
@@ -873,10 +873,10 @@ impl Core {
         Ok(subdags)
     }
 
-    /// Runs the local commit decision rule on the path selected by `enable_v3`,
+    /// Runs the local commit decision rule on the path selected by `multi_leader_commits`,
     /// without processing any certified commits.
     fn try_commit_local(&mut self) -> ConsensusResult<Vec<CommittedSubDag>> {
-        if self.context.protocol_config.enable_v3() {
+        if self.context.protocol_config.multi_leader_commits() {
             self.try_commit_v3()
         } else {
             self.try_commit(vec![])
@@ -1377,6 +1377,10 @@ impl CoreTestFixture {
         self.core.add_blocks(blocks)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/core_multi_leader_tests.rs"]
+mod multi_leader_tests;
 
 #[cfg(test)]
 mod test {
@@ -2875,6 +2879,7 @@ mod test {
                     next_commit_index: 1,
                     min_next_leader_round: round,
                     allowed_leaders: vec![leader],
+                    ..Default::default()
                 });
         };
 

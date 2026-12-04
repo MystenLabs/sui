@@ -3,12 +3,19 @@
 
 use std::env;
 
+use std::sync::Arc;
+
+use consensus_config::{AuthorityIndex, LeaderRotationConfig, MultiLeaderConfig};
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 
 use crate::{
-    block::Slot,
+    CommittedSubDag,
+    block::{BlockAPI, Slot},
     commit::DEFAULT_WAVE_LENGTH,
-    commit_test_fixture::{CommitTestFixture, RandomDag, assert_commit_sequences_match},
+    commit_test_fixture::{
+        CommitTestFixture, RandomDag, RandomDagConfig, assert_commit_sequences_match,
+    },
+    context::Context,
     test_dag::{RandomDagEquivocationConfig, create_random_dag},
 };
 
@@ -222,6 +229,280 @@ async fn test_randomized_dag_with_equivocations() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Multi-leader commits on the v2 fault model, with DAGs where each block links to a
+/// minimal quorum of parents, so many leader slots can only be decided by an anchor.
+///
+/// Nodes receive the same DAG in different orders. They must build the same commits,
+/// with the same leaders, while the leader schedule changes every few commits.
+///
+/// These DAGs are hostile to several leaders per round. Half of the rounds link every block
+/// to one authority of the previous round, the leader of the single leader schedule, and
+/// nobody else gets a quorum of certificates. A real proposer waits for every leader. So
+/// the test is about agreement. Progress is only required from the smaller committees, and
+/// with 10 authorities the commits can stop after a few rounds.
+#[tokio::test]
+async fn test_randomized_dag_multi_leader_decision_sequence() {
+    let seed = random_test_seed();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let num_rounds = 300;
+
+    // (authorities, leaders, equivocations, nodes, progress required)
+    for (num_authorities, multi_leader, equivocations_per_authority, num_runs, progress_required) in [
+        (4, all_lead(50), 0, 20, true),
+        (7, all_lead(40), 0, 10, true),
+        (7, all_lead(100), 1, 10, true),
+        (10, all_lead(40), 1, 6, false),
+        // The allowed leaders lead in groups: 3 of 7 for one round, then 3 of 7 for two
+        // rounds drawn from 5 allowed leaders, then 3 of 10 drawn from 7.
+        (7, groups_lead(100, 40, 1), 0, 8, true),
+        (7, groups_lead(70, 40, 2), 1, 6, false),
+        (10, groups_lead(70, 30, 1), 1, 4, false),
+    ] {
+        let leader_stake_share_pct = multi_leader.leader_stake_share_pct;
+        let description = format!("{multi_leader:?}");
+        let context = CommitTestFixture::multi_leader_context_with_options(
+            num_authorities,
+            0,
+            Some(6),
+            multi_leader,
+            4,
+        );
+        let dag_builder = create_random_dag(
+            rng.r#gen(),
+            50,
+            num_rounds,
+            context.clone(),
+            RandomDagEquivocationConfig {
+                equivocation_rate: 50,
+                max_equivocators: usize::MAX,
+                equivocations_per_authority,
+            },
+        );
+        let dag = RandomDag::from_blocks(
+            context.clone(),
+            dag_builder.blocks.values().cloned().collect(),
+        );
+
+        tracing::info!(
+            "Running multi-leader test with {num_authorities} authorities, {description}, \
+             seed {seed}..."
+        );
+        let commits = run_multi_leader_nodes(&context, &dag, &mut rng, num_runs).await;
+        let stats = MultiLeaderStats::new(&context, &commits);
+        tracing::info!("{num_authorities} authorities, {description}: {stats:?}");
+
+        // With equal stakes, the lowest scoring authorities are excluded from the leaders
+        // while they hold no more than the rest of the stake.
+        let num_allowed_leaders =
+            num_authorities - num_authorities * (100 - leader_stake_share_pct as usize) / 100;
+        assert!(
+            stats.max_leaders_per_commit <= num_allowed_leaders,
+            "seed {seed}, {description}: {stats:?}"
+        );
+        if progress_required {
+            assert!(
+                stats.num_commits >= 20,
+                "seed {seed}, {description}: {stats:?}"
+            );
+            assert!(
+                stats.max_leaders_per_commit >= 2,
+                "seed {seed}, {description}: {stats:?}"
+            );
+            assert!(
+                stats.indirect_commits > 0,
+                "seed {seed}, {description}: {stats:?}"
+            );
+            assert!(
+                stats.indirect_skips > 0,
+                "seed {seed}, {description}: {stats:?}"
+            );
+        }
+    }
+}
+
+/// Every allowed leader leads every round.
+fn all_lead(leader_stake_share_pct: u64) -> MultiLeaderConfig {
+    MultiLeaderConfig::new(leader_stake_share_pct)
+}
+
+/// The allowed leaders lead in groups which hold `group_stake_share_pct` of stake.
+fn groups_lead(
+    leader_stake_share_pct: u64,
+    group_stake_share_pct: u64,
+    rounds_per_group: u32,
+) -> MultiLeaderConfig {
+    MultiLeaderConfig::new(leader_stake_share_pct).with_rotation(LeaderRotationConfig::new(
+        group_stake_share_pct,
+        rounds_per_group,
+    ))
+}
+
+/// Multi-leader commits on the v2 fault model, with transactions, reject votes and
+/// equivocating authorities.
+///
+/// Nodes receive the same DAG in different orders. They must build the same commits and
+/// reject the same transactions, which checks that the v2 CommitFinalizer still gives one
+/// answer when a commit is built from several leaders.
+#[tokio::test]
+async fn test_randomized_dag_multi_leader_with_reject_votes() {
+    let seed = random_test_seed();
+    let mut rng = StdRng::seed_from_u64(seed);
+
+    // (authorities, rounds, leaders, equivocators, runs)
+    let cases: Vec<(usize, u32, MultiLeaderConfig, Vec<(u32, u16)>, u32)> = vec![
+        (4, 1000, all_lead(50), vec![], 12),
+        (4, 1000, all_lead(100), vec![(0, 1)], 12),
+        (7, 700, all_lead(40), vec![(0, 2), (1, 1)], 8),
+        (10, 400, all_lead(40), vec![(0, 3), (1, 2), (2, 1)], 6),
+        // The allowed leaders lead in groups.
+        (4, 600, groups_lead(100, 50, 1), vec![(0, 1)], 8),
+        (7, 400, groups_lead(100, 40, 2), vec![(0, 2), (1, 1)], 6),
+        (
+            10,
+            300,
+            groups_lead(70, 30, 1),
+            vec![(0, 3), (1, 2), (2, 1)],
+            4,
+        ),
+    ];
+    for (num_authorities, num_rounds, multi_leader, equivocators, num_runs) in cases {
+        let description = format!("{multi_leader:?}");
+        let context = CommitTestFixture::multi_leader_context_with_options(
+            num_authorities,
+            0,
+            Some(6),
+            multi_leader,
+            4,
+        );
+        let config = RandomDagConfig {
+            num_authorities,
+            num_rounds,
+            num_transactions: 5,
+            reject_percentage: 10,
+            equivocators: equivocators
+                .into_iter()
+                .map(|(authority, count)| (AuthorityIndex::new_for_test(authority), count))
+                .collect(),
+        };
+        let dag = RandomDag::new(context.clone(), &mut rng, config);
+
+        tracing::info!(
+            "Running multi-leader test with reject votes, {num_authorities} authorities, \
+             {description}, seed {seed}..."
+        );
+        let commits = run_multi_leader_nodes(&context, &dag, &mut rng, num_runs).await;
+        let stats = MultiLeaderStats::new(&context, &commits);
+        tracing::info!("{num_authorities} authorities, {description}: {stats:?}");
+
+        if num_authorities == 4 {
+            // Smaller committees commit often enough to require progress.
+            assert!(
+                stats.num_commits > 20,
+                "seed {seed}, {description}: {stats:?}"
+            );
+            assert!(
+                stats.rejected_transactions > 0,
+                "seed {seed}, {description}: {stats:?}"
+            );
+            assert!(
+                stats.max_leaders_per_commit > 1,
+                "seed {seed}, {description}: {stats:?}"
+            );
+        }
+    }
+}
+
+/// Runs `num_runs` nodes with multi-leader commits over the same DAG. Each node receives
+/// the blocks in a different order and tries to commit after every block. Returns the
+/// finalized commits which all nodes agree on.
+async fn run_multi_leader_nodes(
+    context: &Arc<Context>,
+    dag: &RandomDag,
+    rng: &mut StdRng,
+    num_runs: u32,
+) -> Vec<CommittedSubDag> {
+    assert!(context.protocol_config.multi_leader().is_some());
+    let mut commit_sequences = vec![];
+    for _ in 0..num_runs {
+        let mut fixture = CommitTestFixture::new(context.clone());
+        let mut finalized_commits = vec![];
+        let last_decided = Slot::new_for_test(0, 0);
+        for block in dag.random_iter(rng, MAX_STEP) {
+            fixture.try_accept_blocks(vec![block]);
+            let (finalized, _) = fixture.try_commit(last_decided).await;
+            finalized_commits.extend(finalized);
+        }
+        assert!(fixture.has_no_suspended_blocks());
+        commit_sequences.push(finalized_commits);
+    }
+    assert_commit_sequences_match(commit_sequences)
+}
+
+/// What a multi-leader test exercised, to check that it did not pass on an empty run.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct MultiLeaderStats {
+    num_commits: usize,
+    last_leader_round: u32,
+    max_leaders_per_commit: usize,
+    average_leaders_per_commit: f64,
+    rejected_transactions: usize,
+    // Leader slot decisions of all nodes together, from metrics.
+    direct_commits: u64,
+    direct_skips: u64,
+    indirect_commits: u64,
+    indirect_skips: u64,
+}
+
+impl MultiLeaderStats {
+    fn new(context: &Context, commits: &[CommittedSubDag]) -> Self {
+        // Blocks in the leader round of a commit are its committed leaders.
+        let leaders_per_commit: Vec<usize> = commits
+            .iter()
+            .map(|c| {
+                c.blocks
+                    .iter()
+                    .filter(|b| b.round() == c.leader.round)
+                    .count()
+            })
+            .collect();
+        let decisions = |commit_type: &str| -> u64 {
+            context
+                .committee
+                .authorities()
+                .map(|(_, authority)| {
+                    context
+                        .metrics
+                        .node_metrics
+                        .committed_leaders_total
+                        .with_label_values(&[authority.hostname.as_str(), commit_type])
+                        .get()
+                })
+                .sum()
+        };
+        Self {
+            num_commits: commits.len(),
+            last_leader_round: commits.last().map_or(0, |c| c.leader.round),
+            max_leaders_per_commit: leaders_per_commit.iter().copied().max().unwrap_or(0),
+            average_leaders_per_commit: leaders_per_commit.iter().sum::<usize>() as f64
+                / commits.len().max(1) as f64,
+            rejected_transactions: commits
+                .iter()
+                .map(|c| {
+                    c.rejected_transactions_by_block
+                        .values()
+                        .map(|transactions| transactions.len())
+                        .sum::<usize>()
+                })
+                .sum(),
+            direct_commits: decisions("direct-commit"),
+            direct_skips: decisions("direct-skip"),
+            indirect_commits: decisions("indirect-commit"),
+            indirect_skips: decisions("indirect-skip"),
         }
     }
 }
