@@ -1,6 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use fastcrypto::traits::KeyPair as _;
+use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use rand::rngs::OsRng;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,18 +15,24 @@ use sui_swarm_config::genesis_config::{
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::base_types::SuiAddress;
+use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::TransactionEvents;
 use sui_types::error::SuiErrorKind;
+use sui_types::execution_status::{ExecutionFailureStatus, ExecutionStatus};
 use sui_types::governance::{
     VALIDATOR_LOW_POWER_PHASE_1, VALIDATOR_MIN_POWER_PHASE_1, VALIDATOR_VERY_LOW_POWER_PHASE_1,
 };
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
+    get_validator_pq_public_key,
+};
 use sui_types::sui_system_state::{
-    SuiSystemStateTrait, get_validator_from_table,
+    SuiSystemState, SuiSystemStateTrait, get_validator_from_table,
     sui_system_state_summary::get_validator_by_pool_id,
 };
-use sui_types::transaction::{Command, TransactionDataAPI, TransactionExpiration};
+use sui_types::transaction::{CallArg, Command, TransactionDataAPI, TransactionExpiration};
 use test_cluster::{TestCluster, TestClusterBuilder};
 use tokio::time::sleep;
 
@@ -1275,4 +1283,489 @@ async fn test_epoch_close_deadline_unsticks_divergent_stuck_deferred_transaction
     // The abandoned transaction was never executed, so it can be resubmitted as-is in the
     // new epoch.
     test_cluster.execute_transaction(txs.pop().unwrap()).await;
+}
+
+fn pq_pubkey_and_proof_of_possession(
+    keypair: &MLDSA65KeyPair,
+    role: ValidatorPqPubkeyRole,
+    address: SuiAddress,
+) -> (Vec<u8>, Vec<u8>) {
+    let pubkey = ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes();
+    let proof_of_possession = generate_pq_proof_of_possession(keypair, role, address);
+    (pubkey, proof_of_possession.as_ref().to_vec())
+}
+
+async fn execute_update_pq_pubkey(
+    test_cluster: &TestCluster,
+    account_key_pair: &SuiKeyPair,
+    function: &'static str,
+    role: u8,
+    pubkey: &[u8],
+    proof_of_possession: &[u8],
+) -> TransactionEffects {
+    execute_sui_system_call(
+        test_cluster,
+        account_key_pair,
+        function,
+        vec![
+            CallArg::Pure(bcs::to_bytes(&role).unwrap()),
+            CallArg::Pure(bcs::to_bytes(pubkey).unwrap()),
+            CallArg::Pure(bcs::to_bytes(proof_of_possession).unwrap()),
+        ],
+    )
+    .await
+}
+
+async fn execute_sui_system_call(
+    test_cluster: &TestCluster,
+    account_key_pair: &SuiKeyPair,
+    function: &'static str,
+    args: Vec<CallArg>,
+) -> TransactionEffects {
+    let address = SuiAddress::from(&account_key_pair.public());
+    let gas = test_cluster
+        .wallet
+        .get_one_gas_object_owned_by_address(address)
+        .await
+        .unwrap()
+        .unwrap();
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let tx = TestTransactionBuilder::new(address, gas, rgp)
+        .move_call(
+            SUI_SYSTEM_PACKAGE_ID,
+            "sui_system",
+            function,
+            [vec![CallArg::SUI_SYSTEM_MUT], args].concat(),
+        )
+        .build_and_sign(account_key_pair);
+    let (effects, _) = test_cluster
+        .execute_transaction_return_raw_effects(tx)
+        .await
+        .unwrap();
+    effects
+}
+
+fn assert_abort(effects: &TransactionEffects, module: &str, code: u64) {
+    assert!(
+        matches!(
+            effects.status(),
+            ExecutionStatus::Failure(failure)
+                if matches!(
+                    &failure.error,
+                    ExecutionFailureStatus::MoveAbort(location, abort_code)
+                        if location.module.name().as_str() == module && *abort_code == code
+                )
+        ),
+        "expected abort code {code} in the {module} module, got {:?}",
+        effects.status()
+    );
+}
+
+fn read_pq_pubkey(
+    test_cluster: &TestCluster,
+    address: SuiAddress,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+) -> Option<Vec<u8>> {
+    test_cluster.fullnode_handle.sui_node.with(|node| {
+        let validators = match node
+            .state()
+            .get_sui_system_state_object_for_testing()
+            .unwrap()
+        {
+            SuiSystemState::V1(system_state) => system_state.validators,
+            SuiSystemState::V2(system_state) => system_state.validators,
+            #[cfg(msim)]
+            _ => panic!("unexpected system state version"),
+        };
+        let validator = validators
+            .active_validators
+            .iter()
+            .find(|validator| validator.metadata.sui_address == address)
+            .unwrap();
+        get_validator_pq_public_key(
+            node.state().get_object_store().as_ref(),
+            &validator.metadata,
+            role,
+            next_epoch,
+        )
+        .unwrap()
+        .map(|pubkey| pubkey.to_bytes())
+    })
+}
+
+fn enable_validator_pq_pubkeys(enabled: bool) -> sui_protocol_config::OverrideGuard {
+    ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(enabled);
+        config
+    })
+}
+
+fn validator_account_key_pairs(test_cluster: &TestCluster) -> Vec<SuiKeyPair> {
+    test_cluster
+        .swarm
+        .active_validators()
+        .map(|validator| {
+            validator
+                .get_node_handle()
+                .unwrap()
+                .with(|node| node.get_config().account_key_pair.keypair().copy())
+        })
+        .collect()
+}
+
+fn validator_account_key_pair(test_cluster: &TestCluster) -> SuiKeyPair {
+    validator_account_key_pairs(test_cluster).swap_remove(0)
+}
+
+const NEXT_EPOCH_PQ_PUBKEY_FUNCTION: &str = "update_validator_next_epoch_pq_pubkey";
+const CANDIDATE_PQ_PUBKEY_FUNCTION: &str = "update_candidate_validator_pq_pubkey";
+
+// Abort codes of `sui_system::validator`.
+const E_PQ_PUBKEY_NOT_SUPPORTED: u64 = 22;
+const E_INVALID_PQ_PUBKEY: u64 = 23;
+const E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION: u64 = 24;
+const E_INVALID_PQ_PUBKEY_ROLE: u64 = 25;
+// Abort code of `sui_system::validator_set`.
+const E_DUPLICATE_PQ_PUBKEY: u64 = 16;
+
+#[sim_test]
+async fn test_validator_pq_pubkey_rotation() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let account_key_pair = validator_account_key_pair(&test_cluster);
+    let address = SuiAddress::from(&account_key_pair.public());
+    let network = ValidatorPqPubkeyRole::Network;
+
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, false), None);
+
+    let first = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (first_pubkey, first_pop) = pq_pubkey_and_proof_of_possession(&first, network, address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &first_pubkey,
+        &first_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, true),
+        Some(first_pubkey.clone())
+    );
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, false), None);
+
+    test_cluster.trigger_reconfiguration().await;
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(first_pubkey.clone())
+    );
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+
+    let second = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (second_pubkey, second_pop) = pq_pubkey_and_proof_of_possession(&second, network, address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &second_pubkey,
+        &second_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(first_pubkey)
+    );
+    test_cluster.trigger_reconfiguration().await;
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(second_pubkey)
+    );
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, ValidatorPqPubkeyRole::Worker, false),
+        None
+    );
+}
+
+#[sim_test]
+async fn test_validator_pq_pubkey_is_unique() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let account_key_pairs = validator_account_key_pairs(&test_cluster);
+    let (first_validator, second_validator) = (&account_key_pairs[0], &account_key_pairs[1]);
+    let first_address = SuiAddress::from(&first_validator.public());
+    let second_address = SuiAddress::from(&second_validator.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let worker = ValidatorPqPubkeyRole::Worker;
+    let keypairs: Vec<_> = (0..3)
+        .map(|_| MLDSA65KeyPair::generate(&mut rand::thread_rng()))
+        .collect();
+    let stage = async |validator: &SuiKeyPair, keypair: &MLDSA65KeyPair, role| {
+        let address = SuiAddress::from(&validator.public());
+        let (pubkey, pop) = pq_pubkey_and_proof_of_possession(keypair, role, address);
+        execute_update_pq_pubkey(
+            &test_cluster,
+            validator,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            role as u8,
+            &pubkey,
+            &pop,
+        )
+        .await
+    };
+    let assert_ok = |effects: TransactionEffects| {
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    };
+    let assert_duplicate = |effects: TransactionEffects| {
+        assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
+    };
+
+    assert_ok(stage(first_validator, &keypairs[0], network).await);
+    assert_duplicate(stage(first_validator, &keypairs[0], worker).await);
+    assert_duplicate(stage(second_validator, &keypairs[0], network).await);
+
+    // The first validator stages another key, so its previous staged key is not in use.
+    assert_ok(stage(first_validator, &keypairs[1], network).await);
+    assert_ok(stage(second_validator, &keypairs[0], network).await);
+    assert_duplicate(stage(second_validator, &keypairs[1], worker).await);
+
+    test_cluster.trigger_reconfiguration().await;
+    assert_duplicate(stage(second_validator, &keypairs[1], worker).await);
+
+    // The epoch change replaces the current key of the first validator, so that key is not in
+    // use.
+    assert_ok(stage(first_validator, &keypairs[2], network).await);
+    test_cluster.trigger_reconfiguration().await;
+    assert_ok(stage(second_validator, &keypairs[1], worker).await);
+
+    let pubkey = |keypair: &MLDSA65KeyPair| {
+        Some(ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes())
+    };
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, first_address, network, false),
+        pubkey(&keypairs[2])
+    );
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, second_address, network, false),
+        pubkey(&keypairs[0])
+    );
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, second_address, worker, true),
+        pubkey(&keypairs[1])
+    );
+}
+
+// The keys of a candidate that withdraws and of a validator that leaves the committee are not
+// in use.
+#[sim_test]
+async fn test_validator_pq_pubkey_is_released_on_departure() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let new_validator = ValidatorGenesisConfigBuilder::new().build(&mut OsRng);
+    let candidate_address: SuiAddress = (&new_validator.account_key_pair.public()).into();
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(5)
+        .with_validator_candidates([candidate_address])
+        .build()
+        .await;
+    let account_key_pairs = validator_account_key_pairs(&test_cluster);
+    let (leaving_validator, staying_validator) = (&account_key_pairs[0], &account_key_pairs[1]);
+    let leaving_address = SuiAddress::from(&leaving_validator.public());
+    let staying_address = SuiAddress::from(&staying_validator.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+
+    add_validator_candidate(&test_cluster, &new_validator).await;
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, candidate_address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        CANDIDATE_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &pubkey,
+        &pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
+    let (_, leaving_pop) = pq_pubkey_and_proof_of_possession(&keypair, network, leaving_address);
+    let stage_for_leaving_validator = || {
+        execute_update_pq_pubkey(
+            &test_cluster,
+            leaving_validator,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            network as u8,
+            &pubkey,
+            &leaving_pop,
+        )
+    };
+    let effects = stage_for_leaving_validator().await;
+    assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
+
+    let effects = execute_sui_system_call(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        "request_remove_validator_candidate",
+        vec![],
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = stage_for_leaving_validator().await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
+    let effects = execute_sui_system_call(
+        &test_cluster,
+        leaving_validator,
+        "request_remove_validator",
+        vec![],
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+
+    let (_, staying_pop) = pq_pubkey_and_proof_of_possession(&keypair, network, staying_address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        staying_validator,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &pubkey,
+        &staying_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, staying_address, network, true),
+        Some(pubkey)
+    );
+}
+
+#[sim_test]
+async fn test_validator_pq_pubkey_invalid_registration() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let account_key_pair = validator_account_key_pair(&test_cluster);
+    let address = SuiAddress::from(&account_key_pair.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
+
+    let other_address = SuiAddress::random_for_testing_only();
+    let (_, other_validator_pop) =
+        pq_pubkey_and_proof_of_possession(&keypair, network, other_address);
+    let (_, other_role_pop) =
+        pq_pubkey_and_proof_of_possession(&keypair, ValidatorPqPubkeyRole::Worker, address);
+    let cases = [
+        (network as u8, &pubkey[1..], &pop, E_INVALID_PQ_PUBKEY),
+        (
+            network as u8,
+            &pubkey[..],
+            &other_validator_pop,
+            E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION,
+        ),
+        (
+            network as u8,
+            &pubkey[..],
+            &other_role_pop,
+            E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION,
+        ),
+        (3, &pubkey[..], &pop, E_INVALID_PQ_PUBKEY_ROLE),
+    ];
+    for (role, pubkey, pop, code) in cases {
+        let effects = execute_update_pq_pubkey(
+            &test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            role,
+            pubkey,
+            pop,
+        )
+        .await;
+        assert_abort(&effects, "validator", code);
+    }
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+}
+
+#[sim_test]
+async fn test_validator_pq_pubkey_feature_deny() {
+    let _guard = enable_validator_pq_pubkeys(false);
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let account_key_pair = validator_account_key_pair(&test_cluster);
+    let address = SuiAddress::from(&account_key_pair.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
+
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &pubkey,
+        &pop,
+    )
+    .await;
+    assert_abort(&effects, "validator", E_PQ_PUBKEY_NOT_SUPPORTED);
+}
+
+// A candidate registers a key that is current at once, and keeps it when it joins the committee.
+#[sim_test]
+async fn test_validator_candidate_pq_pubkey() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let new_validator = ValidatorGenesisConfigBuilder::new().build(&mut OsRng);
+    let address: SuiAddress = (&new_validator.account_key_pair.public()).into();
+    let mut test_cluster = TestClusterBuilder::new()
+        .with_accounts(vec![AccountConfig {
+            gas_amounts: vec![VALIDATOR_STARTING_STAKE * 1_000],
+            address: None,
+        }])
+        .with_validator_candidates([address])
+        .build()
+        .await;
+    let total_stake = test_cluster.fullnode_handle.sui_node.with(|node| {
+        node.state()
+            .get_sui_system_state_object_for_testing()
+            .unwrap()
+            .into_sui_system_state_summary()
+            .total_stake
+    });
+    let protocol = ValidatorPqPubkeyRole::Protocol;
+    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
+
+    add_validator_candidate(&test_cluster, &new_validator).await;
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        CANDIDATE_PQ_PUBKEY_FUNCTION,
+        protocol as u8,
+        &pubkey,
+        &pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
+    // The stake is about 0.2% of the voting power, which is enough to join the committee.
+    execute_add_stake_transaction(
+        &mut test_cluster,
+        vec![(address, total_stake / 10_000 * 20)],
+    )
+    .await;
+    let (effects, _) = try_request_add_validator(&test_cluster, &new_validator)
+        .await
+        .unwrap();
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, protocol, false),
+        Some(pubkey)
+    );
 }

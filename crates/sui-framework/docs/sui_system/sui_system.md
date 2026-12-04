@@ -80,6 +80,8 @@ the SuiSystemStateInner version, or vice versa.
 -  [Function `update_candidate_validator_worker_pubkey`](#sui_system_sui_system_update_candidate_validator_worker_pubkey)
 -  [Function `update_validator_next_epoch_network_pubkey`](#sui_system_sui_system_update_validator_next_epoch_network_pubkey)
 -  [Function `update_candidate_validator_network_pubkey`](#sui_system_sui_system_update_candidate_validator_network_pubkey)
+-  [Function `update_validator_next_epoch_pq_pubkey`](#sui_system_sui_system_update_validator_next_epoch_pq_pubkey)
+-  [Function `update_candidate_validator_pq_pubkey`](#sui_system_sui_system_update_candidate_validator_pq_pubkey)
 -  [Function `validator_address_by_pool_id`](#sui_system_sui_system_validator_address_by_pool_id)
 -  [Function `pool_exchange_rates`](#sui_system_sui_system_pool_exchange_rates)
 -  [Function `active_validator_addresses`](#sui_system_sui_system_active_validator_addresses)
@@ -1380,6 +1382,73 @@ Update candidate validator's public key of network key.
     ctx: &TxContext,
 ) {
     self.<a href="../sui_system/sui_system.md#sui_system_sui_system_load_system_state_mut">load_system_state_mut</a>().<a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_network_pubkey">update_candidate_validator_network_pubkey</a>(network_pubkey, ctx)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_sui_system_update_validator_next_epoch_pq_pubkey"></a>
+
+## Function `update_validator_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that a validator has in <code>role</code>.
+The change will only take effects starting from the next epoch.
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">SuiSystemState</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self
+        .<a href="../sui_system/sui_system.md#sui_system_sui_system_load_system_state_mut">load_system_state_mut</a>()
+        .<a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_sui_system_update_candidate_validator_pq_pubkey"></a>
+
+## Function `update_candidate_validator_pq_pubkey`
+
+Update the post-quantum public key that a candidate validator has in <code>role</code>.
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">SuiSystemState</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self
+        .<a href="../sui_system/sui_system.md#sui_system_sui_system_load_system_state_mut">load_system_state_mut</a>()
+        .<a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
 }
 </code></pre>
 
