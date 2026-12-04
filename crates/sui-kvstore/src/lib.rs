@@ -234,8 +234,14 @@ pub struct BigTableIndexer {
 #[derive(Clone, Debug)]
 pub struct CheckpointData {
     pub summary: Option<CheckpointSummary>,
+    /// From the `c` column. Rows written without it have only
+    /// [`Self::contents_without_signatures`].
     pub contents: Option<CheckpointContents>,
     pub signatures: Option<AuthorityStrongQuorumSignInfo>,
+    /// From the `cs` column: the contents without user signatures, which
+    /// [`tables::checkpoints::ContentsWithoutSignatures::with_signatures`] rebuilds from the
+    /// signatures in each transaction's `transactions` row.
+    pub contents_without_signatures: Option<tables::checkpoints::ContentsWithoutSignatures>,
 }
 
 #[derive(Clone, Debug)]
