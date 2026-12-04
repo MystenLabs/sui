@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NAME"],"enum":["ContentsWithoutSignatures"],"fn":["decode","encode","encode_key"],"mod":["col"],"struct":["TransactionWithoutSignatures"]};
