@@ -506,3 +506,140 @@ fn node_from_committee(
         weight: stake.try_into().unwrap(),
     }
 }
+
+#[sim_test]
+async fn test_encrypted_transaction_key_derivation() {
+    telemetry_subscribers::init_for_testing();
+    let committee_fixture = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let committee = committee_fixture.committee();
+    let threshold: u16 = committee.validity_threshold().try_into().unwrap();
+
+    let mut networks: Vec<anemo::Network> = Vec::new();
+    let mut nodes = Vec::new();
+    let mut handles = Vec::new();
+    let mut authority_info = HashMap::new();
+    for (authority, stake) in committee.members() {
+        let (tx, _rx) = mpsc::channel(3);
+        let (unstarted, router) = Builder::new(*authority, tx).build();
+        let network = utils::build_network(|r| r.merge(router));
+        for n in networks.iter() {
+            network.connect(n.local_addr()).await.unwrap();
+        }
+        networks.push(network.clone());
+        let node = node_from_committee(committee, authority, *stake);
+        authority_info.insert(*authority, (network.peer_id(), node.id));
+        nodes.push(node);
+        let (r, handle) = unstarted.build(network);
+        handles.push((authority, handle));
+        tokio::spawn(r.start());
+    }
+    let nodes = nodes::Nodes::new(nodes).unwrap();
+
+    let mut public_key = None;
+    for (authority, handle) in handles.iter() {
+        let mock_dkg_output = mocked_dkg::generate_mocked_output::<PkG, EncG>(
+            nodes.clone(),
+            threshold.into(),
+            0,
+            committee
+                .authority_index(authority)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        public_key = Some(mock_dkg_output.vss_pk.c0());
+        handle.update_epoch(0, authority_info.clone(), mock_dkg_output, threshold, None);
+    }
+    let public_key = public_key.unwrap();
+
+    let commit_round = 7;
+    let id_messages: Vec<_> = ["first identity", "second identity"]
+        .iter()
+        .map(|id| [sui_types::encrypted_transaction::ID_TAG, id.as_bytes()].concat())
+        .collect();
+
+    // Only one node requests the keys. Its shares alone are below the threshold, and the other
+    // nodes do not release theirs, so no key is derived.
+    let mut first =
+        handles[0]
+            .1
+            .derive_encrypted_transaction_keys(0, commit_round, id_messages.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(first.try_recv().is_err());
+
+    // Once every other node but the last processed the commit, all of them derive the same
+    // verified keys.
+    let last = handles.len() - 1;
+    let mut receivers = vec![first];
+    for (_, handle) in &handles[1..last] {
+        receivers.push(handle.derive_encrypted_transaction_keys(
+            0,
+            commit_round,
+            id_messages.clone(),
+        ));
+    }
+    let mut results = vec![];
+    for receiver in receivers {
+        results.push(receiver.await.unwrap());
+    }
+
+    // A node that requests the keys after the others finished derives them from the shares that
+    // they sent. Another call joins the same derivation.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    for _ in 0..2 {
+        results.push(
+            handles[last]
+                .1
+                .derive_encrypted_transaction_keys(0, commit_round, id_messages.clone())
+                .await
+                .unwrap(),
+        );
+    }
+
+    // A commit that the last node requests for a lower round has no buffered shares, as after a
+    // restart. The others reply to its retry with the keys.
+    let earlier_round = commit_round - 1;
+    let mut receivers = vec![];
+    for (_, handle) in &handles[..last] {
+        receivers.push(handle.derive_encrypted_transaction_keys(
+            0,
+            earlier_round,
+            id_messages.clone(),
+        ));
+    }
+    for receiver in receivers {
+        results.push(receiver.await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (_, handle) = &handles[last];
+    // The request for a later commit drops the buffered shares of the earlier one.
+    drop(handle.derive_encrypted_transaction_keys(0, commit_round + 1, id_messages.clone()));
+    results.push(
+        handle
+            .derive_encrypted_transaction_keys(0, earlier_round, id_messages.clone())
+            .await
+            .unwrap(),
+    );
+
+    for keys in &results {
+        assert_eq!(keys, &results[0]);
+        for (id_message, key) in id_messages.iter().zip_debug_eq(keys) {
+            ThresholdBls12381MinSig::verify(&public_key, id_message, key).unwrap();
+        }
+    }
+
+    // A malformed identity is refused, so the beacon's round messages cannot be signed.
+    let round_message = RandomnessRound(5).signature_message();
+    for (_, handle) in handles.iter() {
+        assert!(
+            handle
+                .derive_encrypted_transaction_keys(
+                    0,
+                    commit_round + 2,
+                    vec![id_messages[0].clone(), round_message.clone()],
+                )
+                .await
+                .is_err()
+        );
+    }
+}

@@ -27,6 +27,7 @@ use sui_types::{
     base_types::AuthorityName,
     committee::EpochId,
     crypto::{RandomnessPartialSignature, RandomnessRound, RandomnessSignature},
+    messages_consensus::Round,
 };
 use tokio::sync::{
     OnceCell, {mpsc, oneshot},
@@ -35,6 +36,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 mod auth;
 mod builder;
+mod encrypted_transaction_keys;
 #[allow(clippy::result_large_err)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/sui.Randomness.rs"));
@@ -45,6 +47,7 @@ mod server;
 mod tests;
 
 pub use builder::{Builder, UnstartedRandomness};
+pub use encrypted_transaction_keys::SendEncryptedTransactionKeySharesRequest;
 pub use generated::{
     randomness_client::RandomnessClient,
     randomness_server::{Randomness, RandomnessServer},
@@ -156,6 +159,29 @@ impl Handle {
             .expect("RandomnessEventLoop mailbox should not overflow or be closed")
     }
 
+    /// Derives the keys of the encrypted transactions of the commit at `commit_round`, whose
+    /// identities are `id_messages`. The receiver yields the verified keys in the same order. The
+    /// caller must call this only after the commit is processed, because it releases this node's
+    /// shares. The derivation continues if the receiver is dropped, and another call for the same
+    /// commit joins it.
+    pub fn derive_encrypted_transaction_keys(
+        &self,
+        epoch: EpochId,
+        commit_round: Round,
+        id_messages: Vec<Vec<u8>>,
+    ) -> oneshot::Receiver<Vec<RandomnessSignature>> {
+        let (sender, receiver) = oneshot::channel();
+        self.sender
+            .try_send(RandomnessMessage::DeriveEncryptedTransactionKeys(
+                epoch,
+                commit_round,
+                id_messages,
+                sender,
+            ))
+            .expect("RandomnessEventLoop mailbox should not overflow or be closed");
+        receiver
+    }
+
     // For testing.
     pub fn new_stub() -> Self {
         let (sender, mut receiver) = mpsc::channel(100);
@@ -206,6 +232,13 @@ enum RandomnessMessage {
         RandomnessSignature,
         oneshot::Sender<Result<()>>,
     ),
+    DeriveEncryptedTransactionKeys(
+        EpochId,
+        Round,
+        Vec<Vec<u8>>,
+        oneshot::Sender<Vec<RandomnessSignature>>,
+    ),
+    ReceiveEncryptedTransactionKeyShares(PeerId, SendEncryptedTransactionKeySharesRequest),
 }
 
 struct RandomnessEventLoop {
@@ -238,6 +271,7 @@ struct RandomnessEventLoop {
     received_partial_sigs: BTreeMap<(RandomnessRound, PeerId), Vec<RandomnessPartialSignature>>,
     completed_sigs: BTreeMap<RandomnessRound, RandomnessSignature>,
     highest_completed_round: BTreeMap<EpochId, RandomnessRound>,
+    encrypted_transaction_keys: encrypted_transaction_keys::EncryptedTransactionKeyState,
 }
 
 impl RandomnessEventLoop {
@@ -311,6 +345,15 @@ impl RandomnessEventLoop {
             }
             RandomnessMessage::AdminInjectFullSignature(round, sig, result_channel) => {
                 let _ = result_channel.send(self.admin_inject_full_signature(round, sig));
+            }
+            RandomnessMessage::DeriveEncryptedTransactionKeys(
+                epoch,
+                commit_round,
+                id_messages,
+                sender,
+            ) => self.derive_encrypted_transaction_keys(epoch, commit_round, id_messages, sender),
+            RandomnessMessage::ReceiveEncryptedTransactionKeyShares(peer_id, request) => {
+                self.receive_encrypted_transaction_key_shares(peer_id, request)
             }
         }
     }
@@ -386,6 +429,8 @@ impl RandomnessEventLoop {
         for round in rounds_to_aggregate {
             self.maybe_aggregate_partial_signatures(new_epoch, round);
         }
+
+        self.encrypted_transaction_keys = Default::default();
 
         Ok(())
     }
