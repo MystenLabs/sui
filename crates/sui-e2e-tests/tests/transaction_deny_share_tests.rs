@@ -36,9 +36,13 @@ use test_cluster::{TestCluster, TestClusterBuilder};
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn enable_protocol_flags() -> sui_protocol_config::OverrideGuard {
-    sui_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
+    enable_sharing(true)
+}
+
+fn enable_sharing(v2: bool) -> sui_protocol_config::OverrideGuard {
+    sui_protocol_config::ProtocolConfig::apply_overrides_for_testing(move |_, mut c| {
         c.set_share_transaction_deny_config_in_consensus_for_testing(true);
-        c.set_share_transaction_deny_config_v2_for_testing(true);
+        c.set_share_transaction_deny_config_v2_for_testing(v2);
         c
     })
 }
@@ -255,10 +259,11 @@ fn ruleset_is_active(handle: &SuiNodeHandle, name: &str) -> bool {
 
 /// Full lifecycle through real transaction execution: a baseline transfer succeeds; a
 /// pre-listed `user_transaction_disabled` ruleset is voted past its stake threshold by
-/// the whole committee and signing stops; withdrawing the votes restores signing.
+/// the whole committee and signing stops; withdrawing the votes restores signing. Votes are
+/// sent as `SharedTransactionDenyConfig::V1`.
 #[sim_test]
 async fn test_lifecycle_blocks_then_withdraws() {
-    let _guard = enable_protocol_flags();
+    let _guard = enable_sharing(false);
     let kill_rules = TransactionDenyRules {
         user_transaction_disabled: true,
         ..Default::default()

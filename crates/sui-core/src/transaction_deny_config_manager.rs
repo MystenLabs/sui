@@ -362,6 +362,9 @@ impl TransactionDenyConfigManager {
         rules: Option<TransactionDenyRules>,
         use_v2: bool,
     ) -> SuiResult<SharedTransactionDenyConfig> {
+        let rules = rules
+            .map(|rules| shareable_rules(rules, use_v2))
+            .filter(|rules| !rules.is_empty());
         if let Some(rules) = &rules {
             rules.check_share_limits().map_err(SuiError::from)?;
         }
@@ -374,14 +377,6 @@ impl TransactionDenyConfigManager {
                     rules,
                 },
             ));
-        }
-        if let Some(rules) = &rules
-            && !rules.denied_signature_schemes.is_empty()
-        {
-            warn!(
-                "Omitting denied_signature_schemes from the shared deny config: not supported by \
-                 current protocol version",
-            );
         }
         Ok(SharedTransactionDenyConfig::V1(
             SharedTransactionDenyConfigV1 {
@@ -426,6 +421,18 @@ impl TransactionDenyConfigManager {
             self.effective_config.store(Arc::new(new_effective));
         }
     }
+}
+
+/// The subset of `rules` that the current protocol version can share.
+pub fn shareable_rules(mut rules: TransactionDenyRules, use_v2: bool) -> TransactionDenyRules {
+    if !use_v2 && !rules.denied_signature_schemes.is_empty() {
+        warn!(
+            "Omitting denied_signature_schemes from the shared deny config: not supported by \
+             current protocol version",
+        );
+        rules.denied_signature_schemes.clear();
+    }
+    rules
 }
 
 /// Evaluate the current voting state from a manager's fields. A free function so `new`
@@ -845,6 +852,7 @@ mod tests {
         TransactionDenyConfigBuilder, ValidatorEligibility,
     };
     use sui_types::base_types::{ObjectID, dbg_addr};
+    use sui_types::crypto::SignatureScheme;
 
     fn fake_name(byte: u8) -> AuthorityName {
         AuthorityName::new([byte; sui_types::crypto::AuthorityPublicKey::LENGTH])
@@ -1618,6 +1626,42 @@ mod tests {
             ..Default::default()
         };
         assert!(manager.build_share_message(Some(oversized), true).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn build_share_message_omits_signature_schemes_from_v1() {
+        let (committee, names) = test_committee(4);
+        let (manager, _dir) = manager_with(
+            names[0],
+            TransactionDenyConfigBuilder::new().build(),
+            PeerDenySyncConfig::default(),
+            committee,
+        );
+        let build_v1 = |rules| match manager.build_share_message(Some(rules), false).unwrap() {
+            SharedTransactionDenyConfig::V1(msg) => msg.rules,
+            msg => panic!("expected V1, got {msg:?}"),
+        };
+        let schemes_only = TransactionDenyRules {
+            denied_signature_schemes: [SignatureScheme::Secp256r1.into()].into(),
+            ..Default::default()
+        };
+
+        // The omitted scheme does not count toward the entry limit.
+        let objects = TransactionDenyRules {
+            object_deny_list: (0..TransactionDenyRules::MAX_SHARE_ENTRIES)
+                .map(|_| ObjectID::random())
+                .collect(),
+            ..Default::default()
+        };
+        let mut objects_and_scheme = objects.clone();
+        objects_and_scheme.merge(&schemes_only);
+        assert_eq!(
+            build_v1(objects_and_scheme).map(TransactionDenyRules::from),
+            Some(objects)
+        );
+
+        // With nothing left to share, the message is a withdrawal.
+        assert_eq!(build_v1(schemes_only), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

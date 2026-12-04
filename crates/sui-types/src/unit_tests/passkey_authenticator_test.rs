@@ -7,6 +7,7 @@ use super::to_signing_message;
 use crate::crypto::DefaultHash;
 use crate::error::SuiErrorKind;
 use crate::multisig::{MultiSig, MultiSigPublicKey};
+use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
 use crate::passkey_authenticator::{PasskeyAuthenticator, RawPasskeyAuthenticator};
 use crate::signature::{AuthenticatorTrait, VerifyParams};
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
     signature::GenericSignature,
     signature_verification::VerifiedDigestCache,
     transaction::{TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionData},
+    utils::{get_zklogin_user_address, keys, make_zklogin_tx},
 };
 use fastcrypto::encoding::Base64;
 use fastcrypto::encoding::Encoding;
@@ -513,5 +515,53 @@ async fn test_passkey_compact_public_key_gated_by_protocol_config() {
         .unwrap_err();
     assert!(
         matches!(err.into_inner(), SuiErrorKind::InvalidSignature { error } if error.contains("compact encoding"))
+    );
+}
+
+#[tokio::test]
+async fn test_signature_schemes_include_nested_schemes() {
+    let origin = Url::parse("https://www.sui.io").unwrap();
+    let request = make_credential_creation_option(&origin);
+    let response = create_credential_and_sign_test_tx(&origin, request).await;
+    let passkey = GenericSignature::PasskeyAuthenticator(
+        PasskeyAuthenticator::new_for_testing(
+            response.authenticator_data,
+            response.client_data_json,
+            Signature::from_bytes(&response.user_sig_bytes).unwrap(),
+        )
+        .unwrap(),
+    );
+    // The ephemeral key is ed25519.
+    let (_, _, zklogin) = make_zklogin_tx(get_zklogin_user_address(), false);
+    let secp256k1: GenericSignature =
+        Signature::new_secure(&response.intent_msg, &keys()[1]).into();
+
+    let passkey_schemes = [
+        SignatureScheme::PasskeyAuthenticator,
+        SignatureScheme::Secp256r1,
+    ];
+    let zklogin_schemes = [
+        SignatureScheme::ZkLoginAuthenticator,
+        SignatureScheme::ED25519,
+    ];
+    assert_eq!(passkey.schemes().unwrap(), passkey_schemes);
+    assert_eq!(zklogin.schemes().unwrap(), zklogin_schemes);
+
+    for (member, member_schemes) in [
+        (passkey, passkey_schemes.to_vec()),
+        (zklogin, zklogin_schemes.to_vec()),
+        (secp256k1.clone(), vec![SignatureScheme::Secp256k1]),
+    ] {
+        let pk = MultiSigPublicKey::new(vec![member.to_public_key().unwrap()], vec![1], 1).unwrap();
+        let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
+        let expected = [vec![SignatureScheme::MultiSig], member_schemes].concat();
+        assert_eq!(multisig.schemes().unwrap(), expected);
+    }
+
+    let pk = MultiSigPublicKeyLegacy::new(vec![secp256k1.to_public_key().unwrap()], vec![1], 1);
+    let legacy = MultiSigLegacy::combine(vec![secp256k1], pk.unwrap()).unwrap();
+    assert_eq!(
+        GenericSignature::MultiSigLegacy(legacy).schemes().unwrap(),
+        [SignatureScheme::MultiSig, SignatureScheme::Secp256k1]
     );
 }

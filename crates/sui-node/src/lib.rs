@@ -118,6 +118,7 @@ use sui_core::rpc_store_embed::EmbeddedRpcStore;
 use sui_core::signature_verifier::SignatureVerifierMetrics;
 use sui_core::storage::RocksDbStore;
 use sui_core::storage::RpcStoreReadStore;
+use sui_core::transaction_deny_config_manager::shareable_rules;
 use sui_core::transaction_orchestrator::TransactionOrchestrator;
 use sui_core::{
     authority::{AuthorityState, AuthorityStore},
@@ -2103,8 +2104,14 @@ impl SuiNode {
                             warn!("Failed to broadcast transaction deny config: {e:?}");
                         }
                     };
+                    let local_rules = shareable_rules(
+                        manager.local().rules().clone(),
+                        cur_epoch_store
+                            .protocol_config()
+                            .share_transaction_deny_config_v2(),
+                    );
                     let action = deny_config_broadcast_payload(
-                        manager.local().rules(),
+                        &local_rules,
                         should_broadcast,
                         is_startup,
                         manager.may_have_outstanding_broadcast(),

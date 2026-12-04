@@ -636,19 +636,59 @@ mod tests {
     /// Pins the BCS layouts carried by the V1 and V2 consensus messages.
     #[test]
     fn shared_rules_bcs_layouts() {
-        let rules = TransactionDenyRules {
-            zklogin_sig_disabled: true,
-            zklogin_disabled_providers: ["a".to_string()].into(),
-            denied_signature_schemes: [SignatureScheme::Secp256r1.into()].into(),
-            ..Default::default()
+        let check = |rules: TransactionDenyRules, v1: &[u8], schemes: &[u8]| {
+            assert_eq!(bcs::to_bytes(&rules).unwrap(), [v1, schemes].concat());
+            let rules_v1 = TransactionDenyRulesV1::from_rules_lossy(rules.clone());
+            assert_eq!(bcs::to_bytes(&rules_v1).unwrap(), v1);
+            assert_eq!(
+                TransactionDenyRules::from(rules_v1),
+                TransactionDenyRules {
+                    denied_signature_schemes: BTreeSet::new(),
+                    ..rules
+                }
+            );
         };
-        let v1 = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, b'a'];
-        let v2 = [v1.as_slice(), &[1, 2]].concat();
-        assert_eq!(bcs::to_bytes(&rules).unwrap(), v2);
-        assert_eq!(
-            bcs::to_bytes(&TransactionDenyRulesV1::from_rules_lossy(rules)).unwrap(),
-            v1
+
+        check(
+            TransactionDenyRules {
+                object_deny_list: [ObjectID::new([1; 32])].into(),
+                package_deny_list: [ObjectID::new([2; 32])].into(),
+                address_deny_list: [SuiAddress::from_bytes([3; 32]).unwrap()].into(),
+                zklogin_disabled_providers: ["a".to_string()].into(),
+                denied_signature_schemes: [SignatureScheme::Secp256r1.into()].into(),
+                ..Default::default()
+            },
+            &[
+                &[1][..],
+                &[1; 32],
+                &[1],
+                &[2; 32],
+                &[1],
+                &[3; 32],
+                &[0; 7],
+                &[1, 1, b'a'],
+            ]
+            .concat(),
+            &[1, 2],
         );
+
+        let set_flag: [fn(&mut TransactionDenyRules); 7] = [
+            |r| r.package_publish_disabled = true,
+            |r| r.package_upgrade_disabled = true,
+            |r| r.shared_object_disabled = true,
+            |r| r.user_transaction_disabled = true,
+            |r| r.gasless_disabled = true,
+            |r| r.receiving_objects_disabled = true,
+            |r| r.zklogin_sig_disabled = true,
+        ];
+        for (i, set_flag) in set_flag.into_iter().enumerate() {
+            let mut rules = TransactionDenyRules::default();
+            set_flag(&mut rules);
+            // Three empty lists precede the flags, and one follows them.
+            let mut v1 = [0; 11];
+            v1[3 + i] = 1;
+            check(rules, &v1, &[0]);
+        }
     }
 
     #[test]
