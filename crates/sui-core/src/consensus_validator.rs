@@ -200,14 +200,22 @@ impl SuiTxValidator {
                         )
                         .into());
                     }
-                    if let Some(rules) = msg.rules() {
-                        rules.check_share_limits().map_err(|e| -> SuiError {
-                            SuiErrorKind::UnexpectedMessage(format!(
-                                "UpdateTransactionDenyConfig: {e}"
-                            ))
-                            .into()
-                        })?;
+                    if matches!(**msg, SharedTransactionDenyConfig::V2(_))
+                        && !epoch_store
+                            .protocol_config()
+                            .share_transaction_deny_config_v2()
+                    {
+                        return Err(SuiErrorKind::UnexpectedMessage(
+                            "SharedTransactionDenyConfig::V2 is not supported by current \
+                             protocol version"
+                                .to_string(),
+                        )
+                        .into());
                     }
+                    msg.check_share_limits().map_err(|e| -> SuiError {
+                        SuiErrorKind::UnexpectedMessage(format!("UpdateTransactionDenyConfig: {e}"))
+                            .into()
+                    })?;
                 }
             }
         }
@@ -587,6 +595,7 @@ mod tests {
         effects::TransactionEffectsAPI as _,
         messages_consensus::{
             ConsensusTransaction, SharedTransactionDenyConfig, SharedTransactionDenyConfigV1,
+            SharedTransactionDenyConfigV2,
         },
         object::Object,
         signature::GenericSignature,
@@ -1406,7 +1415,7 @@ mod tests {
                 SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
                     authority,
                     generation,
-                    rules: Some(sui_types::transaction_deny_rules::TransactionDenyRules {
+                    rules: Some(sui_types::transaction_deny_rules::TransactionDenyRulesV1 {
                         package_publish_disabled: true,
                         ..Default::default()
                     }),
@@ -1446,5 +1455,35 @@ mod tests {
         );
         let snapshot = manager.peer_configs_snapshot();
         assert_eq!(snapshot.get(&state.name).unwrap().generation(), now_ms);
+    }
+
+    #[sim_test]
+    async fn deny_config_v2_requires_protocol_flag() {
+        for enabled in [false, true] {
+            let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut c| {
+                c.set_share_transaction_deny_config_in_consensus_for_testing(true);
+                c.set_share_transaction_deny_config_v2_for_testing(enabled);
+                c
+            });
+            let state = TestAuthorityBuilder::new().build().await;
+            let validator = SuiTxValidator::new(
+                state.clone(),
+                state.epoch_store_for_testing().clone(),
+                Arc::new(CheckpointServiceNoop {}),
+                SuiTxValidatorMetrics::new(&Default::default()),
+            );
+            let msg = bcs::to_bytes(&ConsensusTransaction::new_update_transaction_deny_config(
+                SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
+                    authority: state.name,
+                    generation: 1,
+                    rules: None,
+                }),
+            ))
+            .unwrap();
+            assert_eq!(
+                validator.verify_batch(&BlockRef::MIN, &[&msg]).is_ok(),
+                enabled
+            );
+        }
     }
 }

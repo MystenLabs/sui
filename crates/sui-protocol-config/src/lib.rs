@@ -458,6 +458,8 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
+//              Enable sharing denied signature schemes between validators via consensus on
+//              devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1387,6 +1389,11 @@ struct FeatureFlags {
     // If true, validators may broadcast `UpdateTransactionDenyConfig` consensus messages.
     #[serde(skip_serializing_if = "is_false")]
     share_transaction_deny_config_in_consensus: bool,
+
+    // If true, validators may broadcast `SharedTransactionDenyConfig::V2`, which adds denied
+    // signature schemes. Requires `share_transaction_deny_config_in_consensus`.
+    #[serde(skip_serializing_if = "is_false")]
+    share_transaction_deny_config_v2: bool,
 
     // Enables more granular post-execution checks.
     #[serde(skip_serializing_if = "is_false")]
@@ -5235,6 +5242,7 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.share_transaction_deny_config_v2 = true;
                     }
                 }
                 // Use this template when making changes:
