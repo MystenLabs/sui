@@ -116,6 +116,14 @@ ignore = [
     # workspace and its dependencies; migrating off it is a large, separate
     # effort.
     "RUSTSEC-2026-0543",
+    # curve25519-dalek < 5.1.0: wrong scalar-multiplication results in the
+    # AVX-512 backend only. For 4.0.0-4.1.3 that backend is compiled only on a
+    # nightly toolchain; Sui builds with stable (rust-toolchain.toml) and sets no
+    # curve25519_dalek_backend cfg or AVX-512 target features, so the serial/AVX2
+    # backends are used. 4.1.3 comes in transitively through fastcrypto,
+    # ed25519-dalek, ed25519-consensus and bulletproofs. Remove once they move
+    # to curve25519-dalek >= 5.1.0.
+    "RUSTSEC-2026-0620",
 ]
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories
