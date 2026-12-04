@@ -530,6 +530,32 @@ impl ExecutionScheduler {
 }
 
 impl ExecutionScheduler {
+    /// A duplicate copy of a transaction that already executed will not execute again, so its
+    /// consensus inclusion entry would never be consumed. A duplicate of a transaction that has
+    /// not executed keeps its entry for the copy that will execute.
+    fn release_executed_consensus_inclusions(
+        &self,
+        digests: &[TransactionDigest],
+        epoch_store: &AuthorityPerEpochStore,
+    ) {
+        let digests: Vec<_> = digests
+            .iter()
+            .filter(|digest| epoch_store.has_consensus_inclusion(digest))
+            .copied()
+            .collect();
+        if digests.is_empty() {
+            return;
+        }
+        let executed = self
+            .transaction_cache_read
+            .multi_get_executed_effects_digests(&digests);
+        for (digest, executed) in digests.iter().zip_debug_eq(executed) {
+            if executed.is_some() {
+                epoch_store.take_consensus_inclusion(digest);
+            }
+        }
+    }
+
     pub fn enqueue(
         &self,
         certs: Vec<(Schedulable, ExecutionEnv)>,
@@ -544,7 +570,15 @@ impl ExecutionScheduler {
         // consensus version, including groups dedup rejects because their checkpoint copy
         // arrived first, as its balances account for reservations of unsettled versions.
         let reservations = Self::collect_withdraw_reservations(&certs, epoch_store);
-        let certs = self.causal_admission.dedup_and_assign(certs);
+        let mut rejected_digests = Vec::new();
+        let certs = self
+            .causal_admission
+            .dedup_and_assign_with(certs, |schedulable| {
+                if let Schedulable::Transaction(tx) = schedulable {
+                    rejected_digests.push(*tx.digest());
+                }
+            });
+        self.release_executed_consensus_inclusions(&rejected_digests, epoch_store);
 
         // schedule all transactions immediately
         let mut ordinary_txns = Vec::with_capacity(certs.len());
@@ -639,6 +673,7 @@ impl ExecutionScheduler {
                     Some((cert, execution_env))
                 } else {
                     already_executed_certs_num += 1;
+                    epoch_store.take_consensus_inclusion(cert.digest());
                     None
                 }
             })

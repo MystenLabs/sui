@@ -24,6 +24,7 @@ pub(crate) struct ParsedTransaction {
     pub(crate) rejected: bool,
     // Bytes length of the serialized transaction
     pub(crate) serialized_len: usize,
+    pub(crate) block_timestamp_ms: u64,
 }
 
 pub(crate) trait ConsensusCommitAPI: Display {
@@ -115,6 +116,7 @@ fn parse_commit_transactions(
     for (block_index, block) in blocks.iter().enumerate() {
         let round = block.round();
         let authority = block.author().value() as AuthorityIndex;
+        let block_timestamp_ms = block.timestamp_ms();
         let rejected_transaction_indices: BTreeSet<TransactionIndex> =
             rejected_transactions_by_block
                 .get(&block.reference())
@@ -158,6 +160,7 @@ fn parse_commit_transactions(
                 transaction,
                 rejected,
                 serialized_len: data.len(),
+                block_timestamp_ms,
             });
         }
         output.push((block.reference(), parsed));

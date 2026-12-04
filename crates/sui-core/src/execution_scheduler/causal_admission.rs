@@ -183,6 +183,15 @@ impl CausalAdmission {
     /// Processing the whole batch under one lock serializes version admission across
     /// the consensus and checkpoint paths.
     pub fn dedup_and_assign<T>(&self, certs: Vec<(T, ExecutionEnv)>) -> Vec<(T, ExecutionEnv)> {
+        self.dedup_and_assign_with(certs, |_| {})
+    }
+
+    /// Same as `dedup_and_assign`, and calls `on_rejected` for each unit dropped as a duplicate.
+    pub fn dedup_and_assign_with<T>(
+        &self,
+        certs: Vec<(T, ExecutionEnv)>,
+        mut on_rejected: impl FnMut(&T),
+    ) -> Vec<(T, ExecutionEnv)> {
         // Internal re-submissions of already-indexed certificates must not pass
         // through here again - they keep their original index.
         debug_assert!(certs.iter().all(|(_, env)| env.causal_index.is_none()));
@@ -195,6 +204,7 @@ impl CausalAdmission {
                 if let Some(version) = env.assigned_versions.accumulator_version() {
                     if watermark.is_some_and(|w| version <= w) {
                         assert_reachable!("rejected duplicate enqueue of a version group");
+                        on_rejected(&item);
                         return None;
                     }
                     max_version = max_version.max(Some(version));
