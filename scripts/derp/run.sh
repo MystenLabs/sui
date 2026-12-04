@@ -42,7 +42,12 @@ set -euo pipefail
 
 # An exported CDPATH would make cd print the directory into these.
 unset CDPATH
+# git sets these for bisect, hooks and aliases, and they override `git -C`.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
 here=$(cd "$(dirname "$0")" && pwd)
+# Through a symlink, $here is another directory, whose bin/ would be deleted below.
+[[ -f $here/run.yaml && -f $here/genesis.py ]] || { echo "run scripts/derp/run.sh by its own path" >&2; exit 1; }
 sui_dir=$(cd "$here/../.." && pwd)
 scratch=${SCRATCH:-$here/scratch}
 venv=$here/.venv
@@ -152,8 +157,15 @@ if [[ -n ${DERP_DIR:-} ]]; then
 else
     command -v brew >/dev/null || { echo "install Homebrew, or set DERP_DIR to a DERP checkout" >&2; exit 1; }
     if ! brew list --formula mlogan/derp/derp >/dev/null 2>&1; then
+        cargo=$(command -v cargo)
         brew tap mlogan/derp https://github.com/mlogan/derp
         brew install mlogan/derp/derp
+        hash -r
+        # Where the formula has no bottle, Homebrew builds derp with its own rust.
+        if [[ $(command -v cargo) != "$cargo" ]]; then
+            echo "Homebrew's cargo now hides $cargo; run: brew uninstall --ignore-dependencies rust" >&2
+            exit 1
+        fi
     fi
     derp_bin=$(brew --prefix)/bin/derp
 fi
@@ -167,12 +179,19 @@ if [[ ${TIDEHUNTER:-} == 1 ]]; then
     flags="$flags --features typed-store/tidehunter"
 fi
 
-# build SRC TARGET BIN...
+# build SRC TARGET BIN... builds sui-node and BIN...
 build() {
     local src=$1 target=$2
     shift 2
     local bins=()
     for b in "$@"; do bins+=(--bin "$b"); done
+    if [[ -n ${SUI_CARGO_FLAGS:-} ]]; then
+        # Other workspace members turn sui-node's default features back on.
+        # shellcheck disable=SC2086
+        (cd "$src" && CARGO_TARGET_DIR=$target "$derp_bin" cargo build --release $flags -p sui-node --bin sui-node)
+    else
+        bins+=(--bin sui-node)
+    fi
     # shellcheck disable=SC2086
     (cd "$src" && CARGO_TARGET_DIR=$target "$derp_bin" cargo build --release $flags "${bins[@]}")
 }
@@ -182,14 +201,16 @@ build() {
 target=$sui_dir/target/derp$suffix
 rm -rf "$here/bin"
 mkdir -p "$here/bin"
+build "$sui_dir" "$target" stress sui
+genesis_args=("$target/release/sui" "$here/cluster.tmp")
 if [[ -n $split_rev ]]; then
-    build "$sui_dir" "$target" sui-node stress
     split_target=$sui_dir/target/derp-split$suffix
-    build "$split_src" "$split_target" sui-node sui
-    genesis_sui=$split_target/release/sui
-else
-    build "$sui_dir" "$target" sui-node stress sui
-    genesis_sui=$target/release/sui
+    build "$split_src" "$split_target" sui
+    # `sui genesis` writes its build's config defaults, so each half makes its own configs.
+    genesis_args=("$split_target/release/sui" "$here/cluster.tmp" "$target/release/sui")
+    for h in $validators; do
+        if [[ " $split_hosts " != *" $h "* ]]; then genesis_args+=("$h"); fi
+    done
 fi
 ln -s "$target/release/stress" "$here/bin/stress"
 for h in $hosts; do
@@ -210,8 +231,9 @@ if ! "$venv/bin/python" -c 'import yaml, cryptography' 2>/dev/null; then
     "$venv/bin/pip" install --quiet pyyaml cryptography
 fi
 rm -rf "$here/cluster" "$here/cluster.tmp"
-"$venv/bin/python" "$here/genesis.py" "$genesis_sui" "$here/cluster.tmp"
+"$venv/bin/python" "$here/genesis.py" "${genesis_args[@]}"
 mv "$here/cluster.tmp" "$here/cluster"
 
-exec "$derp_bin" run --manifest "$here/run.yaml" --capture --capture-stderr \
+echo "process output: $scratch/stdout.N and stderr.N; run.failure in the report names a failed process"
+exec "$derp_bin" run -v --manifest "$here/run.yaml" --capture --capture-stderr \
     --scratch "$scratch" "$@"

@@ -11,7 +11,10 @@ that follows validator1's consensus. Writes
     <out>/genesis.blob
     <out>/<host>/node.yaml     for validator1-4, fullnode1, observer-fullnode1
 
-Usage: genesis.py SUI OUT
+Usage: genesis.py SUI OUT [CONFIG_SUI HOST...]
+
+SUI makes the genesis and the validators' configs, except that CONFIG_SUI
+makes the configs of the validators named by HOST.
 """
 
 import base64
@@ -56,28 +59,34 @@ def network_public_key(config):
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
 
-def main(sui, out):
+def generate(sui, template, out):
+    """Write genesis.blob and <validator>-8080.yaml to `out`."""
+    os.makedirs(out)
+    path = out + ".yaml"
+    dump(path, template)
+    subprocess.run(
+        [sui, "genesis", "--from-config", path, "--working-dir", out, "-f"], check=True
+    )
+
+
+def main(sui, out, config_sui=None, *config_hosts):
     os.makedirs(out)
     template = load("genesis.yaml")
-    work = tempfile.mkdtemp()
-    os.makedirs(os.path.join(work, "z"))
-    try:
-        dump(os.path.join(work, "genesis.yaml"), template)
-        subprocess.run(
-            [sui, "genesis", "--from-config", os.path.join(work, "genesis.yaml"),
-             "--working-dir", os.path.join(work, "z"), "-f"],
-            check=True,
-        )
-        shutil.move(os.path.join(work, "z", "genesis.blob"), out)
+    overlay = load("validator.yaml")
+    with tempfile.TemporaryDirectory() as work:
+        generated = os.path.join(work, "genesis")
+        generate(sui, template, generated)
+        shutil.move(os.path.join(generated, "genesis.blob"), out)
+        other = os.path.join(work, "other")
+        if config_hosts:
+            generate(config_sui, template, other)
 
-        overlay = load("validator.yaml")
         for validator in template["validator_config_info"]:
             name = validator["name"]
-            with open(os.path.join(work, "z", f"{name}-8080.yaml")) as f:
+            source = other if name in config_hosts else generated
+            with open(os.path.join(source, f"{name}-8080.yaml")) as f:
                 config = merge(yaml.safe_load(f), overlay)
             dump(os.path.join(out, name, "node.yaml"), config)
-    finally:
-        shutil.rmtree(work)
 
     fullnode = load("fullnode.yaml")
     dump(os.path.join(out, "fullnode1", "node.yaml"), fullnode)
@@ -99,6 +108,6 @@ def main(sui, out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2])
+    main(*sys.argv[1:])
