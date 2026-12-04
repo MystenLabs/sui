@@ -11,11 +11,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use sui_kvstore::tables;
+use sui_kvstore::tables::checkpoints::ContentsWithoutSignatures;
 use sui_kvstore::{CheckpointData, TransactionData};
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::proto::sui::rpc::v2::{Checkpoint, ExecutedTransaction, TransactionEffects};
@@ -41,9 +43,10 @@ struct CheckpointTransaction {
     cp_seq: u64,
     /// `None` only for the single item of a checkpoint without transactions.
     digest: Option<TransactionDigest>,
-    /// The checkpoint itself, carried by its last item only, so that item
-    /// closes the checkpoint when the items are regrouped.
-    checkpoint: Option<CheckpointData>,
+    /// The checkpoint and its contents without signatures, carried by its last
+    /// item only, so that item closes the checkpoint when the items are
+    /// regrouped.
+    checkpoint: Option<(CheckpointData, ContentsWithoutSignatures)>,
 }
 
 /// A [`CheckpointTransaction`] with its `transactions` row (`None` exactly
@@ -125,7 +128,8 @@ where
 /// and stage D attaches each transaction's objects, so a transaction's object
 /// read can start once its row and every earlier transaction's row have
 /// arrived, without waiting for the rest of its checkpoint. The transactions
-/// are then regrouped per checkpoint.
+/// are then regrouped per checkpoint, and its contents rebuilt from the
+/// transactions' signatures.
 pub(crate) fn resolve_checkpoints<E>(
     client: BigTableClient,
     read_mask: &FieldMaskTree,
@@ -139,25 +143,8 @@ where
     let columns: Arc<[&'static str]> = list_transactions_columns(read_mask).into();
     let needs_objects = read_mask.contains(Checkpoint::OBJECTS_FIELD);
 
-    // Stage C: one item per transaction -> + its `transactions` row, read in
-    // chunks of digests and emitted in input order.
-    let transaction_stream = pipelined_chunks(
-        flatten_checkpoints(cp_data_stream),
-        transactions_stage.max_seeks_per_read,
-        transactions_stage.concurrency,
-        transactions_stage.min_seeks_per_split_read,
-        SeekUnit::Item,
-        {
-            let client = client.clone();
-            move |items: Vec<CheckpointTransaction>| {
-                let fetch = fetch_checkpoint_transactions(client.clone(), columns.clone(), items);
-                async move {
-                    let rows = fetch.await.map_err(E::from)?;
-                    Ok::<_, E>(rows.map(|row| row.map_err(E::from)).boxed())
-                }
-            }
-        },
-    );
+    let transaction_stream =
+        read_checkpoint_transactions(client.clone(), columns, transactions_stage, cp_data_stream);
 
     // Stage D: each transaction's own objects.
     let with_objects = with_object_maps(
@@ -175,10 +162,68 @@ where
     regroup_checkpoints(with_objects)
 }
 
+/// Resolve the contents of each checkpoint of `cp_data_stream`, for a read mask that renders
+/// contents but neither transactions nor objects: read the `sg` column of the checkpoint's
+/// transactions' rows and rebuild its contents from them. Emits exactly one item per input
+/// checkpoint, in input order, with watermarks in place.
+pub(crate) fn resolve_checkpoint_contents<E>(
+    client: BigTableClient,
+    transactions_stage: ResolvedStageConfig,
+    cp_data_stream: BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, E>>,
+) -> BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, E>>
+where
+    E: From<anyhow::Error> + Send + 'static,
+{
+    let columns: Arc<[&'static str]> = vec![tables::transactions::col::SIGNATURES].into();
+    let transaction_stream =
+        read_checkpoint_transactions(client, columns, transactions_stage, cp_data_stream);
+    let no_objects: ObjectMap = Arc::new(HashMap::new());
+    let without_objects = transaction_stream
+        .map_ok(move |marked| {
+            let no_objects = no_objects.clone();
+            marked.map_item(move |row| (row, no_objects))
+        })
+        .boxed();
+    regroup_checkpoints(without_objects)
+        .map_ok(|marked| marked.map_item(|(cp_seq, cp_data, _, _)| (cp_seq, cp_data)))
+        .boxed()
+}
+
+/// Stage C of the checkpoint resolvers: flatten each checkpoint and read `columns` of each
+/// item's `transactions` row, in chunks of digests, emitted in input order.
+fn read_checkpoint_transactions<E>(
+    client: BigTableClient,
+    columns: Arc<[&'static str]>,
+    transactions_stage: ResolvedStageConfig,
+    cp_data_stream: BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, E>>,
+) -> BoxStream<'static, Result<Watermarked<CheckpointTransactionRow>, E>>
+where
+    E: From<anyhow::Error> + Send + 'static,
+{
+    pipelined_chunks(
+        flatten_checkpoints(cp_data_stream),
+        transactions_stage.max_seeks_per_read,
+        transactions_stage.concurrency,
+        transactions_stage.min_seeks_per_split_read,
+        SeekUnit::Item,
+        move |items: Vec<CheckpointTransaction>| {
+            let fetch = fetch_checkpoint_transactions(client.clone(), columns.clone(), items);
+            async move {
+                let rows = fetch.await.map_err(E::from)?;
+                Ok::<_, E>(rows.map(|row| row.map_err(E::from)).boxed())
+            }
+        },
+    )
+}
+
 /// Flatten each checkpoint into one [`CheckpointTransaction`] per transaction
 /// digest of its contents, in contents order; the last item carries the
 /// checkpoint. A checkpoint without transactions becomes one item with no
 /// digest. Watermarks pass through unchanged.
+///
+/// Contents are always rebuilt from the transactions' signatures, so a row's
+/// `c` column, read from rows written without `cs`, is reduced to the same
+/// [`ContentsWithoutSignatures`] as `cs` and its signatures are dropped.
 fn flatten_checkpoints<E>(
     checkpoints: BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, E>>,
 ) -> BoxStream<'static, Result<Watermarked<CheckpointTransaction>, E>>
@@ -189,18 +234,19 @@ where
         let mut checkpoints = checkpoints;
         while let Some(frame) = checkpoints.next().await {
             match frame? {
-                Watermarked::Item((cp_seq, cp_data)) => {
-                    let mut digests = cp_data
-                        .contents
-                        .as_ref()
-                        .ok_or_else(|| {
-                            E::from(anyhow::anyhow!(
-                                "checkpoint {cp_seq} contents column missing"
-                            ))
-                        })?
-                        .iter()
-                        .map(|d| d.transaction)
-                        .collect::<Vec<TransactionDigest>>();
+                Watermarked::Item((cp_seq, mut cp_data)) => {
+                    let contents = match (
+                        cp_data.contents_without_signatures.take(),
+                        cp_data.contents.take(),
+                    ) {
+                        (Some(contents), _) => contents,
+                        (None, Some(contents)) => ContentsWithoutSignatures::new(&contents),
+                        (None, None) => Err(E::from(anyhow::anyhow!(
+                            "checkpoint {cp_seq} contents columns missing"
+                        )))?,
+                    };
+                    let mut digests: Vec<TransactionDigest> =
+                        contents.iter().map(|d| d.transaction).collect();
                     let last = digests.pop();
                     for digest in digests {
                         yield Watermarked::Item(CheckpointTransaction {
@@ -212,7 +258,7 @@ where
                     yield Watermarked::Item(CheckpointTransaction {
                         cp_seq,
                         digest: last,
-                        checkpoint: Some(cp_data),
+                        checkpoint: Some((cp_data, contents)),
                     });
                 }
                 Watermarked::Watermark(p) => yield Watermarked::Watermark(p),
@@ -351,7 +397,14 @@ where
                         gathered.objects.extend(objects);
                     }
                     match checkpoint {
-                        Some(cp_data) => {
+                        Some((cp_data, contents)) => {
+                            let cp_data = with_rebuilt_contents(
+                                cp_seq,
+                                cp_data,
+                                contents,
+                                &gathered.transactions,
+                            )
+                            .map_err(E::from)?;
                             yield Watermarked::Item((
                                 cp_seq,
                                 cp_data,
@@ -380,6 +433,33 @@ where
     .boxed()
 }
 
+/// Set the contents of `cp_data` to `contents_without_signatures` rebuilt with the user
+/// signatures of `transactions`, its transactions in contents order.
+fn with_rebuilt_contents(
+    cp_seq: u64,
+    mut cp_data: CheckpointData,
+    contents_without_signatures: ContentsWithoutSignatures,
+    transactions: &[TransactionData],
+) -> anyhow::Result<CheckpointData> {
+    let summary = cp_data
+        .summary
+        .as_ref()
+        .context("checkpoint summary column missing")?;
+    let user_signatures = transactions
+        .iter()
+        .map(|tx| {
+            tx.signatures
+                .clone()
+                .with_context(|| format!("transaction {} signatures column missing", tx.digest))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let contents = contents_without_signatures
+        .with_signatures(user_signatures, &summary.content_digest)
+        .with_context(|| format!("checkpoint {cp_seq}: rebuilding contents"))?;
+    cp_data.contents = Some(contents);
+    Ok(cp_data)
+}
+
 /// The internal error of [`regroup_checkpoints`] when `cause` interrupts
 /// checkpoint `cp_seq` before its last transaction.
 fn partly_gathered_checkpoint<E: From<anyhow::Error>>(
@@ -391,13 +471,8 @@ fn partly_gathered_checkpoint<E: From<anyhow::Error>>(
     ))
 }
 
-/// Resolve a single already-fetched checkpoint (the point-get path): drive
-/// `resolve_checkpoints` over a one-item stream and return the sole result.
-/// `resolve_checkpoints` emits exactly one item per input checkpoint (a
-/// checkpoint without transactions reads none) or propagates a fetch error, so
-/// the stream is never empty — hence no "missing result" failure mode. The
-/// stream is read to its end, so no read is dropped before BigTable ends its
-/// response, which would cancel it and reset its HTTP/2 stream.
+/// Resolve a single already-fetched checkpoint (the point-get path) with
+/// `resolve_checkpoints`.
 pub(crate) async fn resolve_checkpoint(
     client: BigTableClient,
     read_mask: &FieldMaskTree,
@@ -406,16 +481,48 @@ pub(crate) async fn resolve_checkpoint(
     cp_seq: u64,
     cp_data: CheckpointData,
 ) -> Result<ResolvedCp, RpcError> {
-    let cp_stream =
-        stream::once(async move { Ok::<_, anyhow::Error>(Watermarked::Item((cp_seq, cp_data))) })
-            .boxed();
-    let stream = resolve_checkpoints(
+    sole_checkpoint(resolve_checkpoints(
         client,
         read_mask,
         transactions_stage,
         objects_stage,
-        cp_stream,
-    );
+        single_checkpoint_stream(cp_seq, cp_data),
+    ))
+    .await
+}
+
+/// Resolve the contents of a single already-fetched checkpoint (the point-get path) with
+/// [`resolve_checkpoint_contents`].
+pub(crate) async fn resolve_contents_of_checkpoint(
+    client: BigTableClient,
+    transactions_stage: ResolvedStageConfig,
+    cp_seq: u64,
+    cp_data: CheckpointData,
+) -> Result<CheckpointData, RpcError> {
+    let (_, cp_data) = sole_checkpoint(resolve_checkpoint_contents(
+        client,
+        transactions_stage,
+        single_checkpoint_stream(cp_seq, cp_data),
+    ))
+    .await?;
+    Ok(cp_data)
+}
+
+fn single_checkpoint_stream(
+    cp_seq: u64,
+    cp_data: CheckpointData,
+) -> BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, anyhow::Error>> {
+    stream::once(async move { Ok(Watermarked::Item((cp_seq, cp_data))) }).boxed()
+}
+
+/// The item of a checkpoint resolver's stream over one checkpoint. The resolvers emit exactly
+/// one item per input checkpoint (a checkpoint without transactions reads none) or propagate a
+/// fetch error, so the stream is never empty. The stream is read to its end, so no read is
+/// dropped before BigTable ends its response, which would cancel it and reset its HTTP/2
+/// stream.
+async fn sole_checkpoint<T>(
+    stream: BoxStream<'static, Result<Watermarked<T>, anyhow::Error>>,
+) -> Result<T, RpcError> {
     futures::pin_mut!(stream);
     let mut resolved = None;
     while let Some(item) = stream.next().await {
@@ -423,7 +530,7 @@ pub(crate) async fn resolve_checkpoint(
             resolved = Some(item);
         }
     }
-    Ok(resolved.expect("resolve_checkpoints emits exactly one item per input checkpoint"))
+    Ok(resolved.expect("checkpoint resolvers emit exactly one item per input checkpoint"))
 }
 
 /// A transaction found by [`resolve_transactions`], with the objects its read
@@ -566,33 +673,19 @@ pub(crate) fn compute_object_keys(source: &TransactionData) -> BTreeSet<ObjectKe
     }
 }
 
-/// Checkpoint-table columns needed for `mask`. Always includes `s` (summary);
-/// adds `sg` (signatures) and `c` (contents) when requested.
-pub(crate) fn checkpoint_columns(mask: &FieldMaskTree) -> Vec<&'static str> {
+/// Checkpoint-table columns the list/get checkpoint handlers need for `mask`: `s` (summary)
+/// always; `sg` (signatures) when requested or on the heavy (transactions/objects) path, which
+/// reconstructs `CertifiedCheckpointSummary`; and, when contents are requested or on the heavy
+/// path, which enumerates tx digests, both contents columns. A row has `cs`, `c`, or both, and
+/// [`flatten_checkpoints`] uses `cs` when the row has it.
+pub(crate) fn checkpoint_columns(mask: &FieldMaskTree, needs_full: bool) -> Vec<&'static str> {
     use tables::checkpoints::col;
     let mut columns = vec![col::SUMMARY];
-    if mask.contains(Checkpoint::SIGNATURE_FIELD) {
+    if needs_full || mask.contains(Checkpoint::SIGNATURE_FIELD) {
         columns.push(col::SIGNATURES);
     }
-    if mask.contains(Checkpoint::CONTENTS_FIELD) {
-        columns.push(col::CONTENTS);
-    }
-    columns
-}
-
-/// Checkpoint-table columns for the list/get checkpoint handlers. The heavy
-/// (transactions/objects) path additionally needs `signatures` (to reconstruct
-/// `CertifiedCheckpointSummary`) and `contents` (to enumerate tx digests).
-pub(crate) fn list_checkpoint_columns(mask: &FieldMaskTree, needs_full: bool) -> Vec<&'static str> {
-    use tables::checkpoints::col;
-    let mut columns = checkpoint_columns(mask);
-    if needs_full {
-        if !columns.contains(&col::CONTENTS) {
-            columns.push(col::CONTENTS);
-        }
-        if !columns.contains(&col::SIGNATURES) {
-            columns.push(col::SIGNATURES);
-        }
+    if needs_full || mask.contains(Checkpoint::CONTENTS_FIELD) {
+        columns.extend([col::CONTENTS, col::CONTENTS_WITHOUT_SIGNATURES]);
     }
     columns
 }
@@ -650,8 +743,8 @@ fn transaction_columns_for_mask(mask: &FieldMaskTree, needs_objects: bool) -> Ve
 
 /// Transaction-table columns needed to resolve a checkpoint's transactions. The
 /// merge target (`full_checkpoint_content::ExecutedTransaction`) has non-Option
-/// `transaction`/`effects`, so `td`+`ef` are always fetched; object resolution
-/// also needs `ul`.
+/// `transaction`/`effects`, so `td`+`ef` are always fetched, and `sg` rebuilds
+/// the checkpoint's contents; object resolution also needs `ul`.
 pub(crate) fn list_transactions_columns(mask: &FieldMaskTree) -> Vec<&'static str> {
     use tables::transactions::col;
     let mut columns = if let Some(submask) = mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
@@ -662,7 +755,7 @@ pub(crate) fn list_transactions_columns(mask: &FieldMaskTree) -> Vec<&'static st
         vec![col::CHECKPOINT_NUMBER, col::TIMESTAMP]
     };
     // Required to construct the merge target faithfully.
-    for c in [col::DATA, col::EFFECTS] {
+    for c in [col::DATA, col::EFFECTS, col::SIGNATURES] {
         if !columns.contains(&c) {
             columns.push(c);
         }
@@ -684,6 +777,8 @@ mod tests {
     use sui_types::base_types::ExecutionDigests;
     use sui_types::digests::TransactionEffectsDigest;
     use sui_types::messages_checkpoint::CheckpointContents;
+    use sui_types::signature::GenericSignature;
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
     use crate::bigtable_client::Metrics;
     use crate::v2::test_utils::{
@@ -702,22 +797,30 @@ mod tests {
         TransactionDigest::new(bytes)
     }
 
-    /// A checkpoint whose `contents` enumerate `digests` in order. `summary`
-    /// and `signatures` stay `None` — the resolver tests don't render.
+    /// A checkpoint whose `contents` enumerate `digests` in order, with no user signatures, and
+    /// whose summary commits to those contents. `signatures` stays `None`: the resolver tests
+    /// don't render.
     fn checkpoint_data(digests: &[TransactionDigest]) -> CheckpointData {
         let contents = CheckpointContents::new_with_digests_only_for_tests(
             digests
                 .iter()
                 .map(|d| ExecutionDigests::new(*d, TransactionEffectsDigest::ZERO)),
         );
+        let mut summary = TestCheckpointBuilder::new(0)
+            .build_checkpoint()
+            .summary
+            .data()
+            .clone();
+        summary.content_digest = *contents.digest();
         CheckpointData {
-            summary: None,
+            summary: Some(summary),
             contents: Some(contents),
             signatures: None,
+            contents_without_signatures: None,
         }
     }
 
-    /// Insert a minimal transaction row (just the small metadata columns) so
+    /// Insert a minimal transaction row (the small metadata columns and no user signatures) so
     /// `tables::transactions::decode` succeeds for `digest`.
     async fn insert_tx_row(mock: &MockBigtableServer, digest: TransactionDigest) {
         mock.insert_row(
@@ -731,6 +834,10 @@ mod tests {
                 (
                     tables::transactions::col::TIMESTAMP,
                     Bytes::from(bcs::to_bytes(&0u64).unwrap()),
+                ),
+                (
+                    tables::transactions::col::SIGNATURES,
+                    Bytes::from(bcs::to_bytes(&Vec::<GenericSignature>::new()).unwrap()),
                 ),
             ],
         )
@@ -1012,9 +1119,10 @@ mod tests {
         let checkpoint = two_transaction_object_checkpoint();
         insert_checkpoint_rows(&mock, &checkpoint).await;
         let cp_data = CheckpointData {
-            summary: None,
+            summary: Some(checkpoint.summary.data().clone()),
             contents: Some(checkpoint.contents.clone()),
             signatures: None,
+            contents_without_signatures: None,
         };
         let read_mask = FieldMaskTree::from(FieldMask::from_paths(["objects"]));
         let out = run_resolver(client, &read_mask, vec![(0, cp_data)])
@@ -1053,7 +1161,7 @@ mod tests {
         let item = CheckpointTransaction {
             cp_seq,
             digest: Some(digest(digest_index)),
-            checkpoint: last.then(|| checkpoint_data(&[])),
+            checkpoint: last.then(|| (checkpoint_data(&[]), ContentsWithoutSignatures::V1(vec![]))),
         };
         Ok(Watermarked::Item(((item, None), Arc::new(HashMap::new()))))
     }

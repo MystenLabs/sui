@@ -39,7 +39,7 @@ pub async fn get_checkpoint(
         FieldMaskTree::from(read_mask)
     };
     let needs_full = resolve::needs_transactions_or_objects(&read_mask);
-    let columns = resolve::list_checkpoint_columns(&read_mask, needs_full);
+    let columns = resolve::checkpoint_columns(&read_mask, needs_full);
     let checkpoint = match request.checkpoint_id {
         Some(CheckpointId::Digest(digest)) => {
             let digest = digest.parse::<CheckpointDigest>().map_err(|e| {
@@ -87,6 +87,15 @@ pub async fn get_checkpoint(
             objects_stage,
         )
         .await?
+    } else if read_mask.contains(Checkpoint::CONTENTS_FIELD) {
+        let checkpoint = resolve::resolve_contents_of_checkpoint(
+            client,
+            stages.stage(PipelineStage::Transactions),
+            checkpoint_sequence_number(&checkpoint)?,
+            checkpoint,
+        )
+        .await?;
+        render::checkpoint_to_response(checkpoint, &read_mask)?
     } else {
         render::checkpoint_to_response(checkpoint, &read_mask)?
     };
@@ -102,11 +111,7 @@ async fn resolve_full_checkpoint(
     transactions_stage: ResolvedStageConfig,
     objects_stage: ResolvedStageConfig,
 ) -> Result<Checkpoint, RpcError> {
-    let cp_seq = checkpoint
-        .summary
-        .as_ref()
-        .map(|s| s.sequence_number)
-        .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))?;
+    let cp_seq = checkpoint_sequence_number(&checkpoint)?;
 
     let (_, cp_data, txs, objects) = resolve::resolve_checkpoint(
         client,
@@ -121,16 +126,34 @@ async fn resolve_full_checkpoint(
     render::render_full_checkpoint(cp_data, txs, objects, read_mask)
 }
 
+fn checkpoint_sequence_number(checkpoint: &CheckpointData) -> Result<u64, RpcError> {
+    checkpoint
+        .summary
+        .as_ref()
+        .map(|s| s.sequence_number)
+        .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use sui_kvstore::tables::checkpoints_by_digest;
-    use sui_kvstore::testing::{MockBigtableServer, insert_checkpoint_rows};
+    use bytes::Bytes;
+    use sui_kvstore::tables::checkpoints::col;
+    use sui_kvstore::tables::{checkpoints_by_digest, transactions};
+    use sui_kvstore::testing::{
+        MockBigtableServer, ReadRowsResponseOrder, insert_checkpoint_rows,
+        insert_checkpoint_rows_with,
+    };
+    use sui_types::crypto::{AccountKeyPair, Signature, get_key_pair};
+    use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
+    use sui_types::messages_checkpoint::CheckpointContents;
+    use sui_types::signature::GenericSignature;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
     use super::*;
     use crate::bigtable_client::{Metrics, stage};
+    use crate::v2::test_utils::checkpoints_with_user_signatures;
 
     /// A mock BigTable holding checkpoints 0 and 1, one transaction each, both findable by
     /// digest. Returns the mock, its server task, a client connected to it, and checkpoint 1's
@@ -312,6 +335,138 @@ mod tests {
             );
         }
 
+        server.abort();
+    }
+
+    /// Which contents columns a checkpoint's row has.
+    #[derive(Clone, Copy, Debug)]
+    enum ContentsColumns {
+        OnlyC,
+        OnlyCs,
+        Both,
+    }
+
+    impl ContentsColumns {
+        fn keeps(self, column: &str) -> bool {
+            match self {
+                Self::OnlyC => column != col::CONTENTS_WITHOUT_SIGNATURES,
+                Self::OnlyCs => column != col::CONTENTS,
+                Self::Both => true,
+            }
+        }
+    }
+
+    /// A mock BigTable holding [`checkpoints_with_user_signatures`], whose `checkpoints` rows
+    /// have the contents columns `contents_columns`, and which returns rows in the reverse of
+    /// the order a read asks for them. Returns the mock, its server task, a request client
+    /// connected to it, and the checkpoints.
+    async fn signed_checkpoint_replica(
+        contents_columns: ContentsColumns,
+    ) -> (
+        MockBigtableServer,
+        tokio::task::JoinHandle<()>,
+        BigTableClient,
+        [FullCheckpoint; 2],
+    ) {
+        let mock = MockBigtableServer::new();
+        let (addr, server) = mock.start().await.expect("start mock BigTable");
+        let kv_client = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".into())
+            .await
+            .expect("connect to mock BigTable");
+        let checkpoints = checkpoints_with_user_signatures();
+        for checkpoint in &checkpoints {
+            insert_checkpoint_rows_with(&mock, checkpoint, |column| contents_columns.keeps(column))
+                .await;
+        }
+        mock.set_read_rows_response_order(ReadRowsResponseOrder::ReverseRequestOrder)
+            .await;
+        let client = BigTableClient::new(kv_client, 2, Metrics::for_testing().0, "test");
+        (mock, server, client, checkpoints)
+    }
+
+    fn served_contents(response: GetCheckpointResponse) -> CheckpointContents {
+        response
+            .checkpoint
+            .and_then(|checkpoint| checkpoint.contents)
+            .and_then(|contents| contents.bcs)
+            .expect("response carries the contents' BCS")
+            .deserialize()
+            .expect("contents BCS decodes")
+    }
+
+    /// GetCheckpoint serves the contents of checkpoint 0, which has two transactions, rebuilt
+    /// from the row's contents column and the signatures in its transactions' rows, which are
+    /// read back in reverse order: for a row with only `c`, only `cs`, or both, and with or
+    /// without the checkpoint's transactions in the read mask.
+    #[tokio::test]
+    async fn contents_are_rebuilt_from_transaction_signatures() {
+        for row in [
+            ContentsColumns::OnlyC,
+            ContentsColumns::OnlyCs,
+            ContentsColumns::Both,
+        ] {
+            for paths in [&["contents"][..], &["contents", "transactions.digest"]] {
+                let (_mock, server, client, checkpoints) = signed_checkpoint_replica(row).await;
+                let mut request = GetCheckpointRequest::default();
+                request.checkpoint_id = Some(CheckpointId::SequenceNumber(0));
+                request.read_mask = Some(FieldMask::from_paths(paths));
+                let response = get_checkpoint(
+                    client,
+                    &StagesConfig::default(),
+                    ServedHeight {
+                        checkpoint: 1,
+                        epoch: 0,
+                    },
+                    request,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{row:?}, {paths:?}: {error:?}"));
+                assert_eq!(
+                    *served_contents(response).digest(),
+                    checkpoints[0].summary.content_digest,
+                    "{row:?}, {paths:?}"
+                );
+                server.abort();
+            }
+        }
+    }
+
+    /// Contents come from the transactions' signatures even when the row has `c`, which holds
+    /// signatures of its own: a transaction whose row holds another signature than `c` makes
+    /// the rebuilt contents disagree with the summary, which is `Internal`.
+    #[tokio::test]
+    async fn contents_ignore_the_signatures_in_c() {
+        let (mock, server, client, checkpoints) =
+            signed_checkpoint_replica(ContentsColumns::OnlyC).await;
+        let (_, keypair) = get_key_pair::<AccountKeyPair>();
+        let other_signatures = vec![GenericSignature::Signature(Signature::new_hashed(
+            b"other", &keypair,
+        ))];
+        mock.insert_row(
+            transactions::NAME,
+            transactions::encode_key(&checkpoints[0].transactions[1].transaction.digest()),
+            [(
+                transactions::col::SIGNATURES,
+                Bytes::from(bcs::to_bytes(&other_signatures).unwrap()),
+            )],
+        )
+        .await;
+
+        let mut request = GetCheckpointRequest::default();
+        request.checkpoint_id = Some(CheckpointId::SequenceNumber(0));
+        request.read_mask = Some(FieldMask::from_paths(["contents"]));
+        let response = get_checkpoint(
+            client,
+            &StagesConfig::default(),
+            ServedHeight {
+                checkpoint: 1,
+                epoch: 0,
+            },
+            request,
+        )
+        .await;
+        let status = tonic::Status::from(response.expect_err("contents do not rebuild"));
+        assert_eq!(status.code(), tonic::Code::Internal);
         server.abort();
     }
 }

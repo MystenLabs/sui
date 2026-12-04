@@ -221,13 +221,26 @@ pub use crate::bigtable::mock_server::{MockBigtableServer, ReadRowsCall, ReadRow
 /// Inserts checkpoint, transaction-sequence, transaction, and object rows into mock BigTable.
 #[cfg(any(test, feature = "testing"))]
 pub async fn insert_checkpoint_rows(mock: &MockBigtableServer, checkpoint: &Checkpoint) {
+    insert_checkpoint_rows_with(mock, checkpoint, |_| true).await
+}
+
+/// [`insert_checkpoint_rows`], keeping only the `checkpoints` columns `keep_column` accepts, to
+/// stand for rows written by an indexer version that wrote fewer columns.
+#[cfg(any(test, feature = "testing"))]
+pub async fn insert_checkpoint_rows_with(
+    mock: &MockBigtableServer,
+    checkpoint: &Checkpoint,
+    keep_column: impl Fn(&str) -> bool,
+) {
     use crate::tables::{checkpoints, objects, transactions, tx_seq_digest};
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::storage::ObjectKey;
     let summary = checkpoint.summary.data();
     let checkpoint_number = summary.sequence_number;
     let row = checkpoints::encode(summary, checkpoint.summary.auth_sig(), &checkpoint.contents)
-        .expect("encode checkpoint");
+        .expect("encode checkpoint")
+        .into_iter()
+        .filter(|(column, _)| keep_column(column));
     let key = checkpoints::encode_key(checkpoint_number);
     mock.insert_row(checkpoints::NAME, key, row).await;
     for object in checkpoint.object_set.iter() {
