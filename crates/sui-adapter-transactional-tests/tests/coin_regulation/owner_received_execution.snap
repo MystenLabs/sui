@@ -42,7 +42,7 @@ task 4, lines 58-66:
 //> 4: sui::coin_regulation::freeze_address<test::regulated_coin::REGULATED_COIN>(Input(4), Input(5), Result(3));
 //> 5: TransferObjects([NestedResult(0,0), NestedResult(0,1)], Result(1));
 //> TransferObjects([NestedResult(0,2)], Result(2))
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [235, 196, 109, 79, 227, 2, 92, 125, 26, 40, 168, 94, 120, 49, 224, 54, 105, 228, 206, 25, 252, 249, 165, 8, 13, 65, 100, 66, 103, 128, 155, 60] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [57, 46, 209, 129, 216, 55, 12, 202, 106, 7, 176, 194, 72, 248, 73, 185, 127, 59, 176, 16, 78, 245, 49, 162, 176, 168, 55, 159, 106, 189, 247, 192] }
 created: object(4,0), object(4,1), object(4,2), object(4,3), object(4,4)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(1,5), object(3,0), object(3,1)
 unchanged_shared: 0x0000000000000000000000000000000000000000000000000000000000000403
@@ -70,7 +70,7 @@ task 7, lines 78-81:
 //# programmable --sender A --inputs object(0xcf) object(1,3) object(3,0)
 //> 0: sui::object::id_address<test::regulated_coin::Parent>(Input(2));
 //> sui::coin_regulation::freeze_address<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Result(0))
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [237, 184, 85, 150, 85, 23, 217, 13, 56, 154, 102, 82, 20, 45, 180, 144, 144, 235, 35, 38, 133, 50, 200, 21, 251, 10, 96, 135, 165, 177, 186, 34] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [140, 134, 180, 244, 125, 163, 254, 34, 184, 48, 64, 222, 97, 190, 226, 62, 126, 39, 100, 132, 117, 52, 34, 137, 195, 86, 165, 182, 111, 120, 227, 94] }
 created: object(7,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,0), object(4,3)
 gas summary: computation_cost: 251000000, storage_cost: 11635600,  storage_rebate: 8465553, non_refundable_storage_fee: 847

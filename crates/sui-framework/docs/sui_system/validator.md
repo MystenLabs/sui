@@ -49,8 +49,6 @@ title: Module `sui_system::validator`
 -  [Function `next_epoch_worker_address`](#sui_system_validator_next_epoch_worker_address)
 -  [Function `next_epoch_protocol_pubkey_bytes`](#sui_system_validator_next_epoch_protocol_pubkey_bytes)
 -  [Function `next_epoch_proof_of_possession`](#sui_system_validator_next_epoch_proof_of_possession)
--  [Function `pq_pubkey`](#sui_system_validator_pq_pubkey)
--  [Function `next_epoch_pq_pubkey`](#sui_system_validator_next_epoch_pq_pubkey)
 -  [Function `pq_pubkeys`](#sui_system_validator_pq_pubkeys)
 -  [Function `metadata_pq_pubkey`](#sui_system_validator_metadata_pq_pubkey)
 -  [Function `next_epoch_network_pubkey_bytes`](#sui_system_validator_next_epoch_network_pubkey_bytes)
@@ -1987,57 +1985,6 @@ Returns true if the validator is preactive.
 
 </details>
 
-<a name="sui_system_validator_pq_pubkey"></a>
-
-## Function `pq_pubkey`
-
-The post-quantum public key that this validator has in <code>role</code>, if it has one.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_pq_pubkey">pq_pubkey</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>, role: u8): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_pq_pubkey">pq_pubkey</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>, role: u8): Option&lt;vector&lt;u8&gt;&gt; {
-    self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_pq_pubkey">pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>false</b> })
-}
-</code></pre>
-
-
-
-</details>
-
-<a name="sui_system_validator_next_epoch_pq_pubkey"></a>
-
-## Function `next_epoch_pq_pubkey`
-
-The post-quantum public key that this validator has in <code>role</code> from the next epoch, if it
-staged one.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_next_epoch_pq_pubkey">next_epoch_pq_pubkey</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>, role: u8): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_next_epoch_pq_pubkey">next_epoch_pq_pubkey</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>, role: u8): Option&lt;vector&lt;u8&gt;&gt; {
-    self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_pq_pubkey">pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>true</b> })
-}
-</code></pre>
-
-
-
-</details>
-
 <a name="sui_system_validator_pq_pubkeys"></a>
 
 ## Function `pq_pubkeys`
@@ -2063,7 +2010,7 @@ The current and the staged post-quantum public keys of this validator.
             vector[<b>false</b>, <b>true</b>].do!(|next_epoch| {
                 self
                     .<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>
-                    .<a href="../sui_system/validator.md#sui_system_validator_pq_pubkey">pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch })
+                    .pq_pubkey(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch })
                     .do!(|pubkey| pubkeys.push_back(pubkey));
             });
         });

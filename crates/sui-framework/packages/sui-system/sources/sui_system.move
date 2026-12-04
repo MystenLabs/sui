@@ -532,7 +532,7 @@ public entry fun update_candidate_validator_network_pubkey(
 
 /// Update the post-quantum public key that a validator has in `role`.
 /// The change will only take effects starting from the next epoch.
-public fun update_validator_next_epoch_pq_pubkey(
+entry fun update_validator_next_epoch_pq_pubkey(
     self: &mut SuiSystemState,
     role: u8,
     pubkey: vector<u8>,
@@ -545,7 +545,7 @@ public fun update_validator_next_epoch_pq_pubkey(
 }
 
 /// Update the post-quantum public key that a candidate validator has in `role`.
-public fun update_candidate_validator_pq_pubkey(
+entry fun update_candidate_validator_pq_pubkey(
     self: &mut SuiSystemState,
     role: u8,
     pubkey: vector<u8>,
