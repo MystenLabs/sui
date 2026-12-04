@@ -296,9 +296,7 @@ title: Module `sui_system::validator`
 
 ## Struct `PqPubkeyKey`
 
-The key in <code><a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>.extra_fields</code> of the post-quantum public key that the validator
-has in <code>role</code>. With <code>next_epoch</code>, the key takes effect in the next epoch and replaces the
-current one.
+The key in <code><a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>.extra_fields</code> of one post-quantum public key of the validator.
 
 The value is a <code>vector&lt;u8&gt;</code>: the flag of the signature scheme, then the public key bytes.
 The key is stored in the bag because of its size. The system state object holds the metadata
@@ -319,11 +317,20 @@ of all active validators, and transactions write that object.
 <code>role: u8</code>
 </dt>
 <dd>
+ What the validator uses the key for. It is one of the <code>PQ_PUBKEY_ROLE_*</code> constants. A
+ validator signs checkpoints, TLS handshakes and consensus blocks with different keys, so
+ it has one post-quantum key for each of these roles.
 </dd>
 <dt>
 <code>next_epoch: bool</code>
 </dt>
 <dd>
+ False for the key that the validator uses in the current epoch. True for the key that the
+ validator registered to use from the next epoch.
+ The other validators read the keys of the committee at the start of an epoch and use them
+ for the whole epoch. A key that changed in the middle of an epoch would not match what
+ they hold. So an active validator registers a key under <code>next_epoch: <b>true</b></code>, and the epoch
+ change moves it to <code>next_epoch: <b>false</b></code>, where it replaces the current key.
 </dd>
 </dl>
 

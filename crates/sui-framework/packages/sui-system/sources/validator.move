@@ -125,15 +125,23 @@ public struct ValidatorMetadata has store {
     extra_fields: Bag,
 }
 
-/// The key in `ValidatorMetadata.extra_fields` of the post-quantum public key that the validator
-/// has in `role`. With `next_epoch`, the key takes effect in the next epoch and replaces the
-/// current one.
+/// The key in `ValidatorMetadata.extra_fields` of one post-quantum public key of the validator.
 ///
 /// The value is a `vector<u8>`: the flag of the signature scheme, then the public key bytes.
 /// The key is stored in the bag because of its size. The system state object holds the metadata
 /// of all active validators, and transactions write that object.
 public struct PqPubkeyKey has copy, drop, store {
+    /// What the validator uses the key for. It is one of the `PQ_PUBKEY_ROLE_*` constants. A
+    /// validator signs checkpoints, TLS handshakes and consensus blocks with different keys, so
+    /// it has one post-quantum key for each of these roles.
     role: u8,
+    /// False for the key that the validator uses in the current epoch. True for the key that the
+    /// validator registered to use from the next epoch.
+    ///
+    /// The other validators read the keys of the committee at the start of an epoch and use them
+    /// for the whole epoch. A key that changed in the middle of an epoch would not match what
+    /// they hold. So an active validator registers a key under `next_epoch: true`, and the epoch
+    /// change moves it to `next_epoch: false`, where it replaces the current key.
     next_epoch: bool,
 }
 
