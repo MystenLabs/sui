@@ -1764,8 +1764,9 @@ async fn test_seize_with_address_balance_gas_short_of_either_reservation() {
 /// A party `SeizeAuth` destroyed earlier in the same commit is unavailable to a later seize. A
 /// balance seize and a coin seize that name it fail with `InputObjectDeleted` and take nothing.
 ///
-/// Ignored because `coin_regulation` has no party transfer for a `SeizeAuth`. With one, the
-/// unavailable `SeizeAuth` fails `check_certificate_input`, and every validator panics.
+/// Ignored because only an address-owned `SeizeAuth` is usable. Party support needs the certificate
+/// checks to skip seize authorization when a consensus input is unavailable, or every validator
+/// panics.
 #[sim_test]
 #[ignore]
 async fn test_seize_after_party_seize_auth_destroyed_in_same_commit() {

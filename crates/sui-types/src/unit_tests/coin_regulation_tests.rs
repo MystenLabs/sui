@@ -327,15 +327,11 @@ fn sender_seize_auths_are_owned_by_the_sender_and_usable() {
     ];
     assert_eq!(
         sender_seize_auths(sender, 2, &inputs),
-        SeizeAuths::from([(a, GAS::type_tag()), (b, GAS::type_tag())])
+        SeizeAuths::from([(a, GAS::type_tag())])
     );
     assert_eq!(
         sender_seize_auths(sender, 3, &inputs),
-        SeizeAuths::from([
-            (a, GAS::type_tag()),
-            (b, GAS::type_tag()),
-            (d, GAS::type_tag())
-        ])
+        SeizeAuths::from([(a, GAS::type_tag()), (d, GAS::type_tag())])
     );
 }
 

@@ -3576,16 +3576,8 @@ impl TransactionDataAPI for TransactionDataV1 {
                     "Specified seize auth {seize_auth} not found among the tx inputs"
                 )));
             };
-            let sender_owned = match &object.owner {
-                Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
-                    *owner == self.sender()
-                }
-                Owner::ObjectOwner(_)
-                | Owner::Shared { .. }
-                | Owner::Immutable
-                | Owner::Party { .. } => false,
-            };
-            if !sender_owned {
+            // See `sender_seize_auths` for why a SeizeAuth must be address-owned.
+            if object.owner != Owner::AddressOwner(self.sender()) {
                 return Err(invalid(format!(
                     "Seize auth {seize_auth} is not owned by the transaction sender"
                 )));

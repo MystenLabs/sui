@@ -709,6 +709,15 @@ fn test_check_seize_auth_inputs() {
     );
     assert!(err.contains("not owned by the transaction sender"), "{err}");
 
+    // Owned by the sender through consensus.
+    let mut consensus_owned = auth.clone();
+    consensus_owned.owner = Owner::ConsensusAddressOwner {
+        start_version: SequenceNumber::from_u64(1),
+        owner: sender,
+    };
+    let err = check_err(&tx, &[&consensus_owned]);
+    assert!(err.contains("not owned by the transaction sender"), "{err}");
+
     // For another coin type.
     let other_type = seize_auth_object(balance_gas_type_tag(), frozen, sender);
     let err = check_err(&seize_tx(sender, &[(frozen, &other_type)]), &[&other_type]);

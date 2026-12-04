@@ -255,7 +255,9 @@ pub fn is_seize_auth_for(
 /// address's freeze for `T`. Signing allows one SeizeAuth per frozen address in a transaction.
 pub type SeizeAuths = BTreeMap<SuiAddress, TypeTag>;
 
-/// The SeizeAuths in `inputs` that `sender` owns and can use in `epoch`.
+/// The SeizeAuths in `inputs` that `sender` owns and can use in `epoch`. Only an address-owned
+/// SeizeAuth counts: a consensus one can be unavailable at execution, and the certificate checks
+/// treat a missing SeizeAuth as fatal.
 pub fn sender_seize_auths<'a>(
     sender: SuiAddress,
     epoch: EpochId,
@@ -263,16 +265,7 @@ pub fn sender_seize_auths<'a>(
 ) -> SeizeAuths {
     let mut seize_auths = SeizeAuths::new();
     for input in inputs {
-        let sender_owned = match &input.owner {
-            Owner::AddressOwner(owner) | Owner::ConsensusAddressOwner { owner, .. } => {
-                *owner == sender
-            }
-            Owner::ObjectOwner(_)
-            | Owner::Shared { .. }
-            | Owner::Immutable
-            | Owner::Party { .. } => false,
-        };
-        if !sender_owned {
+        if input.owner != Owner::AddressOwner(sender) {
             continue;
         }
         let Some((coin_type, frozen_address, frozen_epoch)) = parse_seize_auth(input) else {
