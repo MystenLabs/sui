@@ -1730,7 +1730,9 @@ impl Merge<&crate::zk_login_authenticator::ZkLoginAuthenticator> for ZkLoginAuth
                     self.inputs = Some(authenticator.inputs.into());
                 }
             }
-            // When the sdk conversion fails, only the address seed of the inputs is available.
+            // The sdk conversion fails for every authenticator: sui-types serializes
+            // `ZkLoginAuthenticator` as a struct, while sui-sdk-types expects the flag-prefixed
+            // signature bytes. Only the address seed of the inputs is then available.
             Err(_) => {
                 if inputs_selected {
                     let mut inputs = ZkLoginInputs::default();
@@ -4030,6 +4032,7 @@ mod tests {
     /// types the same way the RPC handlers validate them.
     mod read_mask {
         use crate::base_types::SequenceNumber;
+        use crate::crypto::SuiSignature as _;
         use crate::crypto::{Signature, SuiKeyPair};
         use crate::effects::TransactionEffects;
         use crate::messages_checkpoint::CheckpointContents;
@@ -4240,21 +4243,44 @@ mod tests {
             );
         }
 
-        /// The full rendering of a multisig, built field by field from the source signature.
-        #[test]
-        fn multisig_unqualified_mask_renders_every_field() {
-            let [_, _, signature, _, _] = signatures();
-            let GenericSignature::MultiSig(multisig) = &signature else {
-                panic!("expected a multisig");
-            };
-            let schemes = [
-                proto::SignatureScheme::Mldsa65,
-                proto::SignatureScheme::Ed25519,
-            ];
+        fn expected_simple(signature: &Signature) -> proto::SimpleSignature {
+            let mut message = proto::SimpleSignature::default();
+            message.set_scheme(match signature.scheme() {
+                crate::crypto::SignatureScheme::ED25519 => proto::SignatureScheme::Ed25519,
+                crate::crypto::SignatureScheme::Secp256k1 => proto::SignatureScheme::Secp256k1,
+                crate::crypto::SignatureScheme::Secp256r1 => proto::SignatureScheme::Secp256r1,
+                crate::crypto::SignatureScheme::MLDSA65 => proto::SignatureScheme::Mldsa65,
+                other => panic!("not a simple signature scheme: {other:?}"),
+            });
+            message.signature = Some(signature.signature_bytes().to_vec().into());
+            message.public_key = Some(signature.public_key_bytes().to_vec().into());
+            message
+        }
 
+        fn expected_user_signature(
+            signature: &GenericSignature,
+            scheme: proto::SignatureScheme,
+            arm: Arm,
+        ) -> proto::UserSignature {
+            let mut bcs = proto::Bcs::from(signature.as_ref().to_vec());
+            bcs.name = Some("UserSignatureBytes".to_owned());
+            let mut message = proto::UserSignature::default();
+            message.bcs = Some(bcs);
+            message.set_scheme(scheme);
+            message.signature = Some(arm);
+            message
+        }
+
+        /// The members and committee of a multisig whose members have `schemes`, without
+        /// either bitmap.
+        fn expected_multisig_members(
+            signatures: &[crate::crypto::CompressedSignature],
+            committee_members: &[(crate::crypto::PublicKey, crate::multisig::WeightUnit)],
+            threshold: u32,
+            schemes: [proto::SignatureScheme; 2],
+        ) -> proto::MultisigAggregatedSignature {
             let mut aggregated = proto::MultisigAggregatedSignature::default();
-            aggregated.signatures = multisig
-                .get_sigs()
+            aggregated.signatures = signatures
                 .iter()
                 .zip_eq(schemes)
                 .map(|(member_signature, scheme)| {
@@ -4264,11 +4290,8 @@ mod tests {
                     message
                 })
                 .collect();
-            aggregated.bitmap = Some(multisig.get_bitmap().into());
             let mut committee = proto::MultisigCommittee::default();
-            committee.members = multisig
-                .get_pk()
-                .pubkeys()
+            committee.members = committee_members
                 .iter()
                 .zip_eq(schemes)
                 .map(|((public_key, weight), scheme)| {
@@ -4281,24 +4304,161 @@ mod tests {
                     member
                 })
                 .collect();
-            committee.threshold = Some(2);
+            committee.threshold = Some(threshold);
             aggregated.committee = Some(committee);
+            aggregated
+        }
 
-            let mut bcs = proto::Bcs::from(signature.as_ref().to_vec());
-            bcs.name = Some("UserSignatureBytes".to_owned());
-            let mut expected = proto::UserSignature::default();
-            expected.bcs = Some(bcs);
-            expected.set_scheme(proto::SignatureScheme::Multisig);
-            expected.signature = Some(Arm::Multisig(aggregated));
-
+        /// Checks the full rendering of `signature` under the wildcard mask and under the
+        /// unqualified mask `bcs,scheme,<arm_path>` against `expected`, which the caller builds
+        /// field by field from the source signature.
+        fn assert_renders_every_field(
+            signature: &GenericSignature,
+            arm_path: &str,
+            expected: &proto::UserSignature,
+        ) {
             assert_eq!(
-                proto::UserSignature::merge_from(&signature, &FieldMaskTree::new_wildcard()),
+                &proto::UserSignature::merge_from(signature, &FieldMaskTree::new_wildcard()),
                 expected,
             );
             assert_eq!(
-                render_signature(&signature, "bcs,scheme,multisig"),
-                expected
+                &render_signature(signature, &format!("bcs,scheme,{arm_path}")),
+                expected,
             );
+        }
+
+        #[test]
+        fn simple_unqualified_mask_renders_every_field() {
+            let [ed25519, mldsa65, ..] = signatures();
+            for (signature, scheme) in [
+                (ed25519, proto::SignatureScheme::Ed25519),
+                (mldsa65, proto::SignatureScheme::Mldsa65),
+            ] {
+                let GenericSignature::Signature(simple) = &signature else {
+                    panic!("expected a simple signature");
+                };
+                let expected = expected_user_signature(
+                    &signature,
+                    scheme,
+                    Arm::Simple(expected_simple(simple)),
+                );
+                assert_renders_every_field(&signature, "simple", &expected);
+            }
+        }
+
+        #[test]
+        fn multisig_unqualified_mask_renders_every_field() {
+            let [_, _, signature, _, _] = signatures();
+            let GenericSignature::MultiSig(multisig) = &signature else {
+                panic!("expected a multisig");
+            };
+            let mut aggregated = expected_multisig_members(
+                multisig.get_sigs(),
+                multisig.get_pk().pubkeys(),
+                2,
+                [
+                    proto::SignatureScheme::Mldsa65,
+                    proto::SignatureScheme::Ed25519,
+                ],
+            );
+            aggregated.bitmap = Some(multisig.get_bitmap().into());
+            let expected = expected_user_signature(
+                &signature,
+                proto::SignatureScheme::Multisig,
+                Arm::Multisig(aggregated),
+            );
+            assert_renders_every_field(&signature, "multisig", &expected);
+        }
+
+        /// A legacy multisig carries `legacy_bitmap` and leaves `bitmap` unset.
+        #[test]
+        fn legacy_multisig_unqualified_mask_renders_every_field() {
+            let message = IntentMessage::new(
+                Intent::sui_transaction(),
+                PersonalMessage {
+                    message: b"hello".to_vec(),
+                },
+            );
+            let keys = crate::utils::keys();
+            let committee = crate::multisig_legacy::MultiSigPublicKeyLegacy::new(
+                vec![keys[0].public(), keys[1].public()],
+                vec![1, 1],
+                2,
+            )
+            .unwrap();
+            let legacy = crate::multisig_legacy::MultiSigLegacy::combine(
+                vec![
+                    Signature::new_secure(&message, &keys[0]).into(),
+                    Signature::new_secure(&message, &keys[1]).into(),
+                ],
+                committee,
+            )
+            .unwrap();
+
+            let mut aggregated = expected_multisig_members(
+                legacy.get_sigs(),
+                legacy.get_pk().pubkeys(),
+                2,
+                [
+                    proto::SignatureScheme::Ed25519,
+                    proto::SignatureScheme::Secp256k1,
+                ],
+            );
+            let mut legacy_bitmap = Vec::new();
+            legacy
+                .get_bitmap()
+                .serialize_into(&mut legacy_bitmap)
+                .unwrap();
+            aggregated.legacy_bitmap = Some(legacy_bitmap.into());
+
+            let signature = GenericSignature::MultiSigLegacy(legacy);
+            let expected = expected_user_signature(
+                &signature,
+                proto::SignatureScheme::Multisig,
+                Arm::Multisig(aggregated),
+            );
+            assert_renders_every_field(&signature, "multisig", &expected);
+        }
+
+        #[test]
+        fn passkey_unqualified_mask_renders_every_field() {
+            let [_, _, _, signature, _] = signatures();
+            let GenericSignature::PasskeyAuthenticator(passkey) = &signature else {
+                panic!("expected a passkey");
+            };
+            let mut authenticator = proto::PasskeyAuthenticator::default();
+            authenticator.authenticator_data = Some(passkey.authenticator_data().to_vec().into());
+            authenticator.client_data_json = Some(passkey.client_data_json().to_owned());
+            authenticator.signature = Some(expected_simple(&passkey.signature()));
+            let expected = expected_user_signature(
+                &signature,
+                proto::SignatureScheme::Passkey,
+                Arm::Passkey(authenticator),
+            );
+            assert_renders_every_field(&signature, "passkey", &expected);
+        }
+
+        /// The sdk conversion fails for every zkLogin authenticator (see the `Merge` impl), so
+        /// the full rendering carries only the address seed of the inputs, and no public
+        /// identifier or JWK id.
+        #[test]
+        fn zklogin_unqualified_mask_renders_every_field() {
+            let [_, _, _, _, signature] = signatures();
+            let GenericSignature::ZkLoginAuthenticator(zklogin) = &signature else {
+                panic!("expected a zklogin authenticator");
+            };
+            let mut inputs = proto::ZkLoginInputs::default();
+            inputs.address_seed = Some(zklogin.inputs.get_address_seed().to_string());
+            let mut authenticator = proto::ZkLoginAuthenticator::default();
+            authenticator.inputs = Some(inputs);
+            authenticator.max_epoch = Some(10);
+            authenticator.signature = Some(expected_simple(&zklogin.user_signature));
+            let expected = expected_user_signature(
+                &signature,
+                proto::SignatureScheme::Zklogin,
+                Arm::Zklogin(authenticator),
+            );
+            assert_renders_every_field(&signature, "zklogin", &expected);
         }
 
         #[test]
