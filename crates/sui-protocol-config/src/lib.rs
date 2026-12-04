@@ -1383,6 +1383,11 @@ struct FeatureFlags {
     #[serde(skip_serializing_if = "is_false")]
     share_transaction_deny_config_in_consensus: bool,
 
+    // If true, validators accept encrypted transactions. Prototype only. It is not enabled in
+    // any protocol version.
+    #[serde(skip_serializing_if = "is_false")]
+    encrypted_transactions: bool,
+
     // Enables more granular post-execution checks.
     #[serde(skip_serializing_if = "is_false")]
     granular_post_execution_checks: bool,
@@ -2433,6 +2438,27 @@ pub struct ProtocolConfig {
     staggered_submission_signal_band2_enter_ratio_bps: Option<u64>,
     staggered_submission_signal_band2_exit_ratio_bps: Option<u64>,
 
+    /// Minimum time in milliseconds of consensus commit time between two slots. A slot decrypts
+    /// the queued encrypted transactions that pay the highest gas price. The intended value is
+    /// 1000.
+    encrypted_transaction_slot_interval_ms: Option<u64>,
+    /// Maximum number of encrypted transactions that a slot decrypts. It bounds the communication
+    /// that the derivation of their keys needs. The intended value is 10.
+    encrypted_transaction_max_per_slot: Option<u64>,
+    /// Maximum number of encrypted transactions in the queue. When the queue is full, a new
+    /// transaction that pays a higher gas price than the cheapest queued transaction replaces it,
+    /// and the replaced transaction runs no command and pays gas. Other new transactions are
+    /// dropped before their gas coins are locked, without a charge for gas. The intended value is
+    /// 1000.
+    encrypted_transaction_max_queued: Option<u64>,
+    /// Number of slots for which an encrypted transaction can be queued without being selected.
+    /// A transaction that reaches it runs no command and pays gas. The intended value is 30.
+    encrypted_transaction_max_slots_waited: Option<u64>,
+    /// Minimum gas price of an encrypted transaction. Every executed transaction is charged for
+    /// at least the first computation bucket, so this price pays for the key derivation even if
+    /// the transaction runs no command.
+    encrypted_transaction_min_gas_price: Option<u64>,
+
     /// DEPRECATED: this was an ephemeral feature flag only used in per-epoch tables, which has now
     /// been deployed everywhere.
     use_object_per_epoch_marker_table_v2: Option<bool>,
@@ -3388,6 +3414,11 @@ impl ProtocolConfig {
             staggered_submission_signal_band1_exit_ratio_bps: None,
             staggered_submission_signal_band2_enter_ratio_bps: None,
             staggered_submission_signal_band2_exit_ratio_bps: None,
+            encrypted_transaction_slot_interval_ms: None,
+            encrypted_transaction_max_per_slot: None,
+            encrypted_transaction_max_queued: None,
+            encrypted_transaction_max_slots_waited: None,
+            encrypted_transaction_min_gas_price: None,
 
             use_object_per_epoch_marker_table_v2: None,
 

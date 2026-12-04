@@ -26,6 +26,7 @@ use crate::crypto::{
 };
 use crate::digests::{AdditionalConsensusStateDigest, SenderSignedDataDigest};
 use crate::digests::{ChainIdentifier, ConsensusCommitDigest};
+use crate::encrypted_transaction::EncryptedTransaction;
 use crate::execution::{ExecutionTimeObservationKey, SharedInput};
 use crate::funds_accumulator::{FUNDS_ACCUMULATOR_MODULE_NAME, WITHDRAWAL_SPLIT_FUNC_NAME};
 use crate::gas::minimum_gas_budget;
@@ -544,6 +545,10 @@ pub enum TransactionKind {
 
     /// A system transaction that is expressed as a PTB
     ProgrammableSystemTransaction(ProgrammableTransaction),
+
+    /// A programmable transaction whose inputs and commands are encrypted to the random beacon
+    /// key. Validators decrypt it after it is committed.
+    EncryptedTransaction(EncryptedTransaction),
     // .. more transaction types go here
 }
 
@@ -2006,7 +2011,35 @@ impl TransactionKind {
             | TransactionKind::RandomnessStateUpdate(_)
             | TransactionKind::EndOfEpochTransaction(_)
             | TransactionKind::ProgrammableSystemTransaction(_) => true,
-            TransactionKind::ProgrammableTransaction(_) => false,
+            TransactionKind::ProgrammableTransaction(_)
+            | TransactionKind::EncryptedTransaction(_) => false,
+        }
+    }
+
+    pub fn is_encrypted_transaction(&self) -> bool {
+        matches!(self, TransactionKind::EncryptedTransaction(_))
+    }
+
+    /// The programmable transaction that this transaction executes: the transaction itself, or
+    /// the decrypted transaction of an encrypted transaction once it is decrypted.
+    pub fn user_programmable_transaction(&self) -> Option<&ProgrammableTransaction> {
+        match self {
+            TransactionKind::ProgrammableTransaction(pt) => Some(pt),
+            TransactionKind::EncryptedTransaction(et) => et.decrypted(),
+            _ => None,
+        }
+    }
+
+    /// The kind that the executor runs. An encrypted transaction runs its decrypted
+    /// programmable transaction.
+    pub fn into_executable_kind(self) -> Self {
+        match self {
+            TransactionKind::EncryptedTransaction(et) => {
+                TransactionKind::ProgrammableTransaction(et.decrypted().cloned().unwrap_or_else(
+                    || panic!("encrypted transaction executed before it was decrypted"),
+                ))
+            }
+            kind => kind,
         }
     }
 
@@ -2131,6 +2164,10 @@ impl TransactionKind {
             Self::ProgrammableTransaction(pt) | Self::ProgrammableSystemTransaction(pt) => {
                 Either::Right(Either::Left(pt.shared_input_objects()))
             }
+            Self::EncryptedTransaction(et) => match et.decrypted() {
+                Some(pt) => Either::Right(Either::Left(pt.shared_input_objects())),
+                None => Either::Right(Either::Right(iter::empty())),
+            },
             Self::Genesis(_) => Either::Right(Either::Right(iter::empty())),
         }
     }
@@ -2155,6 +2192,8 @@ impl TransactionKind {
             | TransactionKind::EndOfEpochTransaction(_)
             | TransactionKind::ProgrammableSystemTransaction(_) => vec![],
             TransactionKind::ProgrammableTransaction(pt) => pt.receiving_objects(),
+            // The decrypted transaction may not receive objects.
+            TransactionKind::EncryptedTransaction(_) => vec![],
         }
     }
 
@@ -2215,6 +2254,10 @@ impl TransactionKind {
             Self::ProgrammableTransaction(p) | Self::ProgrammableSystemTransaction(p) => {
                 return p.input_objects();
             }
+            Self::EncryptedTransaction(et) => match et.decrypted() {
+                Some(p) => return p.input_objects(),
+                None => vec![],
+            },
         };
         // Ensure that there are no duplicate inputs. This cannot be removed because:
         // In [`AuthorityState::check_locks`], we check that there are no duplicate mutable
@@ -2233,7 +2276,7 @@ impl TransactionKind {
     pub fn get_funds_withdrawals<'a>(
         &'a self,
     ) -> impl Iterator<Item = &'a FundsWithdrawalArg> + 'a {
-        let TransactionKind::ProgrammableTransaction(pt) = &self else {
+        let Some(pt) = self.user_programmable_transaction() else {
             return Either::Left(iter::empty());
         };
         Either::Right(pt.inputs.iter().filter_map(|input| {
@@ -2327,6 +2370,18 @@ impl TransactionKind {
                     ));
                 }
             }
+            TransactionKind::EncryptedTransaction(et) => {
+                if !config.encrypted_transactions() {
+                    return Err(UserInputError::Unsupported(
+                        "encrypted transactions are not enabled".to_string(),
+                    ));
+                }
+                et.check_format()
+                    .map_err(|e| UserInputError::Unsupported(e.to_string()))?;
+                if let Some(pt) = et.decrypted() {
+                    pt.validity_check(config)?;
+                }
+            }
         };
         Ok(())
     }
@@ -2367,6 +2422,7 @@ impl TransactionKind {
             Self::AuthenticatorStateUpdate(_) => "AuthenticatorStateUpdate",
             Self::RandomnessStateUpdate(_) => "RandomnessStateUpdate",
             Self::EndOfEpochTransaction(_) => "EndOfEpochTransaction",
+            Self::EncryptedTransaction(_) => "EncryptedTransaction",
         }
     }
 }
@@ -2436,6 +2492,10 @@ impl Display for TransactionKind {
             }
             Self::EndOfEpochTransaction(_) => {
                 writeln!(writer, "Transaction Kind : End of Epoch Transaction")?;
+            }
+            Self::EncryptedTransaction(et) => {
+                writeln!(writer, "Transaction Kind : Encrypted")?;
+                writeln!(writer, "Epoch : {}", et.epoch)?;
             }
         }
         write!(f, "{}", writer)
@@ -3617,7 +3677,7 @@ impl TransactionDataAPI for TransactionDataV1 {
         if self.is_gas_paid_from_address_balance() && self.gas_data().budget > 0 {
             return true;
         }
-        if let TransactionKind::ProgrammableTransaction(pt) = &self.kind {
+        if let Some(pt) = self.kind.user_programmable_transaction() {
             for input in &pt.inputs {
                 if matches!(input, CallArg::FundsWithdrawal(_)) {
                     return true;
@@ -4076,6 +4136,39 @@ impl TransactionDataAPI for TransactionDataV1 {
 
         self.kind().validity_check(config)?;
 
+        if let TransactionKind::EncryptedTransaction(et) = &self.kind {
+            fp_ensure!(
+                et.epoch == context.epoch,
+                UserInputError::Unsupported(format!(
+                    "encrypted transaction for epoch {} submitted in epoch {}",
+                    et.epoch, context.epoch
+                ))
+                .into()
+            );
+            let min_price = config.encrypted_transaction_min_gas_price();
+            fp_ensure!(
+                self.gas_data.price >= min_price,
+                UserInputError::GasPriceUnderRGP {
+                    gas_price: self.gas_data.price,
+                    reference_gas_price: min_price,
+                }
+                .into()
+            );
+            // Several transactions can reserve gas from one address balance, and those that it
+            // does not cover pay nothing. Their keys would be derived for free.
+            fp_ensure!(
+                !self
+                    .gas_data
+                    .payment
+                    .iter()
+                    .any(|(_, _, digest)| ParsedDigest::is_coin_reservation_digest(digest)),
+                UserInputError::Unsupported(
+                    "encrypted transactions must pay gas with coins".to_string()
+                )
+                .into()
+            );
+        }
+
         if config.enable_gasless() && self.is_gasless_transaction() {
             let TransactionKind::ProgrammableTransaction(pt) = &self.kind else {
                 debug_fatal!("gasless transaction is not a ProgrammableTransaction");
@@ -4113,6 +4206,7 @@ impl TransactionDataAPI for TransactionDataV1 {
         if self.gas_owner() == self.sender() {
             return Ok(());
         }
+        // The sponsor of an encrypted transaction could not see a use of its gas coin.
         if matches!(&self.kind, TransactionKind::ProgrammableTransaction(_)) {
             return Ok(());
         }
@@ -4139,7 +4233,8 @@ impl TransactionDataAPI for TransactionDataV1 {
             | TransactionKind::Genesis(_)
             | TransactionKind::AuthenticatorStateUpdate(_)
             | TransactionKind::EndOfEpochTransaction(_)
-            | TransactionKind::RandomnessStateUpdate(_) => false,
+            | TransactionKind::RandomnessStateUpdate(_)
+            | TransactionKind::EncryptedTransaction(_) => false,
         }
     }
 
@@ -4445,6 +4540,18 @@ impl SenderSignedData {
     #[cfg(test)]
     pub fn intent_message_mut_for_testing(&mut self) -> &mut IntentMessage<TransactionData> {
         &mut self.inner_mut().intent_message
+    }
+
+    /// Sets the programmable transaction that an encrypted transaction executes. `None` makes
+    /// it run no command. The digest does not change. Panics for other kinds.
+    pub fn set_encrypted_transaction_plaintext(
+        &mut self,
+        transaction: Option<ProgrammableTransaction>,
+    ) {
+        match self.inner_mut().intent_message.value.kind_mut() {
+            TransactionKind::EncryptedTransaction(et) => et.set_decrypted(transaction),
+            kind => panic!("{} is not an encrypted transaction", kind.name()),
+        }
     }
 
     // used cross-crate, so cannot be #[cfg(test)]
