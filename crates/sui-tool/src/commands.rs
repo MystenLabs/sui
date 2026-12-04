@@ -546,7 +546,15 @@ impl ToolCommand {
                         contents,
                     } = resp;
 
-                    let summary = checkpoint.clone().unwrap().data().clone();
+                    let Some(checkpoint) = checkpoint else {
+                        // Validators delete most summaries below their pruning floor.
+                        println!(
+                            "Validator: {:?}\nCheckpoint not found: pruned or not certified yet\n",
+                            name.concise()
+                        );
+                        continue;
+                    };
+                    let summary = checkpoint.data().clone();
                     // write summary to file
                     let mut file = std::fs::File::create("/tmp/ckpt_summary")
                         .expect("Failed to create /tmp/summary");
