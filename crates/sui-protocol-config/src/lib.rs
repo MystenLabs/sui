@@ -1828,6 +1828,11 @@ pub struct ProtocolConfig {
     /// Maximum total abstract size of child values loaded from storage in a transaction.
     object_runtime_max_loaded_child_value_size: Option<u64>,
 
+    /// Maximum number of per-type FreezeList reads in a transaction's coin regulation check: one
+    /// per touched coin type and one per deny-list coin type checked for migration. Enforced
+    /// during execution and at signing.
+    max_freeze_list_type_reads: Option<u64>,
+
     /// Maximum number of per-address FreezeList reads in a transaction's coin regulation check.
     /// Enforced during execution and at signing.
     max_freeze_list_address_reads: Option<u64>,
@@ -2959,6 +2964,7 @@ impl ProtocolConfig {
             object_runtime_max_num_cached_objects: Some(1000),
             object_runtime_max_num_cached_objects_system_tx: Some(1000 * 16),
             object_runtime_max_loaded_child_value_size: None,
+            max_freeze_list_type_reads: None,
             max_freeze_list_address_reads: None,
             object_runtime_max_num_store_entries: Some(1000),
             object_runtime_max_num_store_entries_system_tx: Some(1000 * 16),
@@ -5210,7 +5216,8 @@ impl ProtocolConfig {
                     cfg.feature_flags.secp256r1_strict_public_keys = true;
                     cfg.feature_flags.create_freeze_list = true;
                     cfg.feature_flags.enable_coin_regulation = true;
-                    cfg.max_freeze_list_address_reads = Some(10_000);
+                    cfg.max_freeze_list_type_reads = Some(1_000);
+                    cfg.max_freeze_list_address_reads = Some(5_000);
                     cfg.feature_flags
                         .validator_metadata_require_compressed_protocol_pubkey = true;
                     cfg.mutable_system_object_input_charge_ids = Some(BTreeSet::from([

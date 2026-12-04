@@ -722,10 +722,13 @@ where
         }
 
         let loaded_runtime_object_ids = loaded_runtime_objects.keys().copied().collect();
+        let mut freeze_list_reads =
+            coin_regulation::FreezeListReads::new(env.protocol_config, &metrics.limits_metrics);
         let results = execution::context::finish(
             env.protocol_config,
             env.state_view,
             gas_meter,
+            &mut freeze_list_reads,
             tx_context,
             &by_value_shared_objects,
             &consensus_owner_objects,
@@ -771,8 +774,7 @@ where
                 &balance_tracking,
                 &withdrawal_coin_types,
                 &seize_auths,
-                env.protocol_config,
-                &metrics.limits_metrics,
+                &mut freeze_list_reads,
             )?;
         }
         Ok(results)
@@ -2403,6 +2405,7 @@ pub(crate) fn finish(
     protocol_config: &ProtocolConfig,
     state_view: &dyn ExecutionState,
     gas_meter: &mut GasMeter,
+    freeze_list_reads: &mut coin_regulation::FreezeListReads<'_>,
     tx_context: &TxContext,
     by_value_shared_objects: &BTreeSet<ObjectID>,
     consensus_owner_objects: &BTreeMap<ObjectID, Owner>,
@@ -2568,6 +2571,7 @@ pub(crate) fn finish(
         let unmigrated = coin_regulation::remove_migrated_coin_types(
             state_view,
             receiving_funds_type_and_owners,
+            freeze_list_reads,
         )?;
         DenyListResult {
             num_non_gas_coin_owners,
