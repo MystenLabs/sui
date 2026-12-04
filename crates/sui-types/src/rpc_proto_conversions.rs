@@ -491,25 +491,37 @@ impl Merge<crate::messages_checkpoint::CheckpointContents> for CheckpointContent
             });
         }
 
-        if mask.contains(Self::TRANSACTIONS_FIELD) {
+        if let Some(submask) = mask.subtree(Self::TRANSACTIONS_FIELD) {
+            let signatures_mask = submask.subtree(CheckpointedTransactionInfo::SIGNATURES_FIELD);
+            let versions_mask =
+                submask.subtree(CheckpointedTransactionInfo::ADDRESS_ALIASES_VERSIONS_FIELD);
             self.transactions = source
                 .inner()
                 .iter()
                 .map(|(digests, sigs)| {
                     let mut info = CheckpointedTransactionInfo::default();
-                    info.transaction = Some(digests.transaction.to_string());
-                    info.effects = Some(digests.effects.to_string());
-                    let (signatures, versions) = sigs
-                        .map(|(s, v)| {
-                            (s.into(), {
-                                let mut message = AddressAliasesVersion::default();
-                                message.version = v.map(Into::into);
-                                message
-                            })
-                        })
-                        .unzip();
-                    info.signatures = signatures;
-                    info.address_aliases_versions = versions;
+                    if submask.contains(CheckpointedTransactionInfo::TRANSACTION_FIELD) {
+                        info.transaction = Some(digests.transaction.to_string());
+                    }
+                    if submask.contains(CheckpointedTransactionInfo::EFFECTS_FIELD) {
+                        info.effects = Some(digests.effects.to_string());
+                    }
+                    if signatures_mask.is_none() && versions_mask.is_none() {
+                        return info;
+                    }
+                    for (signature, version) in sigs {
+                        if let Some(signatures_mask) = &signatures_mask {
+                            info.signatures
+                                .push(UserSignature::merge_from(signature, signatures_mask));
+                        }
+                        if let Some(versions_mask) = &versions_mask {
+                            let mut message = AddressAliasesVersion::default();
+                            if versions_mask.contains(AddressAliasesVersion::VERSION_FIELD) {
+                                message.version = version.map(Into::into);
+                            }
+                            info.address_aliases_versions.push(message);
+                        }
+                    }
                     info
                 })
                 .collect();
@@ -1677,18 +1689,56 @@ impl TryFrom<&ValidatorCommittee> for crate::committee::Committee {
 
 impl From<&crate::zk_login_authenticator::ZkLoginAuthenticator> for ZkLoginAuthenticator {
     fn from(value: &crate::zk_login_authenticator::ZkLoginAuthenticator) -> Self {
-        //TODO implement this without going through the sdk type
-        let mut inputs = ZkLoginInputs::default();
-        inputs.address_seed = Some(value.inputs.get_address_seed().to_string());
-        let mut message = Self::default();
-        message.inputs = Some(inputs);
-        message.max_epoch = Some(value.get_max_epoch());
-        message.signature = Some(value.user_signature.clone().into());
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
 
-        sui_sdk_types::ZkLoginAuthenticator::try_from(value.clone())
-            .map(Into::into)
-            .ok()
-            .unwrap_or(message)
+impl Merge<&crate::zk_login_authenticator::ZkLoginAuthenticator> for ZkLoginAuthenticator {
+    fn merge(
+        &mut self,
+        source: &crate::zk_login_authenticator::ZkLoginAuthenticator,
+        mask: &FieldMaskTree,
+    ) {
+        if mask.contains(Self::MAX_EPOCH_FIELD) {
+            self.max_epoch = Some(source.get_max_epoch());
+        }
+
+        if let Some(submask) = mask.subtree(Self::SIGNATURE_FIELD) {
+            self.signature = Some(SimpleSignature::merge_from(
+                &source.user_signature,
+                &submask,
+            ));
+        }
+
+        let inputs_selected = mask.contains(Self::INPUTS_FIELD);
+        let public_identifier_selected = mask.contains(Self::PUBLIC_IDENTIFIER_FIELD);
+        let jwk_id_selected = mask.contains(Self::JWK_ID_FIELD);
+        if !(inputs_selected || public_identifier_selected || jwk_id_selected) {
+            return;
+        }
+
+        //TODO implement this without going through the sdk type
+        match sui_sdk_types::ZkLoginAuthenticator::try_from(source.clone()) {
+            Ok(authenticator) => {
+                if public_identifier_selected {
+                    self.public_identifier = Some(authenticator.inputs.public_identifier().into());
+                }
+                if jwk_id_selected {
+                    self.jwk_id = Some(authenticator.inputs.jwk_id().into());
+                }
+                if inputs_selected {
+                    self.inputs = Some(authenticator.inputs.into());
+                }
+            }
+            // When the sdk conversion fails, only the address seed of the inputs is available.
+            Err(_) => {
+                if inputs_selected {
+                    let mut inputs = ZkLoginInputs::default();
+                    inputs.address_seed = Some(source.inputs.get_address_seed().to_string());
+                    self.inputs = Some(inputs);
+                }
+            }
+        }
     }
 }
 
@@ -1739,14 +1789,23 @@ impl From<crate::crypto::Signature> for SimpleSignature {
 
 impl From<&crate::crypto::Signature> for SimpleSignature {
     fn from(value: &crate::crypto::Signature) -> Self {
-        let signature = value.signature_bytes();
-        let public_key = value.public_key_bytes();
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
 
-        let mut message = Self::default();
-        message.set_scheme(value.scheme().into());
-        message.signature = Some(signature.to_vec().into());
-        message.public_key = Some(public_key.to_vec().into());
-        message
+impl Merge<&crate::crypto::Signature> for SimpleSignature {
+    fn merge(&mut self, source: &crate::crypto::Signature, mask: &FieldMaskTree) {
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(source.scheme().into());
+        }
+
+        if mask.contains(Self::SIGNATURE_FIELD) {
+            self.signature = Some(source.signature_bytes().to_vec().into());
+        }
+
+        if mask.contains(Self::PUBLIC_KEY_FIELD) {
+            self.public_key = Some(source.public_key_bytes().to_vec().into());
+        }
     }
 }
 
@@ -1756,11 +1815,27 @@ impl From<&crate::crypto::Signature> for SimpleSignature {
 
 impl From<&crate::passkey_authenticator::PasskeyAuthenticator> for PasskeyAuthenticator {
     fn from(value: &crate::passkey_authenticator::PasskeyAuthenticator) -> Self {
-        let mut message = Self::default();
-        message.authenticator_data = Some(value.authenticator_data().to_vec().into());
-        message.client_data_json = Some(value.client_data_json().to_owned());
-        message.signature = Some(value.signature().into());
-        message
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
+
+impl Merge<&crate::passkey_authenticator::PasskeyAuthenticator> for PasskeyAuthenticator {
+    fn merge(
+        &mut self,
+        source: &crate::passkey_authenticator::PasskeyAuthenticator,
+        mask: &FieldMaskTree,
+    ) {
+        if mask.contains(Self::AUTHENTICATOR_DATA_FIELD) {
+            self.authenticator_data = Some(source.authenticator_data().to_vec().into());
+        }
+
+        if mask.contains(Self::CLIENT_DATA_JSON_FIELD) {
+            self.client_data_json = Some(source.client_data_json().to_owned());
+        }
+
+        if let Some(submask) = mask.subtree(Self::SIGNATURE_FIELD) {
+            self.signature = Some(SimpleSignature::merge_from(&source.signature(), &submask));
+        }
     }
 }
 
@@ -1770,23 +1845,32 @@ impl From<&crate::passkey_authenticator::PasskeyAuthenticator> for PasskeyAuthen
 
 impl From<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
     fn from(value: &crate::crypto::PublicKey) -> Self {
-        let mut message = Self::default();
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
 
-        match value {
+impl Merge<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
+    fn merge(&mut self, source: &crate::crypto::PublicKey, mask: &FieldMaskTree) {
+        match source {
             crate::crypto::PublicKey::Ed25519(_)
             | crate::crypto::PublicKey::Secp256k1(_)
             | crate::crypto::PublicKey::Secp256r1(_)
             | crate::crypto::PublicKey::Passkey(_)
             | crate::crypto::PublicKey::MLDSA65(_) => {
-                message.public_key = Some(value.as_ref().to_vec().into());
+                if mask.contains(Self::PUBLIC_KEY_FIELD) {
+                    self.public_key = Some(source.as_ref().to_vec().into());
+                }
             }
             crate::crypto::PublicKey::ZkLogin(z) => {
-                message.zklogin = Some(z.into());
+                if mask.contains(Self::ZKLOGIN_FIELD) {
+                    self.zklogin = Some(z.into());
+                }
             }
         }
 
-        message.set_scheme(value.scheme().into());
-        message
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(source.scheme().into());
+        }
     }
 }
 
@@ -1796,37 +1880,61 @@ impl From<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
 
 impl From<&crate::multisig::MultiSigPublicKey> for MultisigCommittee {
     fn from(value: &crate::multisig::MultiSigPublicKey) -> Self {
-        let mut message = Self::default();
-        message.members = value
-            .pubkeys()
-            .iter()
-            .map(|(pk, weight)| {
-                let mut member = MultisigMember::default();
-                member.public_key = Some(pk.into());
-                member.weight = Some((*weight).into());
-                member
-            })
-            .collect();
-        message.threshold = Some((*value.threshold()).into());
-        message
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
+
+impl Merge<&crate::multisig::MultiSigPublicKey> for MultisigCommittee {
+    fn merge(&mut self, source: &crate::multisig::MultiSigPublicKey, mask: &FieldMaskTree) {
+        merge_multisig_committee(self, source.pubkeys(), *source.threshold(), mask);
     }
 }
 
 impl From<&crate::multisig_legacy::MultiSigPublicKeyLegacy> for MultisigCommittee {
     fn from(value: &crate::multisig_legacy::MultiSigPublicKeyLegacy) -> Self {
-        let mut message = Self::default();
-        message.members = value
-            .pubkeys()
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
+
+impl Merge<&crate::multisig_legacy::MultiSigPublicKeyLegacy> for MultisigCommittee {
+    fn merge(
+        &mut self,
+        source: &crate::multisig_legacy::MultiSigPublicKeyLegacy,
+        mask: &FieldMaskTree,
+    ) {
+        merge_multisig_committee(self, source.pubkeys(), *source.threshold(), mask);
+    }
+}
+
+fn merge_multisig_committee(
+    message: &mut MultisigCommittee,
+    members: &[(crate::crypto::PublicKey, crate::multisig::WeightUnit)],
+    threshold: crate::multisig::ThresholdUnit,
+    mask: &FieldMaskTree,
+) {
+    if let Some(submask) = mask.subtree(MultisigCommittee::MEMBERS_FIELD) {
+        let public_key_mask = submask.subtree(MultisigMember::PUBLIC_KEY_FIELD);
+        let weight_selected = submask.contains(MultisigMember::WEIGHT_FIELD);
+        message.members = members
             .iter()
-            .map(|(pk, weight)| {
+            .map(|(public_key, weight)| {
                 let mut member = MultisigMember::default();
-                member.public_key = Some(pk.into());
-                member.weight = Some((*weight).into());
+                if let Some(public_key_mask) = &public_key_mask {
+                    member.public_key = Some(MultisigMemberPublicKey::merge_from(
+                        public_key,
+                        public_key_mask,
+                    ));
+                }
+                if weight_selected {
+                    member.weight = Some((*weight).into());
+                }
                 member
             })
             .collect();
-        message.threshold = Some((*value.threshold()).into());
-        message
+    }
+
+    if mask.contains(MultisigCommittee::THRESHOLD_FIELD) {
+        message.threshold = Some(threshold.into());
     }
 }
 
@@ -1836,39 +1944,34 @@ impl From<&crate::multisig_legacy::MultiSigPublicKeyLegacy> for MultisigCommitte
 
 impl From<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
     fn from(value: &crate::crypto::CompressedSignature) -> Self {
-        let mut message = Self::default();
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
 
-        let scheme = match value {
-            crate::crypto::CompressedSignature::Ed25519(b) => {
-                message.signature = Some(b.0.to_vec().into());
-                Some(SignatureScheme::Ed25519)
-            }
-            crate::crypto::CompressedSignature::Secp256k1(b) => {
-                message.signature = Some(b.0.to_vec().into());
-                Some(SignatureScheme::Secp256k1)
-            }
-            crate::crypto::CompressedSignature::Secp256r1(b) => {
-                message.signature = Some(b.0.to_vec().into());
-                Some(SignatureScheme::Secp256r1)
-            }
-            crate::crypto::CompressedSignature::ZkLogin(_z) => {
-                //TODO
-                Some(SignatureScheme::Zklogin)
-            }
-            crate::crypto::CompressedSignature::Passkey(_p) => {
-                //TODO
-                Some(SignatureScheme::Passkey)
-            }
-            crate::crypto::CompressedSignature::MLDSA65(b) => {
-                message.signature = Some(b.0.to_vec().into());
-                Some(SignatureScheme::Mldsa65)
-            }
+impl Merge<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
+    fn merge(&mut self, source: &crate::crypto::CompressedSignature, mask: &FieldMaskTree) {
+        use crate::crypto::CompressedSignature as C;
+
+        // The `zklogin` and `passkey` fields are not rendered yet, so those members carry only
+        // their scheme.
+        let (scheme, signature) = match source {
+            C::Ed25519(b) => (SignatureScheme::Ed25519, Some(&b.0[..])),
+            C::Secp256k1(b) => (SignatureScheme::Secp256k1, Some(&b.0[..])),
+            C::Secp256r1(b) => (SignatureScheme::Secp256r1, Some(&b.0[..])),
+            C::ZkLogin(_) => (SignatureScheme::Zklogin, None),
+            C::Passkey(_) => (SignatureScheme::Passkey, None),
+            C::MLDSA65(b) => (SignatureScheme::Mldsa65, Some(&b.0[..])),
         };
 
-        if let Some(scheme) = scheme {
-            message.set_scheme(scheme);
+        if mask.contains(Self::SIGNATURE_FIELD)
+            && let Some(signature) = signature
+        {
+            self.signature = Some(signature.to_vec().into());
         }
-        message
+
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(scheme);
+        }
     }
 }
 
@@ -1878,26 +1981,58 @@ impl From<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
 
 impl From<&crate::multisig_legacy::MultiSigLegacy> for MultisigAggregatedSignature {
     fn from(value: &crate::multisig_legacy::MultiSigLegacy) -> Self {
-        let mut legacy_bitmap = Vec::new();
-        value
-            .get_bitmap()
-            .serialize_into(&mut legacy_bitmap)
-            .unwrap();
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
 
-        Self::default()
-            .with_signatures(value.get_sigs().iter().map(Into::into).collect())
-            .with_legacy_bitmap(legacy_bitmap)
-            .with_committee(value.get_pk())
+impl Merge<&crate::multisig_legacy::MultiSigLegacy> for MultisigAggregatedSignature {
+    fn merge(&mut self, source: &crate::multisig_legacy::MultiSigLegacy, mask: &FieldMaskTree) {
+        if let Some(submask) = mask.subtree(Self::SIGNATURES_FIELD) {
+            self.signatures = source
+                .get_sigs()
+                .iter()
+                .map(|s| MultisigMemberSignature::merge_from(s, &submask))
+                .collect();
+        }
+
+        if mask.contains(Self::LEGACY_BITMAP_FIELD) {
+            let mut legacy_bitmap = Vec::new();
+            source
+                .get_bitmap()
+                .serialize_into(&mut legacy_bitmap)
+                .unwrap();
+            self.legacy_bitmap = Some(legacy_bitmap.into());
+        }
+
+        if let Some(submask) = mask.subtree(Self::COMMITTEE_FIELD) {
+            self.committee = Some(MultisigCommittee::merge_from(source.get_pk(), &submask));
+        }
     }
 }
 
 impl From<&crate::multisig::MultiSig> for MultisigAggregatedSignature {
     fn from(value: &crate::multisig::MultiSig) -> Self {
-        let mut message = Self::default();
-        message.signatures = value.get_sigs().iter().map(Into::into).collect();
-        message.bitmap = Some(value.get_bitmap().into());
-        message.committee = Some(value.get_pk().into());
-        message
+        Self::merge_from(value, &FieldMaskTree::new_wildcard())
+    }
+}
+
+impl Merge<&crate::multisig::MultiSig> for MultisigAggregatedSignature {
+    fn merge(&mut self, source: &crate::multisig::MultiSig, mask: &FieldMaskTree) {
+        if let Some(submask) = mask.subtree(Self::SIGNATURES_FIELD) {
+            self.signatures = source
+                .get_sigs()
+                .iter()
+                .map(|s| MultisigMemberSignature::merge_from(s, &submask))
+                .collect();
+        }
+
+        if mask.contains(Self::BITMAP_FIELD) {
+            self.bitmap = Some(source.get_bitmap().into());
+        }
+
+        if let Some(submask) = mask.subtree(Self::COMMITTEE_FIELD) {
+            self.committee = Some(MultisigCommittee::merge_from(source.get_pk(), &submask));
+        }
     }
 }
 
@@ -1913,6 +2048,7 @@ impl From<&crate::signature::GenericSignature> for UserSignature {
 
 impl Merge<&crate::signature::GenericSignature> for UserSignature {
     fn merge(&mut self, source: &crate::signature::GenericSignature, mask: &FieldMaskTree) {
+        use crate::signature::GenericSignature as G;
         use user_signature::Signature;
 
         if mask.contains(Self::BCS_FIELD) {
@@ -1921,44 +2057,38 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
             self.bcs = Some(bcs);
         }
 
-        let scheme = match source {
-            crate::signature::GenericSignature::MultiSig(multi_sig) => {
-                if mask.contains(Self::MULTISIG_FIELD) {
-                    self.signature = Some(Signature::Multisig(multi_sig.into()));
-                }
-                Some(SignatureScheme::Multisig)
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(match source {
+                G::MultiSig(_) | G::MultiSigLegacy(_) => SignatureScheme::Multisig,
+                G::Signature(signature) => signature.scheme().into(),
+                G::ZkLoginAuthenticator(_) => SignatureScheme::Zklogin,
+                G::PasskeyAuthenticator(_) => SignatureScheme::Passkey,
+            });
+        }
+
+        let signature = match source {
+            G::MultiSig(multisig) => mask.subtree(Self::MULTISIG_FIELD).map(|submask| {
+                Signature::Multisig(MultisigAggregatedSignature::merge_from(multisig, &submask))
+            }),
+            G::MultiSigLegacy(multisig) => mask.subtree(Self::MULTISIG_FIELD).map(|submask| {
+                Signature::Multisig(MultisigAggregatedSignature::merge_from(multisig, &submask))
+            }),
+            G::Signature(signature) => mask
+                .subtree(Self::SIMPLE_FIELD)
+                .map(|submask| Signature::Simple(SimpleSignature::merge_from(signature, &submask))),
+            G::ZkLoginAuthenticator(authenticator) => {
+                mask.subtree(Self::ZKLOGIN_FIELD).map(|submask| {
+                    Signature::Zklogin(ZkLoginAuthenticator::merge_from(authenticator, &submask))
+                })
             }
-            crate::signature::GenericSignature::MultiSigLegacy(multi_sig_legacy) => {
-                if mask.contains(Self::MULTISIG_FIELD) {
-                    self.signature = Some(Signature::Multisig(multi_sig_legacy.into()));
-                }
-                Some(SignatureScheme::Multisig)
-            }
-            crate::signature::GenericSignature::Signature(signature) => {
-                let scheme = Some(SignatureScheme::from(signature.scheme()));
-                if mask.contains(Self::SIMPLE_FIELD) {
-                    self.signature = Some(Signature::Simple(signature.into()));
-                }
-                scheme
-            }
-            crate::signature::GenericSignature::ZkLoginAuthenticator(z) => {
-                if mask.contains(Self::ZKLOGIN_FIELD) {
-                    self.signature = Some(Signature::Zklogin(z.into()));
-                }
-                Some(SignatureScheme::Zklogin)
-            }
-            crate::signature::GenericSignature::PasskeyAuthenticator(p) => {
-                if mask.contains(Self::PASSKEY_FIELD) {
-                    self.signature = Some(Signature::Passkey(p.into()));
-                }
-                Some(SignatureScheme::Passkey)
+            G::PasskeyAuthenticator(authenticator) => {
+                mask.subtree(Self::PASSKEY_FIELD).map(|submask| {
+                    Signature::Passkey(PasskeyAuthenticator::merge_from(authenticator, &submask))
+                })
             }
         };
-
-        if mask.contains(Self::SCHEME_FIELD)
-            && let Some(scheme) = scheme
-        {
-            self.set_scheme(scheme);
+        if signature.is_some() {
+            self.signature = signature;
         }
     }
 }
@@ -3893,6 +4023,339 @@ mod tests {
                 assert_eq!(actual, expected, "{value:?}");
                 assert_eq!(proto, super::ChangedObject::from(expected), "{value:?}");
             }
+        }
+    }
+
+    /// Read masks over checkpoint contents and user signatures, validated against the message
+    /// types the same way the RPC handlers validate them.
+    mod read_mask {
+        use crate::base_types::SequenceNumber;
+        use crate::crypto::{Signature, SuiKeyPair};
+        use crate::effects::TransactionEffects;
+        use crate::messages_checkpoint::CheckpointContents;
+        use crate::multisig::{MultiSig, MultiSigPublicKey};
+        use crate::passkey_authenticator::PasskeyAuthenticator;
+        use crate::signature::GenericSignature;
+        use fastcrypto::traits::KeyPair as _;
+        use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+        use itertools::Itertools as _;
+        use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
+        use sui_rpc::field::{FieldMask, FieldMaskTree, FieldMaskUtil};
+        use sui_rpc::merge::Merge;
+        use sui_rpc::proto::sui::rpc::v2 as proto;
+        use sui_rpc::proto::sui::rpc::v2::user_signature::Signature as Arm;
+
+        /// One signature of each kind, in this order: ed25519, ML-DSA-65, a multisig whose
+        /// committee is (ML-DSA-65, ed25519), a passkey and a zkLogin authenticator.
+        fn signatures() -> [GenericSignature; 5] {
+            let message = IntentMessage::new(
+                Intent::sui_transaction(),
+                PersonalMessage {
+                    message: b"hello".to_vec(),
+                },
+            );
+            let keys = crate::utils::keys();
+            let mldsa65_key =
+                SuiKeyPair::MLDSA65(MLDSA65KeyPair::generate(&mut rand::thread_rng()));
+
+            let ed25519: GenericSignature = Signature::new_secure(&message, &keys[0]).into();
+            let mldsa65: GenericSignature = Signature::new_secure(&message, &mldsa65_key).into();
+            let committee =
+                MultiSigPublicKey::new(vec![mldsa65_key.public(), keys[0].public()], vec![1, 1], 2)
+                    .unwrap();
+            let multisig = GenericSignature::MultiSig(
+                MultiSig::combine(vec![mldsa65.clone(), ed25519.clone()], committee).unwrap(),
+            );
+            let client_data_json = format!(
+                r#"{{"type":"webauthn.get","challenge":"{}","origin":"http://localhost"}}"#,
+                "A".repeat(43),
+            );
+            let passkey = GenericSignature::PasskeyAuthenticator(
+                PasskeyAuthenticator::new_for_testing(
+                    vec![0; 37],
+                    client_data_json,
+                    Signature::new_secure(&message, &keys[2]),
+                )
+                .unwrap(),
+            );
+            let (_, zklogin) = crate::utils::sign_zklogin_personal_msg(PersonalMessage {
+                message: b"hello".to_vec(),
+            });
+
+            [ed25519, mldsa65, multisig, passkey, zklogin]
+        }
+
+        /// A one-transaction checkpoint whose signature at index `i` carries address aliases
+        /// version `i + 1`.
+        fn contents(signatures: &[GenericSignature]) -> CheckpointContents {
+            let signatures = signatures
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.clone(), Some(SequenceNumber::from_u64(i as u64 + 1))))
+                .collect();
+            CheckpointContents::new_v2(&[TransactionEffects::default()], vec![signatures])
+        }
+
+        fn render(
+            contents: &CheckpointContents,
+            paths: &str,
+        ) -> proto::CheckpointedTransactionInfo {
+            let mask = FieldMask::from_str(paths);
+            mask.validate::<proto::Checkpoint>().unwrap();
+            let checkpoint = proto::Checkpoint::merge_from(contents, &FieldMaskTree::from(mask));
+            let [transaction] = checkpoint
+                .contents
+                .unwrap()
+                .transactions
+                .try_into()
+                .unwrap();
+            transaction
+        }
+
+        fn render_signature(signature: &GenericSignature, paths: &str) -> proto::UserSignature {
+            let mask = FieldMask::from_str(paths);
+            mask.validate::<proto::UserSignature>().unwrap();
+            proto::UserSignature::merge_from(signature, &FieldMaskTree::from(mask))
+        }
+
+        fn simple(rendered: proto::UserSignature) -> proto::SimpleSignature {
+            match rendered.signature {
+                Some(Arm::Simple(simple)) => simple,
+                other => panic!("expected a simple signature, got {other:?}"),
+            }
+        }
+
+        /// An unqualified mask renders every field, and every signature in both its BCS and its
+        /// structured form.
+        #[test]
+        fn unqualified_masks_render_every_field() {
+            let signatures = signatures();
+            let contents = contents(&signatures);
+            let digests = contents.inner().first_digests().copied().unwrap();
+
+            for paths in ["*", "contents", "contents.transactions"] {
+                let transaction = render(&contents, paths);
+                assert_eq!(
+                    transaction.transaction,
+                    Some(digests.transaction.to_string())
+                );
+                assert_eq!(transaction.effects, Some(digests.effects.to_string()));
+                assert_eq!(
+                    transaction
+                        .address_aliases_versions
+                        .iter()
+                        .map(|v| v.version)
+                        .collect::<Vec<_>>(),
+                    [Some(1), Some(2), Some(3), Some(4), Some(5)],
+                );
+                assert_eq!(
+                    transaction.signatures,
+                    signatures
+                        .iter()
+                        .map(proto::UserSignature::from)
+                        .collect::<Vec<_>>(),
+                );
+            }
+
+            let transaction = render(&contents, "contents.transactions.signatures");
+            assert_eq!(transaction.transaction, None);
+            assert_eq!(transaction.effects, None);
+            assert!(transaction.address_aliases_versions.is_empty());
+            for (signature, rendered) in signatures.iter().zip_eq(&transaction.signatures) {
+                assert_eq!(rendered.bcs().value(), signature.as_ref());
+                assert!(rendered.scheme.is_some());
+                assert!(rendered.signature.is_some());
+            }
+
+            let [ed25519, mldsa65, _, _, _] = transaction.signatures.try_into().unwrap();
+            for rendered in [ed25519, mldsa65] {
+                let simple = simple(rendered);
+                assert!(simple.scheme.is_some());
+                assert!(simple.signature.is_some());
+                assert!(simple.public_key.is_some());
+            }
+        }
+
+        #[test]
+        fn transaction_digest_mask_omits_signatures() {
+            let contents = contents(&signatures());
+            let digests = contents.inner().first_digests().copied().unwrap();
+
+            let mut expected = proto::CheckpointedTransactionInfo::default();
+            expected.transaction = Some(digests.transaction.to_string());
+            assert_eq!(
+                render(&contents, "contents.transactions.transaction"),
+                expected
+            );
+        }
+
+        #[test]
+        fn address_aliases_versions_mask_omits_signatures() {
+            let transaction = render(
+                &contents(&signatures()),
+                "contents.transactions.address_aliases_versions.version",
+            );
+            assert!(transaction.signatures.is_empty());
+            assert_eq!(
+                transaction
+                    .address_aliases_versions
+                    .iter()
+                    .map(|v| v.version)
+                    .collect::<Vec<_>>(),
+                [Some(1), Some(2), Some(3), Some(4), Some(5)],
+            );
+        }
+
+        #[test]
+        fn signatures_bcs_mask_renders_only_bcs() {
+            let signatures = signatures();
+            let transaction = render(
+                &contents(&signatures),
+                "contents.transactions.signatures.bcs",
+            );
+            assert_eq!(transaction.transaction, None);
+            assert_eq!(transaction.effects, None);
+            assert!(transaction.address_aliases_versions.is_empty());
+            for (signature, rendered) in signatures.iter().zip_eq(&transaction.signatures) {
+                assert_eq!(rendered.bcs().value(), signature.as_ref());
+                assert_eq!(rendered.scheme, None);
+                assert_eq!(rendered.signature, None);
+            }
+        }
+
+        #[test]
+        fn simple_scheme_mask_renders_only_the_scheme() {
+            let transaction = render(
+                &contents(&signatures()),
+                "contents.transactions.signatures.simple.scheme",
+            );
+            let [ed25519, mldsa65, multisig, passkey, zklogin] =
+                transaction.signatures.try_into().unwrap();
+
+            for (rendered, scheme) in [
+                (ed25519, proto::SignatureScheme::Ed25519),
+                (mldsa65, proto::SignatureScheme::Mldsa65),
+            ] {
+                let mut simple = proto::SimpleSignature::default();
+                simple.set_scheme(scheme);
+                let mut expected = proto::UserSignature::default();
+                expected.signature = Some(Arm::Simple(simple));
+                assert_eq!(rendered, expected);
+            }
+            for rendered in [multisig, passkey, zklogin] {
+                assert_eq!(rendered, proto::UserSignature::default());
+            }
+        }
+
+        #[test]
+        fn multisig_sub_masks() {
+            let [_, _, multisig, _, _] = signatures();
+
+            let rendered = render_signature(
+                &multisig,
+                "multisig.committee.members.public_key.scheme,multisig.bitmap",
+            );
+            assert_eq!(rendered.bcs, None);
+            assert_eq!(rendered.scheme, None);
+            let Some(Arm::Multisig(aggregated)) = rendered.signature else {
+                panic!("expected a multisig, got {:?}", rendered.signature);
+            };
+            assert!(aggregated.signatures.is_empty());
+            assert!(aggregated.bitmap.is_some());
+            assert_eq!(aggregated.legacy_bitmap, None);
+            let committee = aggregated.committee.unwrap();
+            assert_eq!(committee.threshold, None);
+            let mut expected_members = Vec::new();
+            for scheme in [
+                proto::SignatureScheme::Mldsa65,
+                proto::SignatureScheme::Ed25519,
+            ] {
+                let mut public_key = proto::MultisigMemberPublicKey::default();
+                public_key.set_scheme(scheme);
+                let mut member = proto::MultisigMember::default();
+                member.public_key = Some(public_key);
+                expected_members.push(member);
+            }
+            assert_eq!(committee.members, expected_members);
+
+            let rendered = render_signature(&multisig, "multisig.signatures.scheme");
+            let Some(Arm::Multisig(aggregated)) = rendered.signature else {
+                panic!("expected a multisig, got {:?}", rendered.signature);
+            };
+            assert_eq!(aggregated.committee, None);
+            assert_eq!(aggregated.bitmap, None);
+            let mut expected_signatures = Vec::new();
+            for scheme in [
+                proto::SignatureScheme::Mldsa65,
+                proto::SignatureScheme::Ed25519,
+            ] {
+                let mut signature = proto::MultisigMemberSignature::default();
+                signature.set_scheme(scheme);
+                expected_signatures.push(signature);
+            }
+            assert_eq!(aggregated.signatures, expected_signatures);
+        }
+
+        #[test]
+        fn passkey_sub_masks() {
+            let [_, _, _, passkey, _] = signatures();
+
+            let rendered = render_signature(
+                &passkey,
+                "passkey.client_data_json,passkey.signature.scheme",
+            );
+            let Some(Arm::Passkey(authenticator)) = rendered.signature else {
+                panic!("expected a passkey, got {:?}", rendered.signature);
+            };
+            assert_eq!(authenticator.authenticator_data, None);
+            assert!(authenticator.client_data_json.is_some());
+            let mut expected_signature = proto::SimpleSignature::default();
+            expected_signature.set_scheme(proto::SignatureScheme::Secp256r1);
+            assert_eq!(authenticator.signature, Some(expected_signature));
+        }
+
+        #[test]
+        fn zklogin_sub_masks() {
+            let [_, _, _, _, zklogin] = signatures();
+
+            let rendered =
+                render_signature(&zklogin, "zklogin.max_epoch,zklogin.signature.public_key");
+            let Some(Arm::Zklogin(authenticator)) = rendered.signature else {
+                panic!(
+                    "expected a zklogin authenticator, got {:?}",
+                    rendered.signature
+                );
+            };
+            assert_eq!(authenticator.max_epoch, Some(10));
+            assert_eq!(authenticator.inputs, None);
+            assert_eq!(authenticator.public_identifier, None);
+            assert_eq!(authenticator.jwk_id, None);
+            let signature = authenticator.signature.unwrap();
+            assert_eq!(signature.scheme, None);
+            assert_eq!(signature.signature, None);
+            assert!(signature.public_key.is_some());
+
+            let rendered = render_signature(&zklogin, "zklogin");
+            assert_eq!(
+                rendered,
+                render_signature(
+                    &zklogin,
+                    "zklogin.inputs,zklogin.max_epoch,zklogin.signature,\
+                     zklogin.public_identifier,zklogin.jwk_id",
+                ),
+            );
+            let Some(Arm::Zklogin(authenticator)) = rendered.signature else {
+                panic!(
+                    "expected a zklogin authenticator, got {:?}",
+                    rendered.signature
+                );
+            };
+            assert!(authenticator.inputs.is_some());
+            assert_eq!(authenticator.max_epoch, Some(10));
+            let signature = authenticator.signature.unwrap();
+            assert!(signature.scheme.is_some());
+            assert!(signature.signature.is_some());
+            assert!(signature.public_key.is_some());
         }
     }
 }
