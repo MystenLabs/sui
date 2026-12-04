@@ -28,9 +28,9 @@ pub struct Transaction {
     pub objects: Vec<ObjectInput>,
     /// All Withdrawal inputs
     pub withdrawals: Vec<WithdrawalInput>,
-    /// All pure inputs
+    /// Pure inputs that a command uses, one per input and type it is used at
     pub pure: Vec<PureInput>,
-    /// All receiving inputs
+    /// Receiving inputs that a command uses, one per input and type it is used at
     pub receiving: Vec<ReceivingInput>,
     /// The ID of every `Receiving` input, whether or not a command uses it.
     pub receiving_ids: Vec<ObjectID>,
