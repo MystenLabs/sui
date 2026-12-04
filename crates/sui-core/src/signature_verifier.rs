@@ -1,9 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use fastcrypto_zkp::bn254::zk_login::JwkId;
-use fastcrypto_zkp::bn254::zk_login::{JWK, OIDCProvider};
-use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
+use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
 use imbl::hashmap::HashMap as ImHashMap;
 use itertools::Itertools as _;
 use mysten_common::debug_fatal;
@@ -47,8 +45,7 @@ pub struct SignatureVerifier {
     /// very cheaply.
     jwks: RwLock<ImHashMap<JwkId, JWK>>,
 
-    /// Params that contains a list of supported providers for ZKLogin and the environment (prod/test) the code runs in.
-    zk_login_params: ZkLoginParams,
+    verify_params: VerifyParams,
 
     /// If true, uses address aliases during signature verification.
     enable_address_aliases: bool,
@@ -56,53 +53,15 @@ pub struct SignatureVerifier {
     pub metrics: Arc<SignatureVerifierMetrics>,
 }
 
-/// Contains two parameters to pass in to verify a ZkLogin signature.
-#[derive(Clone)]
-struct ZkLoginParams {
-    /// A list of supported OAuth providers for ZkLogin.
-    pub supported_providers: Vec<OIDCProvider>,
-    /// The environment (prod/test) the code runs in. It decides which verifying key to use in fastcrypto.
-    pub env: ZkLoginEnv,
-    /// zkLogin circuit verify mode: 0 = v1 circuit only, 1 = v2 circuit with
-    /// fallback to v1, 2 = v2 circuit only.
-    pub zklogin_circuit_mode: u64,
-    /// Flag to determine whether legacy address (derived from padded address seed) should be verified.
-    pub verify_legacy_zklogin_address: bool,
-    // Flag to determine whether zkLogin inside multisig is accepted.
-    pub accept_zklogin_in_multisig: bool,
-    // Flag to determine whether passkey inside multisig is accepted.
-    pub accept_passkey_in_multisig: bool,
-    /// Flag to determine whether ML-DSA-65 inside multisig is accepted; fed by
-    /// the `mldsa65_auth` protocol flag, which covers standalone use as well.
-    pub accept_mldsa65_in_multisig: bool,
-    /// Value that sets the upper bound for max_epoch in zkLogin signature.
-    pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
-    /// Flag to determine whether additional multisig checks are performed.
-    pub additional_multisig_checks: bool,
-    /// Flag to determine whether additional zkLogin public identifier structure is validated.
-    pub validate_zklogin_public_identifier: bool,
-    /// Flag to determine whether secp256r1 public keys in the SEC1 compact encoding are rejected.
-    pub secp256r1_strict_public_keys: bool,
-}
-
 impl SignatureVerifier {
     pub fn new(
         committee: Arc<Committee>,
         object_store: Arc<dyn ObjectStore + Send + Sync>,
         metrics: Arc<SignatureVerifierMetrics>,
-        supported_providers: Vec<OIDCProvider>,
-        zklogin_env: ZkLoginEnv,
-        zklogin_circuit_mode: u64,
-        verify_legacy_zklogin_address: bool,
-        accept_zklogin_in_multisig: bool,
-        accept_passkey_in_multisig: bool,
-        accept_mldsa65_in_multisig: bool,
-        zklogin_max_epoch_upper_bound_delta: Option<u64>,
-        additional_multisig_checks: bool,
-        validate_zklogin_public_identifier: bool,
-        secp256r1_strict_public_keys: bool,
+        mut verify_params: VerifyParams,
         enable_address_aliases: bool,
     ) -> Self {
+        let jwks = RwLock::new(std::mem::take(&mut verify_params.oidc_provider_jwks));
         Self {
             committee,
             object_store,
@@ -116,22 +75,10 @@ impl SignatureVerifier {
                 metrics.zklogin_inputs_cache_misses.clone(),
                 metrics.zklogin_inputs_cache_evictions.clone(),
             )),
-            jwks: Default::default(),
+            jwks,
             enable_address_aliases,
             metrics,
-            zk_login_params: ZkLoginParams {
-                supported_providers,
-                env: zklogin_env,
-                zklogin_circuit_mode,
-                verify_legacy_zklogin_address,
-                accept_zklogin_in_multisig,
-                accept_passkey_in_multisig,
-                accept_mldsa65_in_multisig,
-                zklogin_max_epoch_upper_bound_delta,
-                additional_multisig_checks,
-                validate_zklogin_public_identifier,
-                secp256r1_strict_public_keys,
-            },
+            verify_params,
         }
     }
 
@@ -233,21 +180,8 @@ impl SignatureVerifier {
             return Ok(indices);
         }
 
-        let jwks = self.jwks.read().clone();
-        let verify_params = VerifyParams::new(
-            jwks,
-            self.zk_login_params.supported_providers.clone(),
-            self.zk_login_params.env,
-            self.zk_login_params.zklogin_circuit_mode,
-            self.zk_login_params.verify_legacy_zklogin_address,
-            self.zk_login_params.accept_zklogin_in_multisig,
-            self.zk_login_params.accept_passkey_in_multisig,
-            self.zk_login_params.zklogin_max_epoch_upper_bound_delta,
-            self.zk_login_params.additional_multisig_checks,
-            self.zk_login_params.validate_zklogin_public_identifier,
-        )
-        .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
-        .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys);
+        let mut verify_params = self.verify_params.clone();
+        verify_params.oidc_provider_jwks = self.jwks.read().clone();
         let indices = verify_sender_signed_data_message_signatures(
             signed_tx,
             self.committee.epoch(),

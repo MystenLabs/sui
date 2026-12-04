@@ -242,6 +242,8 @@ impl AuthenticatorTrait for PasskeyAuthenticator {
     where
         T: Serialize,
     {
+        aux_verify_data.check_signature_scheme(SignatureScheme::PasskeyAuthenticator)?;
+
         // Deserialization parses pk with from_bytes, which accepts the compact encoding. Reject it
         // here if the protocol requires strict keys.
         aux_verify_data.reject_compact_secp256r1_key(&self.pk)?;

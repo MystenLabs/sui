@@ -866,6 +866,16 @@ struct FeatureFlags {
     #[serde(skip_serializing_if = "is_false")]
     passkey_auth: bool,
 
+    // Enable Ed25519 user signatures.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    ed25519_auth: bool,
+    // Enable secp256k1 user signatures.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    secp256k1_auth: bool,
+    // Enable secp256r1 user signatures.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    secp256r1_auth: bool,
+
     // Enable ML-DSA-65 (FIPS 204) account signatures, standalone and as
     // multisig members.
     #[serde(skip_serializing_if = "is_false")]
@@ -1449,6 +1459,14 @@ struct FeatureFlags {
     // shared input.
     #[serde(skip_serializing_if = "is_false")]
     enable_coin_regulation: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2855,8 +2873,13 @@ impl ProtocolConfig {
             version,
             chain,
 
-            // All flags are disabled in V1
-            feature_flags: Default::default(),
+            // These schemes were already accepted before they had protocol flags.
+            feature_flags: FeatureFlags {
+                ed25519_auth: true,
+                secp256k1_auth: true,
+                secp256r1_auth: true,
+                ..Default::default()
+            },
 
             max_tx_size_bytes: Some(128 * 1024),
             // We need this number to be at least 100x less than `max_serialized_tx_effects_size_bytes`otherwise effects can be huge

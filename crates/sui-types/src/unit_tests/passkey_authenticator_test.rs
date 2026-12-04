@@ -40,6 +40,7 @@ use passkey_types::{
 };
 use shared_crypto::intent::{Intent, IntentMessage};
 use std::str::FromStr;
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use url::Url;
 
 /// Helper struct to initialize passkey client.
@@ -288,12 +289,9 @@ async fn test_passkey_in_multisig_gated_by_verify_params() {
     .unwrap();
     let multisig_pk = MultiSigPublicKey::new(vec![passkey.get_pk().unwrap()], vec![1], 1).unwrap();
     let multisig_address = SuiAddress::from(&multisig_pk);
+    let standalone = GenericSignature::PasskeyAuthenticator(passkey);
     let sig = GenericSignature::MultiSig(
-        MultiSig::combine(
-            vec![GenericSignature::PasskeyAuthenticator(passkey)],
-            multisig_pk,
-        )
-        .unwrap(),
+        MultiSig::combine(vec![standalone.clone()], multisig_pk).unwrap(),
     );
     let verify = |params: &VerifyParams| {
         sig.verify_authenticator(
@@ -317,6 +315,23 @@ async fn test_passkey_in_multisig_gated_by_verify_params() {
             .contains("Passkey sig not supported inside multisig"),
         "{err}"
     );
+
+    let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
+    assert!(config.accept_passkey_in_multisig());
+    config.set_passkey_auth_for_testing(false);
+    let params = VerifyParams::from_protocol_config(&config);
+    for (sig, author) in [(standalone, response.sender), (sig, multisig_address)] {
+        let err = sig
+            .verify_authenticator(
+                &response.intent_msg,
+                author,
+                0,
+                &params,
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("passkey is not enabled"), "{err}");
+    }
 }
 
 #[tokio::test]
