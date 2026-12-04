@@ -4,8 +4,7 @@
 //! Enforces `sui::coin_regulation` pauses, address freezes, and seizes on an executed PTB.
 //!
 //! State is read at the FreezeList version assigned to the transaction, so a transaction never sees
-//! its own FreezeList writes. The reads are not charged for gas, and the per-address reads are
-//! capped by `max_freeze_list_address_reads`.
+//! its own FreezeList writes. The reads are not charged for gas, so `FreezeListReads` caps them.
 
 use crate::{error::convert_vm_error_impl, execution_value::ExecutionState};
 use move_binary_format::{errors::Location, partial_vm_error};
@@ -45,8 +44,7 @@ pub(crate) fn check(
     tracking: &BalanceTracking,
     withdrawal_coin_types: &BTreeSet<TypeTag>,
     seize_auths: &SeizeAuths,
-    protocol_config: &ProtocolConfig,
-    metrics: &LimitsMetrics,
+    reads: &mut FreezeListReads<'_>,
 ) -> Result<(), ExecutionError> {
     let mut touched = touched_coin_types(tracking);
     touched.extend(
@@ -67,39 +65,88 @@ pub(crate) fn check(
         &touched,
         &tracking.addresses,
         seize_auths,
-        protocol_config,
-        metrics,
+        reads,
     )
 }
 
-/// Fails with `MEMORY_LIMIT_EXCEEDED` if `reads` reaches `max_freeze_list_address_reads`.
-pub(crate) fn check_address_reads(
-    protocol_config: &ProtocolConfig,
-    metrics: &LimitsMetrics,
-    reads: u64,
-) -> Result<(), ExecutionError> {
-    let limit = protocol_config.max_freeze_list_address_reads();
-    // Only user transactions are checked, so there is no separate system transaction limit.
-    if let LimitThresholdCrossed::Hard(_, lim) = check_limit_by_meter!(
-        true,
-        reads,
-        limit,
-        limit,
-        metrics.excessive_freeze_list_address_reads
-    ) {
-        let error = partial_vm_error!(
-            MEMORY_LIMIT_EXCEEDED,
-            "Reading the FreezeList for {} or more addresses is not allowed",
-            lim
-        )
-        .with_sub_status(
-            VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED as u64,
-        )
-        .finish(Location::Undefined);
-        // An error without a module location needs no module or function resolution.
-        return Err(convert_vm_error_impl(error, &|id| id.clone(), &|_, _| None));
+/// Counts a transaction's FreezeList reads against `max_freeze_list_type_reads` and
+/// `max_freeze_list_address_reads`.
+pub(crate) struct FreezeListReads<'a> {
+    protocol_config: &'a ProtocolConfig,
+    metrics: &'a LimitsMetrics,
+    type_reads: u64,
+    address_reads: u64,
+}
+
+impl<'a> FreezeListReads<'a> {
+    pub(crate) fn new(protocol_config: &'a ProtocolConfig, metrics: &'a LimitsMetrics) -> Self {
+        Self {
+            protocol_config,
+            metrics,
+            type_reads: 0,
+            address_reads: 0,
+        }
     }
-    Ok(())
+
+    /// Adds per-type `reads` before they are made. Fails with `MEMORY_LIMIT_EXCEEDED` if the total
+    /// reaches `max_freeze_list_type_reads`.
+    pub(crate) fn add_type_reads(&mut self, reads: u64) -> Result<(), ExecutionError> {
+        self.type_reads = self.type_reads.saturating_add(reads);
+        let limit = self.protocol_config.max_freeze_list_type_reads();
+        // Only user transactions are checked, so there is no separate system transaction limit.
+        if let LimitThresholdCrossed::Hard(_, lim) = check_limit_by_meter!(
+            true,
+            self.type_reads,
+            limit,
+            limit,
+            self.metrics.excessive_freeze_list_type_reads
+        ) {
+            return Err(read_limit_error(
+                lim,
+                "coin type",
+                VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_TYPE_READ_LIMIT_EXCEEDED,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds per-address `reads` before they are made. Fails with `MEMORY_LIMIT_EXCEEDED` if the
+    /// total reaches `max_freeze_list_address_reads`.
+    pub(crate) fn add_address_reads(&mut self, reads: u64) -> Result<(), ExecutionError> {
+        self.address_reads = self.address_reads.saturating_add(reads);
+        let limit = self.protocol_config.max_freeze_list_address_reads();
+        if let LimitThresholdCrossed::Hard(_, lim) = check_limit_by_meter!(
+            true,
+            self.address_reads,
+            limit,
+            limit,
+            self.metrics.excessive_freeze_list_address_reads
+        ) {
+            return Err(read_limit_error(
+                lim,
+                "address",
+                VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED,
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_limit_error(
+    limit: u128,
+    kind: &str,
+    sub_status: VMMemoryLimitExceededSubStatusCode,
+) -> ExecutionError {
+    let error = partial_vm_error!(
+        MEMORY_LIMIT_EXCEEDED,
+        "Making {} or more FreezeList {} reads is not allowed",
+        limit,
+        kind
+    )
+    .with_sub_status(sub_status as u64)
+    .finish(Location::Undefined);
+    // An error without a module location needs no module or function resolution.
+    convert_vm_error_impl(error, &|id| id.clone(), &|_, _| None)
 }
 
 /// The non-SUI coin types with a nonzero total before or after execution.
@@ -121,9 +168,9 @@ pub(crate) fn check_touched_types(
     touched: &BTreeSet<&TypeTag>,
     addresses: &BTreeSet<SuiAddress>,
     seize_auths: &SeizeAuths,
-    protocol_config: &ProtocolConfig,
-    metrics: &LimitsMetrics,
+    reads: &mut FreezeListReads<'_>,
 ) -> Result<(), ExecutionError> {
+    reads.add_type_reads(touched.len() as u64)?;
     let mut with_frozen_addresses = vec![];
     for coin_type in touched {
         let Some(state) =
@@ -145,8 +192,9 @@ pub(crate) fn check_touched_types(
     if with_frozen_addresses.is_empty() {
         return Ok(());
     }
-    let reads = (with_frozen_addresses.len() as u64).saturating_mul(addresses.len() as u64);
-    check_address_reads(protocol_config, metrics, reads)?;
+    reads.add_address_reads(
+        (with_frozen_addresses.len() as u64).saturating_mul(addresses.len() as u64),
+    )?;
     for coin_type in with_frozen_addresses {
         for address in addresses {
             if seize_auths.get(address).is_some_and(|t| t == coin_type) {
@@ -238,13 +286,16 @@ pub(crate) fn seized_coins<'a>(
 pub(crate) fn remove_migrated_coin_types(
     state_view: &dyn ExecutionState,
     coin_owners: BTreeMap<TypeTag, BTreeSet<SuiAddress>>,
+    reads: &mut FreezeListReads<'_>,
 ) -> Result<BTreeMap<TypeTag, BTreeSet<SuiAddress>>, ExecutionError> {
-    if coin_owners.keys().all(GAS::is_gas_type) {
+    let non_gas_types = coin_owners.keys().filter(|t| !GAS::is_gas_type(t)).count() as u64;
+    if non_gas_types == 0 {
         return Ok(coin_owners);
     }
     let Some(version) = state_view.freeze_list_version() else {
         return Ok(coin_owners);
     };
+    reads.add_type_reads(non_gas_types)?;
     coin_owners
         .into_iter()
         .map(|(coin_type, owners)| {
