@@ -9,7 +9,9 @@ use prometheus::Registry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use sui_core::authority::AuthorityState;
-use sui_macros::sim_test;
+use sui_core::authority::shared_object_congestion_tracker::SharedObjectCongestionTracker;
+use sui_macros::{clear_fail_point, register_fail_point_arg, sim_test};
+use sui_protocol_config::ExecutionTimeEstimateParams;
 use sui_rpc::field::{FieldMask, FieldMaskUtil};
 use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc::proto::sui::rpc::v2::state_service_client::StateServiceClient;
@@ -17,7 +19,9 @@ use sui_rpc::proto::sui::rpc::v2::{GetObjectRequest, ListOwnedObjectsRequest};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::accumulator_root::EmptyUnsettledObjectFunds;
 use sui_types::balance::Balance;
-use sui_types::base_types::{FullObjectRef, ObjectID, ObjectRef, SuiAddress, SystemObjectVersions};
+use sui_types::base_types::{
+    FullObjectRef, ObjectID, ObjectRef, SequenceNumber, SuiAddress, SystemObjectVersions,
+};
 use sui_types::coin::Coin;
 use sui_types::coin_regulation::coin_type_name;
 use sui_types::digests::TransactionDigest;
@@ -27,7 +31,7 @@ use sui_types::effects::{
 };
 use sui_types::error::{SuiError, SuiErrorKind, UserInputError};
 use sui_types::execution_params::ExecutionOrEarlyError;
-use sui_types::execution_status::{ExecutionErrorKind, ExecutionStatus};
+use sui_types::execution_status::{CongestedObjects, ExecutionErrorKind, ExecutionStatus};
 use sui_types::gas_coin::GAS;
 use sui_types::messages_grpc::{
     RawSubmitTxRequest, SubmitTxResult, SubmitTxType, WaitForEffectsRequest, WaitForEffectsResponse,
@@ -203,6 +207,129 @@ async fn test_freeze_visible_to_later_transaction_in_same_commit() {
         .await;
     assert_in_one_commit(&env.env.cluster.fullnode_handle.sui_node.state(), &digests);
     assert_effects_match_on_all_nodes(&env.env, &[before_fx, freeze_fx, after_fx]);
+}
+
+/// A freeze of a sender, and then a pause, each share a commit with a later use of the coin that
+/// the validators signed before the freeze or pause executed. Execution reads the FreezeList after
+/// the freeze or pause and fails the use.
+#[sim_test]
+async fn test_freeze_and_pause_between_signing_and_execution() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let user = env.env.get_sender(2);
+    env.transfer_coin(issuer, env.coins[0], frozen).await;
+    env.transfer_coin(issuer, env.coins[1], user).await;
+
+    let cases = [
+        (
+            "freeze_address",
+            Some(frozen),
+            frozen,
+            env.coins[0],
+            ExecutionErrorKind::AddressDeniedForCoin {
+                address: frozen,
+                coin_type: env.coin_type_name(),
+            },
+        ),
+        (
+            "enable_global_pause",
+            None,
+            user,
+            env.coins[1],
+            ExecutionErrorKind::CoinTypeGlobalPause {
+                coin_type: env.coin_type_name(),
+            },
+        ),
+    ];
+    for (function, addr, spender, coin, expected) in cases {
+        let txs = [
+            env.regulation_tx(function, addr).await,
+            env.transfer_coin_tx(spender, coin, issuer).await,
+        ];
+        let [regulate_fx, spend_fx] = execute_in_one_commit(&env, txs).await;
+        assert!(regulate_fx.status().is_ok(), "{:?}", regulate_fx.status());
+        assert_eq!(execution_error(&spend_fx), expected);
+        assert_eq!(
+            freeze_list_access(&spend_fx).map(|o| o.id_and_version().1),
+            Some(regulate_fx.lamport_version())
+        );
+        env.env.update_all_gas().await;
+    }
+}
+
+/// A freeze cancelled for congestion on the FreezeList shares a commit with transfers that read the
+/// FreezeList. The transfers read the version before the commit, which has the earlier freeze and
+/// not the cancelled one, and every node produces the same effects.
+#[sim_test]
+async fn test_freeze_cancelled_for_congestion() {
+    let builder = TestEnvBuilder::new()
+        .with_num_validators(4)
+        .with_proto_override_cb(Box::new(|_, mut config| {
+            config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+            config
+        }))
+        .with_test_cluster_builder_cb(Box::new(|builder| builder.disable_fullnode_pruning()));
+    let mut env = RegulatedCoinEnv::build(builder).await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let unfrozen = env.env.get_sender(2);
+    env.transfer_coin(issuer, env.coins[1], unfrozen).await;
+    let (_, freeze_fx) = env.regulate("freeze_address", Some(frozen)).await;
+    let version = freeze_fx.lamport_version();
+
+    let issuer_gas = env.env.get_gas_for_sender(issuer)[1];
+    let txs = [
+        env.regulation_tx("freeze_address", Some(unfrozen)).await,
+        env.transfer_coin_tx(unfrozen, env.coins[1], issuer).await,
+        env.transfer_coin_tx_with_gas(issuer, env.coins[0], frozen, issuer_gas)
+            .await,
+    ];
+    // With no deferral allowed, any FreezeList debt over the zero default budget cancels a
+    // transaction that declares it.
+    register_fail_point_arg("initial_congestion_tracker", || {
+        Some(SharedObjectCongestionTracker::new(
+            [(SUI_FREEZE_LIST_OBJECT_ID, 1)],
+            ExecutionTimeEstimateParams::default(),
+            false,
+            false,
+        ))
+    });
+    let [cancelled_fx, unfrozen_fx, frozen_fx] = execute_in_one_commit(&env, txs).await;
+    clear_fail_point("initial_congestion_tracker");
+
+    assert_eq!(
+        execution_error(&cancelled_fx),
+        ExecutionErrorKind::ExecutionCancelledDueToSharedObjectCongestion {
+            congested_objects: CongestedObjects(vec![SUI_FREEZE_LIST_OBJECT_ID]),
+        }
+    );
+    assert_eq!(
+        freeze_list_access(&cancelled_fx),
+        Some(InputConsensusObject::Cancelled(
+            SUI_FREEZE_LIST_OBJECT_ID,
+            SequenceNumber::CONGESTED
+        ))
+    );
+    assert!(unfrozen_fx.status().is_ok(), "{:?}", unfrozen_fx.status());
+    assert_eq!(
+        execution_error(&frozen_fx),
+        ExecutionErrorKind::AddressDeniedForCoin {
+            address: frozen,
+            coin_type: env.coin_type_name(),
+        }
+    );
+    for effects in [&unfrozen_fx, &frozen_fx] {
+        let Some(InputConsensusObject::ReadOnly((_, read_version, _))) =
+            freeze_list_access(effects)
+        else {
+            panic!("expected an implicit FreezeList read: {effects:?}");
+        };
+        assert_eq!(read_version, version);
+    }
+    assert_eq!(env.object_ref(SUI_FREEZE_LIST_OBJECT_ID).await.1, version);
 }
 
 /// Executions pinned to an earlier FreezeList version never observe later freezes or
@@ -1761,6 +1888,92 @@ async fn test_seize_with_address_balance_gas_short_of_either_reservation() {
     assert_balances_on_all_nodes(&env.env, &env.coin_type, &expected);
 }
 
+/// Signing rejects a seize that declares a coin reservation as a PTB input. A seize may pay gas
+/// with a coin reservation on the issuer's SUI, and its PTB can send SUI from that reservation
+/// beyond gas. The frozen address loses only what the seize declared.
+#[sim_test]
+async fn test_seize_with_coin_reservation() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let recipient = env.env.get_sender(2);
+    let seized = COIN_VALUE * 3 / 5;
+    let sent = 1_000;
+    env.send_funds(env.coins[0], frozen).await;
+    env.regulate("freeze_address", Some(frozen)).await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+    env.env
+        .fund_one_address_balance(issuer, 2 * ADDRESS_BALANCE_GAS_BUDGET)
+        .await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let input = env.env.encode_coin_reservation(issuer, env.epoch(), 1);
+    let mut builder = env.env.tx_builder(issuer);
+    builder
+        .ptb_builder_mut()
+        .obj(ObjectArg::ImmOrOwnedObject(input))
+        .unwrap();
+    let tx = env
+        .seize_balance_tx_with_builder(builder, frozen, seized, env.coin_type.clone(), seize_auth)
+        .await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::InvalidWithdrawReservation {
+            error:
+                "A transaction with a FrozenAddress withdrawal may not declare other withdrawals"
+                    .to_owned(),
+        }
+    );
+
+    let sui_before = {
+        let state = env.env.cluster.fullnode_handle.sui_node.state();
+        get_balance(
+            state.get_runtime_object_resolver().as_ref(),
+            issuer,
+            GAS::type_tag(),
+        )
+    };
+    let gas =
+        env.env
+            .encode_coin_reservation(issuer, env.epoch(), ADDRESS_BALANCE_GAS_BUDGET + sent);
+    let mut builder = env
+        .env
+        .tx_builder_with_gas(issuer, gas)
+        .with_gas_budget(ADDRESS_BALANCE_GAS_BUDGET);
+    let ptb = builder.ptb_builder_mut();
+    let amount = ptb.pure(sent).unwrap();
+    let coin = ptb.command(Command::SplitCoins(Argument::GasCoin, vec![amount]));
+    ptb.transfer_arg(recipient, coin);
+    let tx = env
+        .seize_balance_tx_with_builder(builder, frozen, seized, env.coin_type.clone(), seize_auth)
+        .await;
+    let (digest, effects) = env.execute_ok(tx).await;
+    env.env
+        .cluster
+        .wait_for_tx_settlement_all_nodes(&[digest])
+        .await;
+    assert_effects_match_on_all_nodes(&env.env, &[&effects]);
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(frozen, COIN_VALUE - seized), (issuer, seized)],
+    );
+    let gas_charged = u64::try_from(effects.gas_cost_summary().net_gas_usage()).unwrap();
+    assert_balances_on_all_nodes(
+        &env.env,
+        &GAS::type_tag(),
+        &[(issuer, sui_before - gas_charged - sent)],
+    );
+    let (coin, _) = effects
+        .created()
+        .into_iter()
+        .find(|(_, owner)| *owner == Owner::AddressOwner(recipient))
+        .unwrap();
+    assert_eq!(env.env.get_coin_balance(coin.0).await, sent);
+}
+
 /// A party `SeizeAuth` destroyed earlier in the same commit is unavailable to a later seize. A
 /// balance seize and a coin seize that name it fail with `InputObjectDeleted` and take nothing.
 ///
@@ -1884,6 +2097,14 @@ impl RegulatedCoinEnv {
 
     fn coin_type_name(&self) -> String {
         coin_type_name(&self.coin_type)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.env
+            .cluster
+            .fullnode_handle
+            .sui_node
+            .with(|node| node.state().epoch_store_for_testing().epoch())
     }
 
     async fn object(&self, id: ObjectID) -> sui_types::object::Object {
@@ -2143,16 +2364,10 @@ impl RegulatedCoinEnv {
         seize_auth: ObjectID,
         nonce: u32,
     ) -> TransactionData {
-        let epoch = self
-            .env
-            .cluster
-            .fullnode_handle
-            .sui_node
-            .with(|node| node.state().epoch_store_for_testing().epoch());
         let builder = self
             .env
             .tx_builder_with_gas_objects(self.issuer, vec![])
-            .with_address_balance_gas(self.env.chain_id, epoch, nonce)
+            .with_address_balance_gas(self.env.chain_id, self.epoch(), nonce)
             .with_gas_budget(ADDRESS_BALANCE_GAS_BUDGET);
         self.seize_balance_tx_with_builder(
             builder,
