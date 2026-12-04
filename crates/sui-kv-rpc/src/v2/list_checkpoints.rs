@@ -61,7 +61,7 @@ use crate::pipeline::resolve_scan_watermarks;
 use crate::pipeline::take_items;
 use crate::render::render_full_checkpoint;
 use crate::resolve;
-use crate::resolve::list_checkpoint_columns;
+use crate::resolve::checkpoint_columns;
 use crate::resolve::needs_transactions_or_objects;
 
 const READ_MASK_DEFAULT: &str = sui_rpc_api::read_mask_defaults::CHECKPOINT;
@@ -173,7 +173,7 @@ pub(crate) async fn list_checkpoints(
         .boxed());
     }
 
-    let cp_columns: Arc<[&'static str]> = list_checkpoint_columns(&read_mask, needs_full).into();
+    let cp_columns: Arc<[&'static str]> = checkpoint_columns(&read_mask, needs_full).into();
 
     // Stage A: discover checkpoint rows for the requested response. Filtered
     // requests use sparse bitmap-eval over transactions and then fetch the
@@ -271,8 +271,17 @@ pub(crate) async fn list_checkpoints(
             .map_ok(|marked| marked.map_item(CheckpointListItem::Full))
             .boxed()
         } else {
-            // Fast path: render directly from CheckpointData without transaction or
-            // object lookups.
+            // Summary path: no transaction or object lookups, except the transactions'
+            // signatures that contents are rebuilt from.
+            let cp_data_stream = if read_mask.contains(Checkpoint::CONTENTS_FIELD) {
+                resolve::resolve_checkpoint_contents(
+                    client.clone(),
+                    transactions_stage,
+                    cp_data_stream,
+                )
+            } else {
+                cp_data_stream
+            };
             cp_data_stream
                 .map_ok(|marked| {
                     marked.map_item(|(seq, data)| CheckpointListItem::Summary(seq, data))
@@ -693,11 +702,14 @@ fn clamp_cp_frontier_past_last(
 mod tests {
     use super::*;
     use mysten_common::ZipDebugEqIteratorExt;
+    use sui_kvstore::tables::checkpoints::col;
     use sui_kvstore::testing::MockBigtableServer;
     use sui_kvstore::testing::insert_checkpoint_rows;
+    use sui_kvstore::testing::insert_checkpoint_rows_with;
     use sui_rpc_api::ledger_history::cursor::CursorToken;
     use sui_rpc_api::ledger_history::cursor::LedgerPoint;
     use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
+    use sui_types::messages_checkpoint::CheckpointContents;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
     use crate::AlphaFeatures;
@@ -705,10 +717,75 @@ mod tests {
     use crate::StagesConfig;
     use crate::served_height::ServedHeight;
     use crate::v2::test_utils::{
-        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent, list_counter,
-        list_histogram, query_context, query_context_with_registry,
-        start_kv_rpc_with_request_concurrency, unparseable_transaction_filter,
+        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent,
+        checkpoints_with_user_signatures, list_counter, list_histogram, query_context,
+        query_context_with_registry, start_kv_rpc, start_kv_rpc_with_request_concurrency,
+        unparseable_transaction_filter,
     };
+
+    /// A listing of contents rebuilds each row's contents from its contents column and its
+    /// transactions' signatures: checkpoint 0's row, with two transactions, has only `cs`, and
+    /// checkpoint 1's only `c`.
+    #[tokio::test]
+    async fn listed_contents_are_rebuilt_from_each_rows_contents_column() {
+        const OPERATION: &str = "list_checkpoints";
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let checkpoints = checkpoints_with_user_signatures();
+        insert_checkpoint_rows_with(&mock, &checkpoints[0], |column| column != col::CONTENTS).await;
+        insert_checkpoint_rows_with(&mock, &checkpoints[1], |column| {
+            column != col::CONTENTS_WITHOUT_SIGNATURES
+        })
+        .await;
+        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
+        let ctx = kv_rpc
+            .query_context(
+                OPERATION,
+                kv_rpc.limited_client(OPERATION),
+                ServedHeight {
+                    checkpoint: 1,
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        let mut request = ListCheckpointsRequest::default();
+        request.start_checkpoint = Some(0);
+        request.end_checkpoint = Some(2);
+        request.read_mask = Some(FieldMask::from_paths(["sequence_number", "contents"]));
+        request.options = Some(ascending_options());
+
+        let responses: Vec<_> = list_checkpoints(ctx, request)
+            .await
+            .expect("construct ListCheckpoints stream")
+            .try_collect()
+            .await
+            .expect("collect ListCheckpoints stream");
+
+        let listed: Vec<_> = responses
+            .into_iter()
+            .filter_map(|response| response.checkpoint)
+            .map(|checkpoint| {
+                let contents: CheckpointContents = checkpoint
+                    .contents
+                    .and_then(|contents| contents.bcs)
+                    .expect("contents requested")
+                    .deserialize()
+                    .expect("contents BCS decodes");
+                (checkpoint.sequence_number, *contents.digest())
+            })
+            .collect();
+        let expected: Vec<_> = checkpoints
+            .iter()
+            .map(|checkpoint| {
+                (
+                    Some(checkpoint.summary.sequence_number),
+                    checkpoint.summary.content_digest,
+                )
+            })
+            .collect();
+        assert_eq!(listed, expected);
+        mock_server.abort();
+    }
 
     /// With one BigTable permit per request, an unfiltered listing that reads transactions
     /// still completes when the dense `checkpoints` scan feeds more transaction reads than the

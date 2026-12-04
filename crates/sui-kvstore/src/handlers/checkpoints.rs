@@ -12,6 +12,11 @@ use crate::tables;
 
 /// Pipeline that writes checkpoint summaries to the `checkpoints` table in BigTable.
 /// Wrap with `BigTableHandler` for the full `concurrent::Handler` implementation.
+///
+/// The `cs` column holds the contents without user signatures. A reader rebuilds the contents
+/// by adding back the signatures that [`crate::TransactionsPipeline`] writes to each
+/// transaction's row. That works because ingestion takes each transaction's signatures from the
+/// checkpoint contents, in the contents' order.
 pub struct CheckpointsPipeline;
 
 #[async_trait::async_trait]
