@@ -2546,6 +2546,52 @@ async fn test_new_address_command_by_flag() -> Result<(), anyhow::Error> {
 }
 
 #[sim_test]
+async fn test_new_address_mldsa65_signs_transfer() -> Result<(), anyhow::Error> {
+    use clap::Parser;
+
+    let (mut test_cluster, _client, rgp, objects, _recipients, _addresses) =
+        test_cluster_helper().await;
+    let funder = test_cluster.get_address_0();
+    let coin = objects[0];
+    let context = &mut test_cluster.wallet;
+
+    let new_address = SuiClientCommands::try_parse_from(["sui client", "new-address", "mldsa65"])?
+        .execute(context)
+        .await?;
+    let SuiClientCommandResult::NewAddress(new_address) = new_address else {
+        panic!("NewAddress test failed");
+    };
+    assert_eq!(new_address.key_scheme, SignatureScheme::MLDSA65);
+    let mldsa_address = new_address.address;
+
+    // `transfer-sui` signs with the key of the coin's owner. The first transfer moves the
+    // whole coin to the new address, so the second one is signed with the ML-DSA-65 key.
+    for (to, amount, signed_with_mldsa65) in
+        [(mldsa_address, None, false), (funder, Some(1000), true)]
+    {
+        let transfer_sui = SuiClientCommands::TransferSui {
+            to: KeyIdentity::Address(to),
+            sui_coin_object_id: coin,
+            amount,
+            gas_data: GasDataArgs {
+                gas_budget: Some(rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER),
+                ..Default::default()
+            },
+            processing: TxProcessingArgs::default(),
+        }
+        .execute(context)
+        .await?;
+        let SuiClientCommandResult::TransactionBlock(response) = transfer_sui else {
+            panic!("TransferSui test failed");
+        };
+        assert!(response.effects.status().is_ok());
+        assert_eq!(response.signatures[0].is_mldsa65(), signed_with_mldsa65);
+    }
+
+    Ok(())
+}
+
+#[sim_test]
 async fn test_remove_address_command() -> Result<(), anyhow::Error> {
     let mut cluster = TestClusterBuilder::new().build().await;
     let context = cluster.wallet_mut();

@@ -7,7 +7,7 @@ use shared_crypto::intent::{Intent, IntentMessage};
 use std::net::SocketAddr;
 use sui_core::authority_client::AuthorityAPI;
 use sui_macros::sim_test;
-use sui_protocol_config::ProtocolConfig;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{Signature, SuiKeyPair, get_key_pair};
@@ -257,6 +257,36 @@ async fn test_mldsa65_multisig_hybrid_executes() {
     let test_cluster = TestClusterBuilder::new().build().await;
     let committee = HybridCommittee::funded(&test_cluster, 2).await;
     let [upgraded, _legacy] = committee.signed_by(&[&committee.ed_kp, &committee.mldsa_kp]);
+    let (effects, _) = test_cluster
+        .execute_transaction_return_raw_effects(upgraded)
+        .await
+        .unwrap();
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+}
+
+#[sim_test]
+async fn test_mldsa65_legacy_multisig_rejected() {
+    // Mainnet at protocol version 145 enables ML-DSA-65 and closes the legacy format to it.
+    // The two transactions carry the same data and signers, so the format decides the outcome.
+    let test_cluster = TestClusterBuilder::new()
+        .with_chain_override(Chain::Mainnet)
+        .with_protocol_version(145.into())
+        .build()
+        .await;
+    let committee = HybridCommittee::funded(&test_cluster, 2).await;
+    let [upgraded, legacy] = committee.signed_by(&[&committee.ed_kp, &committee.mldsa_kp]);
+
+    let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
+    assert!(
+        matches!(
+            err.as_inner(),
+            SuiErrorKind::UserInputError {
+                error: UserInputError::Unsupported(msg)
+            } if msg.contains("legacy multisig format")
+        ),
+        "{err:?}"
+    );
+
     let (effects, _) = test_cluster
         .execute_transaction_return_raw_effects(upgraded)
         .await
