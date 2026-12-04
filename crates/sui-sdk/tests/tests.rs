@@ -142,6 +142,45 @@ async fn test_verify_signature_multisig() {
 }
 
 #[tokio::test]
+async fn test_verify_signature_mldsa65() {
+    let (address, mldsa_kp, _, _) = generate_new_key(SignatureScheme::MLDSA65, None, None).unwrap();
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+
+    let message = b"hello";
+    let intent_message = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage {
+            message: message.to_vec(),
+        },
+    );
+    let mldsa_sig: GenericSignature = Signature::new_secure(&intent_message, &mldsa_kp).into();
+    let ed_sig: GenericSignature = Signature::new_secure(&intent_message, &ed_kp).into();
+
+    let res = verify_personal_message_signature(mldsa_sig.clone(), message, address, None).await;
+    assert!(res.is_ok());
+
+    let res =
+        verify_personal_message_signature(mldsa_sig.clone(), b"wrong msg", address, None).await;
+    assert!(res.is_err());
+
+    // The same key as a member of a 2-of-2 multisig with an Ed25519 key.
+    let multisig_pk =
+        MultiSigPublicKey::new(vec![ed_kp.public(), mldsa_kp.public()], vec![1, 1], 2).unwrap();
+    let multisig_address: SuiAddress = (&multisig_pk).into();
+    let multisig = MultiSig::combine(vec![ed_sig, mldsa_sig], multisig_pk).unwrap();
+    let generic_sig = GenericSignature::MultiSig(multisig);
+
+    let res =
+        verify_personal_message_signature(generic_sig.clone(), message, multisig_address, None)
+            .await;
+    assert!(res.is_ok());
+
+    let res =
+        verify_personal_message_signature(generic_sig, b"wrong msg", multisig_address, None).await;
+    assert!(res.is_err());
+}
+
+#[tokio::test]
 async fn test_get_wallet_key() {
     // Test that we can get and sign with the wallet key from the "filebased" keystore.
     let filebased = Keystore::from(InMemKeystore::new_insecure_for_tests(1));

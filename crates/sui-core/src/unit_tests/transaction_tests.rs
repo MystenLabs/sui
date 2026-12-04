@@ -882,6 +882,74 @@ async fn zklogin_test_caching_scenarios() {
     );
 }
 
+#[sim_test]
+async fn mldsa65_test_caching_scenarios() {
+    telemetry_subscribers::init_for_testing();
+
+    let mut key = vec![sui_types::crypto::SignatureScheme::MLDSA65.flag()];
+    key.extend([7; 32]);
+    let sender_key = SuiKeyPair::from_bytes(&key).unwrap();
+    let sender = SuiAddress::from(&sender_key.public());
+    let gas_object_id = ObjectID::random();
+    let authority_state = init_state_with_ids(vec![(sender, gas_object_id)]).await;
+    let object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+    let object_ref = object.compute_full_object_reference();
+    authority_state.insert_genesis_object(object);
+    let gas_object = authority_state.get_object(&gas_object_id).unwrap();
+    let rgp = authority_state.reference_gas_price_for_testing().unwrap();
+
+    let tx = to_sender_signed_transaction(
+        TransactionData::new_transfer(
+            dbg_addr(2),
+            object_ref,
+            sender,
+            gas_object.compute_object_reference(),
+            rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+            rgp,
+        ),
+        &sender_key,
+    );
+
+    let epoch_store = authority_state.load_epoch_store_one_call_per_task();
+    let verifier = &epoch_store.signature_verifier;
+    let hits_and_misses = || {
+        (
+            verifier.metrics.signed_data_cache_hits.get(),
+            verifier.metrics.signed_data_cache_misses.get(),
+        )
+    };
+
+    // case 1: a valid ML-DSA-65 txn verifies ok, cache misses bc the signed data is fresh.
+    let res = handle_transaction_for_test(&authority_state, tx.clone());
+    assert!(res.is_ok(), "{}", res.unwrap_err());
+    assert_eq!(hits_and_misses(), (0, 1));
+
+    // case 2: the same signed data is served from the cache.
+    verifier.verify_tx_require_no_aliases(tx.data()).unwrap();
+    assert_eq!(hits_and_misses(), (1, 1));
+
+    // case 3: the same txn data with one signature byte flipped. The cache key covers the
+    // signature, so the cached result does not apply; verification fails and the failure
+    // is not cached.
+    let mut tampered = tx.clone();
+    let sigs = tampered
+        .data_mut_for_testing()
+        .tx_signatures_mut_for_testing();
+    let mut bytes = sigs[0].as_ref().to_vec();
+    bytes[100] ^= 0x01;
+    sigs[0] = GenericSignature::from_bytes(&bytes).unwrap();
+    for attempt in 1..=2 {
+        assert_matches!(
+            verifier
+                .verify_tx_require_no_aliases(tampered.data())
+                .unwrap_err()
+                .into_inner(),
+            SuiErrorKind::InvalidSignature { .. }
+        );
+        assert_eq!(hits_and_misses(), (1, 1 + attempt));
+    }
+}
+
 async fn do_zklogin_transaction_test(
     _expected_sig_errors: u64,
     pre_sign_mutations: impl FnOnce(&mut TransactionData),
