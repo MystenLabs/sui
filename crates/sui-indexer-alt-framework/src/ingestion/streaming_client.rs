@@ -17,6 +17,7 @@ use sui_types::messages_checkpoint::CheckpointDigest;
 use tokio_stream::adapters::Peekable;
 use tonic::Code;
 use tonic::Status;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Endpoint;
 use tonic::transport::Uri;
 use tracing::warn;
@@ -126,6 +127,7 @@ impl CheckpointStreamingClient for GrpcStreamingClient {
         let mut client = SubscriptionServiceClient::connect(endpoint)
             .await
             .map_err(|err| Error::RpcClientError(Status::from_error(err.into())))?
+            .accept_compressed(CompressionEncoding::Zstd)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE_BYTES);
 
         let mut request = SubscribeCheckpointsRequest::default();
