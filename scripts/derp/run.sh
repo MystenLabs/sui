@@ -123,6 +123,8 @@ if [[ -n $split_rev ]]; then
     snap=crates/sui-protocol-config/src/snapshots/sui_protocol_config__test__version_$genesis_version.snap
     git -C "$sui_dir" cat-file -e "$split_sha:$snap" 2>/dev/null \
         || { echo "$split_sha has no $snap" >&2; exit 1; }
+    [[ -f $sui_dir/$snap ]] \
+        || { echo "this checkout does not support protocol version $genesis_version of $split_sha; rebase it" >&2; exit 1; }
     if ! cmp -s <(git -C "$sui_dir" show "$split_sha:$snap") "$sui_dir/$snap"; then
         echo "protocol version $genesis_version is configured differently at $split_sha and here ($snap)" >&2
         exit 1
