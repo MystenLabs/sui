@@ -7,8 +7,11 @@
 //! deterministic runtime.
 
 use async_graphql::connection::CursorType;
+use fastcrypto::encoding::Base64;
+use fastcrypto::encoding::Encoding;
 use serde_json::json;
 use sui_indexer_alt_graphql::CheckpointToken;
+use sui_types::messages_checkpoint::CheckpointContents;
 use tokio_stream::StreamExt;
 
 use crate::testing::SubscriptionTestCluster;
@@ -93,6 +96,27 @@ async fn test_subscription_fields() {
     graphql_redactions().bind(|| {
         insta::assert_json_snapshot!("subscription_fields", item);
     });
+}
+
+/// A live checkpoint's `contentBcs` decodes to the contents that its `contentDigest` commits to.
+#[tokio::test]
+async fn test_subscription_content_bcs() {
+    let cluster = SubscriptionTestCluster::new().await;
+
+    let item = cluster
+        .subscribe("subscription { checkpoints { node { contentDigest contentBcs } } }")
+        .await
+        .next()
+        .await
+        .unwrap();
+
+    let node = &item["data"]["checkpoints"]["node"];
+    let bytes = Base64::decode(node["contentBcs"].as_str().unwrap()).unwrap();
+    let contents: CheckpointContents = bcs::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        contents.digest().base58_encode(),
+        node["contentDigest"].as_str().unwrap(),
+    );
 }
 
 #[tokio::test]

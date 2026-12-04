@@ -78,7 +78,6 @@ use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::crypto::ToFromBytes;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEvents;
-use sui_types::messages_checkpoint::CheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 use sui_types::object::Object as NativeObject;
 use sui_types::signature::GenericSignature;
@@ -492,13 +491,12 @@ pub(crate) fn process_checkpoint(
         .deserialize()
         .context("Failed to deserialize checkpoint summary")?;
 
-    let contents: CheckpointContents = checkpoint
+    let contents_bcs = checkpoint
         .contents
         .as_ref()
         .and_then(|c| c.bcs.as_ref())
-        .context("Missing contents.bcs")?
-        .deserialize()
-        .context("Failed to deserialize checkpoint contents")?;
+        .and_then(|bcs| bcs.value.clone())
+        .context("Missing contents.bcs")?;
 
     let signature: AuthorityStrongQuorumSignInfo = {
         let sdk_sig = ValidatorAggregatedSignature::try_from(
@@ -533,7 +531,7 @@ pub(crate) fn process_checkpoint(
 
     Ok(ProcessedCheckpoint {
         summary,
-        contents,
+        contents_bcs,
         signature,
         transactions,
         execution_objects: Arc::new(execution_objects),

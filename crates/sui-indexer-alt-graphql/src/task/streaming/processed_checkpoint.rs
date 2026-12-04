@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use sui_indexer_alt_reader::kv_loader::TransactionContents;
 use sui_types::crypto::AuthorityStrongQuorumSignInfo;
-use sui_types::messages_checkpoint::CheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 
 use crate::scope::ExecutionObjectMap;
@@ -13,7 +13,9 @@ use crate::scope::ExecutionObjectMap;
 /// A checkpoint received from gRPC with pre-deserialized data for subscriber consumption.
 pub(crate) struct ProcessedCheckpoint {
     pub(crate) summary: CheckpointSummary,
-    pub(crate) contents: CheckpointContents,
+    /// The checkpoint's `CheckpointContents`, BCS-serialized as received from upstream. It is
+    /// only ever served back out as bytes, so it is not deserialized.
+    pub(crate) contents_bcs: Bytes,
     pub(crate) signature: AuthorityStrongQuorumSignInfo,
     pub(crate) transactions: Vec<ProcessedTransaction>,
     /// Checkpoint-wide execution objects (inputs and outputs across all transactions in the
