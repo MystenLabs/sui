@@ -311,10 +311,10 @@ update_candidate_validator_network_pubkey
 	public entry fun
 	0x3::sui_system
 update_validator_next_epoch_pq_pubkey
-	public fun
+	entry fun
 	0x3::sui_system
 update_candidate_validator_pq_pubkey
-	public fun
+	entry fun
 	0x3::sui_system
 validator_address_by_pool_id
 	public fun
@@ -707,12 +707,6 @@ next_epoch_protocol_pubkey_bytes
 	public fun
 	0x3::validator
 next_epoch_proof_of_possession
-	public fun
-	0x3::validator
-pq_pubkey
-	public fun
-	0x3::validator
-next_epoch_pq_pubkey
 	public fun
 	0x3::validator
 pq_pubkeys

@@ -566,17 +566,6 @@ public fun next_epoch_proof_of_possession(self: &Validator): &Option<vector<u8>>
     &self.metadata.next_epoch_proof_of_possession
 }
 
-/// The post-quantum public key that this validator has in `role`, if it has one.
-public fun pq_pubkey(self: &Validator, role: u8): Option<vector<u8>> {
-    self.metadata.pq_pubkey(PqPubkeyKey { role, next_epoch: false })
-}
-
-/// The post-quantum public key that this validator has in `role` from the next epoch, if it
-/// staged one.
-public fun next_epoch_pq_pubkey(self: &Validator, role: u8): Option<vector<u8>> {
-    self.metadata.pq_pubkey(PqPubkeyKey { role, next_epoch: true })
-}
-
 /// The current and the staged post-quantum public keys of this validator.
 public(package) fun pq_pubkeys(self: &Validator): vector<vector<u8>> {
     let mut pubkeys = vector[];

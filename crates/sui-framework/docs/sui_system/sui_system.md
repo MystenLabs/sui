@@ -1397,7 +1397,7 @@ Update the post-quantum public key that a validator has in <code>role</code>.
 The change will only take effects starting from the next epoch.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+<pre><code><b>entry</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1406,7 +1406,7 @@ The change will only take effects starting from the next epoch.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+<pre><code><b>entry</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
     self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">SuiSystemState</a>,
     role: u8,
     pubkey: vector&lt;u8&gt;,
@@ -1430,7 +1430,7 @@ The change will only take effects starting from the next epoch.
 Update the post-quantum public key that a candidate validator has in <code>role</code>.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+<pre><code><b>entry</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">sui_system::sui_system::SuiSystemState</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1439,7 +1439,7 @@ Update the post-quantum public key that a candidate validator has in <code>role<
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+<pre><code><b>entry</b> <b>fun</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
     self: &<b>mut</b> <a href="../sui_system/sui_system.md#sui_system_sui_system_SuiSystemState">SuiSystemState</a>,
     role: u8,
     pubkey: vector&lt;u8&gt;,
