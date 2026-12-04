@@ -4465,12 +4465,7 @@ impl SenderSignedData {
     }
 
     pub fn serialized_size(&self) -> SuiResult<usize> {
-        bcs::serialized_size(self).map_err(|e| {
-            SuiErrorKind::TransactionSerializationError {
-                error: e.to_string(),
-            }
-            .into()
-        })
+        bcs_serialized_size(self)
     }
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
@@ -4585,14 +4580,36 @@ impl SenderSignedData {
 
         if context.config.enable_gasless() && tx_data.is_gasless_transaction() {
             let gasless_max = context.config.get_gasless_max_tx_size_bytes();
+            let (measured, gasless_size) = if let Some(max_signatures_size) =
+                context.config.gasless_max_signatures_size_bytes_as_option()
+            {
+                // Some signature schemes do not bound the signature length, so signatures need
+                // their own limit.
+                let signatures_size = bcs_serialized_size(self.tx_signatures())?;
+                fp_ensure!(
+                    signatures_size as u64 <= max_signatures_size,
+                    SuiErrorKind::UserInputError {
+                        error: UserInputError::SizeLimitExceeded {
+                            limit: format!(
+                                "serialized gasless transaction signatures size exceeded maximum of {max_signatures_size}"
+                            ),
+                            value: signatures_size.to_string(),
+                        }
+                    }
+                    .into()
+                );
+                ("transaction data", bcs_serialized_size(tx_data)?)
+            } else {
+                ("transaction", tx_size)
+            };
             fp_ensure!(
-                tx_size as u64 <= gasless_max,
+                gasless_size as u64 <= gasless_max,
                 SuiErrorKind::UserInputError {
                     error: UserInputError::SizeLimitExceeded {
                         limit: format!(
-                            "serialized gasless transaction size exceeded maximum of {gasless_max}"
+                            "serialized gasless {measured} size exceeded maximum of {gasless_max}"
                         ),
-                        value: tx_size.to_string(),
+                        value: gasless_size.to_string(),
                     }
                 }
                 .into()
@@ -4603,6 +4620,15 @@ impl SenderSignedData {
 
         Ok(tx_size)
     }
+}
+
+fn bcs_serialized_size<T: Serialize + ?Sized>(value: &T) -> SuiResult<usize> {
+    bcs::serialized_size(value).map_err(|e| {
+        SuiErrorKind::TransactionSerializationError {
+            error: e.to_string(),
+        }
+        .into()
+    })
 }
 
 impl Message for SenderSignedData {
