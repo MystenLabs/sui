@@ -13,7 +13,6 @@ use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::digests::CheckpointDigest;
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::CheckpointCommitment;
-use sui_types::messages_checkpoint::CheckpointContents as NativeCheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 
 use crate::api::query::Query;
@@ -63,14 +62,12 @@ pub(crate) struct Checkpoint {
     pub(crate) streamed_data: Option<Arc<ProcessedCheckpoint>>,
 }
 
+/// The `Checkpoint` fields that are resolved from the checkpoint's summary and validator
+/// signature.
 #[derive(Clone)]
-struct CheckpointContents {
+struct CheckpointSummaryFields {
     scope: Scope,
-    contents: Option<(
-        CheckpointSummary,
-        NativeCheckpointContents,
-        AuthorityStrongQuorumSignInfo,
-    )>,
+    summary: Option<(CheckpointSummary, AuthorityStrongQuorumSignInfo)>,
     /// When set, transactions are resolved from this streamed data instead of the database.
     streamed_data: Option<Arc<ProcessedCheckpoint>>,
 }
@@ -109,22 +106,51 @@ impl Checkpoint {
         .transpose()
     }
 
+    // Checkpoint contents can be much larger than the summary, so this field loads them on its
+    // own, and the flattened summary fields never fetch them. It is declared before the flattened
+    // field because async-graphql tries resolvers in declaration order, and the flattened
+    // resolver fetches the summary before it checks whether it owns the requested field.
+    /// The Base64 serialized BCS bytes of this checkpoint's contents.
+    async fn content_bcs(&self, ctx: &Context<'_>) -> Option<Result<Base64, RpcError>> {
+        async {
+            if let Some(processed) = &self.streamed_data {
+                return Ok(Some(Base64::from(processed.contents_bcs.as_ref())));
+            }
+
+            let kv_loader: &KvLoader = ctx.data()?;
+            let Some(contents) = kv_loader
+                .load_one_checkpoint_contents_bcs(self.sequence_number)
+                .await
+                .context("Failed to fetch checkpoint contents")?
+            else {
+                return Ok(None);
+            };
+
+            Ok(Some(Base64::from(contents.as_ref())))
+        }
+        .await
+        .transpose()
+    }
+
     #[graphql(flatten)]
-    async fn contents(&self, ctx: &Context<'_>) -> Result<CheckpointContents, RpcError> {
+    async fn summary_fields(&self, ctx: &Context<'_>) -> Result<CheckpointSummaryFields, RpcError> {
         if let Some(processed) = &self.streamed_data {
-            CheckpointContents::from_streamed_checkpoint(self.scope.clone(), processed)
+            Ok(CheckpointSummaryFields::from_streamed_checkpoint(
+                self.scope.clone(),
+                processed,
+            ))
         } else {
-            CheckpointContents::fetch(ctx, self.scope.clone(), self.sequence_number).await
+            CheckpointSummaryFields::fetch(ctx, self.scope.clone(), self.sequence_number).await
         }
     }
 }
 
 #[Object]
-impl CheckpointContents {
+impl CheckpointSummaryFields {
     /// A commitment by the committee at each checkpoint on the artifacts of the checkpoint.
     /// e.g., object checkpoint states
     async fn artifacts_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
 
         for commitment in &summary.checkpoint_commitments {
             if let CheckpointCommitment::CheckpointArtifactsDigest(digest) = commitment {
@@ -137,37 +163,37 @@ impl CheckpointContents {
 
     /// A 32-byte hash that uniquely identifies the checkpoint, encoded in Base58. This is a hash of the checkpoint's summary.
     async fn digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.digest().base58_encode()))
     }
 
     /// A 32-byte hash that uniquely identifies the checkpoint's content, encoded in Base58.
     async fn content_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.content_digest.base58_encode()))
     }
 
     /// The epoch that this checkpoint is part of.
     async fn epoch(&self) -> Option<Epoch> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Epoch::with_id(self.scope.clone(), summary.epoch))
     }
 
     /// The total number of transactions in the network by the end of this checkpoint.
     async fn network_total_transactions(&self) -> Option<UInt53> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(summary.network_total_transactions.into())
     }
 
     /// The digest of the previous checkpoint's summary.
     async fn previous_checkpoint_digest(&self) -> Option<Result<String, RpcError>> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(Ok(summary.previous_digest.as_ref()?.base58_encode()))
     }
 
     /// The computation cost, storage cost, storage rebate, and non-refundable storage fee accumulated during this epoch, up to and including this checkpoint. These values increase monotonically across checkpoints in the same epoch, and reset on epoch boundaries.
     async fn rolling_gas_summary(&self) -> Option<GasCostSummary> {
-        let (summary, _, _) = self.contents.as_ref()?;
+        let (summary, _) = self.summary.as_ref()?;
         Some(GasCostSummary::from(
             summary.epoch_rolling_gas_cost_summary.clone(),
         ))
@@ -176,7 +202,7 @@ impl CheckpointContents {
     /// The Base64 serialized BCS bytes of this checkpoint's summary.
     async fn summary_bcs(&self) -> Option<Result<Base64, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
             Ok(Some(Base64::from(
@@ -187,24 +213,10 @@ impl CheckpointContents {
         .transpose()
     }
 
-    /// The Base64 serialized BCS bytes of this checkpoint's contents.
-    async fn content_bcs(&self) -> Option<Result<Base64, RpcError>> {
-        async {
-            let Some((_, content, _)) = &self.contents else {
-                return Ok(None);
-            };
-            Ok(Some(Base64::from(
-                bcs::to_bytes(content).context("Failed to serialize checkpoint content")?,
-            )))
-        }
-        .await
-        .transpose()
-    }
-
     /// The timestamp at which the checkpoint is agreed to have happened according to consensus. Transactions that access time in this checkpoint will observe this timestamp.
     async fn timestamp(&self) -> Option<Result<DateTime, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
 
@@ -216,7 +228,7 @@ impl CheckpointContents {
 
     /// The aggregation of signatures from a quorum of validators for the checkpoint proposal.
     async fn validator_signatures(&self) -> Option<Result<ValidatorAggregatedSignature, RpcError>> {
-        let (_, _, authority_info) = self.contents.as_ref()?;
+        let (_, authority_info) = self.summary.as_ref()?;
         Some(Ok(ValidatorAggregatedSignature::with_authority_info(
             self.scope.clone(),
             authority_info.clone(),
@@ -234,7 +246,7 @@ impl CheckpointContents {
         #[graphql(validator(custom = "TFValidator"))] filter: Option<TransactionFilter>,
     ) -> Option<Result<StreamConnection<Transaction>, RpcError>> {
         async {
-            let Some((summary, _, _)) = &self.contents else {
+            let Some((summary, _)) = &self.summary else {
                 return Ok(None);
             };
 
@@ -374,42 +386,34 @@ impl Checkpoint {
     }
 }
 
-impl CheckpointContents {
-    /// Attempt to fill the contents. If the contents are already filled, returns a clone,
-    /// otherwise attempts to fetch from the store. The resulting value may still have an empty
-    /// contents field, because it could not be found in the store.
+impl CheckpointSummaryFields {
+    /// Fetch the checkpoint's summary and signature from the store. The resulting value has an
+    /// empty `summary` field if the store does not have the checkpoint.
     pub(crate) async fn fetch(
         ctx: &Context<'_>,
         scope: Scope,
         sequence_number: u64,
     ) -> Result<Self, RpcError> {
         let kv_loader: &KvLoader = ctx.data()?;
-        let contents = kv_loader
-            .load_one_checkpoint(sequence_number)
+        let summary = kv_loader
+            .load_one_checkpoint_summary(sequence_number)
             .await
-            .context("Failed to fetch checkpoint contents")?;
+            .context("Failed to fetch checkpoint summary")?;
 
         Ok(Self {
             scope,
-            contents,
+            summary,
             streamed_data: None,
         })
     }
 
     /// Construct from pre-processed streamed checkpoint data.
-    fn from_streamed_checkpoint(
-        scope: Scope,
-        processed: &Arc<ProcessedCheckpoint>,
-    ) -> Result<Self, RpcError> {
-        Ok(Self {
+    fn from_streamed_checkpoint(scope: Scope, processed: &Arc<ProcessedCheckpoint>) -> Self {
+        Self {
             scope,
-            contents: Some((
-                processed.summary.clone(),
-                processed.contents.clone(),
-                processed.signature.clone(),
-            )),
+            summary: Some((processed.summary.clone(), processed.signature.clone())),
             streamed_data: Some(Arc::clone(processed)),
-        })
+        }
     }
 }
 

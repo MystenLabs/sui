@@ -198,6 +198,9 @@ Checkpoint.sequenceNumber
 Checkpoint.query
   => {}
 
+Checkpoint.contentBcs
+  => {}
+
 Checkpoint.artifactsDigest
   => {}
 
@@ -220,9 +223,6 @@ Checkpoint.rollingGasSummary
   => {}
 
 Checkpoint.summaryBcs
-  => {}
-
-Checkpoint.contentBcs
   => {}
 
 Checkpoint.timestamp
