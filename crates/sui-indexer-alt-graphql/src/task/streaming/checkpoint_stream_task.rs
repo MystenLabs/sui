@@ -86,6 +86,7 @@ use sui_types::transaction::TransactionData;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tonic::Streaming;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Endpoint;
 use tonic::transport::Uri;
 use tracing::info;
@@ -297,6 +298,7 @@ impl CheckpointStreamTask {
         let mut client = SubscriptionServiceClient::connect(endpoint)
             .await
             .context("Failed to connect to checkpoint stream")?
+            .accept_compressed(CompressionEncoding::Zstd)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE_BYTES);
 
         let mut request = SubscribeCheckpointsRequest::default();
