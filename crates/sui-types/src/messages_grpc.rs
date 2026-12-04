@@ -370,6 +370,7 @@ impl SubmitTxRequest {
         Ok(RawSubmitTxRequest {
             transactions,
             submit_type: submit_type.into(),
+            priority: false,
         })
     }
 }
@@ -420,6 +421,16 @@ pub struct RawSubmitTxRequest {
     /// The type of submission.
     #[prost(enumeration = "SubmitTxType", tag = "2")]
     pub submit_type: i32,
+
+    /// Requests that the transactions be queued ahead of every gas-priced submission in the
+    /// validator's transaction pool. Validators decide per submission group (each transaction
+    /// of a batch, or the whole soft bundle), and ignore the flag for a group unless they run
+    /// the transaction pool and allow the sender of every transaction in it. Ping requests
+    /// ignore it as well. The flag affects only the receiving validator's pool. Ordering
+    /// after consensus, such as congestion control on shared objects, still uses gas price.
+    // Tags 3 and 4 belonged to removed fields.
+    #[prost(bool, tag = "5")]
+    pub priority: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, prost::Enumeration)]

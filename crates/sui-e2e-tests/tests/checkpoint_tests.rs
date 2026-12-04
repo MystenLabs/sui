@@ -335,6 +335,7 @@ async fn test_checkpoint_contents_v2_alias_versions() {
             bcs::to_bytes(&transfer_tx).unwrap().into(),
         ],
         submit_type: sui_types::messages_grpc::SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
     let result = client
         .submit_transaction(request)
@@ -456,6 +457,7 @@ async fn test_checkpoint_contents_v2_alias_versions() {
         .submit_transaction(sui_types::messages_grpc::RawSubmitTxRequest {
             transactions: vec![bcs::to_bytes(&post_enable_tx).unwrap().into()],
             submit_type: sui_types::messages_grpc::SubmitTxType::Default.into(),
+            priority: false,
         })
         .await
         .unwrap()

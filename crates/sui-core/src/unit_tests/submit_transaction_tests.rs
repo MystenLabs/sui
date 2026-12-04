@@ -47,7 +47,9 @@ use crate::consensus_handler::SequencedConsensusTransactionKey;
 use crate::consensus_test_utils::{
     make_consensus_adapter_for_test, make_consensus_adapter_with_client_for_test,
 };
-use crate::consensus_transaction_pool::{ConsensusTransactionPool, TransactionPoolContext};
+use crate::consensus_transaction_pool::{
+    ConsensusTransactionPool, SubmissionPriority, TransactionPoolContext,
+};
 use crate::mock_consensus::with_block_status;
 
 use super::{AuthorityServerHandle, UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
@@ -370,6 +372,7 @@ async fn test_submit_ping_request() {
         let request = RawSubmitTxRequest {
             transactions: vec![vec![0xFF, 0xFF, 0xFF].into()],
             submit_type: SubmitTxType::Ping.into(),
+            priority: false,
         };
 
         let response = test_context
@@ -393,6 +396,7 @@ async fn test_submit_ping_request() {
         let request = RawSubmitTxRequest {
             transactions: vec![],
             submit_type: SubmitTxType::Ping.into(),
+            priority: false,
         };
 
         let response = test_context
@@ -875,6 +879,90 @@ async fn test_submit_batched_transactions() {
     }
 }
 
+// The admission queue ignores the priority flag and submits the request normally.
+#[sim_test]
+async fn test_queue_mode_ignores_priority() {
+    let test_context = TestContext::new().await;
+    let transaction = test_context.build_test_transaction();
+    let request = RawSubmitTxRequest {
+        transactions: vec![bcs::to_bytes(&transaction).unwrap().into()],
+        priority: true,
+        ..Default::default()
+    };
+    let raw_response = test_context
+        .client
+        .client()
+        .unwrap()
+        .submit_transaction(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(raw_response.results.len(), 1);
+    assert!(matches!(
+        raw_response.results[0].inner,
+        Some(sui_types::messages_grpc::RawValidatorSubmitStatus::Submitted(_))
+    ));
+}
+
+// A priority request to a validator without the transaction pool is counted as such.
+#[sim_test]
+async fn test_direct_mode_counts_priority_as_not_pool_mode() {
+    let (sender, keypair) = get_account_key_pair();
+    let gas_object = Object::with_owner_for_testing(sender);
+    let gas_object_ref = gas_object.compute_object_reference();
+    let state = TestAuthorityBuilder::new()
+        .with_starting_objects(&[gas_object])
+        .build()
+        .await;
+    let metrics = Arc::new(ValidatorServiceMetrics::new_for_tests());
+    let service = ValidatorService::new(
+        state.clone(),
+        make_consensus_adapter_for_test(
+            state.clone(),
+            HashSet::new(),
+            false,
+            vec![with_block_status(BlockStatus::Sequenced(BlockRef::MIN))],
+        ),
+        metrics.clone(),
+        Some(ClientIdSource::XForwardedFor(1)),
+        UserSubmissionPath::Direct,
+    );
+    let tx_data = TestTransactionBuilder::new(
+        sender,
+        gas_object_ref,
+        state.reference_gas_price_for_testing().unwrap(),
+    )
+    .transfer_sui(None, SuiAddress::random_for_testing_only())
+    .build();
+    let request = RawSubmitTxRequest {
+        transactions: vec![
+            bcs::to_bytes(&to_sender_signed_transaction(tx_data, &keypair))
+                .unwrap()
+                .into(),
+        ],
+        priority: true,
+        ..Default::default()
+    };
+    // The outcome is counted before submission, so the request need not complete.
+    let submit = tokio::spawn(async move {
+        service
+            .handle_submit_transaction(sui_network::tonic::Request::new(request))
+            .await
+    });
+    let counter = metrics
+        .priority_submission_outcomes
+        .with_label_values(&["not_pool_mode"]);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while counter.get() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the priority request was never counted");
+    submit.abort();
+    assert_eq!(counter.get(), 1);
+}
+
 // A repeated transaction in a plain batch rejects only the repeated index with
 // `RepeatedTransactions`; the first occurrence is still submitted.
 #[sim_test]
@@ -1097,6 +1185,7 @@ async fn test_submit_soft_bundle_transactions() {
             bcs::to_bytes(&tx2).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     // Submit request with batched transactions, using grpc client directly.
@@ -1137,6 +1226,7 @@ async fn test_submit_soft_bundle_with_repeated_transaction() {
             bcs::to_bytes(&tx).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     let response = test_context
@@ -1199,6 +1289,7 @@ async fn test_submit_soft_bundle_transactions_with_already_executed() {
             bcs::to_bytes(&tx2).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     // Submit request with batched transactions, using grpc client directly.
@@ -1263,6 +1354,7 @@ async fn test_submit_soft_bundle_transactions_with_consensus_message_processed()
             bcs::to_bytes(&tx2).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     let raw_response = test_context
@@ -1483,6 +1575,7 @@ async fn test_soft_bundle_with_recently_processed_duplicate_rejects_only_that_in
             bcs::to_bytes(&tx2).unwrap().into(),
         ],
         submit_type: SubmitTxType::SoftBundle.into(),
+        priority: false,
     };
 
     let raw_response = test_context
@@ -1832,6 +1925,242 @@ async fn test_pool_mode_reports_owned_object_conflict_per_transaction() {
     }
 }
 
+// A priority request from an allowed sender is proposed ahead of a queued request that pays a
+// higher gas price.
+#[sim_test]
+async fn test_pool_mode_priority_request_is_proposed_first() {
+    assert_eq!(pool_mode_priority_and_expensive_indices(true).await, (0, 1));
+}
+
+// A priority request from a sender that is not allowed is ordered by gas price.
+#[sim_test]
+async fn test_pool_mode_ignores_priority_from_sender_not_allowed() {
+    assert_eq!(
+        pool_mode_priority_and_expensive_indices(false).await,
+        (1, 0)
+    );
+}
+
+// In a priority batch, each transaction's sender decides its own priority.
+#[sim_test]
+async fn test_pool_mode_priority_batch_checks_each_sender() {
+    telemetry_subscribers::init_for_testing();
+    let (allowed_sender, allowed_keypair) = get_account_key_pair();
+    let (other_sender, other_keypair) = get_account_key_pair();
+    let allowed_gas = Object::with_owner_for_testing(allowed_sender);
+    let other_gas = Object::with_owner_for_testing(other_sender);
+    let state = TestAuthorityBuilder::new()
+        .with_starting_objects(&[allowed_gas.clone(), other_gas.clone()])
+        .build()
+        .await;
+    let epoch_store = state.epoch_store_for_testing().clone();
+
+    let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+    let pool = Arc::new(ConsensusTransactionPool::new_for_tests(
+        epoch_store.clone(),
+        state.get_cache_writer().clone(),
+        10,
+        metrics.clone(),
+    ));
+    let context = Arc::new(
+        TransactionPoolContext::new_for_tests(metrics.clone(), state.get_cache_writer().clone())
+            .with_priority_senders([allowed_sender]),
+    );
+    context.set_active(epoch_store.epoch(), pool.clone());
+    let service_metrics = Arc::new(ValidatorServiceMetrics::new_for_tests());
+    let service = ValidatorService::new(
+        state.clone(),
+        make_consensus_adapter_for_test(state.clone(), HashSet::new(), false, vec![]),
+        service_metrics.clone(),
+        Some(ClientIdSource::XForwardedFor(1)),
+        UserSubmissionPath::Pool(context),
+    );
+
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let signed = |sender, keypair: &AccountKeyPair, gas_object: &Object, gas_price| {
+        let tx_data =
+            TestTransactionBuilder::new(sender, gas_object.compute_object_reference(), gas_price)
+                .transfer_sui(None, SuiAddress::random_for_testing_only())
+                .build();
+        bcs::to_bytes(&to_sender_signed_transaction(tx_data, keypair))
+            .unwrap()
+            .into()
+    };
+    // The other sender pays more, so it would be proposed first without head priority.
+    let request = RawSubmitTxRequest {
+        transactions: vec![
+            signed(other_sender, &other_keypair, &other_gas, rgp * 10),
+            signed(allowed_sender, &allowed_keypair, &allowed_gas, rgp),
+        ],
+        priority: true,
+        ..Default::default()
+    };
+    let submission = tokio::spawn(async move {
+        service
+            .handle_submit_transaction(sui_network::tonic::Request::new(request))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while pool.queue_depth("user") < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("submission never reached the pool");
+
+    let (taken, ack, _) = pool.take(10, usize::MAX);
+    assert_eq!(taken.len(), 2);
+    ack(BlockRef::MIN);
+
+    let (response, _) = submission.await.unwrap().unwrap();
+    let indices: Vec<u64> = response
+        .into_inner()
+        .results
+        .into_iter()
+        .map(|result| match SubmitTxResult::try_from(result).unwrap() {
+            SubmitTxResult::Submitted { consensus_position } => u64::from(consensus_position.index),
+            other => panic!("expected a submitted transaction, got: {other:?}"),
+        })
+        .collect();
+    assert_eq!(indices, vec![1, 0]);
+    pool.close();
+    for (outcome, count) in [("admitted", 1), ("sender_not_allowed", 1)] {
+        assert_eq!(
+            service_metrics
+                .priority_submission_outcomes
+                .with_label_values(&[outcome])
+                .get(),
+            count,
+            "{outcome}"
+        );
+    }
+}
+
+/// Queues a request at 10x the reference gas price, then a priority request at the reference gas
+/// price, and returns the block indices the two requests are proposed at.
+async fn pool_mode_priority_and_expensive_indices(sender_allowed: bool) -> (u64, u64) {
+    telemetry_subscribers::init_for_testing();
+    let (sender, keypair) = get_account_key_pair();
+    let gas_objects: Vec<Object> = (0..2)
+        .map(|_| Object::with_owner_for_testing(sender))
+        .collect();
+    let state = TestAuthorityBuilder::new()
+        .with_starting_objects(&gas_objects)
+        .build()
+        .await;
+    let epoch_store = state.epoch_store_for_testing().clone();
+
+    let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+    let pool = Arc::new(ConsensusTransactionPool::new_for_tests(
+        epoch_store.clone(),
+        state.get_cache_writer().clone(),
+        10,
+        metrics.clone(),
+    ));
+    let mut context =
+        TransactionPoolContext::new_for_tests(metrics.clone(), state.get_cache_writer().clone());
+    // A non-empty allowlist without the sender exercises the sender check, not just the
+    // empty-set default.
+    let allowed_sender = if sender_allowed {
+        sender
+    } else {
+        SuiAddress::random_for_testing_only()
+    };
+    context = context.with_priority_senders([allowed_sender]);
+    let context = Arc::new(context);
+    context.set_active(epoch_store.epoch(), pool.clone());
+    let service_metrics = Arc::new(ValidatorServiceMetrics::new_for_tests());
+    let service = ValidatorService::new(
+        state.clone(),
+        make_consensus_adapter_for_test(state.clone(), HashSet::new(), false, vec![]),
+        service_metrics.clone(),
+        Some(ClientIdSource::XForwardedFor(1)),
+        UserSubmissionPath::Pool(context),
+    );
+
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let submit = |gas_object: &Object, gas_price: u64, priority: bool| {
+        let tx_data =
+            TestTransactionBuilder::new(sender, gas_object.compute_object_reference(), gas_price)
+                .transfer_sui(None, SuiAddress::random_for_testing_only())
+                .build();
+        let request = RawSubmitTxRequest {
+            transactions: vec![
+                bcs::to_bytes(&to_sender_signed_transaction(tx_data, &keypair))
+                    .unwrap()
+                    .into(),
+            ],
+            priority,
+            ..Default::default()
+        };
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .handle_submit_transaction(sui_network::tonic::Request::new(request))
+                .await
+        })
+    };
+    let wait_for_depth = |depth: i64| {
+        let pool = pool.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while pool.queue_depth("user") < depth {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("submission never reached the pool");
+        }
+    };
+
+    let expensive = submit(&gas_objects[0], rgp * 10, false);
+    wait_for_depth(1).await;
+    let priority = submit(&gas_objects[1], rgp, true);
+    wait_for_depth(2).await;
+
+    let (taken, ack, _) = pool.take(10, usize::MAX);
+    assert_eq!(taken.len(), 2);
+    ack(BlockRef::MIN);
+
+    let mut indices = Vec::new();
+    for submission in [priority, expensive] {
+        let (response, _) = submission.await.unwrap().unwrap();
+        let result: SubmitTxResult = response.into_inner().results[0].clone().try_into().unwrap();
+        match result {
+            SubmitTxResult::Submitted { consensus_position } => {
+                indices.push(u64::from(consensus_position.index))
+            }
+            other => panic!("expected a submitted transaction, got: {other:?}"),
+        }
+    }
+    pool.close();
+    let outcome = if sender_allowed {
+        "admitted"
+    } else {
+        "sender_not_allowed"
+    };
+    assert_eq!(
+        service_metrics
+            .priority_submission_outcomes
+            .with_label_values(&[outcome])
+            .get(),
+        1
+    );
+    let other = if sender_allowed {
+        "sender_not_allowed"
+    } else {
+        "admitted"
+    };
+    assert_eq!(
+        service_metrics
+            .priority_submission_outcomes
+            .with_label_values(&[other])
+            .get(),
+        0
+    );
+    (indices[0], indices[1])
+}
+
 // A submission refused because the validator's held submissions are at capacity is not recorded
 // as recently submitted, so a resubmission within the dedup window is handled afresh instead of
 // being suppressed as a duplicate.
@@ -1977,10 +2306,11 @@ async fn test_hold_quota_rejection_does_not_suppress_resubmission() {
     // group of the request fails the whole request. `holder` queues the free-slot gas object
     // at the highest priority, so `conflicting` conflicts with it on every attempt.
     let holder = test_user_transaction(&state, sender, &keypair, free_gas.clone(), vec![]).await;
-    let (holder_receiver, _) = pool
-        .try_insert(
+    let (holder_receiver, _, _) = pool
+        .try_insert_with_priority(
             pool.epoch(),
-            u64::MAX,
+            1,
+            SubmissionPriority::Head,
             vec![ConsensusTransaction::new_user_transaction_v2_message(
                 &state.name,
                 holder.into(),

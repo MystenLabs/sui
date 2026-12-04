@@ -768,6 +768,7 @@ async fn execute_soft_bundle_with_retries(
                 .map(|tx| bcs::to_bytes(tx).unwrap().into())
                 .collect(),
             submit_type: SubmitTxType::SoftBundle.into(),
+            priority: false,
         };
 
         // Get a validator client - use grpc client directly for soft bundle

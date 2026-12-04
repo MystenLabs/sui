@@ -734,6 +734,7 @@ impl TestCluster {
                 .map(|tx| bcs::to_bytes(tx).unwrap().into())
                 .collect(),
             submit_type: SubmitTxType::SoftBundle.into(),
+            priority: false,
         };
 
         let agg = self.authority_aggregator();
@@ -847,6 +848,7 @@ impl TestCluster {
                 .map(|tx| bcs::to_bytes(tx).unwrap().into())
                 .collect(),
             submit_type: SubmitTxType::SoftBundle.into(),
+            priority: false,
         };
 
         let authority_aggregator = self.authority_aggregator();
