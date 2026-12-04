@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_graphql::dataloader::DataLoader;
+use bytes::Bytes;
 use prometheus::Registry;
 use sui_rpc::proto::sui::rpc::v2 as grpc;
 use sui_types::base_types::ObjectID;
@@ -18,14 +19,14 @@ use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::TransactionEvents;
 use sui_types::event::Event;
 use sui_types::message_envelope::Message;
-use sui_types::messages_checkpoint::CheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
 use sui_types::transaction::TransactionData;
 use tonic::transport::Uri;
 
-use crate::checkpoints::CheckpointKey;
+use crate::checkpoints::CheckpointContentsKey;
+use crate::checkpoints::CheckpointSummaryKey;
 use crate::error::Error;
 use crate::events::TransactionEventsKey;
 use crate::ledger_grpc_reader::CheckpointedTransaction;
@@ -166,18 +167,22 @@ impl KvLoader {
         self.0.load_many(keys).await
     }
 
-    pub async fn load_one_checkpoint(
+    /// Load a checkpoint's summary and validator signature, without its contents.
+    pub async fn load_one_checkpoint_summary(
         &self,
         sequence_number: u64,
-    ) -> Result<
-        Option<(
-            CheckpointSummary,
-            CheckpointContents,
-            AuthorityQuorumSignInfo<true>,
-        )>,
-        Error,
-    > {
-        self.0.load_one(CheckpointKey(sequence_number)).await
+    ) -> Result<Option<(CheckpointSummary, AuthorityQuorumSignInfo<true>)>, Error> {
+        self.0.load_one(CheckpointSummaryKey(sequence_number)).await
+    }
+
+    /// Load a checkpoint's BCS-serialized `CheckpointContents`, as returned by the ledger service.
+    pub async fn load_one_checkpoint_contents_bcs(
+        &self,
+        sequence_number: u64,
+    ) -> Result<Option<Bytes>, Error> {
+        self.0
+            .load_one(CheckpointContentsKey(sequence_number))
+            .await
     }
 
     /// Resolve a checkpoint digest to its sequence number. Returns `None` if the digest is not
