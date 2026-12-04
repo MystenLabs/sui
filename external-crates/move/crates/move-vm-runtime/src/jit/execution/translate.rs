@@ -57,6 +57,46 @@ use std::{
 // Translation Context and Definitions
 // -------------------------------------------------------------------------------------------------
 
+/// The functions of a module, allocated in the package arena but not yet owned by a `Module`.
+///
+/// `ArenaVec` does not drop its elements, so `Function`s on a translation error path would leak
+/// their `native` `Arc` (`jit::execution::ast`). This guard is what drops them instead.
+struct PreallocatedFunctions(Option<ArenaVec<Function>>);
+
+impl PreallocatedFunctions {
+    fn new(functions: ArenaVec<Function>) -> Self {
+        Self(Some(functions))
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, Function> {
+        match &self.0 {
+            Some(functions) => functions.iter(),
+            None => [].iter(),
+        }
+    }
+
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, Function> {
+        match &mut self.0 {
+            Some(functions) => functions.iter_mut(),
+            None => [].iter_mut(),
+        }
+    }
+
+    fn into_module_owned(mut self) -> ArenaVec<Function> {
+        self.0.take().unwrap_or_else(ArenaVec::empty)
+    }
+}
+
+impl Drop for PreallocatedFunctions {
+    fn drop(&mut self) {
+        // NB: the returned `Drain` runs each element's destructor when dropped; discarding it
+        // would do nothing.
+        if let Some(mut functions) = self.0.take() {
+            functions.drain();
+        }
+    }
+}
+
 struct PackageContext<'borrows> {
     pub natives: &'borrows NativeFunctions,
     pub interner: &'borrows IdentifierInterner,
@@ -549,7 +589,8 @@ fn module(
         struct_instantiations,
         enums,
         enum_instantiations,
-        functions,
+        // NB: consumes the guard so `Module::drop` takes over dropping the functions.
+        functions: functions.into_module_owned(),
         function_instantiations,
         field_handles,
         field_instantiations,
@@ -1115,7 +1156,7 @@ fn preallocate_functions(
     module: &CompiledModule,
 ) -> Result<
     (
-        ArenaVec<Function>,
+        PreallocatedFunctions,
         HashMap<VirtualTableKey, VMPointer<Function>>,
     ),
     PartialVMError,
@@ -1131,7 +1172,8 @@ fn preallocate_functions(
             alloc_function(package_context, module_name, module, findex, fun)
         })
         .collect::<PartialVMResult<Vec<_>>>()?;
-    let loaded_functions = package_context.arena_vec(prealloc_functions.into_iter())?;
+    let loaded_functions =
+        PreallocatedFunctions::new(package_context.arena_vec(prealloc_functions.into_iter())?);
     let fun_map = unique_map(
         loaded_functions
             .iter()
@@ -1152,16 +1194,18 @@ fn function_bodies(
     package_context: &mut PackageContext,
     module: &input::Module,
     definitions: Definitions,
-    functions: ArenaVec<Function>,
-) -> PartialVMResult<ArenaVec<Function>> {
+    mut functions: PreallocatedFunctions,
+) -> PartialVMResult<PreallocatedFunctions> {
     let input::Module {
         compiled_module: module,
         functions: optimized_fns,
     } = module;
 
-    dbg_println!(flag: function_list_sizes, "processing {} functions", functions.len());
-
-    let mut functions = functions;
+    dbg_println!(
+        flag: function_list_sizes,
+        "processing {} functions",
+        functions.iter().len()
+    );
 
     let mut module_context = FunctionContext {
         package_context,
@@ -1889,4 +1933,126 @@ fn datatype_key(
         module_name,
         datatype_name,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use move_binary_format::file_format::{
+        self as FF, CodeUnit, CompiledModule, FunctionHandle, FunctionHandleIndex, IdentifierIndex,
+        Signature, SignatureIndex, Visibility, empty_module,
+    };
+    use move_core_types::{
+        account_address::AccountAddress, identifier::Identifier, vm_status::StatusCode,
+    };
+    use move_vm_config::runtime::VMConfig;
+
+    use crate::{
+        dev_utils::{
+            in_memory_test_adapter::InMemoryTestAdapter, storage::StoredPackage,
+            vm_test_adapter::VMTestAdapter as _,
+        },
+        natives::{
+            functions::NativeFunctions,
+            move_stdlib::{GasParameters, stdlib_native_function_table},
+        },
+        runtime::MoveRuntime,
+    };
+
+    /// Build `0x1::vector` declaring `public native fun length()` and a regular function `big()`
+    /// whose body requires several kilobytes of package arena during JIT translation.
+    fn module_with_native_and_body(n_instr_pairs: usize) -> CompiledModule {
+        let mut m = empty_module();
+        let addr = AccountAddress::ONE;
+
+        m.identifiers = vec![
+            Identifier::new("vector").unwrap(),
+            Identifier::new("length").unwrap(),
+            Identifier::new("big").unwrap(),
+        ];
+        m.address_identifiers = vec![addr];
+        m.signatures = vec![Signature(vec![])];
+
+        for name_idx in [1, 2] {
+            m.function_handles.push(FunctionHandle {
+                module: m.self_module_handle_idx,
+                name: IdentifierIndex(name_idx),
+                parameters: SignatureIndex(0),
+                return_: SignatureIndex(0),
+                type_parameters: vec![],
+            });
+        }
+
+        let mut body = Vec::with_capacity(n_instr_pairs * 2 + 1);
+        for i in 0..n_instr_pairs {
+            body.push(FF::Bytecode::LdU128(Box::new(i as u128)));
+            body.push(FF::Bytecode::Pop);
+        }
+        body.push(FF::Bytecode::Ret);
+
+        // Put the native first so its `Arc` is cloned during `preallocate_functions`.
+        m.function_defs.push(FF::FunctionDefinition {
+            function: FunctionHandleIndex(0),
+            visibility: Visibility::Public,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: None,
+        });
+        m.function_defs.push(FF::FunctionDefinition {
+            function: FunctionHandleIndex(1),
+            visibility: Visibility::Public,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: Some(CodeUnit {
+                locals: SignatureIndex(0),
+                jump_tables: vec![],
+                code: body,
+            }),
+        });
+
+        m
+    }
+
+    #[test]
+    fn native_arcs_released_on_translation_error() {
+        let addr = AccountAddress::ONE;
+        let table = stdlib_native_function_table(addr, GasParameters::zeros(), true);
+        let length_arc = table
+            .iter()
+            .find(|(a, m, f, _)| *a == addr && m.as_str() == "vector" && f.as_str() == "length")
+            .map(|(_, _, _, f)| f.clone())
+            .expect("0x1::vector::length must exist in stdlib natives");
+
+        let package =
+            StoredPackage::from_modules_for_testing(addr, vec![module_with_native_and_body(128)])
+                .unwrap();
+        let baseline = Arc::strong_count(&length_arc);
+
+        // - 64 bytes: fails before `Function`s are moved into `ArenaVec`.
+        // - 4096 bytes: succeeds `preallocate_functions`, fails mid-translation in `function_bodies`.
+        // - None: translation succeeds; `Module::drop` cleans up when the adapter is dropped.
+        for (arena_limit, expect_err) in [(Some(64), true), (Some(4096), true), (None, false)] {
+            let natives = NativeFunctions::new(table.clone()).unwrap();
+            let runtime = MoveRuntime::new(natives, VMConfig::new_for_test(false, arena_limit));
+            let mut adapter = InMemoryTestAdapter::new_with_runtime(runtime);
+
+            let res = adapter.publish_package(addr, package.clone().into_serialized_package());
+            if expect_err {
+                assert_eq!(
+                    res.unwrap_err().major_status(),
+                    StatusCode::PACKAGE_ARENA_LIMIT_REACHED
+                );
+            } else {
+                res.expect("unbounded arena translation should succeed");
+            }
+
+            drop(adapter);
+            assert_eq!(
+                Arc::strong_count(&length_arc),
+                baseline,
+                "leaked native Arc with package_arena_size = {arena_limit:?}"
+            );
+        }
+    }
 }
