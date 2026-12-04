@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sui_network::client_identity::ClientIdentity;
 use sui_network::{api::ValidatorClient, tonic};
 use sui_types::base_types::AuthorityName;
 use sui_types::committee::CommitteeWithNetworkMetadata;
@@ -25,6 +26,7 @@ use tap::TapFallible;
 
 use crate::authority_client::tonic::IntoRequest;
 use sui_network::tonic::metadata::KeyAndValueRef;
+use sui_network::tonic::service::interceptor::InterceptedService;
 use sui_network::tonic::transport::Channel;
 use sui_types::messages_grpc::{
     ObjectInfoRequest, ObjectInfoResponse, RawValidatorHealthRequest, RawWaitForEffectsRequest,
@@ -100,14 +102,22 @@ type ChannelBuilder = Arc<dyn Fn() -> SuiResult<Channel> + Send + Sync>;
 
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(2);
 
+/// Clients use this type to talk to validators. Its interceptor attaches the client identity to
+/// every request.
+pub type ValidatorGrpcClient = ValidatorClient<InterceptedService<Channel, ClientIdentity>>;
+
 #[derive(Clone)]
 pub struct NetworkAuthorityClient {
-    /// The current (lazy) gRPC client, swappable so a dead connection can be replaced in place.
-    client: Arc<ArcSwap<SuiResult<ValidatorClient<Channel>>>>,
+    /// This field holds the current (lazy) channel. It is swappable so a dead connection can be
+    /// replaced in place.
+    channel: Arc<ArcSwap<SuiResult<Channel>>>,
     /// When present, rebuilds a fresh channel on `reconnect()`. Absent for clients constructed
     /// directly from a `Channel` (e.g. tests), where reconnection is not possible.
     builder: Option<ChannelBuilder>,
     last_reconnect: Arc<Mutex<Option<Instant>>>,
+    /// The client sends this identity with every request so validators can count requests per
+    /// client type.
+    identity: ClientIdentity,
 }
 
 impl NetworkAuthorityClient {
@@ -141,9 +151,10 @@ impl NetworkAuthorityClient {
 
     pub fn new(channel: Channel) -> Self {
         Self {
-            client: Arc::new(ArcSwap::from_pointee(Ok(ValidatorClient::new(channel)))),
+            channel: Arc::new(ArcSwap::from_pointee(Ok(channel))),
             builder: None,
             last_reconnect: Arc::new(Mutex::new(None)),
+            identity: ClientIdentity::default(),
         }
     }
 
@@ -152,19 +163,34 @@ impl NetworkAuthorityClient {
     pub(crate) fn new_reconnectable(
         builder: impl Fn() -> SuiResult<Channel> + Send + Sync + 'static,
     ) -> Self {
-        let initial = builder().map(ValidatorClient::new);
+        let initial = builder();
         Self {
-            client: Arc::new(ArcSwap::from_pointee(initial)),
+            channel: Arc::new(ArcSwap::from_pointee(initial)),
             builder: Some(Arc::new(builder)),
             last_reconnect: Arc::new(Mutex::new(None)),
+            identity: ClientIdentity::default(),
         }
     }
 
-    pub(crate) fn client(&self) -> SuiResult<ValidatorClient<Channel>> {
-        (**self.client.load()).clone()
+    pub fn with_client_identity(mut self, identity: ClientIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 
-    pub fn get_client_for_testing(&self) -> SuiResult<ValidatorClient<Channel>> {
+    #[cfg(test)]
+    pub(crate) fn client_identity_for_testing(&self) -> &ClientIdentity {
+        &self.identity
+    }
+
+    pub(crate) fn client(&self) -> SuiResult<ValidatorGrpcClient> {
+        let channel = (**self.channel.load()).clone()?;
+        Ok(ValidatorClient::with_interceptor(
+            channel,
+            self.identity.clone(),
+        ))
+    }
+
+    pub fn get_client_for_testing(&self) -> SuiResult<ValidatorGrpcClient> {
         self.client()
     }
 }
@@ -285,8 +311,8 @@ impl AuthorityAPI for NetworkAuthorityClient {
         if last_reconnect.is_some_and(|t| t.elapsed() < RECONNECT_COOLDOWN) {
             return;
         }
-        let fresh = builder().map(ValidatorClient::new);
-        self.client.store(Arc::new(fresh));
+        let fresh = builder();
+        self.channel.store(Arc::new(fresh));
         *last_reconnect = Some(Instant::now());
     }
 }
@@ -331,6 +357,17 @@ pub fn make_network_authority_clients_with_network_config(
         authority_clients.insert(name, client);
     }
     authority_clients
+}
+
+/// Sets the identity that each client sends to validators.
+pub(crate) fn with_client_identity(
+    clients: BTreeMap<AuthorityName, NetworkAuthorityClient>,
+    identity: &ClientIdentity,
+) -> BTreeMap<AuthorityName, NetworkAuthorityClient> {
+    clients
+        .into_iter()
+        .map(|(name, client)| (name, client.with_client_identity(identity.clone())))
+        .collect()
 }
 
 pub fn make_authority_clients_with_timeout_config(

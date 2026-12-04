@@ -11,6 +11,7 @@ use prometheus::{
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
     register_int_gauge_vec_with_registry,
 };
+use tonic::codegen::http::HeaderMap;
 use tonic::codegen::http::header::HeaderName;
 use tonic::codegen::http::{Request, Response};
 use tonic::{Code, Status};
@@ -31,6 +32,10 @@ pub trait MetricsCallbackProvider: Send + Sync + Clone + 'static {
     /// Method will be called when a request has been received.
     /// `path`: the endpoint uri path
     fn on_request(&self, path: String);
+
+    /// The server calls this method when it receives a request, and passes the request headers.
+    /// `path` is the endpoint uri path.
+    fn on_request_headers(&self, _path: &str, _headers: &HeaderMap) {}
 
     /// Method to be called from the server when a request is performed.
     /// `path`: the endpoint uri path
@@ -96,8 +101,10 @@ impl<B, M: MetricsCallbackProvider> OnResponse<B> for MetricsHandler<M> {
 
 impl<B, M: MetricsCallbackProvider> OnRequest<B> for MetricsHandler<M> {
     fn on_request(&mut self, request: &Request<B>, _span: &Span) {
+        let path = request.uri().path();
         self.metrics_provider
-            .on_request(request.uri().path().to_string());
+            .on_request_headers(path, request.headers());
+        self.metrics_provider.on_request(path.to_string());
     }
 }
 

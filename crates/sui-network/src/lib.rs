@@ -5,6 +5,7 @@ use mysten_network::config::Config;
 use std::time::Duration;
 
 pub mod api;
+pub mod client_identity;
 pub mod discovery;
 pub mod endpoint_manager;
 pub mod randomness;

@@ -68,6 +68,7 @@ impl ReconfigObserver<NetworkAuthorityClient> for FullNodeReconfigObserver {
                             sui_system_state.reference_gas_price,
                             &self.committee_store,
                             self.safe_client_metrics_base.clone(),
+                            Default::default(),
                         );
                         driver.update_authority_aggregator(Arc::new(auth_agg));
                     } else {

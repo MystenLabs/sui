@@ -4,7 +4,7 @@
 
 use crate::authority_client::{
     AuthorityAPI, NetworkAuthorityClient, make_authority_clients_with_timeout_config,
-    make_network_authority_clients_with_network_config,
+    make_network_authority_clients_with_network_config, with_client_identity,
 };
 use crate::safe_client::{SafeClient, SafeClientMetrics, SafeClientMetricsBase};
 #[cfg(test)]
@@ -12,12 +12,14 @@ use crate::test_authority_clients::MockAuthorityApi;
 use sui_authority_aggregation::ReduceOutput;
 use sui_authority_aggregation::quorum_map_then_reduce_with_timeout;
 use sui_config::genesis::Genesis;
+use sui_network::client_identity::{ClientIdentity, ClientType};
 use sui_network::{
     DEFAULT_CONNECT_TIMEOUT_SEC, DEFAULT_REQUEST_TIMEOUT_SEC, default_mysten_network_config,
 };
 use sui_swarm_config::network_config::NetworkConfig;
 use sui_types::crypto::AuthorityPublicKeyBytes;
 use sui_types::error::UserInputError;
+use sui_types::node_role::NodeRole;
 use sui_types::object::Object;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait};
@@ -71,6 +73,47 @@ pub struct AuthorityAggregator<A: Clone> {
     pub timeouts: TimeoutConfig,
     /// Store here for clone during re-config.
     pub committee_store: Arc<CommitteeStore>,
+    /// This source determines the identity that network clients send, including clients created
+    /// during re-config.
+    pub client_identity: ClientIdentitySource,
+}
+
+/// A source determines the identity that an aggregator's network clients send to validators.
+#[derive(Clone, Debug)]
+pub enum ClientIdentitySource {
+    /// This source sends the same identity in every epoch.
+    Fixed(ClientIdentity),
+    /// `sui-node` uses this source. It sends `validator` in epochs where `name` is a committee
+    /// member and `fullnode` in all other epochs, so the label follows the node's role across
+    /// re-config.
+    Node {
+        name: AuthorityName,
+        version: &'static str,
+    },
+}
+
+impl ClientIdentitySource {
+    pub(crate) fn identity_for(&self, committee: &Committee) -> ClientIdentity {
+        match self {
+            Self::Fixed(identity) => identity.clone(),
+            Self::Node { name, version } => {
+                // The sync mode does not affect whether the node is a validator.
+                let client_type = if NodeRole::from_committee(committee, name, None).is_validator()
+                {
+                    ClientType::Validator
+                } else {
+                    ClientType::Fullnode
+                };
+                ClientIdentity::new(client_type, Some(version))
+            }
+        }
+    }
+}
+
+impl Default for ClientIdentitySource {
+    fn default() -> Self {
+        Self::Fixed(ClientIdentity::default())
+    }
 }
 
 impl<A: Clone> AuthorityAggregator<A> {
@@ -95,6 +138,7 @@ impl<A: Clone> AuthorityAggregator<A> {
             safe_client_metrics_base,
             timeouts,
             committee_store,
+            client_identity: ClientIdentitySource::default(),
         }
     }
 
@@ -163,6 +207,7 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
         epoch_start_state: &EpochStartSystemState,
         committee_store: &Arc<CommitteeStore>,
         safe_client_metrics_base: SafeClientMetricsBase,
+        client_identity: ClientIdentitySource,
     ) -> Self {
         let committee = epoch_start_state.get_sui_committee_with_network_metadata();
         let validator_display_names = epoch_start_state.get_authority_names_to_hostnames();
@@ -172,6 +217,7 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
             epoch_start_state.reference_gas_price(),
             committee_store,
             safe_client_metrics_base,
+            client_identity,
         )
     }
 
@@ -186,6 +232,7 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
             epoch_start_state,
             &self.committee_store,
             self.safe_client_metrics_base.clone(),
+            self.client_identity.clone(),
         )
     }
 
@@ -195,11 +242,14 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
         reference_gas_price: u64,
         committee_store: &Arc<CommitteeStore>,
         safe_client_metrics_base: SafeClientMetricsBase,
+        client_identity: ClientIdentitySource,
     ) -> Self {
         let net_config = default_mysten_network_config();
-        let authority_clients =
-            make_network_authority_clients_with_network_config(&committee, &net_config);
-        Self::new(
+        let authority_clients = with_client_identity(
+            make_network_authority_clients_with_network_config(&committee, &net_config),
+            &client_identity.identity_for(committee.committee()),
+        );
+        let mut aggregator = Self::new(
             committee.committee().clone(),
             validator_display_names,
             reference_gas_price,
@@ -207,7 +257,9 @@ impl AuthorityAggregator<NetworkAuthorityClient> {
             authority_clients,
             safe_client_metrics_base,
             Default::default(),
-        )
+        );
+        aggregator.client_identity = client_identity;
+        aggregator
     }
 }
 
@@ -529,5 +581,88 @@ impl<'a> AuthorityAggregatorBuilder<'a> {
             })
             .collect();
         self.build_custom_clients(&committee, clients)
+    }
+}
+
+#[cfg(test)]
+mod client_identity_tests {
+    use super::*;
+    use fastcrypto::traits::KeyPair;
+    use sui_network::client_identity::{CLIENT_SDK_TYPE_HEADER, CLIENT_SDK_VERSION_HEADER};
+    use sui_network::tonic::metadata::MetadataMap;
+    use sui_types::crypto::{AuthorityKeyPair, get_key_pair};
+
+    fn headers(identity: &ClientIdentity) -> (String, Option<String>) {
+        let mut metadata = MetadataMap::new();
+        identity.insert_into(&mut metadata);
+        let value = |key| metadata.get(key).map(|v| v.to_str().unwrap().to_string());
+        (
+            value(CLIENT_SDK_TYPE_HEADER).unwrap(),
+            value(CLIENT_SDK_VERSION_HEADER),
+        )
+    }
+
+    #[test]
+    fn node_identity_follows_committee_membership() {
+        let (committee, key_pairs) = Committee::new_simple_test_committee();
+        let identity_of = |name: AuthorityName| {
+            let source = ClientIdentitySource::Node {
+                name,
+                version: "1.86.0",
+            };
+            headers(&source.identity_for(&committee))
+        };
+        let (_, non_member_key) = get_key_pair::<AuthorityKeyPair>();
+
+        assert_eq!(
+            identity_of(key_pairs[0].public().into()),
+            ("validator".to_string(), Some("1.86".to_string()))
+        );
+        assert_eq!(
+            identity_of(non_member_key.public().into()),
+            ("fullnode".to_string(), Some("1.86".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_identity_is_fixed_sui_core() {
+        let (committee, _) = Committee::new_simple_test_committee();
+        assert_eq!(
+            headers(&ClientIdentitySource::default().identity_for(&committee)),
+            ("sui-core".to_string(), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn recreate_keeps_node_identity_source() {
+        let network_config =
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir().build();
+        let epoch_start_state = network_config
+            .genesis
+            .sui_system_object()
+            .into_epoch_start_state();
+        let committee = epoch_start_state.get_sui_committee();
+        let member = *committee.names().next().unwrap();
+        let aggregator = AuthorityAggregator::new_from_epoch_start_state(
+            &epoch_start_state,
+            &Arc::new(CommitteeStore::new_for_testing(&committee)),
+            SafeClientMetricsBase::new(&Registry::new()),
+            ClientIdentitySource::Node {
+                name: member,
+                version: "1.86.0",
+            },
+        );
+
+        let recreated = aggregator.recreate_with_new_epoch_start_state(
+            &epoch_start_state.new_at_next_epoch_for_testing(),
+        );
+
+        assert!(!recreated.authority_clients.is_empty());
+        for client in recreated.authority_clients.values() {
+            assert_eq!(
+                headers(client.authority_client().client_identity_for_testing()),
+                ("validator".to_string(), Some("1.86".to_string()))
+            );
+        }
     }
 }
