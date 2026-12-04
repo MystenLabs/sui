@@ -129,6 +129,7 @@ moka = { workspace = true, default-features = false, features = [
     "sync",
     "atomic64",
 ] }
+fastcrypto-pq.workspace = true
 [target.'cfg(not(msim))'.dependencies]
 moka = { workspace = true, features = ["sync"] }
 

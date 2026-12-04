@@ -14210,6 +14210,7 @@ dependencies = [
  "expect-test",
  "eyre",
  "fastcrypto",
+ "fastcrypto-pq",
  "fastcrypto-threshold",
  "fastcrypto-zkp",
  "fs_extra",
