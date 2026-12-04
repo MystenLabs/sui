@@ -653,9 +653,8 @@ impl CheckpointContents {
         signatures: Vec<Vec<(GenericSignature, Option<SequenceNumber>)>>,
     ) -> Self {
         assert_eq!(effects.len(), signatures.len());
-        Self::V2(CheckpointContentsV2 {
-            digest: Default::default(),
-            transactions: effects
+        Self::new_v2_with_transactions(
+            effects
                 .iter()
                 .zip_debug_eq(signatures)
                 .map(|(e, s)| CheckpointTransactionContents {
@@ -663,6 +662,14 @@ impl CheckpointContents {
                     user_signatures: s,
                 })
                 .collect(),
+        )
+    }
+
+    /// V2 contents made of `transactions`, in order.
+    pub fn new_v2_with_transactions(transactions: Vec<CheckpointTransactionContents>) -> Self {
+        Self::V2(CheckpointContentsV2 {
+            digest: Default::default(),
+            transactions,
         })
     }
 

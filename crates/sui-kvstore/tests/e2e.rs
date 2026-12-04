@@ -7,6 +7,7 @@
 //! creates the required tables, and tears everything down when done.
 //! Tests require `gcloud`, `cbt`, and the BigTable emulator on PATH.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -1232,6 +1233,71 @@ async fn test_protocol_configs_v2() -> Result<()> {
             .await?
             .is_none(),
         "row for a protocol version the chain never ran",
+    );
+
+    Ok(())
+}
+
+/// Every checkpoint's contents, from genesis through one holding a user transaction, rebuild
+/// from the `cs` cell and the user signatures stored with each transaction to the contents in
+/// the `c` cell, whose digest the summary commits to.
+#[tokio::test]
+async fn test_checkpoint_contents_without_signatures() -> Result<()> {
+    let mut harness = TestHarness::new().await?;
+
+    let transfer = harness
+        .tx_builder()
+        .await?
+        .transfer_sui(Some(1), SuiAddress::random_for_testing_only())
+        .build();
+    let (_, last_cp) = harness.execute(transfer).await?;
+    harness.wait_for_watermark(last_cp, 0).await?;
+
+    let checkpoint_numbers: Vec<u64> = (0..=last_cp).collect();
+    let checkpoints = harness.client.get_checkpoints(&checkpoint_numbers).await?;
+    assert_eq!(checkpoints.len(), checkpoint_numbers.len());
+
+    let mut user_signature_count = 0;
+    for indexed in checkpoints {
+        let summary = indexed.summary.context("row has no summary")?;
+        let sequence_number = summary.sequence_number;
+        let contents = indexed.contents.context("row has no `c` cell")?;
+        let contents_without_signatures = indexed
+            .contents_without_signatures
+            .with_context(|| format!("checkpoint {sequence_number} has no `cs` cell"))?;
+
+        let digests: Vec<_> = contents_without_signatures
+            .iter()
+            .map(|digests| digests.transaction)
+            .collect();
+        let mut signatures_by_digest: HashMap<_, _> = harness
+            .client
+            .get_transactions(&digests)
+            .await?
+            .into_iter()
+            .map(|tx| (tx.digest, tx.signatures.unwrap_or_default()))
+            .collect();
+        let user_signatures = digests
+            .iter()
+            .map(|digest| {
+                signatures_by_digest
+                    .remove(digest)
+                    .with_context(|| format!("transaction {digest} is not indexed"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        user_signature_count += user_signatures.iter().map(Vec::len).sum::<usize>();
+
+        let rebuilt = contents_without_signatures
+            .with_signatures(user_signatures, &summary.content_digest)
+            .with_context(|| format!("rebuilding checkpoint {sequence_number}"))?;
+        // `CheckpointContents` equality also compares the cached digest, which `rebuilt` has
+        // computed.
+        contents.digest();
+        assert_eq!(rebuilt, contents);
+    }
+    assert!(
+        user_signature_count > 0,
+        "no checkpoint has a user signature"
     );
 
     Ok(())
