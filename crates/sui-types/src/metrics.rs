@@ -19,6 +19,7 @@ pub struct LimitsMetrics {
     pub excessive_object_runtime_cached_objects: IntCounterVec,
     pub excessive_object_runtime_store_entries: IntCounterVec,
     pub excessive_freeze_list_address_reads: IntCounterVec,
+    pub excessive_freeze_list_type_reads: IntCounterVec,
 }
 
 impl LimitsMetrics {
@@ -76,6 +77,13 @@ impl LimitsMetrics {
             excessive_freeze_list_address_reads: register_int_counter_vec_with_registry!(
                 "excessive_freeze_list_address_reads",
                 "Number of transactions with FreezeList address read count exceeding the limit",
+                &["metered", "limit_type"],
+                registry,
+            )
+                .unwrap(),
+            excessive_freeze_list_type_reads: register_int_counter_vec_with_registry!(
+                "excessive_freeze_list_type_reads",
+                "Number of transactions with FreezeList coin type read count exceeding the limit",
                 &["metered", "limit_type"],
                 registry,
             )

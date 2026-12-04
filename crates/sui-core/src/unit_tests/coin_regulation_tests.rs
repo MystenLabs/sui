@@ -59,10 +59,14 @@ impl TestEnv {
     /// Publishes a regulated coin and an unregulated coin owned by the issuer, and migrates the
     /// regulated coin to the FreezeList when `enable_coin_regulation` is set.
     async fn new(enable_coin_regulation: bool) -> Self {
-        Self::with_max_address_reads(enable_coin_regulation, 10_000).await
+        Self::with_read_limits(enable_coin_regulation, None).await
     }
 
-    async fn with_max_address_reads(enable_coin_regulation: bool, max_reads: u64) -> Self {
+    /// `read_limits`, if given, overrides the (type, address) FreezeList read limits.
+    async fn with_read_limits(
+        enable_coin_regulation: bool,
+        read_limits: Option<(u64, u64)>,
+    ) -> Self {
         let (issuer, issuer_key) = get_account_key_pair();
         let (user, user_key) = get_account_key_pair();
         let issuer_gas = Object::with_owner_for_testing(issuer);
@@ -72,7 +76,10 @@ impl TestEnv {
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
         protocol_config.set_enable_accumulators_for_testing(true);
         protocol_config.set_enable_coin_regulation_for_testing(enable_coin_regulation);
-        protocol_config.set_max_freeze_list_address_reads_for_testing(max_reads);
+        if let Some((max_type_reads, max_address_reads)) = read_limits {
+            protocol_config.set_max_freeze_list_type_reads_for_testing(max_type_reads);
+            protocol_config.set_max_freeze_list_address_reads_for_testing(max_address_reads);
+        }
 
         let authority = TestAuthorityBuilder::new()
             .with_starting_objects(&[issuer_gas])
@@ -367,37 +374,67 @@ async fn test_frozen_sender_rejected() {
 }
 
 /// The issuer's transfer of a regulated coin to the user, with an uninvolved address frozen for the
-/// coin type. Signing reads the FreezeList once to filter the deny list, once for the coin type's
-/// state, and once for each of the issuer, the coin, and the gas coin: 5 reads. Execution also
-/// reads the recipient: 6 reads.
-async fn transfer_with_max_reads(max_reads: u64) -> (TestEnv, Transaction) {
-    let env = TestEnv::with_max_address_reads(true, max_reads).await;
+/// coin type. Signing and execution each make 2 type reads: one to filter the deny list and one for
+/// the coin type's state. Signing makes 3 address reads, for the issuer, the coin, and the gas coin.
+/// Execution also reads the recipient: 4 address reads.
+async fn transfer_with_read_limits(
+    max_type_reads: u64,
+    max_address_reads: u64,
+) -> (TestEnv, Transaction) {
+    let env = TestEnv::with_read_limits(true, Some((max_type_reads, max_address_reads))).await;
     env.freeze(SuiAddress::random_for_testing_only()).await;
     let tx = env.transfer_tx(env.coins[0], env.user, &[]);
     (env, tx)
 }
 
-#[tokio::test]
-async fn test_freeze_list_read_limit_at_signing() {
-    let (env, tx) = transfer_with_max_reads(6).await;
-    vote_transaction(&env.authority, tx).unwrap();
-
-    let (env, tx) = transfer_with_max_reads(5).await;
+fn assert_read_limit_at_signing(env: &TestEnv, tx: Transaction, kind: &str, max_reads: u64) {
     assert_eq!(
         expect_user_input_error(vote_transaction(&env.authority, tx)),
         UserInputError::SizeLimitExceeded {
-            limit: "maximum FreezeList reads in a transaction".to_string(),
+            limit: format!("maximum FreezeList {kind} reads in a transaction"),
+            value: max_reads.to_string(),
+        }
+    );
+}
+
+/// Setup's publish touches both of the package's coin types, so no transaction here makes more type
+/// reads at signing than setup makes in execution. The limit is checked on the counter itself.
+#[tokio::test]
+async fn test_freeze_list_type_read_limit_at_signing() {
+    let (env, tx) = transfer_with_read_limits(5, 5_000).await;
+    vote_transaction(&env.authority, tx).unwrap();
+
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let mut total = 0;
+    AuthorityState::add_freeze_list_type_reads(&epoch_store, &mut total, 4).unwrap();
+    assert_eq!(
+        expect_user_input_error(AuthorityState::add_freeze_list_type_reads(
+            &epoch_store,
+            &mut total,
+            1
+        )),
+        UserInputError::SizeLimitExceeded {
+            limit: "maximum FreezeList coin type reads in a transaction".to_string(),
             value: "5".to_string(),
         }
     );
 }
 
 #[tokio::test]
-async fn test_freeze_list_read_limit_at_execution() {
-    let (env, tx) = transfer_with_max_reads(7).await;
+async fn test_freeze_list_address_read_limit_at_signing() {
+    let (env, tx) = transfer_with_read_limits(1_000, 4).await;
+    vote_transaction(&env.authority, tx).unwrap();
+
+    let (env, tx) = transfer_with_read_limits(1_000, 3).await;
+    assert_read_limit_at_signing(&env, tx, "address", 3);
+}
+
+#[tokio::test]
+async fn test_freeze_list_address_read_limit_at_execution() {
+    let (env, tx) = transfer_with_read_limits(1_000, 5).await;
     env.execute(tx).await;
 
-    let (env, tx) = transfer_with_max_reads(6).await;
+    let (env, tx) = transfer_with_read_limits(1_000, 4).await;
     let (_, effects, error) = submit_and_execute_with_error(&env.authority, None, tx)
         .await
         .unwrap();

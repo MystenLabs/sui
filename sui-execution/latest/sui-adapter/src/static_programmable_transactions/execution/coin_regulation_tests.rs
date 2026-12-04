@@ -81,19 +81,25 @@ fn regulate(objects: &mut Vec<Object>, coin_type: &TypeTag, paused: bool, frozen
     }
 }
 
-fn config_with_limit(max_reads: u64) -> ProtocolConfig {
+/// Limits on (type reads, address reads).
+type Limits = (u64, u64);
+
+const NO_LIMITS: Limits = (u64::MAX, u64::MAX);
+
+fn config_with_limits((max_type_reads, max_address_reads): Limits) -> ProtocolConfig {
     let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
-    config.set_max_freeze_list_address_reads_for_testing(max_reads);
+    config.set_max_freeze_list_type_reads_for_testing(max_type_reads);
+    config.set_max_freeze_list_address_reads_for_testing(max_address_reads);
     config
 }
 
-fn check_with_limit(
+fn check_with_limits(
     store: &InMemoryStorage,
     touched: &[&TypeTag],
     addresses: &[SuiAddress],
-    max_reads: u64,
+    limits: Limits,
 ) -> Result<(), ExecutionError> {
-    check_with(store, touched, addresses, &SeizeAuths::new(), max_reads)
+    check_with(store, touched, addresses, &SeizeAuths::new(), limits)
 }
 
 fn check_with(
@@ -101,9 +107,9 @@ fn check_with(
     touched: &[&TypeTag],
     addresses: &[SuiAddress],
     seize_auths: &SeizeAuths,
-    max_reads: u64,
+    limits: Limits,
 ) -> Result<(), ExecutionError> {
-    let config = config_with_limit(max_reads);
+    let config = config_with_limits(limits);
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
     check_touched_types(
         store,
@@ -120,7 +126,7 @@ fn check(
     touched: &[&TypeTag],
     addresses: &[SuiAddress],
 ) -> Result<(), ExecutionError> {
-    check_with_limit(store, touched, addresses, u64::MAX)
+    check_with_limits(store, touched, addresses, NO_LIMITS)
 }
 
 fn check_seizing(
@@ -129,20 +135,25 @@ fn check_seizing(
     addresses: &[SuiAddress],
     seize_auths: &SeizeAuths,
 ) -> Result<(), ExecutionError> {
-    check_with(store, touched, addresses, seize_auths, u64::MAX)
+    check_with(store, touched, addresses, seize_auths, NO_LIMITS)
 }
 
-fn assert_read_limit(result: Result<(), ExecutionError>) {
+const TYPE_LIMIT: VMMemoryLimitExceededSubStatusCode =
+    VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_TYPE_READ_LIMIT_EXCEEDED;
+const ADDRESS_LIMIT: VMMemoryLimitExceededSubStatusCode =
+    VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED;
+
+fn assert_read_limit(
+    result: Result<(), ExecutionError>,
+    limit: VMMemoryLimitExceededSubStatusCode,
+) {
     let err = result.unwrap_err();
     let Some(source) = err.source() else {
         panic!("{err:?} has no source");
     };
     let vm_error = source.downcast_ref::<VMError>().unwrap();
     assert_eq!(vm_error.major_status(), StatusCode::MEMORY_LIMIT_EXCEEDED);
-    assert_eq!(
-        vm_error.sub_status(),
-        Some(VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED as u64)
-    );
+    assert_eq!(vm_error.sub_status(), Some(limit as u64));
 }
 
 fn split(address: SuiAddress, coin_type: &TypeTag, amount: u64) -> AccumulatorEvent {
@@ -293,10 +304,22 @@ fn reads_are_counted_before_any_is_made() {
     regulate(&mut objects, &c, false, &[]);
     let store = InMemoryStorage::new(objects);
     // Each of the three types is read once, and the two types with frozen addresses are read for
-    // each of the three addresses. The limit fails before the frozen `x` is found.
+    // each of the three addresses. Each limit fails before the frozen `x` is found.
     let touched = [&a, &b, &c];
-    assert_read_limit(check_with_limit(&store, &touched, &[x, y, z], 9));
-    assert_denied(check_with_limit(&store, &touched, &[x, y, z], 10), x, &a);
+    let addresses = [x, y, z];
+    assert_read_limit(
+        check_with_limits(&store, &touched, &addresses, (3, u64::MAX)),
+        TYPE_LIMIT,
+    );
+    assert_read_limit(
+        check_with_limits(&store, &touched, &addresses, (4, 6)),
+        ADDRESS_LIMIT,
+    );
+    assert_denied(
+        check_with_limits(&store, &touched, &addresses, (4, 7)),
+        x,
+        &a,
+    );
 }
 
 #[test]
@@ -307,32 +330,40 @@ fn type_reads_are_counted_before_any_is_made() {
     regulate(&mut objects, &a, true, &[]);
     let store = InMemoryStorage::new(objects);
     // The limit fails before the paused `A` is found, even though `B` is unregulated.
-    assert_read_limit(check_with_limit(&store, &[&a, &b], &[x], 2));
-    assert_paused(check_with_limit(&store, &[&a, &b], &[x], 3), &a);
+    assert_read_limit(
+        check_with_limits(&store, &[&a, &b], &[x], (2, u64::MAX)),
+        TYPE_LIMIT,
+    );
+    assert_paused(
+        check_with_limits(&store, &[&a, &b], &[x], (3, u64::MAX)),
+        &a,
+    );
 }
 
 #[test]
-fn reads_fail_when_the_total_reaches_the_limit() {
-    let config = config_with_limit(6);
+fn reads_fail_when_each_total_reaches_its_limit() {
+    let config = config_with_limits((6, 6));
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
     let mut reads = FreezeListReads::new(&config, &metrics.limits_metrics);
-    reads.add(3).unwrap();
-    reads.add(2).unwrap();
-    assert_read_limit(reads.add(1));
+    reads.add_type_reads(3).unwrap();
+    reads.add_type_reads(2).unwrap();
+    reads.add_address_reads(5).unwrap();
+    assert_read_limit(reads.add_type_reads(1), TYPE_LIMIT);
+    assert_read_limit(reads.add_address_reads(1), ADDRESS_LIMIT);
 }
 
 #[test]
-fn earlier_reads_count_toward_the_limit() {
+fn earlier_type_reads_count_only_toward_the_type_limit() {
     let x = SuiAddress::random_for_testing_only();
     let a = coin("A");
     let mut objects = vec![];
     regulate(&mut objects, &a, false, &[x]);
     let store = InMemoryStorage::new(objects);
-    let check = |max_reads, earlier_reads| {
-        let config = config_with_limit(max_reads);
+    let check = |limits, earlier_type_reads| {
+        let config = config_with_limits(limits);
         let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
         let mut reads = FreezeListReads::new(&config, &metrics.limits_metrics);
-        reads.add(earlier_reads).unwrap();
+        reads.add_type_reads(earlier_type_reads).unwrap();
         check_touched_types(
             &store,
             VERSION,
@@ -343,8 +374,8 @@ fn earlier_reads_count_toward_the_limit() {
         )
     };
     // One type read and one address read follow the earlier reads.
-    assert_read_limit(check(4, 2));
-    assert_denied(check(5, 2), x, &a);
+    assert_read_limit(check((3, u64::MAX), 2), TYPE_LIMIT);
+    assert_denied(check((4, 2), 2), x, &a);
 }
 
 #[test]
