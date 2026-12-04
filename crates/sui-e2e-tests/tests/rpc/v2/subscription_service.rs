@@ -26,6 +26,8 @@ use sui_types::transaction::TransactionData;
 use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
 use tokio_stream::StreamExt;
+use tonic::Streaming;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
 
 #[sim_test]
@@ -74,6 +76,167 @@ async fn subscribe_checkpoint() {
     }
 
     assert!(count >= 50);
+}
+
+/// The server zstd-compresses `SubscribeCheckpoints`, `SubscribeTransactions`
+/// and `SubscribeEvents` frames only for clients that advertise zstd in
+/// `grpc-accept-encoding`. A client that advertises zstd and one that does not
+/// decode the same checkpoint, transaction and event to equal messages.
+#[sim_test]
+async fn subscriptions_compress_only_for_clients_accepting_zstd() {
+    let cluster = subscription_cluster().await;
+    let sender = cluster.get_address_0();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
+
+    struct Subscriptions {
+        checkpoints: Streaming<v2::SubscribeCheckpointsResponse>,
+        transactions: Streaming<v2::SubscribeTransactionsResponse>,
+        events: Streaming<v2::SubscribeEventsResponse>,
+    }
+
+    fn response_encoding<T>(response: &tonic::Response<T>) -> Option<&str> {
+        response
+            .metadata()
+            .get("grpc-encoding")
+            .map(|value| value.to_str().unwrap())
+    }
+
+    async fn subscribe(
+        cluster: &TestCluster,
+        accept_zstd: bool,
+        sender: SuiAddress,
+        module: &str,
+    ) -> Subscriptions {
+        let mut client = alpha_subscription_client(cluster).await;
+        if accept_zstd {
+            client = client.accept_compressed(CompressionEncoding::Zstd);
+        }
+        let expected_encoding = accept_zstd.then_some("zstd");
+
+        let mut request = SubscribeCheckpointsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "sequence_number",
+            "digest",
+            "summary.bcs",
+            "contents.bcs",
+            "transactions.digest",
+            "transactions.effects.bcs",
+            "transactions.events.events.json",
+        ]));
+        let checkpoints = client.subscribe_checkpoints(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&checkpoints),
+            expected_encoding,
+            "SubscribeCheckpoints"
+        );
+
+        let mut request = v2::SubscribeTransactionsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "digest",
+            "transaction.bcs",
+            "effects.bcs",
+            "events.events.event_type",
+            "events.events.json",
+            "balance_changes",
+        ]));
+        request.filter = Some(sender_tx_filter(sender, false));
+        let transactions = client.subscribe_transactions(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&transactions),
+            expected_encoding,
+            "SubscribeTransactions"
+        );
+
+        let mut request = v2::SubscribeEventsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "checkpoint",
+            "transaction_digest",
+            "event_index",
+            "event_type",
+            "json",
+        ]));
+        request.filter = Some(emit_module_event_filter(module));
+        let events = client.subscribe_events(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&events),
+            expected_encoding,
+            "SubscribeEvents"
+        );
+
+        Subscriptions {
+            checkpoints: checkpoints.into_inner(),
+            transactions: transactions.into_inner(),
+            events: events.into_inner(),
+        }
+    }
+
+    async fn next_matching<T, P>(
+        stream: &mut Streaming<T>,
+        mut select: impl FnMut(T) -> Option<P>,
+    ) -> P {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let frame = stream
+                    .next()
+                    .await
+                    .expect("subscription should remain open")
+                    .unwrap();
+                if let Some(payload) = select(frame) {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("matching item should arrive on the subscription")
+    }
+
+    let mut compressed = subscribe(&cluster, true, sender, &module).await;
+    let mut plain = subscribe(&cluster, false, sender, &module).await;
+
+    let mut builder = ProgrammableTransactionBuilder::new();
+    builder.programmable_move_call(
+        pkg,
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        vec![],
+        vec![],
+    );
+    let tx = execute_programmable(&cluster, sender, builder).await;
+    let expected_digest = tx.digest().to_owned();
+    let expected_checkpoint = tx.checkpoint.expect("executed tx has a checkpoint");
+
+    let mut payloads = Vec::new();
+    for subscriptions in [&mut compressed, &mut plain] {
+        let checkpoint = next_matching(&mut subscriptions.checkpoints, |frame| {
+            frame
+                .checkpoint
+                .filter(|checkpoint| checkpoint.sequence_number == Some(expected_checkpoint))
+        })
+        .await;
+        let transaction = next_matching(&mut subscriptions.transactions, |frame| {
+            frame
+                .transaction
+                .filter(|transaction| transaction.digest.as_deref() == Some(&*expected_digest))
+        })
+        .await;
+        let event = next_matching(&mut subscriptions.events, |frame| {
+            frame
+                .event
+                .filter(|event| event.transaction_digest.as_deref() == Some(&*expected_digest))
+        })
+        .await;
+
+        // Guard against an equality where both sides are trivially empty.
+        assert!(checkpoint.summary.as_ref().unwrap().bcs.is_some());
+        assert!(transaction.effects.as_ref().unwrap().bcs.is_some());
+        assert!(event.json.is_some());
+
+        payloads.push((checkpoint, transaction, event));
+    }
+    assert_eq!(payloads[0], payloads[1]);
 }
 
 const DEFAULT_GAS_BUDGET: u64 = 5_000_000_000;
