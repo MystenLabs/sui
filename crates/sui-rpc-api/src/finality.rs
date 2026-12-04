@@ -14,9 +14,11 @@
 //!
 //! - at either level: `GetServiceInfo` and `GetCheckpoint`, which read only
 //!   certified checkpoints;
-//! - at `executed` only: the subscription streams, which carry each checkpoint
-//!   once the validator has executed it, usually before it is certified, and
-//!   reads of live state, Display and `VerifySignature` included.
+//! - at `executed` only: `SubscribeCheckpoints` (each checkpoint once the
+//!   validator has executed it, usually before it is certified),
+//!   `SubscribeTransactions` and `SubscribeEvents` (each transaction and its
+//!   events as soon as it executes, in causal completion order), and reads of
+//!   live state, Display and `VerifySignature` included.
 //!
 //! It refuses every other `sui.rpc` method the server mounts with
 //! `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`no_rpc_indexes`), and a request at a

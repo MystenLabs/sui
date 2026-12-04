@@ -11,6 +11,7 @@ use crate::accumulators::unsettled_object_withdrawals::UnsettledObjectWithdrawal
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
 use crate::checkpoints::CheckpointBuilderError;
 use crate::checkpoints::CheckpointBuilderResult;
+use crate::checkpoints::LocallyExecutedTransactionPublisher;
 use crate::congestion_tracker::CongestionTracker;
 use crate::execution_cache::ExecutionCacheTraitPointers;
 use crate::execution_cache::TransactionCacheRead;
@@ -60,7 +61,7 @@ use std::{
     fs,
     pin::Pin,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     vec,
 };
 use sui_config::NodeConfig;
@@ -79,6 +80,7 @@ use sui_types::execution::ExecutionTiming;
 use sui_types::execution_params::ExecutionOrEarlyError;
 use sui_types::execution_params::FundsWithdrawStatus;
 use sui_types::execution_params::get_early_execution_error;
+use sui_types::full_checkpoint_content::{ExecutedTransaction, ObjectSet};
 use sui_types::layout_resolver::{LayoutResolver, into_struct_layout};
 use sui_types::messages_consensus::AuthorityCapabilitiesV2;
 use sui_types::node_role::NodeRole;
@@ -948,6 +950,10 @@ pub struct ExecutionEnv {
     /// execution sets it to the first millisecond after `max_timestamp` when effects report
     /// `TransactionExpired`, and leaves it None otherwise, so it is not a commit timestamp there.
     pub consensus_commit_timestamp_ms: Option<u64>,
+    /// Pre-assigned sequence number of the checkpoint that includes this transaction,
+    /// when known at scheduling time (consensus batches, settlement batches, and
+    /// checkpoint execution).
+    pub checkpoint_seq: Option<CheckpointSequenceNumber>,
 }
 
 impl Default for ExecutionEnv {
@@ -959,6 +965,7 @@ impl Default for ExecutionEnv {
             barrier_dependencies: Default::default(),
             causal_index: None,
             consensus_commit_timestamp_ms: None,
+            checkpoint_seq: None,
         }
     }
 }
@@ -988,6 +995,11 @@ impl ExecutionEnv {
         self
     }
 
+    pub fn with_checkpoint_seq(mut self, checkpoint_seq: CheckpointSequenceNumber) -> Self {
+        self.checkpoint_seq = Some(checkpoint_seq);
+        self
+    }
+
     /// For tests that drive scheduler-internal paths directly, standing in for the
     /// index the ExecutionScheduler assigns at enqueue time.
     #[cfg(test)]
@@ -1003,6 +1015,13 @@ impl ExecutionEnv {
         self.barrier_dependencies = barrier_dependencies.into_iter().collect();
         self
     }
+}
+
+pub(crate) struct ExecutedCertificateOutput {
+    pub(crate) transaction_outputs: TransactionOutputs,
+    pub(crate) executed_tx_object_set: Option<ObjectSet>,
+    pub(crate) timings: Vec<ExecutionTiming>,
+    pub(crate) execution_error: Option<ExecutionError>,
 }
 
 #[derive(Debug)]
@@ -1118,6 +1137,11 @@ pub struct AuthorityState {
     /// Created once per process, then re-attached to each new `AuthorityPerEpochStore`
     /// at reconfiguration.
     transaction_deny_config_manager: Arc<TransactionDenyConfigManager>,
+
+    /// Publishes each transaction as soon as it executes on a validator with
+    /// `rpc.enable-validator-rpc` enabled. Set once at startup before consensus
+    /// and checkpoint execution start.
+    locally_executed_transaction_publisher: OnceLock<Arc<LocallyExecutedTransactionPublisher>>,
 }
 
 /// The authority state encapsulates all state, drives execution, and ensures safety.
@@ -1137,6 +1161,24 @@ impl AuthorityState {
 
     pub fn is_fullnode(&self, epoch_store: &AuthorityPerEpochStore) -> bool {
         epoch_store.node_role().is_fullnode()
+    }
+
+    pub fn set_locally_executed_transaction_publisher(
+        &self,
+        publisher: Arc<LocallyExecutedTransactionPublisher>,
+    ) {
+        assert!(
+            self.locally_executed_transaction_publisher
+                .set(publisher)
+                .is_ok(),
+            "locally_executed_transaction_publisher can only be set once"
+        );
+    }
+
+    pub(crate) fn locally_executed_transaction_publisher(
+        &self,
+    ) -> Option<&Arc<LocallyExecutedTransactionPublisher>> {
+        self.locally_executed_transaction_publisher.get()
     }
 
     pub fn committee_store(&self) -> &Arc<CommitteeStore> {
@@ -1803,8 +1845,14 @@ impl AuthorityState {
         }
 
         let accumulator_version = execution_env.assigned_versions.accumulator_version();
+        let checkpoint_seq = execution_env.checkpoint_seq;
 
-        let (transaction_outputs, timings, execution_error_opt) = match self.process_certificate(
+        let ExecutedCertificateOutput {
+            transaction_outputs,
+            executed_tx_object_set,
+            timings,
+            execution_error: execution_error_opt,
+        } = match self.process_certificate(
             &tx_guard,
             &execution_guard,
             certificate,
@@ -1826,7 +1874,13 @@ impl AuthorityState {
             (execution_start_time.elapsed().as_micros() as f64) / 1000.0
         );
 
-        self.commit_certificate(certificate, transaction_outputs, epoch_store);
+        self.commit_certificate(
+            certificate,
+            transaction_outputs,
+            checkpoint_seq,
+            executed_tx_object_set,
+            epoch_store,
+        );
 
         if let TransactionKind::AuthenticatorStateUpdate(auth_state) =
             certificate.data().transaction_data().kind()
@@ -1984,11 +2038,7 @@ impl AuthorityState {
         certificate: &VerifiedExecutableTransaction,
         execution_env: ExecutionEnv,
         epoch_store: &Arc<AuthorityPerEpochStore>,
-    ) -> ExecutionOutput<(
-        TransactionOutputs,
-        Vec<ExecutionTiming>,
-        Option<ExecutionError>,
-    )> {
+    ) -> ExecutionOutput<ExecutedCertificateOutput> {
         let _scope = monitored_scope("Execution::process_certificate");
 
         let input_objects = match self.read_objects_for_execution(
@@ -2042,6 +2092,8 @@ impl AuthorityState {
         &self,
         certificate: &VerifiedExecutableTransaction,
         transaction_outputs: Arc<TransactionOutputs>,
+        checkpoint_seq: Option<CheckpointSequenceNumber>,
+        executed_tx_object_set: Option<ObjectSet>,
         epoch_store: &Arc<AuthorityPerEpochStore>,
     ) {
         let _scope: Option<mysten_metrics::MonitoredScopeGuard> =
@@ -2060,6 +2112,42 @@ impl AuthorityState {
 
         // Allow testing what happens if we crash here.
         fail_point!("crash");
+
+        // Build the published transaction before reserving the commit slot so
+        // the slot stays Pending only across the cache writes below. Reserving
+        // before `write_transaction_outputs` guarantees any transaction that
+        // reads these outputs claims a strictly greater sequence number.
+        let pending_publish = self
+            .locally_executed_transaction_publisher
+            .get()
+            .and_then(|publisher| {
+                let Some(checkpoint) = checkpoint_seq else {
+                    debug_fatal!(
+                        "validator executed transaction {tx_digest:?} without a pre-assigned checkpoint_seq"
+                    );
+                    return None;
+                };
+                let object_set = executed_tx_object_set?;
+                let executed_tx = ExecutedTransaction {
+                    transaction: transaction_outputs.transaction.transaction_data().clone(),
+                    signatures: transaction_outputs
+                        .transaction
+                        .data()
+                        .tx_signatures()
+                        .to_vec(),
+                    effects: transaction_outputs.effects.clone(),
+                    events: transaction_outputs
+                        .effects
+                        .events_digest()
+                        .is_some()
+                        .then(|| transaction_outputs.events.clone()),
+                    unchanged_loaded_runtime_objects: transaction_outputs
+                        .unchanged_loaded_runtime_objects
+                        .clone(),
+                };
+                let slot = publisher.reserve();
+                Some((slot, checkpoint, executed_tx, object_set))
+            });
 
         self.get_cache_writer()
             .write_transaction_outputs(epoch_store.epoch(), transaction_outputs);
@@ -2081,6 +2169,10 @@ impl AuthorityState {
             // reload them in the cache.
             self.get_object_cache_reader()
                 .force_reload_system_packages(&BuiltInFramework::all_package_ids());
+        }
+
+        if let Some((slot, checkpoint, executed_tx, object_set)) = pending_publish {
+            slot.publish(checkpoint, executed_tx, object_set);
         }
     }
 
@@ -2201,11 +2293,7 @@ impl AuthorityState {
         expected_effects_digest: Option<ExpectedEffectsDigest>,
         execution_env: ExecutionEnv,
         epoch_store: &Arc<AuthorityPerEpochStore>,
-    ) -> ExecutionOutput<(
-        TransactionOutputs,
-        Vec<ExecutionTiming>,
-        Option<ExecutionError>,
-    )> {
+    ) -> ExecutionOutput<ExecutedCertificateOutput> {
         let _scope = monitored_scope("Execution::prepare_certificate");
         let _metrics_guard = self.metrics.prepare_certificate_latency.start_timer();
         let prepare_certificate_start_time = tokio::time::Instant::now();
@@ -2469,12 +2557,49 @@ impl AuthorityState {
             );
         }
 
+        let read_objects = tracking_store.into_read_objects();
         let unchanged_loaded_runtime_objects =
             crate::transaction_outputs::unchanged_loaded_runtime_objects(
                 certificate.transaction_data(),
                 &effects,
-                &tracking_store.into_read_objects(),
+                &read_objects,
             );
+
+        let executed_tx_object_set = self
+            .locally_executed_transaction_publisher
+            .get()
+            .zip(execution_env.checkpoint_seq)
+            .filter(|(publisher, checkpoint)| publisher.should_publish(*checkpoint))
+            .map(|_| {
+                let keys = sui_types::storage::get_transaction_object_set(
+                    certificate.transaction_data(),
+                    &effects,
+                    &unchanged_loaded_runtime_objects,
+                );
+                let mut object_set = ObjectSet::default();
+                for key in keys {
+                    if let Some(obj) = inner_temp_store
+                        .written
+                        .get(&key.0)
+                        .filter(|o| o.version() == key.1)
+                    {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) = inner_temp_store
+                        .input_objects
+                        .get(&key.0)
+                        .filter(|o| o.version() == key.1)
+                    {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) = read_objects.get(&key) {
+                        object_set.insert(obj.clone());
+                    } else if let Some(obj) =
+                        self.get_object_store().get_object_by_key(&key.0, key.1)
+                    {
+                        object_set.insert(obj);
+                    }
+                }
+                object_set
+            });
 
         self.update_metrics(certificate, &inner_temp_store, &effects);
 
@@ -2496,7 +2621,12 @@ impl AuthorityState {
             );
         }
 
-        ExecutionOutput::Success((transaction_outputs, timings, execution_error_opt.err()))
+        ExecutionOutput::Success(ExecutedCertificateOutput {
+            transaction_outputs,
+            executed_tx_object_set,
+            timings,
+            execution_error: execution_error_opt.err(),
+        })
     }
 
     pub fn prepare_certificate_for_benchmark(
@@ -2508,7 +2638,7 @@ impl AuthorityState {
         let lock = RwLock::new(epoch_store.epoch());
         let execution_guard = lock.try_read().unwrap();
 
-        let (transaction_outputs, _timings, execution_error_opt) = self
+        let output = self
             .execute_certificate(
                 &execution_guard,
                 certificate,
@@ -2518,7 +2648,7 @@ impl AuthorityState {
                 epoch_store,
             )
             .unwrap();
-        Ok((transaction_outputs, execution_error_opt))
+        Ok((output.transaction_outputs, output.execution_error))
     }
 
     pub fn simulate_transaction(
@@ -2976,6 +3106,7 @@ impl AuthorityState {
             )),
             object_funds_checker_metrics,
             transaction_deny_config_manager,
+            locally_executed_transaction_publisher: OnceLock::new(),
         });
         state.init_object_funds_checker().await;
 
@@ -5098,7 +5229,7 @@ impl AuthorityState {
             epoch_store,
         )?;
 
-        let (transaction_outputs, _timings, _execution_error_opt) = self
+        let transaction_outputs = self
             .execute_certificate(
                 &execution_guard,
                 &executable_tx,
@@ -5107,7 +5238,8 @@ impl AuthorityState {
                 ExecutionEnv::default(),
                 epoch_store,
             )
-            .unwrap();
+            .unwrap()
+            .transaction_outputs;
         let system_obj = get_sui_system_state(&transaction_outputs.written)
             .expect("change epoch tx must write to system object");
 

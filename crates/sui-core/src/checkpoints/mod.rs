@@ -15,7 +15,9 @@ use crate::checkpoints::checkpoint_output::CertifiedCheckpointOutput;
 pub use crate::checkpoints::checkpoint_output::{
     CheckpointOutput, LogCheckpointOutput, SendCheckpointToStateSync, SubmitCheckpointToConsensus,
 };
-pub use crate::checkpoints::locally_built_checkpoints::LocallyBuiltCheckpointPublisher;
+pub use crate::checkpoints::locally_built_checkpoints::{
+    LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher,
+};
 pub use crate::checkpoints::metrics::CheckpointMetrics;
 use crate::consensus_manager::ReplayWaiter;
 use crate::execution_cache::TransactionCacheRead;
