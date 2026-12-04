@@ -328,11 +328,11 @@ impl BenchmarkStats {
         )));
         row.add_cell(Cell::new(
             (100 * self.num_error_txes) as f32
-                / (self.num_error_txes + self.num_success_txes) as f32,
+                / (self.num_error_txes + self.num_success_txes).max(1) as f32,
         ));
         row.add_cell(Cell::new(
             (100 * self.num_expected_error_txes) as f32
-                / (self.num_expected_error_txes + self.num_success_txes) as f32,
+                / (self.num_expected_error_txes + self.num_success_txes).max(1) as f32,
         ));
         row.add_cell(Cell::new(self.latency_ms.histogram.min()));
         row.add_cell(Cell::new(self.latency_ms.histogram.value_at_quantile(0.5)));
