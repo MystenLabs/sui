@@ -311,6 +311,40 @@ pub struct ExecutionComponents {
 #[path = "../unit_tests/authority_per_epoch_store_tests.rs"]
 pub mod authority_per_epoch_store_tests;
 
+/// The consensus handler records the block that carried a user transaction into consensus, and
+/// execution reads it to observe `consensus_inclusion_to_execution_latency`. The handler picks
+/// the first block in commit order that this validator authored, and otherwise the first block
+/// in commit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConsensusInclusion {
+    pub(crate) block_timestamp_ms: u64,
+    /// This validator authored the block, so the same host produced the block timestamp and the
+    /// execution end time. A wall-clock step on the host still shifts the difference, because
+    /// consensus derives block timestamps from monotonic time since it started.
+    pub(crate) own_block: bool,
+    pub(crate) gas_band: &'static str,
+}
+
+impl ConsensusInclusion {
+    pub(crate) fn block_label(&self) -> &'static str {
+        if self.own_block { "own" } else { "peer" }
+    }
+}
+
+pub(crate) fn gas_price_band(gas_price: u64, reference_gas_price: u64) -> &'static str {
+    let gas_price = u128::from(gas_price);
+    let rgp = u128::from(reference_gas_price.max(1));
+    if gas_price < rgp * 2 {
+        "lt_2x"
+    } else if gas_price < rgp * 5 {
+        "2x_5x"
+    } else if gas_price < rgp * 20 {
+        "5x_20x"
+    } else {
+        "ge_20x"
+    }
+}
+
 pub struct AuthorityPerEpochStore {
     /// The name of this authority.
     pub(crate) name: AuthorityName,
@@ -359,6 +393,12 @@ pub struct AuthorityPerEpochStore {
     /// insert, and pruned on checkpoint finalization. Consulted when reporting effects over
     /// RPC to refuse reporting effects that differ from previously signed effects.
     signed_effects_digests_cache: DashMap<TransactionDigest, TransactionEffectsDigest>,
+
+    /// The map holds the inclusion of each user transaction that the consensus handler
+    /// sequenced in this epoch and that has not executed yet. Execution removes the entry. A
+    /// transaction that executes from a checkpoint before the handler records it leaves its
+    /// entry behind, so the handler prunes old entries once the map grows past a threshold.
+    consensus_inclusions: DashMap<TransactionDigest, ConsensusInclusion>,
 
     /// Cancellation token used to signal epoch termination to all in-flight tasks.
     epoch_alive_token: CancellationToken,
@@ -1069,6 +1109,7 @@ impl AuthorityPerEpochStore {
             running_root_notify_read: NotifyRead::new(),
             executed_digests_notify_read: NotifyRead::new(),
             signed_effects_digests_cache,
+            consensus_inclusions: DashMap::new(),
             end_of_publish: Mutex::new(end_of_publish),
             mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
             version_assignment_mutex_table: MutexTable::new(MUTEX_TABLE_SIZE),
@@ -1563,6 +1604,30 @@ impl AuthorityPerEpochStore {
 
     pub fn reference_gas_price(&self) -> u64 {
         self.epoch_start_state().reference_gas_price()
+    }
+
+    pub(crate) fn record_consensus_inclusion(
+        &self,
+        digest: TransactionDigest,
+        inclusion: ConsensusInclusion,
+    ) {
+        self.consensus_inclusions.insert(digest, inclusion);
+    }
+
+    pub(crate) fn take_consensus_inclusion(
+        &self,
+        digest: &TransactionDigest,
+    ) -> Option<ConsensusInclusion> {
+        self.consensus_inclusions.remove(digest).map(|(_, v)| v)
+    }
+
+    pub(crate) fn num_consensus_inclusions(&self) -> usize {
+        self.consensus_inclusions.len()
+    }
+
+    pub(crate) fn prune_consensus_inclusions_before(&self, timestamp_ms: u64) {
+        self.consensus_inclusions
+            .retain(|_, inclusion| inclusion.block_timestamp_ms >= timestamp_ms);
     }
 
     /// Records user transactions in the submitted-transaction cache for gas-price-based

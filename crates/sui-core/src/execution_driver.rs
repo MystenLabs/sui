@@ -212,6 +212,7 @@ pub async fn execution_process(
         // here retires the index without paying for a dispatch that would no-op inside
         // `try_execute_immediately`, and without holding a concurrency slot while doing so.
         if is_already_executed {
+            epoch_store.take_consensus_inclusion(&digest);
             continue;
         }
 

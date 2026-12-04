@@ -63,9 +63,9 @@ use crate::{
     authority::{
         AuthorityMetrics, AuthorityState, ExecutionEnv,
         authority_per_epoch_store::{
-            AuthorityPerEpochStore, CancelConsensusCertificateReason, ConsensusStats,
-            ConsensusStatsAPI, ExecutionIndices, ExecutionIndicesWithStatsV2,
-            consensus_quarantine::ConsensusCommitOutput,
+            AuthorityPerEpochStore, CancelConsensusCertificateReason, ConsensusInclusion,
+            ConsensusStats, ConsensusStatsAPI, ExecutionIndices, ExecutionIndicesWithStatsV2,
+            consensus_quarantine::ConsensusCommitOutput, gas_price_band,
         },
         backpressure::{BackpressureManager, BackpressureSubscriber},
         congestion_log::CongestionCommitLogger,
@@ -113,6 +113,8 @@ struct FilteredConsensusOutput {
     // When multiple transactions in the same commit try to lock the same owned object, the transaction
     // that managed to lock it first is tracked here with the conflict info.
     contested_transaction_digests: HashMap<TransactionDigest, ConflictInfo>,
+    // The handler records the block that carried each user transaction in this commit.
+    inclusions: HashMap<TransactionDigest, ConsensusInclusion>,
 }
 
 pub struct ConsensusHandlerInitializer {
@@ -850,6 +852,17 @@ pub struct ConsensusHandler<C> {
 
 const PROCESSED_CACHE_CAP: usize = 1024 * 1024;
 
+/// The handler does not record inclusions for a commit whose timestamp is this far behind local
+/// time, which happens during startup replay and commit sync catch-up. It also ignores peer
+/// blocks whose timestamp is this far behind the commit timestamp, because consensus does not
+/// validate block timestamps. The value matches the top bucket of
+/// `consensus_inclusion_to_execution_latency`.
+const MAX_CONSENSUS_INCLUSION_AGE_MS: u64 = 60_000;
+
+/// The handler prunes entries older than `MAX_CONSENSUS_INCLUSION_AGE_MS` from the inclusion map
+/// once it holds this many entries.
+const CONSENSUS_INCLUSIONS_PRUNE_THRESHOLD: usize = 100_000;
+
 fn assert_supported_protocol_config(protocol_config: &ProtocolConfig) {
     assert!(
         matches!(
@@ -1265,6 +1278,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             owned_object_locks,
             dropped_transaction_keys,
             contested_transaction_digests,
+            inclusions,
         } = self.filter_consensus_txns(
             state.initial_reconfig_state.clone(),
             &commit_info,
@@ -1283,6 +1297,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             );
         }
         let transactions = self.deduplicate_consensus_txns(&mut state, &commit_info, transactions);
+
+        self.record_consensus_inclusions(&commit_info, &transactions, inclusions);
 
         let mut randomness_manager = state.init_randomness(&self.epoch_store, &commit_info);
 
@@ -2846,6 +2862,13 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let mut num_finalized_user_transactions = vec![0; self.committee.size()];
         let mut num_rejected_user_transactions = vec![0; self.committee.size()];
         let mut num_dropped_user_transactions = vec![0; self.committee.size()];
+        let mut inclusions: HashMap<TransactionDigest, ConsensusInclusion> = HashMap::new();
+        let own_index = self
+            .epoch_store
+            .committee()
+            .authority_index(&self.epoch_store.name)
+            .map(|index| index as usize);
+        let rgp = self.epoch_store.reference_gas_price();
 
         // Prefetch the cross-commit owned-object lock state for the whole commit in one
         // batched read. These locks are constant for the duration of a commit (new locks
@@ -3157,6 +3180,30 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     }
                 }
 
+                if let Some(tx) = parsed.transaction.kind.as_user_transaction() {
+                    let own_block = own_index == Some(author);
+                    let stale_peer_block = !own_block
+                        && parsed
+                            .block_timestamp_ms
+                            .saturating_add(MAX_CONSENSUS_INCLUSION_AGE_MS)
+                            < commit_info.timestamp;
+                    if !stale_peer_block {
+                        let inclusion = ConsensusInclusion {
+                            block_timestamp_ms: parsed.block_timestamp_ms,
+                            own_block,
+                            gas_band: gas_price_band(tx.data().transaction_data().gas_price(), rgp),
+                        };
+                        inclusions
+                            .entry(*tx.digest())
+                            .and_modify(|existing| {
+                                if inclusion.own_block && !existing.own_block {
+                                    *existing = inclusion;
+                                }
+                            })
+                            .or_insert(inclusion);
+                    }
+                }
+
                 let transaction = SequencedConsensusTransactionKind::External(parsed.transaction);
                 transactions.push((transaction, author as u32));
             }
@@ -3200,6 +3247,39 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             owned_object_locks,
             dropped_transaction_keys,
             contested_transaction_digests,
+            inclusions,
+        }
+    }
+
+    fn record_consensus_inclusions(
+        &self,
+        commit_info: &ConsensusCommitInfo,
+        transactions: &[VerifiedSequencedConsensusTransaction],
+        inclusions: HashMap<TransactionDigest, ConsensusInclusion>,
+    ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        if commit_info
+            .timestamp
+            .saturating_add(MAX_CONSENSUS_INCLUSION_AGE_MS)
+            < now_ms
+        {
+            return;
+        }
+        for transaction in transactions {
+            if let Some(digest) = transaction.0.key().user_transaction_digest()
+                && let Some(inclusion) = inclusions.get(&digest)
+            {
+                self.epoch_store
+                    .record_consensus_inclusion(digest, *inclusion);
+            }
+        }
+        if self.epoch_store.num_consensus_inclusions() > CONSENSUS_INCLUSIONS_PRUNE_THRESHOLD {
+            self.epoch_store.prune_consensus_inclusions_before(
+                now_ms.saturating_sub(MAX_CONSENSUS_INCLUSION_AGE_MS),
+            );
         }
     }
 
@@ -3961,9 +4041,13 @@ mod tests {
         },
     };
 
+    use sui_test_transaction_builder::TestTransactionBuilder;
     use sui_types::SUI_RANDOMNESS_STATE_OBJECT_ID;
+    use sui_types::crypto::AccountKeyPair;
     use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
-    use sui_types::transaction::{ObjectArg, SharedObjectMutability};
+    use sui_types::transaction::{
+        ObjectArg, SharedObjectMutability, VerifiedTransactionWithAliases,
+    };
 
     use super::*;
     use crate::{
@@ -4616,6 +4700,216 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(captured_timestamp(), Some(Some(commit_timestamp_ms)));
+    }
+
+    async fn build_state_for_inclusion_tests(
+        committee_size: usize,
+        num_gas_objects: usize,
+    ) -> (Arc<AuthorityState>, SuiAddress, AccountKeyPair, Vec<Object>) {
+        let (sender, keypair): (_, AccountKeyPair) = deterministic_random_account_key();
+        let gas_objects: Vec<Object> = (0..num_gas_objects)
+            .map(|_| Object::with_id_owner_for_testing(ObjectID::random(), sender))
+            .collect();
+        let network_config =
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(std::num::NonZeroUsize::new(committee_size).unwrap())
+                .build();
+        let state = TestAuthorityBuilder::new()
+            .with_shared_network_config(&network_config)
+            .with_starting_objects(&gas_objects)
+            .build()
+            .await;
+        (state, sender, keypair, gas_objects)
+    }
+
+    fn transfer_at_gas_price(
+        state: &AuthorityState,
+        sender: SuiAddress,
+        keypair: &AccountKeyPair,
+        gas_object: &Object,
+        gas_price: u64,
+    ) -> VerifiedTransactionWithAliases {
+        let gas_object = state.get_object(&gas_object.id()).unwrap();
+        let tx =
+            TestTransactionBuilder::new(sender, gas_object.compute_object_reference(), gas_price)
+                .transfer_sui(Some(1), sender)
+                .build_and_sign(keypair);
+        state
+            .epoch_store_for_testing()
+            .verify_transaction_with_current_aliases(tx)
+            .unwrap()
+    }
+
+    fn inclusion_test_start_ms(epoch_store: &AuthorityPerEpochStore) -> u64 {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        now_ms.max(epoch_store.epoch_start_config().epoch_start_timestamp_ms() + 1_000)
+    }
+
+    #[sim_test]
+    async fn test_consensus_inclusion_selects_own_then_first_peer_block() {
+        telemetry_subscribers::init_for_testing();
+
+        let (state, sender, keypair, gas_objects) = build_state_for_inclusion_tests(3, 5).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let rgp = epoch_store.reference_gas_price();
+        let own = epoch_store
+            .committee()
+            .authority_index(&state.name)
+            .unwrap();
+        let mut peers = (0..3u32).filter(|i| *i != own);
+        let (peer_a, peer_b) = (peers.next().unwrap(), peers.next().unwrap());
+
+        let mut consensus_txns = Vec::new();
+        let mut digests = Vec::new();
+        for gas_object in &gas_objects {
+            let tx = transfer_at_gas_price(&state, sender, &keypair, gas_object, 5 * rgp);
+            digests.push(*tx.tx().digest());
+            consensus_txns.push(ConsensusTransaction::new_user_transaction_v2_message(
+                &state.name,
+                tx.into(),
+            ));
+        }
+
+        let t0 = inclusion_test_start_ms(&epoch_store);
+        let stale = t0 + 500 - MAX_CONSENSUS_INCLUSION_AGE_MS - 1;
+        let blocks = [
+            // An own block keeps its place over a later peer block with an earlier timestamp.
+            (0, own, t0 + 400),
+            (0, peer_a, t0),
+            // The first peer block in commit order wins over an earlier timestamp.
+            (1, peer_a, t0 + 300),
+            (1, peer_b, t0 + 100),
+            // A peer block far behind the commit timestamp is ignored.
+            (2, peer_a, stale),
+            (2, peer_b, t0 + 200),
+            (3, peer_a, stale),
+            // A later own block replaces an earlier peer block.
+            (4, peer_a, t0 + 100),
+            (4, own, t0 + 300),
+        ];
+        let transactions = blocks
+            .iter()
+            .map(|(tx, _, _)| consensus_txns[*tx].clone())
+            .collect();
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(
+                TestConsensusCommit::new(transactions, 100, t0 + 500, 10)
+                    .with_transaction_authors(blocks.iter().map(|(_, author, _)| *author))
+                    .with_block_timestamps(blocks.iter().map(|(_, _, ts)| *ts)),
+            )
+            .await;
+
+        let inclusion = |block_timestamp_ms, own_block| {
+            Some(ConsensusInclusion {
+                block_timestamp_ms,
+                own_block,
+                gas_band: "5x_20x",
+            })
+        };
+        assert_eq!(
+            epoch_store.take_consensus_inclusion(&digests[0]),
+            inclusion(t0 + 400, true)
+        );
+        assert_eq!(
+            epoch_store.take_consensus_inclusion(&digests[1]),
+            inclusion(t0 + 300, false)
+        );
+        assert_eq!(
+            epoch_store.take_consensus_inclusion(&digests[2]),
+            inclusion(t0 + 200, false)
+        );
+        assert_eq!(epoch_store.take_consensus_inclusion(&digests[3]), None);
+        assert_eq!(
+            epoch_store.take_consensus_inclusion(&digests[4]),
+            inclusion(t0 + 300, true)
+        );
+    }
+
+    #[sim_test]
+    async fn test_consensus_inclusion_skips_late_commit() {
+        telemetry_subscribers::init_for_testing();
+
+        let (state, sender, keypair, gas_objects) = build_state_for_inclusion_tests(1, 1).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let rgp = epoch_store.reference_gas_price();
+        let tx = transfer_at_gas_price(&state, sender, &keypair, &gas_objects[0], rgp);
+        let digest = *tx.tx().digest();
+        let consensus_tx =
+            ConsensusTransaction::new_user_transaction_v2_message(&state.name, tx.into());
+
+        let t0 = inclusion_test_start_ms(&epoch_store);
+        tokio::time::sleep(Duration::from_millis(2 * MAX_CONSENSUS_INCLUSION_AGE_MS)).await;
+
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::new(
+                vec![consensus_tx],
+                100,
+                t0,
+                10,
+            ))
+            .await;
+
+        assert_eq!(epoch_store.take_consensus_inclusion(&digest), None);
+    }
+
+    #[sim_test]
+    async fn test_execution_observes_consensus_inclusion_latency() {
+        telemetry_subscribers::init_for_testing();
+
+        let (state, sender, keypair, gas_objects) = build_state_for_inclusion_tests(1, 1).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let rgp = epoch_store.reference_gas_price();
+        let tx = transfer_at_gas_price(&state, sender, &keypair, &gas_objects[0], 5 * rgp);
+        let digest = *tx.tx().digest();
+        let executable =
+            VerifiedExecutableTransaction::new_from_consensus(tx.tx().clone(), epoch_store.epoch());
+        let consensus_tx =
+            ConsensusTransaction::new_user_transaction_v2_message(&state.name, tx.into());
+
+        let t0 = inclusion_test_start_ms(&epoch_store);
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::new(
+                vec![consensus_tx],
+                100,
+                t0,
+                10,
+            ))
+            .await;
+        assert_eq!(epoch_store.num_consensus_inclusions(), 1);
+
+        let histogram = state
+            .metrics
+            .consensus_inclusion_to_execution_latency
+            .with_label_values(&["5x_20x", "own"]);
+        let before = histogram.get_sample_count();
+        state
+            .try_execute_executable_for_test(&executable, ExecutionEnv::new())
+            .await;
+
+        assert_eq!(histogram.get_sample_count(), before + 1);
+        assert_eq!(epoch_store.take_consensus_inclusion(&digest), None);
+    }
+
+    #[test]
+    fn test_gas_price_band() {
+        assert_eq!(gas_price_band(0, 1000), "lt_2x");
+        assert_eq!(gas_price_band(1999, 1000), "lt_2x");
+        assert_eq!(gas_price_band(2000, 1000), "2x_5x");
+        assert_eq!(gas_price_band(4999, 1000), "2x_5x");
+        assert_eq!(gas_price_band(5000, 1000), "5x_20x");
+        assert_eq!(gas_price_band(19999, 1000), "5x_20x");
+        assert_eq!(gas_price_band(20000, 1000), "ge_20x");
+        assert_eq!(gas_price_band(u64::MAX, u64::MAX), "lt_2x");
+        assert_eq!(gas_price_band(5, 0), "5x_20x");
     }
 
     /// A transaction deferred for congestion before its `max_timestamp` and scheduled by a commit
