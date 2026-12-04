@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::authority::AuthorityState;
-use crate::authority::authority_test_utils::{submit_and_execute_with_options, vote_transaction};
+use crate::authority::authority_test_utils::{
+    submit_and_execute_with_error, submit_and_execute_with_options, vote_transaction,
+};
 use crate::authority::move_integration_tests::build_and_try_publish_test_package;
 use crate::authority::test_authority_builder::TestAuthorityBuilder;
+use move_binary_format::errors::VMError;
 use move_core_types::ident_str;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{StructTag, TypeTag};
+use move_core_types::vm_status::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
@@ -21,7 +25,9 @@ use sui_types::collection_types::VecSet;
 use sui_types::crypto::{AccountKeyPair, get_account_key_pair};
 use sui_types::digests::TransactionDigest;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
-use sui_types::error::{SuiError, SuiErrorKind, UserInputError};
+use sui_types::error::{
+    SuiError, SuiErrorKind, UserInputError, VMMemoryLimitExceededSubStatusCode,
+};
 use sui_types::id::UID;
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
@@ -360,19 +366,53 @@ async fn test_frozen_sender_rejected() {
     );
 }
 
+/// The issuer's transfer of a regulated coin to the user, with an uninvolved address frozen for the
+/// coin type. Signing reads the FreezeList once to filter the deny list, once for the coin type's
+/// state, and once for each of the issuer, the coin, and the gas coin: 5 reads. Execution also
+/// reads the recipient: 6 reads.
+async fn transfer_with_max_reads(max_reads: u64) -> (TestEnv, Transaction) {
+    let env = TestEnv::with_max_address_reads(true, max_reads).await;
+    env.freeze(SuiAddress::random_for_testing_only()).await;
+    let tx = env.transfer_tx(env.coins[0], env.user, &[]);
+    (env, tx)
+}
+
 #[tokio::test]
-async fn test_address_read_limit_rejected() {
-    let env = TestEnv::with_max_address_reads(true, 1).await;
-    env.freeze(env.issuer).await;
+async fn test_freeze_list_read_limit_at_signing() {
+    let (env, tx) = transfer_with_max_reads(6).await;
+    vote_transaction(&env.authority, tx).unwrap();
+
+    let (env, tx) = transfer_with_max_reads(5).await;
     assert_eq!(
-        expect_user_input_error(vote_transaction(
-            &env.authority,
-            env.transfer_tx(env.coins[0], env.user, &[]),
-        )),
+        expect_user_input_error(vote_transaction(&env.authority, tx)),
         UserInputError::SizeLimitExceeded {
-            limit: "maximum FreezeList address reads in a transaction".to_string(),
-            value: "1".to_string(),
+            limit: "maximum FreezeList reads in a transaction".to_string(),
+            value: "5".to_string(),
         }
+    );
+}
+
+#[tokio::test]
+async fn test_freeze_list_read_limit_at_execution() {
+    let (env, tx) = transfer_with_max_reads(7).await;
+    env.execute(tx).await;
+
+    let (env, tx) = transfer_with_max_reads(6).await;
+    let (_, effects, error) = submit_and_execute_with_error(&env.authority, None, tx)
+        .await
+        .unwrap();
+    assert!(!effects.data().status().is_ok());
+    let error = error.unwrap();
+    let vm_error = error
+        .source()
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<VMError>()
+        .unwrap();
+    assert_eq!(vm_error.major_status(), StatusCode::MEMORY_LIMIT_EXCEEDED);
+    assert_eq!(
+        vm_error.sub_status(),
+        Some(VMMemoryLimitExceededSubStatusCode::FREEZE_LIST_ADDRESS_READ_LIMIT_EXCEEDED as u64)
     );
 }
 

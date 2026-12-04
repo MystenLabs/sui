@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::coin_regulation::{
-    AddressBalanceSeizes, SeizedCoins, check_address_balance_seizes, check_address_reads,
+    AddressBalanceSeizes, FreezeListReads, SeizedCoins, check_address_balance_seizes,
     check_touched_types, seized_coins, touched_coin_types,
 };
 use move_binary_format::errors::VMError;
@@ -81,6 +81,12 @@ fn regulate(objects: &mut Vec<Object>, coin_type: &TypeTag, paused: bool, frozen
     }
 }
 
+fn config_with_limit(max_reads: u64) -> ProtocolConfig {
+    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+    config.set_max_freeze_list_address_reads_for_testing(max_reads);
+    config
+}
+
 fn check_with_limit(
     store: &InMemoryStorage,
     touched: &[&TypeTag],
@@ -97,8 +103,7 @@ fn check_with(
     seize_auths: &SeizeAuths,
     max_reads: u64,
 ) -> Result<(), ExecutionError> {
-    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
-    config.set_max_freeze_list_address_reads_for_testing(max_reads);
+    let config = config_with_limit(max_reads);
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
     check_touched_types(
         store,
@@ -106,8 +111,7 @@ fn check_with(
         &touched.iter().copied().collect(),
         &addresses.iter().copied().collect(),
         seize_auths,
-        &config,
-        &metrics.limits_metrics,
+        &mut FreezeListReads::new(&config, &metrics.limits_metrics),
     )
 }
 
@@ -276,7 +280,7 @@ fn no_frozen_addresses_skips_address_reads() {
 }
 
 #[test]
-fn address_reads_are_counted_before_any_is_made() {
+fn reads_are_counted_before_any_is_made() {
     let (x, y, z) = (
         SuiAddress::random_for_testing_only(),
         SuiAddress::random_for_testing_only(),
@@ -288,20 +292,59 @@ fn address_reads_are_counted_before_any_is_made() {
     regulate(&mut objects, &b, false, &[y]);
     regulate(&mut objects, &c, false, &[]);
     let store = InMemoryStorage::new(objects);
-    // Only the two types with frozen addresses are read, for each of the three addresses, and
-    // the limit fails before the frozen `x` is found.
+    // Each of the three types is read once, and the two types with frozen addresses are read for
+    // each of the three addresses. The limit fails before the frozen `x` is found.
     let touched = [&a, &b, &c];
-    assert_read_limit(check_with_limit(&store, &touched, &[x, y, z], 6));
-    assert_denied(check_with_limit(&store, &touched, &[x, y, z], 7), x, &a);
+    assert_read_limit(check_with_limit(&store, &touched, &[x, y, z], 9));
+    assert_denied(check_with_limit(&store, &touched, &[x, y, z], 10), x, &a);
 }
 
 #[test]
-fn address_reads_fail_at_the_limit() {
-    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
-    config.set_max_freeze_list_address_reads_for_testing(6);
+fn type_reads_are_counted_before_any_is_made() {
+    let x = SuiAddress::random_for_testing_only();
+    let (a, b) = (coin("A"), coin("B"));
+    let mut objects = vec![];
+    regulate(&mut objects, &a, true, &[]);
+    let store = InMemoryStorage::new(objects);
+    // The limit fails before the paused `A` is found, even though `B` is unregulated.
+    assert_read_limit(check_with_limit(&store, &[&a, &b], &[x], 2));
+    assert_paused(check_with_limit(&store, &[&a, &b], &[x], 3), &a);
+}
+
+#[test]
+fn reads_fail_when_the_total_reaches_the_limit() {
+    let config = config_with_limit(6);
     let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
-    check_address_reads(&config, &metrics.limits_metrics, 5).unwrap();
-    assert_read_limit(check_address_reads(&config, &metrics.limits_metrics, 6));
+    let mut reads = FreezeListReads::new(&config, &metrics.limits_metrics);
+    reads.add(3).unwrap();
+    reads.add(2).unwrap();
+    assert_read_limit(reads.add(1));
+}
+
+#[test]
+fn earlier_reads_count_toward_the_limit() {
+    let x = SuiAddress::random_for_testing_only();
+    let a = coin("A");
+    let mut objects = vec![];
+    regulate(&mut objects, &a, false, &[x]);
+    let store = InMemoryStorage::new(objects);
+    let check = |max_reads, earlier_reads| {
+        let config = config_with_limit(max_reads);
+        let metrics = ExecutionMetrics::new(&prometheus::Registry::new());
+        let mut reads = FreezeListReads::new(&config, &metrics.limits_metrics);
+        reads.add(earlier_reads).unwrap();
+        check_touched_types(
+            &store,
+            VERSION,
+            &BTreeSet::from([&a]),
+            &BTreeSet::from([x]),
+            &SeizeAuths::new(),
+            &mut reads,
+        )
+    };
+    // One type read and one address read follow the earlier reads.
+    assert_read_limit(check(4, 2));
+    assert_denied(check(5, 2), x, &a);
 }
 
 #[test]
