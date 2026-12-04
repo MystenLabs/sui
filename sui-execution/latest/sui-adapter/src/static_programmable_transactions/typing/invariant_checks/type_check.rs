@@ -65,6 +65,7 @@ fn verify_<Mode: ExecutionMode>(env: &Env<Mode>, txn: &T::Transaction) -> anyhow
         withdrawals,
         pure,
         receiving,
+        receiving_ids: _,
         withdrawal_compatibility_conversions,
         original_command_len: _,
         commands,

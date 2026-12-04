@@ -14,6 +14,7 @@ use move_core_types::language_storage::{StructTag, TypeTag};
 use move_core_types::vm_status::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_types::base_types::{MoveObjectType, ObjectID, ObjectRef, SuiAddress};
@@ -26,14 +27,15 @@ use sui_types::crypto::{AccountKeyPair, get_account_key_pair};
 use sui_types::digests::TransactionDigest;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{
-    SuiError, SuiErrorKind, UserInputError, VMMemoryLimitExceededSubStatusCode,
+    SuiError, SuiErrorKind, SuiResult, UserInputError, VMMemoryLimitExceededSubStatusCode,
 };
 use sui_types::id::UID;
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{
-    Argument, Command, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
+    Argument, CheckedInputObjects, Command, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
     TEST_ONLY_GAS_UNIT_FOR_GENERIC, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, Transaction, TransactionData,
+    TransactionDataAPI,
 };
 use sui_types::{
     MoveTypeTagTrait, SUI_COIN_REGISTRY_OBJECT_ID, SUI_DENY_LIST_OBJECT_ID,
@@ -551,18 +553,16 @@ async fn test_paused_coin_rejected() {
 }
 
 #[tokio::test]
-async fn test_seize_auth_lifts_freeze_from_a_later_epoch() {
+async fn test_seize_auth_does_not_exempt_its_sender() {
     let env = TestEnv::new(true).await;
     env.freeze(env.issuer).await;
     let seize_auth = env.issue_seize_auth(env.issuer).await;
+    env.authority.reconfigure_for_testing().await;
     assert_denied(
         &env,
         env.transfer_tx(env.coins[0], env.user, &[seize_auth]),
         env.issuer,
     );
-    env.authority.reconfigure_for_testing().await;
-    env.execute(env.transfer_tx(env.coins[0], env.user, &[seize_auth]))
-        .await;
 }
 
 impl TestEnv {
@@ -756,6 +756,86 @@ async fn test_seized_coin_exempts_only_authorizing_addresses() {
         seize_coin_tx(&env, coin, false, &[for_coin, for_user]),
     )
     .unwrap();
+}
+
+/// The issuer names `receiving` as a Receiving input, with `seize_auths` as inputs.
+fn receiving_tx(env: &TestEnv, receiving: ObjectID, seize_auths: &[ObjectID]) -> Transaction {
+    let mut ptb = ProgrammableTransactionBuilder::new();
+    for id in seize_auths {
+        ptb.obj(ObjectArg::ImmOrOwnedObject(env.object_ref(id)))
+            .unwrap();
+    }
+    ptb.obj(ObjectArg::Receiving(env.object_ref(&receiving)))
+        .unwrap();
+    let amount = ptb.pure(0u64).unwrap();
+    let split = ptb.command(Command::SplitCoins(Argument::GasCoin, vec![amount]));
+    ptb.transfer_arg(env.issuer, split);
+    env.issuer_tx(ptb)
+}
+
+/// Runs the coin regulation signing check without the input checks that run before it.
+fn coin_regulation_check(env: &TestEnv, tx: &Transaction) -> SuiResult {
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let tx_data = tx.data().transaction_data();
+    let (input_objects, receiving_objects) = env.authority.input_loader.read_objects_for_signing(
+        None,
+        &tx_data.input_objects()?,
+        &tx_data.receiving_objects(),
+        epoch_store.epoch(),
+    )?;
+    env.authority.handle_coin_regulation_checks(
+        tx_data,
+        &CheckedInputObjects::new_for_replay(input_objects),
+        &receiving_objects,
+        &BTreeMap::new(),
+        &epoch_store,
+        &mut 0,
+    )
+}
+
+#[tokio::test]
+async fn test_seize_auth_with_receiving_input_rejected() {
+    let env = TestEnv::new(true).await;
+    env.freeze(env.user).await;
+    let seize_auth = env.issue_seize_auth(env.user).await;
+    env.authority.reconfigure_for_testing().await;
+    assert_eq!(
+        expect_user_input_error(vote_transaction(
+            &env.authority,
+            receiving_tx(&env, env.plain_coin, &[seize_auth]),
+        )),
+        UserInputError::InvalidWithdrawReservation {
+            error: "A transaction with a seize auth may not have Receiving inputs".to_owned(),
+        }
+    );
+    vote_transaction(&env.authority, receiving_tx(&env, env.plain_coin, &[])).unwrap();
+}
+
+#[tokio::test]
+async fn test_seize_auth_does_not_exempt_receiving_addresses() {
+    let env = TestEnv::new(true).await;
+    let (owned_by_user, frozen_id) = (env.coins[0], env.coins[1]);
+    env.execute(env.transfer_tx(owned_by_user, env.user, &[]))
+        .await;
+    env.freeze(env.user).await;
+    env.freeze(frozen_id.into()).await;
+    let for_user = env.issue_seize_auth(env.user).await;
+    let for_id = env.issue_seize_auth(frozen_id.into()).await;
+    env.authority.reconfigure_for_testing().await;
+
+    for (receiving, seize_auth, frozen) in [
+        (owned_by_user, for_user, env.user),
+        (frozen_id, for_id, frozen_id.into()),
+    ] {
+        let tx = receiving_tx(&env, receiving, &[seize_auth]);
+        assert_eq!(
+            expect_user_input_error(coin_regulation_check(&env, &tx)),
+            UserInputError::AddressDeniedForCoin {
+                address: frozen,
+                coin_type: env.coin_type_name(),
+            }
+        );
+    }
 }
 
 #[tokio::test]

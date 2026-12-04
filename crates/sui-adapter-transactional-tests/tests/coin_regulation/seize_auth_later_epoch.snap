@@ -169,24 +169,18 @@ unchanged_shared: 0x000000000000000000000000000000000000000000000000000000000000
 gas summary: computation_cost: 1000000, storage_cost: 8451200,  storage_rebate: 5988201, non_refundable_storage_fee: 599
 
 task 19, lines 133-136:
-// Frozen sender spending its own Coin, own live SeizeAuth.
+// Rejected: frozen sender spending its own Coin, own live SeizeAuth.
 //# programmable --sender B --inputs object(9,0) object(3,0) 1 @A
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
-created: object(19,0)
-mutated: object(0,1), object(3,0), object(9,0)
-unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-gas summary: computation_cost: 1000000, storage_cost: 6102800,  storage_rebate: 4627937, non_refundable_storage_fee: 463
+Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
 task 20, lines 138-141:
-// Frozen sender seizing its own address balance.
+// Rejected: frozen sender seizing its own address balance.
 //# programmable --sender B --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-mutated: object(0,1), object(9,0)
-unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-accumulators_written: (object(5,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(20,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10)
-gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
+Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
 task 21, lines 143-146:
 // Control showing that the address-balance seize itself still works.
@@ -195,13 +189,12 @@ task 21, lines 143-146:
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 mutated: object(0,0), object(8,0)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-accumulators_written: (object(5,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(20,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10)
+accumulators_written: (object(5,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(21,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10)
 gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
 
 task 22, lines 148-151:
-// Frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
+// Rejected: frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
 //# programmable --sender B --inputs withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-Error: Transaction Effects Status: Address B is denied for coin test::regulated_coin::REGULATED_COIN
-Debug of error: AddressDeniedForCoin { address: B, coin_type: "test::regulated_coin::REGULATED_COIN" } at command None
+Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN

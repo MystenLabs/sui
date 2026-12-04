@@ -32,6 +32,8 @@ pub struct Transaction {
     pub pure: Vec<PureInput>,
     /// All receiving inputs
     pub receiving: Vec<ReceivingInput>,
+    /// The ID of every `Receiving` input, whether or not a command uses it.
+    pub receiving_ids: Vec<ObjectID>,
     pub withdrawal_compatibility_conversions: IndexMap<Location, WithdrawalCompatibilityConversion>,
     /// Original number of commands in the transaction. All Spanned indices in the AST should be
     /// < `original_command_len`
