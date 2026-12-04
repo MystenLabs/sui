@@ -19,6 +19,8 @@ pub(crate) struct ParsedTransaction {
     pub(crate) rejected: bool,
     // Bytes length of the serialized transaction
     pub(crate) serialized_len: usize,
+    // The block that carries the transaction has this timestamp.
+    pub(crate) block_timestamp_ms: u64,
 }
 
 pub(crate) trait ConsensusCommitAPI: Display {
@@ -112,6 +114,7 @@ pub(crate) fn parse_block_transactions(
 ) -> Vec<ParsedTransaction> {
     let round = block.round();
     let authority = block.author().value() as AuthorityIndex;
+    let block_timestamp_ms = block.timestamp_ms();
 
     let rejected_transaction_indices = BTreeSet::from_iter(rejected_transactions.iter().cloned());
     block
@@ -130,6 +133,7 @@ pub(crate) fn parse_block_transactions(
                 transaction,
                 rejected,
                 serialized_len: tx.data().len(),
+                block_timestamp_ms,
             }
         })
         .collect()
