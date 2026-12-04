@@ -4223,6 +4223,84 @@ mod tests {
             }
         }
 
+        /// V1 contents carry no address aliases versions, and render one empty
+        /// `AddressAliasesVersion` per signature.
+        #[test]
+        fn v1_contents_render_empty_address_aliases_versions() {
+            let [ed25519, mldsa65, ..] = signatures();
+            let contents = CheckpointContents::new_with_digests_and_signatures(
+                [crate::base_types::ExecutionDigests::random()],
+                vec![vec![ed25519, mldsa65]],
+            );
+            let transaction = render(&contents, "contents.transactions");
+            assert_eq!(transaction.signatures.len(), 2);
+            assert_eq!(
+                transaction.address_aliases_versions,
+                vec![proto::AddressAliasesVersion::default(); 2],
+            );
+        }
+
+        /// The full rendering of a multisig, built field by field from the source signature.
+        #[test]
+        fn multisig_unqualified_mask_renders_every_field() {
+            let [_, _, signature, _, _] = signatures();
+            let GenericSignature::MultiSig(multisig) = &signature else {
+                panic!("expected a multisig");
+            };
+            let schemes = [
+                proto::SignatureScheme::Mldsa65,
+                proto::SignatureScheme::Ed25519,
+            ];
+
+            let mut aggregated = proto::MultisigAggregatedSignature::default();
+            aggregated.signatures = multisig
+                .get_sigs()
+                .iter()
+                .zip_eq(schemes)
+                .map(|(member_signature, scheme)| {
+                    let mut message = proto::MultisigMemberSignature::default();
+                    message.set_scheme(scheme);
+                    message.signature = Some(member_signature.as_ref().to_vec().into());
+                    message
+                })
+                .collect();
+            aggregated.bitmap = Some(multisig.get_bitmap().into());
+            let mut committee = proto::MultisigCommittee::default();
+            committee.members = multisig
+                .get_pk()
+                .pubkeys()
+                .iter()
+                .zip_eq(schemes)
+                .map(|((public_key, weight), scheme)| {
+                    let mut key = proto::MultisigMemberPublicKey::default();
+                    key.set_scheme(scheme);
+                    key.public_key = Some(public_key.as_ref().to_vec().into());
+                    let mut member = proto::MultisigMember::default();
+                    member.public_key = Some(key);
+                    member.weight = Some((*weight).into());
+                    member
+                })
+                .collect();
+            committee.threshold = Some(2);
+            aggregated.committee = Some(committee);
+
+            let mut bcs = proto::Bcs::from(signature.as_ref().to_vec());
+            bcs.name = Some("UserSignatureBytes".to_owned());
+            let mut expected = proto::UserSignature::default();
+            expected.bcs = Some(bcs);
+            expected.set_scheme(proto::SignatureScheme::Multisig);
+            expected.signature = Some(Arm::Multisig(aggregated));
+
+            assert_eq!(
+                proto::UserSignature::merge_from(&signature, &FieldMaskTree::new_wildcard()),
+                expected,
+            );
+            assert_eq!(
+                render_signature(&signature, "bcs,scheme,multisig"),
+                expected
+            );
+        }
+
         #[test]
         fn simple_scheme_mask_renders_only_the_scheme() {
             let transaction = render(
