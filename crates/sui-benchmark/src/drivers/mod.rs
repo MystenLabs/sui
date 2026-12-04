@@ -328,11 +328,11 @@ impl BenchmarkStats {
         )));
         row.add_cell(Cell::new(
             (100 * self.num_error_txes) as f32
-                / (self.num_error_txes + self.num_success_txes) as f32,
+                / (self.num_error_txes + self.num_success_txes).max(1) as f32,
         ));
         row.add_cell(Cell::new(
             (100 * self.num_expected_error_txes) as f32
-                / (self.num_expected_error_txes + self.num_success_txes) as f32,
+                / (self.num_expected_error_txes + self.num_success_txes).max(1) as f32,
         ));
         row.add_cell(Cell::new(self.latency_ms.histogram.min()));
         row.add_cell(Cell::new(self.latency_ms.histogram.value_at_quantile(0.5)));
@@ -343,7 +343,7 @@ impl BenchmarkStats {
             ",",
         )));
         row.add_cell(Cell::new(format_num_with_separators(
-            self.total_gas_used * 60 * 60 / self.duration.as_secs(),
+            self.total_gas_used * 60 * 60 / self.duration.as_secs().max(1),
             3,
             ",",
         )));
@@ -413,8 +413,8 @@ impl BenchmarkCmp<'_> {
         ]
     }
     pub fn cmp_tps(&self) -> Comparison {
-        let old_tps = self.old.num_success_txes / self.old.duration.as_secs();
-        let new_tps = self.new.num_success_txes / self.new.duration.as_secs();
+        let old_tps = self.old.num_success_txes / self.old.duration.as_secs().max(1);
+        let new_tps = self.new.num_success_txes / self.new.duration.as_secs().max(1);
         let diff = new_tps as i64 - old_tps as i64;
         let diff_ratio = diff as f64 / old_tps as f64;
         let speedup = 1.0 + diff_ratio;
@@ -428,18 +428,19 @@ impl BenchmarkCmp<'_> {
         }
     }
     pub fn cmp_error_rate(&self) -> Comparison {
-        let old_error_rate =
-            self.old.num_error_txes / (self.old.num_error_txes + self.old.num_success_txes);
-        let new_error_rate =
-            self.new.num_error_txes / (self.new.num_error_txes + self.new.num_success_txes);
-        let diff = new_error_rate as i64 - old_error_rate as i64;
-        let diff_ratio = diff as f64 / old_error_rate as f64;
+        // A batched-only run in which nothing executed has no transactions at all.
+        let error_percent = |s: &BenchmarkStats| {
+            100.0 * s.num_error_txes as f64 / (s.num_error_txes + s.num_success_txes).max(1) as f64
+        };
+        let old = error_percent(self.old);
+        let new = error_percent(self.new);
+        let diff_ratio = if new == old { 0.0 } else { (new - old) / old };
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "error_rate".to_string(),
-            old_value: format!("{:.2}", old_error_rate),
-            new_value: format!("{:.2}", new_error_rate),
-            diff,
+            old_value: format!("{old:.2}%"),
+            new_value: format!("{new:.2}%"),
+            diff: (new - old).round() as i64,
             diff_ratio,
             speedup,
         }
