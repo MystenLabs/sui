@@ -2902,6 +2902,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap 4.5.28",
+ "codespan-reporting",
  "colored",
  "dunce",
  "move-binary-format",

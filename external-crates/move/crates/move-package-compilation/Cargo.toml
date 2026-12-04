@@ -9,6 +9,7 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+codespan-reporting.workspace = true
 colored.workspace = true
 dunce.workspace = true
 move-binary-format.workspace = true
