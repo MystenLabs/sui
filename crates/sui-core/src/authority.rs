@@ -1209,12 +1209,14 @@ impl AuthorityState {
             self.coin_reservation_resolver.as_ref(),
         )?;
 
+        let mut freeze_list_type_reads = 0;
         self.handle_coin_deny_list_checks(
             tx_data,
             &checked_input_objects,
             &receiving_objects,
             &declared_withdrawals,
             epoch_store,
+            &mut freeze_list_type_reads,
         )?;
 
         self.handle_coin_regulation_checks(
@@ -1223,6 +1225,7 @@ impl AuthorityState {
             &receiving_objects,
             &declared_withdrawals,
             epoch_store,
+            &mut freeze_list_type_reads,
         )?;
 
         Ok(checked_input_objects)
@@ -1235,8 +1238,10 @@ impl AuthorityState {
         receiving_objects: &ReceivingObjects,
         declared_withdrawals: &BTreeMap<AccumulatorObjId, (u64, TypeTag, SuiAddress)>,
         epoch_store: &Arc<AuthorityPerEpochStore>,
+        freeze_list_type_reads: &mut u64,
     ) -> SuiResult<()> {
         use sui_types::balance::Balance;
+        use sui_types::gas_coin::GAS;
 
         let funds_withdrawals = declared_withdrawals
             .values()
@@ -1273,9 +1278,17 @@ impl AuthorityState {
                             Balance::maybe_get_balance_type_param(type_tag)
                         }),
                 )
+                .filter(|coin_type| !GAS::is_gas_type(coin_type))
                 .map(|coin_type| (coin_type_name(&coin_type), coin_type))
                 .collect();
             let check_migrated = epoch_store.protocol_config().enable_coin_regulation();
+            if check_migrated {
+                Self::add_freeze_list_type_reads(
+                    epoch_store,
+                    freeze_list_type_reads,
+                    coin_types.len(),
+                )?;
+            }
             let is_migrated: &dyn Fn(&str) -> SuiResult<bool> = if check_migrated {
                 &|name: &str| match coin_types.get(name) {
                     Some(coin_type) => has_latest_coin_type_state(object_store.as_ref(), coin_type),
@@ -1306,6 +1319,7 @@ impl AuthorityState {
         receiving_objects: &ReceivingObjects,
         declared_withdrawals: &BTreeMap<AccumulatorObjId, (u64, TypeTag, SuiAddress)>,
         epoch_store: &AuthorityPerEpochStore,
+        freeze_list_type_reads: &mut u64,
     ) -> SuiResult<()> {
         use sui_types::balance::Balance;
         use sui_types::gas_coin::GAS;
@@ -1349,6 +1363,7 @@ impl AuthorityState {
             return Ok(());
         }
 
+        Self::add_freeze_list_type_reads(epoch_store, freeze_list_type_reads, coin_types.len())?;
         let object_store = self.get_object_store();
         let mut with_frozen_addresses = vec![];
         for coin_type in coin_types {
@@ -1365,17 +1380,16 @@ impl AuthorityState {
                 with_frozen_addresses.push(coin_type);
             }
         }
-        let reads = with_frozen_addresses.len() as u64 * addresses.len() as u64;
-        let max_reads = epoch_store
-            .protocol_config()
-            .max_freeze_list_address_reads();
-        if !with_frozen_addresses.is_empty() && reads >= max_reads {
-            return Err(UserInputError::SizeLimitExceeded {
-                limit: "maximum FreezeList address reads in a transaction".to_string(),
-                value: max_reads.to_string(),
-            }
-            .into());
+        if with_frozen_addresses.is_empty() {
+            return Ok(());
         }
+        Self::check_freeze_list_reads(
+            with_frozen_addresses.len().saturating_mul(addresses.len()) as u64,
+            epoch_store
+                .protocol_config()
+                .max_freeze_list_address_reads(),
+            "address",
+        )?;
         for coin_type in with_frozen_addresses {
             for address in &addresses {
                 if seize_auths.get(address).is_some_and(|t| *t == coin_type) {
@@ -1389,6 +1403,32 @@ impl AuthorityState {
                     .into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Adds per-type `reads` to `total` before they are made, and rejects the transaction if `total`
+    /// reaches `max_freeze_list_type_reads`, as execution does.
+    fn add_freeze_list_type_reads(
+        epoch_store: &AuthorityPerEpochStore,
+        total: &mut u64,
+        reads: usize,
+    ) -> SuiResult<()> {
+        *total = total.saturating_add(reads as u64);
+        Self::check_freeze_list_reads(
+            *total,
+            epoch_store.protocol_config().max_freeze_list_type_reads(),
+            "coin type",
+        )
+    }
+
+    fn check_freeze_list_reads(reads: u64, max_reads: u64, kind: &str) -> SuiResult<()> {
+        if reads >= max_reads {
+            return Err(UserInputError::SizeLimitExceeded {
+                limit: format!("maximum FreezeList {kind} reads in a transaction"),
+                value: max_reads.to_string(),
+            }
+            .into());
         }
         Ok(())
     }
