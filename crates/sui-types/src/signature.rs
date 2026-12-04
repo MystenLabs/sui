@@ -198,6 +198,33 @@ pub enum GenericSignature {
     PasskeyAuthenticator,
 }
 
+impl CompressedSignature {
+    fn collect_schemes(&self, schemes: &mut Vec<SignatureScheme>) -> SuiResult {
+        match self {
+            CompressedSignature::Ed25519(_) => schemes.push(SignatureScheme::ED25519),
+            CompressedSignature::Secp256k1(_) => schemes.push(SignatureScheme::Secp256k1),
+            CompressedSignature::Secp256r1(_) => schemes.push(SignatureScheme::Secp256r1),
+            CompressedSignature::MLDSA65(_) => schemes.push(SignatureScheme::MLDSA65),
+            CompressedSignature::Passkey(_) => schemes.extend([
+                SignatureScheme::PasskeyAuthenticator,
+                SignatureScheme::Secp256r1,
+            ]),
+            CompressedSignature::ZkLogin(z) => {
+                let authenticator = ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
+                    SuiErrorKind::InvalidSignature {
+                        error: "Invalid zklogin authenticator bytes".to_string(),
+                    }
+                })?;
+                schemes.extend([
+                    SignatureScheme::ZkLoginAuthenticator,
+                    authenticator.user_signature.scheme(),
+                ]);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl GenericSignature {
     pub fn is_zklogin(&self) -> bool {
         matches!(self, GenericSignature::ZkLoginAuthenticator(_))
@@ -208,6 +235,36 @@ impl GenericSignature {
 
     pub fn is_mldsa65(&self) -> bool {
         matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::MLDSA65)
+    }
+
+    /// Every signature scheme this signature relies on. This includes the scheme of each
+    /// participating multisig member, of the zkLogin ephemeral key, and of the passkey.
+    pub fn schemes(&self) -> SuiResult<Vec<SignatureScheme>> {
+        let mut schemes = vec![];
+        match self {
+            GenericSignature::Signature(s) => schemes.push(s.scheme()),
+            GenericSignature::MultiSig(m) => {
+                schemes.push(SignatureScheme::MultiSig);
+                for sig in m.get_sigs() {
+                    sig.collect_schemes(&mut schemes)?;
+                }
+            }
+            GenericSignature::MultiSigLegacy(m) => {
+                schemes.push(SignatureScheme::MultiSig);
+                for sig in m.get_sigs() {
+                    sig.collect_schemes(&mut schemes)?;
+                }
+            }
+            GenericSignature::ZkLoginAuthenticator(z) => schemes.extend([
+                SignatureScheme::ZkLoginAuthenticator,
+                z.user_signature.scheme(),
+            ]),
+            GenericSignature::PasskeyAuthenticator(_) => schemes.extend([
+                SignatureScheme::PasskeyAuthenticator,
+                SignatureScheme::Secp256r1,
+            ]),
+        }
+        Ok(schemes)
     }
 
     pub fn is_upgraded_multisig(&self) -> bool {

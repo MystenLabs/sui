@@ -157,6 +157,18 @@ fn check_disabled_features(
         Ok(())
     })?;
 
+    let denied_schemes = filter_config.denied_signature_schemes();
+    if !denied_schemes.is_empty() {
+        for signature in tx_signatures {
+            for scheme in signature.schemes()? {
+                deny_if_true!(
+                    denied_schemes.contains(&scheme.into()),
+                    format!("Signature scheme {scheme} is temporarily disabled")
+                );
+            }
+        }
+    }
+
     if !filter_config.package_publish_disabled() && !filter_config.package_upgrade_disabled() {
         return Ok(());
     }
