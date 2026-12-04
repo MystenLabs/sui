@@ -23,6 +23,10 @@ expensive-safety-check-config:
   enable-state-consistency-check: false
   force-disable-state-consistency-check: false
   enable-move-vm-paranoid-checks: false
+# The cluster has no internet, and each failed JWK fetch loads the macOS
+# keychain's certificates, which is slow under DERP.
+zklogin-oauth-providers:
+  Unknown: []
 # Every node reconnects from one source address per host; anemo's default
 # per-address connection rate limit would drop peers.
 p2p-config:
