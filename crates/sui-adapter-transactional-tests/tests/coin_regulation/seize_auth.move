@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A SeizeAuth input lifts the freeze of the address it names, as receiver or as sender.
+// A SeizeAuth input lifts the freeze of the address it names as a receiver. At signing it does not
+// lift its sender's freeze.
 
 //# init --accounts A B --addresses test=0x0
 
@@ -104,6 +105,7 @@ public fun send_wrapped_funds(
 // Frozen sender, decided by execution.
 //# run test::regulated_coin::split_wrapped --args object(4,0) 1 @A --sender B
 
+// Rejected: frozen sender holding its own SeizeAuth.
 //# programmable --sender B --inputs object(10,0) object(3,0) 1 @A
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))

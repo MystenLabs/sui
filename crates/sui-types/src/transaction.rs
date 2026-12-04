@@ -3537,6 +3537,13 @@ impl TransactionDataAPI for TransactionDataV1 {
                 )));
             }
         }
+        // Receiving inputs are not locked, so a receive could take a coin version that a seize
+        // takes as an owned input.
+        if !frozen_addresses.is_empty() && !self.kind.receiving_objects().is_empty() {
+            return Err(invalid(
+                "A transaction with a seize auth may not have Receiving inputs".to_owned(),
+            ));
+        }
         let seize_withdrawals: Vec<_> = self
             .get_funds_withdrawals()
             .filter_map(|w| match w.withdraw_from {

@@ -800,10 +800,9 @@ async fn test_seize_coin() {
     assert_effects_match_on_all_nodes(&env.env, &[&split_fx, &transfer_fx]);
 }
 
-/// The frozen owner cannot use its coin without a `SeizeAuth`, and can with one of its own. Two
-/// `SeizeAuth` holders use the same version of the owner's coin in one soft bundle: whichever is
-/// sequenced first executes, and every validator rejects the other with an owned-object lock
-/// conflict.
+/// The frozen owner cannot use its coin, even with a `SeizeAuth` of its own. Two `SeizeAuth`
+/// holders use the same version of the owner's coin in one soft bundle: whichever is sequenced
+/// first executes, and every validator rejects the other with an owned-object lock conflict.
 #[sim_test]
 async fn test_seize_auth_holders_contend_for_coin() {
     let mut env = RegulatedCoinEnv::new().await;
@@ -820,26 +819,22 @@ async fn test_seize_auth_holders_contend_for_coin() {
     let owner_auth = env.issue_seize_auth(frozen, frozen).await;
     env.env.cluster.trigger_reconfiguration().await;
 
-    let frozen_gas = env.env.get_gas_for_sender(frozen)[0];
-    let tx = env
-        .split_coin_tx(frozen, env.coins[0], 100, None, frozen_gas)
-        .await;
-    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
-    assert_eq!(
-        user_input_error(err),
-        UserInputError::AddressDeniedForCoin {
-            address: frozen,
-            coin_type: env.coin_type_name(),
-        }
-    );
-    let frozen_gas = env.env.get_gas_for_sender(frozen)[0];
-    let tx = env
-        .split_coin_tx(frozen, env.coins[0], 100, Some(owner_auth), frozen_gas)
-        .await;
-    env.execute_ok(tx).await;
+    for seize_auth in [None, Some(owner_auth)] {
+        let frozen_gas = env.env.get_gas_for_sender(frozen)[0];
+        let tx = env
+            .split_coin_tx(frozen, env.coins[0], 100, seize_auth, frozen_gas)
+            .await;
+        let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+        assert_eq!(
+            user_input_error(err),
+            UserInputError::AddressDeniedForCoin {
+                address: frozen,
+                coin_type: env.coin_type_name(),
+            }
+        );
+    }
 
-    // The owner's split left 900 in the first coin.
-    for (coin, issuer_first, value) in [(env.coins[0], true, 800), (env.coins[1], false, 900)] {
+    for (coin, issuer_first) in [(env.coins[0], true), (env.coins[1], false)] {
         let coin_ref = env.object_ref(coin).await;
         let issuer_gas = env.env.get_gas_for_sender(issuer)[0];
         let other_gas = env.env.get_gas_for_sender(other)[0];
@@ -899,9 +894,61 @@ async fn test_seize_auth_holders_contend_for_coin() {
                 assert!(cache.get_executed_effects(&loser).is_none(), "{loser}");
             });
         }
-        assert_coin(&env, coin, frozen, value).await;
+        assert_coin(&env, coin, frozen, COIN_VALUE - 100).await;
         env.env.update_all_gas().await;
     }
+}
+
+/// A `SeizeAuth` holder seizes a coin owned by a frozen object's address. Receiving inputs are not
+/// locked, so a receive of the same coin version through the object in the same commit would
+/// consume the coin twice. Signing rejects the receive with or without a `SeizeAuth` for the
+/// object, and only the seize consumes the coin.
+#[sim_test]
+async fn test_seized_coin_cannot_be_received() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let vault_id = env.new_vault().await;
+    let vault = SuiAddress::from(vault_id);
+    let coin = env.coins[0];
+    env.transfer_coin(issuer, coin, vault).await;
+    env.regulate("freeze_address", Some(vault)).await;
+    let seize_auth = env.issue_seize_auth(vault, issuer).await;
+    let receive_auth = env.issue_seize_auth(vault, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let coin_ref = env.object_ref(coin).await;
+    let gas = env.env.get_gas_for_sender(issuer);
+    let tx = env
+        .receive_coin_tx(vault_id, coin_ref, Some(receive_auth), gas[1])
+        .await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::InvalidWithdrawReservation {
+            error: "A transaction with a seize auth may not have Receiving inputs".to_owned(),
+        }
+    );
+    let tx = env.receive_coin_tx(vault_id, coin_ref, None, gas[1]).await;
+    let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+    assert_eq!(
+        user_input_error(err),
+        UserInputError::AddressDeniedForCoin {
+            address: vault,
+            coin_type: env.coin_type_name(),
+        }
+    );
+
+    let tx = env
+        .split_coin_tx(issuer, coin, 100, Some(seize_auth), gas[0])
+        .await;
+    let (seize, seize_fx) = env.execute_ok(tx).await;
+    env.env
+        .cluster
+        .wait_for_tx_settlement_all_nodes(&[seize])
+        .await;
+    assert_effects_match_on_all_nodes(&env.env, &[&seize_fx]);
+    assert_coin(&env, coin, vault, COIN_VALUE - 100).await;
 }
 
 /// The issuer seizes part of a frozen object account's balance in an epoch after the freeze,
@@ -1280,108 +1327,41 @@ async fn seize_unfreeze_then_object_withdrawal(
     effects
 }
 
-/// A runtime withdrawal under a seize's reservation and a second seize of a vault land in one
-/// commit and together exceed its balance. The scheduler admits the first reservation and fails
-/// the second, and every node settles the remainder.
+/// A seize that also withdraws from the frozen vault at runtime uses the vault as an input. A
+/// `SeizeAuth` lifts a freeze only on what the transaction seizes, so signing rejects it, whether
+/// the vault is owned or shared.
 #[sim_test]
-async fn test_reserved_withdrawal_then_seize_exceed_object_balance() {
-    reserved_withdrawal_and_seize_exceed_balance(true).await;
-}
-
-/// As `test_reserved_withdrawal_then_seize_exceed_object_balance`, with the seize first.
-#[sim_test]
-async fn test_seize_then_reserved_withdrawal_exceed_object_balance() {
-    reserved_withdrawal_and_seize_exceed_balance(false).await;
-}
-
-async fn reserved_withdrawal_and_seize_exceed_balance(withdrawal_first: bool) {
+async fn test_seize_with_frozen_vault_input_rejected() {
     let mut env = RegulatedCoinEnv::new().await;
     env.migrate(vec![]).await;
     let issuer = env.issuer;
-    let vault_id = env.new_vault().await;
-    let vault = SuiAddress::from(vault_id);
-    let amount = COIN_VALUE * 3 / 5;
-    env.send_funds(env.coins[0], vault).await;
-    env.regulate("freeze_address", Some(vault)).await;
-    let withdraw_auth = env.issue_seize_auth(vault, issuer).await;
-    let seize_auth = env.issue_seize_auth(vault, issuer).await;
+    let vaults = [env.new_vault().await, env.new_shared_vault().await];
+    let mut seize_auths = vec![];
+    for (vault_id, coin) in vaults
+        .into_iter()
+        .zip_debug_eq([env.coins[0], env.coins[1]])
+    {
+        let vault = SuiAddress::from(vault_id);
+        env.send_funds(coin, vault).await;
+        env.regulate("freeze_address", Some(vault)).await;
+        seize_auths.push(env.issue_seize_auth(vault, issuer).await);
+    }
     env.env.cluster.trigger_reconfiguration().await;
 
-    let gas = env.env.get_gas_for_sender(issuer);
-    let withdraw = env
-        .reserve_and_withdraw_tx(vault_id, amount, Some(amount), withdraw_auth, gas[0])
-        .await;
-    let seize = env
-        .seize_balance_tx_with_gas(vault, amount, env.coin_type.clone(), seize_auth, gas[1])
-        .await;
-    let txs = if withdrawal_first {
-        [withdraw, seize]
-    } else {
-        [seize, withdraw]
-    };
-    let [first_fx, second_fx] = execute_in_one_commit(&env, txs).await;
-    assert!(first_fx.status().is_ok(), "{:?}", first_fx.status());
-    assert_balance_writes(
-        &first_fx,
-        &env.coin_type,
-        &[
-            (vault, AccumulatorOperation::Split, amount),
-            (issuer, AccumulatorOperation::Merge, amount),
-        ],
-    );
-    assert_eq!(
-        execution_error(&second_fx),
-        ExecutionErrorKind::InsufficientFundsForWithdraw
-    );
-    assert_balance_writes(&second_fx, &env.coin_type, &[]);
-    assert_balances_on_all_nodes(
-        &env.env,
-        &env.coin_type,
-        &[(vault, COIN_VALUE - amount), (issuer, amount)],
-    );
-}
-
-/// Runtime withdrawals under two seizes' reservations of a shared vault land in one commit and
-/// together take its whole balance. Both execute and every node settles the vault to zero.
-#[sim_test]
-async fn test_reserved_withdrawals_take_shared_vault_balance() {
-    let mut env = RegulatedCoinEnv::new().await;
-    env.migrate(vec![]).await;
-    let issuer = env.issuer;
-    let vault_id = env.new_shared_vault().await;
-    let vault = SuiAddress::from(vault_id);
-    let first = COIN_VALUE * 3 / 5;
-    let second = COIN_VALUE - first;
-    env.send_funds(env.coins[0], vault).await;
-    env.regulate("freeze_address", Some(vault)).await;
-    let first_auth = env.issue_seize_auth(vault, issuer).await;
-    let second_auth = env.issue_seize_auth(vault, issuer).await;
-    env.env.cluster.trigger_reconfiguration().await;
-
-    let gas = env.env.get_gas_for_sender(issuer);
-    let txs = [
-        env.reserve_and_withdraw_tx(vault_id, first, Some(first), first_auth, gas[0])
-            .await,
-        env.reserve_and_withdraw_tx(vault_id, second, Some(second), second_auth, gas[1])
-            .await,
-    ];
-    let effects = execute_in_one_commit(&env, txs).await;
-    for (effects, amount) in effects.iter().zip_debug_eq([first, second]) {
-        assert!(effects.status().is_ok(), "{:?}", effects.status());
-        assert_balance_writes(
-            effects,
-            &env.coin_type,
-            &[
-                (vault, AccumulatorOperation::Split, amount),
-                (issuer, AccumulatorOperation::Merge, amount),
-            ],
+    for (vault_id, seize_auth) in vaults.into_iter().zip_debug_eq(seize_auths) {
+        let gas = env.env.get_gas_for_sender(issuer)[0];
+        let tx = env
+            .reserve_and_withdraw_tx(vault_id, 10, Some(10), seize_auth, gas)
+            .await;
+        let err = env.env.exec_tx_directly(tx).await.unwrap_err();
+        assert_eq!(
+            user_input_error(err),
+            UserInputError::AddressDeniedForCoin {
+                address: vault_id.into(),
+                coin_type: env.coin_type_name(),
+            }
         );
     }
-    assert_balances_on_all_nodes(
-        &env.env,
-        &env.coin_type,
-        &[(vault, 0), (issuer, COIN_VALUE)],
-    );
 }
 
 /// A seize that no command redeems holds its whole reservation for the commit. A second seize in
@@ -2269,6 +2249,40 @@ impl RegulatedCoinEnv {
         ptb.obj(seize_auth).unwrap();
         let coin = ptb.obj(coin).unwrap();
         ptb.transfer_arg(recipient, coin);
+        builder.build()
+    }
+
+    /// Builds the issuer's receipt of `coin` through `vault`, with `seize_auth`, if any, as an
+    /// input.
+    async fn receive_coin_tx(
+        &self,
+        vault: ObjectID,
+        coin: ObjectRef,
+        seize_auth: Option<ObjectID>,
+        gas: ObjectRef,
+    ) -> TransactionData {
+        let vault = self.object_arg(vault).await;
+        let seize_auth = match seize_auth {
+            Some(id) => Some(self.object_ref(id).await),
+            None => None,
+        };
+        let mut builder = self.env.tx_builder_with_gas(self.issuer, gas);
+        let ptb = builder.ptb_builder_mut();
+        if let Some(seize_auth) = seize_auth {
+            ptb.obj(ObjectArg::ImmOrOwnedObject(seize_auth)).unwrap();
+        }
+        let args = vec![
+            ptb.obj(vault).unwrap(),
+            ptb.obj(ObjectArg::Receiving(coin)).unwrap(),
+            ptb.pure(self.issuer).unwrap(),
+        ];
+        ptb.programmable_move_call(
+            self.package,
+            ident_str!("regulated_coin").to_owned(),
+            ident_str!("receive_coin").to_owned(),
+            vec![],
+            args,
+        );
         builder.build()
     }
 

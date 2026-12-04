@@ -191,7 +191,7 @@ pub use crate::checkpoints::checkpoint_executor::utils::{
 
 use sui_types::coin_regulation::{
     coin_type_name, get_latest_coin_type_state, has_latest_coin_type_state,
-    is_latest_address_frozen, parse_seize_auth, sender_seize_auths,
+    is_latest_address_frozen, parse_seize_auth, seized_coin_address, sender_seize_auths,
 };
 #[cfg(msim)]
 use sui_types::committee::CommitteeTrait;
@@ -1330,15 +1330,51 @@ impl AuthorityState {
             return Ok(());
         }
 
-        let mut coin_types = BTreeSet::new();
-        let mut addresses = BTreeSet::from([tx_data.sender(), tx_data.gas_owner()]);
+        let sender = tx_data.sender();
+        let seize_auths = sender_seize_auths(
+            sender,
+            epoch_store.epoch(),
+            checked_input_objects.inner().iter_objects(),
+        );
+        // Maps each address to whether the transaction only seizes from it, as a seized coin's ID
+        // or owner, or a FrozenAddress withdrawal's source.
+        let mut addresses = BTreeMap::<SuiAddress, /* only_seized */ bool>::new();
+        let mut add = |address: SuiAddress, seized: bool| {
+            *addresses.entry(address).or_insert(true) &= seized;
+        };
+        add(sender, false);
+        add(tx_data.gas_owner(), false);
         for object in checked_input_objects.inner().iter_objects() {
             if object.is_package() {
                 continue;
             }
-            addresses.insert(object.id().into());
-            addresses.extend(object.owner().owner_addresses());
+            let seized = seized_coin_address(&seize_auths, sender, object).is_some();
+            let id_and_owners =
+                std::iter::once(object.id().into()).chain(object.owner().owner_addresses());
+            for address in id_and_owners {
+                add(address, seized);
+            }
         }
+        for receiving in receiving_objects.iter() {
+            add(receiving.object_ref.0.into(), false);
+            if let Some(object) = receiving.object.as_object() {
+                debug_assert!(object.is_address_owned());
+                for owner in object.owner().owner_addresses() {
+                    add(owner, false);
+                }
+            }
+        }
+        let seized_from: BTreeSet<SuiAddress> = tx_data
+            .kind()
+            .get_funds_withdrawals()
+            .filter_map(|withdrawal| match &withdrawal.withdraw_from {
+                sui_types::transaction::WithdrawFrom::FrozenAddress { seized_from, .. } => {
+                    Some(*seized_from)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut coin_types = BTreeSet::new();
         // As with the deny list, only top-level coins and withdrawals name coin types.
         coin_types.extend(
             checked_input_objects
@@ -1348,17 +1384,12 @@ impl AuthorityState {
                 .filter_map(|object| object.coin_type_maybe()),
         );
         for (_, balance_type, funder) in declared_withdrawals.values() {
-            addresses.insert(*funder);
+            add(*funder, seized_from.contains(funder));
             coin_types.extend(Balance::maybe_get_balance_type_param(balance_type));
         }
-        let seize_auths = sender_seize_auths(
-            tx_data.sender(),
-            epoch_store.epoch(),
-            checked_input_objects.inner().iter_objects(),
-        );
         coin_types.retain(|coin_type| !GAS::is_gas_type(coin_type));
         // Freezing a system object blocks nothing.
-        addresses.retain(|a| !ObjectID::from(*a).is_system_object());
+        addresses.retain(|a, _| !ObjectID::from(*a).is_system_object());
         if coin_types.is_empty() {
             return Ok(());
         }
@@ -1391,8 +1422,9 @@ impl AuthorityState {
             "address",
         )?;
         for coin_type in with_frozen_addresses {
-            for address in &addresses {
-                if seize_auths.get(address).is_some_and(|t| *t == coin_type) {
+            for (address, only_seized) in &addresses {
+                // A SeizeAuth lifts a freeze only on an address the transaction only seizes from.
+                if *only_seized && seize_auths.get(address).is_some_and(|t| *t == coin_type) {
                     continue;
                 }
                 if is_latest_address_frozen(object_store.as_ref(), &coin_type, *address)? {

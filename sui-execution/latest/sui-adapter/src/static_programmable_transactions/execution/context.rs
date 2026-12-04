@@ -285,6 +285,8 @@ where
     seize_auths: SeizeAuths,
     address_balance_seizes: AddressBalanceSeizes,
     seized_coins: SeizedCoins,
+    /// The ID of every `Receiving` input, whether or not it is received.
+    receiving_ids: Vec<ObjectID>,
 }
 
 impl Locations {
@@ -349,6 +351,7 @@ where
         input_withdrawal_metadata: Vec<T::WithdrawalInput>,
         pure_input_metadata: Vec<T::PureInput>,
         receiving_input_metadata: Vec<T::ReceivingInput>,
+        receiving_ids: Vec<ObjectID>,
     ) -> Result<Self, Mode::Error>
     where
         'pc: 'state,
@@ -483,6 +486,7 @@ where
             seize_auths,
             address_balance_seizes,
             seized_coins,
+            receiving_ids,
         })
     }
 
@@ -598,6 +602,7 @@ where
             metrics,
             seize_auths,
             address_balance_seizes,
+            receiving_ids,
             ..
         } = self;
         let ref_context: &RefCell<TxContext> = &tx_context;
@@ -755,6 +760,7 @@ where
                 .into_iter()
                 .chain(tx_context.sponsor())
                 .chain(withdrawal_addresses)
+                .chain(receiving_ids.into_iter().map(SuiAddress::from))
                 .collect(),
             inputs: input_owners,
             loaded_runtime_objects: loaded_runtime_object_ids,

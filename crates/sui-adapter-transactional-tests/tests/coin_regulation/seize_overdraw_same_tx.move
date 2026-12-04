@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A seize and a runtime withdrawal from the same object cannot overdraw it in one transaction.
+// Signing rejects the pair, since a SeizeAuth does not lift the freeze of the frozen object as an
+// input.
 
 //# init --accounts A --addresses test=0x0 vault=0x0
 

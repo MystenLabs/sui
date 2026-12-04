@@ -87,6 +87,7 @@ where
         withdrawals,
         pure,
         receiving,
+        receiving_ids,
         withdrawal_compatibility_conversions: _,
         original_command_len: _,
         commands,
@@ -107,6 +108,7 @@ where
         withdrawals,
         pure,
         receiving,
+        receiving_ids,
     )?;
 
     trace_utils::trace_ptb_summary(&mut context, trace_builder_opt, &commands)?;

@@ -16,6 +16,7 @@ use crate::id::UID;
 use crate::object::{Object, Owner};
 use crate::storage::{ObjectStore, RuntimeObjectResolver};
 use crate::{MoveTypeTagTrait, SUI_FRAMEWORK_ADDRESS, SUI_FREEZE_LIST_OBJECT_ID};
+use move_core_types::account_address::AccountAddress;
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
@@ -26,6 +27,11 @@ use std::collections::BTreeMap;
 
 pub const COIN_REGULATION_MODULE_NAME: &IdentStr = ident_str!("coin_regulation");
 pub const SEIZE_AUTH_STRUCT_NAME: &IdentStr = ident_str!("SeizeAuth");
+pub const RESOLVED_SEIZE_AUTH_STRUCT: (&AccountAddress, &IdentStr, &IdentStr) = (
+    &SUI_FRAMEWORK_ADDRESS,
+    COIN_REGULATION_MODULE_NAME,
+    SEIZE_AUTH_STRUCT_NAME,
+);
 const COIN_TYPE_KEY_STRUCT_NAME: &IdentStr = ident_str!("CoinTypeKey");
 const FROZEN_ADDRESS_KEY_STRUCT_NAME: &IdentStr = ident_str!("FrozenAddressKey");
 

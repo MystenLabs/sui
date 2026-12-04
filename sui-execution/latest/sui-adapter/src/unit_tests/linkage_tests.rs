@@ -354,6 +354,7 @@ fn native_package_linkage_invariant_is_mode_dependent() {
             withdrawals: vec![],
             pure: vec![],
             receiving: vec![],
+            receiving_ids: vec![],
             withdrawal_compatibility_conversions: Default::default(),
             original_command_len: 0,
             commands: vec![],
