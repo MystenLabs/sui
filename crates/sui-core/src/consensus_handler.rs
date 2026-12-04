@@ -81,6 +81,7 @@ use crate::{
     },
     consensus_throughput_calculator::ConsensusThroughputCalculator,
     consensus_types::consensus_output_api::{ConsensusCommitAPI, ParsedTransaction},
+    encrypted_transactions::{self, PrologueKeys, ResolutionSources},
     epoch::{
         randomness::{AdvanceDkgError, DkgStatus, RandomnessManager},
         reconfiguration::ReconfigState,
@@ -184,10 +185,10 @@ impl ConsensusHandlerInitializer {
             self.state.get_transaction_cache_reader().clone(),
             self.state.metrics.clone(),
         );
-        ConsensusHandler::new(
+        let mut handler = ConsensusHandler::new(
             self.epoch_store.clone(),
             self.checkpoint_service.clone(),
-            settlement_scheduler,
+            settlement_scheduler.clone(),
             self.state.get_object_cache_reader().clone(),
             consensus_committee,
             self.state.metrics.clone(),
@@ -197,7 +198,16 @@ impl ConsensusHandlerInitializer {
             self.congestion_logger.clone(),
             self.consensus_gasless_counter.clone(),
             self.state.transaction_deny_config_manager().clone(),
-        )
+        );
+        handler.resolution_sources = Some(ResolutionSources {
+            checkpoint_store: self.state.checkpoint_store.clone(),
+            transaction_cache: self.state.get_transaction_cache_reader().clone(),
+            // Commit output is persisted only after its checkpoints are executed, so everything
+            // up to the restored height has settled.
+            settled_height: settlement_scheduler
+                .watch_settled_height(handler.last_consensus_stats.height),
+        });
+        handler
     }
 }
 
@@ -385,12 +395,20 @@ mod additional_consensus_state {
                 TransactionDigest,
                 Vec<(ConsensusObjectSequenceKey, SequenceNumber)>,
             )>,
+            encrypted_transaction_keys: PrologueKeys,
             indirect_state_observer: IndirectStateObserver,
         ) -> VerifiedExecutableTransaction {
-            let version_assignments =
+            // The prologue changes shape only when the commit executes encrypted transactions.
+            let version_assignments = if encrypted_transaction_keys.is_empty() {
                 ConsensusDeterminedVersionAssignments::CancelledTransactionsV2(
                     cancelled_txn_version_assignment,
-                );
+                )
+            } else {
+                ConsensusDeterminedVersionAssignments::CancelledAndEncryptedTransactions {
+                    cancelled_transactions: cancelled_txn_version_assignment,
+                    encrypted_transaction_keys,
+                }
+            };
             let additional_state_digest =
                 indirect_state_observer.fold_with(self.additional_state_digest());
 
@@ -846,6 +864,9 @@ pub struct ConsensusHandler<C> {
     transaction_deny_config_manager: Arc<TransactionDenyConfigManager>,
 
     checkpoint_queue: Mutex<CheckpointQueue>,
+
+    // Resolves encrypted transactions. None in unit tests.
+    resolution_sources: Option<ResolutionSources>,
 }
 
 const PROCESSED_CACHE_CAP: usize = 1024 * 1024;
@@ -952,6 +973,7 @@ impl<C> ConsensusHandler<C> {
                 undrained_flush_ms,
                 execution_scheduler_sender,
             )),
+            resolution_sources: None,
         }
     }
 
@@ -1018,6 +1040,7 @@ impl<C> ConsensusHandler<C> {
                 undrained_flush_ms,
                 execution_scheduler_sender,
             )),
+            resolution_sources: None,
         }
     }
 }
@@ -1084,6 +1107,8 @@ struct CommitHandlerState {
     // Transactions involved in same commit owned object lock contention (double-spend),
     // mapped to conflict info (gas vs non-gas breakdown).
     contested_transaction_digests: HashMap<TransactionDigest, ConflictInfo>,
+    // Keys of the encrypted transactions that this commit executes, recorded in its prologue.
+    encrypted_transaction_keys: PrologueKeys,
 }
 
 impl CommitHandlerState {
@@ -1097,6 +1122,7 @@ impl CommitHandlerState {
             occurrence_counts: HashMap::new(),
             staggering_counts: StaggeringCommitCounts::default(),
             contested_transaction_digests: HashMap::new(),
+            encrypted_transaction_keys: Vec::new(),
         }
     }
 
@@ -1215,6 +1241,22 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         //   and the highest verified checkpoint summary.
         self.backpressure_subscriber.await_no_backpressure().await;
 
+        // Encrypted transactions selected in the previous commit are sequenced before any
+        // transaction of this commit, so this commit waits for their keys.
+        let (scheduled_height, next_checkpoint) = {
+            let queue = self.checkpoint_queue.lock().unwrap();
+            (queue.height, queue.current_checkpoint_seq)
+        };
+        let (decrypted_transactions, encrypted_transaction_keys) = encrypted_transactions::resolve(
+            &self.epoch_store,
+            self.cache_reader.as_ref(),
+            self.resolution_sources.as_ref(),
+            scheduled_height,
+            next_checkpoint,
+            consensus_commit.leader_round(),
+        )
+        .await;
+
         let epoch = self.epoch_store.epoch();
 
         let _scope = monitored_scope("ConsensusCommitHandler::handle_consensus_commit");
@@ -1259,6 +1301,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             .inc();
 
         let mut state = CommitHandlerState::new(&self.epoch_store, commit_info.round);
+        state.encrypted_transaction_keys = encrypted_transaction_keys;
 
         let FilteredConsensusOutput {
             transactions,
@@ -1298,6 +1341,17 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             transaction_deny_config_updates,
         } = self.build_commit_handler_input(transactions);
 
+        // Encrypted transactions leave the normal schedule.
+        let (encrypted, user_transactions): (Vec<_>, Vec<_>) = user_transactions
+            .into_iter()
+            .partition(encrypted_transactions::is_encrypted);
+        let deferred_encrypted = encrypted_transactions::defer(
+            &self.epoch_store,
+            &mut state.output,
+            &commit_info,
+            encrypted,
+        );
+
         self.process_gasless_transactions(&commit_info, &user_transactions);
         self.process_jwks(&mut state, &commit_info, new_jwks);
         self.process_capability_notifications(capability_notifications);
@@ -1333,7 +1387,14 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             &mut execution_time_estimator,
             &commit_info,
             user_transactions,
+            deferred_encrypted,
         );
+        // Decrypted transactions are not reordered or deferred again: a revealed transaction that
+        // waits could be overtaken by a later transaction.
+        let transactions_to_schedule: Vec<_> = decrypted_transactions
+            .into_iter()
+            .chain(transactions_to_schedule)
+            .collect();
 
         let (should_accept_tx, lock, final_round, abandoned_deferred_txns) =
             self.handle_close_epoch(&mut state, &commit_info, end_of_publish_transactions);
@@ -1421,6 +1482,10 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 .expect("randomness manager should exist if randomness round is provided")
                 .generate_randomness(epoch, randomness_round);
         }
+
+        // Key shares are released only after the commit is processed. The final round leaves no
+        // deferred transactions.
+        encrypted_transactions::request_keys(&self.epoch_store);
 
         self.epoch_store.process_notifications(notifications.iter());
 
@@ -1538,6 +1603,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         execution_time_estimator: &mut ExecutionTimeEstimator,
         commit_info: &ConsensusCommitInfo,
         user_transactions: Vec<VerifiedExecutableTransactionWithAliases>,
+        mut deferred_txns: BTreeMap<DeferralKey, Vec<VerifiedExecutableTransactionWithAliases>>,
     ) -> (
         Vec<VerifiedExecutableTransactionWithAliases>,
         Vec<VerifiedExecutableTransactionWithAliases>,
@@ -1569,7 +1635,6 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let mut transactions_to_schedule = Vec::with_capacity(ordered_txns.len());
         let mut randomness_transactions_to_schedule =
             Vec::with_capacity(ordered_randomness_txns.len());
-        let mut deferred_txns = BTreeMap::new();
         let mut cancelled_txns = BTreeMap::new();
 
         self.record_duplication_signal(state);
@@ -1955,6 +2020,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let transaction = commit_info.create_consensus_commit_prologue_transaction(
             self.epoch_store.epoch(),
             cancelled_txn_version_assignment,
+            std::mem::take(&mut state.encrypted_transaction_keys),
             state.indirect_state_observer.take().unwrap(),
         );
         Some(VerifiedExecutableTransactionWithAliases::no_aliases(
@@ -2249,6 +2315,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 
         let (mut txns, mut randomness_txns, previously_deferred_tx_digests) =
             self.load_deferred_transactions(state, commit_info);
+        // `encrypted_transactions::resolve` and `defer` already took the encrypted transactions.
+        txns.retain(|tx| !encrypted_transactions::is_encrypted(tx));
 
         txns.reserve(user_transactions.len());
         randomness_txns.reserve(user_transactions.len());
@@ -2869,6 +2937,9 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             self.epoch_store.get_owned_object_locks_map(&prefetch_refs)
         };
 
+        let mut encrypted_admission =
+            encrypted_transactions::Admission::new(&self.epoch_store, commit_info);
+
         for (block, parsed_transactions) in block_transactions {
             let author = block.author.value();
             let author_hostname = self.committee.authority(block.author).hostname.as_str();
@@ -3100,6 +3171,29 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                             &existing_locks,
                         ) {
                         Ok(new_locks) => {
+                            // A copy of a transaction that was sequenced before holds its locks,
+                            // and is not admitted again.
+                            if tx.transaction_data().kind().is_encrypted_transaction()
+                                && new_locks.iter().all(|(obj_ref, _)| {
+                                    !owned_object_locks.contains_key(obj_ref)
+                                        && !existing_locks.contains_key(obj_ref)
+                                })
+                                && !encrypted_admission.admit(tx.transaction_data().gas_price())
+                            {
+                                // The transaction locks nothing and is not recorded as processed,
+                                // so its sender can submit it again.
+                                debug!(
+                                    "Dropping encrypted transaction {}: the queue is full",
+                                    tx.digest()
+                                );
+                                self.metrics
+                                    .consensus_handler_dropped_transactions
+                                    .with_label_values(&["encrypted_transaction_limit"])
+                                    .inc();
+                                status_updates.push((position, ConsensusTxStatus::Dropped));
+                                num_dropped_user_transactions[author] += 1;
+                                continue;
+                            }
                             owned_object_locks.extend(new_locks.into_iter());
                             lock_holder_authors.entry(*tx.digest()).or_insert(author);
                             // Lock acquisition succeeded - now set Finalized status

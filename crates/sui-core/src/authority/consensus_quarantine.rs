@@ -6,6 +6,7 @@ use crate::authority::authority_per_epoch_store::{
 };
 use crate::authority::transaction_deferral::DeferralKey;
 use crate::checkpoints::BuilderCheckpointSummary;
+use crate::encrypted_transactions::EncryptedTransactionQueue;
 use crate::epoch::randomness::SINGLETON_KEY;
 use dashmap::DashMap;
 use fastcrypto_threshold::{dkg_v1, nodes::PartyId};
@@ -81,6 +82,8 @@ pub(crate) struct ConsensusCommitOutput {
     dkg_used_message: Option<VersionedUsedProcessedMessages>,
     dkg_own_confirmation: Option<VersionedDkgConfirmation>,
     dkg_output: Option<Option<dkg_v1::Output<PkG, EncG>>>,
+
+    encrypted_transaction_queue: Option<EncryptedTransactionQueue>,
 
     // jwk state
     pending_jwks: BTreeSet<(AuthorityName, JwkId, JWK)>,
@@ -249,6 +252,10 @@ impl ConsensusCommitOutput {
         self.dkg_own_confirmation = Some(conf);
     }
 
+    pub(crate) fn set_encrypted_transaction_queue(&mut self, queue: EncryptedTransactionQueue) {
+        self.encrypted_transaction_queue = Some(queue);
+    }
+
     pub fn set_dkg_output(&mut self, output: Option<dkg_v1::Output<PkG, EncG>>) {
         self.dkg_output = Some(output);
     }
@@ -383,6 +390,12 @@ impl ConsensusCommitOutput {
         if let Some(output) = self.dkg_output {
             batch.insert_batch(&tables.dkg_output_v2, [(SINGLETON_KEY, output)])?;
         }
+        if let Some(queue) = self.encrypted_transaction_queue {
+            batch.insert_batch(
+                &tables.encrypted_transaction_queue,
+                [(SINGLETON_KEY, queue)],
+            )?;
+        }
 
         batch.insert_batch(
             &tables.pending_jwks,
@@ -441,6 +454,8 @@ pub(crate) struct ConsensusOutputCache {
     pub(crate) deferred_transactions:
         Mutex<BTreeMap<DeferralKey, Vec<VerifiedExecutableTransactionWithAliases>>>,
 
+    pub(crate) encrypted_transaction_queue: Mutex<EncryptedTransactionQueue>,
+
     // user_signatures_for_checkpoints is written to by consensus handler and read from by checkpoint builder
     // The critical sections are small in both cases so a DashMap is probably not helpful.
     #[allow(clippy::type_complexity)]
@@ -456,11 +471,17 @@ impl ConsensusOutputCache {
         let deferred_transactions = tables
             .get_all_deferred_transactions()
             .expect("load deferred transactions cannot fail");
+        let encrypted_transaction_queue = tables
+            .encrypted_transaction_queue
+            .get(&SINGLETON_KEY)
+            .expect("load encrypted transaction queue cannot fail")
+            .unwrap_or_default();
 
         let executed_in_epoch_cache_capacity = 50_000;
 
         Self {
             deferred_transactions: Mutex::new(deferred_transactions),
+            encrypted_transaction_queue: Mutex::new(encrypted_transaction_queue),
             user_signatures_for_checkpoints: Default::default(),
             executed_in_epoch: RwLock::new(DashMap::with_shard_amount(2048)),
             executed_in_epoch_cache: MokaCache::builder(8)
