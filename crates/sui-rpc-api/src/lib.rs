@@ -51,6 +51,18 @@ pub use reader::not_ready;
 pub use reader::not_served_here;
 pub use sui_rpc::proto;
 
+/// Every encoded FileDescriptorSet that backs a built-in gRPC service the server mounts: the
+/// single source of truth for the reflection services, the metrics allowlist, and the request-log
+/// layer, so they cannot drift out of sync.
+const BUILT_IN_FILE_DESCRIPTOR_SETS: [&[u8]; 6] = [
+    sui_rpc::proto::google::protobuf::FILE_DESCRIPTOR_SET,
+    sui_rpc::proto::google::rpc::FILE_DESCRIPTOR_SET,
+    sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
+    sui_rpc::proto::sui::rpc::v2alpha::FILE_DESCRIPTOR_SET,
+    sui_rpc::proto::sui::rpc::v2beta::FILE_DESCRIPTOR_SET,
+    tonic_health::pb::FILE_DESCRIPTOR_SET,
+];
+
 #[derive(Clone)]
 pub struct ServerVersion {
     pub bin: &'static str,
@@ -193,18 +205,7 @@ impl RpcService {
         let extra_routes = std::mem::take(&mut self.extra_routes);
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
 
-        // Single source of truth for every encoded FileDescriptorSet that
-        // backs a gRPC service mounted below. Consumed by the reflection
-        // services, the metrics allowlist, and the request-log layer so they
-        // cannot drift out of sync.
-        let built_in_file_descriptor_sets: [&[u8]; 5] = [
-            sui_rpc::proto::google::protobuf::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::google::rpc::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::sui::rpc::v2alpha::FILE_DESCRIPTOR_SET,
-            tonic_health::pb::FILE_DESCRIPTOR_SET,
-        ];
-        let file_descriptor_sets: Vec<&[u8]> = built_in_file_descriptor_sets
+        let file_descriptor_sets: Vec<&[u8]> = BUILT_IN_FILE_DESCRIPTOR_SETS
             .into_iter()
             .chain(std::mem::take(&mut self.extra_file_descriptor_sets))
             .collect();
@@ -228,7 +229,7 @@ impl RpcService {
                     "request-log descriptor pool falling back to built-in file descriptor sets: {e}"
                 );
                 mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets(
-                    built_in_file_descriptor_sets,
+                    BUILT_IN_FILE_DESCRIPTOR_SETS,
                 )
                 .expect("built-in FileDescriptorSet bytes must be valid protobuf")
             });
@@ -236,6 +237,11 @@ impl RpcService {
         let router = {
             let ledger_service =
                 sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer::new(
+                    self.clone(),
+                )
+                .send_compressed(tonic::codec::CompressionEncoding::Zstd);
+            let ledger_service_v2beta =
+                sui_rpc::proto::sui::rpc::v2beta::ledger_service_server::LedgerServiceServer::new(
                     self.clone(),
                 )
                 .send_compressed(tonic::codec::CompressionEncoding::Zstd);
@@ -281,6 +287,7 @@ impl RpcService {
 
             for service_name in [
                 service_name(&ledger_service),
+                service_name(&ledger_service_v2beta),
                 service_name(&signature_verification_service),
                 service_name(&move_package_service),
                 service_name(&name_service),
@@ -330,6 +337,8 @@ impl RpcService {
                 .add_service(name_service)
                 // V2alpha
                 .add_service(proof_service_v2alpha)
+                // V2beta
+                .add_service(ledger_service_v2beta)
                 // Reflection
                 .add_service(reflection_v1)
                 .add_service(reflection_v1alpha);
@@ -342,14 +351,21 @@ impl RpcService {
                 let subscription_service =
                     grpc::v2::subscription_service::SubscriptionServiceServer::new(self.clone())
                         .send_compressed(tonic::codec::CompressionEncoding::Zstd);
-                health_reporter
-                    .set_service_status(
-                        service_name(&subscription_service),
-                        tonic_health::ServingStatus::Serving,
-                    )
-                    .await;
+                let subscription_service_v2beta =
+                    sui_rpc::proto::sui::rpc::v2beta::subscription_service_server::SubscriptionServiceServer::new(self.clone())
+                        .send_compressed(tonic::codec::CompressionEncoding::Zstd);
+                for service_name in [
+                    service_name(&subscription_service),
+                    service_name(&subscription_service_v2beta),
+                ] {
+                    health_reporter
+                        .set_service_status(service_name, tonic_health::ServingStatus::Serving)
+                        .await;
+                }
 
-                services = services.add_service(subscription_service);
+                services = services
+                    .add_service(subscription_service)
+                    .add_service(subscription_service_v2beta);
             }
 
             for name in &extra_service_names {
@@ -427,13 +443,9 @@ mod tests {
     /// `expect`, so they must always merge into one valid pool.
     #[test]
     fn request_log_pool_builds_from_registered_file_descriptor_sets() {
-        mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets([
-            sui_rpc::proto::google::protobuf::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::google::rpc::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
-            sui_rpc::proto::sui::rpc::v2alpha::FILE_DESCRIPTOR_SET,
-            tonic_health::pb::FILE_DESCRIPTOR_SET,
-        ])
+        mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets(
+            super::BUILT_IN_FILE_DESCRIPTOR_SETS,
+        )
         .unwrap();
     }
 
@@ -490,6 +502,10 @@ mod tests {
         );
         assert_eq!(
             health_status(&router, "sui.rpc.v2.LedgerService").await,
+            ServingStatus::Serving
+        );
+        assert_eq!(
+            health_status(&router, "sui.rpc.v2beta.LedgerService").await,
             ServingStatus::Serving
         );
     }

@@ -11,6 +11,7 @@ use tower::layer::layer_fn;
 pub mod deadline;
 pub mod v2;
 pub mod v2alpha;
+pub mod v2beta;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 

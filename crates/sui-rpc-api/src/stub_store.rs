@@ -1,12 +1,20 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! An in-memory [`RpcStateReader`] for handler tests: a node without rpc indexes that holds a
-//! fixed set of checkpoints, transactions and objects.
+//! An in-memory [`RpcStateReader`] for handler tests: a node that holds a fixed set of
+//! checkpoints, transactions and objects, without rpc indexes unless
+//! [`StubStore::with_ledger_indexes`] adds a tempdir-backed rpc-store holding the ones
+//! ledger-history listings read.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use sui_consistent_store::{Connection, Db, DbOptions};
+use sui_indexer_alt_framework::pipeline::sequential;
+use sui_indexer_alt_framework::store::Store as _;
+use sui_rpc_store::indexer::transaction_bitmap::TransactionBitmap;
+use sui_rpc_store::indexer::tx_metadata_by_seq::TxMetadataBySeq;
+use sui_rpc_store::{RpcStoreReader, RpcStoreSchema};
 use sui_types::base_types::{EpochId, ObjectID, ObjectRef, SequenceNumber};
 use sui_types::committee::Committee;
 use sui_types::digests::{
@@ -29,9 +37,10 @@ use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 use sui_types::transaction::{Transaction, VerifiedTransaction};
 
 use crate::RpcService;
+use crate::reader::tests::commit_every_pipeline;
 
-/// A node without rpc indexes. Its lowest available checkpoint, for checkpoint and object data
-/// alike, is `lowest_available_checkpoint`, which the store does not enforce: it serves whatever
+/// A node whose lowest available checkpoint, for checkpoint and object data alike, is
+/// `lowest_available_checkpoint`, which the store does not enforce: it serves whatever
 /// `checkpoints` and `objects` hold, as a node does while pruning catches up with its floor.
 pub(crate) struct StubStore {
     /// Every stored version of every object. An object's latest version is its highest one,
@@ -51,6 +60,8 @@ pub(crate) struct StubStore {
     pub objects_read: AtomicBool,
     /// See [`RpcStateReader::retains_object_version_history`].
     pub retains_object_version_history: bool,
+    /// The rpc indexes, if any: see [`StubStore::with_ledger_indexes`].
+    pub indexes: Option<LedgerIndexes>,
 }
 
 impl StubStore {
@@ -64,6 +75,7 @@ impl StubStore {
             pruned_to_during_reads: None,
             objects_read: AtomicBool::new(false),
             retains_object_version_history: true,
+            indexes: None,
         }
     }
 
@@ -101,6 +113,13 @@ impl StubStore {
             .finish_transaction();
         let second = builder.build_checkpoint();
         vec![first, second]
+    }
+
+    /// This store with the rpc indexes the ledger-history listings read, built from its
+    /// checkpoints, which must be consecutive.
+    pub fn with_ledger_indexes(mut self) -> Self {
+        self.indexes = Some(LedgerIndexes::new(&self.checkpoints));
+        self
     }
 
     pub fn into_service(self) -> RpcService {
@@ -330,7 +349,9 @@ impl RpcStateReader for StubStore {
     }
 
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
-        None
+        self.indexes
+            .as_ref()
+            .map(|indexes| &indexes.reader as &dyn RpcIndexes)
     }
 
     fn get_latest_object_or_tombstone(
@@ -347,4 +368,62 @@ impl RpcStateReader for StubStore {
     ) -> Result<Option<ObjectOrTombstone>> {
         Ok(self.newest_object_or_tombstone(object_id, Some(version)))
     }
+}
+
+/// A tempdir-backed rpc-store holding what the `tx_metadata_by_seq` and `transaction_bitmap`
+/// pipelines index from a set of checkpoints, with every pipeline's watermark at the highest of
+/// the checkpoints. Other indexes are empty.
+pub(crate) struct LedgerIndexes {
+    reader: RpcStoreReader,
+    // Declared last so `reader` drops before the RocksDB directory is removed.
+    _dir: tempfile::TempDir,
+}
+
+impl LedgerIndexes {
+    fn new(checkpoints: &[Checkpoint]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, schema) = Db::open::<RpcStoreSchema>(dir.path(), DbOptions::default()).unwrap();
+        let schema = Arc::new(schema);
+        let store = sui_rpc_store::Store::new(db.clone(), schema.clone());
+        // The pipelines' `process` and `commit` never wait, so their futures finish on first poll,
+        // also when a tokio test builds the store.
+        futures::FutureExt::now_or_never(async {
+            let mut conn = store.connect().await?;
+            for checkpoint in checkpoints {
+                let checkpoint = Arc::new(checkpoint.clone());
+                index(&TxMetadataBySeq, &checkpoint, &mut conn).await?;
+                index(&TransactionBitmap, &checkpoint, &mut conn).await?;
+            }
+            conn.batch.commit()?;
+            anyhow::Ok(())
+        })
+        .expect("rpc-store pipelines finish without waiting")
+        .unwrap();
+        if let Some(highest) = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.summary.sequence_number)
+            .max()
+        {
+            commit_every_pipeline(&db, highest);
+        }
+        Self {
+            reader: RpcStoreReader::new(db, schema),
+            _dir: dir,
+        }
+    }
+}
+
+/// Stages on `conn` the rows `pipeline` indexes from `checkpoint`.
+async fn index<H>(
+    pipeline: &H,
+    checkpoint: &Arc<Checkpoint>,
+    conn: &mut Connection<'_, RpcStoreSchema>,
+) -> anyhow::Result<()>
+where
+    H: sequential::Handler<Store = sui_rpc_store::Store>,
+{
+    let mut batch = H::Batch::default();
+    pipeline.batch(&mut batch, pipeline.process(checkpoint).await?.into_iter());
+    pipeline.commit(&batch, conn).await?;
+    Ok(())
 }

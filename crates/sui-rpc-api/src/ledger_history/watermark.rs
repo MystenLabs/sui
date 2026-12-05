@@ -765,5 +765,12 @@ mod tests {
             watermark: watermark.clone(),
         };
         assert_eq!(terminal.into_watermark(Some(99)), watermark);
+
+        // A watermark that claims no checkpoint claims none under any covered bound.
+        watermark.checkpoint = None;
+        let terminal = ScanTerminal::ScanLimit {
+            watermark: watermark.clone(),
+        };
+        assert_eq!(terminal.into_watermark(Some(99)), watermark);
     }
 }

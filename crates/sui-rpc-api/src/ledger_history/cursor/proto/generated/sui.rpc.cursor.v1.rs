@@ -106,6 +106,55 @@ pub struct StatePosition {
     #[prost(bytes = "vec", optional, tag = "7")]
     pub object_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
+/// Opaque `resume_token` of the `sui.rpc.v2beta` checkpoint parts streams: the
+/// point where a frame left off, either the start of the next checkpoint or
+/// the next part of a checkpoint the stream was partway through.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CheckpointStreamResumeToken {
+    /// Tags 1-4 are reserved in `CursorToken`; this message starts at 1 so a
+    /// `CursorToken` never decodes as a token with an ordering. No field at
+    /// tags 6-10 may be a message, so a token never decodes as a `CursorToken`.
+    #[prost(enumeration = "CheckpointStreamOrdering", tag = "1")]
+    pub ordering: i32,
+    /// The checkpoint to resume in, or, for a token at the start of a
+    /// checkpoint, the next checkpoint to read in `ordering`.
+    #[prost(uint64, tag = "2")]
+    pub checkpoint: u64,
+    /// The `part_index` of the next part of `checkpoint`; 0 at the start of
+    /// `checkpoint`.
+    #[prost(uint32, tag = "3")]
+    pub next_part_index: u32,
+    /// Set only on a descending token after checkpoint 0, where nothing is
+    /// left to read; `checkpoint` is then 0.
+    #[prost(bool, tag = "4")]
+    pub exhausted: bool,
+    /// Checkpoint-local index of the transaction the next part of `checkpoint`
+    /// starts with, or whose events or objects it continues. 0 at the start of
+    /// `checkpoint`.
+    #[prost(uint64, tag = "5")]
+    pub transaction_index: u64,
+    /// Unset when the next part starts with transaction `transaction_index`.
+    #[prost(oneof = "checkpoint_stream_resume_token::Continuation", tags = "6, 7")]
+    pub continuation: ::core::option::Option<
+        checkpoint_stream_resume_token::Continuation,
+    >,
+}
+/// Nested message and enum types in `CheckpointStreamResumeToken`.
+pub mod checkpoint_stream_resume_token {
+    /// Unset when the next part starts with transaction `transaction_index`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Continuation {
+        /// The next part continues that transaction's events, from this index;
+        /// its transaction frame was already sent.
+        #[prost(uint32, tag = "6")]
+        NextEventIndex(u32),
+        /// The next part continues that transaction's objects, from this index
+        /// in (`object_id`, `version`) order; its transaction frame and events
+        /// were already sent.
+        #[prost(uint32, tag = "7")]
+        NextObjectIndex(u32),
+    }
+}
 /// Whether `position` is a matched row returned to the client or a scan frontier the server reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -207,6 +256,36 @@ impl StateOwnerKind {
             "STATE_OWNER_KIND_OBJECT" => Some(Self::Object),
             "STATE_OWNER_KIND_SHARED" => Some(Self::Shared),
             "STATE_OWNER_KIND_IMMUTABLE" => Some(Self::Immutable),
+            _ => None,
+        }
+    }
+}
+/// Direction of the stream that minted a `CheckpointStreamResumeToken`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CheckpointStreamOrdering {
+    Unspecified = 0,
+    Ascending = 1,
+    Descending = 2,
+}
+impl CheckpointStreamOrdering {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CHECKPOINT_STREAM_ORDERING_UNSPECIFIED",
+            Self::Ascending => "CHECKPOINT_STREAM_ORDERING_ASCENDING",
+            Self::Descending => "CHECKPOINT_STREAM_ORDERING_DESCENDING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CHECKPOINT_STREAM_ORDERING_UNSPECIFIED" => Some(Self::Unspecified),
+            "CHECKPOINT_STREAM_ORDERING_ASCENDING" => Some(Self::Ascending),
+            "CHECKPOINT_STREAM_ORDERING_DESCENDING" => Some(Self::Descending),
             _ => None,
         }
     }

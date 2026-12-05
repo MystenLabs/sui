@@ -8,6 +8,12 @@ use sui_inverted_index::ScanDirection;
 use sui_rpc::proto::sui::rpc::v2::LedgerPosition;
 
 pub(crate) mod proto;
+mod resume_token;
+
+pub use resume_token::PartCursor;
+pub use resume_token::PartPosition;
+pub use resume_token::ResumePoint;
+pub use resume_token::ResumeToken;
 
 use proto::sui::rpc::cursor::v1 as grpc;
 

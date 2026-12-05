@@ -28,7 +28,6 @@ use std::task::Poll;
 use std::time::Instant;
 
 use bytes::Bytes;
-use mysten_common::ZipDebugEqIteratorExt;
 use prost::Message as _;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
@@ -61,6 +60,8 @@ use tonic_prost::ProstDecoder;
 
 use crate::RpcError;
 use crate::RpcService;
+use crate::grpc::v2::ledger_service::get_checkpoint::CheckpointTooLarge;
+use crate::grpc::v2::ledger_service::get_checkpoint::render_full_checkpoint;
 use crate::grpc::v2::render::RenderContext;
 use crate::grpc::v2::subscription_render_cache::MaskGuard;
 use crate::grpc::v2::subscription_render_cache::RenderItem;
@@ -89,7 +90,7 @@ const SUBSCRIBE_EVENTS_PATH: &str = "/sui.rpc.v2.SubscriptionService/SubscribeEv
 /// field carries pre-encoded `Checkpoint` protobuf bytes so identical renders
 /// skip per-subscriber proto cloning and encoding.
 #[derive(prost::Message)]
-struct EncodedCheckpointsResponse {
+pub(crate) struct EncodedCheckpointsResponse {
     #[prost(uint64, optional, tag = "1")]
     cursor: Option<u64>,
     #[prost(bytes = "bytes", optional, tag = "2")]
@@ -257,7 +258,7 @@ where
 }
 
 impl RpcService {
-    async fn subscribe_checkpoints(
+    pub(crate) async fn subscribe_checkpoints(
         &self,
         request: tonic::Request<SubscribeCheckpointsRequest>,
     ) -> Result<tonic::Response<BoxStream<EncodedCheckpointsResponse>>, tonic::Status> {
@@ -278,6 +279,7 @@ impl RpcService {
         .await?;
 
         let service = self.clone();
+        let max_message_size = service.config.max_checkpoint_message_size();
         let response = Box::pin(async_stream::stream! {
             while let Some(update) = receiver.recv().await {
                 let (frame, frame_kind) = match update {
@@ -285,23 +287,42 @@ impl RpcService {
                         let cp = matched.checkpoint.summary().sequence_number;
                         let checkpoint = mask_guard
                             .get_or_render(cp, RenderItem::Checkpoint, || {
-                                Bytes::from(
-                                    render_checkpoint_message(
-                                        &service,
-                                        &matched.checkpoint,
-                                        &read_mask,
-                                    )
-                                    .encode_to_vec(),
-                                )
+                                let checkpoint = render_full_checkpoint(
+                                    &service,
+                                    matched.checkpoint.summary(),
+                                    matched.checkpoint.signature(),
+                                    matched.checkpoint.contents(),
+                                    matched.checkpoint.transactions(),
+                                    matched.checkpoint.object_set(),
+                                    &read_mask,
+                                )?;
+                                // A subscription cannot skip a checkpoint, so one whose frame is
+                                // too large to send ends the stream. The frame is an
+                                // `EncodedCheckpointsResponse`: the cursor in field 1 and the
+                                // checkpoint in field 2.
+                                let frame_len = prost::encoding::uint64::encoded_len(1, &cp)
+                                    + prost::encoding::message::encoded_len(2, &checkpoint);
+                                if frame_len > max_message_size {
+                                    return Err(CheckpointTooLarge {
+                                        sequence_number: cp,
+                                        max_message_size,
+                                    });
+                                }
+                                Ok(Bytes::from(checkpoint.encode_to_vec()))
                             })
                             .await;
-                        (
-                            EncodedCheckpointsResponse {
-                                cursor: Some(cp),
-                                checkpoint: Some(checkpoint),
-                            },
-                            SubscriptionFrameKind::Payload,
-                        )
+                        let checkpoint = match checkpoint {
+                            Ok(checkpoint) => checkpoint,
+                            Err(too_large) => {
+                                yield Err(tonic::Status::from(RpcError::from(too_large)));
+                                return;
+                            }
+                        };
+                        let frame = EncodedCheckpointsResponse {
+                            cursor: Some(cp),
+                            checkpoint: Some(checkpoint),
+                        };
+                        (frame, SubscriptionFrameKind::Payload)
                     }
                     SubscriptionUpdate::WatermarkTick { checkpoint: cp, .. } => (
                         EncodedCheckpointsResponse {
@@ -374,7 +395,7 @@ impl RpcService {
                                     cp,
                                     RenderItem::Transaction { tx_index: i },
                                     || {
-                                        Bytes::from(
+                                        Ok(Bytes::from(
                                             render_transaction_message(
                                                 &service,
                                                 checkpoint,
@@ -382,10 +403,17 @@ impl RpcService {
                                                 &read_mask,
                                             )
                                             .encode_to_vec(),
-                                        )
+                                        ))
                                     },
                                 )
                                 .await;
+                            let payload = match payload {
+                                Ok(payload) => payload,
+                                Err(too_large) => {
+                                    yield Err(tonic::Status::from(RpcError::from(too_large)));
+                                    return;
+                                }
+                            };
                             let frame = EncodedItemResponse {
                                 payload: Some(payload),
                                 watermark: Some(transaction_item_watermark(
@@ -475,7 +503,7 @@ impl RpcService {
                                         event_index: ev,
                                     },
                                     || {
-                                        Bytes::from(
+                                        Ok(Bytes::from(
                                             render_event_message(
                                                 &service,
                                                 checkpoint,
@@ -484,10 +512,17 @@ impl RpcService {
                                                 &read_mask,
                                             )
                                             .encode_to_vec(),
-                                        )
+                                        ))
                                     },
                                 )
                                 .await;
+                            let payload = match payload {
+                                Ok(payload) => payload,
+                                Err(too_large) => {
+                                    yield Err(tonic::Status::from(RpcError::from(too_large)));
+                                    return;
+                                }
+                            };
                             let frame = EncodedItemResponse {
                                 payload: Some(payload),
                                 watermark: Some(event_item_watermark(
@@ -591,61 +626,6 @@ fn event_tick_watermark(cp: u64, tx_hi: u64, boundary: Option<u64>) -> Watermark
     )
 }
 
-/// Render a full `Checkpoint` message from live checkpoint data, filling what
-/// `merge_from` cannot (effects object types, clever errors, event JSON, and
-/// `transactions.balance_changes`) as `GetCheckpoint` does. A locally built
-/// checkpoint has no quorum signature, so its message never carries one.
-fn render_checkpoint_message(
-    service: &RpcService,
-    checkpoint: &SubscriptionCheckpoint,
-    read_mask: &FieldMaskTree,
-) -> Checkpoint {
-    let mut checkpoint_message = match checkpoint {
-        SubscriptionCheckpoint::Certified(checkpoint) => {
-            Checkpoint::merge_from(checkpoint.as_ref(), read_mask)
-        }
-        SubscriptionCheckpoint::LocallyBuilt(checkpoint) => {
-            Checkpoint::merge_from(checkpoint.as_ref(), read_mask)
-        }
-    };
-    let object_set = checkpoint.object_set();
-
-    if let Some(tx_mask) = read_mask.subtree(Checkpoint::TRANSACTIONS_FIELD) {
-        // One JSON budget for the whole checkpoint, as in `GetCheckpoint`.
-        let mut json_budget = service.config.max_json_move_value_response_size();
-        let render_context = RenderContext::new(&service.reader, Some(object_set));
-        for (message, tx) in checkpoint_message
-            .transactions_mut()
-            .iter_mut()
-            .zip_debug_eq(checkpoint.transactions().iter())
-        {
-            service.annotate_checkpoint_transaction(
-                message,
-                tx,
-                object_set,
-                &tx_mask,
-                &mut json_budget,
-                &render_context,
-            );
-        }
-    }
-
-    if read_mask.contains("transactions.balance_changes") {
-        for (txn, effects) in checkpoint_message
-            .transactions_mut()
-            .iter_mut()
-            .zip_debug_eq(checkpoint.transactions().iter().map(|t| &t.effects))
-        {
-            *txn.balance_changes_mut() = derive_balance_changes_2(effects, object_set)
-                .into_iter()
-                .map(Into::into)
-                .collect();
-        }
-    }
-
-    checkpoint_message
-}
-
 fn transaction_objects<'a>(
     transaction: &'a sui_types::full_checkpoint_content::ExecutedTransaction,
     checkpoint_objects: &'a sui_types::full_checkpoint_content::ObjectSet,
@@ -743,7 +723,7 @@ fn record_watermark_tick_coverage(
         merge_covered_checkpoint_bound(*covered_checkpoint_bound, checkpoint, options);
 }
 
-fn compile_transaction_filter(
+pub(crate) fn compile_transaction_filter(
     service: &RpcService,
     filter: Option<&TransactionFilter>,
 ) -> Result<Option<BitmapQuery>, RpcError> {
@@ -794,6 +774,7 @@ fn render_event_message(
     proto_event
 }
 
+/// Registers `spec` with the subscription service and interns `read_mask` in the render cache.
 async fn register(
     service: &RpcService,
     spec: SubscriptionSpec,
@@ -803,6 +784,27 @@ async fn register(
         mpsc::Receiver<SubscriptionUpdate>,
         SubscriptionStreamMetrics,
         MaskGuard,
+    ),
+    tonic::Status,
+> {
+    let kind = spec.kind;
+    let (receiver, stream_metrics) = register_subscription(service, spec).await?;
+    let state = service
+        .subscription_service
+        .as_ref()
+        .expect("register_subscription checked the subscription service");
+    let mask_guard = state.render_cache.register_mask(kind, read_mask);
+    Ok((receiver, stream_metrics, mask_guard))
+}
+
+/// Registers `spec` with the subscription service, without a render cache entry.
+pub(crate) async fn register_subscription(
+    service: &RpcService,
+    spec: SubscriptionSpec,
+) -> Result<
+    (
+        mpsc::Receiver<SubscriptionUpdate>,
+        SubscriptionStreamMetrics,
     ),
     tonic::Status,
 > {
@@ -816,9 +818,7 @@ async fn register(
         .register_subscription(spec)
         .await
         .ok_or_else(|| tonic::Status::unavailable("subscription service is unavailable"))?;
-    let mask_guard = state.render_cache.register_mask(kind, read_mask);
-    let stream_metrics = state.handle.stream_metrics(kind);
-    Ok((receiver, stream_metrics, mask_guard))
+    Ok((receiver, state.handle.stream_metrics(kind)))
 }
 
 #[cfg(test)]

@@ -410,6 +410,42 @@ impl QueryOptions {
     pub fn has_after_cursor(&self) -> bool {
         self.after.is_some()
     }
+
+    /// Whether the request sets the start bound in its direction: `after` ascending, `before`
+    /// descending.
+    pub(crate) fn has_start_cursor(&self) -> bool {
+        match self.ordering {
+            Ordering::Ascending => self.after.is_some(),
+            Ordering::Descending => self.before.is_some(),
+        }
+    }
+
+    /// These options with `cursor` as the start bound in their direction: `after` ascending,
+    /// `before` descending. A checkpoint parts listing's `resume_token` takes that bound's place.
+    pub(crate) fn with_start_cursor(mut self, cursor: CursorToken) -> Self {
+        match self.ordering {
+            Ordering::Ascending => self.after = Some(cursor),
+            Ordering::Descending => self.before = Some(cursor),
+        }
+        self
+    }
+
+    /// Whether the checkpoint cursors admit `checkpoint`: it lies after `after` and before
+    /// `before`.
+    pub(crate) fn cursors_admit_checkpoint(&self, checkpoint: u64) -> bool {
+        let after_admits = self.after.as_ref().is_none_or(|after| {
+            let position: u64 = after.coordinate();
+            match after.kind {
+                CursorKind::Item => checkpoint > position,
+                CursorKind::Boundary => checkpoint >= position,
+            }
+        });
+        let before_admits = self
+            .before
+            .as_ref()
+            .is_none_or(|before| checkpoint < ScanCursor::<u64>::coordinate(before));
+        after_admits && before_admits
+    }
 }
 
 impl ResolvedCheckpointRange {
