@@ -285,7 +285,7 @@ public fun make_regulated<T>(
 }
 
 /// Make the currency regulated by `coin_regulation` on init and return its `ComplianceCap`.
-/// Aborts if the currency is already regulated or coin regulation is not enabled.
+/// Aborts if the currency is already regulated.
 public fun make_compliance_regulated<T>(
     init: &mut CurrencyInitializer<T>,
     allow_global_pause: bool,
