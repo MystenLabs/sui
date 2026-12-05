@@ -58,7 +58,6 @@ use super::ledger_read::clamp_checkpoints_to_serving_floor;
 use super::ledger_read::clamp_to_serving_floor;
 use super::ledger_read::get_tx_seq_digest_multi;
 use super::ledger_read::place_frontier;
-use super::ledger_read::pruned_or;
 use super::ledger_read::reject_window_below_serving_floor;
 use super::ledger_read::remaining_range_after;
 use super::ledger_read::serving_floor_error_or;
@@ -831,8 +830,7 @@ fn render_checkpoint_seq(
         service,
         Some(CheckpointId::SequenceNumber(cp_seq)),
         read_mask,
-    )
-    .map_err(|error| pruned_or(service, cp_seq, error))?;
+    )?;
     let watermark = item_watermark(
         Position::Checkpoints { checkpoint: cp_seq },
         direction,
