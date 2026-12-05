@@ -14,6 +14,7 @@ use sui_swarm_config::genesis_config::{
 };
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
+use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffects;
@@ -1368,6 +1369,12 @@ fn read_pq_pubkey(
     next_epoch: bool,
 ) -> Option<Vec<u8>> {
     test_cluster.fullnode_handle.sui_node.with(|node| {
+        let system_state_version = node
+            .state()
+            .get_object_store()
+            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+            .unwrap()
+            .version();
         let validators = match node
             .state()
             .get_sui_system_state_object_for_testing()
@@ -1384,8 +1391,9 @@ fn read_pq_pubkey(
             .find(|validator| validator.metadata.sui_address == address)
             .unwrap();
         get_validator_pq_public_key(
-            node.state().get_object_store().as_ref(),
+            node.state().get_runtime_object_resolver().as_ref(),
             &validator.metadata,
+            system_state_version,
             role,
             next_epoch,
         )
