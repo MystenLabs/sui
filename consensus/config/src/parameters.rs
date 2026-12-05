@@ -1,12 +1,16 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use mysten_network::Multiaddr;
 use serde::{Deserialize, Serialize};
 
-use crate::NetworkPublicKey;
+use crate::{NetworkPublicKey, ObserverAllowlist};
 
 /// Operational configurations of a consensus authority.
 ///
@@ -361,6 +365,10 @@ pub struct ObserverParameters {
     #[serde(default = "ObserverParameters::default_allowlist")]
     pub allowlist: Vec<String>,
 
+    /// Runtime state is shared by epoch configuration clones but never serialized.
+    #[serde(skip)]
+    pub runtime_allowlist: Arc<OnceLock<ObserverAllowlist>>,
+
     /// Whether the observer server buffers accepted blocks and releases them to observers only
     /// once a quorum of blocks for their round has been gathered (or the release timeout
     /// expires). When disabled, blocks are served to observers as soon as they are accepted.
@@ -378,6 +386,11 @@ pub struct ObserverParameters {
 }
 
 impl ObserverParameters {
+    pub fn runtime_allowlist(&self) -> &ObserverAllowlist {
+        self.runtime_allowlist
+            .get_or_init(|| ObserverAllowlist::from_startup(&self.allowlist))
+    }
+
     pub fn is_server_enabled(&self) -> bool {
         self.server_port.is_some()
     }
@@ -404,6 +417,7 @@ impl Default for ObserverParameters {
         Self {
             server_port: ObserverParameters::default_server_port(),
             allowlist: ObserverParameters::default_allowlist(),
+            runtime_allowlist: Arc::default(),
             quorum_release: ObserverParameters::default_quorum_release(),
             peers: ObserverParameters::default_peers(),
         }

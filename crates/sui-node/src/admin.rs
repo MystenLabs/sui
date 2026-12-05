@@ -10,6 +10,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use base64::Engine;
+use consensus_config::{ObserverAdmission, ObserverParameters, parse_observer_public_key};
 use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::traits::ToFromBytes;
 use humantime::parse_duration;
@@ -91,6 +92,12 @@ use tracing::info;
 // Dump the address prober's latest results (full addresses + per-address outcomes) as JSON.
 //
 //  $ curl 'http://127.0.0.1:1337/address-prober-report'
+//
+// Manage runtime observer admission. See ../docs/observer-allowlist.md for semantics.
+//
+//  $ curl 'http://127.0.0.1:1337/observer-allowlist'
+//  $ curl -X POST 'http://127.0.0.1:1337/observer-allowlist?public_key=<hex_encoded_network_pubkey>'
+//  $ curl -X DELETE 'http://127.0.0.1:1337/observer-allowlist?public_key=<hex_encoded_network_pubkey>'
 
 const NO_TRACING_HANDLE: &str = "tracing handle not available";
 const LOGGING_ROUTE: &str = "/logging";
@@ -115,6 +122,7 @@ const DB_SHELL_DELETE: &str = "/db-shell/delete";
 const BROADCAST_TX_DENY_CONFIG: &str = "/broadcast-transaction-deny-config";
 const WITHDRAW_TX_DENY_CONFIG: &str = "/withdraw-transaction-deny-config";
 const TX_DENY_CONFIG: &str = "/transaction-deny-config";
+const OBSERVER_ALLOWLIST: &str = "/observer-allowlist";
 
 pub(crate) struct AppState {
     pub(crate) node: Arc<SuiNode>,
@@ -135,8 +143,16 @@ pub async fn run_admin_server(
         node,
         tracing_handle,
     };
+    let observer_parameters = app_state
+        .node
+        .config
+        .consensus_config
+        .as_ref()
+        .and_then(|config| config.parameters.as_ref())
+        .map(|parameters| parameters.observer.clone());
 
     let app = Router::new()
+        .merge(observer_allowlist_router(observer_parameters))
         .route(LOGGING_ROUTE, get(get_filter))
         .route(CAPABILITIES, get(capabilities))
         .route(NODE_CONFIG, get(node_config))
@@ -199,6 +215,81 @@ pub async fn run_admin_server(
     )
     .await
     .unwrap();
+}
+
+fn observer_allowlist_router<S: Clone + Send + Sync + 'static>(
+    parameters: Option<ObserverParameters>,
+) -> Router<S> {
+    Router::new()
+        .route(
+            OBSERVER_ALLOWLIST,
+            get(list_observer_allowlist)
+                .post(add_observer_key)
+                .delete(remove_observer_key),
+        )
+        .with_state(parameters.filter(ObserverParameters::is_server_enabled))
+}
+
+#[derive(Deserialize)]
+struct ObserverKey {
+    public_key: String,
+}
+
+const OBSERVER_DISABLED: &str = "observer serving is not enabled\n";
+
+async fn list_observer_allowlist(
+    State(parameters): State<Option<ObserverParameters>>,
+) -> (StatusCode, String) {
+    let Some(parameters) = parameters else {
+        return (StatusCode::SERVICE_UNAVAILABLE, OBSERVER_DISABLED.into());
+    };
+    let (mode, keys) = match parameters.runtime_allowlist().snapshot() {
+        ObserverAdmission::AllowAll => ("allow_all", Vec::new()),
+        ObserverAdmission::Restricted(keys) => (
+            "restricted",
+            keys.iter()
+                .map(|key| Hex::encode(key.to_bytes()))
+                .collect::<Vec<_>>(),
+        ),
+    };
+    (
+        StatusCode::OK,
+        format!("{}\n", serde_json::json!({ "mode": mode, "keys": keys })),
+    )
+}
+
+async fn add_observer_key(
+    State(parameters): State<Option<ObserverParameters>>,
+    Query(key): Query<ObserverKey>,
+) -> (StatusCode, String) {
+    mutate_observer_allowlist(parameters, key, true)
+}
+
+async fn remove_observer_key(
+    State(parameters): State<Option<ObserverParameters>>,
+    Query(key): Query<ObserverKey>,
+) -> (StatusCode, String) {
+    mutate_observer_allowlist(parameters, key, false)
+}
+
+fn mutate_observer_allowlist(
+    parameters: Option<ObserverParameters>,
+    key: ObserverKey,
+    add: bool,
+) -> (StatusCode, String) {
+    let Some(parameters) = parameters else {
+        return (StatusCode::SERVICE_UNAVAILABLE, OBSERVER_DISABLED.into());
+    };
+    let key = match parse_observer_public_key(&key.public_key) {
+        Ok(key) => key,
+        Err(err) => return (StatusCode::BAD_REQUEST, format!("{err}\n")),
+    };
+    if add {
+        parameters.runtime_allowlist().add(key);
+    } else {
+        parameters.runtime_allowlist().remove(&key);
+    }
+    (StatusCode::OK, "observer allowlist updated\n".into())
 }
 
 #[derive(Deserialize)]
@@ -825,5 +916,96 @@ async fn address_prober_report(State(state): State<Arc<AppState>>) -> (StatusCod
     match serde_json::to_string_pretty(&report) {
         Ok(json) => (StatusCode::OK, format!("{json}\n")),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod observer_allowlist_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn request(app: Router, method: &str, query: &str) -> (StatusCode, serde_json::Value) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(format!("{OBSERVER_ALLOWLIST}{query}"));
+        let response = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn observer_allowlist_http_operations() {
+        let parameters = ObserverParameters {
+            server_port: Some(0),
+            ..Default::default()
+        };
+        let app = observer_allowlist_router(Some(parameters.clone()));
+        let (_, initial) = request(app.clone(), "GET", "").await;
+        assert_eq!(
+            initial,
+            serde_json::json!({"mode": "allow_all", "keys": []})
+        );
+        for method in ["POST", "DELETE"] {
+            assert_eq!(
+                request(app.clone(), method, "?public_key=invalid").await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(request(app.clone(), "GET", "").await.1, initial);
+        }
+        // Use the canonical Ed25519 basepoint as a valid public key.
+        let key = format!("58{}", "66".repeat(31));
+        let query = format!("?public_key={key}");
+        for method in ["POST", "POST"] {
+            assert_eq!(request(app.clone(), method, &query).await.0, StatusCode::OK);
+        }
+        let (_, listed) = request(app.clone(), "GET", "").await;
+        assert_eq!(
+            listed,
+            serde_json::json!({"mode": "restricted", "keys": [key]})
+        );
+        for method in ["POST", "DELETE"] {
+            for invalid in ["?public_key=xyz", "?public_key=abcd", ""] {
+                assert_eq!(
+                    request(app.clone(), method, invalid).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+                assert_eq!(request(app.clone(), "GET", "").await.1, listed);
+            }
+        }
+        for method in ["DELETE", "DELETE"] {
+            assert_eq!(request(app.clone(), method, &query).await.0, StatusCode::OK);
+        }
+        assert_eq!(
+            request(app.clone(), "GET", "").await.1,
+            serde_json::json!({"mode": "restricted", "keys": []})
+        );
+        // A new router (as when admin serving is rebuilt) still sees the shared state.
+        assert_eq!(
+            request(observer_allowlist_router(Some(parameters)), "GET", "")
+                .await
+                .1,
+            serde_json::json!({"mode": "restricted", "keys": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn observer_allowlist_http_disabled() {
+        for params in [None, Some(ObserverParameters::default())] {
+            let app = observer_allowlist_router(params);
+            for method in ["GET", "POST", "DELETE"] {
+                assert_eq!(
+                    request(app.clone(), method, "?public_key=abcd").await.0,
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+        }
     }
 }

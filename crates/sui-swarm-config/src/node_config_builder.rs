@@ -192,6 +192,7 @@ impl ValidatorConfigBuilder {
                     allowlist: observer_config.allowlist,
                     quorum_release: observer_config.quorum_release,
                     peers: observer_config.peers,
+                    ..Default::default()
                 },
                 ..Default::default()
             });
@@ -573,6 +574,7 @@ impl FullnodeConfigBuilder {
                     allowlist: observer_config.allowlist,
                     quorum_release: observer_config.quorum_release,
                     peers: observer_config.peers,
+                    ..Default::default()
                 },
                 ..Default::default()
             }),

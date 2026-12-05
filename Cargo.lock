@@ -3654,10 +3654,14 @@ dependencies = [
  "fastcrypto",
  "insta",
  "mysten-network",
+ "parking_lot 0.12.3",
  "rand 0.8.5",
  "serde",
  "serde_json",
+ "serde_yaml 0.8.26",
  "shared-crypto",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
