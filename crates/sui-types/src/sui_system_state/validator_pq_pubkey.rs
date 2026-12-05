@@ -75,8 +75,8 @@ impl ValidatorPqPublicKey {
         }
     }
 
-    /// Verifies that `proof_of_possession` is a signature of this key over
-    /// [`proof_of_possession_digest`].
+    /// Verifies that `proof_of_possession` is a signature of this key over the proof of
+    /// possession digest of `role` and `sui_address`.
     pub fn verify_proof_of_possession(
         &self,
         role: u8,

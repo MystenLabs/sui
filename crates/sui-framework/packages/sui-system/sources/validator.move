@@ -939,9 +939,7 @@ public(package) fun update_next_epoch_pq_pubkey(
     pubkey: vector<u8>,
     proof_of_possession: vector<u8>,
 ): Option<vector<u8>> {
-    self
-        .metadata
-        .set_pq_pubkey(PqPubkeyKey { role, next_epoch: true }, pubkey, proof_of_possession)
+    self.metadata.set_pq_pubkey(PqPubkeyKey { role, next_epoch: true }, pubkey, proof_of_possession)
 }
 
 /// Update the post-quantum public key that this candidate validator has in `role`. Returns the
