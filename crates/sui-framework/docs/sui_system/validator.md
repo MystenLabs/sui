@@ -5,6 +5,7 @@ title: Module `sui_system::validator`
 
 
 -  [Struct `ValidatorMetadata`](#sui_system_validator_ValidatorMetadata)
+-  [Struct `PqPubkeyKey`](#sui_system_validator_PqPubkeyKey)
 -  [Struct `Validator`](#sui_system_validator_Validator)
 -  [Struct `StakingRequestEvent`](#sui_system_validator_StakingRequestEvent)
 -  [Struct `UnstakingRequestEvent`](#sui_system_validator_UnstakingRequestEvent)
@@ -48,6 +49,8 @@ title: Module `sui_system::validator`
 -  [Function `next_epoch_worker_address`](#sui_system_validator_next_epoch_worker_address)
 -  [Function `next_epoch_protocol_pubkey_bytes`](#sui_system_validator_next_epoch_protocol_pubkey_bytes)
 -  [Function `next_epoch_proof_of_possession`](#sui_system_validator_next_epoch_proof_of_possession)
+-  [Function `pq_pubkeys`](#sui_system_validator_pq_pubkeys)
+-  [Function `metadata_pq_pubkey`](#sui_system_validator_metadata_pq_pubkey)
 -  [Function `next_epoch_network_pubkey_bytes`](#sui_system_validator_next_epoch_network_pubkey_bytes)
 -  [Function `next_epoch_worker_pubkey_bytes`](#sui_system_validator_next_epoch_worker_pubkey_bytes)
 -  [Function `operation_cap_id`](#sui_system_validator_operation_cap_id)
@@ -84,7 +87,13 @@ title: Module `sui_system::validator`
 -  [Function `update_candidate_network_pubkey`](#sui_system_validator_update_candidate_network_pubkey)
 -  [Function `update_next_epoch_worker_pubkey`](#sui_system_validator_update_next_epoch_worker_pubkey)
 -  [Function `update_candidate_worker_pubkey`](#sui_system_validator_update_candidate_worker_pubkey)
+-  [Function `update_next_epoch_pq_pubkey`](#sui_system_validator_update_next_epoch_pq_pubkey)
+-  [Function `update_candidate_pq_pubkey`](#sui_system_validator_update_candidate_pq_pubkey)
+-  [Function `set_pq_pubkey`](#sui_system_validator_set_pq_pubkey)
+-  [Function `replace_pq_pubkey`](#sui_system_validator_replace_pq_pubkey)
+-  [Function `validate_pq_pubkey`](#sui_system_validator_validate_pq_pubkey)
 -  [Function `effectuate_staged_metadata`](#sui_system_validator_effectuate_staged_metadata)
+-  [Function `effectuate_staged_pq_pubkeys`](#sui_system_validator_effectuate_staged_pq_pubkeys)
 -  [Macro function `do_extract`](#sui_system_validator_do_extract)
 -  [Function `validate_metadata`](#sui_system_validator_validate_metadata)
 -  [Function `validate_metadata_bcs`](#sui_system_validator_validate_metadata_bcs)
@@ -275,6 +284,51 @@ title: Module `sui_system::validator`
 </dt>
 <dd>
  Any extra fields that's not defined statically.
+</dd>
+</dl>
+
+
+</details>
+
+<a name="sui_system_validator_PqPubkeyKey"></a>
+
+## Struct `PqPubkeyKey`
+
+The key in <code><a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>.extra_fields</code> of one post-quantum public key of the validator.
+
+The value is a <code>vector&lt;u8&gt;</code>: the flag of the signature scheme, then the public key bytes.
+The key is stored in the bag because of its size. The system state object holds the metadata
+of all active validators, and transactions write that object.
+
+
+<pre><code><b>public</b> <b>struct</b> <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> <b>has</b> <b>copy</b>, drop, store
+</code></pre>
+
+
+
+<details>
+<summary>Fields</summary>
+
+
+<dl>
+<dt>
+<code>role: u8</code>
+</dt>
+<dd>
+ What the validator uses the key for. It is one of the <code>PQ_PUBKEY_ROLE_*</code> constants. A
+ validator signs checkpoints, TLS handshakes and consensus blocks with different keys, so
+ it has one post-quantum key for each of these roles.
+</dd>
+<dt>
+<code>next_epoch: bool</code>
+</dt>
+<dd>
+ False for the key that the validator uses in the current epoch. True for the key that the
+ validator registered to use from the next epoch.
+ The other validators read the keys of the committee at the start of an epoch and use them
+ for the whole epoch. A key that changed in the middle of an epoch would not match what
+ they hold. So an active validator registers a key under <code>next_epoch: <b>true</b></code>, and the epoch
+ change moves it to <code>next_epoch: <b>false</b></code>, where it replaces the current key.
 </dd>
 </dl>
 
@@ -721,12 +775,92 @@ Invalid protocol public key length.
 
 
 
+<a name="sui_system_validator_PQ_PUBKEY_ROLE_PROTOCOL"></a>
+
+The post-quantum key that signs on behalf of the validator.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_PROTOCOL">PQ_PUBKEY_ROLE_PROTOCOL</a>: u8 = 0;
+</code></pre>
+
+
+
+<a name="sui_system_validator_PQ_PUBKEY_ROLE_NETWORK"></a>
+
+The post-quantum key that authenticates the TLS connections of the validator.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_NETWORK">PQ_PUBKEY_ROLE_NETWORK</a>: u8 = 1;
+</code></pre>
+
+
+
+<a name="sui_system_validator_PQ_PUBKEY_ROLE_WORKER"></a>
+
+The post-quantum key that signs the consensus blocks of the validator.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_WORKER">PQ_PUBKEY_ROLE_WORKER</a>: u8 = 2;
+</code></pre>
+
+
+
+<a name="sui_system_validator_PQ_PUBKEY_ROLE_COUNT"></a>
+
+The roles are the values below this count.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_COUNT">PQ_PUBKEY_ROLE_COUNT</a>: u8 = 3;
+</code></pre>
+
+
+
 <a name="sui_system_validator_EInvalidProofOfPossessionLength"></a>
 
 Invalid proof of possession length.
 
 
 <pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidProofOfPossessionLength">EInvalidProofOfPossessionLength</a>: u64 = 17;
+</code></pre>
+
+
+
+<a name="sui_system_validator_EPqPubkeyNotSupported"></a>
+
+The protocol version does not support post-quantum public keys.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EPqPubkeyNotSupported">EPqPubkeyNotSupported</a>: u64 = 22;
+</code></pre>
+
+
+
+<a name="sui_system_validator_EInvalidPqPubkey"></a>
+
+Invalid post-quantum public key.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkey">EInvalidPqPubkey</a>: u64 = 23;
+</code></pre>
+
+
+
+<a name="sui_system_validator_EInvalidPqPubkeyProofOfPossession"></a>
+
+Invalid proof of possession of a post-quantum public key.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkeyProofOfPossession">EInvalidPqPubkeyProofOfPossession</a>: u64 = 24;
+</code></pre>
+
+
+
+<a name="sui_system_validator_EInvalidPqPubkeyRole"></a>
+
+Invalid role of a post-quantum public key.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkeyRole">EInvalidPqPubkeyRole</a>: u64 = 25;
 </code></pre>
 
 
@@ -1851,6 +1985,69 @@ Returns true if the validator is preactive.
 
 </details>
 
+<a name="sui_system_validator_pq_pubkeys"></a>
+
+## Function `pq_pubkeys`
+
+The current and the staged post-quantum public keys of this validator.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_pq_pubkeys">pq_pubkeys</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>): vector&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_pq_pubkeys">pq_pubkeys</a>(self: &<a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>): vector&lt;vector&lt;u8&gt;&gt; {
+    <b>let</b> <b>mut</b> pubkeys = vector[];
+    // The bag of a <a href="../sui_system/validator.md#sui_system_validator">validator</a> without post-quantum <b>public</b> keys is empty. The check avoids the
+    // dynamic field lookups <b>for</b> that <a href="../sui_system/validator.md#sui_system_validator">validator</a>.
+    <b>if</b> (!self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.is_empty()) {
+        <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_COUNT">PQ_PUBKEY_ROLE_COUNT</a>.do!(|role| {
+            vector[<b>false</b>, <b>true</b>].do!(|next_epoch| {
+                self
+                    .<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>
+                    .pq_pubkey(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch })
+                    .do!(|pubkey| pubkeys.push_back(pubkey));
+            });
+        });
+    };
+    pubkeys
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_metadata_pq_pubkey"></a>
+
+## Function `metadata_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_metadata_pq_pubkey">metadata_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">sui_system::validator::ValidatorMetadata</a>, key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">sui_system::validator::PqPubkeyKey</a>): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_metadata_pq_pubkey">metadata_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>, key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a>): Option&lt;vector&lt;u8&gt;&gt; {
+    <b>if</b> (<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.contains(key)) option::some(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields[key])
+    <b>else</b> option::none()
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="sui_system_validator_next_epoch_network_pubkey_bytes"></a>
 
 ## Function `next_epoch_network_pubkey_bytes`
@@ -2905,11 +3102,171 @@ Update Narwhal worker public key of this candidate validator
 
 </details>
 
+<a name="sui_system_validator_update_next_epoch_pq_pubkey"></a>
+
+## Function `update_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that this validator has in <code>role</code>, taking effects from
+next epoch. Returns the staged key that it replaces.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_update_next_epoch_pq_pubkey">update_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>, role: u8, pubkey: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_update_next_epoch_pq_pubkey">update_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
+): Option&lt;vector&lt;u8&gt;&gt; {
+    self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>true</b> }, pubkey, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_update_candidate_pq_pubkey"></a>
+
+## Function `update_candidate_pq_pubkey`
+
+Update the post-quantum public key that this candidate validator has in <code>role</code>. Returns the
+key that it replaces.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_update_candidate_pq_pubkey">update_candidate_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>, role: u8, pubkey: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_update_candidate_pq_pubkey">update_candidate_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
+): Option&lt;vector&lt;u8&gt;&gt; {
+    <b>assert</b>!(self.<a href="../sui_system/validator.md#sui_system_validator_is_preactive">is_preactive</a>(), <a href="../sui_system/validator.md#sui_system_validator_ENotValidatorCandidate">ENotValidatorCandidate</a>);
+    self
+        .<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>
+        .<a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>false</b> }, pubkey, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_set_pq_pubkey"></a>
+
+## Function `set_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">sui_system::validator::ValidatorMetadata</a>, key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">sui_system::validator::PqPubkeyKey</a>, pubkey: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(
+    <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>,
+    key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a>,
+    pubkey: vector&lt;u8&gt;,
+    <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
+): Option&lt;vector&lt;u8&gt;&gt; {
+    <b>assert</b>!(key.role &lt; <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_COUNT">PQ_PUBKEY_ROLE_COUNT</a>, <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkeyRole">EInvalidPqPubkeyRole</a>);
+    <a href="../sui_system/validator.md#sui_system_validator_validate_pq_pubkey">validate_pq_pubkey</a>(key.role, pubkey, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>, <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a>);
+    <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_replace_pq_pubkey">replace_pq_pubkey</a>(key, pubkey)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_replace_pq_pubkey"></a>
+
+## Function `replace_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_replace_pq_pubkey">replace_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">sui_system::validator::ValidatorMetadata</a>, key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">sui_system::validator::PqPubkeyKey</a>, pubkey: vector&lt;u8&gt;): <a href="../std/option.md#std_option_Option">std::option::Option</a>&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_replace_pq_pubkey">replace_pq_pubkey</a>(
+    <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>,
+    key: <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a>,
+    pubkey: vector&lt;u8&gt;,
+): Option&lt;vector&lt;u8&gt;&gt; {
+    <b>let</b> replaced = <b>if</b> (<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.contains(key)) {
+        option::some(<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.remove(key))
+    } <b>else</b> {
+        option::none()
+    };
+    <a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.add(key, pubkey);
+    replaced
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_validate_pq_pubkey"></a>
+
+## Function `validate_pq_pubkey`
+
+Aborts unless <code>pubkey</code> is a post-quantum public key of a supported signature scheme, and
+<code><a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a></code> is its signature over <code>role</code>, <code>pubkey</code> and <code><a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a></code>.
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_validate_pq_pubkey">validate_pq_pubkey</a>(role: u8, pubkey: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a>: <b>address</b>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>native</b> <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_validate_pq_pubkey">validate_pq_pubkey</a>(
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
+    <a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a>: <b>address</b>,
+);
+</code></pre>
+
+
+
+</details>
+
 <a name="sui_system_validator_effectuate_staged_metadata"></a>
 
 ## Function `effectuate_staged_metadata`
 
-Effectuate all staged next epoch metadata for this validator.
+Effectuate all staged next epoch metadata for this validator, except its post-quantum
+public keys.
 NOTE: this function SHOULD ONLY be called by validator_set when
 advancing an epoch.
 
@@ -2946,6 +3303,47 @@ advancing an epoch.
     <a href="../sui_system/validator.md#sui_system_validator_do_extract">do_extract</a>!(&<b>mut</b> self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_next_epoch_worker_pubkey_bytes">next_epoch_worker_pubkey_bytes</a>, |v| {
         self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_worker_pubkey_bytes">worker_pubkey_bytes</a> = v
     });
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_effectuate_staged_pq_pubkeys"></a>
+
+## Function `effectuate_staged_pq_pubkeys`
+
+Makes the staged post-quantum public keys of this validator current. Returns the keys that
+they replace.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_effectuate_staged_pq_pubkeys">effectuate_staged_pq_pubkeys</a>(self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">sui_system::validator::Validator</a>): vector&lt;vector&lt;u8&gt;&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_effectuate_staged_pq_pubkeys">effectuate_staged_pq_pubkeys</a>(self: &<b>mut</b> <a href="../sui_system/validator.md#sui_system_validator_Validator">Validator</a>): vector&lt;vector&lt;u8&gt;&gt; {
+    <b>let</b> <b>mut</b> replaced = vector[];
+    // The bag of a <a href="../sui_system/validator.md#sui_system_validator">validator</a> without post-quantum <b>public</b> keys is empty. The check avoids the
+    // dynamic field lookups <b>for</b> that <a href="../sui_system/validator.md#sui_system_validator">validator</a>.
+    <b>if</b> (!self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.is_empty()) {
+        <a href="../sui_system/validator.md#sui_system_validator_PQ_PUBKEY_ROLE_COUNT">PQ_PUBKEY_ROLE_COUNT</a>.do!(|role| {
+            <b>let</b> staged = <a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>true</b> };
+            <b>if</b> (self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.contains(staged)) {
+                <b>let</b> pubkey = self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.extra_fields.remove(staged);
+                self
+                    .<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>
+                    .<a href="../sui_system/validator.md#sui_system_validator_replace_pq_pubkey">replace_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>false</b> }, pubkey)
+                    .do!(|pubkey| replaced.push_back(pubkey));
+            }
+        });
+    };
+    replaced
 }
 </code></pre>
 

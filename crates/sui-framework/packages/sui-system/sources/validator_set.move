@@ -6,6 +6,7 @@ module sui_system::validator_set;
 use sui::bag::{Self, Bag};
 use sui::balance::Balance;
 use sui::event;
+use sui::hash;
 use sui::priority_queue as pq;
 use sui::sui::SUI;
 use sui::table::{Self, Table};
@@ -43,6 +44,8 @@ const EValidatorSetEmpty: u64 = 13;
 const EInvalidCap: u64 = 101;
 const EInvalidValidatorSelector: u64 = 14;
 const EAlreadyValidator: u64 = 15;
+/// A validator already has the post-quantum public key, as a current key or as a staged key.
+const EDuplicatePqPubkey: u64 = 16;
 
 // same as in sui_system
 const ACTIVE_VALIDATOR_ONLY: u8 = 1;
@@ -192,6 +195,17 @@ public(package) fun request_add_validator_candidate(
     self.validator_candidates.add(validator.sui_address(), validator.wrap_v1(ctx));
 }
 
+/// The key in `ValidatorSet.extra_fields` of a post-quantum public key that a candidate, pending
+/// or active validator has, as a current key or as a staged key. The value is the address of
+/// that validator.
+///
+/// The entries make a post-quantum public key unique among validators and among the roles of
+/// one validator. `pubkey_hash` is the Blake2b-256 hash of the key, because the key is about
+/// 2 KB.
+public struct RegisteredPqPubkey has copy, drop, store {
+    pubkey_hash: vector<u8>,
+}
+
 /// Called by `sui_system` to remove a validator candidate, and move them to `inactive_validators`.
 public(package) fun request_remove_validator_candidate(
     self: &mut ValidatorSet,
@@ -201,6 +215,7 @@ public(package) fun request_remove_validator_candidate(
     assert!(self.validator_candidates.contains(validator_address), ENotValidatorCandidate);
     let mut validator = self.validator_candidates.remove(validator_address).destroy();
     assert!(validator.is_preactive(), EValidatorNotCandidate);
+    validator.pq_pubkeys().do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 
     let staking_pool_id = validator.staking_pool_id();
 
@@ -480,7 +495,12 @@ public(package) fun advance_epoch(
 
     // At this point, self.active_validators are updated for next epoch.
     // Now we process the staged validator metadata.
-    self.active_validators.do_mut!(|v| v.effectuate_staged_metadata());
+    let mut replaced_pq_pubkeys = vector[];
+    self.active_validators.do_mut!(|v| {
+        v.effectuate_staged_metadata();
+        replaced_pq_pubkeys.append(v.effectuate_staged_pq_pubkeys());
+    });
+    replaced_pq_pubkeys.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 }
 
 /// This function does the following:
@@ -846,6 +866,54 @@ public(package) fun pending_validator_mut(
     &mut self.pending_active_validators[idx]
 }
 
+/// Update the post-quantum public key that the active validator `ctx.sender()` has in `role`,
+/// taking effects from next epoch.
+public(package) fun update_validator_next_epoch_pq_pubkey(
+    self: &mut ValidatorSet,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    let validator_address = ctx.sender();
+    let replaced = self
+        .active_validator_mut(validator_address)
+        .update_next_epoch_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
+    self.register_pq_pubkey(pubkey, validator_address);
+}
+
+/// Update the post-quantum public key that the candidate validator `ctx.sender()` has in `role`.
+public(package) fun update_candidate_validator_pq_pubkey(
+    self: &mut ValidatorSet,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    let validator_address = ctx.sender();
+    let replaced = self
+        .candidate_validator_mut(validator_address)
+        .update_candidate_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.unregister_pq_pubkey(pubkey));
+    self.register_pq_pubkey(pubkey, validator_address);
+}
+
+fun register_pq_pubkey(self: &mut ValidatorSet, pubkey: vector<u8>, validator_address: address) {
+    let key = RegisteredPqPubkey { pubkey_hash: hash::blake2b256(&pubkey) };
+    assert!(!self.extra_fields.contains(key), EDuplicatePqPubkey);
+    self.extra_fields.add(key, validator_address);
+}
+
+fun unregister_pq_pubkey(self: &mut ValidatorSet, pubkey: vector<u8>) {
+    let key = RegisteredPqPubkey { pubkey_hash: hash::blake2b256(&pubkey) };
+    // The epoch change calls this function, and an abort there puts the network in safe mode.
+    // A missing entry is therefore not an error.
+    if (self.extra_fields.contains(key)) {
+        self.extra_fields.remove<_, address>(key);
+    }
+}
+
 /// Get mutable reference to a candidate validator by address.
 public(package) fun candidate_validator(self: &mut ValidatorSet, validator: address): &Validator {
     assert!(self.validator_candidates.contains(validator), ENotValidatorCandidate);
@@ -957,6 +1025,7 @@ fun process_validator_departure(
     };
 
     clean_report_records_leaving_validator(validator_report_records, validator_address);
+    validator.pq_pubkeys().do!(|pubkey| self.unregister_pq_pubkey(pubkey));
 
     event::emit(ValidatorLeaveEvent {
         epoch: new_epoch,

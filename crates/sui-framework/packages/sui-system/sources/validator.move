@@ -56,8 +56,24 @@ const EInvalidCap: u64 = 101;
 const EGasPriceHigherThanThreshold: u64 = 102;
 /// Invalid protocol public key length.
 const EInvalidProtocolPubKeyLength: u64 = 16;
+/// The post-quantum key that signs on behalf of the validator.
+const PQ_PUBKEY_ROLE_PROTOCOL: u8 = 0;
+/// The post-quantum key that authenticates the TLS connections of the validator.
+const PQ_PUBKEY_ROLE_NETWORK: u8 = 1;
+/// The post-quantum key that signs the consensus blocks of the validator.
+const PQ_PUBKEY_ROLE_WORKER: u8 = 2;
+/// The roles are the values below this count.
+const PQ_PUBKEY_ROLE_COUNT: u8 = 3;
 /// Invalid proof of possession length.
 const EInvalidProofOfPossessionLength: u64 = 17;
+/// The protocol version does not support post-quantum public keys.
+const EPqPubkeyNotSupported: u64 = 22;
+/// Invalid post-quantum public key.
+const EInvalidPqPubkey: u64 = 23;
+/// Invalid proof of possession of a post-quantum public key.
+const EInvalidPqPubkeyProofOfPossession: u64 = 24;
+/// Invalid role of a post-quantum public key.
+const EInvalidPqPubkeyRole: u64 = 25;
 
 // TODO: potentially move this value to onchain config.
 const MAX_COMMISSION_RATE: u64 = 2_000; // Max rate is 20%, which is 2000 base points
@@ -107,6 +123,26 @@ public struct ValidatorMetadata has store {
     next_epoch_worker_address: Option<String>,
     /// Any extra fields that's not defined statically.
     extra_fields: Bag,
+}
+
+/// The key in `ValidatorMetadata.extra_fields` of one post-quantum public key of the validator.
+///
+/// The value is a `vector<u8>`: the flag of the signature scheme, then the public key bytes.
+/// The key is stored in the bag because of its size. The system state object holds the metadata
+/// of all active validators, and transactions write that object.
+public struct PqPubkeyKey has copy, drop, store {
+    /// What the validator uses the key for. It is one of the `PQ_PUBKEY_ROLE_*` constants. A
+    /// validator signs checkpoints, TLS handshakes and consensus blocks with different keys, so
+    /// it has one post-quantum key for each of these roles.
+    role: u8,
+    /// False for the key that the validator uses in the current epoch. True for the key that the
+    /// validator registered to use from the next epoch.
+    ///
+    /// The other validators read the keys of the committee at the start of an epoch and use them
+    /// for the whole epoch. A key that changed in the middle of an epoch would not match what
+    /// they hold. So an active validator registers a key under `next_epoch: true`, and the epoch
+    /// change moves it to `next_epoch: false`, where it replaces the current key.
+    next_epoch: bool,
 }
 
 public struct Validator has store {
@@ -530,6 +566,31 @@ public fun next_epoch_proof_of_possession(self: &Validator): &Option<vector<u8>>
     &self.metadata.next_epoch_proof_of_possession
 }
 
+/// The current and the staged post-quantum public keys of this validator.
+public(package) fun pq_pubkeys(self: &Validator): vector<vector<u8>> {
+    let mut pubkeys = vector[];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // dynamic field lookups for that validator.
+    if (!self.metadata.extra_fields.is_empty()) {
+        PQ_PUBKEY_ROLE_COUNT.do!(|role| {
+            vector[false, true].do!(|next_epoch| {
+                self
+                    .metadata
+                    .pq_pubkey(PqPubkeyKey { role, next_epoch })
+                    .do!(|pubkey| pubkeys.push_back(pubkey));
+            });
+        });
+    };
+    pubkeys
+}
+
+use fun metadata_pq_pubkey as ValidatorMetadata.pq_pubkey;
+
+fun metadata_pq_pubkey(metadata: &ValidatorMetadata, key: PqPubkeyKey): Option<vector<u8>> {
+    if (metadata.extra_fields.contains(key)) option::some(metadata.extra_fields[key])
+    else option::none()
+}
+
 public fun next_epoch_network_pubkey_bytes(self: &Validator): &Option<vector<u8>> {
     &self.metadata.next_epoch_network_pubkey_bytes
 }
@@ -870,7 +931,67 @@ public(package) fun update_candidate_worker_pubkey(
     self.metadata.validate();
 }
 
-/// Effectuate all staged next epoch metadata for this validator.
+/// Update the post-quantum public key that this validator has in `role`, taking effects from
+/// next epoch. Returns the staged key that it replaces.
+public(package) fun update_next_epoch_pq_pubkey(
+    self: &mut Validator,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+): Option<vector<u8>> {
+    self.metadata.set_pq_pubkey(PqPubkeyKey { role, next_epoch: true }, pubkey, proof_of_possession)
+}
+
+/// Update the post-quantum public key that this candidate validator has in `role`. Returns the
+/// key that it replaces.
+public(package) fun update_candidate_pq_pubkey(
+    self: &mut Validator,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+): Option<vector<u8>> {
+    assert!(self.is_preactive(), ENotValidatorCandidate);
+    self
+        .metadata
+        .set_pq_pubkey(PqPubkeyKey { role, next_epoch: false }, pubkey, proof_of_possession)
+}
+
+fun set_pq_pubkey(
+    metadata: &mut ValidatorMetadata,
+    key: PqPubkeyKey,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+): Option<vector<u8>> {
+    assert!(key.role < PQ_PUBKEY_ROLE_COUNT, EInvalidPqPubkeyRole);
+    validate_pq_pubkey(key.role, pubkey, proof_of_possession, metadata.sui_address);
+    metadata.replace_pq_pubkey(key, pubkey)
+}
+
+fun replace_pq_pubkey(
+    metadata: &mut ValidatorMetadata,
+    key: PqPubkeyKey,
+    pubkey: vector<u8>,
+): Option<vector<u8>> {
+    let replaced = if (metadata.extra_fields.contains(key)) {
+        option::some(metadata.extra_fields.remove(key))
+    } else {
+        option::none()
+    };
+    metadata.extra_fields.add(key, pubkey);
+    replaced
+}
+
+/// Aborts unless `pubkey` is a post-quantum public key of a supported signature scheme, and
+/// `proof_of_possession` is its signature over `role`, `pubkey` and `sui_address`.
+native fun validate_pq_pubkey(
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    sui_address: address,
+);
+
+/// Effectuate all staged next epoch metadata for this validator, except its post-quantum
+/// public keys.
 /// NOTE: this function SHOULD ONLY be called by validator_set when
 /// advancing an epoch.
 public(package) fun effectuate_staged_metadata(self: &mut Validator) {
@@ -896,6 +1017,27 @@ public(package) fun effectuate_staged_metadata(self: &mut Validator) {
     do_extract!(&mut self.metadata.next_epoch_worker_pubkey_bytes, |v| {
         self.metadata.worker_pubkey_bytes = v
     });
+}
+
+/// Makes the staged post-quantum public keys of this validator current. Returns the keys that
+/// they replace.
+public(package) fun effectuate_staged_pq_pubkeys(self: &mut Validator): vector<vector<u8>> {
+    let mut replaced = vector[];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // dynamic field lookups for that validator.
+    if (!self.metadata.extra_fields.is_empty()) {
+        PQ_PUBKEY_ROLE_COUNT.do!(|role| {
+            let staged = PqPubkeyKey { role, next_epoch: true };
+            if (self.metadata.extra_fields.contains(staged)) {
+                let pubkey = self.metadata.extra_fields.remove(staged);
+                self
+                    .metadata
+                    .replace_pq_pubkey(PqPubkeyKey { role, next_epoch: false }, pubkey)
+                    .do!(|pubkey| replaced.push_back(pubkey));
+            }
+        });
+    };
+    replaced
 }
 
 /// Helper macro which extracts the value from `Some` and applies `$f` to it.

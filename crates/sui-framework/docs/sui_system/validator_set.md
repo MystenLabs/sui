@@ -10,6 +10,7 @@ title: Module `sui_system::validator_set`
 -  [Struct `ValidatorJoinEvent`](#sui_system_validator_set_ValidatorJoinEvent)
 -  [Struct `ValidatorLeaveEvent`](#sui_system_validator_set_ValidatorLeaveEvent)
 -  [Struct `VotingPowerAdmissionStartEpochKey`](#sui_system_validator_set_VotingPowerAdmissionStartEpochKey)
+-  [Struct `RegisteredPqPubkey`](#sui_system_validator_set_RegisteredPqPubkey)
 -  [Constants](#@Constants_0)
 -  [Function `new`](#sui_system_validator_set_new)
 -  [Function `request_add_validator_candidate`](#sui_system_validator_set_request_add_validator_candidate)
@@ -49,6 +50,10 @@ title: Module `sui_system::validator_set`
 -  [Function `active_validator_mut`](#sui_system_validator_set_active_validator_mut)
 -  [Function `pending_validator`](#sui_system_validator_set_pending_validator)
 -  [Function `pending_validator_mut`](#sui_system_validator_set_pending_validator_mut)
+-  [Function `update_validator_next_epoch_pq_pubkey`](#sui_system_validator_set_update_validator_next_epoch_pq_pubkey)
+-  [Function `update_candidate_validator_pq_pubkey`](#sui_system_validator_set_update_candidate_validator_pq_pubkey)
+-  [Function `register_pq_pubkey`](#sui_system_validator_set_register_pq_pubkey)
+-  [Function `unregister_pq_pubkey`](#sui_system_validator_set_unregister_pq_pubkey)
 -  [Function `candidate_validator`](#sui_system_validator_set_candidate_validator)
 -  [Function `candidate_validator_mut`](#sui_system_validator_set_candidate_validator_mut)
 -  [Function `get_validator_ref`](#sui_system_validator_set_get_validator_ref)
@@ -462,6 +467,39 @@ of new validators based on a minimum voting power rather than a minimum stake.
 
 </details>
 
+<a name="sui_system_validator_set_RegisteredPqPubkey"></a>
+
+## Struct `RegisteredPqPubkey`
+
+The key in <code><a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">ValidatorSet</a>.extra_fields</code> of a post-quantum public key that a candidate, pending
+or active validator has, as a current key or as a staged key. The value is the address of
+that validator.
+
+The entries make a post-quantum public key unique among validators and among the roles of
+one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is about
+2 KB.
+
+
+<pre><code><b>public</b> <b>struct</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> <b>has</b> <b>copy</b>, drop, store
+</code></pre>
+
+
+
+<details>
+<summary>Fields</summary>
+
+
+<dl>
+<dt>
+<code>pubkey_hash: vector&lt;u8&gt;</code>
+</dt>
+<dd>
+</dd>
+</dl>
+
+
+</details>
+
 <a name="@Constants_0"></a>
 
 ## Constants
@@ -607,6 +645,16 @@ of new validators based on a minimum voting power rather than a minimum stake.
 
 
 <pre><code><b>const</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_EAlreadyValidator">EAlreadyValidator</a>: u64 = 15;
+</code></pre>
+
+
+
+<a name="sui_system_validator_set_EDuplicatePqPubkey"></a>
+
+A validator already has the post-quantum public key, as a current key or as a staged key.
+
+
+<pre><code><b>const</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_EDuplicatePqPubkey">EDuplicatePqPubkey</a>: u64 = 16;
 </code></pre>
 
 
@@ -779,6 +827,7 @@ Called by <code><a href="../sui_system/sui_system.md#sui_system_sui_system">sui_
     <b>assert</b>!(self.validator_candidates.contains(validator_address), <a href="../sui_system/validator_set.md#sui_system_validator_set_ENotValidatorCandidate">ENotValidatorCandidate</a>);
     <b>let</b> <b>mut</b> <a href="../sui_system/validator.md#sui_system_validator">validator</a> = self.validator_candidates.remove(validator_address).destroy();
     <b>assert</b>!(<a href="../sui_system/validator.md#sui_system_validator">validator</a>.is_preactive(), <a href="../sui_system/validator_set.md#sui_system_validator_set_EValidatorNotCandidate">EValidatorNotCandidate</a>);
+    <a href="../sui_system/validator.md#sui_system_validator">validator</a>.pq_pubkeys().do!(|pubkey| self.<a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
     <b>let</b> staking_pool_id = <a href="../sui_system/validator.md#sui_system_validator">validator</a>.staking_pool_id();
     // Remove the <a href="../sui_system/validator.md#sui_system_validator">validator</a>'s staking pool from mappings.
     self.<a href="../sui_system/validator_set.md#sui_system_validator_set_staking_pool_mappings">staking_pool_mappings</a>.remove(staking_pool_id);
@@ -1231,7 +1280,12 @@ It does the following things:
     <a href="../sui_system/voting_power.md#sui_system_voting_power_set_voting_power">voting_power::set_voting_power</a>(&<b>mut</b> self.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>, new_total_stake);
     // At this point, self.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a> are updated <b>for</b> next epoch.
     // Now we process the staged <a href="../sui_system/validator.md#sui_system_validator">validator</a> metadata.
-    self.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>.do_mut!(|v| v.effectuate_staged_metadata());
+    <b>let</b> <b>mut</b> replaced_pq_pubkeys = vector[];
+    self.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>.do_mut!(|v| {
+        v.effectuate_staged_metadata();
+        replaced_pq_pubkeys.append(v.effectuate_staged_pq_pubkeys());
+    });
+    replaced_pq_pubkeys.do!(|pubkey| self.<a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
 }
 </code></pre>
 
@@ -2083,6 +2137,134 @@ Get mutable reference to a pending validator by address.
 
 </details>
 
+<a name="sui_system_validator_set_update_validator_next_epoch_pq_pubkey"></a>
+
+## Function `update_validator_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that the active validator <code>ctx.sender()</code> has in <code>role</code>,
+taking effects from next epoch.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">sui_system::validator_set::ValidatorSet</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">ValidatorSet</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    <b>let</b> validator_address = ctx.sender();
+    <b>let</b> replaced = self
+        .<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validator_mut">active_validator_mut</a>(validator_address)
+        .update_next_epoch_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.<a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
+    self.<a href="../sui_system/validator_set.md#sui_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(pubkey, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_set_update_candidate_validator_pq_pubkey"></a>
+
+## Function `update_candidate_validator_pq_pubkey`
+
+Update the post-quantum public key that the candidate validator <code>ctx.sender()</code> has in <code>role</code>.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">sui_system::validator_set::ValidatorSet</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">ValidatorSet</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    <b>let</b> validator_address = ctx.sender();
+    <b>let</b> replaced = self
+        .<a href="../sui_system/validator_set.md#sui_system_validator_set_candidate_validator_mut">candidate_validator_mut</a>(validator_address)
+        .update_candidate_pq_pubkey(role, pubkey, proof_of_possession);
+    replaced.do!(|pubkey| self.<a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
+    self.<a href="../sui_system/validator_set.md#sui_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(pubkey, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_set_register_pq_pubkey"></a>
+
+## Function `register_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">sui_system::validator_set::ValidatorSet</a>, pubkey: vector&lt;u8&gt;, validator_address: <b>address</b>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">ValidatorSet</a>, pubkey: vector&lt;u8&gt;, validator_address: <b>address</b>) {
+    <b>let</b> key = <a href="../sui_system/validator_set.md#sui_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> { pubkey_hash: hash::blake2b256(&pubkey) };
+    <b>assert</b>!(!self.extra_fields.contains(key), <a href="../sui_system/validator_set.md#sui_system_validator_set_EDuplicatePqPubkey">EDuplicatePqPubkey</a>);
+    self.extra_fields.add(key, validator_address);
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_validator_set_unregister_pq_pubkey"></a>
+
+## Function `unregister_pq_pubkey`
+
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">sui_system::validator_set::ValidatorSet</a>, pubkey: vector&lt;u8&gt;)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorSet">ValidatorSet</a>, pubkey: vector&lt;u8&gt;) {
+    <b>let</b> key = <a href="../sui_system/validator_set.md#sui_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> { pubkey_hash: hash::blake2b256(&pubkey) };
+    // The epoch change calls this function, and an <b>abort</b> there puts the network in safe mode.
+    // A missing <b>entry</b> is therefore not an error.
+    <b>if</b> (self.extra_fields.contains(key)) {
+        self.extra_fields.remove&lt;_, <b>address</b>&gt;(key);
+    }
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="sui_system_validator_set_candidate_validator"></a>
 
 ## Function `candidate_validator`
@@ -2325,6 +2507,7 @@ Remove <code><a href="../sui_system/validator.md#sui_system_validator">validator
         self.at_risk_validators.remove(&validator_address);
     };
     <a href="../sui_system/validator_set.md#sui_system_validator_set_clean_report_records_leaving_validator">clean_report_records_leaving_validator</a>(validator_report_records, validator_address);
+    <a href="../sui_system/validator.md#sui_system_validator">validator</a>.pq_pubkeys().do!(|pubkey| self.<a href="../sui_system/validator_set.md#sui_system_validator_set_unregister_pq_pubkey">unregister_pq_pubkey</a>(pubkey));
     event::emit(<a href="../sui_system/validator_set.md#sui_system_validator_set_ValidatorLeaveEvent">ValidatorLeaveEvent</a> {
         epoch: new_epoch,
         validator_address,

@@ -50,6 +50,8 @@ title: Module `sui_system::sui_system_state_inner`
 -  [Function `update_candidate_validator_worker_pubkey`](#sui_system_sui_system_state_inner_update_candidate_validator_worker_pubkey)
 -  [Function `update_validator_next_epoch_network_pubkey`](#sui_system_sui_system_state_inner_update_validator_next_epoch_network_pubkey)
 -  [Function `update_candidate_validator_network_pubkey`](#sui_system_sui_system_state_inner_update_candidate_validator_network_pubkey)
+-  [Function `update_validator_next_epoch_pq_pubkey`](#sui_system_sui_system_state_inner_update_validator_next_epoch_pq_pubkey)
+-  [Function `update_candidate_validator_pq_pubkey`](#sui_system_sui_system_state_inner_update_candidate_validator_pq_pubkey)
 -  [Function `advance_epoch`](#sui_system_sui_system_state_inner_advance_epoch)
 -  [Function `epoch`](#sui_system_sui_system_state_inner_epoch)
 -  [Function `protocol_version`](#sui_system_sui_system_state_inner_protocol_version)
@@ -2185,6 +2187,69 @@ Not checked for duplicates. Uniqueness check is performed in <code><a href="../s
         .<a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_validators">validators</a>
         .candidate_validator_mut(ctx.sender())
         .update_candidate_network_pubkey(network_pubkey)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_sui_system_state_inner_update_validator_next_epoch_pq_pubkey"></a>
+
+## Function `update_validator_next_epoch_pq_pubkey`
+
+Update the post-quantum public key that a validator has in <code>role</code>.
+The change will only take effects starting from the next epoch.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_SuiSystemStateInnerV2">sui_system::sui_system_state_inner::SuiSystemStateInnerV2</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_SuiSystemStateInnerV2">SuiSystemStateInnerV2</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self.<a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_validators">validators</a>.<a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_validator_next_epoch_pq_pubkey">update_validator_next_epoch_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_sui_system_state_inner_update_candidate_validator_pq_pubkey"></a>
+
+## Function `update_candidate_validator_pq_pubkey`
+
+Update the post-quantum public key that a candidate validator has in <code>role</code>.
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(self: &<b>mut</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_SuiSystemStateInnerV2">sui_system::sui_system_state_inner::SuiSystemStateInnerV2</a>, role: u8, pubkey: vector&lt;u8&gt;, proof_of_possession: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(package) <b>fun</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(
+    self: &<b>mut</b> <a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_SuiSystemStateInnerV2">SuiSystemStateInnerV2</a>,
+    role: u8,
+    pubkey: vector&lt;u8&gt;,
+    proof_of_possession: vector&lt;u8&gt;,
+    ctx: &TxContext,
+) {
+    self.<a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_validators">validators</a>.<a href="../sui_system/sui_system_state_inner.md#sui_system_sui_system_state_inner_update_candidate_validator_pq_pubkey">update_candidate_validator_pq_pubkey</a>(role, pubkey, proof_of_possession, ctx)
 }
 </code></pre>
 

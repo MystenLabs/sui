@@ -848,6 +848,29 @@ public(package) fun update_candidate_validator_network_pubkey(
         .update_candidate_network_pubkey(network_pubkey)
 }
 
+/// Update the post-quantum public key that a validator has in `role`.
+/// The change will only take effects starting from the next epoch.
+public(package) fun update_validator_next_epoch_pq_pubkey(
+    self: &mut SuiSystemStateInnerV2,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    self.validators.update_validator_next_epoch_pq_pubkey(role, pubkey, proof_of_possession, ctx)
+}
+
+/// Update the post-quantum public key that a candidate validator has in `role`.
+public(package) fun update_candidate_validator_pq_pubkey(
+    self: &mut SuiSystemStateInnerV2,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    self.validators.update_candidate_validator_pq_pubkey(role, pubkey, proof_of_possession, ctx)
+}
+
 /// This function should be called at the end of an epoch, and advances the system to the next epoch.
 /// It does the following things:
 /// 1. Add storage charge to the storage fund.
