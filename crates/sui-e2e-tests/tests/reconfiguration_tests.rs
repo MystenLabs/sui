@@ -15,7 +15,7 @@ use sui_swarm_config::genesis_config::{
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
-use sui_types::base_types::SuiAddress;
+use sui_types::base_types::{SequenceNumber, SuiAddress};
 use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
@@ -1362,19 +1362,34 @@ fn assert_abort(effects: &TransactionEffects, module: &str, code: u64) {
     );
 }
 
+fn system_state_version(test_cluster: &TestCluster) -> SequenceNumber {
+    test_cluster.fullnode_handle.sui_node.with(|node| {
+        node.state()
+            .get_object_store()
+            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+            .unwrap()
+            .version()
+    })
+}
+
 fn read_pq_pubkey(
     test_cluster: &TestCluster,
     address: SuiAddress,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> Option<Vec<u8>> {
+    let version = system_state_version(test_cluster);
+    read_pq_pubkey_at(test_cluster, address, role, next_epoch, version)
+}
+
+fn read_pq_pubkey_at(
+    test_cluster: &TestCluster,
+    address: SuiAddress,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+    system_state_version: SequenceNumber,
+) -> Option<Vec<u8>> {
     test_cluster.fullnode_handle.sui_node.with(|node| {
-        let system_state_version = node
-            .state()
-            .get_object_store()
-            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
-            .unwrap()
-            .version();
         let validators = match node
             .state()
             .get_sui_system_state_object_for_testing()
@@ -1486,13 +1501,25 @@ async fn test_validator_pq_pubkey_rotation() {
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, network, false),
-        Some(first_pubkey)
+        Some(first_pubkey.clone())
     );
+    let version_before_epoch_change = system_state_version(&test_cluster);
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, network, false),
-        Some(second_pubkey)
+        Some(second_pubkey.clone())
     );
+    let read_before_epoch_change = |next_epoch| {
+        read_pq_pubkey_at(
+            &test_cluster,
+            address,
+            network,
+            next_epoch,
+            version_before_epoch_change,
+        )
+    };
+    assert_eq!(read_before_epoch_change(false), Some(first_pubkey));
+    assert_eq!(read_before_epoch_change(true), Some(second_pubkey));
     assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, ValidatorPqPubkeyRole::Worker, false),

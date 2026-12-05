@@ -168,7 +168,8 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 ///
 /// The key is read as of `system_state_version`, a version of the Sui system state object. The
 /// epoch change replaces the current key with the staged key, so the latest key can belong to a
-/// later epoch than the system state that the caller holds.
+/// later epoch than the system state that the caller holds. The node must still hold the objects
+/// of `system_state_version`: after the pruner removed them, the read finds no key.
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
