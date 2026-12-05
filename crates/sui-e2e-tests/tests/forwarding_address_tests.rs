@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(msim)]
+#![cfg(msim)]
+
 use sui_core::authority::framework_injection;
 use sui_macros::sim_test;
 use sui_types::SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID;
@@ -27,7 +28,6 @@ async fn test_create_forwarding_address_registry_object_at_upgrade() {
 
     // Protocol version 132 runs on an execution version that cannot load the framework of this
     // binary, so the upgrade installs the framework snapshot of that version.
-    #[cfg(msim)]
     for package in sui_framework_snapshot::load_bytecode_snapshot(132).unwrap() {
         framework_injection::set_override(package.id, package.modules().clone());
     }
