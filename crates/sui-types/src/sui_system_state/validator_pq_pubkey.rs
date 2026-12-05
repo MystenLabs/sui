@@ -9,11 +9,11 @@
 
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
-use crate::base_types::SuiAddress;
+use crate::base_types::{SequenceNumber, SuiAddress};
 use crate::crypto::{DefaultHash, SignatureScheme};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::{SuiErrorKind, SuiResult};
-use crate::storage::ObjectStore;
+use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
@@ -165,9 +165,14 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 
 /// Reads the post-quantum public key that the validator with `metadata` registered for `role`.
 /// With `next_epoch`, reads the key that the validator staged for the next epoch.
+///
+/// The key is read as of `system_state_version`, a version of the Sui system state object. The
+/// epoch change replaces the current key with the staged key, so the latest key can belong to a
+/// later epoch than the system state that the caller holds.
 pub fn get_validator_pq_public_key(
-    object_store: &dyn ObjectStore,
+    object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
+    system_state_version: SequenceNumber,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
@@ -180,8 +185,9 @@ pub fn get_validator_pq_public_key(
         key,
         PqPubkeyKey::get_type_tag(),
     )
-    .into_unbounded_id()?
-    .load_object(object_store) else {
+    .into_id_with_bound(system_state_version)?
+    .load_object(object_resolver)?
+    else {
         return Ok(None);
     };
     let bytes: Vec<u8> = field.load_value()?;
