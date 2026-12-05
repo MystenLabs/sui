@@ -63,7 +63,7 @@ use sui_types::messages_consensus::{
     VersionedDkgConfirmation, check_total_jwk_size,
 };
 use sui_types::node_role::{FullNodeSyncMode, NodeRole};
-use sui_types::signature::GenericSignature;
+use sui_types::signature::{GenericSignature, VerifyParams};
 use sui_types::storage::{BackingPackageStore, InputKey, ObjectStore};
 use sui_types::sui_system_state::epoch_start_sui_system_state::{
     EpochStartSystemState, EpochStartSystemStateTrait,
@@ -954,21 +954,14 @@ impl AuthorityPerEpochStore {
             .map(|s| OIDCProvider::from_str(s).expect("Invalid provider string"))
             .collect::<Vec<_>>();
 
+        let mut verify_params = VerifyParams::from_protocol_config(&protocol_config);
+        verify_params.zk_login_env = zklogin_env;
+        verify_params.supported_providers = supported_providers;
         let signature_verifier = SignatureVerifier::new(
             committee.clone(),
             object_store.clone(),
             signature_verifier_metrics,
-            supported_providers,
-            zklogin_env,
-            protocol_config.zklogin_circuit_mode(),
-            protocol_config.verify_legacy_zklogin_address(),
-            protocol_config.accept_zklogin_in_multisig(),
-            protocol_config.accept_passkey_in_multisig(),
-            protocol_config.mldsa65_auth(),
-            protocol_config.zklogin_max_epoch_upper_bound_delta(),
-            protocol_config.additional_multisig_checks(),
-            protocol_config.validate_zklogin_public_identifier(),
-            protocol_config.secp256r1_strict_public_keys(),
+            verify_params,
             protocol_config.address_aliases(),
         );
 

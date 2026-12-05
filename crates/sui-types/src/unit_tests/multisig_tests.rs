@@ -9,7 +9,7 @@ use crate::{
         ZkLoginPublicIdentifier, get_key_pair, get_key_pair_from_rng,
     },
     multisig::{MAX_SIGNER_IN_MULTISIG, MultiSig, as_indices},
-    multisig_legacy::bitmap_to_u16,
+    multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy, bitmap_to_u16},
     signature::{AuthenticatorTrait, GenericSignature, VerifyParams},
     signature_verification::VerifiedDigestCache,
     utils::{
@@ -29,11 +29,68 @@ use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId, OIDCProvider, ZkLoginInputs, p
 use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
 use fastcrypto_zkp::zk_login_utils::Bn254FrElement;
 use imbl::hashmap::HashMap as ImHashMap;
+use mysten_common::ZipDebugEqIteratorExt;
 use once_cell::sync::OnceCell;
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 use std::{str::FromStr, sync::Arc};
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+
+#[test]
+fn classical_auth_flags_gate_single_and_multisig_signatures() {
+    let msg = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage {
+            message: b"signature scheme gates".to_vec(),
+        },
+    );
+    let config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
+    let allowed = VerifyParams::from_protocol_config(&config);
+
+    for (kp, (flag, scheme)) in keys().into_iter().zip_debug_eq([
+        ("ed25519_auth", "ed25519"),
+        ("secp256k1_auth", "secp256k1"),
+        ("secp256r1_auth", "secp256r1"),
+    ]) {
+        let pk = kp.public();
+        let address = SuiAddress::from(&pk);
+        let sig: GenericSignature = Signature::new_secure(&msg, &kp).into();
+        let multisig_pk = MultiSigPublicKey::new(vec![pk.clone()], vec![1], 1).unwrap();
+        let multisig_address = SuiAddress::from(&multisig_pk);
+        let multisig = MultiSig::combine(vec![sig.clone()], multisig_pk).unwrap();
+        let legacy_pk = MultiSigPublicKeyLegacy::new(vec![pk], vec![1], 1).unwrap();
+        let legacy = MultiSigLegacy::combine(vec![sig.clone()], legacy_pk).unwrap();
+
+        let mut config = config.clone();
+        config.set_feature_flag_for_testing(flag.to_string(), false);
+        let disabled = VerifyParams::from_protocol_config(&config);
+
+        for (sig, author) in [
+            (sig, address),
+            (GenericSignature::MultiSig(multisig), multisig_address),
+            (GenericSignature::MultiSigLegacy(legacy), multisig_address),
+        ] {
+            let verify = |params| {
+                sig.verify_authenticator(
+                    &msg,
+                    author,
+                    0,
+                    params,
+                    Arc::new(VerifiedDigestCache::new_empty()),
+                )
+            };
+            verify(&allowed).unwrap();
+            let err = verify(&disabled).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("{scheme} signatures not supported")),
+                "{err}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_combine_sigs() {
     let kp1: SuiKeyPair = SuiKeyPair::Ed25519(get_key_pair().1);
@@ -467,6 +524,27 @@ fn zklogin_in_multisig_works_with_both_addresses() {
         matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error }) if error.contains("JWK not found"))
     );
 
+    let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
+    assert!(config.accept_zklogin_in_multisig());
+    config.set_zklogin_auth_for_testing(false);
+    let params = VerifyParams::from_protocol_config(&config);
+    let zklogin_address = SuiAddress::from(&zklogin_sig.to_public_key().unwrap());
+    for (sig, author) in [
+        (zklogin_sig, zklogin_address),
+        (GenericSignature::MultiSig(multisig), multisig_address),
+    ] {
+        let err = sig
+            .verify_authenticator(
+                intent_msg,
+                author,
+                0,
+                &params,
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("zklogin is not enabled"), "{err}");
+    }
+
     // initialize zklogin pk (pk1_padd) with padded address seed
     let pk1_padded = PublicKey::ZkLogin(
         ZkLoginPublicIdentifier::new(
@@ -736,11 +814,9 @@ fn test_multisig_mldsa65_hybrid() {
 /// until `reject_mldsa65_in_legacy_multisig` closes the legacy format.
 #[test]
 fn test_multisig_mldsa65_member_gated_by_protocol_config() {
-    use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
     use crate::transaction::{
         GasData, SenderSignedData, TransactionData, TransactionKind, TxValidityCheckContext,
     };
-    use sui_protocol_config::ProtocolConfig;
 
     let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
     let ed_kp2 = SuiKeyPair::Ed25519(get_key_pair().1);

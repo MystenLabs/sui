@@ -185,6 +185,8 @@ impl AuthenticatorTrait for ZkLoginAuthenticator {
     where
         T: Serialize,
     {
+        aux_verify_data.check_signature_scheme(SignatureScheme::ZkLoginAuthenticator)?;
+
         // Always evaluate the unpadded address derivation.
         if author != SuiAddress::try_from_unpadded(&self.inputs)? {
             // If the verify_legacy_zklogin_address flag is set, also evaluate the padded address derivation.

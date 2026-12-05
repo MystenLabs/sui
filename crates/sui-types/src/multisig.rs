@@ -169,6 +169,7 @@ impl AuthenticatorTrait for MultiSig {
                     })?;
             let res = match sig {
                 CompressedSignature::Ed25519(s) => {
+                    verify_params.check_signature_scheme(SignatureScheme::ED25519)?;
                     if verify_params.additional_multisig_checks
                         && !matches!(subsig_pubkey.scheme(), SignatureScheme::ED25519)
                     {
@@ -194,6 +195,7 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::Secp256k1(s) => {
+                    verify_params.check_signature_scheme(SignatureScheme::Secp256k1)?;
                     if verify_params.additional_multisig_checks
                         && !matches!(subsig_pubkey.scheme(), SignatureScheme::Secp256k1)
                     {
@@ -219,6 +221,7 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::Secp256r1(s) => {
+                    verify_params.check_signature_scheme(SignatureScheme::Secp256r1)?;
                     if verify_params.additional_multisig_checks
                         && !matches!(subsig_pubkey.scheme(), SignatureScheme::Secp256r1)
                     {
@@ -243,6 +246,7 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::MLDSA65(s) => {
+                    verify_params.check_signature_scheme(SignatureScheme::MLDSA65)?;
                     if verify_params.additional_multisig_checks
                         && !matches!(subsig_pubkey.scheme(), SignatureScheme::MLDSA65)
                     {

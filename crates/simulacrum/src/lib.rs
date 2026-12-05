@@ -292,19 +292,7 @@ impl<R, S: store::SimulatorStore> Simulacrum<R, S> {
     /// Signature flags from the simulated protocol config, like a validator's.
     /// Execution here skips `validity_check`, so nothing else gates a scheme.
     fn verify_params(&self) -> VerifyParams {
-        let config = self.epoch_state.protocol_config();
-        VerifyParams {
-            zklogin_circuit_mode: config.zklogin_circuit_mode(),
-            verify_legacy_zklogin_address: config.verify_legacy_zklogin_address(),
-            accept_zklogin_in_multisig: config.accept_zklogin_in_multisig(),
-            accept_passkey_in_multisig: config.accept_passkey_in_multisig(),
-            accept_mldsa65_in_multisig: config.mldsa65_auth(),
-            zklogin_max_epoch_upper_bound_delta: config.zklogin_max_epoch_upper_bound_delta(),
-            additional_multisig_checks: config.additional_multisig_checks(),
-            validate_zklogin_public_identifier: config.validate_zklogin_public_identifier(),
-            secp256r1_strict_public_keys: config.secp256r1_strict_public_keys(),
-            ..Default::default()
-        }
+        VerifyParams::from_protocol_config(self.epoch_state.protocol_config())
     }
 
     /// Attempts to execute the provided Transaction.

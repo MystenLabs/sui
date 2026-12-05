@@ -7,7 +7,7 @@ use crate::crypto::{
     ZkLoginAuthenticatorAsBytes,
 };
 use crate::digests::ZKLoginInputsDigest;
-use crate::error::{SuiError, SuiErrorKind};
+use crate::error::{SuiError, SuiErrorKind, UserInputError};
 use crate::multisig_legacy::MultiSigLegacy;
 use crate::passkey_authenticator::PasskeyAuthenticator;
 use crate::signature_verification::VerifiedDigestCache;
@@ -30,6 +30,8 @@ use serde::Serialize;
 use shared_crypto::intent::IntentMessage;
 use std::hash::Hash;
 use std::sync::Arc;
+use sui_protocol_config::ProtocolConfig;
+
 #[derive(Debug, Clone)]
 pub struct VerifyParams {
     // map from JwkId (iss, kid) => JWK
@@ -40,6 +42,8 @@ pub struct VerifyParams {
     // fallback to v1, 2 = v2 circuit only.
     pub zklogin_circuit_mode: u64,
     pub verify_legacy_zklogin_address: bool,
+    pub accept_zklogin: bool,
+    pub accept_passkey: bool,
     pub accept_zklogin_in_multisig: bool,
     pub accept_passkey_in_multisig: bool,
     pub accept_mldsa65_in_multisig: bool,
@@ -47,11 +51,12 @@ pub struct VerifyParams {
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
     pub secp256r1_strict_public_keys: bool,
+    pub ed25519_auth: bool,
+    pub secp256k1_auth: bool,
+    pub secp256r1_auth: bool,
 }
 
-/// For verifiers with no protocol config, like keytool. Every bool flag but
-/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65, so a
-/// pass means the signature is valid, not that a network accepts the scheme.
+/// For verifiers with no protocol config, like keytool. All user signature schemes are accepted.
 /// A zkLogin proof still cannot verify with these alone, since the JWK map is
 /// empty. Validators take the flags from the protocol config.
 impl Default for VerifyParams {
@@ -62,6 +67,8 @@ impl Default for VerifyParams {
             zk_login_env: Default::default(),
             zklogin_circuit_mode: 0,
             verify_legacy_zklogin_address: true,
+            accept_zklogin: true,
+            accept_passkey: true,
             accept_zklogin_in_multisig: true,
             accept_passkey_in_multisig: true,
             accept_mldsa65_in_multisig: true,
@@ -71,6 +78,9 @@ impl Default for VerifyParams {
             validate_zklogin_public_identifier: true,
             // Off: keys accepted before the flag must still verify.
             secp256r1_strict_public_keys: false,
+            ed25519_auth: true,
+            secp256k1_auth: true,
+            secp256r1_auth: true,
         }
     }
 }
@@ -100,8 +110,53 @@ impl VerifyParams {
             zklogin_max_epoch_upper_bound_delta,
             additional_multisig_checks,
             validate_zklogin_public_identifier,
-            secp256r1_strict_public_keys: false,
+            ..Self::default()
         }
+    }
+
+    pub fn from_protocol_config(config: &ProtocolConfig) -> Self {
+        Self {
+            zklogin_circuit_mode: config.zklogin_circuit_mode(),
+            verify_legacy_zklogin_address: config.verify_legacy_zklogin_address(),
+            accept_zklogin: config.zklogin_auth(),
+            accept_passkey: config.passkey_auth(),
+            accept_zklogin_in_multisig: config.accept_zklogin_in_multisig(),
+            accept_passkey_in_multisig: config.accept_passkey_in_multisig(),
+            accept_mldsa65_in_multisig: config.mldsa65_auth(),
+            zklogin_max_epoch_upper_bound_delta: config.zklogin_max_epoch_upper_bound_delta(),
+            additional_multisig_checks: config.additional_multisig_checks(),
+            validate_zklogin_public_identifier: config.validate_zklogin_public_identifier(),
+            secp256r1_strict_public_keys: config.secp256r1_strict_public_keys(),
+            ed25519_auth: config.ed25519_auth(),
+            secp256k1_auth: config.secp256k1_auth(),
+            secp256r1_auth: config.secp256r1_auth(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn check_signature_scheme(&self, scheme: SignatureScheme) -> SuiResult {
+        let name = match scheme {
+            SignatureScheme::ED25519 if !self.ed25519_auth => "ed25519",
+            SignatureScheme::Secp256k1 if !self.secp256k1_auth => "secp256k1",
+            SignatureScheme::Secp256r1 if !self.secp256r1_auth => "secp256r1",
+            SignatureScheme::MLDSA65 if !self.accept_mldsa65_in_multisig => "ML-DSA-65",
+            SignatureScheme::ZkLoginAuthenticator if !self.accept_zklogin => "zklogin",
+            SignatureScheme::PasskeyAuthenticator if !self.accept_passkey => "passkey",
+            _ => return Ok(()),
+        };
+        let error = match scheme {
+            SignatureScheme::ZkLoginAuthenticator | SignatureScheme::PasskeyAuthenticator => {
+                SuiErrorKind::UserInputError {
+                    error: UserInputError::Unsupported(format!(
+                        "{name} is not enabled on this network"
+                    )),
+                }
+            }
+            _ => SuiErrorKind::InvalidSignature {
+                error: format!("{name} signatures not supported"),
+            },
+        };
+        Err(error.into())
     }
 
     /// Whether ML-DSA-65 signatures are accepted, standalone or as a multisig
@@ -445,15 +500,9 @@ impl AuthenticatorTrait for Signature {
     where
         T: Serialize,
     {
-        // Same gate as the multisig member check, so the ML-DSA verifier never runs on a
-        // network that has not enabled the scheme. Fullnodes verify before `validity_check`.
-        if self.scheme() == SignatureScheme::MLDSA65 && !verify_params.accept_mldsa65_in_multisig {
-            return Err(SuiErrorKind::InvalidSignature {
-                error: "ML-DSA-65 signatures not supported".to_string(),
-            }
-            .into());
-        }
+        let scheme = self.scheme();
+        verify_params.check_signature_scheme(scheme)?;
         verify_params.reject_compact_signature_key(self)?;
-        self.verify_secure(value, author, self.scheme())
+        self.verify_secure(value, author, scheme)
     }
 }
