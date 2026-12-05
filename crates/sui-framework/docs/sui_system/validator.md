@@ -3125,9 +3125,7 @@ next epoch. Returns the staged key that it replaces.
     pubkey: vector&lt;u8&gt;,
     <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;,
 ): Option&lt;vector&lt;u8&gt;&gt; {
-    self
-        .<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>
-        .<a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>true</b> }, pubkey, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>)
+    self.<a href="../sui_system/validator.md#sui_system_validator_metadata">metadata</a>.<a href="../sui_system/validator.md#sui_system_validator_set_pq_pubkey">set_pq_pubkey</a>(<a href="../sui_system/validator.md#sui_system_validator_PqPubkeyKey">PqPubkeyKey</a> { role, next_epoch: <b>true</b> }, pubkey, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>)
 }
 </code></pre>
 
