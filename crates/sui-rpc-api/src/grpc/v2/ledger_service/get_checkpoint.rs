@@ -43,7 +43,17 @@ pub fn get_checkpoint(
         })?;
         FieldMaskTree::from(read_mask)
     };
+    read_stored_checkpoint(service, request.checkpoint_id, &read_mask)
+        .map(GetCheckpointResponse::new)
+}
 
+/// Reads and renders the checkpoint `checkpoint_id` names (the latest one if none) with the
+/// validated `read_mask`, refusing a checkpoint below the serving floor as pruned.
+pub(crate) fn read_stored_checkpoint(
+    service: &RpcService,
+    checkpoint_id: Option<CheckpointId>,
+    read_mask: &FieldMaskTree,
+) -> Result<Checkpoint, RpcError> {
     // The floor never falls, so a checkpoint below it before the reads is refused without
     // reading its contents. That check is only a shortcut: the one that counts reads the floor
     // again after the reads, because pruning can delete the checkpoint or the data it needs while
@@ -53,12 +63,8 @@ pub fn get_checkpoint(
     // floor read afterwards. A checkpoint below the floor is reported as pruned whatever the reads
     // returned, also while it is still stored.
     let floor_before_reads = service.reader.get_lowest_available_checkpoint()?;
-    let (sequence_number, checkpoint) = read_checkpoint(
-        service,
-        request.checkpoint_id,
-        &read_mask,
-        floor_before_reads,
-    );
+    let (sequence_number, checkpoint) =
+        read_checkpoint(service, checkpoint_id, read_mask, floor_before_reads);
 
     let lowest_available_checkpoint = service.reader.get_lowest_available_checkpoint()?;
     if let Some(sequence_number) = sequence_number
@@ -66,7 +72,7 @@ pub fn get_checkpoint(
     {
         return Err(below_serving_floor(lowest_available_checkpoint));
     }
-    checkpoint.map(GetCheckpointResponse::new)
+    checkpoint
 }
 
 /// Reads the checkpoint `checkpoint_id` names (the latest one if none). Returns the checkpoint's
