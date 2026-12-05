@@ -25,11 +25,15 @@ use sui_types::execution_status::{
     TypeArgumentError,
 };
 use sui_types::full_checkpoint_content::{CheckpointData, CheckpointTransaction};
-use sui_types::messages_checkpoint::{CertifiedCheckpointSummary, CheckpointCommitment};
+use sui_types::messages_checkpoint::{
+    CertifiedCheckpointSummary, CheckpointCommitment, PqCertifiedCheckpointSummary,
+    PqSignedCheckpointSummary,
+};
 use sui_types::messages_consensus::ConsensusDeterminedVersionAssignments;
 use sui_types::messages_grpc::ObjectInfoRequestKind;
 use sui_types::move_package::TypeOrigin;
 use sui_types::object::Object;
+use sui_types::pq_sign_info::PqStrongQuorumSignInfo;
 use sui_types::transaction::{
     AllowedProposers, GenesisObject, Reservation, SenderSignedData, SharedObjectMutability,
     StoredExecutionTimeObservations, TransactionData, WithdrawFrom, WithdrawalTypeArg,
@@ -296,6 +300,15 @@ fn get_registry() -> Result<Registry> {
 
     tracer
         .trace_type::<CertifiedCheckpointSummary>(&samples)
+        .unwrap();
+
+    let pq_quorum_sig: PqStrongQuorumSignInfo = quorum_sig.into();
+    tracer.trace_value(&mut samples, &pq_quorum_sig).unwrap();
+    tracer
+        .trace_type::<PqCertifiedCheckpointSummary>(&samples)
+        .unwrap();
+    tracer
+        .trace_type::<PqSignedCheckpointSummary>(&samples)
         .unwrap();
 
     let event = Event {
