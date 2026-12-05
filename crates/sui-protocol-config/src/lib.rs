@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 146;
+const MAX_PROTOCOL_VERSION: u64 = 147;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -457,6 +457,8 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
+// Version 147: Enable sharing denied signature schemes between validators via consensus on
+//              devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1382,6 +1384,11 @@ struct FeatureFlags {
     // If true, validators may broadcast `UpdateTransactionDenyConfig` consensus messages.
     #[serde(skip_serializing_if = "is_false")]
     share_transaction_deny_config_in_consensus: bool,
+
+    // If true, validators may broadcast `SharedTransactionDenyConfig::V2`, which adds denied
+    // signature schemes. Requires `share_transaction_deny_config_in_consensus`.
+    #[serde(skip_serializing_if = "is_false")]
+    share_transaction_deny_config_v2: bool,
 
     // Enables more granular post-execution checks.
     #[serde(skip_serializing_if = "is_false")]
@@ -5226,6 +5233,11 @@ impl ProtocolConfig {
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
+                }
+                147 => {
+                    if chain != Chain::Mainnet && chain != Chain::Testnet {
+                        cfg.feature_flags.share_transaction_deny_config_v2 = true;
+                    }
                 }
                 // Use this template when making changes:
                 //

@@ -20,6 +20,7 @@ use sui_swarm_config::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT};
 use sui_swarm_config::network_config::NetworkConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::{ObjectID, ObjectRef, SuiAddress};
+use sui_types::crypto::SignatureScheme;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
@@ -34,7 +35,8 @@ use sui_types::transaction::{
 use sui_types::transaction_executor::TransactionChecks;
 use sui_types::utils::get_zklogin_user_address;
 use sui_types::utils::{
-    make_zklogin_tx, to_sender_signed_transaction, to_sender_signed_transaction_with_multi_signers,
+    make_upgraded_multisig_tx, make_zklogin_tx, to_sender_signed_transaction,
+    to_sender_signed_transaction_with_multi_signers,
 };
 
 const ACCOUNT_NUM: usize = 5;
@@ -242,6 +244,48 @@ async fn test_zklogin_transaction_disabled() {
     .await;
     let (_, tx1, _) = make_zklogin_tx(get_zklogin_user_address(), false);
     assert_denied(&process_zklogin_tx(tx1, &state1));
+}
+
+#[sim_test]
+async fn test_signature_scheme_denied() {
+    let deny = |scheme| {
+        TransactionDenyConfigBuilder::new()
+            .add_denied_signature_scheme(scheme)
+            .build()
+    };
+    let (network_config, mut state) = setup_test(deny(SignatureScheme::ED25519)).await;
+    let accounts = get_accounts_and_coins(&network_config);
+    assert_denied(&transfer_with_account(&accounts[0], &accounts[0], &state));
+
+    // The ephemeral key of this zkLogin signature is ed25519.
+    let (_, zklogin_tx, _) = make_zklogin_tx(get_zklogin_user_address(), false);
+    assert_denied(&process_zklogin_tx(zklogin_tx.clone(), &state));
+
+    // The multisig is signed by its ed25519 and secp256k1 members.
+    let multisig_tx = make_upgraded_multisig_tx();
+    for scheme in [
+        SignatureScheme::ED25519,
+        SignatureScheme::Secp256k1,
+        SignatureScheme::MultiSig,
+    ] {
+        state = reload_state_with_new_deny_config(&network_config, state, deny(scheme)).await;
+        let verified_tx = VerifiedTransaction::new_from_verified(multisig_tx.clone());
+        assert_denied(
+            &state.handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx),
+        );
+    }
+
+    // The secp256r1 member of the multisig did not sign. The multisig has no coins, so the
+    // transaction fails a later check.
+    state =
+        reload_state_with_new_deny_config(&network_config, state, deny(SignatureScheme::Secp256r1))
+            .await;
+    let verified_tx = VerifiedTransaction::new_from_verified(multisig_tx);
+    let err = state
+        .handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx)
+        .unwrap_err();
+    assert!(!err.to_string().contains("temporarily disabled"), "{err}");
+    transfer_with_account(&accounts[0], &accounts[0], &state).unwrap();
 }
 
 #[sim_test]

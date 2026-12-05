@@ -118,6 +118,7 @@ use sui_core::rpc_store_embed::EmbeddedRpcStore;
 use sui_core::signature_verifier::SignatureVerifierMetrics;
 use sui_core::storage::RocksDbStore;
 use sui_core::storage::RpcStoreReadStore;
+use sui_core::transaction_deny_config_manager::{omits_signature_schemes, shareable_rules};
 use sui_core::transaction_orchestrator::TransactionOrchestrator;
 use sui_core::{
     authority::{AuthorityState, AuthorityStore},
@@ -2103,12 +2104,24 @@ impl SuiNode {
                             warn!("Failed to broadcast transaction deny config: {e:?}");
                         }
                     };
+                    let use_v2 = cur_epoch_store
+                        .protocol_config()
+                        .share_transaction_deny_config_v2();
+                    let local_rules = manager.local().rules();
                     let action = deny_config_broadcast_payload(
-                        manager.local().rules(),
+                        &shareable_rules(local_rules.clone(), use_v2),
                         should_broadcast,
                         is_startup,
                         manager.may_have_outstanding_broadcast(),
                     );
+                    if action != DenyConfigBroadcastAction::Skip
+                        && omits_signature_schemes(local_rules, use_v2)
+                    {
+                        warn!(
+                            "Omitting denied_signature_schemes from the shared deny config: \
+                             not supported by current protocol version",
+                        );
+                    }
                     match action {
                         DenyConfigBroadcastAction::Skip => {}
                         DenyConfigBroadcastAction::Broadcast(rules) => publish(Some(rules)),

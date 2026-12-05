@@ -2,13 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::base_types::{ObjectID, SuiAddress};
+use crate::crypto::SignatureScheme;
 
 /// The shareable subset of `TransactionDenyConfig`, rules for transactions that
 /// the node will refuse.
+///
+/// `SharedTransactionDenyConfigV2` carries this struct in BCS. Adding, removing or
+/// reordering fields requires a new `SharedTransactionDenyConfig` version.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TransactionDenyRules {
@@ -65,6 +71,145 @@ pub struct TransactionDenyRules {
     /// A list of disabled OAuth providers for zkLogin.
     #[serde(default)]
     pub zklogin_disabled_providers: BTreeSet<String>,
+
+    /// Signature schemes that may not authorize transactions. A scheme is also denied when
+    /// it is used inside a multisig, zkLogin or passkey signature.
+    #[serde(default)]
+    pub denied_signature_schemes: BTreeSet<DeniedSignatureScheme>,
+}
+
+/// A signature scheme identified by its flag byte.
+///
+/// BCS encodes the raw byte and accepts unknown values, so that binaries that know different
+/// sets of schemes agree on the validity of a consensus block. Human-readable formats use the
+/// name of the scheme, e.g. `secp256r1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeniedSignatureScheme(u8);
+
+impl From<SignatureScheme> for DeniedSignatureScheme {
+    fn from(scheme: SignatureScheme) -> Self {
+        Self(scheme.flag())
+    }
+}
+
+impl fmt::Display for DeniedSignatureScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match SignatureScheme::from_flag_byte(&self.0) {
+            Ok(scheme) => write!(f, "{scheme}"),
+            Err(_) => write!(f, "unknown({:#04x})", self.0),
+        }
+    }
+}
+
+impl Serialize for DeniedSignatureScheme {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.collect_str(self)
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DeniedSignatureScheme {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            let name = String::deserialize(deserializer)?;
+            SignatureScheme::from_str(&name)
+                .map(Self::from)
+                .map_err(|_| serde::de::Error::custom(format!("unknown signature scheme: {name}")))
+        } else {
+            u8::deserialize(deserializer).map(Self)
+        }
+    }
+}
+
+/// The rules carried by `SharedTransactionDenyConfigV1`. The BCS layout is frozen.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TransactionDenyRulesV1 {
+    pub object_deny_list: BTreeSet<ObjectID>,
+    pub package_deny_list: BTreeSet<ObjectID>,
+    pub address_deny_list: BTreeSet<SuiAddress>,
+    pub package_publish_disabled: bool,
+    pub package_upgrade_disabled: bool,
+    pub shared_object_disabled: bool,
+    pub user_transaction_disabled: bool,
+    pub gasless_disabled: bool,
+    pub receiving_objects_disabled: bool,
+    pub zklogin_sig_disabled: bool,
+    pub zklogin_disabled_providers: BTreeSet<String>,
+}
+
+impl TransactionDenyRulesV1 {
+    /// Convert `rules`, dropping `denied_signature_schemes`, which V1 cannot represent.
+    pub fn from_rules_lossy(rules: TransactionDenyRules) -> Self {
+        let TransactionDenyRules {
+            object_deny_list,
+            package_deny_list,
+            address_deny_list,
+            package_publish_disabled,
+            package_upgrade_disabled,
+            shared_object_disabled,
+            user_transaction_disabled,
+            gasless_disabled,
+            receiving_objects_disabled,
+            zklogin_sig_disabled,
+            zklogin_disabled_providers,
+            denied_signature_schemes: _,
+        } = rules;
+        Self {
+            object_deny_list,
+            package_deny_list,
+            address_deny_list,
+            package_publish_disabled,
+            package_upgrade_disabled,
+            shared_object_disabled,
+            user_transaction_disabled,
+            gasless_disabled,
+            receiving_objects_disabled,
+            zklogin_sig_disabled,
+            zklogin_disabled_providers,
+        }
+    }
+
+    /// The size limit applies to the V1 encoding, so that the validity of a V1 message does
+    /// not depend on the layout of `TransactionDenyRules`.
+    pub fn check_share_limits(&self) -> Result<(), String> {
+        TransactionDenyRules::from(self.clone())
+            .check_share_limits_with_size(bcs::serialized_size(self))
+    }
+}
+
+impl From<TransactionDenyRulesV1> for TransactionDenyRules {
+    fn from(rules: TransactionDenyRulesV1) -> Self {
+        let TransactionDenyRulesV1 {
+            object_deny_list,
+            package_deny_list,
+            address_deny_list,
+            package_publish_disabled,
+            package_upgrade_disabled,
+            shared_object_disabled,
+            user_transaction_disabled,
+            gasless_disabled,
+            receiving_objects_disabled,
+            zklogin_sig_disabled,
+            zklogin_disabled_providers,
+        } = rules;
+        Self {
+            object_deny_list,
+            package_deny_list,
+            address_deny_list,
+            package_publish_disabled,
+            package_upgrade_disabled,
+            shared_object_disabled,
+            user_transaction_disabled,
+            gasless_disabled,
+            receiving_objects_disabled,
+            zklogin_sig_disabled,
+            zklogin_disabled_providers,
+            denied_signature_schemes: BTreeSet::new(),
+        }
+    }
 }
 
 impl TransactionDenyRules {
@@ -97,6 +242,8 @@ impl TransactionDenyRules {
         self.zklogin_sig_disabled |= other.zklogin_sig_disabled;
         self.zklogin_disabled_providers
             .extend(other.zklogin_disabled_providers.iter().cloned());
+        self.denied_signature_schemes
+            .extend(other.denied_signature_schemes.iter().copied());
     }
 
     /// Returns true if `self` contains every rule in `other`: each set field of
@@ -110,6 +257,9 @@ impl TransactionDenyRules {
             && self
                 .zklogin_disabled_providers
                 .is_superset(&other.zklogin_disabled_providers)
+            && self
+                .denied_signature_schemes
+                .is_superset(&other.denied_signature_schemes)
             && (self.package_publish_disabled || !other.package_publish_disabled)
             && (self.package_upgrade_disabled || !other.package_upgrade_disabled)
             && (self.shared_object_disabled || !other.shared_object_disabled)
@@ -139,6 +289,11 @@ impl TransactionDenyRules {
                 self.zklogin_disabled_providers
                     .iter()
                     .map(|p| DenyElement::ZkLoginProvider(p.clone())),
+            )
+            .chain(
+                self.denied_signature_schemes
+                    .iter()
+                    .map(|s| DenyElement::SignatureScheme(*s)),
             )
             .chain(
                 self.package_publish_disabled
@@ -185,6 +340,9 @@ impl TransactionDenyRules {
             DenyElement::ZkLoginProvider(p) => {
                 self.zklogin_disabled_providers.insert(p.clone());
             }
+            DenyElement::SignatureScheme(s) => {
+                self.denied_signature_schemes.insert(*s);
+            }
             DenyElement::PackagePublishDisabled => self.package_publish_disabled = true,
             DenyElement::PackageUpgradeDisabled => self.package_upgrade_disabled = true,
             DenyElement::SharedObjectDisabled => self.shared_object_disabled = true,
@@ -204,12 +362,20 @@ impl TransactionDenyRules {
             + self.package_deny_list.len()
             + self.address_deny_list.len()
             + self.zklogin_disabled_providers.len()
+            + self.denied_signature_schemes.len()
     }
 
     /// Reject rules that are too large to share via consensus. Used by both the
     /// admin endpoint (before submission) and the consensus validator (on receive)
     /// so the limits can't drift between the two checks.
     pub fn check_share_limits(&self) -> Result<(), String> {
+        self.check_share_limits_with_size(bcs::serialized_size(self))
+    }
+
+    fn check_share_limits_with_size(
+        &self,
+        serialized_size: bcs::Result<usize>,
+    ) -> Result<(), String> {
         if self.entry_count() > Self::MAX_SHARE_ENTRIES {
             return Err(format!(
                 "rules entry count {} exceeds limit ({})",
@@ -226,7 +392,7 @@ impl TransactionDenyRules {
                 ));
             }
         }
-        let serialized_size = bcs::serialized_size(self)
+        let serialized_size = serialized_size
             .map_err(|e| format!("failed to compute rules serialized size: {e}"))?
             as u64;
         if serialized_size > Self::MAX_SHARE_SERIALIZED_BYTES {
@@ -248,6 +414,7 @@ pub enum DenyElement {
     Package(ObjectID),
     Address(SuiAddress),
     ZkLoginProvider(String),
+    SignatureScheme(DeniedSignatureScheme),
     PackagePublishDisabled,
     PackageUpgradeDisabled,
     SharedObjectDisabled,
@@ -264,6 +431,7 @@ impl DenyElement {
             DenyElement::Package(_) => DenyElementKind::Package,
             DenyElement::Address(_) => DenyElementKind::Address,
             DenyElement::ZkLoginProvider(_) => DenyElementKind::ZkLoginProvider,
+            DenyElement::SignatureScheme(_) => DenyElementKind::SignatureScheme,
             DenyElement::PackagePublishDisabled => DenyElementKind::PackagePublishDisabled,
             DenyElement::PackageUpgradeDisabled => DenyElementKind::PackageUpgradeDisabled,
             DenyElement::SharedObjectDisabled => DenyElementKind::SharedObjectDisabled,
@@ -284,6 +452,7 @@ pub enum DenyElementKind {
     Package,
     Address,
     ZkLoginProvider,
+    SignatureScheme,
     PackagePublishDisabled,
     PackageUpgradeDisabled,
     SharedObjectDisabled,
@@ -310,6 +479,10 @@ mod tests {
         b.address_deny_list.insert(dbg_addr(2));
         b.user_transaction_disabled = true;
         b.zklogin_disabled_providers.insert("Google".to_string());
+        a.denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        b.denied_signature_schemes
+            .insert(SignatureScheme::PasskeyAuthenticator.into());
 
         a.merge(&b);
 
@@ -320,6 +493,14 @@ mod tests {
         assert!(a.package_publish_disabled);
         assert!(a.user_transaction_disabled);
         assert!(a.zklogin_disabled_providers.contains("Google"));
+        assert_eq!(
+            a.denied_signature_schemes,
+            [
+                SignatureScheme::Secp256r1.into(),
+                SignatureScheme::PasskeyAuthenticator.into()
+            ]
+            .into()
+        );
     }
 
     #[test]
@@ -361,6 +542,22 @@ mod tests {
             .insert(ObjectID::from_single_byte(1));
         other_bool.user_transaction_disabled = true;
         assert!(!larger.is_superset_of(&other_bool));
+
+        // Denied signature schemes follow the same subset rule as the other sets.
+        larger
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        larger
+            .denied_signature_schemes
+            .insert(SignatureScheme::PasskeyAuthenticator.into());
+        smaller
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        assert!(larger.is_superset_of(&smaller));
+        smaller
+            .denied_signature_schemes
+            .insert(SignatureScheme::ED25519.into());
+        assert!(!larger.is_superset_of(&smaller));
     }
 
     #[test]
@@ -374,6 +571,9 @@ mod tests {
         rules
             .zklogin_disabled_providers
             .insert("Google".to_string());
+        rules
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
         rules.package_publish_disabled = true;
         rules.package_upgrade_disabled = true;
         rules.shared_object_disabled = true;
@@ -387,6 +587,7 @@ mod tests {
             DenyElementKind::Package,
             DenyElementKind::Address,
             DenyElementKind::ZkLoginProvider,
+            DenyElementKind::SignatureScheme,
             DenyElementKind::PackagePublishDisabled,
             DenyElementKind::PackageUpgradeDisabled,
             DenyElementKind::SharedObjectDisabled,
@@ -440,6 +641,84 @@ mod tests {
         max_ids.check_share_limits().unwrap();
     }
 
+    /// `unknown` stands for a scheme that only a newer binary defines.
+    #[test]
+    fn denied_signature_scheme_encodings() {
+        let r1 = DeniedSignatureScheme::from(SignatureScheme::Secp256r1);
+        assert_eq!(bcs::to_bytes(&r1).unwrap(), vec![0x02]);
+        assert_eq!(serde_json::to_string(&r1).unwrap(), "\"secp256r1\"");
+        assert_eq!(
+            serde_json::from_str::<DeniedSignatureScheme>("\"secp256r1\"").unwrap(),
+            r1
+        );
+        assert!(serde_json::from_str::<DeniedSignatureScheme>("\"rot13\"").is_err());
+
+        let unknown: DeniedSignatureScheme = bcs::from_bytes(&[0xf0]).unwrap();
+        assert_eq!(bcs::to_bytes(&unknown).unwrap(), vec![0xf0]);
+        assert_eq!(
+            serde_json::to_string(&unknown).unwrap(),
+            "\"unknown(0xf0)\""
+        );
+    }
+
+    /// Pins the BCS layouts carried by the V1 and V2 consensus messages.
+    #[test]
+    fn shared_rules_bcs_layouts() {
+        let check = |rules: TransactionDenyRules, v1: &[u8], schemes: &[u8]| {
+            assert_eq!(bcs::to_bytes(&rules).unwrap(), [v1, schemes].concat());
+            let rules_v1 = TransactionDenyRulesV1::from_rules_lossy(rules.clone());
+            assert_eq!(bcs::to_bytes(&rules_v1).unwrap(), v1);
+            assert_eq!(
+                TransactionDenyRules::from(rules_v1),
+                TransactionDenyRules {
+                    denied_signature_schemes: BTreeSet::new(),
+                    ..rules
+                }
+            );
+        };
+
+        check(
+            TransactionDenyRules {
+                object_deny_list: [ObjectID::new([1; 32])].into(),
+                package_deny_list: [ObjectID::new([2; 32])].into(),
+                address_deny_list: [SuiAddress::from_bytes([3; 32]).unwrap()].into(),
+                zklogin_disabled_providers: ["a".to_string()].into(),
+                denied_signature_schemes: [SignatureScheme::Secp256r1.into()].into(),
+                ..Default::default()
+            },
+            &[
+                &[1][..],
+                &[1; 32],
+                &[1],
+                &[2; 32],
+                &[1],
+                &[3; 32],
+                &[0; 7],
+                &[1, 1, b'a'],
+            ]
+            .concat(),
+            &[1, 2],
+        );
+
+        let set_flag: [fn(&mut TransactionDenyRules); 7] = [
+            |r| r.package_publish_disabled = true,
+            |r| r.package_upgrade_disabled = true,
+            |r| r.shared_object_disabled = true,
+            |r| r.user_transaction_disabled = true,
+            |r| r.gasless_disabled = true,
+            |r| r.receiving_objects_disabled = true,
+            |r| r.zklogin_sig_disabled = true,
+        ];
+        for (i, set_flag) in set_flag.into_iter().enumerate() {
+            let mut rules = TransactionDenyRules::default();
+            set_flag(&mut rules);
+            // Three empty lists precede the flags, and one follows them.
+            let mut v1 = [0; 11];
+            v1[3 + i] = 1;
+            check(rules, &v1, &[0]);
+        }
+    }
+
     #[test]
     fn elements_round_trips_through_apply_element() {
         let mut original = TransactionDenyRules::default();
@@ -453,12 +732,15 @@ mod tests {
         original
             .zklogin_disabled_providers
             .insert("Google".to_string());
+        original
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
         original.package_publish_disabled = true;
         original.user_transaction_disabled = true;
         original.zklogin_sig_disabled = true;
 
         let elements: Vec<DenyElement> = original.elements().collect();
-        assert_eq!(elements.len(), 7);
+        assert_eq!(elements.len(), 8);
 
         let mut rebuilt = TransactionDenyRules::default();
         for element in &elements {

@@ -20,6 +20,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
 };
+use sui_core::transaction_deny_config_manager::{omits_signature_schemes, shareable_rules};
 use sui_network::endpoint_manager::{AddressSource, EndpointId};
 use sui_types::{
     base_types::{AuthorityName, ConciseableName},
@@ -707,13 +708,30 @@ async fn submit_transaction_deny_config_update(
         }
     };
 
+    let use_v2 = epoch_store
+        .protocol_config()
+        .share_transaction_deny_config_v2();
+    let note = match &rules {
+        Some(r) if omits_signature_schemes(r, use_v2) => {
+            let sent_as = if shareable_rules(r.clone(), use_v2).is_empty() {
+                "; sent as a withdrawal because no other rules remain"
+            } else {
+                ""
+            };
+            format!(
+                "denied_signature_schemes omitted: not supported by current protocol version{sent_as}\n"
+            )
+        }
+        _ => String::new(),
+    };
+
     match authority_state
         .transaction_deny_config_manager()
         .submit_broadcast(rules, &consensus_adapter, &epoch_store)
     {
         Ok(generation) => (
             StatusCode::OK,
-            format!("UpdateTransactionDenyConfig submitted at generation {generation}\n"),
+            format!("UpdateTransactionDenyConfig submitted at generation {generation}\n{note}"),
         ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")),
     }

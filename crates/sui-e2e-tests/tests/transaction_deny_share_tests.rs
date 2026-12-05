@@ -25,17 +25,24 @@ use sui_macros::sim_test;
 use sui_node::SuiNodeHandle;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::{AuthorityName, FullObjectRef, ObjectID};
+use sui_types::crypto::SuiSignature;
 use sui_types::messages_consensus::{
-    ConsensusTransaction, SharedTransactionDenyConfig, SharedTransactionDenyConfigV1,
+    ConsensusTransaction, SharedTransactionDenyConfig, SharedTransactionDenyConfigV2,
 };
+use sui_types::signature::GenericSignature;
 use sui_types::transaction_deny_rules::TransactionDenyRules;
 use test_cluster::{TestCluster, TestClusterBuilder};
 
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn enable_protocol_flags() -> sui_protocol_config::OverrideGuard {
-    sui_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
+    enable_sharing(true)
+}
+
+fn enable_sharing(v2: bool) -> sui_protocol_config::OverrideGuard {
+    sui_protocol_config::ProtocolConfig::apply_overrides_for_testing(move |_, mut c| {
         c.set_share_transaction_deny_config_in_consensus_for_testing(true);
+        c.set_share_transaction_deny_config_v2_for_testing(v2);
         c
     })
 }
@@ -140,7 +147,7 @@ async fn broadcast_via_consensus_with_explicit_generation(
 ) {
     sender_handle
         .with_async(|node| async move {
-            let msg = SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
+            let msg = SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
                 authority: node.state().name,
                 generation,
                 rules,
@@ -252,10 +259,11 @@ fn ruleset_is_active(handle: &SuiNodeHandle, name: &str) -> bool {
 
 /// Full lifecycle through real transaction execution: a baseline transfer succeeds; a
 /// pre-listed `user_transaction_disabled` ruleset is voted past its stake threshold by
-/// the whole committee and signing stops; withdrawing the votes restores signing.
+/// the whole committee and signing stops; withdrawing the votes restores signing. Votes are
+/// sent as `SharedTransactionDenyConfig::V1`.
 #[sim_test]
 async fn test_lifecycle_blocks_then_withdraws() {
-    let _guard = enable_protocol_flags();
+    let _guard = enable_sharing(false);
     let kill_rules = TransactionDenyRules {
         user_transaction_disabled: true,
         ..Default::default()
@@ -312,6 +320,61 @@ async fn test_lifecycle_blocks_then_withdraws() {
     context
         .execute_transaction_must_succeed(new_transfer().await)
         .await;
+}
+
+/// A signature scheme denied by a default bucket blocks transactions signed with that scheme.
+#[sim_test]
+async fn test_signature_scheme_denied_by_default_bucket() {
+    let _guard = enable_protocol_flags();
+    let cluster = build_cluster(|_me, _all| PeerDenySyncConfig {
+        default_buckets: vec![default_bucket(
+            "schemes",
+            &[DenyElementKind::SignatureScheme],
+            all_eligible(),
+            50,
+        )],
+        ..Default::default()
+    })
+    .await;
+    let handles = cluster.all_validator_handles();
+    let context = &cluster.wallet;
+    let gas_price = context.get_reference_gas_price().await.unwrap();
+    let (sender, gas_objects) = context
+        .get_all_accounts_and_gas_objects()
+        .await
+        .unwrap()
+        .swap_remove(0);
+    let tx = context
+        .sign_transaction(
+            &TestTransactionBuilder::new(sender, gas_objects[0], gas_price)
+                .transfer_sui(None, sender)
+                .build(),
+        )
+        .await;
+    let GenericSignature::Signature(signature) = &tx.tx_signatures()[0] else {
+        panic!("expected a single-key signature");
+    };
+    let rules = TransactionDenyRules {
+        denied_signature_schemes: [signature.scheme().into()].into(),
+        ..Default::default()
+    };
+
+    for h in &handles {
+        broadcast_and_wait(&handles, h, Some(rules.clone())).await;
+    }
+    let err = context
+        .execute_transaction_may_fail(tx.clone())
+        .await
+        .expect_err("transaction must be denied while its signature scheme is denied");
+    assert!(
+        err.to_string().contains("temporarily disabled"),
+        "unexpected error message: {err}",
+    );
+
+    for h in &handles {
+        broadcast_and_wait(&handles, h, None).await;
+    }
+    context.execute_transaction_must_succeed(tx).await;
 }
 
 /// A pre-listed ruleset activates only once eligible voting stake reaches its
