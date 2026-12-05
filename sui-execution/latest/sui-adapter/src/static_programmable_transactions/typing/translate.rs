@@ -168,6 +168,7 @@ impl Context {
             withdrawals,
             pure,
             receiving,
+            receiving_refs,
             withdrawal_compatibility_conversions,
             original_command_len,
             commands,
@@ -178,6 +179,7 @@ impl Context {
         let withdrawals = withdrawals.into_iter().map(|(_, w)| w).collect();
         let pure = pure.into_iter().map(|(_, p)| p).collect();
         let receiving = receiving.into_iter().map(|(_, r)| r).collect();
+        let receiving_ids = receiving_refs.values().map(|(id, _, _)| *id).collect();
         T::Transaction {
             gas_payment,
             bytes,
@@ -185,6 +187,7 @@ impl Context {
             withdrawals,
             pure,
             receiving,
+            receiving_ids,
             withdrawal_compatibility_conversions,
             original_command_len,
             commands,
@@ -1307,6 +1310,7 @@ mod post_execution_checks {
                 withdrawals: _,
                 pure: _,
                 receiving: _,
+                receiving_ids: _,
                 withdrawal_compatibility_conversions: _,
                 original_command_len: _,
                 commands: _,

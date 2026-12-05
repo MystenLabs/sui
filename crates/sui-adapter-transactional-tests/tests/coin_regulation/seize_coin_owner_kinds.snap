@@ -4,8 +4,8 @@ source: external-crates/move/crates/move-transactional-test-runner/src/framework
 processed 23 tasks
 
 // A SeizeAuth authorizes a party Coin by its owner and a shared Coin by its ID. Immutable and
-// object-owned Coins cannot be seized. A SeizeAuth for the ID of the sender's own Coin lifts that
-// ID's freeze.
+// object-owned Coins cannot be seized. A SeizeAuth for the ID of the sender's own Coin does not
+// lift that ID's freeze at signing.
 
 init:
 A: object(0,0), B: object(0,1), C: object(0,2)
@@ -174,8 +174,7 @@ task 17, lines 132-135:
 //# programmable --sender A --inputs object(5,0) object(10,0) 30 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
-Error: Transaction Effects Status: Invalid command argument at 0. Immutable objects cannot be passed by mutable reference, &mut.
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: CommandArgumentError { arg_idx: 0, kind: InvalidObjectByMutRef }, source: None, command: Some(0) } }
+Error: Error checking transaction input objects: Address object(5,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
 task 18, lines 137-140:
 // The object-owned Coin cannot be an input.
@@ -185,14 +184,11 @@ task 18, lines 137-140:
 Error: Error checking transaction input objects: Object object(6,0) is owned by object object(6,2). Objects owned by other objects cannot be used as input arguments
 
 task 19, lines 142-145:
-// A's own Coin, whose ID is frozen.
+// Rejected: A's own Coin, whose ID is frozen.
 //# programmable --sender A --inputs object(7,0) object(12,0) 30 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
-created: object(19,0)
-mutated: object(0,0), object(7,0), object(12,0)
-unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-gas summary: computation_cost: 1000000, storage_cost: 6102800,  storage_rebate: 4627937, non_refundable_storage_fee: 463
+Error: Error checking transaction input objects: Address object(7,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
 task 20, lines 147-149:
 // The seizer transfers the party Coin to itself.
@@ -205,7 +201,7 @@ gas summary: computation_cost: 1000000, storage_cost: 4628400,  storage_rebate: 
 task 21, line 151:
 //# view-object 3,0
 Owner: Account Address ( A )
-Version: 18
+Version: 16
 Contents: sui::coin::Coin<test::regulated_coin::REGULATED_COIN> {
     id: sui::object::UID {
         id: sui::object::ID {

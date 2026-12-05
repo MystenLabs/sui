@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A SeizeAuth authorizes a party Coin by its owner and a shared Coin by its ID. Immutable and
-// object-owned Coins cannot be seized. A SeizeAuth for the ID of the sender's own Coin lifts that
-// ID's freeze.
+// object-owned Coins cannot be seized. A SeizeAuth for the ID of the sender's own Coin does not
+// lift that ID's freeze at signing.
 
 //# init --accounts A B C --addresses test=0x0
 
@@ -139,7 +139,7 @@ public fun put(parent: &mut Parent, coin: Coin<REGULATED_COIN>) {
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
-// A's own Coin, whose ID is frozen.
+// Rejected: A's own Coin, whose ID is frozen.
 //# programmable --sender A --inputs object(7,0) object(12,0) 30 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))

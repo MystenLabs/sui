@@ -130,12 +130,12 @@ public fun split_wrapped(
 //# programmable --sender B --inputs object(9,0) object(4,0) 1 @A
 //> 0: test::regulated_coin::split_wrapped(Input(1), Input(2), Input(3))
 
-// Frozen sender spending its own Coin, own live SeizeAuth.
+// Rejected: frozen sender spending its own Coin, own live SeizeAuth.
 //# programmable --sender B --inputs object(9,0) object(3,0) 1 @A
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
-// Frozen sender seizing its own address balance.
+// Rejected: frozen sender seizing its own address balance.
 //# programmable --sender B --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
@@ -145,7 +145,7 @@ public fun split_wrapped(
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 
-// Frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
+// Rejected: frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
 //# programmable --sender B --inputs withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
