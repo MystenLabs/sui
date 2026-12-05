@@ -479,6 +479,10 @@ mod tests {
         b.address_deny_list.insert(dbg_addr(2));
         b.user_transaction_disabled = true;
         b.zklogin_disabled_providers.insert("Google".to_string());
+        a.denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        b.denied_signature_schemes
+            .insert(SignatureScheme::PasskeyAuthenticator.into());
 
         a.merge(&b);
 
@@ -489,6 +493,14 @@ mod tests {
         assert!(a.package_publish_disabled);
         assert!(a.user_transaction_disabled);
         assert!(a.zklogin_disabled_providers.contains("Google"));
+        assert_eq!(
+            a.denied_signature_schemes,
+            [
+                SignatureScheme::Secp256r1.into(),
+                SignatureScheme::PasskeyAuthenticator.into()
+            ]
+            .into()
+        );
     }
 
     #[test]
@@ -530,6 +542,22 @@ mod tests {
             .insert(ObjectID::from_single_byte(1));
         other_bool.user_transaction_disabled = true;
         assert!(!larger.is_superset_of(&other_bool));
+
+        // Denied signature schemes follow the same subset rule as the other sets.
+        larger
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        larger
+            .denied_signature_schemes
+            .insert(SignatureScheme::PasskeyAuthenticator.into());
+        smaller
+            .denied_signature_schemes
+            .insert(SignatureScheme::Secp256r1.into());
+        assert!(larger.is_superset_of(&smaller));
+        smaller
+            .denied_signature_schemes
+            .insert(SignatureScheme::ED25519.into());
+        assert!(!larger.is_superset_of(&smaller));
     }
 
     #[test]

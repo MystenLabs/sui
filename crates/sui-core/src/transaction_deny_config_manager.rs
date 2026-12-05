@@ -423,13 +423,15 @@ impl TransactionDenyConfigManager {
     }
 }
 
+/// Whether sharing `rules` under the current protocol version drops their denied
+/// signature schemes.
+pub fn omits_signature_schemes(rules: &TransactionDenyRules, use_v2: bool) -> bool {
+    !use_v2 && !rules.denied_signature_schemes.is_empty()
+}
+
 /// The subset of `rules` that the current protocol version can share.
 pub fn shareable_rules(mut rules: TransactionDenyRules, use_v2: bool) -> TransactionDenyRules {
-    if !use_v2 && !rules.denied_signature_schemes.is_empty() {
-        warn!(
-            "Omitting denied_signature_schemes from the shared deny config: not supported by \
-             current protocol version",
-        );
+    if omits_signature_schemes(&rules, use_v2) {
         rules.denied_signature_schemes.clear();
     }
     rules
