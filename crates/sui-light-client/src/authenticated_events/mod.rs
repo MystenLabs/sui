@@ -29,6 +29,10 @@ use sui_types::event::Event;
 use thiserror::Error;
 use tonic::transport::Channel;
 
+/// Limit on the size of a decoded Ledger service response. An end-of-epoch checkpoint's contents
+/// carry every user signature in the checkpoint, which can exceed tonic's 4 MiB default.
+const MAX_LEDGER_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
+
 /// A cryptographically verified event.
 ///
 /// Each `AuthenticatedEvent` can be verified using the EventStreamHead's MMR
@@ -249,7 +253,8 @@ impl AuthenticatedEventsClient {
             match endpoint.connect().await {
                 Ok(ch) => {
                     let proof_service = ProofServiceClient::new(ch.clone());
-                    let ledger_service = LedgerServiceClient::new(ch);
+                    let ledger_service = LedgerServiceClient::new(ch)
+                        .max_decoding_message_size(MAX_LEDGER_DECODING_MESSAGE_SIZE);
                     let epoch_cache = EpochCache::new(genesis_committee);
 
                     return Ok(Self {
@@ -677,7 +682,11 @@ impl AuthenticatedEventsClient {
         let checkpoint_response = ledger_client
             .get_checkpoint(
                 GetCheckpointRequest::by_sequence_number(end_of_epoch_checkpoint_seq)
-                    .with_read_mask(FieldMask::from_paths(["summary", "signature", "contents"])),
+                    .with_read_mask(FieldMask::from_paths([
+                        "summary.bcs",
+                        "signature",
+                        "contents.bcs",
+                    ])),
             )
             .await
             .map_err(|status| {
