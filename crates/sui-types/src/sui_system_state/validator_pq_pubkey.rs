@@ -163,14 +163,34 @@ impl MoveTypeTagTrait for PqPubkeyKey {
     }
 }
 
-/// Reads the post-quantum public key that the validator with `metadata` registered for `role`.
-/// With `next_epoch`, reads the key that the validator staged for the next epoch.
+/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
 ///
 /// The key is read as of `system_state_version`, a version of the Sui system state object. The
 /// epoch change replaces the current key with the staged key, so the latest key can belong to a
 /// later epoch than the system state that the caller holds. The node must still hold the objects
 /// of `system_state_version`: after the pruner removed them, the read finds no key.
 pub fn get_validator_pq_public_key(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+) -> SuiResult<Option<ValidatorPqPublicKey>> {
+    read_pq_public_key(object_resolver, metadata, system_state_version, role, false)
+}
+
+/// Reads the post-quantum public key that the validator with `metadata` staged for `role`. The
+/// validator does not use this key before the next epoch.
+#[cfg(feature = "testing")]
+pub fn get_validator_next_epoch_pq_public_key(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+) -> SuiResult<Option<ValidatorPqPublicKey>> {
+    read_pq_public_key(object_resolver, metadata, system_state_version, role, true)
+}
+
+fn read_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
     system_state_version: SequenceNumber,

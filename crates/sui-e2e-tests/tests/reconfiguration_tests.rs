@@ -27,7 +27,7 @@ use sui_types::governance::{
 };
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
-    get_validator_pq_public_key,
+    get_validator_next_epoch_pq_public_key, get_validator_pq_public_key,
 };
 use sui_types::sui_system_state::{
     SuiSystemState, SuiSystemStateTrait, get_validator_from_table,
@@ -1405,12 +1405,16 @@ fn read_pq_pubkey_at(
             .iter()
             .find(|validator| validator.metadata.sui_address == address)
             .unwrap();
-        get_validator_pq_public_key(
+        let read = if next_epoch {
+            get_validator_next_epoch_pq_public_key
+        } else {
+            get_validator_pq_public_key
+        };
+        read(
             node.state().get_runtime_object_resolver().as_ref(),
             &validator.metadata,
             system_state_version,
             role,
-            next_epoch,
         )
         .unwrap()
         .map(|pubkey| pubkey.to_bytes())
