@@ -16,6 +16,7 @@ use std::str::FromStr;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{
     AggregateAuthoritySignature, AuthorityQuorumSignInfo, AuthorityStrongQuorumSignInfo,
+    SignatureScheme,
 };
 use sui_types::effects::{AccumulatorOperation, AccumulatorValue, TransactionEvents};
 use sui_types::event::Event;
@@ -25,11 +26,15 @@ use sui_types::execution_status::{
     TypeArgumentError,
 };
 use sui_types::full_checkpoint_content::{CheckpointData, CheckpointTransaction};
-use sui_types::messages_checkpoint::{CertifiedCheckpointSummary, CheckpointCommitment};
+use sui_types::messages_checkpoint::{
+    CertifiedCheckpointSummary, CheckpointCommitment, PqCertifiedCheckpointSummary,
+    PqSignedCheckpointSummary,
+};
 use sui_types::messages_consensus::ConsensusDeterminedVersionAssignments;
 use sui_types::messages_grpc::ObjectInfoRequestKind;
 use sui_types::move_package::TypeOrigin;
 use sui_types::object::Object;
+use sui_types::pq_sign_info::{MerkleProof, PqQuorumSignInfo};
 use sui_types::transaction::{
     AllowedProposers, GenesisObject, Reservation, SenderSignedData, SharedObjectMutability,
     StoredExecutionTimeObservations, TransactionData, WithdrawFrom, WithdrawalTypeArg,
@@ -296,6 +301,24 @@ fn get_registry() -> Result<Registry> {
 
     tracer
         .trace_type::<CertifiedCheckpointSummary>(&samples)
+        .unwrap();
+
+    let pq_quorum_sig = PqQuorumSignInfo {
+        epoch: 0,
+        scheme: SignatureScheme::MLDSA65.flag(),
+        signers_map: [0].into_iter().collect(),
+        merkle_proofs: vec![MerkleProof {
+            leaf_index: 0,
+            path: vec![[0; 32]],
+        }],
+        signatures: vec![vec![0]],
+    };
+    tracer.trace_value(&mut samples, &pq_quorum_sig).unwrap();
+    tracer
+        .trace_type::<PqCertifiedCheckpointSummary>(&samples)
+        .unwrap();
+    tracer
+        .trace_type::<PqSignedCheckpointSummary>(&samples)
         .unwrap();
 
     let event = Event {

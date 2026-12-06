@@ -17,6 +17,7 @@ use crate::full_checkpoint_content::{Checkpoint, CheckpointData};
 use crate::gas::GasCostSummary;
 use crate::global_state_hash::GlobalStateHash;
 use crate::message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope};
+use crate::pq_sign_info::{PqCommittee, PqQuorumSignInfo, PqSignInfo};
 use crate::signature::GenericSignature;
 use crate::sui_serde::AsProtocolVersion;
 use crate::sui_serde::BigInt;
@@ -570,6 +571,30 @@ impl SignedCheckpointSummary {
     ) -> SuiResult<VerifiedEnvelope<CheckpointSummary, AuthoritySignInfo>> {
         self.verify_authority_signatures(committee)?;
         Ok(VerifiedEnvelope::<CheckpointSummary, AuthoritySignInfo>::new_from_verified(self))
+    }
+}
+
+pub type PqCertifiedCheckpointSummary = CheckpointSummaryEnvelope<PqQuorumSignInfo>;
+pub type PqSignedCheckpointSummary = CheckpointSummaryEnvelope<PqSignInfo>;
+impl PqCertifiedCheckpointSummary {
+    pub fn verify_authority_signatures(&self, committee: &PqCommittee) -> SuiResult {
+        self.data().verify_epoch(self.auth_sig().epoch)?;
+        self.auth_sig().verify_secure(
+            self.data(),
+            Intent::sui_app(IntentScope::CheckpointSummary),
+            committee,
+        )
+    }
+}
+
+impl PqSignedCheckpointSummary {
+    pub fn verify_authority_signatures(&self, committee: &PqCommittee) -> SuiResult {
+        self.data().verify_epoch(self.auth_sig().epoch)?;
+        self.auth_sig().verify_secure(
+            self.data(),
+            Intent::sui_app(IntentScope::CheckpointSummary),
+            committee,
+        )
     }
 }
 
