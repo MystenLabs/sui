@@ -94,6 +94,10 @@ impl<C: ValidatorNetworkClient, S: ValidatorNetworkService> Subscriber<C, S> {
         )));
     }
 
+    pub(crate) fn authority_service_weak(&self) -> Weak<S> {
+        Arc::downgrade(&self.authority_service)
+    }
+
     pub(crate) async fn stop(&self) {
         {
             let mut subscriptions = self.subscriptions.lock();

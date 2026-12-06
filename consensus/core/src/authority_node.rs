@@ -12,7 +12,7 @@ use consensus_config::{
 };
 use consensus_types::block::Round;
 use itertools::Itertools;
-use mysten_common::debug_fatal;
+use mysten_common::{debug_fatal, in_antithesis};
 use mysten_network::Multiaddr;
 use parking_lot::RwLock;
 use prometheus::Registry;
@@ -605,18 +605,59 @@ where
             start_time.elapsed()
         );
 
+        // Weak probes distinguish a surviving service from owners held by other components.
+        // They do not extend either service's lifetime or change the existing drain budget.
+        let validator_service_probe = if in_antithesis() {
+            match &subscriber {
+                SubscriberType::Validator(subscriber) => Some(subscriber.authority_service_weak()),
+                SubscriberType::Observer(_) => None,
+            }
+        } else {
+            None
+        };
+        let observer_service_probe = if in_antithesis() {
+            observer_service.as_ref().map(Arc::downgrade)
+        } else {
+            None
+        };
+        let epoch = context.committee.epoch();
+        let log_shutdown_ownership = |phase| {
+            if in_antithesis() {
+                info!(
+                    epoch,
+                    phase,
+                    dag_state_owners = dag_state.strong_count(),
+                    validator_service_owners = validator_service_probe
+                        .as_ref()
+                        .map_or(0, Weak::strong_count),
+                    observer_service_owners = observer_service_probe
+                        .as_ref()
+                        .map_or(0, Weak::strong_count),
+                    "Consensus shutdown ownership"
+                );
+            }
+        };
+        log_shutdown_ownership("begin");
+
         // First shutdown components calling into Core.
         synchronizer.stop().await;
+        log_shutdown_ownership("synchronizer_stopped");
         commit_syncer_handle.stop().await;
+        log_shutdown_ownership("commit_syncer_stopped");
         if let Some(round_prober_handle) = round_prober_handle {
             round_prober_handle.stop().await;
         }
+        log_shutdown_ownership("round_prober_stopped");
         leader_timeout_handle.stop().await;
+        log_shutdown_ownership("leader_timeout_stopped");
         // Shutdown Core to stop block productions and broadcast.
         core_thread_handle.stop().await;
+        log_shutdown_ownership("core_stopped");
         // Stop block subscriptions before stopping network server.
         subscriber.stop().await;
+        log_shutdown_ownership("subscriber_stopped");
         network_manager.stop().await;
+        log_shutdown_ownership("network_stopped");
 
         context
             .metrics
@@ -633,6 +674,7 @@ where
             observer_service,
             network_manager,
         ));
+        log_shutdown_ownership("local_owners_dropped");
 
         // Canceled tasks should wait to report cancellation on next poll, but they report from
         // their JoinHandles immediately under msim. Their futures and captured references are
@@ -648,6 +690,7 @@ where
             tokio::time::sleep(Duration::from_millis(1)).await;
             dag_state_owners = dag_state.strong_count();
         }
+        log_shutdown_ownership("drain_finished");
         if dag_state_owners != 0 {
             debug_fatal!(
                 "DagState still has {} owner(s) after stopping ConsensusAuthority",
