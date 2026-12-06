@@ -804,6 +804,14 @@ JwkId:
   STRUCT:
     - iss: STR
     - kid: STR
+MerkleProof:
+  STRUCT:
+    - leaf_index: U64
+    - path:
+        SEQ:
+          TUPLEARRAY:
+            CONTENT: U8
+            SIZE: 32
 ModuleId:
   STRUCT:
     - address:
@@ -1028,6 +1036,24 @@ PackageUpgradeError:
               TYPENAME: ObjectID
           - ticket_id:
               TYPENAME: ObjectID
+PqQuorumSignInfo:
+  STRUCT:
+    - epoch: U64
+    - scheme: U8
+    - signers_map: BYTES
+    - merkle_proofs:
+        SEQ:
+          TYPENAME: MerkleProof
+    - signatures:
+        SEQ: BYTES
+PqSignInfo:
+  STRUCT:
+    - epoch: U64
+    - authority_index: U32
+    - scheme: U8
+    - merkle_proof:
+        TYPENAME: MerkleProof
+    - signature: BYTES
 ProgrammableMoveCall:
   STRUCT:
     - package:
@@ -1529,6 +1555,18 @@ ZkLoginPublicIdentifier:
         TYPENAME: CheckpointSummary
     - auth_signature:
         TYPENAME: AuthorityQuorumSignInfo
+"sui_types::message_envelope::Envelope<sui_types::messages_checkpoint::CheckpointSummary, sui_types::pq_sign_info::PqQuorumSignInfo>":
+  STRUCT:
+    - data:
+        TYPENAME: CheckpointSummary
+    - auth_signature:
+        TYPENAME: PqQuorumSignInfo
+"sui_types::message_envelope::Envelope<sui_types::messages_checkpoint::CheckpointSummary, sui_types::pq_sign_info::PqSignInfo>":
+  STRUCT:
+    - data:
+        TYPENAME: CheckpointSummary
+    - auth_signature:
+        TYPENAME: PqSignInfo
 "sui_types::message_envelope::Envelope<sui_types::transaction::SenderSignedData, sui_types::crypto::EmptySignInfo>":
   STRUCT:
     - data:

@@ -1641,6 +1641,8 @@ mod bcs_signable {
     impl BcsSignable for super::bcs_signable_test::Bar {}
 }
 
+pub(crate) use bcs_signable::BcsSignable;
+
 impl<T, W> Signable<W> for T
 where
     T: bcs_signable::BcsSignable,
