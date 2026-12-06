@@ -190,9 +190,11 @@ impl ChannelPool {
             .http2_keep_alive_interval(config.keepalive_interval)
             // tcp keepalive is probably unnecessary and is unsupported by msim.
             .user_agent("mysticeti")
-            .unwrap()
+            .map_err(|e| ConsensusError::NetworkConfig(format!("invalid user agent: {e}")))?
             .tls_config(client_tls_config)
-            .unwrap();
+            .map_err(|e| {
+                ConsensusError::NetworkConfig(format!("invalid TLS config for '{address}': {e}"))
+            })?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let channel = loop {
