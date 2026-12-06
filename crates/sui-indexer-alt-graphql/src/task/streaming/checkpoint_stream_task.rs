@@ -535,9 +535,24 @@ pub(crate) fn process_checkpoint(
             .collect();
 
     let mut transactions = Vec::with_capacity(checkpoint.transactions.len());
-    for (proto, (digests, signatures)) in checkpoint.transactions.iter().zip_eq(contents.iter()) {
+    for (index, (proto, digests)) in checkpoint
+        .transactions
+        .iter()
+        .zip_eq(contents.digests_iter())
+        .enumerate()
+    {
         add_tombstones(&mut execution_objects, proto)?;
-        let signatures = signatures.map(|(signature, _)| signature.clone()).collect();
+        let signatures = contents
+            .user_signatures(index)
+            .with_context(|| {
+                format!(
+                    "Checkpoint {sequence_number} contents have no user signatures for \
+                     transaction {index}"
+                )
+            })?
+            .into_iter()
+            .map(|(signature, _)| signature)
+            .collect();
         let transaction = process_transaction(proto, signatures, timestamp_ms, cp_sequence_number)?;
         let digest = transaction.contents.digest()?;
         ensure!(
@@ -570,9 +585,10 @@ fn process_transaction(
     })
 }
 
-/// Deserialize a proto `ExecutedTransaction` from a streamed checkpoint into native transaction
-/// contents, with the user `signatures` read from the checkpoint's contents, tagging it with the
-/// checkpoint `timestamp_ms` and `cp_sequence_number` it belongs to.
+/// Deserialize a proto `ExecutedTransaction` from a checkpoint (streamed live, recovered from a gap,
+/// or backfilled) into native transaction contents, with the user `signatures` read from the
+/// checkpoint's contents, tagging it with the checkpoint `timestamp_ms` and `cp_sequence_number` it
+/// belongs to.
 ///
 /// The proto transaction is not kept, because the checkpoint mask requests only its BCS;
 /// `TransactionContents::proto_transaction` derives the structured form from the native data.
@@ -707,43 +723,71 @@ mod tests {
     use sui_types::crypto::AccountKeyPair;
     use sui_types::crypto::get_key_pair;
     use sui_types::effects::TransactionEffectsAPI;
+    use sui_types::event::Event;
     use sui_types::full_checkpoint_content::Checkpoint;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::transaction::Transaction;
 
     use super::*;
 
-    /// A checkpoint of two signed transactions, with contents in the `CheckpointContents::V2`
-    /// layout, which pairs each user signature with an address alias version.
-    fn signed_checkpoint() -> Checkpoint {
+    /// The `CheckpointContents` layouts: V1 lists user signatures beside the transactions, V2 pairs
+    /// each user signature with an address alias version.
+    #[derive(Clone, Copy, Debug)]
+    enum ContentsLayout {
+        V1,
+        V2,
+    }
+
+    /// A checkpoint of two transactions, each signed by two keys, with contents in `layout`. The
+    /// first transaction creates object 0 and emits an event; the second deletes object 0.
+    fn signed_checkpoint(layout: ContentsLayout) -> Checkpoint {
         let mut checkpoint = TestCheckpointBuilder::new(1)
             .start_transaction(0)
             .create_owned_object(0)
+            .with_events(vec![Event::random_for_testing()])
             .finish_transaction()
-            .start_transaction(1)
-            .create_owned_object(1)
+            .start_transaction(0)
+            .delete_object(0)
             .finish_transaction()
             .build_checkpoint();
 
-        let mut user_signatures = vec![];
         for tx in &mut checkpoint.transactions {
-            let (_, keypair): (_, AccountKeyPair) = get_key_pair();
-            let signed = Transaction::from_data_and_signer(tx.transaction.clone(), vec![&keypair]);
+            let (_, first): (_, AccountKeyPair) = get_key_pair();
+            let (_, second): (_, AccountKeyPair) = get_key_pair();
+            let signed =
+                Transaction::from_data_and_signer(tx.transaction.clone(), vec![&first, &second]);
             tx.signatures = signed.data().tx_signatures().to_vec();
-            user_signatures.push(
-                tx.signatures
-                    .iter()
-                    .map(|signature| (signature.clone(), Some(SequenceNumber::from_u64(7))))
-                    .collect(),
-            );
         }
 
-        let effects: Vec<_> = checkpoint
+        let signatures = checkpoint
             .transactions
             .iter()
-            .map(|tx| tx.effects.clone())
-            .collect();
-        checkpoint.contents = CheckpointContents::new_v2(&effects, user_signatures);
+            .map(|tx| tx.signatures.clone());
+        checkpoint.contents = match layout {
+            ContentsLayout::V1 => CheckpointContents::new_with_digests_and_signatures(
+                checkpoint
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.effects.execution_digests()),
+                signatures.collect(),
+            ),
+            ContentsLayout::V2 => {
+                let effects: Vec<_> = checkpoint
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.effects.clone())
+                    .collect();
+                let signatures = signatures
+                    .map(|signatures| {
+                        signatures
+                            .into_iter()
+                            .map(|signature| (signature, Some(SequenceNumber::from_u64(7))))
+                            .collect()
+                    })
+                    .collect();
+                CheckpointContents::new_v2(&effects, signatures)
+            }
+        };
         checkpoint
     }
 
@@ -774,11 +818,16 @@ mod tests {
 
     #[test]
     fn processed_checkpoint_reads_signatures_from_contents() {
-        let checkpoint = signed_checkpoint();
-        let proto = proto_checkpoint(&checkpoint, checkpoint_field_mask());
+        for layout in [ContentsLayout::V1, ContentsLayout::V2] {
+            assert_processed_checkpoint_matches(&signed_checkpoint(layout));
+        }
+    }
+
+    fn assert_processed_checkpoint_matches(checkpoint: &Checkpoint) {
+        let proto = proto_checkpoint(checkpoint, checkpoint_field_mask());
         // The structured transactions a server sends when asked for the whole transaction.
         let full_transactions = proto_checkpoint(
-            &checkpoint,
+            checkpoint,
             FieldMask::from_paths(["transactions.transaction"]),
         )
         .transactions;
@@ -798,10 +847,22 @@ mod tests {
         {
             let contents = &processed_tx.contents;
             assert!(proto.transactions[i].signatures.is_empty());
-            assert!(!native_tx.signatures.is_empty());
+            assert_eq!(native_tx.signatures.len(), 2);
             assert_eq!(contents.signatures().unwrap(), native_tx.signatures);
             assert_eq!(contents.data().unwrap(), native_tx.transaction);
             assert_eq!(contents.effects().unwrap(), native_tx.effects);
+            let events: Vec<Event> = contents
+                .events()
+                .unwrap()
+                .iter()
+                .map(|event| event.as_ref().clone())
+                .collect();
+            let native_events = native_tx
+                .events
+                .as_ref()
+                .map(|events| events.data.clone())
+                .unwrap_or_default();
+            assert_eq!(events, native_events);
             assert_eq!(
                 contents.proto_transaction().unwrap(),
                 full_transactions[i].transaction.clone().unwrap()
@@ -811,11 +872,71 @@ mod tests {
                 proto.transactions[i].effects.as_ref()
             );
         }
+        assert!(
+            !checkpoint.transactions[0]
+                .events
+                .as_ref()
+                .unwrap()
+                .data
+                .is_empty()
+        );
+
+        let object_id = TestCheckpointBuilder::derive_object_id(0);
+        let created_at = checkpoint.transactions[0].effects.lamport_version();
+        let deleted_at = checkpoint.transactions[1].effects.lamport_version();
+        assert!(matches!(
+            processed.execution_objects.get(&(object_id, created_at)),
+            Some(Some(object)) if object.id() == object_id
+        ));
+        assert!(matches!(
+            processed.execution_objects.get(&(object_id, deleted_at)),
+            Some(None)
+        ));
+    }
+
+    /// V1 contents with fewer user-signature lists than transactions, which `CheckpointContents`
+    /// constructors reject, so it is built from its BCS layout.
+    #[test]
+    fn v1_contents_missing_signatures_fail() {
+        let checkpoint = signed_checkpoint(ContentsLayout::V1);
+        let mut proto = proto_checkpoint(&checkpoint, checkpoint_field_mask());
+        let digests: Vec<_> = checkpoint
+            .transactions
+            .iter()
+            .map(|tx| tx.effects.execution_digests())
+            .collect();
+        let signatures = vec![checkpoint.transactions[0].signatures.clone()];
+        // Variant index 0 selects `CheckpointContents::V1`.
+        let mut contents_bcs = vec![0u8];
+        contents_bcs.extend(bcs::to_bytes(&(digests, signatures)).unwrap());
+        proto.contents.as_mut().unwrap().bcs.as_mut().unwrap().value = Some(contents_bcs.into());
+
+        let err = process_checkpoint(proto).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("contents have no user signatures for transaction 1"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn malformed_contents_fail() {
+        let checkpoint = signed_checkpoint(ContentsLayout::V2);
+        let mut proto = proto_checkpoint(&checkpoint, checkpoint_field_mask());
+        proto.contents.as_mut().unwrap().bcs.as_mut().unwrap().value =
+            Some(vec![0xff, 0xff].into());
+
+        let err = process_checkpoint(proto).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Failed to deserialize checkpoint contents"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]
     fn transaction_count_mismatch_with_contents_fails() {
-        let checkpoint = signed_checkpoint();
+        let checkpoint = signed_checkpoint(ContentsLayout::V2);
         let mut proto = proto_checkpoint(&checkpoint, checkpoint_field_mask());
         proto.transactions.pop();
 
@@ -829,7 +950,7 @@ mod tests {
 
     #[test]
     fn transaction_order_mismatch_with_contents_fails() {
-        let checkpoint = signed_checkpoint();
+        let checkpoint = signed_checkpoint(ContentsLayout::V2);
         let mut proto = proto_checkpoint(&checkpoint, checkpoint_field_mask());
         proto.transactions.swap(0, 1);
 
