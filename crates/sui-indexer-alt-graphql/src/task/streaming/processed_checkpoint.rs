@@ -13,8 +13,8 @@ use crate::scope::ExecutionObjectMap;
 /// A checkpoint received from gRPC with pre-deserialized data for subscriber consumption.
 pub(crate) struct ProcessedCheckpoint {
     pub(crate) summary: CheckpointSummary,
-    /// The checkpoint's `CheckpointContents`, BCS-serialized as received from upstream. It is
-    /// only ever served back out as bytes, so it is not deserialized.
+    /// The checkpoint's `CheckpointContents`, BCS-serialized as received from upstream, and served
+    /// back out as these bytes. Each transaction's user signatures are decoded from it.
     pub(crate) contents_bcs: Bytes,
     pub(crate) signature: AuthorityStrongQuorumSignInfo,
     pub(crate) transactions: Vec<ProcessedTransaction>,

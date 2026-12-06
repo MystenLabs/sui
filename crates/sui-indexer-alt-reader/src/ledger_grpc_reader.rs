@@ -38,6 +38,11 @@ use crate::metrics::GrpcMetricsLayer;
 use crate::monotonic_read::CheckpointFloor;
 use crate::monotonic_read::MonotonicReadLayer;
 
+/// Default limit on the size of a decoded Ledger service response. It matches the indexing
+/// framework's gRPC limit, because one `GetCheckpoint` or `ListCheckpoints` response carries a whole
+/// checkpoint, and checkpoints with post-quantum user signatures can exceed 32 MiB.
+const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct LedgerGrpcArgs {
     /// Timeout for gRPC statements to the ledger service, in milliseconds.
@@ -45,7 +50,7 @@ pub struct LedgerGrpcArgs {
     pub ledger_grpc_statement_timeout_ms: Option<u64>,
 
     /// Maximum gRPC decoding message size for Ledger service responses, in bytes.
-    #[arg(long, default_value_t = 32 * 1024 * 1024)]
+    #[arg(long, default_value_t = DEFAULT_MAX_DECODING_MESSAGE_SIZE)]
     pub ledger_grpc_max_decoding_message_size: usize,
 
     /// Number of HTTP/2 connections the reader spreads its requests over.
@@ -497,7 +502,7 @@ impl Default for LedgerGrpcArgs {
     fn default() -> Self {
         Self {
             ledger_grpc_statement_timeout_ms: None,
-            ledger_grpc_max_decoding_message_size: 32 * 1024 * 1024,
+            ledger_grpc_max_decoding_message_size: DEFAULT_MAX_DECODING_MESSAGE_SIZE,
             ledger_grpc_num_connections: 1,
         }
     }
@@ -985,6 +990,38 @@ pub(crate) mod test_support {
             response.checkpoint = Some(checkpoint);
             Ok(Response::new(response))
         }
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        ledger_grpc: LedgerGrpcArgs,
+    }
+
+    #[test]
+    fn default_max_decoding_message_size_is_128_mib() {
+        const EXPECTED: usize = 128 * 1024 * 1024;
+
+        let cli = Cli::parse_from(["test"]);
+        assert_eq!(
+            cli.ledger_grpc.ledger_grpc_max_decoding_message_size,
+            EXPECTED
+        );
+        assert_eq!(
+            LedgerGrpcArgs::default().ledger_grpc_max_decoding_message_size,
+            EXPECTED
+        );
+        assert_eq!(
+            LedgerGrpcArgs::new(None, None).ledger_grpc_max_decoding_message_size,
+            EXPECTED
+        );
     }
 }
 

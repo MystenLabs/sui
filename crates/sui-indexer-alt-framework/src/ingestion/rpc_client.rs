@@ -6,9 +6,7 @@ use std::str::FromStr;
 use anyhow::Context as _;
 use anyhow::anyhow;
 use async_trait::async_trait;
-use prost_types::FieldMask;
 use sui_rpc::Client as RpcClient;
-use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
@@ -31,16 +29,7 @@ impl IngestionClientTrait for RpcClient {
 
     async fn checkpoint(&self, checkpoint: u64) -> CheckpointResult {
         let request: GetCheckpointRequest = GetCheckpointRequest::by_sequence_number(checkpoint)
-            .with_read_mask(FieldMask::from_paths([
-                "summary.bcs",
-                "signature",
-                "contents.bcs",
-                "transactions.transaction.bcs",
-                "transactions.effects.bcs",
-                "transactions.effects.unchanged_loaded_runtime_objects",
-                "transactions.events.bcs",
-                "objects.objects.bcs",
-            ]));
+            .with_read_mask(Checkpoint::proto_field_mask());
 
         let response = self
             .clone()
