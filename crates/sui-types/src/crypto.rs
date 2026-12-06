@@ -1831,6 +1831,8 @@ pub mod bcs_signable_test {
     strum_macros::Display,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
 )]
 #[strum(serialize_all = "lowercase")]
 pub enum SignatureScheme {

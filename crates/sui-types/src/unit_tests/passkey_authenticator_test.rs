@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::to_signing_message;
@@ -536,25 +537,29 @@ async fn test_signature_schemes_include_nested_schemes() {
     let secp256k1: GenericSignature =
         Signature::new_secure(&response.intent_msg, &keys()[1]).into();
 
-    let passkey_schemes = [
+    let passkey_schemes = BTreeSet::from([
         SignatureScheme::PasskeyAuthenticator,
         SignatureScheme::Secp256r1,
-    ];
-    let zklogin_schemes = [
+    ]);
+    let zklogin_schemes = BTreeSet::from([
         SignatureScheme::ZkLoginAuthenticator,
         SignatureScheme::ED25519,
-    ];
+    ]);
     assert_eq!(passkey.schemes().unwrap(), passkey_schemes);
     assert_eq!(zklogin.schemes().unwrap(), zklogin_schemes);
 
     for (member, member_schemes) in [
-        (passkey, passkey_schemes.to_vec()),
-        (zklogin, zklogin_schemes.to_vec()),
-        (secp256k1.clone(), vec![SignatureScheme::Secp256k1]),
+        (passkey, passkey_schemes),
+        (zklogin, zklogin_schemes),
+        (
+            secp256k1.clone(),
+            BTreeSet::from([SignatureScheme::Secp256k1]),
+        ),
     ] {
         let pk = MultiSigPublicKey::new(vec![member.to_public_key().unwrap()], vec![1], 1).unwrap();
         let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
-        let expected = [vec![SignatureScheme::MultiSig], member_schemes].concat();
+        let mut expected = member_schemes;
+        expected.insert(SignatureScheme::MultiSig);
         assert_eq!(multisig.schemes().unwrap(), expected);
     }
 
@@ -562,6 +567,6 @@ async fn test_signature_schemes_include_nested_schemes() {
     let legacy = MultiSigLegacy::combine(vec![secp256k1], pk.unwrap()).unwrap();
     assert_eq!(
         GenericSignature::MultiSigLegacy(legacy).schemes().unwrap(),
-        [SignatureScheme::MultiSig, SignatureScheme::Secp256k1]
+        BTreeSet::from([SignatureScheme::MultiSig, SignatureScheme::Secp256k1])
     );
 }

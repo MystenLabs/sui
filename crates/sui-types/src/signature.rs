@@ -28,6 +28,7 @@ use imbl::hashmap::HashMap as ImHashMap;
 use schemars::JsonSchema;
 use serde::Serialize;
 use shared_crypto::intent::IntentMessage;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::sync::Arc;
 #[derive(Debug, Clone)]
@@ -199,12 +200,20 @@ pub enum GenericSignature {
 }
 
 impl CompressedSignature {
-    fn collect_schemes(&self, schemes: &mut Vec<SignatureScheme>) -> SuiResult {
+    fn collect_schemes(&self, schemes: &mut BTreeSet<SignatureScheme>) -> SuiResult {
         match self {
-            CompressedSignature::Ed25519(_) => schemes.push(SignatureScheme::ED25519),
-            CompressedSignature::Secp256k1(_) => schemes.push(SignatureScheme::Secp256k1),
-            CompressedSignature::Secp256r1(_) => schemes.push(SignatureScheme::Secp256r1),
-            CompressedSignature::MLDSA65(_) => schemes.push(SignatureScheme::MLDSA65),
+            CompressedSignature::Ed25519(_) => {
+                schemes.insert(SignatureScheme::ED25519);
+            }
+            CompressedSignature::Secp256k1(_) => {
+                schemes.insert(SignatureScheme::Secp256k1);
+            }
+            CompressedSignature::Secp256r1(_) => {
+                schemes.insert(SignatureScheme::Secp256r1);
+            }
+            CompressedSignature::MLDSA65(_) => {
+                schemes.insert(SignatureScheme::MLDSA65);
+            }
             CompressedSignature::Passkey(_) => schemes.extend([
                 SignatureScheme::PasskeyAuthenticator,
                 SignatureScheme::Secp256r1,
@@ -239,18 +248,20 @@ impl GenericSignature {
 
     /// Every signature scheme this signature relies on. This includes the scheme of each
     /// participating multisig member, of the zkLogin ephemeral key, and of the passkey.
-    pub fn schemes(&self) -> SuiResult<Vec<SignatureScheme>> {
-        let mut schemes = vec![];
+    pub fn schemes(&self) -> SuiResult<BTreeSet<SignatureScheme>> {
+        let mut schemes = BTreeSet::new();
         match self {
-            GenericSignature::Signature(s) => schemes.push(s.scheme()),
+            GenericSignature::Signature(s) => {
+                schemes.insert(s.scheme());
+            }
             GenericSignature::MultiSig(m) => {
-                schemes.push(SignatureScheme::MultiSig);
+                schemes.insert(SignatureScheme::MultiSig);
                 for sig in m.get_sigs() {
                     sig.collect_schemes(&mut schemes)?;
                 }
             }
             GenericSignature::MultiSigLegacy(m) => {
-                schemes.push(SignatureScheme::MultiSig);
+                schemes.insert(SignatureScheme::MultiSig);
                 for sig in m.get_sigs() {
                     sig.collect_schemes(&mut schemes)?;
                 }
