@@ -2360,9 +2360,9 @@ async fn wait_for_effects_with_retry(
     tx_key: TransactionKey,
 ) -> Vec<TransactionEffects> {
     let delay = if in_antithesis() {
-        // antithesis pauses containers and threads for tens of seconds, so shorter
-        // timeouts produce false positives
-        60
+        // Antithesis can stall threads for over two minutes; allow recovery before
+        // reporting a missing-effects diagnostic.
+        240
     } else {
         5
     };
