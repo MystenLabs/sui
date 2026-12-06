@@ -1459,7 +1459,11 @@ const E_DUPLICATE_PQ_PUBKEY: u64 = 16;
 #[sim_test]
 async fn test_validator_pq_pubkey_rotation() {
     let _guard = enable_validator_pq_pubkeys(true);
-    let test_cluster = TestClusterBuilder::new().build().await;
+    // The test reads a key at a version from before an epoch change.
+    let test_cluster = TestClusterBuilder::new()
+        .disable_fullnode_pruning()
+        .build()
+        .await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
     let network = ValidatorPqPubkeyRole::Network;
@@ -1780,13 +1784,60 @@ async fn test_validator_candidate_pq_pubkey() {
     let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
 
     add_validator_candidate(&test_cluster, &new_validator).await;
+
+    // The candidate cannot take a key that an active validator staged.
+    let active_key_pair = validator_account_key_pair(&test_cluster);
+    let active_address = SuiAddress::from(&active_key_pair.public());
+    let staged = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (staged_pubkey, staged_pop) =
+        pq_pubkey_and_proof_of_possession(&staged, protocol, active_address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &active_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        protocol as u8,
+        &staged_pubkey,
+        &staged_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let (_, candidate_pop) = pq_pubkey_and_proof_of_possession(&staged, protocol, address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
         &new_validator.account_key_pair,
         CANDIDATE_PQ_PUBKEY_FUNCTION,
         protocol as u8,
-        &pubkey,
-        &pop,
+        &staged_pubkey,
+        &candidate_pop,
+    )
+    .await;
+    assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
+
+    // The candidate replaces its key, and the active validator can then stage the replaced key.
+    let replaced = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    for candidate_keypair in [&replaced, &keypair] {
+        let (candidate_pubkey, candidate_pop) =
+            pq_pubkey_and_proof_of_possession(candidate_keypair, protocol, address);
+        let effects = execute_update_pq_pubkey(
+            &test_cluster,
+            &new_validator.account_key_pair,
+            CANDIDATE_PQ_PUBKEY_FUNCTION,
+            protocol as u8,
+            &candidate_pubkey,
+            &candidate_pop,
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+    let (replaced_pubkey, replaced_pop) =
+        pq_pubkey_and_proof_of_possession(&replaced, protocol, active_address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &active_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        protocol as u8,
+        &replaced_pubkey,
+        &replaced_pop,
     )
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());

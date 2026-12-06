@@ -3236,8 +3236,9 @@ key that it replaces.
 
 ## Function `validate_pq_pubkey`
 
-Aborts unless <code>pubkey</code> is a post-quantum public key of a supported signature scheme, and
-<code><a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a></code> is its signature over <code>role</code>, <code>pubkey</code> and <code><a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a></code>.
+Aborts unless the protocol version supports post-quantum public keys, <code>pubkey</code> is a
+post-quantum public key of a supported signature scheme, and <code><a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a></code> is its
+signature over <code>role</code>, <code>pubkey</code> and <code><a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a></code>.
 
 
 <pre><code><b>fun</b> <a href="../sui_system/validator.md#sui_system_validator_validate_pq_pubkey">validate_pq_pubkey</a>(role: u8, pubkey: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a>: vector&lt;u8&gt;, <a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a>: <b>address</b>)
