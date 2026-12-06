@@ -101,6 +101,25 @@ impl fmt::Display for DeniedSignatureScheme {
     }
 }
 
+impl FromStr for DeniedSignatureScheme {
+    type Err = String;
+
+    /// Parses a scheme name, or the `unknown(0xNN)` form that `Display` writes for a flag
+    /// byte this binary does not know.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let unknown_flag = s
+            .strip_prefix("unknown(0x")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(flag) = unknown_flag {
+            return Ok(Self(flag));
+        }
+        SignatureScheme::from_str(s)
+            .map(Self::from)
+            .map_err(|_| format!("unknown signature scheme: {s}"))
+    }
+}
+
 impl Serialize for DeniedSignatureScheme {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
@@ -115,9 +134,7 @@ impl<'de> Deserialize<'de> for DeniedSignatureScheme {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
             let name = String::deserialize(deserializer)?;
-            SignatureScheme::from_str(&name)
-                .map(Self::from)
-                .map_err(|_| serde::de::Error::custom(format!("unknown signature scheme: {name}")))
+            name.parse().map_err(serde::de::Error::custom)
         } else {
             u8::deserialize(deserializer).map(Self)
         }
@@ -667,6 +684,11 @@ mod tests {
             serde_json::to_string(&unknown).unwrap(),
             "\"unknown(0xf0)\""
         );
+        assert_eq!(
+            serde_json::from_str::<DeniedSignatureScheme>("\"unknown(0xf0)\"").unwrap(),
+            unknown
+        );
+        assert!(serde_json::from_str::<DeniedSignatureScheme>("\"unknown(0xfff)\"").is_err());
     }
 
     /// Pins the BCS layouts carried by the V1 and V2 consensus messages.

@@ -342,6 +342,13 @@ impl SharedTransactionDenyConfig {
         }
     }
 
+    pub fn version(&self) -> u64 {
+        match self {
+            Self::V1(_) => 1,
+            Self::V2(_) => 2,
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         match self {
             Self::V1(inner) => inner.generation,

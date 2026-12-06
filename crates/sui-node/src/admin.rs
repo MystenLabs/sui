@@ -769,7 +769,10 @@ async fn transaction_deny_config_dump(State(state): State<Arc<AppState>>) -> (St
         .iter()
         .map(|(authority, msg)| {
             let key = format!("{}", authority.concise());
+            // A V1 vote cannot carry denied signature schemes, so it has to be
+            // distinguishable from a V2 vote that names none.
             let value = json!({
+                "version": msg.version(),
                 "generation": msg.generation(),
                 "rules": msg.rules(),
             });

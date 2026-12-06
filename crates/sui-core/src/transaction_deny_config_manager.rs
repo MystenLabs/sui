@@ -362,9 +362,13 @@ impl TransactionDenyConfigManager {
         rules: Option<TransactionDenyRules>,
         use_v2: bool,
     ) -> SuiResult<SharedTransactionDenyConfig> {
-        let rules = rules
-            .map(|rules| shareable_rules(rules, use_v2))
-            .filter(|rules| !rules.is_empty());
+        // Rules that only named signature schemes become a withdrawal when V2 is off.
+        let rules = match rules {
+            Some(rules) if omits_signature_schemes(&rules, use_v2) => {
+                Some(shareable_rules(rules, use_v2)).filter(|rules| !rules.is_empty())
+            }
+            rules => rules,
+        };
         if let Some(rules) = &rules {
             rules.check_share_limits().map_err(SuiError::from)?;
         }

@@ -1484,6 +1484,25 @@ mod tests {
                 validator.verify_batch(&BlockRef::MIN, &[&msg]).is_ok(),
                 enabled
             );
+
+            // A scheme flag byte unknown to this binary must not make the block invalid,
+            // since a newer binary may know it.
+            let mut rules = sui_types::transaction_deny_rules::TransactionDenyRules::default();
+            rules
+                .denied_signature_schemes
+                .insert("unknown(0xf0)".parse().unwrap());
+            let msg = bcs::to_bytes(&ConsensusTransaction::new_update_transaction_deny_config(
+                SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
+                    authority: state.name,
+                    generation: 2,
+                    rules: Some(rules),
+                }),
+            ))
+            .unwrap();
+            assert_eq!(
+                validator.verify_batch(&BlockRef::MIN, &[&msg]).is_ok(),
+                enabled
+            );
         }
     }
 }

@@ -2116,14 +2116,19 @@ impl SuiNode {
                         .protocol_config()
                         .share_transaction_deny_config_v2();
                     let local_rules = manager.local().rules();
+                    let shareable = shareable_rules(local_rules.clone(), use_v2);
                     let action = deny_config_broadcast_payload(
-                        &shareable_rules(local_rules.clone(), use_v2),
+                        &shareable,
                         should_broadcast,
                         is_startup,
                         manager.may_have_outstanding_broadcast(),
                     );
-                    if action != DenyConfigBroadcastAction::Skip
+                    // Warn only when the omission changes what is sent: a broadcast without
+                    // the schemes, or a withdrawal because only schemes were configured.
+                    if should_broadcast
                         && omits_signature_schemes(local_rules, use_v2)
+                        && (shareable.is_empty()
+                            || matches!(action, DenyConfigBroadcastAction::Broadcast(_)))
                     {
                         warn!(
                             "Omitting denied_signature_schemes from the shared deny config: \
