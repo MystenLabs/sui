@@ -49,6 +49,8 @@ use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::effects::TransactionEffectsAPI;
 use tokio::sync::mpsc;
 use tonic::codec::Codec;
+use tonic::codec::CompressionEncoding;
+use tonic::codec::EnabledCompressionEncodings;
 use tonic::codec::EncodeBuf;
 use tonic::codec::Encoder;
 use tonic::codegen::Body;
@@ -163,13 +165,22 @@ where
 #[derive(Clone)]
 pub(crate) struct SubscriptionServiceServer {
     inner: Arc<RpcService>,
+    send_compression_encodings: EnabledCompressionEncodings,
 }
 
 impl SubscriptionServiceServer {
     pub(crate) fn new(inner: RpcService) -> Self {
         Self {
             inner: Arc::new(inner),
+            send_compression_encodings: EnabledCompressionEncodings::default(),
         }
+    }
+
+    /// Compress responses with the given encoding when the client advertises it.
+    #[must_use]
+    pub(crate) fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+        self.send_compression_encodings.enable(encoding);
+        self
     }
 }
 
@@ -191,6 +202,7 @@ where
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
+        let send_compression_encodings = self.send_compression_encodings;
         match req.uri().path() {
             SUBSCRIBE_CHECKPOINTS_PATH => {
                 let inner = Arc::clone(&self.inner);
@@ -200,7 +212,11 @@ where
                             inner.subscribe_checkpoints(request)
                         },
                     );
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default())
+                        .apply_compression_config(
+                            EnabledCompressionEncodings::default(),
+                            send_compression_encodings,
+                        );
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
@@ -212,7 +228,11 @@ where
                             inner.subscribe_transactions(request)
                         },
                     );
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default())
+                        .apply_compression_config(
+                            EnabledCompressionEncodings::default(),
+                            send_compression_encodings,
+                        );
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
@@ -223,7 +243,11 @@ where
                         tower::service_fn(|request: tonic::Request<SubscribeEventsRequest>| {
                             inner.subscribe_events(request)
                         });
-                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default());
+                    let mut grpc = tonic::server::Grpc::new(PreEncodedCodec::default())
+                        .apply_compression_config(
+                            EnabledCompressionEncodings::default(),
+                            send_compression_encodings,
+                        );
                     Ok(grpc.server_streaming(svc, req).await)
                 })
             }
@@ -1051,6 +1075,12 @@ mod tests {
 
         let endpoint = format!("http://{addr}");
         let mut client = SubscriptionServiceClient::connect(endpoint).await.unwrap();
+        let mut zstd_client = client.clone().accept_compressed(CompressionEncoding::Zstd);
+        fn response_encoding<T>(resp: &tonic::Response<T>) -> Option<&str> {
+            resp.metadata()
+                .get("grpc-encoding")
+                .map(|v| v.to_str().unwrap())
+        }
 
         // Two tx subscribers with equivalent canonical masks (different order & redundant child),
         // plus one light-mask tx subscriber.
@@ -1065,16 +1095,12 @@ mod tests {
         let mut tx_req_light = SubscribeTransactionsRequest::default();
         tx_req_light.read_mask = Some(FieldMask::from_str("digest"));
 
-        let mut tx_stream_a = client
-            .subscribe_transactions(tx_req_a)
-            .await
-            .unwrap()
-            .into_inner();
-        let mut tx_stream_b = client
-            .subscribe_transactions(tx_req_b)
-            .await
-            .unwrap()
-            .into_inner();
+        let tx_resp_a = client.subscribe_transactions(tx_req_a).await.unwrap();
+        assert_eq!(response_encoding(&tx_resp_a), None);
+        let mut tx_stream_a = tx_resp_a.into_inner();
+        let tx_resp_b = zstd_client.subscribe_transactions(tx_req_b).await.unwrap();
+        assert_eq!(response_encoding(&tx_resp_b), Some("zstd"));
+        let mut tx_stream_b = tx_resp_b.into_inner();
         let mut tx_stream_light = client
             .subscribe_transactions(tx_req_light)
             .await
@@ -1090,16 +1116,12 @@ mod tests {
         ev_req_b.read_mask = Some(FieldMask::from_str(
             "event_index,transaction_digest,event_type,checkpoint",
         ));
-        let mut ev_stream_a = client
-            .subscribe_events(ev_req_a)
-            .await
-            .unwrap()
-            .into_inner();
-        let mut ev_stream_b = client
-            .subscribe_events(ev_req_b)
-            .await
-            .unwrap()
-            .into_inner();
+        let ev_resp_a = client.subscribe_events(ev_req_a).await.unwrap();
+        assert_eq!(response_encoding(&ev_resp_a), None);
+        let mut ev_stream_a = ev_resp_a.into_inner();
+        let ev_resp_b = zstd_client.subscribe_events(ev_req_b).await.unwrap();
+        assert_eq!(response_encoding(&ev_resp_b), Some("zstd"));
+        let mut ev_stream_b = ev_resp_b.into_inner();
 
         // Two checkpoint subscribers with equivalent canonical masks.
         let mut cp_req_a = SubscribeCheckpointsRequest::default();
@@ -1110,16 +1132,12 @@ mod tests {
         cp_req_b.read_mask = Some(FieldMask::from_str(
             "transactions.digest,digest,sequence_number",
         ));
-        let mut cp_stream_a = client
-            .subscribe_checkpoints(cp_req_a)
-            .await
-            .unwrap()
-            .into_inner();
-        let mut cp_stream_b = client
-            .subscribe_checkpoints(cp_req_b)
-            .await
-            .unwrap()
-            .into_inner();
+        let cp_resp_a = client.subscribe_checkpoints(cp_req_a).await.unwrap();
+        assert_eq!(response_encoding(&cp_resp_a), None);
+        let mut cp_stream_a = cp_resp_a.into_inner();
+        let cp_resp_b = zstd_client.subscribe_checkpoints(cp_req_b).await.unwrap();
+        assert_eq!(response_encoding(&cp_resp_b), Some("zstd"));
+        let mut cp_stream_b = cp_resp_b.into_inner();
 
         // Admission completes before `subscribe_*` returns, and the shard processes
         // `Register` in FIFO order before any subsequent `Checkpoint`.
