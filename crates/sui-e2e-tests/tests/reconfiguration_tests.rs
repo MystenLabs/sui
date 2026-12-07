@@ -1781,7 +1781,7 @@ async fn test_validator_candidate_pq_pubkey() {
     });
     let protocol = ValidatorPqPubkeyRole::Protocol;
     let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
-    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
+    let (pubkey, _) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
 
     add_validator_candidate(&test_cluster, &new_validator).await;
 
