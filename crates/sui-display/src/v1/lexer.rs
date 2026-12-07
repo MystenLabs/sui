@@ -70,7 +70,8 @@ impl<'s> Lexer<'s> {
         Some(match bytes.first()? {
             b'\\' if bytes.len() > 1 => {
                 self.take(T::Escaped, 1); // discard the backslash
-                self.take(T::Escaped, 1)
+                let len = self.src.chars().next().unwrap().len_utf8();
+                self.take(T::Escaped, len)
             }
             b'\\' => self.take(T::Text, 1),
             b'{' => {

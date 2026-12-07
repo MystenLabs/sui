@@ -47,7 +47,7 @@ fn decode_chain_id(s: &str) -> Option<Vec<u8>> {
     }
 
     let hex = s.strip_prefix("0x").unwrap_or(s);
-    if hex.len() == 8 {
+    if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         let bytes: Option<Vec<u8>> = (0..8)
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
