@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::base_types::{ExecutionData, ObjectID, ObjectRef};
 use crate::effects::{TransactionEffects, TransactionEffectsAPI, TransactionEvents};
 use crate::messages_checkpoint::{
-    CertifiedCheckpointSummary, CheckpointContents, CheckpointSummary,
+    CertifiedCheckpointSummary, CheckpointContents, CheckpointSequenceNumber, CheckpointSummary,
 };
 use crate::object::Object;
 use crate::signature::GenericSignature;
@@ -162,6 +162,7 @@ static_assertions::assert_not_impl_any!(Checkpoint: serde::Serialize, serde::de:
 static_assertions::assert_not_impl_any!(ExecutedTransaction: serde::Serialize, serde::de::DeserializeOwned);
 static_assertions::assert_not_impl_any!(ObjectSet: serde::Serialize, serde::de::DeserializeOwned);
 static_assertions::assert_not_impl_any!(LocallyBuiltCheckpoint: serde::Serialize, serde::de::DeserializeOwned);
+static_assertions::assert_not_impl_any!(LocallyExecutedTransaction: serde::Serialize, serde::de::DeserializeOwned);
 
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
@@ -179,6 +180,25 @@ pub struct LocallyBuiltCheckpoint {
     pub summary: CheckpointSummary,
     pub contents: CheckpointContents,
     pub transactions: Vec<ExecutedTransaction>,
+    pub object_set: ObjectSet,
+    /// First `LocallyExecutedTransaction::sequence_number` reserved after every
+    /// transaction in this checkpoint finished executing, when a per-transaction
+    /// publisher is active. Every transaction of this checkpoint that executed
+    /// in this process has a strictly smaller sequence number.
+    pub executed_tx_barrier: Option<u64>,
+}
+
+/// One transaction executed locally by this node, before its checkpoint is
+/// built or certified.
+#[derive(Clone, Debug)]
+pub struct LocallyExecutedTransaction {
+    /// Strictly increasing per-publisher sequence number assigned in causal
+    /// completion order, used by consumers to detect dropped transactions.
+    pub sequence_number: u64,
+    /// Pre-assigned sequence number of the checkpoint that includes this
+    /// transaction.
+    pub checkpoint: CheckpointSequenceNumber,
+    pub transaction: ExecutedTransaction,
     pub object_set: ObjectSet,
 }
 

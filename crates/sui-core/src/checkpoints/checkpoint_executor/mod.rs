@@ -955,6 +955,7 @@ impl CheckpointExecutor {
                                 digest: *expected_fx_digest,
                                 checkpoint_seq: ckpt_state.data.checkpoint.sequence_number,
                             })
+                            .with_checkpoint_seq(ckpt_state.data.checkpoint.sequence_number)
                             .with_barrier_dependencies(barrier_deps);
 
                         // Check if the expected effects indicate insufficient balance
@@ -1063,7 +1064,8 @@ impl CheckpointExecutor {
                     .with_expected_effects(ExpectedEffectsDigest::Certified {
                         digest: change_epoch_fx.digest(),
                         checkpoint_seq,
-                    }),
+                    })
+                    .with_checkpoint_seq(checkpoint_seq),
             )],
             &self.epoch_store,
         );
