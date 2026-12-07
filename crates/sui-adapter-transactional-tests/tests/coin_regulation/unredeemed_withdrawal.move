@@ -1,10 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A declared withdrawal from a frozen funder is denied even when no command redeems it. Simulator
-// mode skips the signing check, so execution decides.
+// A declared withdrawal from a frozen funder is denied even when no command redeems it.
 
-//# init --accounts A B --addresses test=0x0 --simulator
+//# init --accounts A B --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;

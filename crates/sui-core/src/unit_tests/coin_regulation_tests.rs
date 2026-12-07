@@ -12,12 +12,15 @@ use move_core_types::ident_str;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use move_core_types::vm_status::StatusCode;
+use prometheus::Registry;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-use sui_types::base_types::{MoveObjectType, ObjectID, ObjectRef, SuiAddress};
+use sui_types::accumulator_root::EmptyUnsettledObjectFunds;
+use sui_types::base_types::{
+    MoveObjectType, ObjectID, ObjectRef, SuiAddress, SystemObjectVersions,
+};
 use sui_types::coin_regulation::{
     CoinTypeKey, CoinTypeState, FreezeListField, FrozenAddressKey, FrozenAddressState, SeizeAuth,
     UnfreezeLock,
@@ -27,9 +30,11 @@ use sui_types::crypto::{AccountKeyPair, get_account_key_pair};
 use sui_types::digests::TransactionDigest;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{
-    SuiError, SuiErrorKind, SuiResult, UserInputError, VMMemoryLimitExceededSubStatusCode,
+    SuiError, SuiErrorKind, UserInputError, VMMemoryLimitExceededSubStatusCode,
 };
+use sui_types::execution_params::ExecutionOrEarlyError;
 use sui_types::id::UID;
+use sui_types::metrics::ExecutionMetrics;
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{
@@ -76,7 +81,6 @@ impl TestEnv {
 
         let mut protocol_config =
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-        protocol_config.set_enable_accumulators_for_testing(true);
         protocol_config.set_enable_coin_regulation_for_testing(enable_coin_regulation);
         if let Some((max_type_reads, max_address_reads)) = read_limits {
             protocol_config.set_max_freeze_list_type_reads_for_testing(max_type_reads);
@@ -773,26 +777,6 @@ fn receiving_tx(env: &TestEnv, receiving: ObjectID, seize_auths: &[ObjectID]) ->
     env.issuer_tx(ptb)
 }
 
-/// Runs the coin regulation signing check without the input checks that run before it.
-fn coin_regulation_check(env: &TestEnv, tx: &Transaction) -> SuiResult {
-    let epoch_store = env.authority.epoch_store_for_testing();
-    let tx_data = tx.data().transaction_data();
-    let (input_objects, receiving_objects) = env.authority.input_loader.read_objects_for_signing(
-        None,
-        &tx_data.input_objects()?,
-        &tx_data.receiving_objects(),
-        epoch_store.epoch(),
-    )?;
-    env.authority.handle_coin_regulation_checks(
-        tx_data,
-        &CheckedInputObjects::new_for_replay(input_objects),
-        &receiving_objects,
-        &BTreeMap::new(),
-        &epoch_store,
-        &mut 0,
-    )
-}
-
 #[tokio::test]
 async fn test_seize_auth_with_receiving_input_rejected() {
     let env = TestEnv::new(true).await;
@@ -811,31 +795,77 @@ async fn test_seize_auth_with_receiving_input_rejected() {
     vote_transaction(&env.authority, receiving_tx(&env, env.plain_coin, &[])).unwrap();
 }
 
-#[tokio::test]
-async fn test_seize_auth_does_not_exempt_receiving_addresses() {
-    let env = TestEnv::new(true).await;
-    let (owned_by_user, frozen_id) = (env.coins[0], env.coins[1]);
-    env.execute(env.transfer_tx(owned_by_user, env.user, &[]))
-        .await;
-    env.freeze(env.user).await;
-    env.freeze(frozen_id.into()).await;
-    let for_user = env.issue_seize_auth(env.user).await;
-    let for_id = env.issue_seize_auth(frozen_id.into()).await;
-    env.authority.reconfigure_for_testing().await;
+/// Executes `tx` without the signing and certificate checks, to reach execution's own invariants.
+fn execute_without_checks(env: &TestEnv, tx: &Transaction) -> TransactionEffects {
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let tx_data = tx.data().transaction_data();
+    let (input_objects, _) = env
+        .authority
+        .input_loader
+        .read_objects_for_signing(
+            None,
+            &tx_data.input_objects().unwrap(),
+            &tx_data.receiving_objects(),
+            epoch_store.epoch(),
+        )
+        .unwrap();
+    let (kind, signer, gas_data) = tx_data.execution_parts();
+    let (_, _, effects, _, _) = epoch_store.executor().execute_transaction_to_effects(
+        env.authority.get_backing_store().as_ref(),
+        epoch_store.protocol_config(),
+        Arc::new(ExecutionMetrics::new(&Registry::new())),
+        false,
+        ExecutionOrEarlyError::ok(None),
+        &epoch_store.epoch(),
+        epoch_store
+            .epoch_start_config()
+            .epoch_data()
+            .epoch_start_timestamp(),
+        CheckedInputObjects::new_for_replay(input_objects),
+        SystemObjectVersions::empty(),
+        &EmptyUnsettledObjectFunds,
+        gas_data,
+        epoch_store.reference_gas_price(),
+        kind,
+        None,
+        signer,
+        *tx.digest(),
+        &mut None,
+    );
+    effects
+}
 
-    for (receiving, seize_auth, frozen) in [
-        (owned_by_user, for_user, env.user),
-        (frozen_id, for_id, frozen_id.into()),
-    ] {
-        let tx = receiving_tx(&env, receiving, &[seize_auth]);
-        assert_eq!(
-            expect_user_input_error(coin_regulation_check(&env, &tx)),
-            UserInputError::AddressDeniedForCoin {
-                address: frozen,
-                coin_type: env.coin_type_name(),
-            }
-        );
+#[tokio::test]
+#[should_panic(expected = "A transaction with a seize auth may not have Receiving inputs")]
+async fn test_seize_auth_with_receiving_input_is_an_invariant_violation() {
+    let env = TestEnv::new(true).await;
+    env.freeze(env.user).await;
+    let seize_auth = env.issue_seize_auth(env.user).await;
+    env.authority.reconfigure_for_testing().await;
+    execute_without_checks(&env, &receiving_tx(&env, env.plain_coin, &[seize_auth]));
+}
+
+#[tokio::test]
+#[should_panic(expected = "one FrozenAddress withdrawal per frozen address")]
+async fn test_two_seizes_from_one_address_are_an_invariant_violation() {
+    let env = TestEnv::new(true).await;
+    env.send_funds(env.coins[0], env.user).await;
+    env.freeze(env.user).await;
+    let seize_auth = env.issue_seize_auth(env.user).await;
+    env.authority.reconfigure_for_testing().await;
+    let mut ptb = ProgrammableTransactionBuilder::new();
+    for _ in 0..2 {
+        ptb.funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
+            1,
+            env.coin_type(),
+            env.user,
+            seize_auth,
+        ))
+        .unwrap();
     }
+    ptb.obj(ObjectArg::ImmOrOwnedObject(env.object_ref(&seize_auth)))
+        .unwrap();
+    execute_without_checks(&env, &env.issuer_tx(ptb));
 }
 
 #[tokio::test]
