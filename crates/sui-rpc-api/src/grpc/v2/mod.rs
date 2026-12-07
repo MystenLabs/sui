@@ -8,7 +8,8 @@ pub mod move_package_service;
 mod name_service;
 mod signature_verification_service;
 mod state_service;
-mod subscription_service;
+pub(crate) mod subscription_render_cache;
+pub(crate) mod subscription_service;
 mod transaction_execution_service;
 
 pub(crate) mod render;
