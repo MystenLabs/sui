@@ -11,7 +11,6 @@ use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::proto::sui::rpc::v2::Checkpoint;
-use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
 use sui_rpc::proto::sui::rpc::v2::ListCheckpointsRequest;
 use sui_rpc::proto::sui::rpc::v2::ListCheckpointsResponse;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
@@ -24,7 +23,7 @@ use tracing::info;
 
 use crate::RpcError;
 use crate::RpcService;
-use crate::grpc::v2::ledger_service::get_checkpoint::get_checkpoint;
+use crate::grpc::v2::ledger_service::get_checkpoint::read_stored_checkpoint;
 use crate::ledger_history::cursor::LedgerPoint;
 use crate::ledger_history::cursor::Position;
 use crate::ledger_history::filter::transaction_filter_to_query;
@@ -59,7 +58,6 @@ use super::ledger_read::clamp_checkpoints_to_serving_floor;
 use super::ledger_read::clamp_to_serving_floor;
 use super::ledger_read::get_tx_seq_digest_multi;
 use super::ledger_read::place_frontier;
-use super::ledger_read::pruned_or;
 use super::ledger_read::reject_window_below_serving_floor;
 use super::ledger_read::remaining_range_after;
 use super::ledger_read::serving_floor_error_or;
@@ -828,19 +826,11 @@ fn render_checkpoint_seq(
     direction: ScanDirection,
     checkpoint_boundary: Option<u64>,
 ) -> Result<ListCheckpointsResponse, RpcError> {
-    let read_mask = read_mask.to_field_mask();
-    let mut request = GetCheckpointRequest::default();
-    request.checkpoint_id = Some(CheckpointId::SequenceNumber(cp_seq));
-    request.read_mask = Some(read_mask);
-    let checkpoint = get_checkpoint(service, request)
-        .map_err(|error| pruned_or(service, cp_seq, error))?
-        .checkpoint
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("get_checkpoint returned no checkpoint for {cp_seq}"),
-            )
-        })?;
+    let checkpoint = read_stored_checkpoint(
+        service,
+        Some(CheckpointId::SequenceNumber(cp_seq)),
+        read_mask,
+    )?;
     let watermark = item_watermark(
         Position::Checkpoints { checkpoint: cp_seq },
         direction,
@@ -953,6 +943,40 @@ mod tests {
 
             assert_eq!(resolution(&read_mask), expected, "read mask: {mask}");
         }
+    }
+
+    /// A listed checkpoint carries the fields a `GetCheckpoint` read with the same mask returns,
+    /// also for the wildcard mask `*`.
+    #[test]
+    fn listed_checkpoint_matches_get_checkpoint_for_wildcard_mask() {
+        use crate::grpc::v2::ledger_service::get_checkpoint::get_checkpoint;
+        use crate::stub_store::StubStore;
+        use sui_rpc::field::FieldMask;
+        use sui_rpc::field::FieldMaskUtil;
+        use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
+
+        let service = StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
+        let read_mask = read_mask_defaults::validate_read_mask::<Checkpoint>(
+            Some(FieldMask::from_str("*")),
+            read_mask_defaults::CHECKPOINT,
+        )
+        .unwrap();
+
+        let listed = render_checkpoint_seq(&service, 1, &read_mask, ScanDirection::Ascending, None)
+            .unwrap()
+            .checkpoint
+            .unwrap();
+
+        let mut request = GetCheckpointRequest::default();
+        request.checkpoint_id = Some(CheckpointId::SequenceNumber(1));
+        request.read_mask = Some(FieldMask::from_str("*"));
+        let read = get_checkpoint(&service, request)
+            .unwrap()
+            .checkpoint
+            .unwrap();
+
+        assert_ne!(read, Checkpoint::default());
+        assert_eq!(listed, read);
     }
 
     /// The filtered checkpoint scan's serving-floor reconciliation mirrors
