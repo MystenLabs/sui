@@ -1618,7 +1618,8 @@ mod gasless_input_tests {
     use move_core_types::language_storage::TypeTag;
     use sui_types::SUI_FRAMEWORK_PACKAGE_ID;
     use sui_types::base_types::{ObjectDigest, SequenceNumber};
-    use sui_types::digests::ChainIdentifier;
+    use sui_types::digests::{ChainIdentifier, CheckpointDigest};
+    use sui_types::passkey_authenticator::PasskeyAuthenticator;
     use sui_types::transaction::{
         FundsWithdrawalArg, GasData, ProgrammableMoveCall, TransactionDataV1, TransactionExpiration,
     };
@@ -1868,13 +1869,137 @@ mod gasless_input_tests {
         );
     }
 
+    fn small_gasless_pt() -> ProgrammableTransaction {
+        let inputs = vec![
+            CallArg::Pure(bcs::to_bytes(&100u64).unwrap()),
+            CallArg::Pure(bcs::to_bytes(&SuiAddress::ZERO).unwrap()),
+        ];
+        build_pt_with_inputs(inputs, vec![send_funds_call(test_token())])
+    }
+
+    const GASLESS_DATA_ERROR: &str = "gasless transaction data size exceeded";
+    const GASLESS_SIGNATURES_ERROR: &str = "gasless transaction signatures size exceeded";
+    const GASLESS_COMBINED_ERROR: &str = "gasless transaction size exceeded";
+
+    fn small_gasless_tx(num_signatures: usize) -> Transaction {
+        let (sender, keypair): (_, AccountKeyPair) = get_key_pair();
+        let chain = ChainIdentifier::from(CheckpointDigest::default());
+        let mut tx_data = build_gasless_transaction(sender, small_gasless_pt(), chain);
+        if num_signatures > 1 {
+            tx_data.gas_data_mut().owner = dbg_addr(1);
+        }
+        let signature = to_sender_signed_transaction(tx_data.clone(), &keypair)
+            .data()
+            .tx_signatures()[0]
+            .clone();
+        Transaction::from_generic_sig_data(tx_data, vec![signature; num_signatures])
+    }
+
+    fn padded_passkey_signature(tx_data: &TransactionData, padding: usize) -> GenericSignature {
+        let keypair = SuiKeyPair::Secp256r1(get_key_pair().1);
+        let message = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
+        let client_data_json = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}"}}"#,
+            "A".repeat(43),
+            "a".repeat(padding),
+        );
+        GenericSignature::PasskeyAuthenticator(
+            PasskeyAuthenticator::new_for_testing(
+                vec![],
+                client_data_json,
+                Signature::new_secure(&message, &keypair),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// `None` for the signatures limit selects the combined limit of earlier protocol versions.
+    fn check_gasless_size(
+        tx: &Transaction,
+        tx_limit: u64,
+        signatures_limit: Option<u64>,
+    ) -> Result<(), String> {
+        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+        config.enable_gasless_for_testing();
+        config.set_gasless_allowed_token_types_for_testing(vec![(
+            test_token().to_canonical_string(true),
+            0,
+        )]);
+        config.set_gasless_max_tx_size_bytes_for_testing(tx_limit);
+        match signatures_limit {
+            Some(limit) => config.set_gasless_max_signatures_size_bytes_for_testing(limit),
+            None => config.disable_gasless_max_signatures_size_bytes_for_testing(),
+        }
+        tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(&config))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[track_caller]
+    fn assert_size_error(result: Result<(), String>, expected: &str) {
+        let err = result.unwrap_err();
+        assert!(err.contains(expected), "expected {expected:?}, got: {err}");
+    }
+
+    // The sponsored case has two signatures, which share the signatures limit.
+    #[test]
+    fn test_gasless_data_and_signatures_limits() {
+        for num_signatures in [1, 2] {
+            let tx = small_gasless_tx(num_signatures);
+            let data = bcs::serialized_size(tx.data().transaction_data()).unwrap() as u64;
+            let signatures = bcs::serialized_size(tx.data().tx_signatures()).unwrap() as u64;
+
+            check_gasless_size(&tx, data, Some(signatures)).unwrap();
+            assert_size_error(
+                check_gasless_size(&tx, data - 1, Some(signatures)),
+                GASLESS_DATA_ERROR,
+            );
+            assert_size_error(
+                check_gasless_size(&tx, data, Some(signatures - 1)),
+                GASLESS_SIGNATURES_ERROR,
+            );
+        }
+    }
+
+    #[test]
+    fn test_gasless_combined_limit_without_signatures_limit() {
+        let tx = small_gasless_tx(1);
+        let total = tx.data().serialized_size().unwrap() as u64;
+
+        check_gasless_size(&tx, total, None).unwrap();
+        assert_size_error(
+            check_gasless_size(&tx, total - 1, None),
+            GASLESS_COMBINED_ERROR,
+        );
+    }
+
+    #[test]
+    fn test_padded_passkey_signature_rejected_only_if_gasless() {
+        const LIMIT: u64 = 16 * 1024;
+        let chain = ChainIdentifier::from(CheckpointDigest::default());
+        let mut tx_data = build_gasless_transaction(dbg_addr(1), small_gasless_pt(), chain);
+
+        let signature = padded_passkey_signature(&tx_data, LIMIT as usize);
+        let tx = Transaction::from_generic_sig_data(tx_data.clone(), vec![signature]);
+        assert_size_error(
+            check_gasless_size(&tx, LIMIT, Some(LIMIT)),
+            GASLESS_SIGNATURES_ERROR,
+        );
+
+        tx_data.gas_data_mut().price = 1000;
+        tx_data.gas_data_mut().budget = 10_000_000;
+        let signature = padded_passkey_signature(&tx_data, LIMIT as usize);
+        let tx = Transaction::from_generic_sig_data(tx_data, vec![signature]);
+        check_gasless_size(&tx, LIMIT, Some(LIMIT)).unwrap();
+    }
+
     #[sim_test]
     async fn test_gasless_tx_exceeding_size_limit_rejected() {
         let (authority, sender, keypair, chain) = setup_gasless_authority(|_| {}).await;
 
-        // Build a valid gasless tx that exceeds 16 KiB: ~110 send_funds calls
+        // Build a valid gasless tx that exceeds 16 KiB: ~120 send_funds calls
         // (each ~150 bytes serialized) pushes past the limit.
-        let num_sends = 110;
+        let num_sends = 120;
         let token = test_token();
         let mut inputs: Vec<CallArg> = Vec::new();
         let mut commands: Vec<Command> = Vec::new();
@@ -1903,7 +2028,7 @@ mod gasless_input_tests {
         assert!(result.is_err(), "Oversized gasless tx should be rejected");
         let err_str = result.unwrap_err().to_string();
         assert!(
-            err_str.contains("gasless transaction size exceeded"),
+            err_str.contains("gasless transaction data size exceeded"),
             "Expected gasless size limit error, got: {err_str}"
         );
     }

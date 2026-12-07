@@ -3,25 +3,30 @@
 
 use std::time::Duration;
 
+use fastcrypto::traits::KeyPair as _;
+use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use move_core_types::{
     identifier::Identifier,
     language_storage::{StructTag, TypeTag},
     u256::U256,
 };
+use shared_crypto::intent::{Intent, IntentMessage};
 use sui_core::transaction_driver::SubmitTransactionOptions;
 use sui_macros::*;
 use sui_test_transaction_builder::FundSource;
 use sui_types::{
     SUI_FRAMEWORK_PACKAGE_ID,
     base_types::SuiAddress,
+    crypto::{Signature, SuiKeyPair},
     effects::TransactionEffectsAPI,
     gas::GasCostSummary,
     gas_coin::GAS,
     messages_grpc::SubmitTxRequest,
+    multisig::{MultiSig, MultiSigPublicKey},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
-        self, Command, FundsWithdrawalArg, GasData, ObjectArg, TransactionData, TransactionDataV1,
-        TransactionExpiration, TransactionKind,
+        self, Command, FundsWithdrawalArg, GasData, ObjectArg, Transaction, TransactionData,
+        TransactionDataV1, TransactionExpiration, TransactionKind,
     },
 };
 use test_cluster::addr_balance_test_env::{TestEnv, TestEnvBuilder};
@@ -979,6 +984,95 @@ async fn test_gasless_rate_limit_rejects() {
         err_str.contains("ValidatorOverloaded") || err_str.contains("retry"),
         "Expected validator overloaded error, got: {err_str}"
     );
+
+    test_env.trigger_reconfiguration().await;
+}
+
+#[cfg_attr(not(msim), ignore)]
+#[sim_test]
+async fn test_gasless_max_size_tx_with_mldsa65_multisig() {
+    const NUM_SENDS: u64 = 40;
+    const AMOUNT: u64 = 100;
+
+    let mut test_env = setup_gasless_env().await;
+    let recipient = test_env.get_sender(1);
+
+    let keys: Vec<_> = (0..3)
+        .map(|_| SuiKeyPair::MLDSA65(MLDSA65KeyPair::generate(&mut rand::thread_rng())))
+        .collect();
+    let multisig_pk = MultiSigPublicKey::new(
+        keys.iter().map(|key| key.public()).collect(),
+        vec![1, 1, 1],
+        2,
+    )
+    .unwrap();
+    let sender = SuiAddress::from(&multisig_pk);
+
+    let total = NUM_SENDS * AMOUNT;
+    let coin_type = setup_custom_coin(&mut test_env, &[(total, sender)]).await;
+    let balance_type = TypeTag::Struct(Box::new(StructTag {
+        address: *SUI_FRAMEWORK_PACKAGE_ID,
+        module: Identifier::new("balance").unwrap(),
+        name: Identifier::new("Balance").unwrap(),
+        type_params: vec![coin_type.clone()],
+    }));
+
+    let mut builder = ProgrammableTransactionBuilder::new();
+    let withdrawal = builder
+        .funds_withdrawal(FundsWithdrawalArg::balance_from_sender(
+            total,
+            coin_type.clone(),
+        ))
+        .unwrap();
+    let amount_arg = builder.pure(U256::from(AMOUNT)).unwrap();
+    let recipient_arg = builder.pure(recipient).unwrap();
+    for _ in 0..NUM_SENDS {
+        let split = builder.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            Identifier::new("funds_accumulator").unwrap(),
+            Identifier::new("withdrawal_split").unwrap(),
+            vec![balance_type.clone()],
+            vec![withdrawal, amount_arg],
+        );
+        let balance = builder.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            Identifier::new("balance").unwrap(),
+            Identifier::new("redeem_funds").unwrap(),
+            vec![coin_type.clone()],
+            vec![split],
+        );
+        builder.programmable_move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            Identifier::new("balance").unwrap(),
+            Identifier::new("send_funds").unwrap(),
+            vec![coin_type.clone()],
+            vec![balance, recipient_arg],
+        );
+    }
+    let tx_kind = TransactionKind::ProgrammableTransaction(builder.finish());
+    let tx_data = test_env.gasless_transaction_data(tx_kind, sender, 0, 0);
+    let data_size = bcs::serialized_size(&tx_data).unwrap();
+    assert!(
+        (15 * 1024..=16 * 1024).contains(&data_size),
+        "transaction data should be close to the 16 KiB limit, got {data_size}"
+    );
+
+    let message = IntentMessage::new(Intent::sui_transaction(), tx_data);
+    let signatures = keys[..2]
+        .iter()
+        .map(|key| Signature::new_secure(&message, key).into())
+        .collect();
+    let multisig = MultiSig::combine(signatures, multisig_pk).unwrap();
+    let tx = Transaction::from_generic_sig_data(message.value, vec![multisig.into()]);
+
+    let (effects, _) = test_env
+        .cluster
+        .execute_transaction_return_raw_effects(tx)
+        .await
+        .unwrap();
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert_zero_gas(effects.gas_cost_summary());
+    assert_eq!(test_env.get_balance_ab(recipient, coin_type), total);
 
     test_env.trigger_reconfiguration().await;
 }
