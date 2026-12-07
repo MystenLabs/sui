@@ -524,7 +524,11 @@ impl ChannelPool {
             .user_agent("mysticeti")
             .unwrap()
             .tls_config(client_tls_config)
-            .unwrap();
+            .map_err(|e| {
+                ConsensusError::NetworkConfig(format!(
+                    "cannot derive TLS server name from '{address}': {e:?}"
+                ))
+            })?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let channel = loop {
@@ -1555,7 +1559,9 @@ pub(crate) fn chunk_blocks(blocks: Vec<Bytes>, chunk_limit: usize) -> Vec<Vec<By
 mod tests {
     use super::*;
     use crate::{context::Clock, metrics::initialise_metrics};
-    use consensus_config::{ConsensusProtocolConfig, Parameters, local_committee_and_keys};
+    use consensus_config::{
+        Committee, ConsensusProtocolConfig, Parameters, local_committee_and_keys,
+    };
     use consensus_types::block::BlockDigest;
     use prometheus::Registry;
 
@@ -1762,6 +1768,51 @@ mod tests {
             let channels = client.channel_pool.channels.read();
             assert!(!channels.contains_key(&peer));
         }
+    }
+
+    fn assert_network_config_error(result: ConsensusResult<Channel>) {
+        match result {
+            Err(ConsensusError::NetworkConfig(_)) => {}
+            Err(e) => panic!("expected NetworkConfig error, got {e:?}"),
+            Ok(_) => panic!("expected NetworkConfig error, got a channel"),
+        }
+    }
+
+    // tonic-rustls derives the TLS server name from the URI host, which keeps the brackets
+    // around an IPv6 literal. get_channel must return an error for such a peer, not panic.
+    #[tokio::test]
+    async fn test_get_channel_ipv6_committee_address_returns_error() {
+        let (context, client) = create_test_context_and_client();
+        let peer = context.committee.to_authority_index(1).unwrap();
+
+        let mut authorities = context.committee.authorities_slice().to_vec();
+        authorities[peer.value()].address = "/ip6/::1/udp/9000".parse().unwrap();
+        let mut ipv6_context = (*context).clone();
+        ipv6_context.committee = Committee::new(context.committee.epoch(), authorities);
+        let ipv6_context = Arc::new(ipv6_context);
+        let channel_pool = ChannelPool::new(ipv6_context);
+
+        assert_network_config_error(
+            channel_pool
+                .get_channel(client.network_keypair.clone(), peer, Duration::from_secs(1))
+                .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_channel_ipv6_override_returns_error() {
+        let (context, client) = create_test_context_and_client();
+        let peer = context.committee.to_authority_index(1).unwrap();
+
+        client.update_peer_address(peer, Some("/ip6/::1/udp/9000".parse().unwrap()));
+
+        assert_network_config_error(
+            client
+                .channel_pool
+                .get_channel(client.network_keypair.clone(), peer, Duration::from_secs(1))
+                .await,
+        );
+        assert!(!client.channel_pool.channels.read().contains_key(&peer));
     }
 
     #[tokio::test]
