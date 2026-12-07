@@ -56,6 +56,7 @@ use sui_indexer_alt_framework_store_traits::ReaderWatermark;
 use sui_indexer_alt_framework_store_traits::SequentialConnection;
 use sui_indexer_alt_framework_store_traits::SequentialStore;
 use sui_indexer_alt_framework_store_traits::Store;
+use tracing::info;
 
 use bitmap_committer::BitmapCommitter;
 use bitmap_committer::BitmapCommitterHandle;
@@ -161,6 +162,9 @@ pub(crate) struct BitmapInitialWatermarks {
 #[derive(Clone)]
 struct PipelineInitResult {
     init: Option<InitWatermark>,
+    /// Unclamped persisted `checkpoint_hi_inclusive` read at startup (before bitmap
+    /// `bucket_start_cp` clamping). `None` when the pipeline has never committed a checkpoint.
+    unclamped_checkpoint_hi_inclusive: Option<u64>,
     bitmap: BitmapInitialWatermark,
 }
 
@@ -206,6 +210,36 @@ impl BigTableStore {
             store: self.clone(),
             service: Service::new(),
         }
+    }
+
+    /// Finalize the batch-write flow-control backfill cutoff after all enabled pipelines have run
+    /// `init_watermark`. Pipelines whose unclamped startup watermark is within
+    /// `min_cohort_boundary` of `latest_checkpoint_at_startup` count as live; checkpoints at or
+    /// above their earliest clamped restart checkpoint bypass flow control so routine restarts
+    /// and bitmap bucket replays are not throttled.
+    pub(crate) fn finalize_backfill_through(
+        &self,
+        latest_checkpoint_at_startup: u64,
+        min_cohort_boundary: u64,
+    ) {
+        let boundary = {
+            let init_results = self
+                .init_results
+                .lock()
+                .expect("bitmap initial watermark mutex poisoned");
+            compute_backfill_through(
+                init_results.values(),
+                latest_checkpoint_at_startup,
+                min_cohort_boundary,
+            )
+        };
+        info!(
+            latest_checkpoint_at_startup,
+            min_cohort_boundary,
+            backfill_through = ?boundary,
+            "Batch write flow control: finalized backfill boundary"
+        );
+        self.client.set_backfill_through(boundary);
     }
 }
 
@@ -275,6 +309,7 @@ impl BigTableConnection<'_> {
         &self,
         pipeline_task: &str,
         init: Option<InitWatermark>,
+        unclamped_checkpoint_hi_inclusive: Option<u64>,
         watermark: CommitterWatermark,
         bucket_start_cp: u64,
     ) {
@@ -285,6 +320,7 @@ impl BigTableConnection<'_> {
                 pipeline_task.to_string(),
                 PipelineInitResult {
                     init,
+                    unclamped_checkpoint_hi_inclusive,
                     bitmap: BitmapInitialWatermark {
                         watermark,
                         bucket_start_cp,
@@ -489,6 +525,7 @@ impl Connection for BigTableConnection<'_> {
             self.record_init_result(
                 pipeline_task,
                 Some(init),
+                wm.checkpoint_hi_inclusive,
                 watermark,
                 bucket_start_cp.unwrap_or(0),
             );
@@ -559,6 +596,7 @@ impl Connection for BigTableConnection<'_> {
         self.record_init_result(
             pipeline_task,
             Some(init),
+            final_wm.checkpoint_hi_inclusive,
             watermark,
             final_wm.bucket_start_cp.unwrap_or(0),
         );
@@ -693,6 +731,43 @@ fn clamp_to_bucket_start(
     }
 }
 
+/// Compute the highest checkpoint (inclusive) that batch-write flow control should throttle,
+/// or `None` to disable flow control for all checkpoints.
+///
+/// A pipeline counts as live when its unclamped stored watermark is within `min_cohort_boundary`
+/// of `latest_checkpoint_at_startup`. Every write at or above the earliest live pipeline's
+/// clamped restart checkpoint (a bitmap pipeline's `bucket_start_cp`, or a concurrent pipeline's
+/// `stored_cp_hi + 1`) is live catch-up and bypasses flow control. Checkpoints strictly below
+/// that remain flow-controlled so backfilling pipelines are still throttled.
+///
+/// When no pipeline is live, falls back to `Some(latest_checkpoint_at_startup)`.
+fn compute_backfill_through<'a>(
+    init_results: impl IntoIterator<Item = &'a PipelineInitResult>,
+    latest_checkpoint_at_startup: u64,
+    min_cohort_boundary: u64,
+) -> Option<u64> {
+    let min_live_restart_cp = init_results
+        .into_iter()
+        .filter_map(|result| {
+            let cp_hi = result.unclamped_checkpoint_hi_inclusive?;
+            if latest_checkpoint_at_startup.saturating_sub(cp_hi) > min_cohort_boundary {
+                return None;
+            }
+            let restart_cp = result
+                .init
+                .and_then(|init| init.checkpoint_hi_inclusive)
+                .map_or(0, |cp| cp + 1);
+            Some(restart_cp)
+        })
+        .min();
+
+    match min_live_restart_cp {
+        Some(0) => None,
+        Some(cp) => Some((cp - 1).min(latest_checkpoint_at_startup)),
+        None => Some(latest_checkpoint_at_startup),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +822,20 @@ mod tests {
 
         let init = conn.init_watermark(PIPELINE, None).await.unwrap().unwrap();
         assert_eq!(init.checkpoint_hi_inclusive, Some(9));
+        let init_results = store
+            .init_results
+            .lock()
+            .expect("bitmap initial watermark mutex poisoned");
+        assert_eq!(
+            init_results[PIPELINE].unclamped_checkpoint_hi_inclusive,
+            Some(42)
+        );
+        // With latest=50 and min_cohort_boundary=20, unclamped 42 is live (lag 8 <= 20) while
+        // clamped 9 would appear lagging (lag 41 > 20), so the cutoff must drop to 9.
+        assert_eq!(
+            compute_backfill_through(init_results.values(), 50, 20),
+            Some(9)
+        );
     }
 
     #[tokio::test]
@@ -766,5 +855,107 @@ mod tests {
 
         let init = conn.init_watermark(PIPELINE, None).await.unwrap().unwrap();
         assert_eq!(init.checkpoint_hi_inclusive, Some(42));
+    }
+
+    fn init_result(
+        unclamped_cp_hi: Option<u64>,
+        bucket_start_cp: Option<u64>,
+    ) -> PipelineInitResult {
+        let init = InitWatermark {
+            checkpoint_hi_inclusive: clamp_to_bucket_start(unclamped_cp_hi, bucket_start_cp),
+            reader_lo: Some(0),
+        };
+        PipelineInitResult {
+            init: Some(init),
+            unclamped_checkpoint_hi_inclusive: unclamped_cp_hi,
+            bitmap: BitmapInitialWatermark {
+                watermark: CommitterWatermark {
+                    checkpoint_hi_inclusive: unclamped_cp_hi.unwrap_or(0),
+                    ..Default::default()
+                },
+                bucket_start_cp: bucket_start_cp.unwrap_or(0),
+            },
+        }
+    }
+
+    #[test]
+    fn backfill_through_excludes_live_bitmap_bucket_replay() {
+        let results = [
+            init_result(Some(353_460_200), None),
+            init_result(Some(353_460_199), Some(353_459_069)),
+        ];
+        assert_eq!(
+            compute_backfill_through(&results, 353_460_205, 25_000),
+            Some(353_459_068)
+        );
+    }
+
+    #[test]
+    fn backfill_through_keeps_backfilling_pipelines_throttled() {
+        let results = [
+            // Live concurrent + live bitmap
+            init_result(Some(353_460_200), None),
+            init_result(Some(353_460_199), Some(353_459_069)),
+            // New alpha bitmap pipeline with no watermark yet
+            init_result(None, None),
+            // Existing alpha bitmap pipeline halfway through backfill
+            init_result(Some(100_000), Some(99_000)),
+        ];
+        assert_eq!(
+            compute_backfill_through(&results, 353_460_205, 25_000),
+            Some(353_459_068)
+        );
+    }
+
+    #[test]
+    fn backfill_through_exempts_wide_live_bitmap_bucket_beyond_cohort_boundary() {
+        // Quiet chain where a live bitmap pipeline's unclamped watermark is at tip,
+        // even though its active bucket started 40_000 checkpoints ago (> 25_000).
+        let results = [
+            init_result(Some(50_000), None),
+            init_result(Some(50_000), Some(10_000)),
+        ];
+        assert_eq!(
+            compute_backfill_through(&results, 50_005, 25_000),
+            Some(9_999)
+        );
+    }
+
+    #[test]
+    fn backfill_through_disables_when_live_bitmap_bucket_starts_at_genesis() {
+        let results = [init_result(Some(500), Some(0))];
+        assert_eq!(compute_backfill_through(&results, 505, 25_000), None);
+    }
+
+    #[test]
+    fn backfill_through_falls_back_when_no_pipeline_is_live() {
+        // Fresh cluster / new backfill with no committed watermarks.
+        let fresh = [init_result(None, None)];
+        assert_eq!(compute_backfill_through(&fresh, 500, 25_000), Some(500));
+
+        // Dedicated backfill resuming far behind tip.
+        let lagging = [init_result(Some(100_000), Some(99_000))];
+        assert_eq!(
+            compute_backfill_through(&lagging, 353_460_205, 25_000),
+            Some(353_460_205)
+        );
+    }
+
+    #[test]
+    fn backfill_through_excludes_live_concurrent_restart_gap() {
+        let results = [init_result(Some(353_460_140), None)];
+        assert_eq!(
+            compute_backfill_through(&results, 353_460_200, 25_000),
+            Some(353_460_140)
+        );
+    }
+
+    #[test]
+    fn backfill_through_clamps_to_startup_tip_when_peer_is_ahead() {
+        let results = [init_result(Some(353_460_205), None)];
+        assert_eq!(
+            compute_backfill_through(&results, 353_460_200, 25_000),
+            Some(353_460_200)
+        );
     }
 }
