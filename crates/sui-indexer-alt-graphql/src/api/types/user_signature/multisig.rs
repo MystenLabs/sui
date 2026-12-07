@@ -17,7 +17,7 @@ use crate::api::types::user_signature::{
 pub(crate) struct MultisigSignature {
     /// The individual member signatures, one per signer who participated.
     /// Compressed signatures within a multisig do not include the signer's public key,
-    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1).
+    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65).
     signatures: Option<Vec<SignatureScheme>>,
     /// A bitmap indicating which members of the committee signed.
     bitmap: Option<u16>,

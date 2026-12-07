@@ -3136,7 +3136,7 @@ type MultisigSignature {
 	"""
 	The individual member signatures, one per signer who participated.
 	Compressed signatures within a multisig do not include the signer's public key,
-	so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1).
+	so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65).
 	"""
 	signatures: [SignatureScheme!]
 }
