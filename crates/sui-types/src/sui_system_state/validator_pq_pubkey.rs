@@ -44,6 +44,8 @@ pub enum ValidatorPqPubkeyRole {
 /// A post-quantum public key of a validator. Its byte encoding is
 /// `SignatureScheme::flag() || public key bytes`, so that validators can move to another scheme
 /// one at a time.
+// TODO(CORE-207): Accept ML-DSA-44 keys for the network role. The TLS certificates of the nodes
+// use ML-DSA-44.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
     MLDSA65(MLDSA65PublicKey),
@@ -170,6 +172,8 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// key, so the latest key can belong to a later epoch than the system state that the caller
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
+// TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
+// once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
