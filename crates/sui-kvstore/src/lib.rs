@@ -559,6 +559,7 @@ impl BigTableIndexer {
             )) as ArcStreamingClient
         });
         let latest_checkpoint_at_startup = ingestion_client.latest_checkpoint_number().await?;
+        let min_cohort_boundary = ingestion_config.min_cohort_boundary;
         let store = BigTableStore::new(client, latest_checkpoint_at_startup);
         let mut indexer = Indexer::with_ingestion_clients(
             store.clone(),
@@ -855,6 +856,7 @@ impl BigTableIndexer {
                 )
                 .await?;
         }
+        store.finalize_backfill_through(latest_checkpoint_at_startup, min_cohort_boundary);
         Ok(Self {
             indexer,
             store_service: store_runtime_builder.into_service(),
