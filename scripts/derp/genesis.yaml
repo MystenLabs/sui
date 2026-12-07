@@ -5,7 +5,7 @@
 # (docker/sui-antithesis/genesis/compose-validators.yaml): four validators
 # of equal stake, two-minute epochs. The validators' keys are fixed, so that
 # `sui genesis` makes the same genesis every time. The gas accounts are
-# sui.keystore's keys: one per stress client, since a client merges all of its
+# sui.keystore's keys: one per stress client, since stress-mix merges all of its
 # account's coins at startup.
 accounts:
   - address: '0x9b1b191f7df4f55c0f73e7638606ca4029fd52a2735b98f2d5674038affe3481'

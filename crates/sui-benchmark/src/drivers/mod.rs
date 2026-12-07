@@ -413,16 +413,16 @@ impl BenchmarkCmp<'_> {
         ]
     }
     pub fn cmp_tps(&self) -> Comparison {
-        let old_tps = self.old.num_success_txes / self.old.duration.as_secs().max(1);
-        let new_tps = self.new.num_success_txes / self.new.duration.as_secs().max(1);
-        let diff = new_tps as i64 - old_tps as i64;
-        let diff_ratio = diff as f64 / old_tps as f64;
+        let tps =
+            |s: &BenchmarkStats| s.num_success_txes as f64 / s.duration.as_secs_f64().max(1.0);
+        let (old_tps, new_tps) = (tps(self.old), tps(self.new));
+        let diff_ratio = change_ratio(old_tps, new_tps);
         let speedup = 1.0 + diff_ratio;
         Comparison {
             name: "tps".to_string(),
             old_value: format!("{:.2}", old_tps),
             new_value: format!("{:.2}", new_tps),
-            diff,
+            diff: (new_tps - old_tps).round() as i64,
             diff_ratio,
             speedup,
         }
@@ -434,7 +434,7 @@ impl BenchmarkCmp<'_> {
         };
         let old = error_percent(self.old);
         let new = error_percent(self.new);
-        let diff_ratio = if new == old { 0.0 } else { (new - old) / old };
+        let diff_ratio = change_ratio(old, new);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "error_rate".to_string(),
@@ -449,7 +449,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.min() as i64;
         let new = self.new.latency_ms.histogram.min() as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "min_latency".to_string(),
@@ -464,7 +464,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.25) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.25) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p25_latency".to_string(),
@@ -479,7 +479,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.5) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.5) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p50_latency".to_string(),
@@ -494,7 +494,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.75) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.75) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p75_latency".to_string(),
@@ -509,7 +509,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.9) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.9) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p90_latency".to_string(),
@@ -524,7 +524,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.99) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.99) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p99_latency".to_string(),
@@ -539,7 +539,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.value_at_quantile(0.999) as i64;
         let new = self.new.latency_ms.histogram.value_at_quantile(0.999) as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "p999_latency".to_string(),
@@ -554,7 +554,7 @@ impl BenchmarkCmp<'_> {
         let old = self.old.latency_ms.histogram.max() as i64;
         let new = self.new.latency_ms.histogram.max() as i64;
         let diff = new - old;
-        let diff_ratio = diff as f64 / old as f64;
+        let diff_ratio = change_ratio(old as f64, new as f64);
         let speedup = 1.0 / (1.0 + diff_ratio);
         Comparison {
             name: "max_latency".to_string(),
@@ -582,4 +582,10 @@ fn format_num_with_separators<T: Into<u128> + std::fmt::Display>(
         .collect::<Result<Vec<&str>, _>>()
         .unwrap()
         .join(delim)
+}
+
+/// The relative change from `old` to `new`; 0 when they are equal, so that
+/// two runs with nothing in them compare as equal rather than as NaN.
+fn change_ratio(old: f64, new: f64) -> f64 {
+    if new == old { 0.0 } else { (new - old) / old }
 }

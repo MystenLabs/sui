@@ -13,8 +13,7 @@ grpc-load-shed: ~
 grpc-concurrency-limit: ~
 p2p-config:
   listen-address: "0.0.0.0:8084"
-  # As in validator.yaml: every node reconnects from one source address per
-  # host, and anemo's default per-address connection rate limit would drop peers.
+  # As in validator.yaml and sui-operations' Antithesis genesis.
   anemo-config:
     inbound-connection-rate-limit-per-ip: 0
   seed-peers:

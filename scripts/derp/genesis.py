@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (c) Mysten Labs, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Make the cluster's genesis and one config per host, natively, once.
+"""Make the cluster's genesis and one config per host, natively.
 
-After sui-operations' docker/sui-antithesis/genesis/generate.py:
-`sui genesis --from-config`, the validator overlay merged into
-each validator's config, the fullnode config, and an observer fullnode
-that follows validator1's consensus. Writes
+It follows sui-operations' docker/sui-antithesis/genesis/generate.py: it runs
+`sui genesis --from-config`, merges the validator overlay into each
+validator's config, and writes the fullnode config and the config of an
+observer fullnode that follows validator1's consensus. It writes
 
     <out>/genesis.blob
     <out>/<host>/node.yaml     for validator1-4, fullnode1, observer-fullnode1

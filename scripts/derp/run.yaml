@@ -13,8 +13,9 @@ seed: 1
 # Pauses are derp's default (1/200 of scheduling choices, 10us..100ms); spelled out here.
 pause: { chance: 1/200, for: 10us..100ms }
 stop-after: 1200s        # the stress clients normally end the run first
-# Any death the run did not inject fails it, a restarted node's included. DERP
-# attributes every death after an injected shutdown to that shutdown.
+# Any death the run did not inject fails it, a restarted node's included. A node
+# that dies between its shutdown signal and its restart counts as shut down,
+# however it dies.
 fail-on-death: on
 # stress builds Move packages from this checkout's crates and examples, at paths
 # fixed when it was compiled, and backtraces read the binaries under target.
@@ -32,7 +33,7 @@ env:
   NEW_CHECKPOINT_PANIC_TIMEOUT_MS: 300000
   TOKIO_WORKER_THREADS: 4
   # Tidehunter only: each cell gets a bloom filter and value cache up front. At
-  # the release defaults (32k cells per keyspace, 1000 cached values per cell)
+  # the release defaults (up to 8k cells per keyspace, 1000 cached values per cell)
   # a cluster held twice the memory.
   TH_DEFAULT_MUTEX_COUNT: 16
   TH_DEFAULT_VALUE_CACHE_SIZE: 100
@@ -46,7 +47,7 @@ hosts:
         env: { SUI_DB_SYNC_TO_DISK: true }
         daemon: true
         restart: on-failure
-        # Graceful shutdowns and restarts, as in an Antithesis upgrade test.
+        # validator1 is shut down gracefully and restarted, as in an Antithesis upgrade test.
         restart-delay: 10s..30s
         shutdown:
           every: 120s..240s
@@ -105,8 +106,8 @@ hosts:
   # Each stress client waits for fullnode1 to answer, has its own gas account
   # in sui.keystore, and is not restarted: its failure is the run's.
   #
-  # stress-mix runs every workload at the weights of the sui-benchmark
-  # simtests' default load. It submits through the fullnode, except soft
+  # stress-mix runs the workloads of the sui-benchmark simtests' default load,
+  # at its weights. It submits through the fullnode, except soft
   # bundles, which go to validators.
   - name: stress-mix
     files: [cluster/genesis.blob, sui.keystore]
@@ -144,9 +145,9 @@ hosts:
                --adversarial, 0,
                --client-metric-host, 0.0.0.0,
                --num-workers, 24]
-  # stress-composite: the composite workload with every operation and
-  # lifecycle (--composite-profile full), submitted to the validators
-  # directly, some transfers to several validators or more than once.
+  # stress-composite runs the composite workload with every operation and
+  # lifecycle (--composite-profile full). It submits to the validators
+  # directly, and sends some transfers to several validators or more than once.
   - name: stress-composite
     files: [cluster/genesis.blob, sui.keystore]
     processes:

@@ -15,9 +15,10 @@
 # run this checkout's build. REV is checked out in a worktree that run.sh
 # makes under ~/.cache/sui-derp-split and built into target/derp-split.
 # REV's `sui` makes the genesis at REV's max protocol version. The run is
-# refused unless REV's sui-framework-snapshot manifest has that version and
-# this checkout has the same protocol-config snapshot for it, because main
-# changes its unreleased version in place. Stress always runs this checkout's
+# refused unless this checkout has the same protocol-config snapshot for it,
+# and, for a REV on no release branch, unless REV's sui-framework-snapshot
+# manifest has that version, because main changes its unreleased version in
+# place. Stress always runs this checkout's
 # build, so its Move packages must link against REV's framework.
 #
 # --split-merge-base uses this branch's merge base with origin/main as REV. It
@@ -45,7 +46,7 @@ unset CDPATH
 # git sets these for bisect, hooks and aliases, and they override `git -C`.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$0")" && pwd -P)
 # Through a symlink, $here is another directory, whose bin/ would be deleted below.
 [[ -f $here/run.yaml && -f $here/genesis.py ]] || { echo "run scripts/derp/run.sh by its own path" >&2; exit 1; }
 sui_dir=$(cd "$here/../.." && pwd)
@@ -54,6 +55,7 @@ venv=$here/.venv
 validators="validator1 validator2 validator3 validator4"
 hosts="$validators fullnode1 observer-fullnode1"
 split_hosts=${SPLIT_HOSTS:-validator1 validator3 fullnode1}
+split_hosts=${split_hosts//[[:space:]]/ }
 usage="usage: run.sh [--split REV | --split-merge-base | --split-release] [derp run options...]"
 
 split_rev=
@@ -94,9 +96,14 @@ while [[ $# -gt 0 ]]; do
 done
 for arg in "$@"; do
     case $arg in
-        --split | --split-merge-base | --split-release) echo "$usage" >&2; exit 1 ;;
+        -h | --help) echo "$usage"; exit 0 ;;
+        --split*) echo "$usage" >&2; exit 1 ;;
+        --scratch* | --manifest*) echo "run.sh sets --scratch (use SCRATCH) and --manifest" >&2; exit 1 ;;
     esac
 done
+command -v cargo >/dev/null || { echo "cargo is not on PATH" >&2; exit 1; }
+# The guests do not see these, so the genesis would not match the nodes' config.
+unset SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE SUI_PROTOCOL_CONFIG_OVERRIDE_ENABLE
 
 if [[ -n $split_rev ]]; then
     split_validator=0
@@ -111,8 +118,12 @@ if [[ -n $split_rev ]]; then
     genesis_version=$(git -C "$sui_dir" show "$split_sha:crates/sui-protocol-config/src/lib.rs" \
         | sed -n 's/^const MAX_PROTOCOL_VERSION: u64 = \([0-9][0-9]*\);$/\1/p')
     [[ $genesis_version =~ ^[0-9]+$ ]] || { echo "no MAX_PROTOCOL_VERSION found at $split_sha" >&2; exit 1; }
+    # A release branch's version is fixed, but one that a patch release added is
+    # not in its manifest. Main changes its unreleased version in place.
+    if [[ -n $(git -C "$sui_dir" branch -r --contains "$split_sha" --list 'origin/releases/*') ]]; then
+        check_released=0
+    fi
     if [[ $check_released == 1 ]]; then
-        # A release branch adds its version to its own manifest; main's lags.
         released=$(git -C "$sui_dir" show "$split_sha:crates/sui-framework-snapshot/manifest.json" \
             | "${PYTHON:-/usr/bin/python3}" -c 'import json, sys; print(max(map(int, json.load(sys.stdin))))')
         if (( genesis_version > released )); then
@@ -126,7 +137,8 @@ if [[ -n $split_rev ]]; then
     [[ -f $sui_dir/$snap ]] \
         || { echo "this checkout does not support protocol version $genesis_version of $split_sha; rebase it" >&2; exit 1; }
     if ! cmp -s <(git -C "$sui_dir" show "$split_sha:$snap") "$sui_dir/$snap"; then
-        echo "protocol version $genesis_version is configured differently at $split_sha and here ($snap)" >&2
+        echo "protocol version $genesis_version is configured differently at $split_sha and here ($snap)." >&2
+        echo "Unless this branch changes that version, rebase onto origin/main or choose a newer REV." >&2
         exit 1
     fi
 

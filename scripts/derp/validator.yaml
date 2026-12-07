@@ -1,9 +1,9 @@
 # Copyright (c) Mysten Labs, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Merged into each validator's config from `sui genesis`: sui-operations'
-# overlays/common.yaml, with paths relative to the host's directory
-# instead of the container's /opt/sui.
+# genesis.py merges this into each validator's config from `sui genesis`. It is
+# sui-operations' overlays/common.yaml, with paths relative to the host's
+# directory instead of the container's /opt/sui.
 network-address: /ip4/0.0.0.0/tcp/8080/http
 metrics-address: 0.0.0.0:9184
 json-rpc-address: 0.0.0.0:9000
@@ -27,8 +27,7 @@ expensive-safety-check-config:
 # keychain's certificates, which is slow under DERP.
 zklogin-oauth-providers:
   Unknown: []
-# Every node reconnects from one source address per host; anemo's default
-# per-address connection rate limit would drop peers.
+# As in sui-operations' Antithesis genesis (_DISABLE_ANEMO_RATE_LIMIT in generate.py).
 p2p-config:
   anemo-config:
     inbound-connection-rate-limit-per-ip: 0

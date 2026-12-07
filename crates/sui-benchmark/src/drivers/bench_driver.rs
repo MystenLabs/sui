@@ -233,7 +233,7 @@ enum NextOp {
         gas_used: u64,
         /// The payload updated with the effects of the transaction
         payload: Box<dyn Payload>,
-        /// False for a batch in which no transaction executed, which is not a success
+        /// False for a batch that returned no effects, which is not a success
         executed: bool,
     },
     // The transaction failed and could not be retried.
