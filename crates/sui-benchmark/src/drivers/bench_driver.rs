@@ -1423,7 +1423,7 @@ fn process_bundle_results(
             }
             Err(err) => {
                 error!(
-                    "Soft bundle execution failed for bundle starting at {}: {:?}",
+                    "Soft bundle execution failed for bundle starting at {}: {:#}",
                     start_idx, err
                 );
                 // Mark all transactions in this bundle as permanent failures
@@ -1433,7 +1433,7 @@ fn process_bundle_results(
                         BatchedTransactionResult {
                             digest,
                             status: BatchedTransactionStatus::PermanentFailure {
-                                error: format!("Bundle submission failed: {:?}", err),
+                                error: format!("Bundle submission failed: {:#}", err),
                             },
                         },
                     ));
