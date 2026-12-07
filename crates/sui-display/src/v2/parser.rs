@@ -1404,9 +1404,10 @@ fn read_string_literal(slice: &str) -> Cow<'_, str> {
         start += 1;
 
         // Slurp up to the next escape character, or the end of the string.
-        let end = slice[start + 1..]
+        let skip = slice[start..].chars().next().map_or(0, char::len_utf8);
+        let end = slice[start + skip..]
             .find('\\')
-            .map_or(slice.len(), |i| start + 1 + i);
+            .map_or(slice.len(), |i| start + skip + i);
 
         output += &slice[start..end];
         start = end;
@@ -1418,6 +1419,10 @@ fn read_string_literal(slice: &str) -> Cow<'_, str> {
 fn read_hex_literal(lexeme: &Lex<'_>, slice: &str) -> Result<Vec<u8>, FormatError> {
     if !slice.len().is_multiple_of(2) {
         return Err(FormatError::OddHexLiteral(lexeme.detach()));
+    }
+
+    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(FormatError::InvalidHexCharacter(lexeme.detach()));
     }
 
     let mut output = Vec::with_capacity(slice.len() / 2);
