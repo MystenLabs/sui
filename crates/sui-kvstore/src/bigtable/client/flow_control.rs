@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::Code;
 use tracing::info;
@@ -298,6 +299,7 @@ struct LatencyEvaluation {
 
 pub(crate) struct BatchWriteFlowController {
     state: Mutex<ControllerState>,
+    rate_increase_tx: watch::Sender<u64>,
     client_name: String,
     metrics: Option<Arc<KvMetrics>>,
 }
@@ -305,6 +307,7 @@ pub(crate) struct BatchWriteFlowController {
 impl BatchWriteFlowController {
     pub(crate) fn new(client_name: String, metrics: Option<Arc<KvMetrics>>) -> Arc<Self> {
         let now = Instant::now();
+        let (rate_increase_tx, _) = watch::channel(0);
         let controller = Arc::new(Self {
             state: Mutex::new(ControllerState {
                 effective_qps: INITIAL_QPS,
@@ -319,6 +322,7 @@ impl BatchWriteFlowController {
                 latency_sampling_started_at: None,
                 baseline_write_latency_micros: None,
             }),
+            rate_increase_tx,
             client_name,
             metrics,
         });
@@ -343,7 +347,7 @@ impl BatchWriteFlowController {
     pub(crate) async fn admit_rpc(&self) -> WriteAdmission<'_> {
         let mut total_wait = Duration::ZERO;
         loop {
-            let (completed_observation, reservation) = {
+            let (completed_observation, reservation, mut rate_increase_rx) = {
                 let mut state = self
                     .state
                     .lock()
@@ -355,17 +359,29 @@ impl BatchWriteFlowController {
                 let completed_observation = if state.next_permit_at <= now {
                     None
                 } else {
-                    Self::finish_observation_if_ready(&mut state, now)
+                    self.finish_observation_if_ready(&mut state, now)
                 };
                 let reservation = state.reserve_permit(now);
-                (completed_observation, reservation)
+                let rate_increase_rx =
+                    (!reservation.wait.is_zero()).then(|| self.rate_increase_tx.subscribe());
+                (completed_observation, reservation, rate_increase_rx)
             };
             if let Some(completed_observation) = completed_observation {
                 self.emit_observation_completed_telemetry(completed_observation);
             }
-            total_wait = total_wait.saturating_add(reservation.wait);
             if !reservation.wait.is_zero() {
-                tokio::time::sleep(reservation.wait).await;
+                let sleep_started_at = Instant::now();
+                let rx = rate_increase_rx
+                    .as_mut()
+                    .expect("non-zero wait must subscribe to rate increases");
+                let woke_early = tokio::select! {
+                    () = tokio::time::sleep(reservation.wait) => false,
+                    res = rx.changed() => res.is_ok(),
+                };
+                total_wait = total_wait.saturating_add(sleep_started_at.elapsed());
+                if woke_early {
+                    continue;
+                }
             }
 
             let (completed_observation, admitted) = {
@@ -378,7 +394,7 @@ impl BatchWriteFlowController {
                 // excluded. Finish afterward so a boundary start counts toward utilization.
                 state.restart_or_close_empty_observation_if_ready(now);
                 let admitted = state.complete_reservation(reservation);
-                let completed_observation = Self::finish_observation_if_ready(&mut state, now);
+                let completed_observation = self.finish_observation_if_ready(&mut state, now);
                 (completed_observation, admitted)
             };
             if let Some(completed_observation) = completed_observation {
@@ -401,6 +417,7 @@ impl BatchWriteFlowController {
     }
 
     fn finish_observation_if_ready(
+        &self,
         state: &mut ControllerState,
         now: Instant,
     ) -> Option<CompletedObservation> {
@@ -436,6 +453,7 @@ impl BatchWriteFlowController {
             current_qps
         };
         if effective_qps != state.effective_qps {
+            let rate_increased = effective_qps > state.effective_qps;
             state.effective_qps = effective_qps;
             state.rate_generation = state.rate_generation.saturating_add(1);
             state.latency_total_micros = 0;
@@ -443,6 +461,9 @@ impl BatchWriteFlowController {
             state.latency_sampling_started_at = None;
             state.next_latency_evaluation_at = now + LATENCY_EVALUATION_PERIOD;
             state.next_permit_at = now;
+            if rate_increased {
+                self.rate_increase_tx.send_replace(state.rate_generation);
+            }
         }
         if state.pending.server_factor.is_some() {
             state.next_server_update_at =
@@ -487,7 +508,7 @@ impl BatchWriteFlowController {
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = self.finish_observation_if_ready(&mut state, now);
             let server_feedback_allowed = now >= state.next_server_update_at;
             let healthy_growth_pending = state.pending.allows_growth();
             let (started_observation, server_feedback_rejected) =
@@ -535,7 +556,7 @@ impl BatchWriteFlowController {
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = self.finish_observation_if_ready(&mut state, now);
             let server_feedback_allowed = now >= state.next_server_update_at;
             let (started_observation, server_feedback_rejected) = if server_feedback_allowed {
                 (
@@ -731,7 +752,7 @@ impl BatchWriteFlowController {
                 .lock()
                 .expect("flow-control state mutex poisoned");
             let now = Instant::now();
-            let completed_observation = Self::finish_observation_if_ready(&mut state, now);
+            let completed_observation = self.finish_observation_if_ready(&mut state, now);
             let latency_evaluation = if rate_generation != state.rate_generation {
                 None
             } else {
@@ -995,7 +1016,7 @@ mod tests {
                 .state
                 .lock()
                 .expect("flow-control state mutex poisoned");
-            BatchWriteFlowController::finish_observation_if_ready(&mut state, Instant::now())
+            controller.finish_observation_if_ready(&mut state, Instant::now())
         };
         if let Some(completed_observation) = completed_observation {
             controller.emit_observation_completed_telemetry(completed_observation);
@@ -2251,6 +2272,57 @@ mod tests {
         assert_eq!(
             pending_latency_feedback(&controller),
             Some(LatencyFeedback::Reanchor)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_permits_wake_early_when_rate_increases() {
+        let controller = BatchWriteFlowController::new("wake".to_owned(), None);
+        set_effective_qps_fixture(&controller, MIN_QPS);
+        drop(controller.admit_rpc().await);
+
+        let started_at = Instant::now();
+        let mut waiters = Vec::new();
+        for _ in 0..10 {
+            let controller = controller.clone();
+            waiters.push(tokio::spawn(async move {
+                drop(controller.admit_rpc().await);
+                Instant::now()
+            }));
+            tokio::task::yield_now().await;
+        }
+
+        // Trigger a healthy rate increase while waiters are sleeping up to 10s at MIN_QPS.
+        learn_healthy_baseline(&controller);
+        make_latency_evaluation_ready(&controller);
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(20));
+        controller.on_server_feedback(Some(&rate_limit_info(MAX_FACTOR, DEFAULT_PERIOD)));
+        finish_observation_with_starts(&controller, 1);
+        assert_effective_qps(&controller, MIN_QPS * MAX_FACTOR);
+
+        // Jump to a higher baseline rate and trigger a healthy increase so all 10 queued tasks
+        // finish well before 10s.
+        set_effective_qps_fixture(&controller, 50.0);
+        make_latency_evaluation_ready(&controller);
+        record_latency_samples(&controller, MIN_WINDOW_SAMPLES, Duration::from_millis(20));
+        finish_observation_with_starts(&controller, 50);
+        assert_effective_qps(&controller, 50.0 * HEALTHY_RECOVERY_FACTOR);
+
+        let completions = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::try_join_all(waiters),
+        )
+        .await
+        .expect("queued waiters should wake on rate increase instead of sleeping 10s")
+        .unwrap();
+        let max_wait = completions
+            .into_iter()
+            .map(|completed_at| completed_at.duration_since(started_at))
+            .max()
+            .unwrap();
+        assert!(
+            max_wait < Duration::from_secs(2),
+            "expected queued waiters to finish promptly after rate increase, max_wait={max_wait:?}"
         );
     }
 }

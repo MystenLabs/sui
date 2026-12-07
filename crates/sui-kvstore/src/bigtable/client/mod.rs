@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -208,7 +209,7 @@ impl ChannelPrimer for BigtablePrimer {
 pub struct BigTableClient {
     table_prefix: String,
     client: BigtableInternalClient<AuthChannel<ChannelPool>>,
-    batch_write_flow_control: BatchWriteFlowControl,
+    batch_write_flow_control: Arc<Mutex<BatchWriteFlowControl>>,
     client_name: String,
     metrics: Option<Arc<KvMetrics>>,
     flow_controller: Option<Arc<BatchWriteFlowController>>,
@@ -259,7 +260,7 @@ impl BigTableClient {
         Self {
             table_prefix: format!("projects/emulator/instances/{}/tables/", instance_id),
             client: BigtableInternalClient::new(auth_channel),
-            batch_write_flow_control: BatchWriteFlowControl::Disabled,
+            batch_write_flow_control: Arc::new(Mutex::new(BatchWriteFlowControl::Disabled)),
             client_name,
             metrics: None,
             flow_controller,
@@ -357,7 +358,7 @@ impl BigTableClient {
         Ok(Self {
             table_prefix,
             client,
-            batch_write_flow_control: BatchWriteFlowControl::Disabled,
+            batch_write_flow_control: Arc::new(Mutex::new(BatchWriteFlowControl::Disabled)),
             client_name,
             metrics,
             flow_controller,
@@ -374,9 +375,26 @@ impl BigTableClient {
 
     pub(crate) fn with_backfill_through(mut self, checkpoint: u64) -> Self {
         if self.flow_controller.is_some() {
-            self.batch_write_flow_control = BatchWriteFlowControl::BackfillThrough(checkpoint);
+            self.batch_write_flow_control = Arc::new(Mutex::new(
+                BatchWriteFlowControl::BackfillThrough(checkpoint),
+            ));
         }
         self
+    }
+
+    /// Update the backfill checkpoint cutoff across this client and all clones sharing its
+    /// flow-control policy. Passing `None` disables flow control for all checkpoints.
+    pub(crate) fn set_backfill_through(&self, checkpoint: Option<u64>) {
+        if self.flow_controller.is_none() {
+            return;
+        }
+        *self
+            .batch_write_flow_control
+            .lock()
+            .expect("batch write flow-control policy mutex poisoned") = match checkpoint {
+            Some(boundary) => BatchWriteFlowControl::BackfillThrough(boundary),
+            None => BatchWriteFlowControl::Disabled,
+        };
     }
 
     /// Fetch transactions with an optional column filter for partial reads.
@@ -802,7 +820,11 @@ impl BigTableClient {
         if entries.is_empty() {
             return Ok(());
         }
-        let flow_controller = match self.batch_write_flow_control {
+        let policy = *self
+            .batch_write_flow_control
+            .lock()
+            .expect("batch write flow-control policy mutex poisoned");
+        let flow_controller = match policy {
             BatchWriteFlowControl::BackfillThrough(boundary)
                 if checkpoints.lower_bound() <= boundary =>
             {
@@ -2779,7 +2801,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            client.batch_write_flow_control,
+            *client
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
             BatchWriteFlowControl::Disabled
         );
         assert!(client.flow_controller.is_none());
@@ -2881,6 +2906,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enabled_client_effective_qps(&client), reduced_qps);
+    }
+
+    #[tokio::test]
+    async fn set_backfill_through_updates_cloned_clients() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let make_entry = || {
+            tables::make_entry(
+                Bytes::from_static(b"flow-control-row"),
+                [("col", Bytes::from_static(b"value"))],
+                None,
+            )
+        };
+        let client = BigTableClient::new_for_host(
+            addr.to_string(),
+            "test".to_string(),
+            "flow-control",
+            true,
+        )
+        .await
+        .unwrap()
+        .with_backfill_through(100);
+        let mut cloned = client.clone();
+        let initial_qps = enabled_client_effective_qps(&cloned);
+
+        mock.set_mutate_rows_rate_limit_info(Some(RateLimitInfo {
+            period: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            factor: 0.3,
+        }))
+        .await;
+
+        // Lowering the cutoff on the original client propagates to clones created before
+        // finalization (e.g. Indexer and BitmapCommitter connections).
+        client.set_backfill_through(Some(5));
+        assert_eq!(
+            *cloned
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
+            BatchWriteFlowControl::BackfillThrough(5)
+        );
+        // Drive writes at checkpoint 10 past the 1s observation window to verify they bypass
+        // flow control rather than merely finishing before the window closes.
+        let exempt_deadline = tokio::time::Instant::now() + Duration::from_millis(1_100);
+        while tokio::time::Instant::now() < exempt_deadline {
+            cloned
+                .write_entries("flow-control", [make_entry()], CheckpointSpan::single(10))
+                .await
+                .unwrap();
+        }
+        assert_eq!(enabled_client_effective_qps(&cloned), initial_qps);
+
+        // Writes at or below the lowered cutoff still use flow control.
+        cloned
+            .write_entries("flow-control", [make_entry()], CheckpointSpan::single(5))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cloned
+                .write_entries("flow-control", [make_entry()], CheckpointSpan::single(5))
+                .await
+                .unwrap();
+            if enabled_client_effective_qps(&cloned) < initial_qps {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected lowered backfill cutoff to flow-control checkpoint 5"
+            );
+        }
+        let reduced_qps = enabled_client_effective_qps(&cloned);
+
+        // Disabling the cutoff skips flow control even for checkpoint 0.
+        client.set_backfill_through(None);
+        assert_eq!(
+            *cloned
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
+            BatchWriteFlowControl::Disabled
+        );
+        cloned
+            .write_entries("flow-control", [make_entry()], CheckpointSpan::single(0))
+            .await
+            .unwrap();
+        assert_eq!(enabled_client_effective_qps(&cloned), reduced_qps);
     }
 
     #[tokio::test]

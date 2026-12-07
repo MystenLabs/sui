@@ -396,6 +396,7 @@ mod tests {
                     checkpoint_hi_inclusive: None,
                     reader_lo: Some(0),
                 }),
+                unclamped_checkpoint_hi_inclusive: None,
                 bitmap: BitmapInitialWatermark {
                     watermark: CommitterWatermark::default(),
                     bucket_start_cp: 0,
