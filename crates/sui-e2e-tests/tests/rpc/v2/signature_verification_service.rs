@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::RpcStatusExt;
 use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::traits::KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
@@ -11,6 +12,7 @@ use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 use sui_keys::keystore::AccountKeystore;
 use sui_macros::sim_test;
 use sui_protocol_config::ProtocolConfig;
+use sui_rpc::proto::google::rpc::BadRequest;
 use sui_rpc::proto::sui::rpc::v2::Bcs;
 use sui_rpc::proto::sui::rpc::v2::UserSignature;
 use sui_rpc::proto::sui::rpc::v2::VerifySignatureRequest;
@@ -25,6 +27,7 @@ use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::multisig::{MultiSig, MultiSigPublicKey};
 use sui_types::object::Owner;
 use sui_types::signature::GenericSignature;
+use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability, TransactionData};
 use sui_types::utils::{
     PINNED_PROOF_ADDRESS_SEED, PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON, pinned_jwks,
@@ -95,12 +98,12 @@ async fn test_verify_signature_mldsa65() {
         .into_inner();
     assert_eq!(response.is_valid, Some(true), "{:?}", response.reason);
 
+    let other_message = PersonalMessage {
+        message: b"other".to_vec(),
+    };
     let response = client
         .verify_signature(verify(
-            bcs::to_bytes(&PersonalMessage {
-                message: b"other".to_vec(),
-            })
-            .unwrap(),
+            bcs::to_bytes(&other_message).unwrap(),
             &signature,
             None,
         ))
@@ -117,14 +120,81 @@ async fn test_verify_signature_mldsa65() {
     let multisig_address = SuiAddress::from(&multisig_pk);
     let ed_signature: GenericSignature = Signature::new_secure(&intent_msg, &ed_kp).into();
     let multisig = GenericSignature::MultiSig(
-        MultiSig::combine(vec![signature.clone(), ed_signature], multisig_pk).unwrap(),
+        MultiSig::combine(
+            vec![signature.clone(), ed_signature.clone()],
+            multisig_pk.clone(),
+        )
+        .unwrap(),
     );
-    let response = client
-        .verify_signature(verify(message, &multisig, Some(multisig_address)))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(response.is_valid, Some(true), "{:?}", response.reason);
+    let other_intent = IntentMessage::new(Intent::personal_message(), other_message);
+    let wrong_mldsa_signature = Signature::new_secure(&other_intent, &kp).into();
+    let invalid_multisig = GenericSignature::MultiSig(
+        MultiSig::combine(
+            vec![wrong_mldsa_signature, ed_signature.clone()],
+            multisig_pk.clone(),
+        )
+        .unwrap(),
+    );
+    let partial_multisig = GenericSignature::MultiSig(
+        MultiSig::combine(vec![ed_signature.clone()], multisig_pk).unwrap(),
+    );
+    let other_committee =
+        MultiSigPublicKey::new(vec![kp.public(), ed_kp.public()], vec![1, 1], 1).unwrap();
+    let other_committee_address = SuiAddress::from(&other_committee);
+    let other_multisig = GenericSignature::MultiSig(
+        MultiSig::combine(vec![ed_signature.clone()], other_committee).unwrap(),
+    );
+    for (signature, address) in [
+        (&multisig, multisig_address),
+        (&other_multisig, other_committee_address),
+    ] {
+        let response = client
+            .verify_signature(verify(message.clone(), signature, Some(address)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.is_valid, Some(true), "{response:?}");
+    }
+
+    let owner = test_cluster.get_address_0();
+    let aliases = enable_address_aliases(&test_cluster, owner).await;
+    let authorized_checks = [
+        (&signature, true),
+        (&multisig, true),
+        (&invalid_multisig, false),
+        (&partial_multisig, false),
+        (&other_multisig, false),
+        (&ed_signature, false),
+    ];
+    let revoked_checks = [(&signature, false), (&multisig, false)];
+    for (authorized, checks) in [
+        (
+            vec![owner, address, multisig_address],
+            authorized_checks.as_slice(),
+        ),
+        (vec![owner], revoked_checks.as_slice()),
+    ] {
+        let effects = call_address_alias(
+            &test_cluster,
+            owner,
+            "replace_all",
+            aliases,
+            vec![CallArg::Pure(bcs::to_bytes(&authorized).unwrap())],
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+        for &(signature, expected_validity) in checks {
+            let response =
+                verify_with_aliases(&mut client, &message, signature, Some(owner), Some(true))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (response.is_valid, response.address_aliases_checked),
+                (Some(expected_validity), Some(true)),
+                "{response:?}",
+            );
+        }
+    }
 }
 
 async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
@@ -372,7 +442,65 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
         assert!(response.reason.is_some());
     }
 
-    test_cluster.wait_for_epoch(Some(3)).await;
+    let owner = test_cluster.get_address_0();
+    let aliases = enable_address_aliases(&test_cluster, owner).await;
+    let effects = call_address_alias(
+        &test_cluster,
+        owner,
+        "replace_all",
+        aliases,
+        vec![CallArg::Pure(bcs::to_bytes(&vec![
+            owner,
+            zklogin_addr,
+            multisig_address,
+        ])?)],
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
+    let personal_message = PersonalMessage {
+        message: b"hello".to_vec(),
+    };
+    let personal_bytes = bcs::to_bytes(&personal_message)?;
+    let personal_intent = IntentMessage::new(Intent::personal_message(), personal_message);
+    let personal_signature = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+        inputs.clone(),
+        2,
+        Signature::new_secure(&personal_intent, kp),
+    ));
+
+    let personal_ed_signature = Signature::new_secure(&personal_intent, &ed_kp).into();
+    let personal_multisig = GenericSignature::MultiSig(MultiSig::combine(
+        vec![personal_signature.clone(), personal_ed_signature],
+        multisig.get_pk().clone(),
+    )?);
+
+    for (target_epoch, expired) in [(2, false), (3, true)] {
+        let epoch = test_cluster.wait_for_epoch(Some(target_epoch)).await;
+        assert_eq!(epoch.epoch(), target_epoch);
+        for signature in [&personal_signature, &personal_multisig] {
+            let response = verify_with_aliases(
+                &mut client,
+                &personal_bytes,
+                signature,
+                Some(owner),
+                Some(true),
+            )
+            .await?;
+            assert_eq!(
+                (response.is_valid, response.address_aliases_checked),
+                (Some(!expired), Some(true)),
+                "{response:?}",
+            );
+            if expired {
+                assert!(
+                    response.reason().contains("ZKLogin expired at epoch 2"),
+                    "{response:?}",
+                );
+            }
+        }
+    }
+
     let future_sig = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
         inputs.clone(),
         u64::MAX,
@@ -411,7 +539,7 @@ async fn verify_with_aliases(
     check_address_aliases: Option<bool>,
 ) -> Result<VerifySignatureResponse, tonic::Status> {
     let mut request = VerifySignatureRequest::default();
-    request.message = Some(Bcs::from(message.to_vec()));
+    request.message = Some(Bcs::from(message.to_vec()).with_name("PersonalMessage"));
     request.signature = Some({
         let mut proto = UserSignature::default();
         proto.bcs = Some(Bcs::from(signature.as_ref().to_owned()));
@@ -455,6 +583,32 @@ async fn call_address_alias(
         .effects
 }
 
+async fn enable_address_aliases(
+    test_cluster: &TestCluster,
+    owner: SuiAddress,
+) -> (ObjectID, SequenceNumber) {
+    let alias_state_version = test_cluster.fullnode_handle.sui_node.with(|node| {
+        get_address_alias_state_obj_initial_shared_version(node.state().get_object_store().as_ref())
+            .unwrap()
+            .expect("address alias state object should exist")
+    });
+    let effects = call_address_alias(
+        test_cluster,
+        owner,
+        "enable",
+        (SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, alias_state_version),
+        vec![],
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let ((aliases_id, aliases_version, _), _) = effects
+        .created()
+        .into_iter()
+        .find(|(_, owner)| matches!(owner, Owner::ConsensusAddressOwner { .. }))
+        .expect("AddressAliases object should be created");
+    (aliases_id, aliases_version)
+}
+
 #[sim_test]
 async fn test_verify_signature_address_aliases() {
     let test_cluster = TestClusterBuilder::new()
@@ -479,6 +633,26 @@ async fn test_verify_signature_address_aliases() {
     let owner_sig: GenericSignature = Signature::new_secure(&personal_intent, owner_kp).into();
     let delegate_sig: GenericSignature =
         Signature::new_secure(&personal_intent, delegate_kp).into();
+
+    for message_type in ["PersonalMessage", "TransactionData"] {
+        let status = client
+            .verify_signature(
+                VerifySignatureRequest::default()
+                    .with_message(Bcs::from(Vec::new()).with_name(message_type))
+                    .with_signature(UserSignature::default().with_bcs(owner_sig.as_ref().to_vec())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        let bad_request = status
+            .rpc_status()
+            .details
+            .iter()
+            .find_map(|detail| detail.to_msg::<BadRequest>().ok())
+            .expect("expected BadRequest details");
+        assert_eq!(bad_request.field_violations.len(), 1);
+        assert_eq!(bad_request.field_violations[0].field, "message");
+    }
 
     // Checking aliases requires an address.
     let status = verify_with_aliases(&mut client, &personal_bytes, &owner_sig, None, Some(true))
@@ -505,25 +679,7 @@ async fn test_verify_signature_address_aliases() {
         );
     }
 
-    let alias_state_version = test_cluster.fullnode_handle.sui_node.with(|node| {
-        get_address_alias_state_obj_initial_shared_version(node.state().get_object_store().as_ref())
-            .unwrap()
-            .expect("address alias state object should exist")
-    });
-    let effects = call_address_alias(
-        &test_cluster,
-        owner,
-        "enable",
-        (SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, alias_state_version),
-        vec![],
-    )
-    .await;
-    let ((aliases_id, aliases_version, _), _) = effects
-        .created()
-        .into_iter()
-        .find(|(_, owner)| matches!(owner, Owner::ConsensusAddressOwner { .. }))
-        .expect("AddressAliases object should be created");
-    let aliases = (aliases_id, aliases_version);
+    let aliases = enable_address_aliases(&test_cluster, owner).await;
     call_address_alias(
         &test_cluster,
         owner,
@@ -536,6 +692,7 @@ async fn test_verify_signature_address_aliases() {
     // The delegate can now sign for the owner, but only when aliases are checked.
     for (check_address_aliases, expected) in [
         (Some(true), (Some(true), Some(true))),
+        (Some(false), (Some(false), None)),
         (None, (Some(false), None)),
     ] {
         let r = verify_with_aliases(
@@ -552,6 +709,36 @@ async fn test_verify_signature_address_aliases() {
             expected,
             "{:?}",
             r.reason
+        );
+    }
+
+    // A delegate can authorize another signer for its own address only.
+    let (subdelegate, subdelegate_kp): (SuiAddress, Ed25519KeyPair) = get_key_pair();
+    let subdelegate_sig = Signature::new_secure(&personal_intent, &subdelegate_kp).into();
+    let delegate_aliases = enable_address_aliases(&test_cluster, delegate).await;
+    let effects = call_address_alias(
+        &test_cluster,
+        delegate,
+        "add",
+        delegate_aliases,
+        vec![CallArg::Pure(bcs::to_bytes(&subdelegate).unwrap())],
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    for (address, is_valid) in [(delegate, true), (owner, false)] {
+        let response = verify_with_aliases(
+            &mut client,
+            &personal_bytes,
+            &subdelegate_sig,
+            Some(address),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (response.is_valid, response.address_aliases_checked),
+            (Some(is_valid), Some(true)),
+            "{response:?}",
         );
     }
 
