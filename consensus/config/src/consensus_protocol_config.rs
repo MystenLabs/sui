@@ -52,12 +52,15 @@ impl LeaderRotationConfig {
 }
 
 impl MultiLeaderConfig {
-    /// PROTOTYPE: environment variable which turns multi-leader commits on, for networks
-    /// that are neither mainnet nor testnet. Every validator of the network must use the
-    /// same value from the start of the epoch.
+    /// PROTOTYPE: environment variable for the leader stake share, for networks that are
+    /// neither mainnet nor testnet. When it is not set, the share is
+    /// `DEFAULT_LEADER_STAKE_SHARE_PCT`. The value 0 turns multi-leader commits off. Every
+    /// validator of the network must use the same value from the start of the epoch.
     pub const ENV_LEADER_STAKE_SHARE_PCT: &'static str = "SUI_CONSENSUS_MULTI_LEADER_STAKE_PCT";
+    /// PROTOTYPE: leader stake share which applies when `ENV_LEADER_STAKE_SHARE_PCT` is not set.
+    pub const DEFAULT_LEADER_STAKE_SHARE_PCT: u64 = 40;
     /// PROTOTYPE: environment variable which turns the rotation of leader groups on. It is
-    /// only valid together with `ENV_LEADER_STAKE_SHARE_PCT`.
+    /// not valid when multi-leader commits are turned off.
     pub const ENV_GROUP_STAKE_SHARE_PCT: &'static str =
         "SUI_CONSENSUS_MULTI_LEADER_GROUP_STAKE_PCT";
     /// PROTOTYPE: environment variable for the rounds one group leads. The default is 1. It
@@ -94,16 +97,18 @@ impl MultiLeaderConfig {
         let group_stake_share_pct = Self::env_integer(Self::ENV_GROUP_STAKE_SHARE_PCT);
         let rounds_per_group = Self::env_integer(Self::ENV_ROUNDS_PER_GROUP);
 
-        let Some(leader_stake_share_pct) = leader_stake_share_pct else {
+        let leader_stake_share_pct =
+            leader_stake_share_pct.unwrap_or(Self::DEFAULT_LEADER_STAKE_SHARE_PCT);
+        if leader_stake_share_pct == 0 {
             assert!(
                 group_stake_share_pct.is_none() && rounds_per_group.is_none(),
-                "{} and {} need {} to be set",
+                "{} and {} cannot be set when {} is 0",
                 Self::ENV_GROUP_STAKE_SHARE_PCT,
                 Self::ENV_ROUNDS_PER_GROUP,
                 Self::ENV_LEADER_STAKE_SHARE_PCT
             );
             return None;
-        };
+        }
         let config = Self::new(leader_stake_share_pct);
 
         let Some(group_stake_share_pct) = group_stake_share_pct else {
@@ -414,14 +419,25 @@ mod tests {
                 .with_rotation(LeaderRotationConfig::new(group_share, rounds))
         };
 
-        // Without the variables there is no multi-leader config.
+        // Without the variables, multi-leader commits use the default leader stake share.
         set_env(&[]);
+        assert_eq!(
+            MultiLeaderConfig::from_env(),
+            Some(MultiLeaderConfig::new(
+                MultiLeaderConfig::DEFAULT_LEADER_STAKE_SHARE_PCT
+            ))
+        );
+        assert!(config_for(ChainType::Unknown, false).multi_leader_commits());
+
+        // A leader stake share of 0 turns multi-leader commits off.
+        set_env(&[(LEADER, "0")]);
         assert_eq!(MultiLeaderConfig::from_env(), None);
         assert_eq!(config_for(ChainType::Unknown, false).multi_leader(), None);
 
         // Valid settings.
         let valid = [
             (vec![(LEADER, "40")], MultiLeaderConfig::new(40)),
+            (vec![(GROUP, "25")], groups(40, 25, 1)),
             (vec![(LEADER, " 70 "), (GROUP, "25")], groups(70, 25, 1)),
             (
                 vec![(LEADER, "70"), (GROUP, "25"), (ROUNDS, "3")],
@@ -450,11 +466,12 @@ mod tests {
         // A setting which cannot be used stops the node instead of changing the mode.
         let invalid = [
             vec![(LEADER, "forty")],
-            vec![(LEADER, "0")],
             vec![(LEADER, "101")],
             vec![(LEADER, "")],
-            // Group settings without the leader share, and rounds without the group share.
-            vec![(GROUP, "25")],
+            // Group settings when multi-leader commits are off, and rounds without the group
+            // share.
+            vec![(LEADER, "0"), (GROUP, "25")],
+            vec![(LEADER, "0"), (ROUNDS, "2")],
             vec![(ROUNDS, "2")],
             vec![(LEADER, "70"), (ROUNDS, "2")],
             // A group cannot hold more stake than all allowed leaders.
