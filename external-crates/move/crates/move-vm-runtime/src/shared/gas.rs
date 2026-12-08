@@ -84,6 +84,9 @@ pub trait GasMeter {
         num_locals: u64,
     ) -> PartialVMResult<()>;
 
+    /// Charge predicted type-operand nodes before type computation.
+    fn charge_type_instantiation(&mut self, nodes: u64) -> PartialVMResult<()>;
+
     fn charge_ld_const(&mut self, size: AbstractMemorySize) -> PartialVMResult<()>;
 
     fn charge_ld_const_after_deserialization(&mut self, val: impl ValueView)
@@ -190,6 +193,10 @@ impl GasMeter for UnmeteredGasMeter {
         _args: impl ExactSizeIterator<Item = impl ValueView>,
         _num_locals: u64,
     ) -> PartialVMResult<()> {
+        Ok(())
+    }
+
+    fn charge_type_instantiation(&mut self, _nodes: u64) -> PartialVMResult<()> {
         Ok(())
     }
 
