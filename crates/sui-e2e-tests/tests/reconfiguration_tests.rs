@@ -1792,7 +1792,6 @@ async fn test_validator_pq_pubkey_mldsa44() {
         Some(mldsa44_pubkey)
     );
 
-    // The validator moves the role to a key of the other scheme.
     let mldsa65 = MLDSA65KeyPair::generate(&mut rand::thread_rng());
     let (mldsa65_pubkey, mldsa65_pop) =
         pq_pubkey_and_proof_of_possession(&mldsa65, network, address);

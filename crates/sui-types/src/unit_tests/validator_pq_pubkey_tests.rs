@@ -43,10 +43,18 @@ fn encoding_round_trips() {
 
     let bytes = pubkey_bytes(&mldsa44_keypair(1));
     assert_eq!(bytes.len(), 1 + MLDSA44_PUBLIC_KEY_LENGTH);
-    assert_eq!(bytes[0], 0x08);
+    assert_eq!(bytes[0], MLDSA44_FLAG);
     let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).unwrap();
     assert!(matches!(pubkey, ValidatorPqPublicKey::MLDSA44(_)));
     assert_eq!(pubkey.to_bytes(), bytes);
+}
+
+// The registry reads `SignatureScheme` flags and its own ML-DSA-44 flag from the same byte, so an
+// account scheme must not take the ML-DSA-44 flag.
+#[test]
+fn mldsa44_flag_is_not_a_signature_scheme_flag() {
+    assert_eq!(MLDSA44_FLAG, 0x08);
+    assert!(SignatureScheme::from_flag_byte(&MLDSA44_FLAG).is_err());
 }
 
 // A node signs its TLS certificate with the ML-DSA-44 key that its TLS library derives from a
@@ -113,11 +121,9 @@ fn malformed_pubkey_is_rejected() {
         bytes[..bytes.len() - 1].to_vec(),
         [bytes.as_slice(), &[0]].concat(),
         with_flag(SignatureScheme::ED25519.flag()),
-        // The flag of one scheme with the key bytes of the other.
         with_flag(mldsa44_bytes[0]),
         [&bytes[..1], &mldsa44_bytes[1..]].concat(),
         mldsa44_bytes[..mldsa44_bytes.len() - 1].to_vec(),
-        // A flag that no scheme has.
         with_flag(0x09),
     ];
     for bytes in malformed {
