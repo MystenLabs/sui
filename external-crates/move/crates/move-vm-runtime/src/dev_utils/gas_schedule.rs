@@ -542,6 +542,10 @@ impl<'b> GasMeter for GasStatus<'b> {
         self.charge(1, 0, pops, 0, stack_reduction_size.into())
     }
 
+    fn charge_type_instantiation(&mut self, nodes: u64) -> PartialVMResult<()> {
+        self.charge(nodes, 0, 0, 0, 0)
+    }
+
     fn charge_ld_const(&mut self, size: AbstractMemorySize) -> PartialVMResult<()> {
         // Charge for the load from the locals onto the stack.
         self.charge(1, 1, 0, size.into(), 0)

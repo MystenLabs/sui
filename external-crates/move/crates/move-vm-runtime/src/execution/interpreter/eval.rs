@@ -242,6 +242,7 @@ fn step(
                     fun_inst_ptr,
                     state.call_stack.current_frame.ty_args(),
                     &state.type_limits,
+                    gas_meter,
                 )
                 .map_err(|e| {
                     set_err_info!(run_context.interner(), state.call_stack.current_frame, e)
@@ -567,6 +568,7 @@ fn op_step_impl(
                 struct_inst_ptr,
                 state.call_stack.current_frame.ty_args(),
                 &state.type_limits,
+                gas_meter,
             )?;
             gas_meter.charge_pack(true, state.last_n_operands(field_count as usize)?)?;
             let args = state.pop_n_operands(field_count)?;
@@ -750,6 +752,7 @@ fn op_step_impl(
                 ty_ptr,
                 state.call_stack.current_frame.ty_args(),
                 &state.type_limits,
+                gas_meter,
             )?;
             let specialization = vector_spec(&ty_ptr.ty, state.call_stack.current_frame.ty_args())?;
             gas_meter.charge_vec_pack(state.last_n_operands(num as usize)?)?;
@@ -830,6 +833,7 @@ fn op_step_impl(
                 vinst_ptr,
                 state.call_stack.current_frame.ty_args(),
                 &state.type_limits,
+                gas_meter,
             )?;
             gas_meter.charge_pack(true, state.last_n_operands(field_count)?)?;
             let args = state.pop_n_operands(checked_as!(field_count, u16)?)?;

@@ -18,6 +18,7 @@ use crate::{
         TypeLimits, TypeTraversalBudget,
         bounded_map::BoundedMap,
         constants::SIZE_FORMULA_CACHE_CAPACITY,
+        gas::GasMeter,
         linkage_context::LinkageContext,
         type_size_formulae::{PartialTypeSizeFormula, TypeSize, check_syntactic_limits},
         types::{DefiningTypeId, OriginalId},
@@ -761,14 +762,19 @@ impl VMDispatchTables {
     /// building the type. As at any creation site, the element type's syntactic size and depth
     /// are checked (this is the only place the interpreter validates a vector's element type;
     /// the other vector ops operate on already-validated vectors), along with the created value's
-    /// nesting depth -- the `+ 1` accounts for the vector wrapping the element value. All three
-    /// come from the one formula solve.
+    /// nesting depth -- the `+ 1` accounts for the vector wrapping the element value.
+    /// Syntactic measures are available before resolving datatype formulas.
     pub(crate) fn check_vector_element(
         &self,
         elem: &SizedArenaType,
         ty_args: &TypeArguments,
         limits: &TypeLimits,
+        gas_meter: &mut impl GasMeter,
     ) -> PartialVMResult<()> {
+        if let Some(threshold) = self.vm_config.type_instantiation_charge_threshold {
+            let (nodes, _) = self.realized_type_size_and_depth(elem, ty_args, limits)?;
+            gas_meter.charge_type_instantiation(nodes.saturating_sub(threshold))?;
+        }
         let formula = self.term_size_formula(elem)?;
         let sizes = ty_args.sizes();
         check_syntactic_limits(
@@ -1169,10 +1175,31 @@ impl VMDispatchTables {
             .map_err(|e| e.finish(Location::Undefined))
     }
 
-    /// The one checked substitution primitive: realize `term` against `ty_args` and return both
-    /// the built type and its size, having first checked the size against the syntactic limits.
-    /// Every route to a substituted type goes through here. The type and size slices are read
-    /// straight off `ty_args` -- no per-call allocation.
+    /// Check a substituted term's syntactic limits and return its node count and depth.
+    fn realized_type_size_and_depth(
+        &self,
+        term: &SizedArenaType,
+        ty_args: &TypeArguments,
+        limits: &TypeLimits,
+    ) -> PartialVMResult<(u64, u64)> {
+        let Some(size_formula) = &term.size_formula else {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "missing size formula for substituted type"
+            ));
+        };
+        let sizes = ty_args.sizes();
+        let type_size = size_formula.solve_type_size(sizes)?;
+        let type_depth = size_formula.solve_type_depth(sizes)?;
+        check_syntactic_limits(limits, type_size, type_depth)?;
+        Ok((type_size, type_depth))
+    }
+
+    /// The checked substitution primitive for terms instantiated against a frame's type arguments.
+    /// Realize `term` against `ty_args` and return both the built type and its size, having first
+    /// checked the size against the syntactic limits. Frame-bound substitutions go through here;
+    /// layout fields use [`Self::substitute_field_type`], and observational tracing is separate.
+    /// The type and size slices are read straight off `ty_args` with no per-use allocation.
     ///
     /// Only the syntactic measures are needed here (the limit check, and `type_size` for the
     /// caller's node budget), and those closed at JIT -- this solves the term's stored forms
@@ -1183,25 +1210,34 @@ impl VMDispatchTables {
         ty_args: &TypeArguments,
         limits: &TypeLimits,
     ) -> PartialVMResult<(Type, u64)> {
-        let Some(size_formula) = &term.size_formula else {
-            return Err(partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "missing size formula for substituted type"
-            ));
-        };
-        let sizes = ty_args.sizes();
-        let type_size = size_formula.solve_type_size(sizes)?;
-        check_syntactic_limits(limits, type_size, size_formula.solve_type_depth(sizes)?)?;
+        let (type_size, _) = self.realized_type_size_and_depth(term, ty_args, limits)?;
         Ok((term.ty.subst_unchecked(ty_args.types())?, type_size))
     }
 
     /// The [`TypeArguments`] for the callee's frame. Also performs sizing checks.
+    /// When the protocol enables charging, predicted callee nodes are charged before construction.
     pub(crate) fn instantiate_generic_function(
         &self,
         fun_inst: &FunctionInstantiation,
         ty_args: &TypeArguments,
         limits: &TypeLimits,
+        gas_meter: &mut impl GasMeter,
     ) -> PartialVMResult<TypeArguments> {
+        if let Some(threshold) = self.vm_config.type_instantiation_charge_threshold {
+            let mut total_nodes = 1u64;
+            for size in ty_args.sizes() {
+                total_nodes = total_nodes.saturating_add(size.type_size);
+                limits.check_syntactic_limits(total_nodes, 1)?;
+            }
+            let mut callee_nodes = 0u64;
+            for term in fun_inst.instantiation.to_ref().iter() {
+                let (nodes, _) = self.realized_type_size_and_depth(term, ty_args, limits)?;
+                total_nodes = total_nodes.saturating_add(nodes);
+                limits.check_syntactic_limits(total_nodes, 1)?;
+                callee_nodes = callee_nodes.saturating_add(nodes);
+            }
+            gas_meter.charge_type_instantiation(callee_nodes.saturating_sub(threshold))?;
+        }
         // The whole instantiation (caller arguments plus the callee arguments realized below)
         // must fit within the instantiation-node budget. Pure arithmetic over the sizes.
         let mut sum_nodes = 1u64;
@@ -1244,7 +1280,14 @@ impl VMDispatchTables {
         struct_inst: &StructInstantiation,
         ty_args: &TypeArguments,
         limits: &TypeLimits,
+        gas_meter: &mut impl GasMeter,
     ) -> PartialVMResult<()> {
+        self.charge_datatype_arguments(
+            struct_inst.type_params.to_ref(),
+            ty_args,
+            limits,
+            gas_meter,
+        )?;
         self.check_instantiation(
             &struct_inst.def_vtable_key,
             struct_inst.type_params.to_ref(),
@@ -1260,8 +1303,10 @@ impl VMDispatchTables {
         variant_inst: &VariantInstantiation,
         ty_args: &TypeArguments,
         limits: &TypeLimits,
+        gas_meter: &mut impl GasMeter,
     ) -> PartialVMResult<()> {
         let enum_inst = variant_inst.enum_inst.to_ref();
+        self.charge_datatype_arguments(enum_inst.type_params.to_ref(), ty_args, limits, gas_meter)?;
         self.check_instantiation(
             &enum_inst.def_vtable_key,
             enum_inst.type_params.to_ref(),
@@ -1278,7 +1323,12 @@ impl VMDispatchTables {
         ty_args: &TypeArguments,
         limits: &TypeLimits,
     ) -> PartialVMResult<Type> {
-        self.check_struct_instantiation(struct_inst, ty_args, limits)?;
+        self.check_instantiation(
+            &struct_inst.def_vtable_key,
+            struct_inst.type_params.to_ref(),
+            ty_args,
+            limits,
+        )?;
         self.instantiate_datatype_type(
             &struct_inst.def_vtable_key,
             struct_inst.type_params.to_ref(),
@@ -1295,8 +1345,13 @@ impl VMDispatchTables {
         ty_args: &TypeArguments,
         limits: &TypeLimits,
     ) -> PartialVMResult<Type> {
-        self.check_variant_instantiation(variant_inst, ty_args, limits)?;
         let enum_inst = variant_inst.enum_inst.to_ref();
+        self.check_instantiation(
+            &enum_inst.def_vtable_key,
+            enum_inst.type_params.to_ref(),
+            ty_args,
+            limits,
+        )?;
         self.instantiate_datatype_type(
             &enum_inst.def_vtable_key,
             enum_inst.type_params.to_ref(),
@@ -1320,6 +1375,30 @@ impl VMDispatchTables {
             datatype_key.clone(),
             instantiation,
         ))))
+    }
+
+    /// Charge datatype argument nodes after checking the result's syntactic limits.
+    fn charge_datatype_arguments(
+        &self,
+        type_params: &[SizedArenaType],
+        ty_args: &TypeArguments,
+        limits: &TypeLimits,
+        gas_meter: &mut impl GasMeter,
+    ) -> PartialVMResult<()> {
+        let Some(threshold) = self.vm_config.type_instantiation_charge_threshold else {
+            return Ok(());
+        };
+        let mut nodes = 0u64;
+        let mut depth = 0u64;
+        check_syntactic_limits(limits, 1, 1)?;
+        for term in type_params {
+            let (arg_nodes, arg_depth) =
+                self.realized_type_size_and_depth(term, ty_args, limits)?;
+            nodes = nodes.saturating_add(arg_nodes);
+            depth = depth.max(arg_depth);
+            check_syntactic_limits(limits, nodes.saturating_add(1), depth.saturating_add(1))?;
+        }
+        gas_meter.charge_type_instantiation(nodes.saturating_sub(threshold))
     }
 
     /// Check a datatype instantiation against the limits without realizing anything: the
