@@ -205,6 +205,84 @@ async fn test_freeze_visible_to_later_transaction_in_same_commit() {
     assert_effects_match_on_all_nodes(&env.env, &[before_fx, freeze_fx, after_fx]);
 }
 
+/// A freeze and a pause in the same commit as transactions that passed signing deny those
+/// transactions in execution. A denied withdrawal or seize writes no balance.
+#[sim_test]
+async fn test_freeze_and_pause_deny_signed_transactions_in_same_commit() {
+    let mut env = RegulatedCoinEnv::new().await;
+    env.migrate(vec![]).await;
+    let issuer = env.issuer;
+    let frozen = env.env.get_sender(1);
+    let recipient = env.env.get_sender(2);
+    env.transfer_coin(issuer, env.coins[0], frozen).await;
+    env.send_funds(env.coins[1], frozen).await;
+
+    let gas = env.env.get_gas_for_sender(frozen);
+    let mut withdraw = env.env.tx_builder_with_gas(frozen, gas[1]);
+    let ptb = withdraw.ptb_builder_mut();
+    ptb.funds_withdrawal(FundsWithdrawalArg::balance_from_sender(
+        COIN_VALUE,
+        env.coin_type.clone(),
+    ))
+    .unwrap();
+    let amount = ptb.pure(0u64).unwrap();
+    let split = ptb.command(Command::SplitCoins(Argument::GasCoin, vec![amount]));
+    ptb.transfer_arg(frozen, split);
+    let txs = [
+        env.regulation_tx("freeze_address", Some(frozen)).await,
+        env.transfer_coin_tx_with_gas(frozen, env.coins[0], recipient, gas[0])
+            .await,
+        withdraw.build(),
+    ];
+    let [freeze_fx, transfer_fx, withdraw_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(freeze_fx.status().is_ok(), "{:?}", freeze_fx.status());
+    for effects in [&transfer_fx, &withdraw_fx] {
+        assert_eq!(
+            execution_error(effects),
+            ExecutionErrorKind::AddressDeniedForCoin {
+                address: frozen,
+                coin_type: env.coin_type_name(),
+            },
+        );
+    }
+    assert_balance_writes(&withdraw_fx, &env.coin_type, &[]);
+
+    env.env.update_all_gas().await;
+    let seize_auth = env.issue_seize_auth(frozen, issuer).await;
+    env.env.cluster.trigger_reconfiguration().await;
+
+    let gas = env.env.get_gas_for_sender(issuer);
+    let txs = [
+        env.regulation_tx("enable_global_pause", None).await,
+        env.transfer_coin_tx_with_gas(issuer, env.coins[2], recipient, gas[1])
+            .await,
+        env.seize_balance_tx_with_gas(
+            frozen,
+            COIN_VALUE,
+            env.coin_type.clone(),
+            seize_auth,
+            gas[2],
+        )
+        .await,
+    ];
+    let [pause_fx, transfer_fx, seize_fx] = execute_in_one_commit(&env, txs).await;
+    assert!(pause_fx.status().is_ok(), "{:?}", pause_fx.status());
+    for effects in [&transfer_fx, &seize_fx] {
+        assert_eq!(
+            execution_error(effects),
+            ExecutionErrorKind::CoinTypeGlobalPause {
+                coin_type: env.coin_type_name(),
+            },
+        );
+    }
+    assert_balance_writes(&seize_fx, &env.coin_type, &[]);
+    assert_balances_on_all_nodes(
+        &env.env,
+        &env.coin_type,
+        &[(frozen, COIN_VALUE), (issuer, 0)],
+    );
+}
+
 /// Executions pinned to an earlier FreezeList version never observe later freezes or
 /// unfreezes, both when re-executed against a store that already holds the later state and
 /// when a new fullnode replays every checkpoint.
