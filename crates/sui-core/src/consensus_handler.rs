@@ -706,6 +706,16 @@ impl CheckpointQueue {
 
         let roots = chunk.to_checkpoint_roots();
 
+        let mut flushed_checkpoints = Vec::new();
+
+        if self.pending_tx_count > 0
+            && self.pending_tx_count + user_tx_count > max_tx
+            && let Some(checkpoint) = self.flush_forced()
+        {
+            flushed_checkpoints.push(checkpoint);
+        }
+
+        let checkpoint_seq = self.current_checkpoint_seq;
         let schedulables: Vec<_> = chunk
             .schedulables
             .into_iter()
@@ -716,19 +726,11 @@ impl CheckpointQueue {
                     .unwrap_or_else(AssignedVersions::empty);
                 let env = ExecutionEnv::new()
                     .with_assigned_versions(versions)
-                    .with_consensus_commit_timestamp(timestamp);
+                    .with_consensus_commit_timestamp(timestamp)
+                    .with_checkpoint_seq(checkpoint_seq);
                 (s, env)
             })
             .collect();
-
-        let mut flushed_checkpoints = Vec::new();
-
-        if self.pending_tx_count > 0
-            && self.pending_tx_count + user_tx_count > max_tx
-            && let Some(checkpoint) = self.flush_forced()
-        {
-            flushed_checkpoints.push(checkpoint);
-        }
 
         let settlement_info = chunk.settlement.as_ref().map(|s| {
             let settlement_key = s.key();
@@ -737,7 +739,7 @@ impl CheckpointQueue {
                 settlement_key,
                 tx_keys,
                 checkpoint_height: chunk.height,
-                checkpoint_seq: self.current_checkpoint_seq,
+                checkpoint_seq,
                 assigned_versions: assigned_versions
                     .get(&settlement_key)
                     .cloned()
@@ -6008,9 +6010,13 @@ mod tests {
 
             // Drain the first message from the channel.
             let msg1 = receiver.try_recv().unwrap();
+            assert!(
+                msg1.0
+                    .iter()
+                    .all(|(_, env)| env.checkpoint_seq == Some(initial_seq))
+            );
             let settlement1 = msg1.1.unwrap();
             assert_eq!(settlement1.checkpoint_seq, initial_seq);
-
             // Push a second chunk that triggers a flush of chunk1's roots.
             let chunk2 = Chunk {
                 schedulables: (0..max_tx / 2 + 1)
@@ -6032,9 +6038,13 @@ mod tests {
             // The second settlement must have checkpoint_seq = initial_seq + 1,
             // because the flush incremented current_checkpoint_seq.
             let msg2 = receiver.try_recv().unwrap();
+            assert!(
+                msg2.0
+                    .iter()
+                    .all(|(_, env)| env.checkpoint_seq == Some(initial_seq + 1))
+            );
             let settlement2 = msg2.1.unwrap();
             assert_eq!(settlement2.checkpoint_seq, initial_seq + 1);
-
             // Flush the remaining roots and verify the PendingCheckpoint's seq
             // matches the settlement's seq.
             let pending = queue.flush_forced().unwrap();
