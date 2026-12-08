@@ -32,6 +32,8 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+indicatif.workspace = true
+sui-snapshot.workspace = true
 futures.workspace = true
 prometheus.workspace = true
 indexmap.workspace = true

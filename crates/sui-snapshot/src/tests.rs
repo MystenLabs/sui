@@ -3,6 +3,7 @@
 
 use crate::FileCompression;
 use crate::RestoredObjects;
+use crate::check_snapshot_protocol_version;
 use crate::reader::{StateAccumulatorSender, StateSnapshotReaderV1};
 use crate::uploader::StateSnapshotUploader;
 use crate::writer::StateSnapshotWriterV1;
@@ -18,7 +19,7 @@ use sui_config::object_storage_config::{ObjectStoreConfig, ObjectStoreType};
 use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::checkpoints::CheckpointStore;
 use sui_core::global_state_hasher::GlobalStateHasher;
-use sui_protocol_config::ProtocolConfig;
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_storage::object_store::ObjectStoreListExt;
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::global_state_hash::GlobalStateHash;
@@ -384,4 +385,15 @@ async fn test_restored_objects_read_child_object() -> Result<(), anyhow::Error> 
             .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn test_check_snapshot_protocol_version() {
+    for chain in [Chain::Mainnet, Chain::Testnet, Chain::Unknown] {
+        check_snapshot_protocol_version(ProtocolVersion::MIN, chain).unwrap();
+        check_snapshot_protocol_version(ProtocolVersion::MAX, chain).unwrap();
+        let unsupported = ProtocolVersion::new(ProtocolVersion::MAX_ALLOWED.as_u64() + 1);
+        let err = check_snapshot_protocol_version(unsupported, chain).unwrap_err();
+        assert!(err.to_string().contains("does not support"));
+    }
 }

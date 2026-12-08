@@ -21,7 +21,7 @@ use sui_config::{NodeConfig, genesis::Genesis};
 use sui_core::authority_client::{AuthorityAPI, NetworkAuthorityClient};
 use sui_core::execution_cache::build_execution_cache_from_env;
 use sui_network::default_mysten_network_config;
-use sui_protocol_config::{Chain, ProtocolConfig};
+use sui_protocol_config::Chain;
 use sui_rpc_api::Client;
 use sui_storage::object_store::http::HttpDownloaderBuilder;
 use sui_storage::object_store::util::MANIFEST_FILENAME;
@@ -53,7 +53,7 @@ use sui_core::checkpoints::CheckpointStore;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::storage::RocksDbStore;
 use sui_snapshot::reader::{StateAccumulatorSender, StateSnapshotReaderV1};
-use sui_snapshot::setup_db_state;
+use sui_snapshot::{check_snapshot_protocol_version, setup_db_state};
 use sui_storage::object_store::ObjectStoreGetExt;
 use sui_storage::object_store::util::{exists, get_path};
 use sui_types::full_checkpoint_content::CheckpointData;
@@ -866,13 +866,7 @@ pub async fn download_formal_snapshot(
             anyhow!("Checkpoint {last_checkpoint_seq_num} is not the last checkpoint of an epoch")
         })?
         .next_epoch_protocol_version;
-    if ProtocolConfig::get_for_version_if_supported(protocol_version, network).is_none() {
-        return Err(anyhow!(
-            "The snapshot is at protocol version {}, which this binary does not support. \
-            Restore the snapshot with a newer binary.",
-            protocol_version.as_u64(),
-        ));
-    }
+    check_snapshot_protocol_version(protocol_version, network)?;
 
     let summaries_handle = start_summary_sync(
         perpetual_db.clone(),

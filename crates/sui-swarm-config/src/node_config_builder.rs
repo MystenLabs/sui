@@ -45,6 +45,7 @@ pub struct ValidatorConfigBuilder {
     jwk_fetch_interval: Option<Duration>,
     authority_overload_config: Option<AuthorityOverloadConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
+    expensive_safety_check_config: Option<ExpensiveSafetyCheckConfig>,
     data_ingestion_dir: Option<PathBuf>,
     policy_config: Option<PolicyConfig>,
     firewall_config: Option<RemoteFirewallConfig>,
@@ -112,6 +113,14 @@ impl ValidatorConfigBuilder {
 
     pub fn with_execution_cache_config(mut self, config: ExecutionCacheConfig) -> Self {
         self.execution_cache_config = Some(config);
+        self
+    }
+
+    pub fn with_expensive_safety_check_config(
+        mut self,
+        config: ExpensiveSafetyCheckConfig,
+    ) -> Self {
+        self.expensive_safety_check_config = Some(config);
         self
     }
 
@@ -265,7 +274,7 @@ impl ValidatorConfigBuilder {
             supported_protocol_versions: self.supported_protocol_versions,
             db_checkpoint_config: Default::default(),
             // By default, expensive checks will be enabled in debug build, but not in release build.
-            expensive_safety_check_config: ExpensiveSafetyCheckConfig::default(),
+            expensive_safety_check_config: self.expensive_safety_check_config.unwrap_or_default(),
             transaction_deny_config: Default::default(),
             peer_deny_sync_config: self.peer_deny_sync_config.unwrap_or_default(),
             dev_inspect_disabled: false,

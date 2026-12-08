@@ -16,6 +16,7 @@ use std::{
 
 #[cfg(msim)]
 use sui_config::node::ExecutionTimeObserverConfig;
+use sui_config::node::ExpensiveSafetyCheckConfig;
 use sui_config::node::{
     AuthorityOverloadConfig, ConsensusTransactionPoolConfig, DBCheckpointConfig, RunWithRange,
 };
@@ -60,6 +61,7 @@ pub struct SwarmBuilder<R = OsRng> {
     authority_overload_config: Option<AuthorityOverloadConfig>,
     consensus_transaction_pool_config: Option<ConsensusTransactionPoolConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
+    expensive_safety_check_config: Option<ExpensiveSafetyCheckConfig>,
     data_ingestion_dir: Option<PathBuf>,
     fullnode_run_with_range: Option<RunWithRange>,
     global_state_hash_v2_enabled_config: GlobalStateHashV2EnabledConfig,
@@ -97,6 +99,7 @@ impl SwarmBuilder {
             authority_overload_config: None,
             consensus_transaction_pool_config: None,
             execution_cache_config: None,
+            expensive_safety_check_config: None,
             data_ingestion_dir: None,
             fullnode_run_with_range: None,
             global_state_hash_v2_enabled_config: GlobalStateHashV2EnabledConfig::Global(true),
@@ -135,6 +138,7 @@ impl<R> SwarmBuilder<R> {
             authority_overload_config: self.authority_overload_config,
             consensus_transaction_pool_config: self.consensus_transaction_pool_config,
             execution_cache_config: self.execution_cache_config,
+            expensive_safety_check_config: self.expensive_safety_check_config,
             data_ingestion_dir: self.data_ingestion_dir,
             fullnode_run_with_range: self.fullnode_run_with_range,
             global_state_hash_v2_enabled_config: self.global_state_hash_v2_enabled_config,
@@ -339,6 +343,15 @@ impl<R> SwarmBuilder<R> {
         self
     }
 
+    /// Sets the expensive safety checks of every validator and fullnode.
+    pub fn with_expensive_safety_check_config(
+        mut self,
+        config: ExpensiveSafetyCheckConfig,
+    ) -> Self {
+        self.expensive_safety_check_config = Some(config);
+        self
+    }
+
     pub fn with_data_ingestion_dir(mut self, path: PathBuf) -> Self {
         self.data_ingestion_dir = Some(path);
         self
@@ -422,6 +435,10 @@ impl<R: rand::RngCore + rand::CryptoRng> SwarmBuilder<R> {
                 config_builder = config_builder.with_execution_cache_config(execution_cache_config);
             }
 
+            if let Some(config) = &self.expensive_safety_check_config {
+                config_builder = config_builder.with_expensive_safety_check_config(config.clone());
+            }
+
             if let Some(path) = self.data_ingestion_dir {
                 config_builder = config_builder.with_data_ingestion_dir(path);
             }
@@ -490,6 +507,11 @@ impl<R: rand::RngCore + rand::CryptoRng> SwarmBuilder<R> {
         if let Some(state_sync_config) = self.state_sync_config.clone() {
             fullnode_config_builder =
                 fullnode_config_builder.with_state_sync_config(state_sync_config);
+        }
+
+        if let Some(config) = self.expensive_safety_check_config {
+            fullnode_config_builder =
+                fullnode_config_builder.with_expensive_safety_check_config(config);
         }
 
         if let Some(chain) = self.chain_override {
