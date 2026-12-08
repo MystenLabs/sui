@@ -82,6 +82,7 @@ pub mod nitro_attestation;
 pub mod node_role;
 pub mod object;
 pub mod passkey_authenticator;
+pub mod pq_signed_info;
 pub mod programmable_transaction_builder;
 pub mod ptb_trace;
 pub mod randomness_state;
