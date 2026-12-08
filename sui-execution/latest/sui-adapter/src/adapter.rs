@@ -76,6 +76,8 @@ mod checked {
             deprecate_global_storage_ops_during_deserialization: false,
             normalize_depth_formula: true,
             charge_ld_const_abstract_size: true,
+            type_instantiation_charge_threshold: protocol_config
+                .type_instantiation_charge_threshold_as_option(),
         }
     }
 

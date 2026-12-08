@@ -52,14 +52,14 @@ Checkpoint created: 1
 
 task 9, line 76:
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [222, 90, 186, 129, 39, 115, 140, 245, 129, 147, 62, 107, 31, 231, 32, 98, 54, 122, 211, 246, 173, 73, 214, 221, 147, 16, 181, 205, 208, 113, 248, 224] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [185, 114, 126, 223, 5, 151, 226, 209, 77, 247, 69, 177, 202, 53, 25, 122, 171, 5, 110, 131, 111, 226, 166, 128, 166, 166, 239, 150, 66, 157, 184, 77] }
 created: object(9,0), object(9,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3)
 gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 2887711, non_refundable_storage_fee: 289
 
 task 10, line 78:
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault2 --type-args test::regulated_coin::REGULATED_COIN --sender A
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [87, 90, 95, 255, 147, 38, 100, 142, 89, 219, 152, 33, 18, 205, 242, 82, 237, 132, 102, 204, 27, 207, 158, 179, 182, 58, 60, 218, 170, 141, 186, 70] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [2, 1, 127, 79, 86, 2, 214, 126, 74, 146, 229, 171, 122, 199, 223, 203, 22, 187, 79, 171, 231, 221, 84, 44, 77, 64, 51, 85, 191, 80, 57, 11] }
 created: object(10,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(9,0)
 gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
@@ -68,7 +68,7 @@ task 11, lines 80-82:
 //# programmable --sender A --inputs object(0xcf) object(1,3) @vault @A
 //> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [118, 177, 232, 128, 249, 87, 177, 28, 33, 247, 34, 248, 78, 190, 119, 223, 192, 170, 129, 230, 235, 80, 94, 200, 66, 230, 157, 42, 0, 184, 40, 56, 222, 90, 186, 129, 39, 115, 140, 245, 129, 147, 62, 107, 31, 231, 32, 98, 54, 122, 211, 246, 173, 73, 214, 221, 147, 16, 181, 205, 208, 113, 248, 224] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [134, 128, 120, 141, 217, 78, 9, 243, 121, 122, 102, 255, 40, 155, 204, 33, 126, 85, 208, 221, 19, 193, 95, 252, 46, 95, 250, 62, 200, 216, 91, 240, 185, 114, 126, 223, 5, 151, 226, 209, 77, 247, 69, 177, 202, 53, 25, 122, 171, 5, 110, 131, 111, 226, 166, 128, 166, 166, 239, 150, 66, 157, 184, 77] }
 created: object(11,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(9,1)
 gas summary: computation_cost: 251000000, storage_cost: 9849600,  storage_rebate: 7439656, non_refundable_storage_fee: 744
@@ -77,7 +77,7 @@ task 12, lines 84-86:
 //# programmable --sender A --inputs object(0xcf) object(1,3) @vault2 @A
 //> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [188, 65, 225, 123, 141, 182, 186, 186, 81, 236, 194, 7, 11, 74, 203, 70, 16, 143, 136, 60, 26, 199, 68, 116, 167, 162, 48, 146, 97, 82, 177, 48, 87, 90, 95, 255, 147, 38, 100, 142, 89, 219, 152, 33, 18, 205, 242, 82, 237, 132, 102, 204, 27, 207, 158, 179, 182, 58, 60, 218, 170, 141, 186, 70] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [161, 40, 232, 254, 209, 107, 249, 180, 18, 155, 185, 224, 121, 157, 224, 104, 231, 144, 226, 126, 1, 199, 196, 103, 11, 25, 119, 142, 175, 105, 184, 140, 2, 1, 127, 79, 86, 2, 214, 126, 74, 146, 229, 171, 122, 199, 223, 203, 22, 187, 79, 171, 231, 221, 84, 44, 77, 64, 51, 85, 191, 80, 57, 11] }
 created: object(12,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(10,0)
 gas summary: computation_cost: 251000000, storage_cost: 9849600,  storage_rebate: 7439656, non_refundable_storage_fee: 744

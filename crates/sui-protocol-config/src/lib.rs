@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 146;
+const MAX_PROTOCOL_VERSION: u64 = 147;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -457,6 +457,7 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
+// Version 147: Charge for type instantiations.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1902,6 +1903,10 @@ pub struct ProtocolConfig {
     // Maximal nodes which are allowed when converting to a type layout.
     max_type_to_layout_nodes: Option<u64>,
 
+    /// When set, enable type-instantiation charging and charge only the number of realized type
+    /// nodes strictly above this threshold.
+    type_instantiation_charge_threshold: Option<u64>,
+
     // Maximal size in bytes that a PTB value can be
     max_ptb_value_size: Option<u64>,
 
@@ -2953,6 +2958,7 @@ impl ProtocolConfig {
             max_event_emit_size: Some(250 * 1024),
             max_move_vector_len: Some(256 * 1024),
             max_type_to_layout_nodes: None,
+            type_instantiation_charge_threshold: None,
             max_ptb_value_size: None,
 
             max_back_edges_per_function: Some(10_000),
@@ -5226,6 +5232,9 @@ impl ProtocolConfig {
                     ]));
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
+                }
+                147 => {
+                    cfg.type_instantiation_charge_threshold = Some(2);
                 }
                 // Use this template when making changes:
                 //

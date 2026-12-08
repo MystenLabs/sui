@@ -174,6 +174,10 @@ impl<G: DerefMut<Target = GasStatus>> GasMeter for SuiGasMeter<G> {
         self.0.charge(1, 0, pops, 0, 0)
     }
 
+    fn charge_type_instantiation(&mut self, nodes: u64) -> PartialVMResult<()> {
+        self.0.charge(nodes, 0, 0, 0, 0)
+    }
+
     fn charge_ld_const(&mut self, size: AbstractMemorySize) -> PartialVMResult<()> {
         // Charge for the load from the locals onto the stack.
         self.0.charge(1, 1, 0, size.into(), 0)

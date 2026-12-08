@@ -67,6 +67,7 @@ mod checked {
                     .deprecate_global_storage_ops_during_deserialization(),
                 normalize_depth_formula: protocol_config.normalize_depth_formula(),
                 charge_ld_const_abstract_size: protocol_config.charge_ld_const_abstract_size(),
+                type_instantiation_charge_threshold: None,
             },
         )
         .map_err(|_| SuiErrorKind::ExecutionInvariantViolation.into())
