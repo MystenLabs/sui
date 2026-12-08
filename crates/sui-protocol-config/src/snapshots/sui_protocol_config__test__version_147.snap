@@ -52,6 +52,7 @@ feature_flags:
   enable_group_ops_native_function_msm: true
   enable_ristretto255_group_ops: true
   enable_verify_bulletproofs_ristretto255: true
+  enable_mldsa65_verify: true
   enable_nitro_attestation: true
   enable_nitro_attestation_upgraded_parsing: true
   enable_nitro_attestation_all_nonzero_pcrs_parsing: true
@@ -496,6 +497,9 @@ group_ops_ristretto_point_div_cost: 2244
 verify_bulletproofs_ristretto255_base_cost: 23866
 verify_bulletproofs_ristretto255_cost_per_bit_and_commitment: 621
 max_bulletproofs_total_bits: 1024
+mldsa_mldsa65_verify_cost_base: 1802
+mldsa_mldsa65_verify_msg_cost_per_byte: 2
+mldsa_mldsa65_verify_msg_cost_per_block: 2
 hmac_hmac_sha3_256_cost_base: 52
 hmac_hmac_sha3_256_input_cost_per_byte: 2
 hmac_hmac_sha3_256_input_cost_per_block: 2

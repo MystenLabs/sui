@@ -489,6 +489,9 @@ group_ops_ristretto_point_div_cost: 2244
 verify_bulletproofs_ristretto255_base_cost: 23866
 verify_bulletproofs_ristretto255_cost_per_bit_and_commitment: 621
 max_bulletproofs_total_bits: 1024
+mldsa_mldsa65_verify_cost_base: 1802
+mldsa_mldsa65_verify_msg_cost_per_byte: 2
+mldsa_mldsa65_verify_msg_cost_per_block: 2
 hmac_hmac_sha3_256_cost_base: 52
 hmac_hmac_sha3_256_input_cost_per_byte: 2
 hmac_hmac_sha3_256_input_cost_per_block: 2

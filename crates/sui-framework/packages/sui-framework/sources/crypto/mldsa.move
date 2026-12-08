@@ -1,0 +1,25 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+/// This module verifies ML-DSA signatures as specified in FIPS 204
+/// (https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf).
+/// It is only available on devnet.
+module sui::mldsa;
+
+#[allow(unused_const)]
+const ENotSupported: u64 = 0; // Operation is not supported by the network.
+
+/// @param signature: The 3309-byte ML-DSA-65 signature, encoded as in FIPS 204.
+/// @param public_key: The 1952-byte ML-DSA-65 public key, encoded as in FIPS 204.
+/// @param msg: The message that we test the signature against.
+///
+/// If the signature is a valid ML-DSA-65 signature of the message and public key, return true.
+/// Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
+/// with an empty context string.
+///
+/// Aborts with `ENotSupported` if ML-DSA-65 verification is not enabled on the network.
+public native fun mldsa65_verify(
+    signature: &vector<u8>,
+    public_key: &vector<u8>,
+    msg: &vector<u8>,
+): bool;
