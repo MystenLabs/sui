@@ -120,7 +120,6 @@ impl LedgerService for KvRpcServer {
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
         get_checkpoint::get_checkpoint(
-            self.client.clone(),
             self.limited_client("GetCheckpoint"),
             &self.stages,
             ServedHeight::of(&request)?,
@@ -289,8 +288,11 @@ pub(crate) mod test_utils {
     use sui_rpc::proto::sui::rpc::v2::transaction_literal;
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
+    use sui_types::crypto::{AccountKeyPair, Signature, get_key_pair};
     use sui_types::full_checkpoint_content::Checkpoint;
+    use sui_types::messages_checkpoint::{CertifiedCheckpointSummary, CheckpointContents};
     use sui_types::object::{Object, Owner};
+    use sui_types::signature::GenericSignature;
     use sui_types::storage::{ObjectKey, get_transaction_object_set};
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
@@ -333,6 +335,51 @@ pub(crate) mod test_utils {
             .create_owned_object(11)
             .finish_transaction()
             .build_checkpoint()
+    }
+
+    /// Checkpoints 0 and 1 from [`TestCheckpointBuilder`], with a distinct user signature added
+    /// to each transaction, in the contents and in the transaction alike, and each summary's
+    /// `content_digest` updated to match. The builder signs no transaction, so without this a
+    /// reader that dropped or misplaced signatures would still rebuild matching contents.
+    pub(crate) fn checkpoints_with_user_signatures() -> [Checkpoint; 2] {
+        let (_, keypair) = get_key_pair::<AccountKeyPair>();
+        let mut builder = TestCheckpointBuilder::new(0)
+            .start_transaction(0)
+            .create_owned_object(10)
+            .finish_transaction()
+            .start_transaction(1)
+            .create_owned_object(11)
+            .finish_transaction();
+        let first = builder.build_checkpoint();
+        let second = builder
+            .start_transaction(0)
+            .create_owned_object(12)
+            .finish_transaction()
+            .build_checkpoint();
+        [first, second].map(|mut checkpoint| {
+            let sequence_number = checkpoint.summary.sequence_number as u8;
+            for (index, transaction) in checkpoint.transactions.iter_mut().enumerate() {
+                transaction.signatures = vec![GenericSignature::Signature(Signature::new_hashed(
+                    &[sequence_number, index as u8],
+                    &keypair,
+                ))];
+            }
+            checkpoint.contents = CheckpointContents::new_with_digests_and_signatures(
+                checkpoint.contents.iter().copied(),
+                checkpoint
+                    .transactions
+                    .iter()
+                    .map(|transaction| transaction.signatures.clone())
+                    .collect(),
+            );
+            let mut summary = checkpoint.summary.data().clone();
+            summary.content_digest = *checkpoint.contents.digest();
+            checkpoint.summary = CertifiedCheckpointSummary::new_from_data_and_sig(
+                summary,
+                checkpoint.summary.auth_sig().clone(),
+            );
+            checkpoint
+        })
     }
 
     pub(crate) fn kv_transaction_data(
