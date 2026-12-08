@@ -530,6 +530,33 @@ public entry fun update_candidate_validator_network_pubkey(
     self.load_system_state_mut().update_candidate_validator_network_pubkey(network_pubkey, ctx)
 }
 
+/// Update the post-quantum public key that a validator has in `role`.
+/// The change will only take effects starting from the next epoch.
+entry fun update_validator_next_epoch_pq_pubkey(
+    self: &mut SuiSystemState,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    self
+        .load_system_state_mut()
+        .update_validator_next_epoch_pq_pubkey(role, pubkey, proof_of_possession, ctx)
+}
+
+/// Update the post-quantum public key that a candidate validator has in `role`.
+entry fun update_candidate_validator_pq_pubkey(
+    self: &mut SuiSystemState,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+    ctx: &TxContext,
+) {
+    self
+        .load_system_state_mut()
+        .update_candidate_validator_pq_pubkey(role, pubkey, proof_of_possession, ctx)
+}
+
 public fun validator_address_by_pool_id(wrapper: &mut SuiSystemState, pool_id: &ID): address {
     wrapper.load_system_state_mut().validator_address_by_pool_id(pool_id)
 }

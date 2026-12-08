@@ -180,6 +180,7 @@ feature_flags:
   consensus_always_accept_system_transactions: true
   validator_metadata_verify_v2: true
   validator_metadata_require_compressed_protocol_pubkey: true
+  validator_pq_pubkeys: true
   defer_owned_object_double_spend: true
   allowed_proposers: true
   staggered_submission_signal: true
