@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use fastcrypto::traits::KeyPair as _;
+use fastcrypto::traits::KeyPair;
+use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use rand::rngs::OsRng;
 use std::sync::Arc;
@@ -1286,12 +1287,15 @@ async fn test_epoch_close_deadline_unsticks_divergent_stuck_deferred_transaction
     test_cluster.execute_transaction(txs.pop().unwrap()).await;
 }
 
-fn pq_pubkey_and_proof_of_possession(
-    keypair: &MLDSA65KeyPair,
+fn pq_pubkey_and_proof_of_possession<K: KeyPair>(
+    keypair: &K,
     role: ValidatorPqPubkeyRole,
     address: SuiAddress,
-) -> (Vec<u8>, Vec<u8>) {
-    let pubkey = ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes();
+) -> (Vec<u8>, Vec<u8>)
+where
+    ValidatorPqPublicKey: From<K::PubKey>,
+{
+    let pubkey = ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes();
     let proof_of_possession = generate_pq_proof_of_possession(keypair, role, address);
     (pubkey, proof_of_possession.as_ref().to_vec())
 }
@@ -1590,7 +1594,7 @@ async fn test_validator_pq_pubkey_is_unique() {
     assert_ok(stage(second_validator, &keypairs[1], worker).await);
 
     let pubkey = |keypair: &MLDSA65KeyPair| {
-        Some(ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes())
+        Some(ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes())
     };
     assert_eq!(
         read_pq_pubkey(&test_cluster, first_address, network, false),
@@ -1734,6 +1738,71 @@ async fn test_validator_pq_pubkey_invalid_registration() {
         assert_abort(&effects, "validator", code);
     }
     assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+}
+
+// The network role accepts ML-DSA-44 keys. The other roles do not.
+#[sim_test]
+async fn test_validator_pq_pubkey_mldsa44() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let account_key_pair = validator_account_key_pair(&test_cluster);
+    let address = SuiAddress::from(&account_key_pair.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let stage = async |role: ValidatorPqPubkeyRole, pubkey: &[u8], pop: &[u8]| {
+        execute_update_pq_pubkey(
+            &test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            role as u8,
+            pubkey,
+            pop,
+        )
+        .await
+    };
+
+    for role in [
+        ValidatorPqPubkeyRole::Protocol,
+        ValidatorPqPubkeyRole::Worker,
+    ] {
+        let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+        let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, role, address);
+        let effects = stage(role, &pubkey, &pop).await;
+        assert_abort(&effects, "validator", E_INVALID_PQ_PUBKEY);
+        assert_eq!(read_pq_pubkey(&test_cluster, address, role, true), None);
+    }
+
+    let mldsa44 = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+    let (mldsa44_pubkey, mldsa44_pop) =
+        pq_pubkey_and_proof_of_possession(&mldsa44, network, address);
+    let other_address = SuiAddress::random_for_testing_only();
+    let (_, other_validator_pop) =
+        pq_pubkey_and_proof_of_possession(&mldsa44, network, other_address);
+    let effects = stage(network, &mldsa44_pubkey, &other_validator_pop).await;
+    assert_abort(
+        &effects,
+        "validator",
+        E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION,
+    );
+
+    let effects = stage(network, &mldsa44_pubkey, &mldsa44_pop).await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(mldsa44_pubkey)
+    );
+
+    // The validator moves the role to a key of the other scheme.
+    let mldsa65 = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (mldsa65_pubkey, mldsa65_pop) =
+        pq_pubkey_and_proof_of_possession(&mldsa65, network, address);
+    let effects = stage(network, &mldsa65_pubkey, &mldsa65_pop).await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(mldsa65_pubkey)
+    );
 }
 
 #[sim_test]
