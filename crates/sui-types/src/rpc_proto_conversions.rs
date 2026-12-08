@@ -37,79 +37,44 @@ use sui_rpc::proto::sui::rpc::v2::*;
 
 impl Merge<&crate::full_checkpoint_content::Checkpoint> for Checkpoint {
     fn merge(&mut self, source: &crate::full_checkpoint_content::Checkpoint, mask: &FieldMaskTree) {
+        let sequence_number = source.summary.sequence_number;
+        let timestamp_ms = source.summary.timestamp_ms;
+
+        self.merge(source.summary.data(), mask);
         self.merge(source.summary.auth_sig().clone(), mask);
-        merge_checkpoint_data(
-            self,
-            source.summary.data(),
-            &source.contents,
-            &source.transactions,
-            &source.object_set,
-            mask,
-        );
-    }
-}
 
-/// Merges a checkpoint that has no quorum signature, so `signature` stays unset whatever the mask.
-impl Merge<&crate::full_checkpoint_content::LocallyBuiltCheckpoint> for Checkpoint {
-    fn merge(
-        &mut self,
-        source: &crate::full_checkpoint_content::LocallyBuiltCheckpoint,
-        mask: &FieldMaskTree,
-    ) {
-        merge_checkpoint_data(
-            self,
-            &source.summary,
-            &source.contents,
-            &source.transactions,
-            &source.object_set,
-            mask,
-        );
-    }
-}
+        if mask.contains(Checkpoint::CONTENTS_FIELD.name) {
+            self.merge(&source.contents, mask);
+        }
 
-/// Merges everything a checkpoint message carries except its signature.
-fn merge_checkpoint_data(
-    message: &mut Checkpoint,
-    summary: &crate::messages_checkpoint::CheckpointSummary,
-    contents: &crate::messages_checkpoint::CheckpointContents,
-    transactions: &[crate::full_checkpoint_content::ExecutedTransaction],
-    object_set: &crate::full_checkpoint_content::ObjectSet,
-    mask: &FieldMaskTree,
-) {
-    let sequence_number = summary.sequence_number;
-    let timestamp_ms = summary.timestamp_ms;
+        if let Some(submask) = mask
+            .subtree(Checkpoint::OBJECTS_FIELD)
+            .and_then(|submask| submask.subtree(ObjectSet::OBJECTS_FIELD))
+        {
+            let set = source
+                .object_set
+                .iter()
+                .map(|o| sui_rpc::proto::sui::rpc::v2::Object::merge_from(o, &submask))
+                .collect();
+            self.objects = Some(ObjectSet::default().with_objects(set));
+        }
 
-    message.merge(summary, mask);
-
-    if mask.contains(Checkpoint::CONTENTS_FIELD.name) {
-        message.merge(contents, mask);
-    }
-
-    if let Some(submask) = mask
-        .subtree(Checkpoint::OBJECTS_FIELD)
-        .and_then(|submask| submask.subtree(ObjectSet::OBJECTS_FIELD))
-    {
-        let set = object_set
-            .iter()
-            .map(|o| sui_rpc::proto::sui::rpc::v2::Object::merge_from(o, &submask))
-            .collect();
-        message.objects = Some(ObjectSet::default().with_objects(set));
-    }
-
-    if let Some(submask) = mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
-        message.transactions = transactions
-            .iter()
-            .map(|t| {
-                let mut transaction = ExecutedTransaction::merge_from(t, &submask);
-                transaction.checkpoint = submask
-                    .contains(ExecutedTransaction::CHECKPOINT_FIELD)
-                    .then_some(sequence_number);
-                transaction.timestamp = submask
-                    .contains(ExecutedTransaction::TIMESTAMP_FIELD)
-                    .then(|| sui_rpc::proto::timestamp_ms_to_proto(timestamp_ms));
-                transaction
-            })
-            .collect();
+        if let Some(submask) = mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
+            self.transactions = source
+                .transactions
+                .iter()
+                .map(|t| {
+                    let mut transaction = ExecutedTransaction::merge_from(t, &submask);
+                    transaction.checkpoint = submask
+                        .contains(ExecutedTransaction::CHECKPOINT_FIELD)
+                        .then_some(sequence_number);
+                    transaction.timestamp = submask
+                        .contains(ExecutedTransaction::TIMESTAMP_FIELD)
+                        .then(|| sui_rpc::proto::timestamp_ms_to_proto(timestamp_ms));
+                    transaction
+                })
+                .collect();
+        }
     }
 }
 
@@ -492,40 +457,78 @@ impl Merge<crate::messages_checkpoint::CheckpointContents> for CheckpointContent
         }
 
         if let Some(submask) = mask.subtree(Self::TRANSACTIONS_FIELD) {
-            let signatures_mask = submask.subtree(CheckpointedTransactionInfo::SIGNATURES_FIELD);
-            let versions_mask =
-                submask.subtree(CheckpointedTransactionInfo::ADDRESS_ALIASES_VERSIONS_FIELD);
+            let renderer = CheckpointedTransactionInfoRenderer::new(submask);
             self.transactions = source
                 .inner()
                 .iter()
-                .map(|(digests, sigs)| {
-                    let mut info = CheckpointedTransactionInfo::default();
-                    if submask.contains(CheckpointedTransactionInfo::TRANSACTION_FIELD) {
-                        info.transaction = Some(digests.transaction.to_string());
-                    }
-                    if submask.contains(CheckpointedTransactionInfo::EFFECTS_FIELD) {
-                        info.effects = Some(digests.effects.to_string());
-                    }
-                    if signatures_mask.is_none() && versions_mask.is_none() {
-                        return info;
-                    }
-                    for (signature, version) in sigs {
-                        if let Some(signatures_mask) = &signatures_mask {
-                            info.signatures
-                                .push(UserSignature::merge_from(signature, signatures_mask));
-                        }
-                        if let Some(versions_mask) = &versions_mask {
-                            let mut message = AddressAliasesVersion::default();
-                            if versions_mask.contains(AddressAliasesVersion::VERSION_FIELD) {
-                                message.version = version.map(Into::into);
-                            }
-                            info.address_aliases_versions.push(message);
-                        }
-                    }
-                    info
-                })
+                .map(|(digests, sigs)| renderer.render(digests, sigs))
                 .collect();
         }
+    }
+}
+
+/// Renders entries of a checkpoint's contents, `CheckpointContents.transactions`, for one
+/// `CheckpointedTransactionInfo` read mask.
+pub struct CheckpointedTransactionInfoRenderer {
+    mask: FieldMaskTree,
+    signatures_mask: Option<FieldMaskTree>,
+    versions_mask: Option<FieldMaskTree>,
+}
+
+impl CheckpointedTransactionInfoRenderer {
+    pub fn new(mask: FieldMaskTree) -> Self {
+        let signatures_mask = mask.subtree(CheckpointedTransactionInfo::SIGNATURES_FIELD);
+        let versions_mask =
+            mask.subtree(CheckpointedTransactionInfo::ADDRESS_ALIASES_VERSIONS_FIELD);
+        Self {
+            mask,
+            signatures_mask,
+            versions_mask,
+        }
+    }
+
+    /// The entry of the transaction `digests` names, signed by `signatures`, each with the
+    /// version of the address aliases object that verified it.
+    pub fn render<'a>(
+        &self,
+        digests: &crate::base_types::ExecutionDigests,
+        signatures: impl Iterator<
+            Item = (
+                &'a crate::signature::GenericSignature,
+                Option<crate::base_types::SequenceNumber>,
+            ),
+        >,
+    ) -> CheckpointedTransactionInfo {
+        let mut info = CheckpointedTransactionInfo::default();
+        if self
+            .mask
+            .contains(CheckpointedTransactionInfo::TRANSACTION_FIELD)
+        {
+            info.transaction = Some(digests.transaction.to_string());
+        }
+        if self
+            .mask
+            .contains(CheckpointedTransactionInfo::EFFECTS_FIELD)
+        {
+            info.effects = Some(digests.effects.to_string());
+        }
+        if self.signatures_mask.is_none() && self.versions_mask.is_none() {
+            return info;
+        }
+        for (signature, version) in signatures {
+            if let Some(signatures_mask) = &self.signatures_mask {
+                info.signatures
+                    .push(UserSignature::merge_from(signature, signatures_mask));
+            }
+            if let Some(versions_mask) = &self.versions_mask {
+                let mut message = AddressAliasesVersion::default();
+                if versions_mask.contains(AddressAliasesVersion::VERSION_FIELD) {
+                    message.version = version.map(Into::into);
+                }
+                info.address_aliases_versions.push(message);
+            }
+        }
+        info
     }
 }
 

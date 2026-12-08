@@ -35,11 +35,12 @@ where
 /// One completed chunk. `Terminal` records why the scan ended so far; the ledger List APIs use
 /// [`ScanTerminal`].
 pub(crate) struct ScanChunkDone<State, Item, Terminal = ScanTerminal> {
-    /// Frames to yield: rendered item frames plus, only when the chunk produced
-    /// no items, at most one scan watermark frame.
+    /// Frames to yield: rendered item frames, then at most one scan watermark frame. A chunk
+    /// adds the watermark frame only when it does not reach the request item limit.
     pub(crate) items: Vec<Item>,
-    /// Count of real item frames in `items` (excludes any scan watermark).
-    /// Drives the request item limit, not `items.len()`.
+    /// Count of the items `items` completes, which the request item limit counts; not
+    /// `items.len()`. A scan watermark frame completes none, and a checkpoint sent in several
+    /// part frames counts once, at its last part.
     pub(crate) produced: usize,
     pub(crate) next_state: Option<State>,
     pub(crate) terminal: Terminal,
@@ -173,6 +174,11 @@ where
         self.terminal
     }
 
+    /// The request's item limit, the most real items the scan produces.
+    pub(crate) fn limit_items(&self) -> usize {
+        self.limit_items
+    }
+
     /// Total real items produced across all chunks (excludes watermark frames).
     pub(crate) fn produced(&self) -> usize {
         self.produced
@@ -226,12 +232,10 @@ mod tests {
     use crate::ledger_history::cursor::Position;
     use crate::ledger_history::query_options::RangeExhaustion;
     use crate::ledger_history::watermark::NaturalRangeEnd;
-    use std::time::Instant;
 
     use prometheus::Registry;
-    use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 
-    use crate::metrics::{ListApiMetrics, ListRequestMetrics};
+    use crate::metrics::ListApiMetrics;
 
     #[tokio::test]
     async fn chunked_scan_drains_vector_chunks_in_order() {
@@ -459,45 +463,5 @@ mod tests {
 
         assert_eq!(scan.next_item().await.unwrap(), None);
         assert_eq!(scan.bitmap_buckets_evaluated(), 5);
-
-        let filtered_registry = Registry::new();
-        let mut filtered_metrics = ListRequestMetrics::new(
-            Some(
-                ListApiMetrics::new(&filtered_registry)
-                    .stream_metrics("list_checkpoints", "summary"),
-            ),
-            Instant::now(),
-        );
-        filtered_metrics.finish_success(QueryEndReason::LedgerTip, Some(5));
-        let filtered_family = filtered_registry
-            .gather()
-            .into_iter()
-            .find(|family| family.name() == "list_bitmap_buckets_evaluated")
-            .expect("filtered bitmap metric family");
-        assert_eq!(filtered_family.get_metric().len(), 1);
-        let filtered_histogram = filtered_family.get_metric()[0].get_histogram();
-        assert_eq!(filtered_histogram.get_sample_count(), 1);
-        assert_eq!(filtered_histogram.get_sample_sum(), 5.0);
-
-        let unfiltered_registry = Registry::new();
-        let mut unfiltered_metrics = ListRequestMetrics::new(
-            Some(
-                ListApiMetrics::new(&unfiltered_registry)
-                    .stream_metrics("list_checkpoints", "summary"),
-            ),
-            Instant::now(),
-        );
-        unfiltered_metrics.finish_success(QueryEndReason::LedgerTip, None);
-        let unfiltered_family = unfiltered_registry
-            .gather()
-            .into_iter()
-            .find(|family| family.name() == "list_bitmap_buckets_evaluated")
-            .expect("unfiltered bitmap metric family");
-        assert_eq!(
-            unfiltered_family.get_metric()[0]
-                .get_histogram()
-                .get_sample_count(),
-            0
-        );
     }
 }

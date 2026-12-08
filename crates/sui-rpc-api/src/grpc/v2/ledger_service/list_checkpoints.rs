@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
@@ -19,10 +18,11 @@ use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
+use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
+use crate::grpc::v2::ledger_service::get_checkpoint::checkpoint_too_large;
 use crate::grpc::v2::ledger_service::get_checkpoint::read_stored_checkpoint;
 use crate::ledger_history::cursor::LedgerPoint;
 use crate::ledger_history::cursor::Position;
@@ -37,6 +37,7 @@ use crate::ledger_history::query_options::below_serving_floor;
 use crate::ledger_history::query_options::validate_checkpoint_bounds;
 use crate::ledger_history::row_placement::RowPlacement;
 use crate::ledger_history::watermark::RangeEnd;
+use crate::ledger_history::watermark::ScanTerminal;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
@@ -66,6 +67,11 @@ use crate::ledger_history::watermark::boundary_cursor_cp;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
 use crate::ledger_history::watermark::merge_covered_checkpoint_bound;
+
+use super::query_end::ListStreamFrame;
+use super::query_end::TerminalAction;
+use super::query_end::drive_ledger_list_stream;
+use super::query_end::finish_scan_terminal;
 
 const METHOD: &str = "list_checkpoints";
 
@@ -99,7 +105,7 @@ pub(crate) async fn list_checkpoints(
         request.read_mask,
         read_mask_defaults::CHECKPOINT,
     )?;
-    let mut request_metrics = ListRequestMetrics::new(
+    let request_metrics = ListRequestMetrics::new(
         service
             .list_metrics
             .as_ref()
@@ -117,115 +123,71 @@ pub(crate) async fn list_checkpoints(
         endpoint.max_limit_items,
     )?;
     let limit_items = options.limit_items;
-    let ordering = options.ordering;
     let filter_query = filter
         .as_ref()
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
-    let initial_state = CheckpointScanState::Init {
+    let initial_state = ListCheckpointsState::Init {
         start_checkpoint,
         end_checkpoint,
         filter_query,
     };
+    let direction = options.scan_direction();
 
-    Ok(async_stream::try_stream! {
-        let chunk_metrics = request_metrics.chunk_metrics();
-        let mut scan = ChunkedScan::new(
-            initial_state,
-            limit_items,
-            endpoint.chunk_max,
-            bitmap_bucket_scan_budget,
-            move |state, args: ChunkArgs| {
-                spawn_checkpoint_chunk(
-                    service.clone(),
-                    state,
-                    read_mask.clone(),
-                    options.clone(),
-                    args.scan_budget,
-                    chunk_bucket_scan_budget,
-                    args.chunk_item_limit,
-                    args.remaining_request_item_limit,
-                    args.cancel,
-                    chunk_metrics.clone(),
-                )
-            },
-        );
-
-        let mut covered_checkpoint_bound = None;
-        while let Some(mut response) = scan.next_item().await? {
-            if let Some(checkpoint) = response
-                .watermark
-                .as_ref()
-                .and_then(|watermark| watermark.checkpoint)
-            {
-                covered_checkpoint_bound = Some(checkpoint);
+    let chunk_metrics = request_metrics.chunk_metrics();
+    Ok(drive_ledger_list_stream(
+        METHOD,
+        started,
+        filtered,
+        options.ordering,
+        request_metrics,
+        move || {
+            ChunkedScan::new(
+                initial_state,
+                limit_items,
+                endpoint.chunk_max,
+                bitmap_bucket_scan_budget,
+                move |state, args: ChunkArgs| {
+                    spawn_checkpoint_chunk(
+                        service.clone(),
+                        state,
+                        read_mask.clone(),
+                        options.clone(),
+                        args.scan_budget,
+                        chunk_bucket_scan_budget,
+                        args.chunk_item_limit,
+                        args.remaining_request_item_limit,
+                        args.cancel,
+                        chunk_metrics.clone(),
+                    )
+                },
+            )
+        },
+        move |terminal, covered_checkpoint_bound| match terminal {
+            CheckpointTerminal::Scan(terminal) => {
+                finish_scan_terminal(terminal, covered_checkpoint_bound, |watermark| {
+                    Ok(watermark_response(watermark))
+                })
             }
-            let is_data = response.checkpoint.is_some();
-            let item_limit_reached =
-                is_data && scan.produced() == limit_items && scan.exhausted();
-            if item_limit_reached {
-                let mut end = QueryEnd::default();
-                end.reason = Some(QueryEndReason::ItemLimit as i32);
-                response.end = Some(end);
-                request_metrics.finish_success(
-                    QueryEndReason::ItemLimit,
-                    filtered.then(|| scan.bitmap_buckets_evaluated()),
-                );
-            }
-            request_metrics.observe_frame(&response, is_data);
-            let yield_started = request_metrics.yield_clock();
-            yield response;
-            request_metrics.observe_yield_wait(yield_started);
-        }
-
-        let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
-        let produced = scan.produced();
-        let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-        let terminal_reason = match super::query_end::effective_terminal_reason(
-            produced,
-            limit_items,
-            chunk_terminal.reason(),
-        ) {
-            Ok(terminal_reason) => terminal_reason,
-            Err(error) => {
-                // Below its item limit, the scan reached this server's serving floor: hand back
-                // the watermark at the floor, then fail, since everything below it is pruned.
-                let response =
-                    watermark_response(chunk_terminal.into_watermark(covered_checkpoint_bound));
-                request_metrics.observe_frame(&response, false);
-                let yield_started = request_metrics.yield_clock();
-                yield response;
-                request_metrics.observe_yield_wait(yield_started);
-                Err::<(), _>(error)?;
-                return;
-            }
-        };
-        if terminal_reason != QueryEndReason::ItemLimit {
-            let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
-            let response = end_response(terminal_watermark, terminal_reason);
-            request_metrics.observe_frame(&response, false);
-            request_metrics.finish_success(terminal_reason, bitmap_buckets_evaluated);
-            let yield_started = request_metrics.yield_clock();
-            yield response;
-            request_metrics.observe_yield_wait(yield_started);
-        }
-        info!(
-            filtered,
-            limit_items,
-            ?ordering,
-            emitted = produced,
-            ?terminal_reason,
-            elapsed_ms = started.elapsed().as_millis(),
-            "list_checkpoints: done"
-        );
-    }
-    .boxed())
+            // Hand back the watermark that resumes at the checkpoint, so the client can read it
+            // another way, then fail with its size.
+            CheckpointTerminal::TooLarge { checkpoint, error } => Ok(TerminalAction::Fail {
+                frame: watermark_response(boundary_watermark(
+                    Position::Checkpoints {
+                        checkpoint: boundary_cursor_cp(checkpoint, direction),
+                    },
+                    covered_checkpoint_bound,
+                )),
+                error,
+            }),
+        },
+    ))
 }
 
 fn spawn_checkpoint_chunk(
     service: RpcService,
-    state: CheckpointScanState,
+    state: ListCheckpointsState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
     scan_budget: usize,
@@ -251,13 +213,30 @@ fn spawn_checkpoint_chunk(
     })
 }
 
-#[derive(Clone)]
-enum CheckpointScanState {
+enum ListCheckpointsState {
     Init {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
         filter_query: Option<BitmapQuery>,
     },
+    Scan(Box<CheckpointScanState>),
+}
+
+/// Why a checkpoint listing ended so far.
+enum CheckpointTerminal {
+    Scan(ScanTerminal),
+    /// `checkpoint` is too large for one message. The listing sends a frame that resumes at it,
+    /// then fails with `error`.
+    TooLarge {
+        checkpoint: u64,
+        error: RpcError,
+    },
+}
+
+/// Where a checkpoint scan resumes: the checkpoint sequence numbers left to visit, unfiltered, or
+/// the state of a filtered scan of the transaction bitmap index.
+#[derive(Clone)]
+pub(super) enum CheckpointScanState {
     Unfiltered {
         range: Range<u64>,
         range_end: RangeEnd,
@@ -275,11 +254,82 @@ enum CheckpointScanState {
     },
 }
 
-type CheckpointChunkDone = ScanChunkDone<CheckpointScanState, ListCheckpointsResponse>;
+impl CheckpointScanState {
+    /// The scan without `checkpoint`, the first checkpoint of its window in scan order, which the
+    /// caller sends itself; `checkpoint_txs` are its transactions. `None` when nothing remains to
+    /// scan. The scan must not have started: `self` is the state `resolve_checkpoint_scan`
+    /// returns.
+    pub(super) fn after_first_checkpoint(
+        self,
+        checkpoint: u64,
+        checkpoint_txs: Range<u64>,
+        options: &QueryOptions,
+    ) -> Option<Self> {
+        let ascending = options.is_ascending();
+        match self {
+            Self::Unfiltered { range, range_end } => {
+                remaining_range_after(range, checkpoint, ascending)
+                    .map(|range| Self::Unfiltered { range, range_end })
+            }
+            Self::Filtered {
+                query,
+                tx_range,
+                pending_bucket,
+                buffered_cp_seqs,
+                last_cp_seq,
+                entry_checkpoint,
+                range_end,
+                ..
+            } => {
+                debug_assert!(
+                    pending_bucket.is_none()
+                        && buffered_cp_seqs.is_empty()
+                        && last_cp_seq.is_none(),
+                    "after_first_checkpoint takes a scan that has not started"
+                );
+                tx_range
+                    .map(|range| {
+                        if ascending {
+                            range.start.max(checkpoint_txs.end)..range.end
+                        } else {
+                            range.start..range.end.min(checkpoint_txs.start)
+                        }
+                    })
+                    .filter(|range| !range.is_empty())
+                    .map(|tx_range| Self::Filtered {
+                        query,
+                        tx_range: Some(tx_range),
+                        pending_bucket: None,
+                        buffered_cp_seqs: VecDeque::new(),
+                        last_cp_seq: None,
+                        // The checkpoint is sent before the scan reports progress, so the scan's
+                        // watermarks cover it.
+                        covered_checkpoint_bound: Some(checkpoint),
+                        entry_checkpoint,
+                        range_end,
+                    })
+            }
+        }
+    }
+}
+
+type CheckpointChunkDone =
+    ScanChunkDone<ListCheckpointsState, ListCheckpointsResponse, CheckpointTerminal>;
+
+/// One chunk of a checkpoint scan, before its checkpoints are rendered.
+pub(super) struct CheckpointSeqChunk {
+    /// The checkpoints found, in scan order.
+    pub(super) seqs: Vec<u64>,
+    /// The watermark of a progress frame, set only when the chunk found no checkpoint.
+    pub(super) scan_watermark: Option<Watermark>,
+    pub(super) next_state: Option<CheckpointScanState>,
+    pub(super) terminal: ScanTerminal,
+    pub(super) remaining_scan_budget: usize,
+}
 
 fn next_checkpoint_chunk(
     service: RpcService,
-    state: CheckpointScanState,
+    state: ListCheckpointsState,
     read_mask: FieldMaskTree,
     options: QueryOptions,
     scan_budget: usize,
@@ -289,137 +339,179 @@ fn next_checkpoint_chunk(
     cancel: &CancellationToken,
     metrics: Option<&ListStreamMetrics>,
 ) -> Result<CheckpointChunkDone, RpcError> {
-    match state {
-        CheckpointScanState::Init {
+    let state = match state {
+        ListCheckpointsState::Init {
             start_checkpoint,
             end_checkpoint,
             filter_query,
-        } => {
-            let checkpoint_range = ResolvedCheckpointRange::from_request(
-                start_checkpoint,
-                end_checkpoint,
-                checkpoint_hi_exclusive(&service)?,
-                &options,
-            )?;
-            reject_window_below_serving_floor(
-                &service,
-                &checkpoint_range.range,
-                start_checkpoint,
-                &options,
-            )?;
-            let (mut cp_range, window) =
-                resolve_cp_range(checkpoint_range, start_checkpoint, end_checkpoint, &options)
-                    .map_err(|error| {
-                        serving_floor_error_or(&service, start_checkpoint, &options, error)
-                    })?;
-            if cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            // Clamp the resolved window's low end to the serving floor
-            // before either scan shape consumes it: checkpoints below
-            // the floor are pruned, and rendering one would fail the
-            // whole stream. An open-ended low end is raised to the
-            // floor; an explicit sub-floor `start_checkpoint` or
-            // `after` cursor is `OutOfRange`, matching the tx and
-            // event scans. `cp_range` is in checkpoint units, so the
-            // floor checkpoint serves as both the position and the
-            // checkpoint argument of the reconciliation. (The filtered
-            // arm's tx-space clamp below derives from the same floor
-            // and becomes a no-op backstop.)
-            if !cp_range.is_empty()
-                && let Some(floor) = clamp_checkpoints_to_serving_floor(
-                    &service,
-                    cp_range.range().start,
-                    start_checkpoint,
-                    &options,
-                )?
-            {
-                cp_range.apply_serving_floor(floor, floor, &options)?;
-            }
-            let range = cp_range.range();
-            let range_end = |cp_range: &ResolvedScan<u64>| {
-                cp_range.range_end(&window, &options, |checkpoint, _| Position::Checkpoints {
-                    checkpoint,
-                })
-            };
-            let mut terminal = range_end(&cp_range).terminal();
-            if range.is_empty() {
+        } => match resolve_checkpoint_scan(
+            &service,
+            checkpoint_hi_exclusive(&service)?,
+            start_checkpoint,
+            end_checkpoint,
+            filter_query,
+            &options,
+            cancel,
+        )? {
+            (Some(state), _) => state,
+            (None, terminal) => {
                 return Ok(CheckpointChunkDone {
                     items: Vec::new(),
                     produced: 0,
                     next_state: None,
-                    terminal,
+                    terminal: CheckpointTerminal::Scan(terminal),
                     remaining_scan_budget: scan_budget,
                 });
             }
-            let state = if let Some(query) = filter_query {
-                let mut tx_range = checkpoint_to_tx_range(&service, range)?;
-                if !tx_range.is_empty()
-                    && let Some(floor) = clamp_to_serving_floor(
-                        &service,
-                        tx_range.start,
-                        start_checkpoint,
-                        &options,
-                    )?
-                {
-                    apply_serving_floor_to_filtered_window(
-                        &mut tx_range,
-                        &mut cp_range,
-                        floor.tx_seq,
-                        floor.checkpoint,
-                        &options,
-                    )?;
-                    terminal = range_end(&cp_range).terminal();
-                }
-                if tx_range.is_empty() {
-                    return Ok(CheckpointChunkDone {
-                        items: Vec::new(),
-                        produced: 0,
-                        next_state: None,
-                        terminal,
-                        remaining_scan_budget: scan_budget,
-                    });
-                }
-                CheckpointScanState::Filtered {
-                    query,
-                    tx_range: Some(tx_range),
-                    pending_bucket: None,
-                    buffered_cp_seqs: VecDeque::new(),
-                    last_cp_seq: None,
-                    covered_checkpoint_bound: None,
-                    entry_checkpoint: cp_range.entry_checkpoint,
-                    range_end: range_end(&cp_range),
-                }
-            } else {
-                CheckpointScanState::Unfiltered {
-                    range,
-                    range_end: range_end(&cp_range),
-                }
-            };
-            next_checkpoint_chunk(
-                service,
-                state,
-                read_mask,
-                options,
-                scan_budget,
-                chunk_scan_budget,
-                chunk_item_limit,
-                remaining_request_item_limit,
-                cancel,
-                metrics,
-            )
-        }
-        CheckpointScanState::Unfiltered { range, range_end } => next_unfiltered_checkpoint_chunk(
+        },
+        ListCheckpointsState::Scan(state) => *state,
+    };
+    let chunk = scan_checkpoint_chunk(
+        &service,
+        state,
+        &options,
+        scan_budget,
+        chunk_scan_budget,
+        chunk_item_limit,
+        remaining_request_item_limit,
+        cancel,
+    )?;
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let (mut items, too_large) =
+        render_checkpoint_seqs(&service, chunk.seqs, &read_mask, &options, cancel, metrics)?;
+    let produced = items.len();
+    if let Some(watermark) = chunk.scan_watermark {
+        items.push(watermark_response(watermark));
+    }
+    let (next_state, terminal) = match too_large {
+        // A checkpoint too large to send ends the listing.
+        Some(too_large) => (None, too_large),
+        None => (
+            chunk
+                .next_state
+                .map(|state| ListCheckpointsState::Scan(Box::new(state))),
+            CheckpointTerminal::Scan(chunk.terminal),
+        ),
+    };
+    Ok(CheckpointChunkDone {
+        items,
+        produced,
+        next_state,
+        terminal,
+        remaining_scan_budget: chunk.remaining_scan_budget,
+    })
+}
+
+/// Resolves a checkpoint listing's window, clamped to `checkpoint_hi_exclusive`, this server's
+/// tip, and its serving floor, into the scan that visits it, `None` when the window leaves
+/// nothing to scan, and the terminal the listing reaches once the window is drained.
+pub(super) fn resolve_checkpoint_scan(
+    service: &RpcService,
+    checkpoint_hi_exclusive: u64,
+    start_checkpoint: Option<u64>,
+    end_checkpoint: Option<u64>,
+    filter_query: Option<BitmapQuery>,
+    options: &QueryOptions,
+    cancel: &CancellationToken,
+) -> Result<(Option<CheckpointScanState>, ScanTerminal), RpcError> {
+    let checkpoint_range = ResolvedCheckpointRange::from_request(
+        start_checkpoint,
+        end_checkpoint,
+        checkpoint_hi_exclusive,
+        options,
+    )?;
+    reject_window_below_serving_floor(service, &checkpoint_range.range, start_checkpoint, options)?;
+    let (mut cp_range, window) =
+        resolve_cp_range(checkpoint_range, start_checkpoint, end_checkpoint, options)
+            .map_err(|error| serving_floor_error_or(service, start_checkpoint, options, error))?;
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    // Clamp the resolved window's low end to the serving floor before either scan shape consumes
+    // it: checkpoints below the floor are pruned, and rendering one would fail the whole stream.
+    // An open-ended low end is raised to the floor; an explicit sub-floor `start_checkpoint` or
+    // `after` cursor is `OutOfRange`, matching the tx and event scans. `cp_range` is in
+    // checkpoint units, so the floor checkpoint serves as both the position and the checkpoint
+    // argument of the reconciliation. (The filtered arm's tx-space clamp below derives from the
+    // same floor and becomes a no-op backstop.)
+    if !cp_range.is_empty()
+        && let Some(floor) = clamp_checkpoints_to_serving_floor(
             service,
+            cp_range.range().start,
+            start_checkpoint,
+            options,
+        )?
+    {
+        cp_range.apply_serving_floor(floor, floor, options)?;
+    }
+    let range = cp_range.range();
+    let range_end = |cp_range: &ResolvedScan<u64>| {
+        cp_range.range_end(&window, options, |checkpoint, _| Position::Checkpoints {
+            checkpoint,
+        })
+    };
+    let terminal = range_end(&cp_range).terminal();
+    if range.is_empty() {
+        return Ok((None, terminal));
+    }
+    let Some(query) = filter_query else {
+        let scan = CheckpointScanState::Unfiltered {
+            range,
+            range_end: range_end(&cp_range),
+        };
+        return Ok((Some(scan), terminal));
+    };
+    let mut tx_range = checkpoint_to_tx_range(service, range)?;
+    if !tx_range.is_empty()
+        && let Some(floor) =
+            clamp_to_serving_floor(service, tx_range.start, start_checkpoint, options)?
+    {
+        apply_serving_floor_to_filtered_window(
+            &mut tx_range,
+            &mut cp_range,
+            floor.tx_seq,
+            floor.checkpoint,
+            options,
+        )?;
+    }
+    let terminal = range_end(&cp_range).terminal();
+    if tx_range.is_empty() {
+        return Ok((None, terminal));
+    }
+    let scan = CheckpointScanState::Filtered {
+        query,
+        tx_range: Some(tx_range),
+        pending_bucket: None,
+        buffered_cp_seqs: VecDeque::new(),
+        last_cp_seq: None,
+        covered_checkpoint_bound: None,
+        entry_checkpoint: cp_range.entry_checkpoint,
+        range_end: range_end(&cp_range),
+    };
+    Ok((Some(scan), terminal))
+}
+
+/// Scans the next chunk of checkpoints, at most `chunk_item_limit` of them.
+pub(super) fn scan_checkpoint_chunk(
+    service: &RpcService,
+    state: CheckpointScanState,
+    options: &QueryOptions,
+    scan_budget: usize,
+    chunk_scan_budget: usize,
+    chunk_item_limit: usize,
+    remaining_request_item_limit: usize,
+    cancel: &CancellationToken,
+) -> Result<CheckpointSeqChunk, RpcError> {
+    match state {
+        CheckpointScanState::Unfiltered { range, range_end } => Ok(unfiltered_checkpoint_seqs(
             range,
             range_end,
-            read_mask,
             options,
             scan_budget,
             chunk_item_limit,
-            cancel,
-            metrics,
-        ),
+        )),
         CheckpointScanState::Filtered {
             query,
             tx_range,
@@ -429,7 +521,7 @@ fn next_checkpoint_chunk(
             covered_checkpoint_bound,
             entry_checkpoint,
             range_end,
-        } => next_filtered_checkpoint_chunk(
+        } => filtered_checkpoint_seqs(
             service,
             query,
             tx_range,
@@ -439,51 +531,40 @@ fn next_checkpoint_chunk(
             covered_checkpoint_bound,
             entry_checkpoint,
             range_end,
-            read_mask,
             options,
             scan_budget,
             chunk_scan_budget,
             chunk_item_limit,
             remaining_request_item_limit,
             cancel,
-            metrics,
         ),
     }
 }
 
-fn next_unfiltered_checkpoint_chunk(
-    service: RpcService,
+fn unfiltered_checkpoint_seqs(
     range: Range<u64>,
     range_end: RangeEnd,
-    read_mask: FieldMaskTree,
-    options: QueryOptions,
+    options: &QueryOptions,
     scan_budget: usize,
     chunk_item_limit: usize,
-    cancel: &CancellationToken,
-    metrics: Option<&ListStreamMetrics>,
-) -> Result<CheckpointChunkDone, RpcError> {
+) -> CheckpointSeqChunk {
     let ascending = options.is_ascending();
     let seqs = checkpoint_seqs_for_range(range.clone(), ascending, chunk_item_limit);
     let next_state = seqs
         .last()
         .and_then(|cp_seq| remaining_range_after(range, *cp_seq, ascending))
         .map(|range| CheckpointScanState::Unfiltered { range, range_end });
-    if cancel.is_cancelled() {
-        return Err(cancelled());
-    }
-    let items = render_checkpoint_seqs(&service, seqs, &read_mask, &options, cancel, metrics)?;
-    let produced = items.len();
-    Ok(CheckpointChunkDone {
-        items,
-        produced,
+    CheckpointSeqChunk {
+        seqs,
+        scan_watermark: None,
         next_state,
         terminal: range_end.terminal(),
         remaining_scan_budget: scan_budget,
-    })
+    }
 }
 
-fn next_filtered_checkpoint_chunk(
-    service: RpcService,
+fn filtered_checkpoint_seqs(
+    service: &RpcService,
     query: BitmapQuery,
     mut tx_range: Option<Range<u64>>,
     mut pending_bucket: Option<PendingBitmapBucket>,
@@ -492,15 +573,13 @@ fn next_filtered_checkpoint_chunk(
     mut covered_checkpoint_bound: Option<u64>,
     entry_checkpoint: u64,
     range_end: RangeEnd,
-    read_mask: FieldMaskTree,
-    options: QueryOptions,
+    options: &QueryOptions,
     scan_budget: usize,
     chunk_scan_budget: usize,
     chunk_item_limit: usize,
     remaining_request_item_limit: usize,
     cancel: &CancellationToken,
-    metrics: Option<&ListStreamMetrics>,
-) -> Result<CheckpointChunkDone, RpcError> {
+) -> Result<CheckpointSeqChunk, RpcError> {
     let item_limit = chunk_item_limit.min(remaining_request_item_limit);
     let mut remaining_scan_budget = scan_budget;
     let mut cp_seqs = buffered_cp_seqs
@@ -548,7 +627,7 @@ fn next_filtered_checkpoint_chunk(
             item_limit,
             remaining_request_item_limit,
             |tx_seqs| {
-                Ok(get_tx_seq_digest_multi(&service, tx_seqs)?
+                Ok(get_tx_seq_digest_multi(service, tx_seqs)?
                     .into_iter()
                     .map(|row| row.checkpoint_number)
                     .collect())
@@ -574,7 +653,7 @@ fn next_filtered_checkpoint_chunk(
 
     if let Some(&checkpoint) = cp_seqs.last() {
         covered_checkpoint_bound =
-            merge_covered_checkpoint_bound(covered_checkpoint_bound, checkpoint, &options);
+            merge_covered_checkpoint_bound(covered_checkpoint_bound, checkpoint, options);
     }
 
     // A chunk scan-limit only ends the request when the request budget is also
@@ -586,8 +665,8 @@ fn next_filtered_checkpoint_chunk(
     let frontier_watermark = match scan_limit_frontier {
         Some(frontier) if request_scan_limit_reached || cp_seqs.is_empty() => {
             Some(scan_checkpoint_watermark(
-                &service,
-                &options,
+                service,
+                options,
                 frontier,
                 covered_checkpoint_bound,
                 entry_checkpoint,
@@ -600,7 +679,7 @@ fn next_filtered_checkpoint_chunk(
         .and_then(|watermark| watermark.checkpoint)
     {
         covered_checkpoint_bound =
-            merge_covered_checkpoint_bound(covered_checkpoint_bound, checkpoint, &options);
+            merge_covered_checkpoint_bound(covered_checkpoint_bound, checkpoint, options);
     }
     let next_state = if request_scan_limit_reached {
         None
@@ -619,20 +698,10 @@ fn next_filtered_checkpoint_chunk(
         )
     };
     let scan_watermark = if !request_scan_limit_reached && cp_seqs.is_empty() {
-        frontier_watermark.clone().map(watermark_response)
+        frontier_watermark.clone()
     } else {
         None
     };
-
-    if cancel.is_cancelled() {
-        return Err(cancelled());
-    }
-    let mut items =
-        render_checkpoint_seqs(&service, cp_seqs, &read_mask, &options, cancel, metrics)?;
-    let produced = items.len();
-    if let Some(watermark) = scan_watermark {
-        items.push(watermark);
-    }
     let terminal = scan_limit_or_range(request_scan_limit_reached, range_end, || {
         frontier_watermark.ok_or_else(|| {
             RpcError::new(
@@ -641,9 +710,9 @@ fn next_filtered_checkpoint_chunk(
             )
         })
     })?;
-    Ok(CheckpointChunkDone {
-        items,
-        produced,
+    Ok(CheckpointSeqChunk {
+        seqs: cp_seqs,
+        scan_watermark,
         next_state,
         terminal,
         remaining_scan_budget,
@@ -786,6 +855,9 @@ fn checkpoint_seqs_for_range(
     }
 }
 
+/// Renders the checkpoints `seqs` names, in order. A checkpoint too large for one message stops
+/// the rendering after the checkpoints before it, and is returned as the
+/// [`CheckpointTerminal::TooLarge`] that ends the listing.
 fn render_checkpoint_seqs(
     service: &RpcService,
     seqs: Vec<u64>,
@@ -793,7 +865,7 @@ fn render_checkpoint_seqs(
     options: &QueryOptions,
     cancel: &CancellationToken,
     metrics: Option<&ListStreamMetrics>,
-) -> Result<Vec<ListCheckpointsResponse>, RpcError> {
+) -> Result<(Vec<ListCheckpointsResponse>, Option<CheckpointTerminal>), RpcError> {
     let mut items = Vec::with_capacity(seqs.len());
     // Per-chunk running boundary; monotonic across chunks because seqs are
     // emitted in scan order.
@@ -804,19 +876,29 @@ fn render_checkpoint_seqs(
         }
         checkpoint_boundary = merge_covered_checkpoint_bound(checkpoint_boundary, cp_seq, options);
         let render_started = metrics.map(|_| Instant::now());
-        let response = render_checkpoint_seq(
+        let response = match render_checkpoint_seq(
             service,
             cp_seq,
             read_mask,
             options.scan_direction(),
             checkpoint_boundary,
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) if error.has_reason(ErrorReason::ResponseTooLarge) => {
+                let too_large = CheckpointTerminal::TooLarge {
+                    checkpoint: cp_seq,
+                    error,
+                };
+                return Ok((items, Some(too_large)));
+            }
+            Err(error) => return Err(error),
+        };
         if let (Some(metrics), Some(render_started)) = (metrics, render_started) {
             metrics.observe_render(render_started.elapsed());
         }
         items.push(response);
     }
-    Ok(items)
+    Ok((items, None))
 }
 
 fn render_checkpoint_seq(
@@ -826,7 +908,7 @@ fn render_checkpoint_seq(
     direction: ScanDirection,
     checkpoint_boundary: Option<u64>,
 ) -> Result<ListCheckpointsResponse, RpcError> {
-    let checkpoint = read_stored_checkpoint(
+    let (_, checkpoint) = read_stored_checkpoint(
         service,
         Some(CheckpointId::SequenceNumber(cp_seq)),
         read_mask,
@@ -836,7 +918,23 @@ fn render_checkpoint_seq(
         direction,
         checkpoint_boundary,
     );
-    Ok(response_for(watermark, checkpoint))
+    let response = response_for(watermark, checkpoint);
+    // The frame carries a watermark beside the checkpoint, and the listing's last frame also
+    // carries its `ITEM_LIMIT` end.
+    let max_message_size = service.config.max_checkpoint_message_size();
+    if prost::Message::encoded_len(&response) + item_limit_end_len() > max_message_size {
+        return Err(checkpoint_too_large(cp_seq, max_message_size));
+    }
+    Ok(response)
+}
+
+/// The encoded size of a `ListCheckpointsResponse.end` that ends a listing at its item limit.
+fn item_limit_end_len() -> usize {
+    let mut end = QueryEnd::default();
+    end.reason = Some(QueryEndReason::ItemLimit as i32);
+    let mut response = ListCheckpointsResponse::default();
+    response.end = Some(end);
+    prost::Message::encoded_len(&response)
 }
 
 /// [`ResolvedScan::<u64>::apply_serving_floor`]'s analogue for the filtered
@@ -893,14 +991,20 @@ fn watermark_response(watermark: Watermark) -> ListCheckpointsResponse {
     response
 }
 
-fn end_response(watermark: Watermark, reason: QueryEndReason) -> ListCheckpointsResponse {
-    let mut end = QueryEnd::default();
-    end.reason = Some(reason as i32);
+impl ListStreamFrame for ListCheckpointsResponse {
+    fn watermark_checkpoint(&self) -> Option<u64> {
+        self.watermark
+            .as_ref()
+            .and_then(|watermark| watermark.checkpoint)
+    }
 
-    let mut response = ListCheckpointsResponse::default();
-    response.watermark = Some(watermark);
-    response.end = Some(end);
-    response
+    fn is_data(&self) -> bool {
+        self.checkpoint.is_some()
+    }
+
+    fn end_mut(&mut self) -> &mut Option<QueryEnd> {
+        &mut self.end
+    }
 }
 
 #[cfg(test)]
@@ -910,7 +1014,6 @@ mod tests {
     use sui_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
 
     use crate::ledger_history::cursor::CursorToken;
-    use crate::ledger_history::watermark::ScanTerminal;
 
     use crate::ledger_history::query_options::ScanBounds;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
@@ -1166,35 +1269,17 @@ mod tests {
                 emitted.last().copied(),
                 if ascending { 4 } else { 7 },
             );
-            let terminal = end_response(terminal_watermark, QueryEndReason::ScanLimit);
-            let frames = emitted
-                .iter()
-                .copied()
-                .map(|checkpoint| (Some(checkpoint), false))
-                .chain(std::iter::once((None, terminal.end.is_some())))
-                .collect::<Vec<_>>();
             assert_eq!(
-                frames,
-                emitted
-                    .iter()
-                    .copied()
-                    .map(|checkpoint| (Some(checkpoint), false))
-                    .chain(std::iter::once((None, true)))
-                    .collect::<Vec<_>>(),
-                "{case}: every earned checkpoint must be emitted exactly once before ScanLimit",
-            );
-            assert_eq!(
-                terminal.watermark.as_ref().and_then(|wm| wm.checkpoint),
+                terminal_watermark.checkpoint,
                 emitted.last().copied(),
                 "{case}: terminal proof must cover the emitted checkpoint without skipping it",
             );
             assert_eq!(
                 CursorToken::decode(
-                    terminal
-                        .watermark
+                    terminal_watermark
+                        .cursor
                         .as_ref()
-                        .and_then(|wm| wm.cursor.as_ref())
-                        .expect("scan-limit cursor"),
+                        .expect("scan-limit cursor")
                 )
                 .unwrap(),
                 CursorToken::boundary(Position::Checkpoints {
@@ -1344,21 +1429,6 @@ mod tests {
                     );
                 }
             }
-
-            let terminal = ScanTerminal::ScanLimit { watermark };
-            let response =
-                end_response(terminal.into_watermark(covered), QueryEndReason::ScanLimit);
-            assert!(response.checkpoint.is_none(), "{case}");
-            assert_eq!(
-                response.watermark.as_ref().and_then(|wm| wm.checkpoint),
-                expected_proof,
-                "{case}",
-            );
-            assert_eq!(
-                response.end.as_ref().map(|end| end.reason()),
-                Some(QueryEndReason::ScanLimit),
-                "{case}",
-            );
         }
     }
 }

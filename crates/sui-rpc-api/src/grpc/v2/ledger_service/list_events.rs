@@ -7,7 +7,6 @@ use std::ops::Bound;
 use std::time::Instant;
 
 use crate::ledger_history::query_options::IntraTxCoordinate;
-use futures::StreamExt;
 use futures::stream::BoxStream;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_inverted_index::BitmapQuery;
@@ -16,12 +15,10 @@ use sui_rpc::proto::sui::rpc::v2::Event as ProtoEvent;
 use sui_rpc::proto::sui::rpc::v2::ListEventsRequest;
 use sui_rpc::proto::sui::rpc::v2::ListEventsResponse;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
-use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_types::storage::LedgerTxSeqDigest;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
 use crate::RpcError;
 use crate::RpcService;
@@ -63,6 +60,10 @@ use crate::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
 
+use super::query_end::ListStreamFrame;
+use super::query_end::drive_ledger_list_stream;
+use super::query_end::finish_scan_terminal;
+
 pub(crate) type ListEventsStream = BoxStream<'static, Result<ListEventsResponse, RpcError>>;
 
 const METHOD: &str = "list_events";
@@ -91,7 +92,7 @@ pub(crate) async fn list_events(
         request.read_mask,
         read_mask_defaults::EVENT,
     )?;
-    let mut request_metrics = ListRequestMetrics::new(
+    let request_metrics = ListRequestMetrics::new(
         service
             .list_metrics
             .as_ref()
@@ -109,7 +110,6 @@ pub(crate) async fn list_events(
         endpoint.max_limit_items,
     )?;
     let limit_items = options.limit_items;
-    let ordering = options.ordering;
     let filter_query = filter
         .as_ref()
         .map(|filter| event_filter_to_query(filter, max_bitmap_filter_literals))
@@ -123,99 +123,42 @@ pub(crate) async fn list_events(
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
-    Ok(async_stream::try_stream! {
-        let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
-        let mut scan = ChunkedScan::new(
-            initial_state,
-            limit_items,
-            endpoint.chunk_max,
-            bitmap_bucket_scan_budget,
-            move |state, args: ChunkArgs| {
-                spawn_event_chunk(
-                    service.clone(),
-                    chunk_metrics.clone(),
-                    state,
-                    read_mask.clone(),
-                    options.clone(),
-                    args.scan_budget,
-                    chunk_bucket_scan_budget,
-                    unfiltered_row_scan_budget,
-                    args.chunk_item_limit,
-                    args.remaining_request_item_limit,
-                    args.cancel,
-                )
-            },
-        );
-
-        let mut covered_checkpoint_bound = None;
-        while let Some(mut response) = scan.next_item().await? {
-            if let Some(checkpoint) = response
-                .watermark
-                .as_ref()
-                .and_then(|watermark| watermark.checkpoint)
-            {
-                covered_checkpoint_bound = Some(checkpoint);
-            }
-            let is_data = response.event.is_some();
-            let reached_item_limit =
-                is_data && scan.produced() == limit_items && scan.exhausted();
-            if reached_item_limit {
-                let mut end = QueryEnd::default();
-                end.reason = Some(QueryEndReason::ItemLimit as i32);
-                response.end = Some(end);
-                request_metrics.finish_success(
-                    QueryEndReason::ItemLimit,
-                    filtered.then(|| scan.bitmap_buckets_evaluated()),
-                );
-            }
-            request_metrics.observe_frame(&response, is_data);
-            let yield_started = request_metrics.yield_clock();
-            yield response;
-            request_metrics.observe_yield_wait(yield_started);
-        }
-
-        let produced = scan.produced();
-        let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
-        let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-        let terminal_reason = match super::query_end::effective_terminal_reason(
-            produced,
-            limit_items,
-            chunk_terminal.reason(),
-        ) {
-            Ok(terminal_reason) => terminal_reason,
-            Err(error) => {
-                // Below its item limit, the scan reached this server's serving floor: hand back
-                // the watermark at the floor, then fail, since everything below it is pruned.
-                let response =
-                    watermark_response(chunk_terminal.into_watermark(covered_checkpoint_bound));
-                request_metrics.observe_frame(&response, false);
-                let yield_started = request_metrics.yield_clock();
-                yield response;
-                request_metrics.observe_yield_wait(yield_started);
-                Err::<(), _>(error)?;
-                return;
-            }
-        };
-        if terminal_reason != QueryEndReason::ItemLimit {
-            let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
-            let response = end_response(terminal_watermark, terminal_reason);
-            request_metrics.observe_frame(&response, false);
-            request_metrics.finish_success(terminal_reason, bitmap_buckets_evaluated);
-            let yield_started = request_metrics.yield_clock();
-            yield response;
-            request_metrics.observe_yield_wait(yield_started);
-        }
-        info!(
-            filtered,
-            limit_items,
-            ?ordering,
-            emitted = produced,
-            ?terminal_reason,
-            elapsed_ms = started.elapsed().as_millis(),
-            "list_events: done"
-        );
-    }
-    .boxed())
+    let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
+    Ok(drive_ledger_list_stream(
+        METHOD,
+        started,
+        filtered,
+        options.ordering,
+        request_metrics,
+        move || {
+            ChunkedScan::new(
+                initial_state,
+                limit_items,
+                endpoint.chunk_max,
+                bitmap_bucket_scan_budget,
+                move |state, args: ChunkArgs| {
+                    spawn_event_chunk(
+                        service.clone(),
+                        chunk_metrics.clone(),
+                        state,
+                        read_mask.clone(),
+                        options.clone(),
+                        args.scan_budget,
+                        chunk_bucket_scan_budget,
+                        unfiltered_row_scan_budget,
+                        args.chunk_item_limit,
+                        args.remaining_request_item_limit,
+                        args.cancel,
+                    )
+                },
+            )
+        },
+        |terminal, covered_checkpoint_bound| {
+            finish_scan_terminal(terminal, covered_checkpoint_bound, |watermark| {
+                Ok(watermark_response(watermark))
+            })
+        },
+    ))
 }
 
 fn spawn_event_chunk(
@@ -759,14 +702,20 @@ fn watermark_response(watermark: Watermark) -> ListEventsResponse {
     response
 }
 
-fn end_response(watermark: Watermark, reason: QueryEndReason) -> ListEventsResponse {
-    let mut end = QueryEnd::default();
-    end.reason = Some(reason as i32);
+impl ListStreamFrame for ListEventsResponse {
+    fn watermark_checkpoint(&self) -> Option<u64> {
+        self.watermark
+            .as_ref()
+            .and_then(|watermark| watermark.checkpoint)
+    }
 
-    let mut response = ListEventsResponse::default();
-    response.watermark = Some(watermark);
-    response.end = Some(end);
-    response
+    fn is_data(&self) -> bool {
+        self.event.is_some()
+    }
+
+    fn end_mut(&mut self) -> &mut Option<QueryEnd> {
+        &mut self.end
+    }
 }
 
 #[cfg(test)]
@@ -837,20 +786,6 @@ mod tests {
             assert_eq!(
                 watermark.cursor_position,
                 Some(cursor_position.to_ledger_position(&expected_position))
-            );
-            let terminal = ScanTerminal::ScanLimit { watermark };
-            let response = end_response(
-                terminal.into_watermark(Some(123)),
-                QueryEndReason::ScanLimit,
-            );
-            assert!(response.event.is_none());
-            assert_eq!(
-                response.watermark.as_ref().and_then(|wm| wm.checkpoint),
-                expected_proof
-            );
-            assert_eq!(
-                response.end.as_ref().map(|end| end.reason()),
-                Some(QueryEndReason::ScanLimit)
             );
         }
     }

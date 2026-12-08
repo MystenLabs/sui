@@ -54,9 +54,11 @@ pub struct RpcConfig {
     /// across all per-item renders, so the response cannot multiply one request
     /// into hundreds of MiB of materialized `prost_types::Value`. The budget
     /// covers one checkpoint in `GetCheckpoint`, `ListCheckpoints`, and
-    /// `SubscribeCheckpoints`, and one transaction frame in
-    /// `SubscribeTransactions`. Values rendered after the budget runs out have
-    /// no `json`.
+    /// `SubscribeCheckpoints`, one checkpoint across the parts one request
+    /// sends in the `sui.rpc.v2beta` checkpoint parts RPCs (a request that
+    /// resumes partway through a checkpoint starts with a full budget), and one
+    /// transaction frame in `SubscribeTransactions`. Values rendered after the
+    /// budget runs out have no `json`.
     ///
     /// `GetTransaction`, `ListTransactions`, `ListEvents`, and `SubscribeEvents`
     /// instead render each value with its own `max_json_move_value_size` budget
@@ -66,6 +68,36 @@ pub struct RpcConfig {
     /// Defaults to `16 MiB` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_json_move_value_response_size: Option<usize>,
+
+    /// Largest single response message, in bytes, that `GetCheckpoint`,
+    /// `ListCheckpoints`, and `SubscribeCheckpoints` send. A checkpoint whose
+    /// rendered message exceeds it is refused with `RESOURCE_EXHAUSTED` and
+    /// reason `RESPONSE_TOO_LARGE`; clients read such a checkpoint in parts
+    /// with the `sui.rpc.v2beta` checkpoint parts RPCs.
+    ///
+    /// Defaults to `128 MiB` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_checkpoint_message_size: Option<usize>,
+
+    /// Target size, in bytes, of one `CheckpointPart` sent by the
+    /// `sui.rpc.v2beta` checkpoint parts RPCs. Parts fill up to about this
+    /// size; a part that carries one large transaction or object can exceed
+    /// it.
+    ///
+    /// Defaults to `4 MiB` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_part_target_size: Option<usize>,
+
+    /// Bytes that one `GetCheckpointParts` or `ListCheckpointParts` request
+    /// of the `sui.rpc.v2beta` checkpoint parts RPCs reads from the store
+    /// (checkpoint contents, transactions, effects, events and objects, by
+    /// their BCS size) before it ends. A request ends successfully after the
+    /// part that reaches the budget, and the client continues with that
+    /// part's resume token. Every request sends at least one part.
+    ///
+    /// Defaults to `128 MiB` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_parts_read_budget: Option<usize>,
 
     /// Configuration for RPC index initialization and bulk loading
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,8 +185,9 @@ pub struct RpcConfig {
     /// A request names the least settled data it accepts in the
     /// `x-sui-finality-level` header. Served today:
     ///
-    /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` for
-    ///   checkpoints above the object pruning watermark.
+    /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` and
+    ///   `GetCheckpointParts` for checkpoints above the object pruning
+    ///   watermark.
     /// - `executed`: also the subscription APIs, which stream each checkpoint
     ///   once this validator has executed it, usually before certification,
     ///   and reads of live state (`GetObject`, `BatchGetObjects`, `GetEpoch`,
@@ -204,6 +237,20 @@ impl RpcConfig {
             .unwrap_or(16 * 1024 * 1024)
     }
 
+    pub fn max_checkpoint_message_size(&self) -> usize {
+        self.max_checkpoint_message_size
+            .unwrap_or(128 * 1024 * 1024)
+    }
+
+    pub fn checkpoint_part_target_size(&self) -> usize {
+        self.checkpoint_part_target_size.unwrap_or(4 * 1024 * 1024)
+    }
+
+    pub fn checkpoint_parts_read_budget(&self) -> usize {
+        self.checkpoint_parts_read_budget
+            .unwrap_or(128 * 1024 * 1024)
+    }
+
     pub fn index_initialization_config(&self) -> Option<&RpcIndexInitConfig> {
         self.index_initialization.as_ref()
     }
@@ -213,6 +260,7 @@ impl RpcConfig {
             list_transactions: None,
             list_events: None,
             list_checkpoints: None,
+            list_checkpoint_parts: None,
             list_object_versions: None,
             bitmap_bucket_scan_budget: None,
             chunk_bucket_scan_budget: None,
@@ -260,6 +308,18 @@ impl RpcConfig {
                 "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
             );
         }
+        anyhow::ensure!(
+            self.max_checkpoint_message_size() > 0,
+            "rpc.max-checkpoint-message-size must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.checkpoint_part_target_size() > 0,
+            "rpc.checkpoint-part-target-size must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.checkpoint_parts_read_budget() > 0,
+            "rpc.checkpoint-parts-read-budget must be greater than zero",
+        );
         self.ledger_history().validate()
     }
 
@@ -488,6 +548,9 @@ mod validator_rpc_tests {
 }
 
 const DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS: u64 = 5_000;
+// A listing of checkpoint parts can carry checkpoints of hundreds of MiB, so
+// it gets more time than the other listings.
+const DEFAULT_LIST_CHECKPOINT_PARTS_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_BITMAP_BUCKET_SCAN_BUDGET: usize = 1_024;
 const DEFAULT_CHUNK_BUCKET_SCAN_BUDGET: usize = 256;
 const DEFAULT_MAX_BITMAP_FILTER_LITERALS: usize = 10;
@@ -499,27 +562,38 @@ const _: () = assert!(DEFAULT_CHUNK_BUCKET_SCAN_BUDGET <= DEFAULT_BITMAP_BUCKET_
 /// Built-in per-endpoint defaults. These differ per endpoint (e.g. checkpoints
 /// page smaller than transactions, and scan a narrower chunk).
 struct LedgerHistoryMethodDefaults {
+    timeout_ms: u64,
     default_limit_items: u32,
     max_limit_items: u32,
     chunk_max: usize,
 }
 
 const LIST_TRANSACTIONS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    timeout_ms: DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS,
     default_limit_items: 50,
     max_limit_items: 500,
     chunk_max: 32,
 };
 const LIST_EVENTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    timeout_ms: DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS,
     default_limit_items: 50,
     max_limit_items: 1_000,
     chunk_max: 32,
 };
 const LIST_CHECKPOINTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    timeout_ms: DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS,
+    default_limit_items: 10,
+    max_limit_items: 50,
+    chunk_max: 16,
+};
+const LIST_CHECKPOINT_PARTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    timeout_ms: DEFAULT_LIST_CHECKPOINT_PARTS_TIMEOUT_MS,
     default_limit_items: 10,
     max_limit_items: 50,
     chunk_max: 16,
 };
 const LIST_OBJECT_VERSIONS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    timeout_ms: DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS,
     default_limit_items: 50,
     max_limit_items: 1_000,
     chunk_max: 32,
@@ -530,7 +604,8 @@ const LIST_OBJECT_VERSIONS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistory
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct LedgerHistoryMethodConfig {
-    /// Per-request wall-clock timeout, in milliseconds. Defaults to `5000`.
+    /// Per-request wall-clock timeout, in milliseconds. Defaults to `5000`,
+    /// and to `60000` for `list_checkpoint_parts`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 
@@ -542,7 +617,9 @@ pub struct LedgerHistoryMethodConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_limit_items: Option<u32>,
 
-    /// Maximum items materialized per internal scan chunk.
+    /// Maximum items materialized per internal scan chunk. For
+    /// `list_checkpoint_parts`, the most checkpoints one chunk starts; a chunk
+    /// also stops once its parts reach the checkpoint part target size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_max: Option<usize>,
 }
@@ -564,7 +641,7 @@ impl LedgerHistoryMethodConfig {
         ResolvedLedgerHistoryMethodConfig {
             timeout: Duration::from_millis(
                 this.and_then(|c| c.timeout_ms)
-                    .unwrap_or(DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS),
+                    .unwrap_or(defaults.timeout_ms),
             ),
             default_limit_items: this
                 .and_then(|c| c.default_limit_items)
@@ -594,6 +671,11 @@ pub struct LedgerHistoryConfig {
     /// Per-endpoint tunables for `list_checkpoints`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_checkpoints: Option<LedgerHistoryMethodConfig>,
+
+    /// Per-endpoint tunables for `list_checkpoint_parts`. Its timeout also
+    /// bounds `get_checkpoint_parts`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_checkpoint_parts: Option<LedgerHistoryMethodConfig>,
 
     /// Per-endpoint tunables for `list_object_versions`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -646,6 +728,13 @@ impl LedgerHistoryConfig {
         )
     }
 
+    pub fn list_checkpoint_parts(&self) -> ResolvedLedgerHistoryMethodConfig {
+        LedgerHistoryMethodConfig::resolve(
+            self.list_checkpoint_parts.as_ref(),
+            LIST_CHECKPOINT_PARTS_DEFAULTS,
+        )
+    }
+
     pub fn list_object_versions(&self) -> ResolvedLedgerHistoryMethodConfig {
         LedgerHistoryMethodConfig::resolve(
             self.list_object_versions.as_ref(),
@@ -695,6 +784,14 @@ impl LedgerHistoryConfig {
         anyhow::ensure!(
             self.list_object_versions().chunk_max > 0,
             "ledger_history.list_object_versions.chunk_max must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.list_checkpoint_parts().max_limit_items > 0,
+            "ledger_history.list_checkpoint_parts.max_limit_items must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.list_checkpoint_parts().chunk_max > 0,
+            "ledger_history.list_checkpoint_parts.chunk_max must be greater than zero",
         );
         Ok(())
     }

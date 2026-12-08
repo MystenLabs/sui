@@ -385,6 +385,19 @@ impl RpcService {
         mask: &FieldMaskTree,
         context: &RenderContext,
     ) -> Event {
+        let mut json_budget = self.config.max_json_move_value_size();
+        self.render_event_with_budget(event, mask, context, &mut json_budget)
+    }
+
+    /// [`Self::render_event_to_proto`], drawing the event's JSON from `json_budget`, which the
+    /// caller shares across every value in one response.
+    pub(crate) fn render_event_with_budget(
+        &self,
+        event: &sui_types::event::Event,
+        mask: &FieldMaskTree,
+        context: &RenderContext,
+        json_budget: &mut usize,
+    ) -> Event {
         let mut message = Event::default();
 
         if mask.contains(Event::PACKAGE_ID_FIELD) {
@@ -411,7 +424,7 @@ impl RpcService {
 
         if mask.contains(Event::JSON_FIELD) {
             message.json = self
-                .render_json(&event.type_, &event.contents, context)
+                .render_json_with_budget(&event.type_, &event.contents, context, json_budget)
                 .map(Box::new);
         }
 

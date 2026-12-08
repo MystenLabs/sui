@@ -129,3 +129,45 @@ message StatePosition {
     // for `BALANCES`.
     optional bytes object_id = 7;
 }
+
+// Direction of the stream that minted a `CheckpointStreamResumeToken`.
+enum CheckpointStreamOrdering {
+    CHECKPOINT_STREAM_ORDERING_UNSPECIFIED = 0;
+    CHECKPOINT_STREAM_ORDERING_ASCENDING = 1;
+    CHECKPOINT_STREAM_ORDERING_DESCENDING = 2;
+}
+
+// Opaque `resume_token` of the `sui.rpc.v2beta` checkpoint parts streams: the
+// point where a frame left off, either the start of the next checkpoint or
+// the next part of a checkpoint the stream was partway through.
+message CheckpointStreamResumeToken {
+    // Tags 1-4 are reserved in `CursorToken`; this message starts at 1 so a
+    // `CursorToken` never decodes as a token with an ordering. No field at
+    // tags 6-10 may be a message, so a token never decodes as a `CursorToken`.
+    CheckpointStreamOrdering ordering = 1;
+    // The checkpoint to resume in, or, for a token at the start of a
+    // checkpoint, the next checkpoint to read in `ordering`.
+    uint64 checkpoint = 2;
+    // The `part_index` of the next part of `checkpoint`; 0 at the start of
+    // `checkpoint`.
+    uint32 next_part_index = 3;
+    // Set only on a descending token after checkpoint 0, where nothing is
+    // left to read; `checkpoint` is then 0.
+    bool exhausted = 4;
+
+    // Checkpoint-local index of the transaction the next part of `checkpoint`
+    // starts with, or whose events or objects it continues. 0 at the start of
+    // `checkpoint`.
+    uint64 transaction_index = 5;
+
+    // Unset when the next part starts with transaction `transaction_index`.
+    oneof continuation {
+        // The next part continues that transaction's events, from this index;
+        // its transaction frame was already sent.
+        uint32 next_event_index = 6;
+        // The next part continues that transaction's objects, from this index
+        // in (`object_id`, `version`) order; its transaction frame and events
+        // were already sent.
+        uint32 next_object_index = 7;
+    }
+}

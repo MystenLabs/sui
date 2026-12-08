@@ -34,23 +34,27 @@ mod bitmap_scan;
 pub(crate) mod chunked_scan;
 mod event_scan;
 pub(crate) mod get_checkpoint;
+mod get_checkpoint_parts;
 mod get_epoch;
 mod get_object;
 mod get_protocol_config;
 mod get_service_info;
 pub(crate) mod get_transaction;
 mod ledger_read;
+mod list_checkpoint_parts;
 mod list_checkpoints;
 mod list_events;
 mod list_object_versions;
 mod list_transactions;
-mod object_set;
+pub(crate) mod object_set;
 mod query_end;
 mod stream;
 pub use get_epoch::{protocol_config_from_parts, protocol_config_to_proto, set_epoch_end_fields};
 pub use get_object::ObjectSelector;
 pub use get_object::validate_get_object_requests;
 
+pub(crate) use get_checkpoint_parts::get_checkpoint_parts;
+pub(crate) use list_checkpoint_parts::list_checkpoint_parts;
 pub(crate) use stream::serve_list_stream;
 
 #[tonic::async_trait]

@@ -74,4 +74,6 @@ walkdir.workspace = true
 sui-consistent-store.workspace = true
 sui-rpc-store.workspace = true
 tempfile.workspace = true
+# Runs the rpc-store pipelines that index the stub store's checkpoints.
+sui-indexer-alt-framework = { workspace = true, default-features = false }
 

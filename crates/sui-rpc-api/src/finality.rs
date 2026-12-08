@@ -12,8 +12,8 @@
 //! executing, and the validator keeps no rpc indexes and no replaced object
 //! versions. [`ValidatorRequestLayer`] therefore serves:
 //!
-//! - at either level: `GetServiceInfo` and `GetCheckpoint`, which read only
-//!   certified checkpoints;
+//! - at either level: `GetServiceInfo`, `GetCheckpoint` and `GetCheckpointParts`, which read
+//!   only certified checkpoints;
 //! - at `executed` only: the subscription streams, which carry each checkpoint
 //!   once the validator has executed it, usually before it is certified, and
 //!   reads of live state, Display and `VerifySignature` included.
@@ -99,11 +99,19 @@ const VALIDATOR_METHODS: &[(&str, FinalityLevel)] = &[
         FinalityLevel::Certified,
     ),
     (
+        "/sui.rpc.v2beta.LedgerService/GetCheckpointParts",
+        FinalityLevel::Certified,
+    ),
+    (
         "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
         FinalityLevel::Executed,
     ),
     (
         "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints",
+        FinalityLevel::Executed,
+    ),
+    (
+        "/sui.rpc.v2beta.SubscriptionService/SubscribeCheckpointParts",
         FinalityLevel::Executed,
     ),
     (
@@ -297,27 +305,26 @@ mod tests {
         }
     }
 
-    fn sui_rpc_v2_methods() -> HashSet<String> {
-        crate::grpc_method_paths_from_file_descriptor_sets(&[
-            sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
-        ])
-        .unwrap()
+    /// The methods of the descriptor sets the server registers.
+    fn sui_rpc_methods() -> HashSet<String> {
+        crate::grpc_method_paths_from_file_descriptor_sets(&crate::BUILT_IN_FILE_DESCRIPTOR_SETS)
+            .unwrap()
     }
 
     #[test]
     fn validator_methods_exist() {
-        let methods = sui_rpc_v2_methods();
+        let methods = sui_rpc_methods();
         for (method, _) in VALIDATOR_METHODS {
             assert!(
                 methods.contains(*method),
-                "{method} is not a sui.rpc.v2 method"
+                "{method} is not a sui.rpc method"
             );
         }
     }
 
     #[test]
     fn validator_serves_each_method_up_to_its_level() {
-        let known_methods = sui_rpc_v2_methods();
+        let known_methods = sui_rpc_methods();
         let admit = |path, level| admit_on_validator(path, &headers(level), &known_methods);
         let assert_refused = |path, level, cause| {
             crate::reader::assert_not_served_here(admit(path, level).unwrap_err(), cause)
@@ -325,18 +332,20 @@ mod tests {
 
         // Certified data at either level, so its responses keep the checkpoint
         // height.
-        let get_checkpoint = "/sui.rpc.v2.LedgerService/GetCheckpoint";
-        for level in [None, Some("certified"), Some("executed")] {
-            assert_eq!(
-                admit(get_checkpoint, level).unwrap(),
-                Some(FinalityLevel::Certified)
-            );
+        for path in [
+            "/sui.rpc.v2.LedgerService/GetCheckpoint",
+            "/sui.rpc.v2beta.LedgerService/GetCheckpointParts",
+        ] {
+            for level in [None, Some("certified"), Some("executed")] {
+                assert_eq!(admit(path, level).unwrap(), Some(FinalityLevel::Certified));
+            }
         }
 
         // Streams of checkpoints built before certification, and reads of live
         // state.
         for path in [
             "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints",
+            "/sui.rpc.v2beta.SubscriptionService/SubscribeCheckpointParts",
             "/sui.rpc.v2.LedgerService/GetObject",
             "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
         ] {
@@ -355,6 +364,7 @@ mod tests {
             "/sui.rpc.v2.LedgerService/GetTransaction",
             "/sui.rpc.v2.LedgerService/ListTransactions",
             "/sui.rpc.v2.StateService/ListOwnedObjects",
+            "/sui.rpc.v2beta.LedgerService/ListCheckpointParts",
         ] {
             for level in [None, Some("executed")] {
                 assert_refused(path, level, NotServedHereCause::NoRpcIndexes);

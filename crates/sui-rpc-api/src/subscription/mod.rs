@@ -8,10 +8,12 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use sui_inverted_index::BitmapQuery;
+use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::full_checkpoint_content::Checkpoint;
 use sui_types::full_checkpoint_content::ExecutedTransaction;
 use sui_types::full_checkpoint_content::LocallyBuiltCheckpoint;
 use sui_types::full_checkpoint_content::ObjectSet;
+use sui_types::messages_checkpoint::CheckpointContents;
 use sui_types::messages_checkpoint::CheckpointSummary;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -253,6 +255,22 @@ impl SubscriptionCheckpoint {
         match self {
             Self::Certified(checkpoint) => &checkpoint.object_set,
             Self::LocallyBuilt(checkpoint) => &checkpoint.object_set,
+        }
+    }
+
+    pub fn contents(&self) -> &CheckpointContents {
+        match self {
+            Self::Certified(checkpoint) => &checkpoint.contents,
+            Self::LocallyBuilt(checkpoint) => &checkpoint.contents,
+        }
+    }
+
+    /// The quorum signature that certified the checkpoint, `None` for a checkpoint this
+    /// validator built before the network certified it.
+    pub fn signature(&self) -> Option<&AuthorityStrongQuorumSignInfo> {
+        match self {
+            Self::Certified(checkpoint) => Some(checkpoint.summary.auth_sig()),
+            Self::LocallyBuilt(_) => None,
         }
     }
 }
