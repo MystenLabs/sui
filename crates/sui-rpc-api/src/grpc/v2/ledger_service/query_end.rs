@@ -121,7 +121,7 @@ where
         let terminal = scan.into_terminal().expect("query emits terminal state");
         // A page that fills its item limit, or that a frame ended early, already ended with its
         // last frame.
-        let terminal_reason = if page_ended || produced == limit_items {
+        let terminal_reason = if page_ended {
             QueryEndReason::ItemLimit
         } else {
             match finish_terminal(terminal, covered_checkpoint_bound)? {
