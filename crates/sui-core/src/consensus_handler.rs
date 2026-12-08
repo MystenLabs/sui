@@ -3360,7 +3360,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         for VerifiedSequencedConsensusTransaction(transaction) in transactions.into_iter() {
             match transaction.transaction {
                 SequencedConsensusTransactionKind::External(consensus_transaction) => {
-                    match consensus_transaction.kind {
+                    // Deduplication has dropped every other copy, so this does not clone.
+                    match Arc::unwrap_or_clone(consensus_transaction).kind {
                         // === User transactions ===
                         ConsensusTransactionKind::UserTransactionV2(tx) => {
                             // Extract the aliases claim (required) from the claims
@@ -3722,7 +3723,8 @@ pub struct SequencedConsensusTransaction {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum SequencedConsensusTransactionKind {
-    External(ConsensusTransaction),
+    // Copies of one transaction in a commit share a value until deduplication drops all but one.
+    External(Arc<ConsensusTransaction>),
     System(VerifiedExecutableTransaction),
 }
 
@@ -3747,7 +3749,7 @@ impl<'de> Deserialize<'de> for SequencedConsensusTransactionKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 enum SerializableSequencedConsensusTransactionKind {
-    External(ConsensusTransaction),
+    External(Arc<ConsensusTransaction>),
     System(TrustedExecutableTransaction),
 }
 
@@ -3807,13 +3809,6 @@ impl SequencedConsensusTransactionKind {
         }
     }
 
-    pub fn get_tracking_id(&self) -> u64 {
-        match self {
-            SequencedConsensusTransactionKind::External(ext) => ext.get_tracking_id(),
-            SequencedConsensusTransactionKind::System(_txn) => 0,
-        }
-    }
-
     pub fn is_executable_transaction(&self) -> bool {
         match self {
             SequencedConsensusTransactionKind::External(ext) => ext.is_user_transaction(),
@@ -3839,6 +3834,13 @@ impl SequencedConsensusTransactionKind {
             SequencedConsensusTransactionKind::System(_) => false,
         }
     }
+
+    pub fn external_kind(&self) -> Option<&ConsensusTransactionKind> {
+        match self {
+            SequencedConsensusTransactionKind::External(ext) => Some(&ext.kind),
+            SequencedConsensusTransactionKind::System(_) => None,
+        }
+    }
 }
 
 impl SequencedConsensusTransaction {
@@ -3859,14 +3861,20 @@ impl SequencedConsensusTransaction {
     }
 
     pub fn try_take_execution_time_observation(&mut self) -> Option<ExecutionTimeObservation> {
-        if let SequencedConsensusTransactionKind::External(ConsensusTransaction {
-            kind: ConsensusTransactionKind::ExecutionTimeObservation(observation),
-            ..
-        }) = &mut self.transaction
-        {
-            Some(std::mem::take(observation))
-        } else {
-            None
+        let SequencedConsensusTransactionKind::External(ext) = &mut self.transaction else {
+            return None;
+        };
+        if !matches!(
+            ext.kind,
+            ConsensusTransactionKind::ExecutionTimeObservation(_)
+        ) {
+            return None;
+        }
+        match &mut Arc::make_mut(ext).kind {
+            ConsensusTransactionKind::ExecutionTimeObservation(observation) => {
+                Some(std::mem::take(observation))
+            }
+            _ => None,
         }
     }
 
@@ -3883,21 +3891,22 @@ impl SequencedConsensusTransaction {
             // which will eventually fail when the randomness state object is not found.
             return false;
         }
-        match &self.transaction {
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV2(txn),
-                ..
-            }) => txn.tx().transaction_data().uses_randomness(),
+        match self.transaction.external_kind() {
+            Some(ConsensusTransactionKind::UserTransactionV2(txn)) => {
+                txn.tx().transaction_data().uses_randomness()
+            }
             _ => false,
         }
     }
 
     pub fn as_consensus_txn(&self) -> Option<&SenderSignedData> {
         match &self.transaction {
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV2(txn),
-                ..
-            }) if txn.tx().is_consensus_tx() => Some(txn.tx().data()),
+            SequencedConsensusTransactionKind::External(ext) => match &ext.kind {
+                ConsensusTransactionKind::UserTransactionV2(txn) if txn.tx().is_consensus_tx() => {
+                    Some(txn.tx().data())
+                }
+                _ => None,
+            },
             SequencedConsensusTransactionKind::System(txn) if txn.is_consensus_tx() => {
                 Some(txn.data())
             }
@@ -3922,7 +3931,7 @@ impl SequencedConsensusTransaction {
             certificate_author_index: 0,
             certificate_author: AuthorityName::ZERO,
             consensus_index: Default::default(),
-            transaction: SequencedConsensusTransactionKind::External(transaction),
+            transaction: SequencedConsensusTransactionKind::External(Arc::new(transaction)),
         }
     }
 }

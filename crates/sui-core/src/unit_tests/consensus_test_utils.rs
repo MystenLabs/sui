@@ -131,7 +131,7 @@ impl ConsensusCommitAPI for TestConsensusCommit {
                         digest: Default::default(),
                     };
                     let parsed_tx = ParsedTransaction {
-                        transaction: tx.clone(),
+                        transaction: Arc::new(tx.clone()),
                         rejected: self.rejected_indices.contains(&i),
                         serialized_len: 0,
                     };
@@ -151,7 +151,7 @@ impl ConsensusCommitAPI for TestConsensusCommit {
             .iter()
             .enumerate()
             .map(|(i, tx)| ParsedTransaction {
-                transaction: tx.clone(),
+                transaction: Arc::new(tx.clone()),
                 rejected: self.rejected_indices.contains(&i),
                 serialized_len: 0,
             })

@@ -400,7 +400,7 @@ async fn within_commit_eviction_preserves_known_counts_and_ignores_system_messag
     let commit_info = ConsensusCommitInfo::new_for_test(1, 1_000, None, true);
     let transactions = (0..4)
         .flat_map(|_| [transaction.clone(), system.clone()])
-        .map(|tx| (SequencedConsensusTransactionKind::External(tx), 0))
+        .map(|tx| (SequencedConsensusTransactionKind::External(Arc::new(tx)), 0))
         .collect();
     let unique = setup.consensus_handler.deduplicate_consensus_txns(
         &mut commit_state,
@@ -444,4 +444,32 @@ async fn node_config_gates_staggering() {
         );
         assert_eq!(epoch_store.staggered_submission().is_active(), enabled);
     }
+}
+
+#[tokio::test]
+async fn deduplication_leaves_shared_copies_with_one_owner() {
+    let (state, mut setup, transaction) = setup(1, None, false).await;
+    let epoch_store = state.epoch_store_for_testing();
+    let mut commit_state = CommitHandlerState::new(&epoch_store, 1);
+    let commit_info = ConsensusCommitInfo::new_for_test(1, 1_000, None, true);
+    let shared = Arc::new(transaction);
+    let transactions = (0..3)
+        .map(|_| {
+            (
+                SequencedConsensusTransactionKind::External(Arc::clone(&shared)),
+                0,
+            )
+        })
+        .collect();
+    drop(shared);
+    let unique = setup.consensus_handler.deduplicate_consensus_txns(
+        &mut commit_state,
+        &commit_info,
+        transactions,
+    );
+    assert_eq!(unique.len(), 1);
+    let SequencedConsensusTransactionKind::External(survivor) = &unique[0].0.transaction else {
+        panic!("expected an external transaction");
+    };
+    assert_eq!(Arc::strong_count(survivor), 1);
 }

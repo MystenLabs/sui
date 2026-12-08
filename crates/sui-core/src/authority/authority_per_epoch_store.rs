@@ -113,7 +113,7 @@ use crate::checkpoints::{
 };
 use crate::consensus_handler::{
     ConsensusCommitInfo, SequencedConsensusTransaction, SequencedConsensusTransactionKey,
-    SequencedConsensusTransactionKind, VerifiedSequencedConsensusTransaction,
+    VerifiedSequencedConsensusTransaction,
 };
 use crate::epoch::epoch_metrics::EpochMetrics;
 use crate::epoch::randomness::{
@@ -3057,22 +3057,18 @@ impl AuthorityPerEpochStore {
         let _scope = monitored_scope("VerifyConsensusTransaction");
 
         // Signatures are verified as part of the consensus payload verification in SuiTxValidator
-        match &transaction.transaction {
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind:
-                    // CertifiedTransaction and UserTransaction (v1) are deprecated and
-                    // rejected by SuiTxValidator; kept in the match for exhaustiveness.
-                    ConsensusTransactionKind::CertifiedTransaction(_)
-                    | ConsensusTransactionKind::UserTransaction(_)
-                    | ConsensusTransactionKind::UserTransactionV2(_),
-                ..
-            }) => {}
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind:
-                    ConsensusTransactionKind::CheckpointSignature(data)
-                    | ConsensusTransactionKind::CheckpointSignatureV2(data),
-                ..
-            }) => {
+        match transaction.transaction.external_kind() {
+            // CertifiedTransaction and UserTransaction (v1) are deprecated and
+            // rejected by SuiTxValidator; kept in the match for exhaustiveness.
+            Some(
+                ConsensusTransactionKind::CertifiedTransaction(_)
+                | ConsensusTransactionKind::UserTransaction(_)
+                | ConsensusTransactionKind::UserTransactionV2(_),
+            ) => {}
+            Some(
+                ConsensusTransactionKind::CheckpointSignature(data)
+                | ConsensusTransactionKind::CheckpointSignatureV2(data),
+            ) => {
                 if transaction.sender_authority() != data.summary.auth_sig().authority {
                     warn!(
                         "CheckpointSignature authority {} does not match its author from consensus {}",
@@ -3082,10 +3078,7 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::EndOfPublish(authority),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::EndOfPublish(authority)) => {
                 if &transaction.sender_authority() != authority {
                     warn!(
                         "EndOfPublish authority {} does not match its author from consensus {}",
@@ -3094,22 +3087,14 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind:
-                    ConsensusTransactionKind::CapabilityNotification(AuthorityCapabilitiesV1 {
-                        authority,
-                        ..
-                    }),
+            Some(ConsensusTransactionKind::CapabilityNotification(AuthorityCapabilitiesV1 {
+                authority,
                 ..
-            })
-            | SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind:
-                    ConsensusTransactionKind::CapabilityNotificationV2(AuthorityCapabilitiesV2 {
-                        authority,
-                        ..
-                    }),
+            }))
+            | Some(ConsensusTransactionKind::CapabilityNotificationV2(AuthorityCapabilitiesV2 {
+                authority,
                 ..
-            }) => {
+            })) => {
                 if transaction.sender_authority() != *authority {
                     warn!(
                         "CapabilityNotification authority {} does not match its author from consensus {}",
@@ -3118,10 +3103,7 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::NewJWKFetched(authority, id, jwk),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::NewJWKFetched(authority, id, jwk)) => {
                 if transaction.sender_authority() != *authority {
                     warn!(
                         "NewJWKFetched authority {} does not match its author from consensus {}",
@@ -3137,14 +3119,8 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::RandomnessStateUpdate(_round, _bytes),
-                ..
-            }) => {}
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::RandomnessDkgMessage(authority, _bytes),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::RandomnessStateUpdate(_round, _bytes)) => {}
+            Some(ConsensusTransactionKind::RandomnessDkgMessage(authority, _bytes)) => {
                 if transaction.sender_authority() != *authority {
                     warn!(
                         "RandomnessDkgMessage authority {} does not match its author from consensus {}",
@@ -3153,10 +3129,7 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::RandomnessDkgConfirmation(authority, _bytes),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::RandomnessDkgConfirmation(authority, _bytes)) => {
                 if transaction.sender_authority() != *authority {
                     warn!(
                         "RandomnessDkgConfirmation authority {} does not match its author from consensus {}",
@@ -3165,10 +3138,7 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::ExecutionTimeObservation(msg),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::ExecutionTimeObservation(msg)) => {
                 if transaction.sender_authority() != msg.authority {
                     warn!(
                         "ExecutionTimeObservation authority {} does not match its author from consensus {}",
@@ -3177,15 +3147,12 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UpdateTransactionDenyConfig(_),
-                ..
-            }) => {
+            Some(ConsensusTransactionKind::UpdateTransactionDenyConfig(_)) => {
                 // Validity is enforced in SuiTxValidator; author authentication and
                 // generation checks happen in TransactionDenyConfigManager::apply_updates
                 // when the commit handler applies the update.
             }
-            SequencedConsensusTransactionKind::System(_) => {}
+            None => {}
         }
         Some(VerifiedSequencedConsensusTransaction(transaction))
     }
