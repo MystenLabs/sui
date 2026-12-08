@@ -206,7 +206,9 @@ async fn test_freeze_visible_to_later_transaction_in_same_commit() {
 }
 
 /// A freeze and a pause in the same commit as transactions that passed signing deny those
-/// transactions in execution. A denied withdrawal or seize writes no balance.
+/// transactions in execution. The frozen address's withdrawal is never redeemed, so it is denied
+/// only because a declared withdrawal's coin type counts as touched. The denied seize writes no
+/// balance.
 #[sim_test]
 async fn test_freeze_and_pause_deny_signed_transactions_in_same_commit() {
     let mut env = RegulatedCoinEnv::new().await;
@@ -225,6 +227,7 @@ async fn test_freeze_and_pause_deny_signed_transactions_in_same_commit() {
         env.coin_type.clone(),
     ))
     .unwrap();
+    // A PTB needs a command, and this one does not use the withdrawal.
     let amount = ptb.pure(0u64).unwrap();
     let split = ptb.command(Command::SplitCoins(Argument::GasCoin, vec![amount]));
     ptb.transfer_arg(frozen, split);
@@ -245,7 +248,6 @@ async fn test_freeze_and_pause_deny_signed_transactions_in_same_commit() {
             },
         );
     }
-    assert_balance_writes(&withdraw_fx, &env.coin_type, &[]);
 
     env.env.update_all_gas().await;
     let seize_auth = env.issue_seize_auth(frozen, issuer).await;
