@@ -52,30 +52,25 @@ fn verify_signature(
             .message
             .ok_or_else(|| FieldViolation::new("message").with_reason(ErrorReason::FieldMissing))?;
 
+        let personal_message_digest = || {
+            bcs.deserialize::<&[u8]>()
+                .map(|slice| sui_sdk_types::PersonalMessage(slice.into()).signing_digest())
+        };
+        let transaction_digest = || {
+            bcs.deserialize::<sui_sdk_types::Transaction>()
+                .map(|transaction| transaction.signing_digest())
+        };
+
         match bcs.name() {
-            "TransactionData" => bcs
-                .deserialize::<sui_sdk_types::Transaction>()?
-                .signing_digest(),
-            "PersonalMessage" => bcs
-                .deserialize::<&[u8]>()
-                .map(|slice| sui_sdk_types::PersonalMessage(slice.into()))?
-                .signing_digest(),
-            _ => {
-                if let Ok(personal_message) = bcs
-                    .deserialize::<&[u8]>()
-                    .map(|slice| sui_sdk_types::PersonalMessage(slice.into()))
-                {
-                    personal_message.signing_digest()
-                } else if let Ok(transaction) = bcs.deserialize::<sui_sdk_types::Transaction>() {
-                    transaction.signing_digest()
-                } else {
-                    return Err(FieldViolation::new("message")
-                        .with_description("invalid message")
-                        .with_reason(ErrorReason::FieldInvalid)
-                        .into());
-                }
-            }
+            "TransactionData" => transaction_digest(),
+            "PersonalMessage" => personal_message_digest(),
+            _ => personal_message_digest().or_else(|_| transaction_digest()),
         }
+        .map_err(|_| {
+            FieldViolation::new("message")
+                .with_description("invalid message")
+                .with_reason(ErrorReason::FieldInvalid)
+        })?
     };
 
     let check_address_aliases = request.check_address_aliases.unwrap_or(false);
