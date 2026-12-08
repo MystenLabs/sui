@@ -223,7 +223,9 @@ where
 ///
 /// Contents are always rebuilt from the transactions' signatures, so a row's
 /// `c` column, read from rows written without `cs`, is reduced to the same
-/// [`ContentsWithoutSignatures`] as `cs` and its signatures are dropped.
+/// [`ContentsWithoutSignatures`] as `cs` and its signatures are dropped. The
+/// indexer writes only `cs`, but rows written before it wrote `cs` have only `c`
+/// and are not backfilled, so `c` must stay readable.
 fn flatten_checkpoints<E>(
     checkpoints: BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, E>>,
 ) -> BoxStream<'static, Result<Watermarked<CheckpointTransaction>, E>>
@@ -235,16 +237,9 @@ where
         while let Some(frame) = checkpoints.next().await {
             match frame? {
                 Watermarked::Item((cp_seq, mut cp_data)) => {
-                    let contents = match (
-                        cp_data.contents_without_signatures.take(),
-                        cp_data.contents.take(),
-                    ) {
-                        (Some(contents), _) => contents,
-                        (None, Some(contents)) => ContentsWithoutSignatures::new(&contents),
-                        (None, None) => Err(E::from(anyhow::anyhow!(
-                            "checkpoint {cp_seq} contents columns missing"
-                        )))?,
-                    };
+                    let contents = cp_data.take_contents_without_signatures().ok_or_else(|| {
+                        E::from(anyhow::anyhow!("checkpoint {cp_seq} contents columns missing"))
+                    })?;
                     let mut digests: Vec<TransactionDigest> =
                         contents.iter().map(|d| d.transaction).collect();
                     let last = digests.pop();
@@ -685,6 +680,10 @@ pub(crate) fn checkpoint_columns(mask: &FieldMaskTree, needs_full: bool) -> Vec<
         columns.push(col::SIGNATURES);
     }
     if needs_full || mask.contains(Checkpoint::CONTENTS_FIELD) {
+        // The indexer writes only `cs`. `c` is still requested because historical rows written
+        // before `cs` existed have only `c`, and they are not backfilled. Current rows have no
+        // `c` cell, so the request adds nothing for them; rows written while both columns were
+        // written return an unused `c`.
         columns.extend([col::CONTENTS, col::CONTENTS_WITHOUT_SIGNATURES]);
     }
     columns

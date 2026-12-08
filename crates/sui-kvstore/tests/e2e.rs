@@ -7,7 +7,6 @@
 //! creates the required tables, and tears everything down when done.
 //! Tests require `gcloud`, `cbt`, and the BigTable emulator on PATH.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -1238,9 +1237,9 @@ async fn test_protocol_configs_v2() -> Result<()> {
     Ok(())
 }
 
-/// Every checkpoint's contents, from genesis through one holding a user transaction, rebuild
-/// from the `cs` cell and the user signatures stored with each transaction to the contents in
-/// the `c` cell, whose digest the summary commits to.
+/// Every checkpoint, from genesis through one holding a user transaction, is stored with `cs`
+/// and without `c`, and `get_checkpoints` rebuilds from `cs` and the user signatures stored with
+/// each transaction the contents the fullnode executed.
 #[tokio::test]
 async fn test_checkpoint_contents_without_signatures() -> Result<()> {
     let mut harness = TestHarness::new().await?;
@@ -1254,46 +1253,47 @@ async fn test_checkpoint_contents_without_signatures() -> Result<()> {
     harness.wait_for_watermark(last_cp, 0).await?;
 
     let checkpoint_numbers: Vec<u64> = (0..=last_cp).collect();
+    let rows = harness
+        .client
+        .get_checkpoints_filtered(&checkpoint_numbers, None)
+        .await?;
+    assert_eq!(rows.len(), checkpoint_numbers.len());
+    for row in &rows {
+        let sequence_number = row
+            .summary
+            .as_ref()
+            .context("row has no summary")?
+            .sequence_number;
+        assert!(
+            row.contents.is_none(),
+            "checkpoint {sequence_number} has a `c` cell"
+        );
+        assert!(
+            row.contents_without_signatures.is_some(),
+            "checkpoint {sequence_number} has no `cs` cell"
+        );
+    }
+
     let checkpoints = harness.client.get_checkpoints(&checkpoint_numbers).await?;
     assert_eq!(checkpoints.len(), checkpoint_numbers.len());
-
     let mut user_signature_count = 0;
-    for indexed in checkpoints {
-        let summary = indexed.summary.context("row has no summary")?;
-        let sequence_number = summary.sequence_number;
-        let contents = indexed.contents.context("row has no `c` cell")?;
-        let contents_without_signatures = indexed
-            .contents_without_signatures
-            .with_context(|| format!("checkpoint {sequence_number} has no `cs` cell"))?;
-
-        let digests: Vec<_> = contents_without_signatures
+    for (sequence_number, indexed) in checkpoint_numbers.iter().zip_debug_eq(checkpoints) {
+        let rebuilt = indexed
+            .contents
+            .with_context(|| format!("checkpoint {sequence_number} has no contents"))?;
+        let executed = harness.cluster.fullnode_handle.sui_node.with(|node| {
+            node.state()
+                .get_checkpoint_contents_by_sequence_number(*sequence_number)
+        })?;
+        user_signature_count += executed
+            .inner()
             .iter()
-            .map(|digests| digests.transaction)
-            .collect();
-        let mut signatures_by_digest: HashMap<_, _> = harness
-            .client
-            .get_transactions(&digests)
-            .await?
-            .into_iter()
-            .map(|tx| (tx.digest, tx.signatures.unwrap_or_default()))
-            .collect();
-        let user_signatures = digests
-            .iter()
-            .map(|digest| {
-                signatures_by_digest
-                    .remove(digest)
-                    .with_context(|| format!("transaction {digest} is not indexed"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        user_signature_count += user_signatures.iter().map(Vec::len).sum::<usize>();
-
-        let rebuilt = contents_without_signatures
-            .with_signatures(user_signatures, &summary.content_digest)
-            .with_context(|| format!("rebuilding checkpoint {sequence_number}"))?;
+            .map(|(_, signatures)| signatures.count())
+            .sum::<usize>();
         // `CheckpointContents` equality also compares the cached digest, which `rebuilt` has
         // computed.
-        contents.digest();
-        assert_eq!(rebuilt, contents);
+        executed.digest();
+        assert_eq!(rebuilt, executed, "checkpoint {sequence_number}");
     }
     assert!(
         user_signature_count > 0,
