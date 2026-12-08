@@ -280,7 +280,7 @@ impl RpcService {
 
         let service = self.clone();
         let max_message_size = service.config.max_checkpoint_message_size();
-        let response = Box::pin(async_stream::stream! {
+        let response = Box::pin(async_stream::try_stream! {
             while let Some(update) = receiver.recv().await {
                 let (frame, frame_kind) = match update {
                     SubscriptionUpdate::Matched(matched) => {
@@ -310,14 +310,8 @@ impl RpcService {
                                 }
                                 Ok(Bytes::from(checkpoint.encode_to_vec()))
                             })
-                            .await;
-                        let checkpoint = match checkpoint {
-                            Ok(checkpoint) => checkpoint,
-                            Err(too_large) => {
-                                yield Err(tonic::Status::from(RpcError::from(too_large)));
-                                return;
-                            }
-                        };
+                            .await
+                            .map_err(RpcError::from)?;
                         let frame = EncodedCheckpointsResponse {
                             cursor: Some(cp),
                             checkpoint: Some(checkpoint),
@@ -334,7 +328,7 @@ impl RpcService {
                 };
                 stream_metrics.observe_frame(&frame, frame_kind);
                 let yielded_at = Instant::now();
-                yield Ok(frame);
+                yield frame;
                 stream_metrics.observe_yield_wait(yielded_at.elapsed());
             }
         });
@@ -364,7 +358,7 @@ impl RpcService {
 
         let service = self.clone();
         let options = QueryOptions::subscription();
-        let response = Box::pin(async_stream::stream! {
+        let response = Box::pin(async_stream::try_stream! {
             let mut boundary: Option<u64> = None;
             let mut entry_checkpoint = None;
             while let Some(update) = receiver.recv().await {
@@ -406,14 +400,8 @@ impl RpcService {
                                         ))
                                     },
                                 )
-                                .await;
-                            let payload = match payload {
-                                Ok(payload) => payload,
-                                Err(too_large) => {
-                                    yield Err(tonic::Status::from(RpcError::from(too_large)));
-                                    return;
-                                }
-                            };
+                                .await
+                                .map_err(RpcError::from)?;
                             let frame = EncodedItemResponse {
                                 payload: Some(payload),
                                 watermark: Some(transaction_item_watermark(
@@ -425,7 +413,7 @@ impl RpcService {
                             };
                             stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Payload);
                             let yielded_at = Instant::now();
-                            yield Ok(frame);
+                            yield frame;
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
                         }
                     }
@@ -442,7 +430,7 @@ impl RpcService {
                         };
                         stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Watermark);
                         let yielded_at = Instant::now();
-                        yield Ok(frame);
+                        yield frame;
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
                     }
                 }
@@ -474,7 +462,7 @@ impl RpcService {
 
         let service = self.clone();
         let options = QueryOptions::subscription();
-        let response = Box::pin(async_stream::stream! {
+        let response = Box::pin(async_stream::try_stream! {
             let mut boundary: Option<u64> = None;
             let mut entry_checkpoint = None;
             while let Some(update) = receiver.recv().await {
@@ -515,14 +503,8 @@ impl RpcService {
                                         ))
                                     },
                                 )
-                                .await;
-                            let payload = match payload {
-                                Ok(payload) => payload,
-                                Err(too_large) => {
-                                    yield Err(tonic::Status::from(RpcError::from(too_large)));
-                                    return;
-                                }
-                            };
+                                .await
+                                .map_err(RpcError::from)?;
                             let frame = EncodedItemResponse {
                                 payload: Some(payload),
                                 watermark: Some(event_item_watermark(
@@ -535,7 +517,7 @@ impl RpcService {
                             };
                             stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Payload);
                             let yielded_at = Instant::now();
-                            yield Ok(frame);
+                            yield frame;
                             stream_metrics.observe_yield_wait(yielded_at.elapsed());
                         }
                     }
@@ -552,7 +534,7 @@ impl RpcService {
                         };
                         stream_metrics.observe_frame(&frame, SubscriptionFrameKind::Watermark);
                         let yielded_at = Instant::now();
-                        yield Ok(frame);
+                        yield frame;
                         stream_metrics.observe_yield_wait(yielded_at.elapsed());
                     }
                 }
