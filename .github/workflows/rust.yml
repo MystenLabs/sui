@@ -298,7 +298,7 @@ jobs:
     name: test-tidehunter
     needs: diff
     if: needs.diff.outputs.isRust == 'false'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         os:
@@ -585,12 +585,11 @@ jobs:
     name: test
     needs: diff
     if: needs.diff.outputs.isRust == 'false'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         os:
           - [ ubuntu-ghcloud ]
-          - [ windows-ghcloud ]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
@@ -605,12 +604,11 @@ jobs:
     name: test-extra
     needs: diff
     if: needs.diff.outputs.isRust == 'false'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         os:
           - [ ubuntu-ghcloud ]
-          - [ windows-ghcloud ]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
