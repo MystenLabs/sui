@@ -702,8 +702,9 @@ fn clamp_cp_frontier_past_last(
 mod tests {
     use super::*;
     use mysten_common::ZipDebugEqIteratorExt;
-    use sui_kvstore::tables::checkpoints::col;
+    use sui_kvstore::testing::ContentsColumns;
     use sui_kvstore::testing::MockBigtableServer;
+    use sui_kvstore::testing::checkpoints_with_user_signatures;
     use sui_kvstore::testing::insert_checkpoint_rows;
     use sui_kvstore::testing::insert_checkpoint_rows_with;
     use sui_rpc_api::ledger_history::cursor::CursorToken;
@@ -717,10 +718,9 @@ mod tests {
     use crate::StagesConfig;
     use crate::served_height::ServedHeight;
     use crate::v2::test_utils::{
-        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent,
-        checkpoints_with_user_signatures, list_counter, list_histogram, query_context,
-        query_context_with_registry, start_kv_rpc, start_kv_rpc_with_request_concurrency,
-        unparseable_transaction_filter,
+        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent, list_counter,
+        list_histogram, query_context, query_context_with_registry, start_kv_rpc,
+        start_kv_rpc_with_request_concurrency, unparseable_transaction_filter,
     };
 
     /// A listing of contents rebuilds each row's contents from its contents column and its
@@ -732,11 +732,8 @@ mod tests {
         let mock = MockBigtableServer::new();
         let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
         let checkpoints = checkpoints_with_user_signatures();
-        insert_checkpoint_rows_with(&mock, &checkpoints[0], |column| column != col::CONTENTS).await;
-        insert_checkpoint_rows_with(&mock, &checkpoints[1], |column| {
-            column != col::CONTENTS_WITHOUT_SIGNATURES
-        })
-        .await;
+        insert_checkpoint_rows_with(&mock, &checkpoints[0], ContentsColumns::OnlyCs).await;
+        insert_checkpoint_rows_with(&mock, &checkpoints[1], ContentsColumns::OnlyC).await;
         let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
         let ctx = kv_rpc
             .query_context(

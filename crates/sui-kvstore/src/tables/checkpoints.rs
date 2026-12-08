@@ -24,6 +24,10 @@ use crate::CheckpointData;
 pub mod col {
     pub const SUMMARY: &str = "s";
     pub const SIGNATURES: &str = "sg";
+    /// BCS-encoded [`CheckpointContents`](super::CheckpointContents), with user signatures.
+    /// [`super::encode`] does not write it, and only rows written by older indexer versions
+    /// have it. Those rows are not backfilled, so readers still accept it for rows that lack
+    /// `cs`.
     pub const CONTENTS: &str = "c";
     /// BCS-encoded [`super::ContentsWithoutSignatures`]. Each transaction's user signatures are
     /// in the `sg` column of its row in the `transactions` table. Rows written by indexer
@@ -134,16 +138,17 @@ pub fn encode_key(sequence_number: CheckpointSequenceNumber) -> Vec<u8> {
     sequence_number.to_be_bytes().to_vec()
 }
 
+/// The cells of a checkpoint's row. The contents are stored without user signatures, as `cs`;
+/// see [`ContentsWithoutSignatures`].
 pub fn encode(
     summary: &CheckpointSummary,
     signatures: &AuthorityStrongQuorumSignInfo,
     contents: &CheckpointContents,
-) -> Result<[(&'static str, Bytes); 4]> {
+) -> Result<[(&'static str, Bytes); 3]> {
     let contents_without_signatures = ContentsWithoutSignatures::new(contents);
     Ok([
         (col::SUMMARY, Bytes::from(bcs::to_bytes(summary)?)),
         (col::SIGNATURES, Bytes::from(bcs::to_bytes(signatures)?)),
-        (col::CONTENTS, Bytes::from(bcs::to_bytes(contents)?)),
         (
             col::CONTENTS_WITHOUT_SIGNATURES,
             Bytes::from(bcs::to_bytes(&contents_without_signatures)?),
