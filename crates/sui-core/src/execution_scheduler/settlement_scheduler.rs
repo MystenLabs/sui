@@ -104,7 +104,9 @@ impl SettlementScheduler {
         // them unconditionally (they never block, and running them is what unblocks
         // transactions waiting on the accumulator versions they write), so there is
         // nothing to admit against or retire.
-        let env = ExecutionEnv::new().with_assigned_versions(settlement.assigned_versions.clone());
+        let env = ExecutionEnv::new()
+            .with_assigned_versions(settlement.assigned_versions.clone())
+            .with_checkpoint_seq(settlement.checkpoint_seq);
         let queue = self.get_or_start_queue(epoch_store);
         queue.send(SettlementWorkItem {
             settlement_key: settlement.settlement_key,
