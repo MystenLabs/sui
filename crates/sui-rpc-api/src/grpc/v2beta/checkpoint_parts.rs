@@ -19,7 +19,6 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-use std::ops::ControlFlow;
 use std::ops::Range;
 
 use mysten_common::ZipDebugEqIteratorExt;
@@ -77,12 +76,13 @@ use crate::ledger_history::watermark::item_watermark;
 use crate::ledger_history::watermark::merge_covered_checkpoint_bound;
 use crate::read_mask_defaults;
 
-/// Transactions a stored checkpoint reads at once, without their events.
+/// Transactions a stored checkpoint reads at once, without their events, when a part starts
+/// transactions. A part that continues one transaction's events or objects reads only that one.
 const READ_AHEAD_TRANSACTIONS: u64 = 32;
 
 /// Objects a stored checkpoint reads at once when it sends a transaction's objects without the
 /// transaction's whole object set at hand.
-const OBJECT_READ_BATCH: usize = 16;
+pub(crate) const OBJECT_READ_BATCH: usize = 16;
 
 /// A validated `CheckpointPart` read mask, split into what each piece of a part renders.
 pub(crate) struct PartsReadMask {
@@ -265,13 +265,15 @@ pub(crate) struct TransactionCache {
 
 impl<'a> TransactionSource<'a> {
     /// The transaction at checkpoint-local `index` of the checkpoint with `contents`. A stored
-    /// transaction carries its events only when `read_events` is set.
+    /// transaction carries its events only when `read_events` is set, and a stored checkpoint
+    /// reads the transactions after it too when `read_ahead` is set.
     fn transaction(
         &mut self,
         service: &RpcService,
         contents: &CheckpointContents,
         index: u64,
         read_events: bool,
+        read_ahead: bool,
     ) -> Result<&ExecutedTransaction, RpcError> {
         match self {
             Self::Loaded { transactions, .. } => usize::try_from(index)
@@ -283,7 +285,7 @@ impl<'a> TransactionSource<'a> {
                         format!("checkpoint has no transaction at index {index}"),
                     )
                 }),
-            Self::Stored(cache) => cache.read(service, contents, index, read_events),
+            Self::Stored(cache) => cache.read(service, contents, index, read_events, read_ahead),
         }
     }
 
@@ -360,14 +362,16 @@ fn read_objects(service: &RpcService, keys: &[ObjectKey]) -> Result<Vec<Object>,
 }
 
 impl TransactionCache {
-    /// The transaction at checkpoint-local `index`, with its events when `read_events` is set.
-    /// Transactions before `index` are dropped, since a stream reads a checkpoint in order.
+    /// The transaction at checkpoint-local `index`, with its events when `read_events` is set,
+    /// read with the transactions after it when `read_ahead` is set. Transactions before `index`
+    /// are dropped, since a stream reads a checkpoint in order.
     fn read(
         &mut self,
         service: &RpcService,
         contents: &CheckpointContents,
         index: u64,
         read_events: bool,
+        read_ahead: bool,
     ) -> Result<&ExecutedTransaction, RpcError> {
         while self
             .read_ahead
@@ -381,9 +385,12 @@ impl TransactionCache {
             .front()
             .is_none_or(|(read, _)| *read != index)
         {
-            let end = index
-                .saturating_add(READ_AHEAD_TRANSACTIONS)
-                .min(contents.size() as u64);
+            let count = if read_ahead {
+                READ_AHEAD_TRANSACTIONS
+            } else {
+                1
+            };
+            let end = index.saturating_add(count).min(contents.size() as u64);
             self.read_ahead = read_transactions(service, contents, index..end)?;
             for (_, transaction) in &self.read_ahead {
                 self.bytes_read += stored_transaction_size(transaction)?;
@@ -561,7 +568,8 @@ fn check_part_cursor(
             transaction_index,
             next_event_index,
         } => {
-            let transaction = cache.read(service, checkpoint.contents, transaction_index, true)?;
+            let transaction =
+                cache.read(service, checkpoint.contents, transaction_index, true, false)?;
             let event_count = transaction
                 .events
                 .as_ref()
@@ -574,7 +582,13 @@ fn check_part_cursor(
             transaction_index,
             next_object_index,
         } => {
-            let transaction = cache.read(service, checkpoint.contents, transaction_index, false)?;
+            let transaction = cache.read(
+                service,
+                checkpoint.contents,
+                transaction_index,
+                false,
+                false,
+            )?;
             if next_object_index as usize >= transaction_object_keys(transaction).len() {
                 return Err(invalid("continues past the last object of a transaction"));
             }
@@ -759,7 +773,13 @@ impl<'r> PartWriter<'r> {
             match stopped_at {
                 None => {
                     self.accept(index, unit);
-                    if transactions.bytes_read() + self.objects_bytes_read.get() >= read_budget {
+                    // The next transaction would not fit in a full part, so the part ends here
+                    // rather than read it. A part that has read the request's remaining budget
+                    // also ends here.
+                    let full = self.size >= self.target_size;
+                    if full
+                        || transactions.bytes_read() + self.objects_bytes_read.get() >= read_budget
+                    {
                         return Ok(self.after_transaction(index));
                     }
                 }
@@ -803,40 +823,6 @@ impl<'r> PartWriter<'r> {
         self.objects_bytes_read
             .set(self.objects_bytes_read.get() + bytes);
         Ok(objects)
-    }
-
-    /// Calls `visit` with each object `keys` names, in order, with its index in `keys`, until it
-    /// breaks. Objects come from `object_set` when it is set, and from the store otherwise. Every
-    /// source fails on an object it does not hold, so an index into `keys` names the same object
-    /// whichever source minted or resumes it.
-    fn visit_objects(
-        &self,
-        object_set: Option<&ObjectSet>,
-        keys: &[ObjectKey],
-        mut visit: impl FnMut(usize, &Object) -> ControlFlow<()>,
-    ) -> Result<(), RpcError> {
-        if let Some(object_set) = object_set {
-            for (index, key) in keys.iter().enumerate() {
-                let object = object_set.get(key).ok_or_else(|| {
-                    RpcError::new(
-                        tonic::Code::Internal,
-                        format!("checkpoint object set has no object {key:?}"),
-                    )
-                })?;
-                if visit(index, object).is_break() {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        for (batch_index, batch) in keys.chunks(OBJECT_READ_BATCH).enumerate() {
-            for (index, object) in self.read_objects(batch)?.iter().enumerate() {
-                if visit(batch_index * OBJECT_READ_BATCH + index, object).is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Renders the transaction `position` names as far as the part has room for it, and returns
@@ -886,8 +872,13 @@ impl<'r> PartWriter<'r> {
 
         let read_events = first_event.is_some() && self.mask.event_messages().is_some();
         let overlay = transactions.overlay();
-        let transaction =
-            transactions.transaction(self.service, self.checkpoint.contents, index, read_events)?;
+        let transaction = transactions.transaction(
+            self.service,
+            self.checkpoint.contents,
+            index,
+            read_events,
+            starts_transaction,
+        )?;
         let needs_object_set = starts_transaction && self.mask.transaction_needs_objects;
         let keys = if self.mask.objects.is_some() || needs_object_set {
             transaction_object_keys(transaction)
@@ -955,8 +946,7 @@ impl<'r> PartWriter<'r> {
 
         if let Some(object_mask) = &self.mask.objects {
             // A part sends each object once. A transaction alone in its part shares it with
-            // nothing, so the indices `visit_objects` reports, past `first_object`, are indices
-            // into `keys`.
+            // nothing, so an index into `new_keys`, past `first_object`, is an index into `keys`.
             let new_keys = keys
                 .get(first_object..)
                 .unwrap_or_default()
@@ -964,28 +954,52 @@ impl<'r> PartWriter<'r> {
                 .filter(|key| !self.objects.contains_key(key))
                 .copied()
                 .collect::<Vec<_>>();
-            // A part that has read `read_budget` bytes sends no more of the transaction's objects
-            // once it carries something of it, however little the objects render to.
+            let stopped_at = |object_index: usize| {
+                Some(PartPosition::Objects {
+                    transaction_index: index,
+                    next_object_index: (first_object + object_index) as u32,
+                })
+            };
             let transaction_bytes_read = transactions.bytes_read();
-            let read_budget_spent =
-                || transaction_bytes_read + self.objects_bytes_read.get() >= read_budget;
-            let mut stopped_at = None;
-            self.visit_objects(object_set.as_deref(), &new_keys, |object_index, object| {
-                let message = ProtoObject::merge_from(object, object_mask);
-                let size = field_len(message.encoded_len());
-                let carries_some = !alone || unit.size > 0;
-                if !fits(unit.size, size) || (carries_some && read_budget_spent()) {
-                    stopped_at = Some(PartPosition::Objects {
-                        transaction_index: index,
-                        next_object_index: (first_object + object_index) as u32,
-                    });
-                    return ControlFlow::Break(());
+            for (batch_index, batch) in new_keys.chunks(OBJECT_READ_BATCH).enumerate() {
+                let batch_start = batch_index * OBJECT_READ_BATCH;
+                let read;
+                let objects: Vec<&Object> = match object_set.as_deref() {
+                    Some(object_set) => batch
+                        .iter()
+                        .map(|key| {
+                            object_set.get(key).ok_or_else(|| {
+                                RpcError::new(
+                                    tonic::Code::Internal,
+                                    format!("checkpoint object set has no object {key:?}"),
+                                )
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    None => {
+                        // A part that has read `read_budget` bytes reads no more of the
+                        // transaction's objects once it carries something of it, however little
+                        // the objects render to. Objects already in memory cost no reads.
+                        let carries_some = !alone || unit.size > 0;
+                        let bytes_read = transaction_bytes_read + self.objects_bytes_read.get();
+                        if carries_some && bytes_read >= read_budget {
+                            return Ok((unit, stopped_at(batch_start)));
+                        }
+                        read = self.read_objects(batch)?;
+                        read.iter().collect()
+                    }
+                };
+                for (offset, object) in objects.into_iter().enumerate() {
+                    let object_index = batch_start + offset;
+                    let message = ProtoObject::merge_from(object, object_mask);
+                    let size = field_len(message.encoded_len());
+                    if !fits(unit.size, size) {
+                        return Ok((unit, stopped_at(object_index)));
+                    }
+                    unit.size += size;
+                    unit.objects.push((new_keys[object_index], message));
                 }
-                unit.size += size;
-                unit.objects.push((new_keys[object_index], message));
-                ControlFlow::Continue(())
-            })?;
-            return Ok((unit, stopped_at));
+            }
         }
         Ok((unit, None))
     }

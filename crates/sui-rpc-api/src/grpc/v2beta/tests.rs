@@ -38,6 +38,7 @@ use sui_types::storage::ObjectKey;
 use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
 use super::checkpoint_parts::CheckpointData;
+use super::checkpoint_parts::OBJECT_READ_BATCH;
 use super::checkpoint_parts::PartProgress;
 use super::checkpoint_parts::PartsReadMask;
 use super::checkpoint_parts::StoredCheckpointParts;
@@ -1213,16 +1214,17 @@ async fn narrow_masks_resume_one_transaction_at_a_time() {
     assert_eq!(received, expected);
 }
 
-/// A part stops sending a transaction's objects once it has read the request's budget, however
-/// little the objects render to, so a mask that selects only object references sends one object
-/// per request when every object spends the budget, and the requests together send every object
-/// of every transaction in order.
+/// A part reads no more of a transaction's objects once it has read the request's budget, however
+/// little the objects render to: a mask that selects only object references sends at most one
+/// store batch of objects per request when every batch spends the budget, and the requests
+/// together send every object of every transaction in order.
 #[tokio::test]
-async fn narrow_object_masks_resume_one_object_at_a_time() {
+async fn narrow_object_masks_resume_one_object_batch_at_a_time() {
     let service = service_with_read_budget(1);
     let checkpoints = checkpoints();
     let checkpoint = &checkpoints[1];
     let mut received = Vec::new();
+    let mut requests = 0;
     let mut token = None;
     loop {
         let request = get_request(
@@ -1231,14 +1233,13 @@ async fn narrow_object_masks_resume_one_object_at_a_time() {
             token.take(),
         );
         let responses = get_parts(&service, request).await.unwrap();
+        requests += 1;
         let [response] = &responses[..] else {
             panic!("{} parts", responses.len());
         };
         let objects = part_objects(response.part.as_ref().unwrap());
-        let [object] = objects[..] else {
-            panic!("{} objects", objects.len());
-        };
-        received.push(object);
+        assert!((1..=OBJECT_READ_BATCH).contains(&objects.len()));
+        received.extend(objects);
         token = response.resume_token.clone();
         if token.is_none() {
             break;
@@ -1248,6 +1249,42 @@ async fn narrow_object_masks_resume_one_object_at_a_time() {
         .flat_map(|index| expected_keys(checkpoint, index))
         .collect::<Vec<_>>();
     assert_eq!(received, expected);
+    assert!(
+        requests > checkpoint.transactions.len(),
+        "a transaction's objects span requests"
+    );
+}
+
+/// A transaction whose message needs its objects reads them all before it renders, so a part
+/// that has spent the request's budget on them still sends every one that fits.
+#[tokio::test]
+async fn objects_read_for_the_message_are_sent_whatever_the_read_budget() {
+    let mut service = service(TARGET);
+    service.with_config(crate::Config {
+        checkpoint_part_target_size: Some(1 << 30),
+        checkpoint_parts_read_budget: Some(1),
+        ..Default::default()
+    });
+    let checkpoints = checkpoints();
+    let checkpoint = &checkpoints[1];
+    let mut token = None;
+    for index in 0..checkpoint.transactions.len() {
+        let request = get_request(
+            Some(CheckpointId::SequenceNumber(1)),
+            "transactions.effects,objects.objects.object_id,objects.objects.version",
+            token.take(),
+        );
+        let responses = get_parts(&service, request).await.unwrap();
+        let [response] = &responses[..] else {
+            panic!("{} parts", responses.len());
+        };
+        let part = response.part.as_ref().unwrap();
+        assert_eq!(part.transactions.len(), 1, "transaction {index}");
+        assert_eq!(part_objects(part), expected_keys(checkpoint, index));
+        assert!(!part.objects_continue());
+        token = response.resume_token.clone();
+    }
+    assert!(token.is_none(), "the last transaction ends the checkpoint");
 }
 
 #[tokio::test]
