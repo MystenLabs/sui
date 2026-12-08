@@ -1213,6 +1213,43 @@ async fn narrow_masks_resume_one_transaction_at_a_time() {
     assert_eq!(received, expected);
 }
 
+/// A part stops sending a transaction's objects once it has read the request's budget, however
+/// little the objects render to, so a mask that selects only object references sends one object
+/// per request when every object spends the budget, and the requests together send every object
+/// of every transaction in order.
+#[tokio::test]
+async fn narrow_object_masks_resume_one_object_at_a_time() {
+    let service = service_with_read_budget(1);
+    let checkpoints = checkpoints();
+    let checkpoint = &checkpoints[1];
+    let mut received = Vec::new();
+    let mut token = None;
+    loop {
+        let request = get_request(
+            Some(CheckpointId::SequenceNumber(1)),
+            "objects.objects.object_id,objects.objects.version",
+            token.take(),
+        );
+        let responses = get_parts(&service, request).await.unwrap();
+        let [response] = &responses[..] else {
+            panic!("{} parts", responses.len());
+        };
+        let objects = part_objects(response.part.as_ref().unwrap());
+        let [object] = objects[..] else {
+            panic!("{} objects", objects.len());
+        };
+        received.push(object);
+        token = response.resume_token.clone();
+        if token.is_none() {
+            break;
+        }
+    }
+    let expected = (0..checkpoint.transactions.len())
+        .flat_map(|index| expected_keys(checkpoint, index))
+        .collect::<Vec<_>>();
+    assert_eq!(received, expected);
+}
+
 #[tokio::test]
 async fn list_checkpoint_parts_refuses_conflicting_tokens() {
     let service = service(TARGET);

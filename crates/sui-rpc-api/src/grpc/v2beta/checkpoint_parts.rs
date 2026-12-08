@@ -625,6 +625,7 @@ pub(crate) fn render_part(
                 transactions,
                 &mut progress.json_budget,
                 continuation,
+                read_budget,
             )?,
         }
     };
@@ -753,6 +754,7 @@ impl<'r> PartWriter<'r> {
                 json_budget,
                 PartPosition::Transaction { index },
                 alone,
+                read_budget,
             )?;
             match stopped_at {
                 None => {
@@ -782,10 +784,11 @@ impl<'r> PartWriter<'r> {
         transactions: &mut TransactionSource<'_>,
         json_budget: &mut usize,
         position: PartPosition,
+        read_budget: usize,
     ) -> Result<Option<PartPosition>, RpcError> {
         let index = position.transaction_index();
         let (unit, stopped_at) =
-            self.render_transaction(transactions, json_budget, position, true)?;
+            self.render_transaction(transactions, json_budget, position, true, read_budget)?;
         self.accept(index, unit);
         Ok(stopped_at.or_else(|| self.after_transaction(index)))
     }
@@ -841,13 +844,15 @@ impl<'r> PartWriter<'r> {
     /// carries its contents entry and message, then its events and objects; a continuation part
     /// carries the rest of its events from `position`, then its objects. A transaction `alone` in
     /// its part keeps its message whatever its size, and at least one event or object when the
-    /// part carries nothing else of it.
+    /// part carries nothing else of it. Objects also stop once the part has read `read_budget`
+    /// bytes from the store.
     fn render_transaction(
         &self,
         transactions: &mut TransactionSource<'_>,
         json_budget: &mut usize,
         position: PartPosition,
         alone: bool,
+        read_budget: usize,
     ) -> Result<(TransactionUnit, Option<PartPosition>), RpcError> {
         let index = position.transaction_index();
         let (starts_transaction, first_event, first_object) = match position {
@@ -959,11 +964,17 @@ impl<'r> PartWriter<'r> {
                 .filter(|key| !self.objects.contains_key(key))
                 .copied()
                 .collect::<Vec<_>>();
+            // A part that has read `read_budget` bytes sends no more of the transaction's objects
+            // once it carries something of it, however little the objects render to.
+            let transaction_bytes_read = transactions.bytes_read();
+            let read_budget_spent =
+                || transaction_bytes_read + self.objects_bytes_read.get() >= read_budget;
             let mut stopped_at = None;
             self.visit_objects(object_set.as_deref(), &new_keys, |object_index, object| {
                 let message = ProtoObject::merge_from(object, object_mask);
                 let size = field_len(message.encoded_len());
-                if !fits(unit.size, size) {
+                let carries_some = !alone || unit.size > 0;
+                if !fits(unit.size, size) || (carries_some && read_budget_spent()) {
                     stopped_at = Some(PartPosition::Objects {
                         transaction_index: index,
                         next_object_index: (first_object + object_index) as u32,
