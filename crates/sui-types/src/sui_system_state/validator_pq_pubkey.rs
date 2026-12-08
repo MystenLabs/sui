@@ -214,9 +214,10 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// `EpochStartSystemState` of the epoch. Code that needs a key during the epoch reads it from
 /// that state.
 ///
-/// An error means that the store could not be read, so the caller does not know the keys of
-/// the validator.
-pub fn get_validator_pq_public_keys(
+/// An error means that the caller does not know the keys of the validator: the store could not
+/// be read, or it holds a key field that this validator's bag does not own or that does not
+/// decode.
+pub(crate) fn get_validator_pq_public_keys(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
     system_state_object_version: SequenceNumber,
@@ -279,7 +280,8 @@ pub fn get_validator_next_epoch_pq_public_key(
 
 /// Reads one key. A key whose stored bytes this binary cannot parse reads as no key, for
 /// example a key of a scheme that the binary does not know. An error means that the store
-/// could not be read.
+/// could not be read, or that it holds a key field that the bag does not own or that does not
+/// decode.
 fn read_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -330,6 +332,48 @@ fn read_pq_public_key_bytes(
         return Ok(None);
     };
     field.load_value().map(Some)
+}
+
+/// The dynamic field of the bag `extra_fields` that holds `pubkey_bytes` as the key that a
+/// validator uses for `role`, written at `version`.
+#[cfg(any(test, feature = "testing"))]
+pub fn pq_public_key_field_for_testing(
+    extra_fields: crate::base_types::ObjectID,
+    role: ValidatorPqPubkeyRole,
+    version: SequenceNumber,
+    pubkey_bytes: Vec<u8>,
+) -> crate::object::Object {
+    use crate::base_types::{MoveObjectType, TransactionDigest};
+    use crate::dynamic_field::DynamicFieldInfo;
+    use crate::object::{MoveObject, Object, Owner};
+
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch: false,
+    };
+    let field = DynamicFieldKey(extra_fields, key, PqPubkeyKey::get_type_tag())
+        .into_field(pubkey_bytes)
+        .unwrap()
+        .into_inner();
+    let type_ = MoveObjectType::from(DynamicFieldInfo::dynamic_field_type(
+        PqPubkeyKey::get_type_tag(),
+        Vec::<u8>::get_type_tag(),
+    ));
+    let move_object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            type_,
+            false,
+            version,
+            bcs::to_bytes(&field).unwrap(),
+            u64::MAX,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        move_object,
+        Owner::ObjectOwner(extra_fields.into()),
+        TransactionDigest::genesis_marker(),
+    )
 }
 
 #[cfg(test)]

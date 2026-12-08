@@ -2,12 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::base_types::{EpochId, MoveObjectType, ObjectID, TransactionDigest};
+use crate::base_types::{EpochId, ObjectID};
 use crate::collection_types::Bag;
-use crate::dynamic_field::DynamicFieldInfo;
 use crate::error::SuiErrorKind;
 use crate::id::UID;
-use crate::object::{MoveObject, Object, Owner};
+use crate::object::Object;
 use crate::storage::{BackingPackageStore, PackageObject, check_child_object_owner};
 use fastcrypto::traits::KeyPair;
 use fastcrypto_pq::mldsa65::{MLDSA65_PUBLIC_KEY_LENGTH, MLDSA65_SIGNATURE_LENGTH};
@@ -212,33 +211,7 @@ fn pubkey_field(
     version: u64,
     bytes: Vec<u8>,
 ) -> Object {
-    let key = PqPubkeyKey {
-        role: role as u8,
-        next_epoch: false,
-    };
-    let field = DynamicFieldKey(extra_fields, key, PqPubkeyKey::get_type_tag())
-        .into_field(bytes)
-        .unwrap()
-        .into_inner();
-    let type_ = MoveObjectType::from(DynamicFieldInfo::dynamic_field_type(
-        PqPubkeyKey::get_type_tag(),
-        Vec::<u8>::get_type_tag(),
-    ));
-    let move_object = unsafe {
-        MoveObject::new_from_execution_with_limit(
-            type_,
-            false,
-            SequenceNumber::from_u64(version),
-            bcs::to_bytes(&field).unwrap(),
-            u64::MAX,
-        )
-    }
-    .unwrap();
-    Object::new_move(
-        move_object,
-        Owner::ObjectOwner(extra_fields.into()),
-        TransactionDigest::genesis_marker(),
-    )
+    pq_public_key_field_for_testing(extra_fields, role, SequenceNumber::from_u64(version), bytes)
 }
 
 #[test]

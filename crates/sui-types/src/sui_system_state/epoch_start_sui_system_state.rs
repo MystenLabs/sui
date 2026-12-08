@@ -82,7 +82,7 @@ impl EpochStartSystemState {
     ///
     /// A state without keys is a `V1` state, so that a node binary that does not know `V2` can
     /// read the state that a committee without keys stores.
-    pub fn with_validator_pq_pubkeys(
+    pub(crate) fn with_validator_pq_pubkeys(
         self,
         validator_pq_pubkeys: BTreeMap<
             (AuthorityName, ValidatorPqPubkeyRole),

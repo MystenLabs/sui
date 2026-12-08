@@ -876,3 +876,72 @@ impl EpochStartConfigTrait for EpochStartConfigurationV11 {
         self.system_object_versions.get(&object_id).copied()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use fastcrypto::traits::{KeyPair, ToFromBytes};
+    use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+    use sui_types::base_types::AuthorityName;
+    use sui_types::crypto::SignatureScheme;
+    use sui_types::in_memory_storage::InMemoryStorage;
+    use sui_types::sui_system_state::validator_pq_pubkey::{
+        ValidatorPqPubkeyRole, pq_public_key_field_for_testing,
+    };
+
+    // The committee has a post-quantum public key on chain. The epoch start state holds it only
+    // if the protocol config of the epoch enables the keys on the chain.
+    #[tokio::test]
+    async fn test_epoch_start_state_has_pq_pubkeys_only_if_enabled() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let system_state = || {
+            let mut system_state = state.get_sui_system_state_object_for_testing().unwrap();
+            let validator = match &mut system_state {
+                SuiSystemState::V1(inner) => &mut inner.validators.active_validators[0],
+                SuiSystemState::V2(inner) => &mut inner.validators.active_validators[0],
+                #[cfg(msim)]
+                _ => unreachable!(),
+            };
+            validator.metadata.extra_fields.size = 1;
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            let extra_fields = validator.metadata.extra_fields.id.id.bytes;
+            (system_state, authority, extra_fields)
+        };
+        let (_, authority, extra_fields) = system_state();
+        let role = ValidatorPqPubkeyRole::Network;
+        let keypair = MLDSA65KeyPair::from_bytes(&[1; 32]).unwrap();
+        let pubkey_bytes = [
+            &[SignatureScheme::MLDSA65.flag()],
+            keypair.public().as_ref(),
+        ]
+        .concat();
+        let version = SequenceNumber::from_u64(5);
+        let store = InMemoryStorage::new(vec![pq_public_key_field_for_testing(
+            extra_fields,
+            role,
+            version,
+            pubkey_bytes.clone(),
+        )]);
+        let epoch_start_state = |chain| {
+            let (system_state, _, _) = system_state();
+            assert_eq!(system_state.protocol_version(), 147);
+            new_epoch_start_system_state(system_state, version, chain, &store).unwrap()
+        };
+
+        let enabled = epoch_start_state(Chain::Unknown);
+        assert!(matches!(enabled, EpochStartSystemState::V2(_)));
+        assert_eq!(
+            enabled
+                .get_pq_public_key(&authority, role)
+                .map(|pubkey| pubkey.to_bytes()),
+            Some(pubkey_bytes)
+        );
+
+        for chain in [Chain::Mainnet, Chain::Testnet] {
+            let disabled = epoch_start_state(chain);
+            assert!(matches!(disabled, EpochStartSystemState::V1(_)));
+            assert_eq!(disabled.get_pq_public_key(&authority, role), None);
+        }
+    }
+}

@@ -1689,10 +1689,13 @@ impl TestClusterBuilder {
         self
     }
 
-    /// Sets the expensive safety checks that the validators and the fullnodes of the cluster
-    /// run. The config replaces the defaults of both: a validator has
-    /// `ExpensiveSafetyCheckConfig::default()` and a fullnode has
-    /// `ExpensiveSafetyCheckConfig::new_enable_all()`.
+    /// Sets the expensive safety checks of the nodes that this builder configures: the
+    /// validators of the network config that it builds, and the fullnodes. The config replaces
+    /// the defaults of both: a validator has `ExpensiveSafetyCheckConfig::default()` and a
+    /// fullnode has `ExpensiveSafetyCheckConfig::new_enable_all()`.
+    ///
+    /// It does not apply to the validators of a network config from `set_network_config`, or
+    /// to a validator that `TestCluster::spawn_new_validator` adds later.
     pub fn with_expensive_safety_check_config(
         mut self,
         config: ExpensiveSafetyCheckConfig,

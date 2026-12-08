@@ -343,7 +343,9 @@ impl<R> SwarmBuilder<R> {
         self
     }
 
-    /// Sets the expensive safety checks of every validator and fullnode.
+    /// Sets the expensive safety checks of the validators of the network config that this
+    /// builder builds, and of the fullnodes. It does not apply to the validators of a network
+    /// config from `with_network_config`.
     pub fn with_expensive_safety_check_config(
         mut self,
         config: ExpensiveSafetyCheckConfig,

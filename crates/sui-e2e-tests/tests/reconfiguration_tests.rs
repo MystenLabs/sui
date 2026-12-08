@@ -1926,13 +1926,16 @@ async fn test_validator_pq_pubkeys_in_restored_epoch_start_state() {
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     test_cluster.trigger_reconfiguration().await;
 
-    // The restored database has the live objects of the fullnode.
+    // The restored database has the live objects of the fullnode. The fullnode keeps executing
+    // checkpoints during the copy. Only an epoch change or a transaction of a validator writes
+    // the Sui system state object, its inner object and the key fields, and neither runs here,
+    // so the copy holds them at one version.
     let (objects, last_checkpoint, genesis_committee, chain) =
         test_cluster.fullnode_handle.sui_node.with(|node| {
             let state = node.state();
             let objects: Vec<_> = state
                 .get_global_state_hash_store()
-                .iter_live_object_set(false)
+                .iter_cached_live_object_set_for_testing(false)
                 .filter_map(|object| match object {
                     LiveObject::Normal(object) => Some(object),
                     LiveObject::Wrapped(_) => None,
