@@ -39,7 +39,9 @@ pub fn new_epoch_start_system_state(
     chain: Chain,
     object_resolver: &dyn RuntimeObjectResolver,
 ) -> SuiResult<EpochStartSystemState> {
-    // A node that does not support the protocol version shuts down when it starts the epoch.
+    // The state of a protocol version that this binary does not support has no keys. The caller
+    // must not let a node run the epoch with it: a node shuts down when it starts the epoch,
+    // and the snapshot restore rejects the snapshot.
     let validator_pq_pubkeys =
         ProtocolConfig::get_for_version_if_supported(system_state.protocol_version().into(), chain)
             .is_some_and(|protocol_config| protocol_config.validator_pq_pubkeys());

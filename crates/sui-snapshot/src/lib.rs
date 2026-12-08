@@ -31,7 +31,7 @@ use sui_core::authority::epoch_start_configuration::new_epoch_start_system_state
 use sui_core::checkpoints::CheckpointStore;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::global_state_hasher::WrappedObject;
-use sui_protocol_config::Chain;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_storage::object_store::util::path_to_filesystem;
 use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
 use sui_types::base_types::{EpochId, ObjectID, SequenceNumber};
@@ -43,6 +43,7 @@ use sui_types::storage::{
     BackingPackageStore, PackageObject, RuntimeObjectResolver, check_child_object_owner,
     load_package_object_from_object_store,
 };
+use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::sui_system_state::get_sui_system_state_and_object_version;
 use tokio::time::Instant;
@@ -283,6 +284,15 @@ pub async fn setup_db_state(
     // is complete and live object set state is downloaded to local store
     let (system_state_object, system_state_object_version) =
         get_sui_system_state_and_object_version(&perpetual_db)?;
+    // The format of the epoch start state depends on the protocol config of the epoch. A node
+    // that later opens the database does not rebuild the state.
+    let protocol_version = system_state_object.protocol_version();
+    if ProtocolConfig::get_for_version_if_supported(protocol_version.into(), chain).is_none() {
+        anyhow::bail!(
+            "The snapshot is at protocol version {protocol_version}, which this binary does not \
+            support. Restore the snapshot with a newer binary."
+        );
+    }
     let new_epoch_start_state = new_epoch_start_system_state(
         system_state_object,
         system_state_object_version,

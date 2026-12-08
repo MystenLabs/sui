@@ -12,7 +12,7 @@ use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{SequenceNumber, SuiAddress};
 use crate::crypto::{DefaultHash, SignatureScheme};
 use crate::dynamic_field::DynamicFieldKey;
-use crate::error::{SuiErrorKind, SuiResult};
+use crate::error::SuiResult;
 use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
@@ -201,17 +201,49 @@ impl MoveTypeTagTrait for PqPubkeyKey {
     }
 }
 
-/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
+/// Reads the post-quantum public keys that the validator with `metadata` uses, for every role
+/// that it has a key for.
 ///
-/// The key is read as of `system_state_object_version`, a version of the Sui system state object
-/// (not the version of its inner type). The epoch change replaces the current key with the staged
-/// key, so the latest key can belong to a later epoch than the system state that the caller
-/// holds. The node must still hold the objects of that version: the result is not defined for a
-/// version that the pruner removed.
+/// The keys are read as of `system_state_object_version`, a version of the Sui system state
+/// object (not the version of its inner type). The epoch change replaces the current key with
+/// the staged key, so the latest key can belong to a later epoch than the system state that the
+/// caller holds. The node must still hold the objects of that version: the result is not
+/// defined for a version that the pruner removed.
 ///
 /// A node reads the keys of the committee once for each epoch, when it builds the
 /// `EpochStartSystemState` of the epoch. Code that needs a key during the epoch reads it from
 /// that state.
+///
+/// An error means that the store could not be read, so the caller does not know the keys of
+/// the validator.
+pub fn get_validator_pq_public_keys(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_object_version: SequenceNumber,
+) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
+    let mut pubkeys = vec![];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // lookups for that validator.
+    if metadata.extra_fields.size == 0 {
+        return Ok(pubkeys);
+    }
+    for role in ValidatorPqPubkeyRole::ALL {
+        if let Some(pubkey) = read_pq_public_key(
+            object_resolver,
+            metadata,
+            system_state_object_version,
+            role,
+            false,
+        )? {
+            pubkeys.push((role, pubkey));
+        }
+    }
+    Ok(pubkeys)
+}
+
+/// Reads the post-quantum public key that the validator with `metadata` uses for `role`, as of
+/// `system_state_object_version`.
+#[cfg(feature = "testing")]
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -245,45 +277,9 @@ pub fn get_validator_next_epoch_pq_public_key(
     )
 }
 
-/// Reads the post-quantum public keys that the validator with `metadata` uses, as of
-/// `system_state_object_version`, for every role that it has a key for.
-///
-/// A key whose stored bytes this binary cannot parse is left out, for example a key of a scheme
-/// that it does not know. An error means that the store could not be read, so the caller does
-/// not know the keys of the validator.
-pub fn get_validator_pq_public_keys(
-    object_resolver: &dyn RuntimeObjectResolver,
-    metadata: &ValidatorMetadataV1,
-    system_state_object_version: SequenceNumber,
-) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
-    let mut pubkeys = vec![];
-    // The bag of a validator without post-quantum public keys is empty. The check avoids the
-    // lookups for that validator.
-    if metadata.extra_fields.size == 0 {
-        return Ok(pubkeys);
-    }
-    for role in ValidatorPqPubkeyRole::ALL {
-        let Some(bytes) = read_pq_public_key_bytes(
-            object_resolver,
-            metadata,
-            system_state_object_version,
-            role,
-            false,
-        )?
-        else {
-            continue;
-        };
-        match ValidatorPqPublicKey::from_bytes(&bytes) {
-            Ok(pubkey) => pubkeys.push((role, pubkey)),
-            Err(_) => error!(
-                "Validator {} has an unsupported post-quantum public key for role {:?}",
-                metadata.sui_address, role
-            ),
-        }
-    }
-    Ok(pubkeys)
-}
-
+/// Reads one key. A key whose stored bytes this binary cannot parse reads as no key, for
+/// example a key of a scheme that the binary does not know. An error means that the store
+/// could not be read.
 fn read_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -301,12 +297,14 @@ fn read_pq_public_key(
     else {
         return Ok(None);
     };
-    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).map_err(|_| {
-        SuiErrorKind::SuiSystemStateReadError(format!(
-            "Unsupported post-quantum public key of role {role:?}"
-        ))
-    })?;
-    Ok(Some(pubkey))
+    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).ok();
+    if pubkey.is_none() {
+        error!(
+            "Validator {} has an unsupported post-quantum public key for role {:?}",
+            metadata.sui_address, role
+        );
+    }
+    Ok(pubkey)
 }
 
 /// Reads the stored bytes of a post-quantum public key: the flag of its scheme and the key.

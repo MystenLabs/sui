@@ -303,8 +303,9 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
 
 /// `EpochStartSystemStateV1` and the post-quantum public keys of the committee.
 ///
-/// The keys are not in the Sui system state object. The node reads them from the store when it
-/// builds this state, so that code that needs a key during the epoch does not read the store.
+/// The keys are dynamic fields under the Sui system state object. The node reads them when it
+/// builds this state, as of the version of that object that the state is built from, so that
+/// code that needs a key during the epoch does not read the store.
 #[derive(Serialize, Deserialize, Eq, PartialEq)]
 pub struct EpochStartSystemStateV2 {
     state: EpochStartSystemStateV1,

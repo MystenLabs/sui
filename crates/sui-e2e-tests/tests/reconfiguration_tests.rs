@@ -1979,6 +1979,9 @@ async fn test_validator_candidate_pq_pubkey() {
 
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, protocol, false),
-        Some(pubkey)
+        Some(pubkey.clone())
     );
+    // The epoch in which the candidate joins the committee starts with its key.
+    let authority = AuthorityName::from(new_validator.key_pair.public());
+    assert_epoch_start_pq_pubkey(&test_cluster, &authority, protocol, Some(&pubkey));
 }

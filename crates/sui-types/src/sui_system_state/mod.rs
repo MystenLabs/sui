@@ -233,12 +233,13 @@ impl SuiSystemState {
     }
 
     /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds
-    /// the post-quantum public keys of the committee, which the Sui system state object does not
-    /// hold.
+    /// the post-quantum public keys of the committee. The keys are dynamic fields under the Sui
+    /// system state object, so this state does not hold them and they are read from
+    /// `object_resolver`.
     ///
     /// The keys are read as of `system_state_object_version`, the version of the Sui system
-    /// state object that this state was read from. `get_sui_system_state_and_object_version`
-    /// returns both.
+    /// state object that this state was read from, so that they belong to the same epoch as
+    /// this state. `get_sui_system_state_and_object_version` returns both.
     pub fn into_epoch_start_state_with_pq_pubkeys(
         self,
         object_resolver: &dyn RuntimeObjectResolver,

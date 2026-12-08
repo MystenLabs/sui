@@ -5,6 +5,7 @@ use super::*;
 use crate::base_types::{EpochId, MoveObjectType, ObjectID, TransactionDigest};
 use crate::collection_types::Bag;
 use crate::dynamic_field::DynamicFieldInfo;
+use crate::error::SuiErrorKind;
 use crate::id::UID;
 use crate::object::{MoveObject, Object, Owner};
 use crate::storage::{BackingPackageStore, PackageObject, check_child_object_owner};
