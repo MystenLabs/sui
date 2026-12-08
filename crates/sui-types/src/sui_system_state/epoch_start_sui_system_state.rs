@@ -42,7 +42,8 @@ pub trait EpochStartSystemStateTrait {
 }
 
 /// This type captures the minimum amount of information from SuiSystemState, and from the
-/// dynamic fields under it, needed by a validator to run the protocol. This allows us to decouple from the actual SuiSystemState type, and hence
+/// dynamic fields under it, needed by a validator to run the protocol. This allows us to
+/// decouple from the actual SuiSystemState type, and hence
 /// do not need to evolve it when we upgrade the SuiSystemState type.
 /// Evolving EpochStartSystemState is also a lot easier in that we could add optional fields
 /// and fill them with None for older versions. When we absolutely must delete fields, we could

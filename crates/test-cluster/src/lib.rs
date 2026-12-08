@@ -1689,10 +1689,10 @@ impl TestClusterBuilder {
         self
     }
 
-    /// Sets the expensive safety checks of every validator and fullnode. A test needs this to
-    /// turn off the SUI conservation check when a transaction with a storage charge runs in
-    /// an epoch that ends in safe mode: the storage fund does not get the charge before the
-    /// next epoch change that succeeds.
+    /// Sets the expensive safety checks that the validators and the fullnodes of the cluster
+    /// run. The config replaces the defaults of both: a validator has
+    /// `ExpensiveSafetyCheckConfig::default()` and a fullnode has
+    /// `ExpensiveSafetyCheckConfig::new_enable_all()`.
     pub fn with_expensive_safety_check_config(
         mut self,
         config: ExpensiveSafetyCheckConfig,

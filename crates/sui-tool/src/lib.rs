@@ -852,7 +852,11 @@ pub async fn download_formal_snapshot(
     // support. This check rejects it before the download. The checkpoint is not verified here.
     let last_checkpoint_seq_num = *end_of_epoch_checkpoint_seq_nums
         .get(epoch as usize)
-        .ok_or_else(|| anyhow!("Epoch {epoch} has no last checkpoint in the checkpoint store"))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "Epoch {epoch} has no last checkpoint in the end of epoch data at {ingestion_url}"
+            )
+        })?;
     let last_checkpoint = fetch_checkpoint(
         &build_object_store(ingestion_url, vec![], vec![]),
         last_checkpoint_seq_num,
