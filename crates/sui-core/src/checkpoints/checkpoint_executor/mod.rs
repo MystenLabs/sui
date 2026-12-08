@@ -33,7 +33,7 @@ use sui_types::{
 use tokio::task::JoinError;
 
 use sui_config::node::{CheckpointExecutorConfig, RunWithRange};
-use sui_macros::fail_point;
+use sui_macros::{fail_point, fail_point_async};
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::execution_status::{ExecutionErrorKind, ExecutionFailure, ExecutionStatus};
@@ -581,6 +581,7 @@ impl CheckpointExecutor {
         };
 
         self.metrics.checkpoint_executor_validator_path.inc();
+        fail_point_async!("checkpoint-executor-before-execute");
 
         // Check for fork
         assert_checkpoint_not_forked(
@@ -955,6 +956,7 @@ impl CheckpointExecutor {
                                 digest: *expected_fx_digest,
                                 checkpoint_seq: ckpt_state.data.checkpoint.sequence_number,
                             })
+                            .with_checkpoint_seq(ckpt_state.data.checkpoint.sequence_number)
                             .with_barrier_dependencies(barrier_deps);
 
                         // Check if the expected effects indicate insufficient balance
@@ -1063,7 +1065,8 @@ impl CheckpointExecutor {
                     .with_expected_effects(ExpectedEffectsDigest::Certified {
                         digest: change_epoch_fx.digest(),
                         checkpoint_seq,
-                    }),
+                    })
+                    .with_checkpoint_seq(checkpoint_seq),
             )],
             &self.epoch_store,
         );

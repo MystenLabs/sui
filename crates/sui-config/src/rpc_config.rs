@@ -155,11 +155,14 @@ pub struct RpcConfig {
     ///
     /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` for
     ///   checkpoints above the object pruning watermark.
-    /// - `executed`: also the subscription APIs, which stream each checkpoint
-    ///   once this validator has executed it, usually before certification,
-    ///   and reads of live state (`GetObject`, `BatchGetObjects`, `GetEpoch`,
-    ///   `GetProtocolConfig`, `GetPackage`, `GetDatatype`, `GetFunction`,
-    ///   `LookupName`, `ReverseLookupName`, `VerifySignature`).
+    /// - `executed`: also `SubscribeCheckpoints` (which streams each
+    ///   checkpoint once this validator has executed it, usually before
+    ///   certification), `SubscribeTransactions` and `SubscribeEvents` (which
+    ///   stream each transaction and its events as soon as this validator
+    ///   executes it, in causal completion order, with checkpoint-boundary
+    ///   watermarks), and reads of live state (`GetObject`, `BatchGetObjects`,
+    ///   `GetEpoch`, `GetProtocolConfig`, `GetPackage`, `GetDatatype`,
+    ///   `GetFunction`, `LookupName`, `ReverseLookupName`, `VerifySignature`).
     ///
     /// A method requested at a level it is not served at is refused with
     /// `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), and
@@ -168,9 +171,8 @@ pub struct RpcConfig {
     /// its methods get a bare `UNIMPLEMENTED`.
     ///
     /// The full design adds `ordered` streams of transactions as soon as
-    /// consensus assigns them a checkpoint, before execution; `executed`
-    /// transaction streams that emit each transaction as it runs; and
-    /// certified streams from validators.
+    /// consensus assigns them a checkpoint, before execution, and certified
+    /// streams from validators.
     ///
     /// Valid only on validators. Defaults to `false`.
     #[serde(skip_serializing_if = "Option::is_none")]

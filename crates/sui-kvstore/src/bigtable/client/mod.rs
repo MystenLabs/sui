@@ -29,6 +29,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use gcp_auth::TokenProvider;
+use mysten_common::ZipDebugEqIteratorExt;
 use prometheus::Registry;
 use sui_futures::task::TaskGuard;
 use sui_inverted_index::ScanDirection;
@@ -572,6 +573,82 @@ impl BigTableClient {
             }
         }
         Ok(None)
+    }
+
+    /// Set the `contents` of each of `checkpoints`, read with every column, to the contents
+    /// rebuilt from its contents column and the user signatures in its transactions' rows, and
+    /// check them against the summary's `content_digest`.
+    async fn rebuild_checkpoint_contents(
+        &mut self,
+        checkpoints: &mut [CheckpointData],
+    ) -> Result<()> {
+        let mut contents_without_signatures = Vec::with_capacity(checkpoints.len());
+        let mut digests = vec![];
+        for checkpoint in checkpoints.iter_mut() {
+            let sequence_number = checkpoint
+                .summary
+                .as_ref()
+                .context("checkpoint summary column missing")?
+                .sequence_number;
+            let contents = checkpoint
+                .take_contents_without_signatures()
+                .with_context(|| {
+                    format!("checkpoint {sequence_number} contents columns missing")
+                })?;
+            digests.extend(contents.iter().map(|digests| digests.transaction));
+            contents_without_signatures.push(contents);
+        }
+
+        // The stream splits the digests into requests small enough for BigTable's request size
+        // limit, which a batch of checkpoints can exceed.
+        let mut signatures_by_digest = HashMap::with_capacity(digests.len());
+        let transactions = self
+            .get_transactions_stream(
+                digests,
+                Some(Self::column_filter(&[
+                    tables::transactions::col::SIGNATURES,
+                ])),
+            )
+            .await?;
+        futures::pin_mut!(transactions);
+        while let Some((digest, transaction)) = transactions.try_next().await? {
+            if let Some(signatures) = transaction.signatures {
+                signatures_by_digest.insert(digest, signatures);
+            }
+        }
+
+        for (checkpoint, contents) in checkpoints
+            .iter_mut()
+            .zip_debug_eq(contents_without_signatures)
+        {
+            let summary = checkpoint
+                .summary
+                .as_ref()
+                .context("checkpoint summary column missing")?;
+            let user_signatures = contents
+                .iter()
+                .map(|digests| {
+                    signatures_by_digest
+                        .remove(&digests.transaction)
+                        .with_context(|| {
+                            format!(
+                                "transaction {} has no `sg` cell in the transactions table",
+                                digests.transaction
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let rebuilt = contents
+                .with_signatures(user_signatures, &summary.content_digest)
+                .with_context(|| {
+                    format!(
+                        "checkpoint {}: rebuilding contents",
+                        summary.sequence_number
+                    )
+                })?;
+            checkpoint.contents = Some(rebuilt);
+        }
+        Ok(())
     }
 
     /// Read the raw cells of a pipeline's watermark row. Returns an empty vec when the row
@@ -2115,14 +2192,24 @@ impl KeyValueStoreReader for BigTableClient {
         &mut self,
         sequence_numbers: &[CheckpointSequenceNumber],
     ) -> Result<Vec<CheckpointData>> {
-        self.get_checkpoints_filtered(sequence_numbers, None).await
+        let mut checkpoints = self
+            .get_checkpoints_filtered(sequence_numbers, None)
+            .await?;
+        self.rebuild_checkpoint_contents(&mut checkpoints).await?;
+        Ok(checkpoints)
     }
 
     async fn get_checkpoint_by_digest(
         &mut self,
         digest: CheckpointDigest,
     ) -> Result<Option<CheckpointData>> {
-        self.get_checkpoint_by_digest_filtered(digest, None).await
+        let Some(mut checkpoint) = self.get_checkpoint_by_digest_filtered(digest, None).await?
+        else {
+            return Ok(None);
+        };
+        self.rebuild_checkpoint_contents(std::slice::from_mut(&mut checkpoint))
+            .await?;
+        Ok(Some(checkpoint))
     }
 
     async fn get_watermark_for_pipelines(
@@ -4102,5 +4189,87 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// `get_checkpoints` and `get_checkpoint_by_digest` return each checkpoint's contents,
+    /// with its user signatures, for a row with only `c`, only `cs`, or both.
+    #[tokio::test]
+    async fn checkpoint_reads_rebuild_contents_from_any_contents_column() {
+        use crate::testing::{
+            ContentsColumns, checkpoints_with_user_signatures, insert_checkpoint_rows_with,
+        };
+
+        for contents_columns in [
+            ContentsColumns::OnlyC,
+            ContentsColumns::OnlyCs,
+            ContentsColumns::Both,
+        ] {
+            let mock = MockBigtableServer::new();
+            let (addr, server) = mock.start().await.unwrap();
+            let mut client = BigTableClient::new_local(addr.to_string(), "test".to_string())
+                .await
+                .unwrap();
+            let checkpoints = checkpoints_with_user_signatures();
+            for checkpoint in &checkpoints {
+                insert_checkpoint_rows_with(&mock, checkpoint, contents_columns).await;
+                mock.insert_row(
+                    tables::checkpoints_by_digest::NAME,
+                    tables::checkpoints_by_digest::encode_key(checkpoint.summary.digest()),
+                    tables::checkpoints_by_digest::encode(checkpoint.summary.sequence_number),
+                )
+                .await;
+            }
+            let expected: Vec<_> = checkpoints
+                .iter()
+                .map(|checkpoint| Some(checkpoint.contents.clone()))
+                .collect();
+
+            let read: Vec<_> = client
+                .get_checkpoints(&[0, 1])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|checkpoint| checkpoint.contents)
+                .collect();
+            assert_eq!(read, expected, "{contents_columns:?}");
+
+            let by_digest = client
+                .get_checkpoint_by_digest(*checkpoints[0].summary.digest())
+                .await
+                .unwrap()
+                .expect("checkpoint 0 is indexed by digest");
+            assert_eq!(by_digest.contents, expected[0], "{contents_columns:?}");
+            server.abort();
+        }
+    }
+
+    /// A checkpoint whose transactions have no `transactions` rows fails to read instead of
+    /// returning contents without their signatures.
+    #[tokio::test]
+    async fn checkpoint_read_without_transaction_rows_is_an_error() {
+        let mock = MockBigtableServer::new();
+        let (addr, server) = mock.start().await.unwrap();
+        let mut client = BigTableClient::new_local(addr.to_string(), "test".to_string())
+            .await
+            .unwrap();
+        let [checkpoint, _] = crate::testing::checkpoints_with_user_signatures();
+        mock.insert_row(
+            tables::checkpoints::NAME,
+            tables::checkpoints::encode_key(checkpoint.summary.sequence_number),
+            tables::checkpoints::encode(
+                checkpoint.summary.data(),
+                checkpoint.summary.auth_sig(),
+                &checkpoint.contents,
+            )
+            .unwrap(),
+        )
+        .await;
+
+        let error = client
+            .get_checkpoints(&[checkpoint.summary.sequence_number])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("has no `sg` cell"), "{error:#}");
+        server.abort();
     }
 }

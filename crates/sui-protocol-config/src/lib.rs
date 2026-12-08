@@ -457,7 +457,7 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
-// Version 147:
+// Version 147: Let validators register post-quantum public keys in their metadata on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1300,6 +1300,10 @@ struct FeatureFlags {
     // of the BLS12-381 protocol public key.
     #[serde(skip_serializing_if = "is_false")]
     validator_metadata_require_compressed_protocol_pubkey: bool,
+
+    // If true, validators can register post-quantum public keys in their metadata.
+    #[serde(skip_serializing_if = "is_false")]
+    validator_pq_pubkeys: bool,
 
     // If true, defer transactions with unpaid consensus amplification
     // (where duplicate count exceeds gas_price / RGP + 1)
@@ -5228,7 +5232,11 @@ impl ProtocolConfig {
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
                 }
-                147 => {}
+                147 => {
+                    if chain != Chain::Mainnet && chain != Chain::Testnet {
+                        cfg.feature_flags.validator_pq_pubkeys = true;
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.

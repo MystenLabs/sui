@@ -234,14 +234,35 @@ pub struct BigTableIndexer {
 #[derive(Clone, Debug)]
 pub struct CheckpointData {
     pub summary: Option<CheckpointSummary>,
-    /// From the `c` column. Rows written without it have only
-    /// [`Self::contents_without_signatures`].
+    /// The checkpoint contents with user signatures. A raw row read, such as
+    /// [`BigTableClient::get_checkpoints_filtered`], takes them from the `c` column, which only
+    /// rows written by older indexer versions have. [`KeyValueStoreReader::get_checkpoints`]
+    /// and [`KeyValueStoreReader::get_checkpoint_by_digest`] rebuild them from the row and the
+    /// user signatures in the `transactions` table.
     pub contents: Option<CheckpointContents>,
     pub signatures: Option<AuthorityStrongQuorumSignInfo>,
     /// From the `cs` column: the contents without user signatures, which
     /// [`tables::checkpoints::ContentsWithoutSignatures::with_signatures`] rebuilds from the
     /// signatures in each transaction's `transactions` row.
     pub contents_without_signatures: Option<tables::checkpoints::ContentsWithoutSignatures>,
+}
+
+impl CheckpointData {
+    /// Take the contents without user signatures out of a raw row: the `cs` column, or for a
+    /// row without `cs`, the `c` column with its signatures dropped. The indexer writes only
+    /// `cs`, but historical rows written before `cs` existed have only `c` and are not
+    /// backfilled, so `c` stays a valid source. Leaves both
+    /// [`Self::contents_without_signatures`] and [`Self::contents`] empty.
+    pub fn take_contents_without_signatures(
+        &mut self,
+    ) -> Option<tables::checkpoints::ContentsWithoutSignatures> {
+        let contents = self.contents.take();
+        self.contents_without_signatures.take().or_else(|| {
+            contents
+                .as_ref()
+                .map(tables::checkpoints::ContentsWithoutSignatures::new)
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -390,10 +411,16 @@ pub trait KeyValueStoreReader {
         &mut self,
         transactions: &[TransactionDigest],
     ) -> Result<Vec<TransactionData>>;
+    /// The checkpoints in `sequence_numbers` that exist, with every column. Their `contents` are
+    /// rebuilt from each row's contents column and its transactions' user signatures, and
+    /// checked against the summary's `content_digest`. Their `contents_without_signatures` is
+    /// empty. A checkpoint whose transactions the transactions pipeline has not yet written is
+    /// an error, so callers should stay at or below that pipeline's watermark.
     async fn get_checkpoints(
         &mut self,
         sequence_numbers: &[CheckpointSequenceNumber],
     ) -> Result<Vec<CheckpointData>>;
+    /// The checkpoint with `digest`, if it exists, read as by [`Self::get_checkpoints`].
     async fn get_checkpoint_by_digest(
         &mut self,
         digest: CheckpointDigest,

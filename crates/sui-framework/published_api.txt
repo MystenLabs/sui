@@ -310,6 +310,12 @@ update_validator_next_epoch_network_pubkey
 update_candidate_validator_network_pubkey
 	public entry fun
 	0x3::sui_system
+update_validator_next_epoch_pq_pubkey
+	entry fun
+	0x3::sui_system
+update_candidate_validator_pq_pubkey
+	entry fun
+	0x3::sui_system
 validator_address_by_pool_id
 	public fun
 	0x3::sui_system
@@ -496,6 +502,12 @@ update_validator_next_epoch_network_pubkey
 update_candidate_validator_network_pubkey
 	public(package) fun
 	0x3::sui_system_state_inner
+update_validator_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::sui_system_state_inner
+update_candidate_validator_pq_pubkey
+	public(package) fun
+	0x3::sui_system_state_inner
 advance_epoch
 	public(package) fun
 	0x3::sui_system_state_inner
@@ -566,6 +578,9 @@ extra_fields_mut
 	public(package) fun
 	0x3::sui_system_state_inner
 ValidatorMetadata
+	public struct
+	0x3::validator
+PqPubkeyKey
 	public struct
 	0x3::validator
 Validator
@@ -694,6 +709,12 @@ next_epoch_protocol_pubkey_bytes
 next_epoch_proof_of_possession
 	public fun
 	0x3::validator
+pq_pubkeys
+	public(package) fun
+	0x3::validator
+metadata_pq_pubkey
+	fun
+	0x3::validator
 next_epoch_network_pubkey_bytes
 	public fun
 	0x3::validator
@@ -799,7 +820,25 @@ update_next_epoch_worker_pubkey
 update_candidate_worker_pubkey
 	public(package) fun
 	0x3::validator
+update_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::validator
+update_candidate_pq_pubkey
+	public(package) fun
+	0x3::validator
+set_pq_pubkey
+	fun
+	0x3::validator
+replace_pq_pubkey
+	fun
+	0x3::validator
+validate_pq_pubkey
+	fun
+	0x3::validator
 effectuate_staged_metadata
+	public(package) fun
+	0x3::validator
+effectuate_staged_pq_pubkeys
 	public(package) fun
 	0x3::validator
 validate_metadata
@@ -848,6 +887,9 @@ ValidatorLeaveEvent
 	public struct
 	0x3::validator_set
 VotingPowerAdmissionStartEpochKey
+	public struct
+	0x3::validator_set
+RegisteredPqPubkey
 	public struct
 	0x3::validator_set
 new
@@ -963,6 +1005,18 @@ pending_validator
 	0x3::validator_set
 pending_validator_mut
 	public(package) fun
+	0x3::validator_set
+update_validator_next_epoch_pq_pubkey
+	public(package) fun
+	0x3::validator_set
+update_candidate_validator_pq_pubkey
+	public(package) fun
+	0x3::validator_set
+register_pq_pubkey
+	fun
+	0x3::validator_set
+unregister_pq_pubkey
+	fun
 	0x3::validator_set
 candidate_validator
 	public(package) fun

@@ -60,8 +60,20 @@ const CACHE_CHECKPOINT_WINDOW: u64 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RenderItem {
     Checkpoint,
-    Transaction { tx_index: u32 },
-    Event { tx_index: u32, event_index: u32 },
+    Transaction {
+        tx_index: u32,
+    },
+    Event {
+        tx_index: u32,
+        event_index: u32,
+    },
+    ExecutedTransaction {
+        sequence_number: u64,
+    },
+    ExecutedEvent {
+        sequence_number: u64,
+        event_index: u32,
+    },
 }
 
 /// Compact, copyable key for one pre-encoded subscription payload.

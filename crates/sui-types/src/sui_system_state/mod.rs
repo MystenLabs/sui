@@ -30,6 +30,7 @@ pub mod mock;
 pub mod sui_system_state_inner_v1;
 pub mod sui_system_state_inner_v2;
 pub mod sui_system_state_summary;
+pub mod validator_pq_pubkey;
 
 #[cfg(msim)]
 mod simtest_sui_system_state_inner;

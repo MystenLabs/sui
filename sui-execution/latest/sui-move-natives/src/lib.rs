@@ -1510,11 +1510,18 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
                     func,
                 )
             });
-    let sui_system_natives: &[(&str, &str, NativeFunction)] = &[(
-        "validator",
-        "validate_metadata_bcs",
-        make_native!(validator::validate_metadata_bcs),
-    )];
+    let sui_system_natives: &[(&str, &str, NativeFunction)] = &[
+        (
+            "validator",
+            "validate_metadata_bcs",
+            make_native!(validator::validate_metadata_bcs),
+        ),
+        (
+            "validator",
+            "validate_pq_pubkey",
+            make_native!(validator::validate_pq_pubkey),
+        ),
+    ];
     sui_system_natives
         .iter()
         .cloned()
