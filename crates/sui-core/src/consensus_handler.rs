@@ -2854,15 +2854,18 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         // are only written at commit end), so this replaces the per-transaction
         // quarantine+DB lookup that try_acquire_owned_object_locks_post_consensus used to
         // do. Over-reading refs of transactions that are later filtered out is harmless.
+        // Copies of a transaction share owned refs, so they are computed once per
+        // (digest, immutable-object claim) and reused for lock acquisition below.
+        let mut owned_refs_cache = OwnedRefsCache::default();
         let existing_locks = {
             let mut prefetch_refs: Vec<ObjectRef> = Vec::new();
             for (_block, parsed_transactions) in &block_transactions {
                 for parsed in parsed_transactions {
                     if let ConsensusTransactionKind::UserTransactionV2(tx_with_claims) =
                         &parsed.transaction.kind
-                        && let Some(refs) = owned_object_refs_to_lock(tx_with_claims)
+                        && let (true, Some(refs)) = owned_refs_cache.get_or_compute(tx_with_claims)
                     {
-                        prefetch_refs.extend(refs);
+                        prefetch_refs.extend_from_slice(refs);
                     }
                 }
             }
@@ -3073,7 +3076,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     &parsed.transaction.kind
                 {
                     let tx = tx_with_claims.tx();
-                    let Some(owned_object_refs) = owned_object_refs_to_lock(tx_with_claims) else {
+                    let (_, owned_object_refs) = owned_refs_cache.get_or_compute(tx_with_claims);
+                    let Some(owned_object_refs) = owned_object_refs else {
                         // Invalid input object error is deterministic across all validators.
                         self.metrics
                             .consensus_handler_dropped_transactions
@@ -3096,7 +3100,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     match self
                         .epoch_store
                         .try_acquire_owned_object_locks_post_consensus(
-                            &owned_object_refs,
+                            owned_object_refs,
                             *tx.digest(),
                             &owned_object_locks,
                             &existing_locks,
@@ -3119,7 +3123,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                                 .map(|obj_ref| obj_ref.0)
                                 .collect();
                             let mut is_intra_commit_conflict = false;
-                            for obj_ref in &owned_object_refs {
+                            for obj_ref in owned_object_refs {
                                 if let Some(holder_digest) = owned_object_locks.get(obj_ref) {
                                     is_intra_commit_conflict = true;
                                     let info = contested_transaction_digests
@@ -3356,7 +3360,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         for VerifiedSequencedConsensusTransaction(transaction) in transactions.into_iter() {
             match transaction.transaction {
                 SequencedConsensusTransactionKind::External(consensus_transaction) => {
-                    match consensus_transaction.kind {
+                    // Deduplication has dropped every other copy, so this does not clone.
+                    match Arc::unwrap_or_clone(consensus_transaction).kind {
                         // === User transactions ===
                         ConsensusTransactionKind::UserTransactionV2(tx) => {
                             // Extract the aliases claim (required) from the claims
@@ -3647,6 +3652,30 @@ fn owned_object_refs_to_lock(
     )
 }
 
+#[derive(Default)]
+struct OwnedRefsCache {
+    refs: HashMap<(TransactionDigest, Vec<ObjectID>), Option<Vec<ObjectRef>>>,
+}
+
+impl OwnedRefsCache {
+    /// Returns whether the entry was newly computed, and the owned refs to lock.
+    fn get_or_compute(
+        &mut self,
+        tx_with_claims: &PlainTransactionWithClaims,
+    ) -> (bool, Option<&[ObjectRef]>) {
+        let key = (
+            *tx_with_claims.tx().digest(),
+            tx_with_claims.get_immutable_objects(),
+        );
+        let mut computed = false;
+        let refs = self.refs.entry(key).or_insert_with(|| {
+            computed = true;
+            owned_object_refs_to_lock(tx_with_claims)
+        });
+        (computed, refs.as_deref())
+    }
+}
+
 /// Label for the `sequencing_certificate_*` metrics.
 pub(crate) fn tx_type_label(transactions: &[ConsensusTransaction]) -> &'static str {
     match transactions {
@@ -3694,7 +3723,8 @@ pub struct SequencedConsensusTransaction {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum SequencedConsensusTransactionKind {
-    External(ConsensusTransaction),
+    // Copies of one transaction in a commit share a value until deduplication drops all but one.
+    External(Arc<ConsensusTransaction>),
     System(VerifiedExecutableTransaction),
 }
 
@@ -3719,7 +3749,7 @@ impl<'de> Deserialize<'de> for SequencedConsensusTransactionKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 enum SerializableSequencedConsensusTransactionKind {
-    External(ConsensusTransaction),
+    External(Arc<ConsensusTransaction>),
     System(TrustedExecutableTransaction),
 }
 
@@ -3779,13 +3809,6 @@ impl SequencedConsensusTransactionKind {
         }
     }
 
-    pub fn get_tracking_id(&self) -> u64 {
-        match self {
-            SequencedConsensusTransactionKind::External(ext) => ext.get_tracking_id(),
-            SequencedConsensusTransactionKind::System(_txn) => 0,
-        }
-    }
-
     pub fn is_executable_transaction(&self) -> bool {
         match self {
             SequencedConsensusTransactionKind::External(ext) => ext.is_user_transaction(),
@@ -3811,6 +3834,13 @@ impl SequencedConsensusTransactionKind {
             SequencedConsensusTransactionKind::System(_) => false,
         }
     }
+
+    pub fn external_kind(&self) -> Option<&ConsensusTransactionKind> {
+        match self {
+            SequencedConsensusTransactionKind::External(ext) => Some(&ext.kind),
+            SequencedConsensusTransactionKind::System(_) => None,
+        }
+    }
 }
 
 impl SequencedConsensusTransaction {
@@ -3831,14 +3861,20 @@ impl SequencedConsensusTransaction {
     }
 
     pub fn try_take_execution_time_observation(&mut self) -> Option<ExecutionTimeObservation> {
-        if let SequencedConsensusTransactionKind::External(ConsensusTransaction {
-            kind: ConsensusTransactionKind::ExecutionTimeObservation(observation),
-            ..
-        }) = &mut self.transaction
-        {
-            Some(std::mem::take(observation))
-        } else {
-            None
+        let SequencedConsensusTransactionKind::External(ext) = &mut self.transaction else {
+            return None;
+        };
+        if !matches!(
+            ext.kind,
+            ConsensusTransactionKind::ExecutionTimeObservation(_)
+        ) {
+            return None;
+        }
+        match &mut Arc::make_mut(ext).kind {
+            ConsensusTransactionKind::ExecutionTimeObservation(observation) => {
+                Some(std::mem::take(observation))
+            }
+            _ => None,
         }
     }
 
@@ -3855,21 +3891,22 @@ impl SequencedConsensusTransaction {
             // which will eventually fail when the randomness state object is not found.
             return false;
         }
-        match &self.transaction {
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV2(txn),
-                ..
-            }) => txn.tx().transaction_data().uses_randomness(),
+        match self.transaction.external_kind() {
+            Some(ConsensusTransactionKind::UserTransactionV2(txn)) => {
+                txn.tx().transaction_data().uses_randomness()
+            }
             _ => false,
         }
     }
 
     pub fn as_consensus_txn(&self) -> Option<&SenderSignedData> {
         match &self.transaction {
-            SequencedConsensusTransactionKind::External(ConsensusTransaction {
-                kind: ConsensusTransactionKind::UserTransactionV2(txn),
-                ..
-            }) if txn.tx().is_consensus_tx() => Some(txn.tx().data()),
+            SequencedConsensusTransactionKind::External(ext) => match &ext.kind {
+                ConsensusTransactionKind::UserTransactionV2(txn) if txn.tx().is_consensus_tx() => {
+                    Some(txn.tx().data())
+                }
+                _ => None,
+            },
             SequencedConsensusTransactionKind::System(txn) if txn.is_consensus_tx() => {
                 Some(txn.data())
             }
@@ -3894,7 +3931,7 @@ impl SequencedConsensusTransaction {
             certificate_author_index: 0,
             certificate_author: AuthorityName::ZERO,
             consensus_index: Default::default(),
-            transaction: SequencedConsensusTransactionKind::External(transaction),
+            transaction: SequencedConsensusTransactionKind::External(Arc::new(transaction)),
         }
     }
 }
@@ -3963,9 +4000,13 @@ mod tests {
         },
     };
 
+    use fastcrypto::traits::KeyPair as _;
     use sui_types::SUI_RANDOMNESS_STATE_OBJECT_ID;
+    use sui_types::crypto::{AuthorityKeyPair, get_key_pair};
     use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
-    use sui_types::transaction::{ObjectArg, SharedObjectMutability};
+    use sui_types::transaction::{
+        ObjectArg, SharedObjectMutability, TransactionClaim, VerifiedTransactionWithAliases,
+    };
 
     use super::*;
     use crate::{
@@ -4567,6 +4608,202 @@ mod tests {
         )
         .await
         .expect("processed notification for dropped transaction should resolve");
+    }
+
+    #[sim_test]
+    async fn test_duplicate_copies_share_owned_lock_acquisition() {
+        telemetry_subscribers::init_for_testing();
+
+        let (sender, keypair) = deterministic_random_account_key();
+        let gas_objects: Vec<Object> = (0..3)
+            .map(|_| Object::with_id_owner_for_testing(ObjectID::random(), sender))
+            .collect();
+        let owned_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let mut all_objects = gas_objects.clone();
+        all_objects.push(owned_object.clone());
+
+        let state = TestAuthorityBuilder::new()
+            .with_starting_objects(&all_objects)
+            .build()
+            .await;
+        let epoch_store = state.epoch_store_for_testing();
+        let owned_object_ref = state
+            .get_object(&owned_object.id())
+            .unwrap()
+            .compute_object_reference();
+
+        let winner = test_user_transaction(
+            &state,
+            sender,
+            &keypair,
+            gas_objects[0].clone(),
+            vec![owned_object.clone()],
+        )
+        .await;
+        let loser = test_user_transaction(
+            &state,
+            sender,
+            &keypair,
+            gas_objects[1].clone(),
+            vec![owned_object.clone()],
+        )
+        .await;
+        let unrelated =
+            test_user_transaction(&state, sender, &keypair, gas_objects[2].clone(), vec![]).await;
+        let winner_digest = *winner.tx().digest();
+
+        let names: Vec<AuthorityName> = (0..4)
+            .map(|_| {
+                let (_, keypair): (_, AuthorityKeyPair) = get_key_pair();
+                keypair.public().into()
+            })
+            .collect();
+        let message = |tx: &VerifiedTransactionWithAliases, name: &AuthorityName| {
+            Transaction::new(
+                bcs::to_bytes(&ConsensusTransaction::new_user_transaction_v2_message(
+                    name,
+                    tx.clone().into(),
+                ))
+                .unwrap(),
+            )
+        };
+        let block = |round: u32, transactions: Vec<Transaction>| {
+            VerifiedBlock::new_for_test(
+                TestBlock::new(round, 0)
+                    .set_timestamp_ms(1_000 + round as u64)
+                    .set_transactions(transactions)
+                    .build(),
+            )
+        };
+
+        // In commit 1 the voting-rejected copy of the winner reports Rejected, the other copies
+        // of the winner finalize and take the lock, and every copy of the loser is dropped.
+        let first_blocks = vec![
+            block(
+                100,
+                vec![
+                    message(&winner, &names[0]),
+                    message(&loser, &names[0]),
+                    message(&winner, &names[1]),
+                ],
+            ),
+            block(
+                101,
+                vec![
+                    message(&winner, &names[2]),
+                    message(&loser, &names[1]),
+                    message(&winner, &names[3]),
+                ],
+            ),
+        ];
+        let first_refs: Vec<BlockRef> = first_blocks.iter().map(|b| b.reference()).collect();
+        let mut first_commit = CommittedSubDag::new(
+            first_refs[1],
+            first_blocks,
+            1_101,
+            CommitRef::new(1, CommitDigest::MIN),
+        );
+        first_commit
+            .rejected_transactions_by_block
+            .insert(first_refs[1], vec![0]);
+
+        // Commit 2 carries further copies of the loser, which must be dropped against the lock
+        // the winner took in commit 1, and an unrelated transaction.
+        let second_blocks = vec![block(
+            102,
+            vec![
+                message(&loser, &names[2]),
+                message(&unrelated, &names[0]),
+                message(&loser, &names[3]),
+            ],
+        )];
+        let second_ref = second_blocks[0].reference();
+        let second_commit = CommittedSubDag::new(
+            second_ref,
+            second_blocks,
+            1_102,
+            CommitRef::new(2, CommitDigest::MIN),
+        );
+
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(first_commit)
+            .await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(second_commit)
+            .await;
+
+        let expected = [
+            (first_refs[0], 0, ConsensusTxStatus::Finalized),
+            (first_refs[0], 1, ConsensusTxStatus::Dropped),
+            (first_refs[0], 2, ConsensusTxStatus::Finalized),
+            (first_refs[1], 0, ConsensusTxStatus::Rejected),
+            (first_refs[1], 1, ConsensusTxStatus::Dropped),
+            (first_refs[1], 2, ConsensusTxStatus::Finalized),
+            (second_ref, 0, ConsensusTxStatus::Dropped),
+            (second_ref, 1, ConsensusTxStatus::Finalized),
+            (second_ref, 2, ConsensusTxStatus::Dropped),
+        ];
+        for (block, index, expected) in expected {
+            let status = epoch_store
+                .consensus_tx_status_cache
+                .notify_read_transaction_status(ConsensusPosition {
+                    epoch: epoch_store.epoch(),
+                    block,
+                    index,
+                })
+                .await;
+            assert!(
+                matches!(status, NotifyReadConsensusTxStatusResult::Status(s) if s == expected),
+                "block {block} index {index}: expected {expected:?}, got {status:?}"
+            );
+        }
+        let locks = epoch_store.get_owned_object_locks_map(&[owned_object_ref]);
+        assert_eq!(locks.get(&owned_object_ref), Some(&winner_digest));
+    }
+
+    #[tokio::test]
+    async fn test_owned_refs_cache_keys_on_immutable_claim() {
+        let (sender, keypair) = deterministic_random_account_key();
+        let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let owned_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let state = TestAuthorityBuilder::new()
+            .with_starting_objects(&[gas_object.clone(), owned_object.clone()])
+            .build()
+            .await;
+        let tx: PlainTransactionWithClaims = test_user_transaction(
+            &state,
+            sender,
+            &keypair,
+            gas_object.clone(),
+            vec![owned_object.clone()],
+        )
+        .await
+        .into();
+        let with_immutable_claim = PlainTransactionWithClaims::new(
+            tx.tx().clone(),
+            vec![TransactionClaim::ImmutableInputObjects(vec![
+                owned_object.id(),
+            ])],
+        );
+
+        let mut cache = OwnedRefsCache::default();
+        let (computed, refs) = cache.get_or_compute(&tx);
+        assert!(computed);
+        let all_refs = refs.unwrap().to_vec();
+        assert!(all_refs.iter().any(|r| r.0 == owned_object.id()));
+
+        let (computed, refs) = cache.get_or_compute(&tx);
+        assert!(!computed);
+        assert_eq!(refs.unwrap(), all_refs.as_slice());
+
+        let (computed, refs) = cache.get_or_compute(&with_immutable_claim);
+        assert!(computed);
+        let refs = refs.unwrap();
+        assert!(refs.iter().all(|r| r.0 != owned_object.id()));
+        assert_eq!(refs.len(), all_refs.len() - 1);
     }
 
     #[sim_test]
