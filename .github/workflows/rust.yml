@@ -9,7 +9,7 @@ on:
       - 'mainnet'
       - 'releases/sui-*-release'
   pull_request:
-    types: [ opened, synchronize, reopened, ready_for_review ]
+    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
   workflow_dispatch:
     inputs:
       sui_repo_ref:
@@ -401,7 +401,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows-ci'))
     timeout-minutes: 45
     runs-on: [ windows-ghcloud ]
     steps:
@@ -424,8 +424,8 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
-    needs: [diff]
-    if: needs.diff.outputs.isRust == 'true'
+    needs: [diff, rustfmt, clippy, snapshot-check]
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'windows-ci'))
     timeout-minutes: 45
     runs-on: [ windows-ghcloud ]
     env:
