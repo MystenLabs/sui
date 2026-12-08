@@ -94,7 +94,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     env:
       # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
@@ -149,7 +149,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     runs-on: [ ubuntu-ghcloud ]
     steps:
@@ -189,7 +189,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     env:
       # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
@@ -260,7 +260,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     env:
       # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
@@ -341,7 +341,7 @@ jobs:
       id-token: write # OIDC token to assume the sccache role on trusted refs
     name: benchmark (smoke)
     needs: [diff, rustfmt, clippy]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     runs-on: [ ubuntu-ghcloud ]
     steps:
@@ -455,7 +455,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true'
+    if: (needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     runs-on: [ ubuntu-ghcloud ]
     env:
@@ -492,7 +492,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true'
+    if: (needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     runs-on: [ ubuntu-ghcloud ]
     env:
@@ -530,7 +530,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: diff
-    if: needs.diff.outputs.isRust == 'false' && needs.diff.outputs.isMove == 'true'
+    if: needs.diff.outputs.isRust == 'false' && needs.diff.outputs.isMove == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 10
     runs-on: [ ubuntu-ghcloud ]
     steps:
@@ -712,7 +712,7 @@ jobs:
       id-token: write # OIDC token to assume the sccache role on trusted refs
     name: cutting a new execution layer
     needs: [diff, rustfmt, clippy, snapshot-check]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     runs-on: [ ubuntu-ghcloud ]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
