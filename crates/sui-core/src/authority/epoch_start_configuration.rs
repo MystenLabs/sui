@@ -7,16 +7,18 @@ use std::collections::BTreeMap;
 use sui_config::NodeConfig;
 
 use std::fmt;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::bridge::is_bridge_committee_initiated;
 use sui_types::epoch_data::EpochData;
 use sui_types::error::SuiResult;
 use sui_types::messages_checkpoint::{CheckpointDigest, CheckpointTimestamp};
 use sui_types::object::Owner;
-use sui_types::storage::ObjectStore;
+use sui_types::storage::{ObjectStore, RuntimeObjectResolver};
 use sui_types::sui_system_state::epoch_start_sui_system_state::{
     EpochStartSystemState, EpochStartSystemStateTrait,
 };
+use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait};
 use sui_types::{
     SUI_ACCUMULATOR_ROOT_OBJECT_ID, SUI_ADDRESS_ALIAS_STATE_OBJECT_ID,
     SUI_AUTHENTICATOR_STATE_OBJECT_ID, SUI_BRIDGE_OBJECT_ID, SUI_COIN_REGISTRY_OBJECT_ID,
@@ -24,6 +26,30 @@ use sui_types::{
     SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, SUI_FREEZE_LIST_OBJECT_ID,
     SUI_RANDOMNESS_STATE_OBJECT_ID,
 };
+
+/// Builds the epoch start state of the epoch that `system_state` starts.
+/// `system_state_object_version` is the version of the Sui system state object that
+/// `system_state` was read from.
+///
+/// The state holds the post-quantum public keys of the committee if the protocol version of
+/// the epoch enables them on `chain`.
+pub fn new_epoch_start_system_state(
+    system_state: SuiSystemState,
+    system_state_object_version: SequenceNumber,
+    chain: Chain,
+    object_resolver: &dyn RuntimeObjectResolver,
+) -> SuiResult<EpochStartSystemState> {
+    // A node that does not support the protocol version shuts down when it starts the epoch.
+    let validator_pq_pubkeys =
+        ProtocolConfig::get_for_version_if_supported(system_state.protocol_version().into(), chain)
+            .is_some_and(|protocol_config| protocol_config.validator_pq_pubkeys());
+    if validator_pq_pubkeys {
+        system_state
+            .into_epoch_start_state_with_pq_pubkeys(object_resolver, system_state_object_version)
+    } else {
+        Ok(system_state.into_epoch_start_state())
+    }
+}
 
 /// Well-known shared system objects whose initial shared version is recorded in
 /// the epoch start configuration. To make a new system object's initial shared

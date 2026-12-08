@@ -27,24 +27,24 @@ use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::authority_store_tables::LiveObject;
 use sui_core::authority::epoch_start_configuration::EpochFlag;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
+use sui_core::authority::epoch_start_configuration::new_epoch_start_system_state;
 use sui_core::checkpoints::CheckpointStore;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::global_state_hasher::WrappedObject;
 use sui_protocol_config::Chain;
 use sui_storage::object_store::util::path_to_filesystem;
 use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
-use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::{EpochId, ObjectID, SequenceNumber};
 use sui_types::error::{SuiErrorKind, SuiResult};
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
-use sui_types::object::{Object, Owner};
+use sui_types::object::Object;
 use sui_types::storage::{
-    BackingPackageStore, ObjectStore, PackageObject, RuntimeObjectResolver,
+    BackingPackageStore, PackageObject, RuntimeObjectResolver, check_child_object_owner,
     load_package_object_from_object_store,
 };
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
-use sui_types::sui_system_state::get_sui_system_state;
+use sui_types::sui_system_state::get_sui_system_state_and_object_version;
 use tokio::time::Instant;
 
 /// The following describes the format of an object file (*.obj) used for persisting live sui objects.
@@ -247,21 +247,10 @@ impl RuntimeObjectResolver for RestoredObjects<'_> {
         child: &ObjectID,
         child_version_upper_bound: SequenceNumber,
     ) -> SuiResult<Option<Object>> {
-        let Some(child_object) = self
-            .0
+        self.0
             .find_object_lt_or_eq_version(*child, child_version_upper_bound)?
-        else {
-            return Ok(None);
-        };
-        if child_object.owner != Owner::ObjectOwner((*parent).into()) {
-            return Err(SuiErrorKind::InvalidChildObjectAccess {
-                object: *child,
-                given_parent: *parent,
-                actual_owner: child_object.owner.clone(),
-            }
-            .into());
-        }
-        Ok(Some(child_object))
+            .map(|child_object| check_child_object_owner(parent, child_object))
+            .transpose()
     }
 
     fn get_object_received_at_version(
@@ -292,16 +281,14 @@ pub async fn setup_db_state(
 ) -> Result<()> {
     // This function should be called once state accumulator based hash verification
     // is complete and live object set state is downloaded to local store
-    let system_state_object = get_sui_system_state(&perpetual_db)?;
-    let system_state_object_version = perpetual_db
-        .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
-        .expect("the Sui system state object was read above")
-        .version();
-    let new_epoch_start_state = system_state_object.into_epoch_start_state_with_pq_pubkeys(
+    let (system_state_object, system_state_object_version) =
+        get_sui_system_state_and_object_version(&perpetual_db)?;
+    let new_epoch_start_state = new_epoch_start_system_state(
+        system_state_object,
+        system_state_object_version,
         chain,
         &RestoredObjects(&perpetual_db),
-        system_state_object_version,
-    );
+    )?;
     let next_epoch_committee = new_epoch_start_state.get_sui_committee();
     let root_digest: ECMHLiveObjectSetDigest = accumulator.digest().into();
     let last_checkpoint = checkpoint_store

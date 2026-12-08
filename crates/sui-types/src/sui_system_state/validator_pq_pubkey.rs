@@ -24,13 +24,14 @@ use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use tracing::error;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
 
 /// What a validator uses a post-quantum public key for. The values are the role constants of
 /// `sui_system::validator`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ValidatorPqPubkeyRole {
     /// Signs on behalf of the validator, for example checkpoints.
@@ -43,6 +44,24 @@ pub enum ValidatorPqPubkeyRole {
 
 impl ValidatorPqPubkeyRole {
     pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
+}
+
+// The serialized role is the value of its Move constant, so that stored data does not depend on
+// the order of the variants.
+impl Serialize for ValidatorPqPubkeyRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (*self as u8).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatorPqPubkeyRole {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|role| *role as u8 == value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown role {value}")))
+    }
 }
 
 /// A post-quantum public key of a validator. Its byte encoding is
@@ -226,6 +245,45 @@ pub fn get_validator_next_epoch_pq_public_key(
     )
 }
 
+/// Reads the post-quantum public keys that the validator with `metadata` uses, as of
+/// `system_state_object_version`, for every role that it has a key for.
+///
+/// A key whose stored bytes this binary cannot parse is left out, for example a key of a scheme
+/// that it does not know. An error means that the store could not be read, so the caller does
+/// not know the keys of the validator.
+pub fn get_validator_pq_public_keys(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_object_version: SequenceNumber,
+) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
+    let mut pubkeys = vec![];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // lookups for that validator.
+    if metadata.extra_fields.size == 0 {
+        return Ok(pubkeys);
+    }
+    for role in ValidatorPqPubkeyRole::ALL {
+        let Some(bytes) = read_pq_public_key_bytes(
+            object_resolver,
+            metadata,
+            system_state_object_version,
+            role,
+            false,
+        )?
+        else {
+            continue;
+        };
+        match ValidatorPqPublicKey::from_bytes(&bytes) {
+            Ok(pubkey) => pubkeys.push((role, pubkey)),
+            Err(_) => error!(
+                "Validator {} has an unsupported post-quantum public key for role {:?}",
+                metadata.sui_address, role
+            ),
+        }
+    }
+    Ok(pubkeys)
+}
+
 fn read_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -233,6 +291,32 @@ fn read_pq_public_key(
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
+    let Some(bytes) = read_pq_public_key_bytes(
+        object_resolver,
+        metadata,
+        system_state_object_version,
+        role,
+        next_epoch,
+    )?
+    else {
+        return Ok(None);
+    };
+    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).map_err(|_| {
+        SuiErrorKind::SuiSystemStateReadError(format!(
+            "Unsupported post-quantum public key of role {role:?}"
+        ))
+    })?;
+    Ok(Some(pubkey))
+}
+
+/// Reads the stored bytes of a post-quantum public key: the flag of its scheme and the key.
+fn read_pq_public_key_bytes(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_object_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+) -> SuiResult<Option<Vec<u8>>> {
     let key = PqPubkeyKey {
         role: role as u8,
         next_epoch,
@@ -247,13 +331,7 @@ fn read_pq_public_key(
     else {
         return Ok(None);
     };
-    let bytes: Vec<u8> = field.load_value()?;
-    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).map_err(|_| {
-        SuiErrorKind::SuiSystemStateReadError(format!(
-            "Unsupported post-quantum public key of role {role:?}"
-        ))
-    })?;
-    Ok(Some(pubkey))
+    field.load_value().map(Some)
 }
 
 #[cfg(test)]

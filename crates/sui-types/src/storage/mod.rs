@@ -26,7 +26,7 @@ use crate::transaction::{InputObjects, SenderSignedData, TransactionDataAPI};
 use crate::{
     base_types::{ObjectID, ObjectRef, SequenceNumber},
     error::SuiResult,
-    object::Object,
+    object::{Object, Owner},
 };
 use itertools::Itertools;
 use move_binary_format::CompiledModule;
@@ -212,6 +212,20 @@ pub enum ObjectFundsSufficiency {
     Insufficient,
     Overflow,
     LoadError(String),
+}
+
+/// Returns `child_object` if `parent` owns it. A store calls this for the object that
+/// `RuntimeObjectResolver::read_child_object` found.
+pub fn check_child_object_owner(parent: &ObjectID, child_object: Object) -> SuiResult<Object> {
+    if child_object.owner != Owner::ObjectOwner((*parent).into()) {
+        return Err(SuiErrorKind::InvalidChildObjectAccess {
+            object: child_object.id(),
+            given_parent: *parent,
+            actual_owner: child_object.owner.clone(),
+        }
+        .into());
+    }
+    Ok(child_object)
 }
 
 /// An abstraction of the (possibly distributed) store for objects. This

@@ -89,7 +89,9 @@ use sui_types::object::Object;
 use sui_types::storage::{
     FullObjectKey, InputKey, MarkerValue, ObjectKey, ObjectOrTombstone, ObjectStore, PackageObject,
 };
-use sui_types::sui_system_state::{SuiSystemState, get_sui_system_state};
+use sui_types::sui_system_state::{
+    SuiSystemState, get_sui_system_state, get_sui_system_state_and_object_version,
+};
 use sui_types::transaction::{TransactionDataAPI, VerifiedTransaction};
 use tap::TapOptional;
 use tracing::{debug, info, instrument, trace, warn};
@@ -1975,6 +1977,12 @@ impl ObjectCacheRead for WritebackCache {
 
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState> {
         get_sui_system_state(self)
+    }
+
+    fn get_sui_system_state_object_and_version_unsafe(
+        &self,
+    ) -> SuiResult<(SuiSystemState, SequenceNumber)> {
+        get_sui_system_state_and_object_version(self)
     }
 
     fn get_bridge_object_unsafe(&self) -> SuiResult<Bridge> {

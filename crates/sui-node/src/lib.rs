@@ -53,7 +53,6 @@ use sui_network::randomness;
 use sui_rpc_api::ServerVersion;
 use sui_rpc_api::subscription::SubscriptionService;
 use sui_rpc_api::subscription::SubscriptionTip;
-use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::ConciseableName;
 use sui_types::crypto::RandomnessRound;
 use sui_types::digests::{
@@ -93,6 +92,7 @@ use sui_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
+use sui_core::authority::epoch_start_configuration::new_epoch_start_system_state;
 use sui_core::authority::submitted_transaction_cache::SubmittedTransactionCacheMetrics;
 use sui_core::authority_aggregator::AuthorityAggregator;
 use sui_core::authority_server::{UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
@@ -2137,17 +2137,11 @@ impl SuiNode {
             }
 
             // Safe to call because we are in the middle of reconfiguration.
-            let latest_system_state = self
+            let (latest_system_state, latest_system_state_object_version) = self
                 .state
                 .get_object_cache_reader()
-                .get_sui_system_state_object_unsafe()
+                .get_sui_system_state_object_and_version_unsafe()
                 .expect("Read Sui System State object cannot fail");
-            let latest_system_state_object_version = self
-                .state
-                .get_object_cache_reader()
-                .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
-                .expect("Sui System State object must exist")
-                .version();
 
             #[cfg(msim)]
             if !self
@@ -2171,11 +2165,13 @@ impl SuiNode {
             }
 
             cur_epoch_store.record_is_safe_mode_metric(latest_system_state.safe_mode());
-            let new_epoch_start_state = latest_system_state.into_epoch_start_state_with_pq_pubkeys(
+            let new_epoch_start_state = new_epoch_start_system_state(
+                latest_system_state,
+                latest_system_state_object_version,
                 cur_epoch_store.get_chain(),
                 self.state.get_runtime_object_resolver().as_ref(),
-                latest_system_state_object_version,
-            );
+            )
+            .expect("Read of the post-quantum public keys of the committee cannot fail");
 
             self.auth_agg.store(Arc::new(
                 self.auth_agg
