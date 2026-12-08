@@ -105,7 +105,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
@@ -114,12 +114,15 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@protoc
       - name: Add postgres to PATH
         shell: bash
         run: |
+          if ! ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || ! dpkg -s libpq-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql libpq-dev
+          fi
           pg_bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -1)
           [ -n "$pg_bin" ] || { echo "ERROR: no postgres bin dir found under /usr/lib/postgresql"; exit 1; }
           echo "$pg_bin" >> "$GITHUB_PATH"
@@ -152,7 +155,7 @@ jobs:
     needs: [diff, rustfmt, clippy, snapshot-check]
     if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
-    runs-on: [ ubuntu-ghcloud ]
+    runs-on: [ ubuntu-arm64 ]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
         with:
@@ -160,12 +163,15 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@protoc
       - name: Add postgres to PATH
         shell: bash
         run: |
+          if ! ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || ! dpkg -s libpq-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql libpq-dev
+          fi
           pg_bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -1)
           [ -n "$pg_bin" ] || { echo "ERROR: no postgres bin dir found under /usr/lib/postgresql"; exit 1; }
           echo "$pg_bin" >> "$GITHUB_PATH"
@@ -252,7 +258,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
@@ -261,12 +267,15 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@protoc
       - name: Add postgres to PATH
         shell: bash
         run: |
+          if ! ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || ! dpkg -s libpq-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql libpq-dev
+          fi
           pg_bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -1)
           [ -n "$pg_bin" ] || { echo "ERROR: no postgres bin dir found under /usr/lib/postgresql"; exit 1; }
           echo "$pg_bin" >> "$GITHUB_PATH"
@@ -302,7 +311,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
@@ -323,7 +332,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
@@ -332,12 +341,15 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@protoc
       - name: Add postgres to PATH
         shell: bash
         run: |
+          if ! ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || ! dpkg -s libpq-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql libpq-dev
+          fi
           pg_bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -1)
           [ -n "$pg_bin" ] || { echo "ERROR: no postgres bin dir found under /usr/lib/postgresql"; exit 1; }
           echo "$pg_bin" >> "$GITHUB_PATH"
@@ -494,7 +506,7 @@ jobs:
     needs: diff
     if: needs.diff.outputs.isRust == 'false' && needs.diff.outputs.isMove == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 10
-    runs-on: [ ubuntu-ghcloud ]
+    runs-on: [ ubuntu-arm64 ]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
         with:
@@ -502,7 +514,7 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
       - uses: taiki-e/install-action@nextest
       - name: Run move tests
         run: |
@@ -560,7 +572,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
@@ -579,7 +591,7 @@ jobs:
     strategy:
       matrix:
         os:
-          - [ ubuntu-ghcloud ]
+          - [ ubuntu-arm64 ]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
@@ -590,7 +602,7 @@ jobs:
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: diff
     if: needs.diff.outputs.isRust == 'true'
-    runs-on: [ ubuntu-ghcloud ]
+    runs-on: [ ubuntu-arm64 ]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
         with:
@@ -598,7 +610,13 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
+          key-prefix: ubuntu-arm64
+      - name: Install libpq-dev
+        shell: bash
+        run: |
+          if ! dpkg -s libpq-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y libpq-dev
+          fi
       - run: rustup component add clippy
       # TODO(bradh): debug and re-enable this; the caching is breaking the clippy build
       # Enable caching of the 'librocksdb-sys' crate by additionally caching the
