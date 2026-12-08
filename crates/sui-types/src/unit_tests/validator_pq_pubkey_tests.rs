@@ -57,9 +57,9 @@ fn mldsa44_flag_is_not_a_signature_scheme_flag() {
     assert!(SignatureScheme::from_flag_byte(&MLDSA44_FLAG).is_err());
 }
 
-// A node signs its TLS certificate with the ML-DSA-44 key that its TLS library derives from a
-// seed. The registry accepts that key only if this crate derives the same public key from the
-// seed. The digest is of the public key that OpenSSL derives from the seed `[7; 32]`.
+// A node signs its TLS certificate with the ML-DSA-44 key that sui-tls derives from a seed with
+// aws-lc-rs. The registry accepts that key only if this crate derives the same public key from
+// the seed. The digest is of the public key that aws-lc-rs derives from the seed `[7; 32]`.
 #[test]
 fn mldsa44_public_key_of_seed_is_stable() {
     let keypair = mldsa44_keypair(7);
