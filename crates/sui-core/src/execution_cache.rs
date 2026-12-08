@@ -405,8 +405,9 @@ pub trait ObjectCacheRead: Send + Sync {
 
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState>;
 
-    /// Like `get_sui_system_state_object_unsafe`. Also returns the version of the Sui system
-    /// state object that the state was read from.
+    /// Reads the Sui system state like `get_sui_system_state_object_unsafe`, and returns it
+    /// with the version of the Sui system state object that it was read from. The two are
+    /// consistent only if no transaction writes the system state during the call.
     fn get_sui_system_state_object_and_version_unsafe(
         &self,
     ) -> SuiResult<(SuiSystemState, SequenceNumber)>;

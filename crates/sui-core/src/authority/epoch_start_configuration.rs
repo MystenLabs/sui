@@ -32,7 +32,7 @@ use sui_types::{
 /// `system_state` was read from.
 ///
 /// The state holds the post-quantum public keys of the committee if the protocol version of
-/// the epoch enables them on `chain`.
+/// the epoch enables them on `chain` and a validator of the committee has one.
 pub fn new_epoch_start_system_state(
     system_state: SuiSystemState,
     system_state_object_version: SequenceNumber,

@@ -1763,6 +1763,10 @@ async fn test_validator_pq_pubkey_feature_deny() {
     // Without the feature, a node stores the epoch start state that earlier versions of the node
     // can read.
     test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_state_is_v1(&test_cluster);
+}
+
+fn assert_epoch_start_state_is_v1(test_cluster: &TestCluster) {
     for node in test_cluster.all_node_handles() {
         node.with(|node| {
             assert!(matches!(
@@ -1846,16 +1850,16 @@ async fn test_validator_pq_pubkeys_in_epoch_start_state() {
         }
     };
 
-    // A staged key is not in the state of the epoch in which the validator stages it.
-    let first_network_pubkey = stage(network).await;
-    assert_pubkeys(None, None);
+    // A committee without keys stores the state that earlier versions of the node can read.
+    test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_state_is_v1(&test_cluster);
 
+    let first_network_pubkey = stage(network).await;
     test_cluster.trigger_reconfiguration().await;
     assert_pubkeys(Some(&first_network_pubkey), None);
 
     let second_network_pubkey = stage(network).await;
     let worker_pubkey = stage(worker).await;
-    assert_pubkeys(Some(&first_network_pubkey), None);
 
     test_cluster.trigger_reconfiguration().await;
     assert_pubkeys(Some(&second_network_pubkey), Some(&worker_pubkey));

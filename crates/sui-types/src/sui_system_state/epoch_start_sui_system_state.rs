@@ -41,8 +41,8 @@ pub trait EpochStartSystemStateTrait {
     ) -> Option<&ValidatorPqPublicKey>;
 }
 
-/// This type captures the minimum amount of information from SuiSystemState needed by a validator
-/// to run the protocol. This allows us to decouple from the actual SuiSystemState type, and hence
+/// This type captures the minimum amount of information from SuiSystemState, and from the
+/// dynamic fields under it, needed by a validator to run the protocol. This allows us to decouple from the actual SuiSystemState type, and hence
 /// do not need to evolve it when we upgrade the SuiSystemState type.
 /// Evolving EpochStartSystemState is also a lot easier in that we could add optional fields
 /// and fill them with None for older versions. When we absolutely must delete fields, we could
@@ -76,8 +76,11 @@ impl EpochStartSystemState {
         })
     }
 
-    /// Adds the post-quantum public keys that the validators of the committee use in this
+    /// Sets the post-quantum public keys that the validators of the committee use in this
     /// epoch. A validator has no entry for a role that it has no key for.
+    ///
+    /// A state without keys is a `V1` state, so that a node binary that does not know `V2` can
+    /// read the state that a committee without keys stores.
     pub fn with_validator_pq_pubkeys(
         self,
         validator_pq_pubkeys: BTreeMap<
@@ -89,6 +92,9 @@ impl EpochStartSystemState {
             Self::V1(state) => state,
             Self::V2(state) => state.state,
         };
+        if validator_pq_pubkeys.is_empty() {
+            return Self::V1(state);
+        }
         Self::V2(EpochStartSystemStateV2 {
             state,
             validator_pq_pubkeys,
@@ -318,7 +324,10 @@ impl fmt::Debug for EpochStartSystemStateV2 {
         let validator_pq_pubkeys: Vec<_> = self
             .validator_pq_pubkeys
             .iter()
-            .map(|((authority, role), pubkey)| (authority, role, pubkey.scheme()))
+            .map(|((authority, role), pubkey)| {
+                let scheme_flag = pubkey.to_bytes().first().copied();
+                (authority, role, scheme_flag)
+            })
             .collect();
         f.debug_struct("EpochStartSystemStateV2")
             .field("state", &self.state)
@@ -416,7 +425,7 @@ impl EpochStartValidatorInfoV1 {
 mod test {
     use crate::base_types::SuiAddress;
     use crate::committee::CommitteeTrait;
-    use crate::crypto::{AuthorityKeyPair, NetworkKeyPair, get_key_pair};
+    use crate::crypto::{AuthorityKeyPair, NetworkKeyPair, SignatureScheme, get_key_pair};
     use crate::sui_system_state::epoch_start_sui_system_state::{
         EpochStartSystemState, EpochStartSystemStateTrait, EpochStartSystemStateV1,
         EpochStartValidatorInfoV1,
@@ -488,9 +497,13 @@ mod test {
         let network = ValidatorPqPubkeyRole::Network;
         let worker = ValidatorPqPubkeyRole::Worker;
         let pubkey = || {
-            ValidatorPqPublicKey::MLDSA65(
-                MLDSA65KeyPair::generate(&mut thread_rng()).public().clone(),
-            )
+            let keypair = MLDSA65KeyPair::generate(&mut thread_rng());
+            let bytes = [
+                &[SignatureScheme::MLDSA65.flag()],
+                keypair.public().as_ref(),
+            ]
+            .concat();
+            ValidatorPqPublicKey::from_bytes(&bytes).unwrap()
         };
         let pubkeys = BTreeMap::from([
             ((authorities[0], network), pubkey()),
@@ -500,6 +513,12 @@ mod test {
 
         let state = v1().with_validator_pq_pubkeys(pubkeys.clone());
         assert!(matches!(state, EpochStartSystemState::V2(_)));
+        // A state without keys is stored as `V1`.
+        assert_eq!(v1().with_validator_pq_pubkeys(BTreeMap::new()), v1());
+        let without_keys = v1()
+            .with_validator_pq_pubkeys(pubkeys.clone())
+            .with_validator_pq_pubkeys(BTreeMap::new());
+        assert_eq!(without_keys, v1());
         for authority in &authorities {
             for role in ValidatorPqPubkeyRole::ALL {
                 assert_eq!(

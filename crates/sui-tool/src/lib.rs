@@ -21,7 +21,7 @@ use sui_config::{NodeConfig, genesis::Genesis};
 use sui_core::authority_client::{AuthorityAPI, NetworkAuthorityClient};
 use sui_core::execution_cache::build_execution_cache_from_env;
 use sui_network::default_mysten_network_config;
-use sui_protocol_config::Chain;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_rpc_api::Client;
 use sui_storage::object_store::http::HttpDownloaderBuilder;
 use sui_storage::object_store::util::MANIFEST_FILENAME;
@@ -847,6 +847,32 @@ pub async fn download_formal_snapshot(
         .into_iter()
         .take((epoch + 1) as usize)
         .collect();
+
+    // `setup_db_state` rejects a snapshot at a protocol version that this binary does not
+    // support. This check rejects it before the download. The checkpoint is not verified here.
+    let last_checkpoint_seq_num = *end_of_epoch_checkpoint_seq_nums
+        .get(epoch as usize)
+        .ok_or_else(|| anyhow!("Epoch {epoch} has no last checkpoint in the checkpoint store"))?;
+    let last_checkpoint = fetch_checkpoint(
+        &build_object_store(ingestion_url, vec![], vec![]),
+        last_checkpoint_seq_num,
+    )
+    .await?;
+    let protocol_version = last_checkpoint
+        .summary
+        .end_of_epoch_data
+        .as_ref()
+        .ok_or_else(|| {
+            anyhow!("Checkpoint {last_checkpoint_seq_num} is not the last checkpoint of an epoch")
+        })?
+        .next_epoch_protocol_version;
+    if ProtocolConfig::get_for_version_if_supported(protocol_version, network).is_none() {
+        return Err(anyhow!(
+            "The snapshot is at protocol version {}, which this binary does not support. \
+            Restore the snapshot with a newer binary.",
+            protocol_version.as_u64(),
+        ));
+    }
 
     let summaries_handle = start_summary_sync(
         perpetual_db.clone(),

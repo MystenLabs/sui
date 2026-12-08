@@ -314,7 +314,8 @@ pub fn get_sui_system_state(object_store: &dyn ObjectStore) -> Result<SuiSystemS
 
 /// Reads the Sui system state and the version of the Sui system state object that it was read
 /// from. A read of a child object of the system state that is bounded by this version is
-/// consistent with the system state.
+/// consistent with the system state, if no transaction writes the system state between the
+/// read of the Sui system state object and the read of its inner object.
 pub fn get_sui_system_state_and_object_version(
     object_store: &dyn ObjectStore,
 ) -> Result<(SuiSystemState, SequenceNumber), SuiError> {
