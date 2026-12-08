@@ -175,7 +175,15 @@ fn render_loaded(
     let mut progress = PartProgress::new(service, cursor);
     let mut parts = Vec::new();
     loop {
-        let rendered = render_part(service, mask, &data, &mut transactions, &mut progress).unwrap();
+        let rendered = render_part(
+            service,
+            mask,
+            &data,
+            &mut transactions,
+            &mut progress,
+            usize::MAX,
+        )
+        .unwrap();
         let is_last = rendered.is_last();
         parts.push((rendered.part, rendered.next));
         if is_last {
@@ -195,7 +203,7 @@ fn render_stored(
     let mut stored = StoredCheckpointParts::open(service, summary, cursor).unwrap();
     let mut parts = Vec::new();
     loop {
-        let rendered = stored.render_next(service, mask).unwrap();
+        let rendered = stored.render_next(service, mask, usize::MAX).unwrap();
         let is_last = rendered.is_last();
         parts.push((rendered.part, rendered.next));
         if is_last {
@@ -1089,38 +1097,42 @@ async fn get_checkpoint_parts_ends_at_the_read_budget() {
                 break;
             }
         }
-        assert_eq!(received, whole, "read budget {read_budget}");
+        // A part ends early once it has read the budget, so budgeted parts split differently.
+        assert_parts_carry(&received, &checkpoints()[1]);
         match read_budget {
-            1 => assert_eq!(calls, whole.len(), "one part per request"),
-            usize::MAX => assert_eq!(calls, 1),
-            _ => assert!(1 < calls && calls < whole.len(), "{calls} requests"),
+            1 => assert_eq!(calls, received.len(), "one part per request"),
+            usize::MAX => assert_eq!((calls, &received), (1, &whole)),
+            _ => assert!(1 < calls && calls < received.len(), "{calls} requests"),
         }
     }
 }
 
 /// A listing ends with `ITEM_LIMIT` after the part that spends its read budget, partway through a
 /// checkpoint when the budget runs out there, and a client that resumes with the final frame's
-/// token receives every part the listing sends without a budget.
+/// token receives every transaction, event and object of each checkpoint once, in order.
 #[tokio::test]
 async fn list_checkpoint_parts_ends_at_the_read_budget() {
-    let parts = |frames: &[ListCheckpointPartsResponse]| {
-        frames
-            .iter()
-            .filter_map(|frame| frame.part.clone())
-            .collect::<Vec<_>>()
-    };
+    let checkpoints = checkpoints();
     for ordering in [Ordering::Ascending, Ordering::Descending] {
-        let whole = parts(&list_ok(&service(TARGET), list_request(FULL_MASK, ordering)).await);
+        let listed =
+            listed_checkpoints(&list_ok(&service(TARGET), list_request(FULL_MASK, ordering)).await);
         for read_budget in [1, 20_000] {
             let service = service_with_read_budget(read_budget);
-            let mut received = Vec::new();
+            let mut received: Vec<(u64, Vec<CheckpointPart>)> = Vec::new();
             let mut stopped_partway = false;
             let mut token = None;
             loop {
                 let mut request = list_request(FULL_MASK, ordering);
                 request.resume_token = token.take();
                 let frames = list_ok(&service, request).await;
-                received.extend(parts(&frames));
+                for part in frames.iter().filter_map(|frame| frame.part.clone()) {
+                    match received.last_mut() {
+                        Some((checkpoint, parts)) if *checkpoint == part.sequence_number() => {
+                            parts.push(part)
+                        }
+                        _ => received.push((part.sequence_number(), vec![part])),
+                    }
+                }
                 if end_reason(&frames) != Some(QueryEndReason::ItemLimit) {
                     break;
                 }
@@ -1133,14 +1145,19 @@ async fn list_checkpoint_parts_ends_at_the_read_budget() {
                 token = last.resume_token.clone();
             }
             let context = format!("{ordering:?}, read budget {read_budget}");
-            assert_eq!(received, whole, "{context}");
+            let order = received.iter().map(|(checkpoint, _)| *checkpoint);
+            assert_eq!(order.collect::<Vec<_>>(), listed, "{context}");
+            for (checkpoint, parts) in &received {
+                assert_parts_carry(parts, &checkpoints[*checkpoint as usize]);
+            }
             assert!(stopped_partway, "{context}");
         }
     }
 }
 
-/// The read budget counts what a request reads from the store, not what it sends: a mask that
-/// renders only transaction digests still reads whole transactions.
+/// The read budget counts what a request reads from the store, not what it sends, and it ends a
+/// part as well as the request: a mask that renders only transaction digests still reads whole
+/// transactions, so its part ends after the transaction that spends the budget.
 #[tokio::test]
 async fn read_budget_counts_store_reads_not_rendered_bytes() {
     let read_budget = 1_000;
@@ -1149,14 +1166,51 @@ async fn read_budget_counts_store_reads_not_rendered_bytes() {
         list_request("transactions.digest", Ordering::Ascending),
     )
     .await;
-    let sent = frames
+    let parts = frames
         .iter()
         .filter_map(|frame| frame.part.as_ref())
-        .map(prost::Message::encoded_len)
-        .sum::<usize>();
-    assert!(sent < read_budget, "{sent} bytes sent");
-    assert_eq!(listed_checkpoints(&frames), [0]);
+        .collect::<Vec<_>>();
+    let [part] = parts[..] else {
+        panic!("{} parts", parts.len());
+    };
+    assert!(prost::Message::encoded_len(part) < read_budget);
+    assert_eq!(part.sequence_number, Some(0));
+    assert_eq!(part.transactions.len(), 1, "checkpoint 0 holds five");
+    assert!(!part.is_last());
     assert_eq!(end_reason(&frames), Some(QueryEndReason::ItemLimit));
+}
+
+/// A listing whose read budget each transaction spends sends one transaction per request, and
+/// the requests together send every transaction in order.
+#[tokio::test]
+async fn narrow_masks_resume_one_transaction_at_a_time() {
+    let service = service_with_read_budget(1);
+    let mut received = Vec::new();
+    let mut token = None;
+    loop {
+        let mut request = list_request("transactions.digest", Ordering::Ascending);
+        request.resume_token = token.take();
+        let frames = list_ok(&service, request).await;
+        if end_reason(&frames) != Some(QueryEndReason::ItemLimit) {
+            assert!(frames.iter().all(|frame| frame.part.is_none()));
+            break;
+        }
+        let [frame] = &frames[..] else {
+            panic!("{} frames", frames.len());
+        };
+        let part = frame.part.as_ref().unwrap();
+        let [transaction] = &part.transactions[..] else {
+            panic!("{} transactions", part.transactions.len());
+        };
+        received.push(transaction.digest().to_owned());
+        token = frame.resume_token.clone();
+    }
+    let expected = checkpoints()
+        .iter()
+        .flat_map(|checkpoint| checkpoint.transactions.iter())
+        .map(|transaction| transaction.effects.transaction_digest().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(received, expected);
 }
 
 #[tokio::test]
@@ -1836,16 +1890,18 @@ async fn subscribe_checkpoint_parts_streams_parts_and_progress() {
     }
 }
 
-/// The parts a `SubscribeCheckpointParts` stream sends for `checkpoints`, published as certified
-/// checkpoints or as checkpoints this validator built before the network certified them, with a
-/// part target that holds each checkpoint in one part.
-async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Vec<CheckpointPart> {
-    use sui_rpc::proto::sui::rpc::v2beta::subscription_service_server::SubscriptionService as _;
-
+/// Attaches a subscription service to `service`, and returns a closure that publishes
+/// `checkpoints` to it, as certified checkpoints or as checkpoints this validator built before
+/// the network certified them. Publishing drops the sender, which ends every subscription once it
+/// has sent the checkpoints.
+fn attach_subscription(
+    service: &mut RpcService,
+    checkpoints: &[Checkpoint],
+    locally_built: bool,
+) -> Box<dyn FnOnce()> {
     let registry = prometheus::Registry::new();
-    let mut service = service(1 << 30);
     let checkpoints = checkpoints.to_vec();
-    let publish: Box<dyn FnOnce()> = if locally_built {
+    let (publish, handle): (Box<dyn FnOnce()>, _) = if locally_built {
         let (sender, handle) =
             crate::subscription::SubscriptionService::build_for_locally_built_checkpoints(
                 &registry,
@@ -1853,8 +1909,7 @@ async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Ve
                 None,
                 Some(1),
             );
-        service.with_subscription_service(handle);
-        Box::new(move || {
+        let publish = move || {
             for checkpoint in checkpoints {
                 let checkpoint = sui_types::full_checkpoint_content::LocallyBuiltCheckpoint {
                     summary: checkpoint.summary.into_data(),
@@ -1864,7 +1919,8 @@ async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Ve
                 };
                 sender.send(Arc::new(checkpoint)).unwrap();
             }
-        })
+        };
+        (Box::new(publish), handle)
     } else {
         let (sender, handle) = crate::subscription::SubscriptionService::build(
             &registry,
@@ -1874,13 +1930,25 @@ async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Ve
             Some(1),
             None,
         );
-        service.with_subscription_service(handle);
-        Box::new(move || {
+        let publish = move || {
             for checkpoint in checkpoints {
                 sender.send(Arc::new(checkpoint)).unwrap();
             }
-        })
+        };
+        (Box::new(publish), handle)
     };
+    service.with_subscription_service(handle);
+    publish
+}
+
+/// The parts a `SubscribeCheckpointParts` stream sends for `checkpoints`, published as certified
+/// checkpoints or as checkpoints this validator built before the network certified them, with a
+/// part target that holds each checkpoint in one part.
+async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Vec<CheckpointPart> {
+    use sui_rpc::proto::sui::rpc::v2beta::subscription_service_server::SubscriptionService as _;
+
+    let mut service = service(1 << 30);
+    let publish = attach_subscription(&mut service, checkpoints, locally_built);
     let mut request = SubscribeCheckpointPartsRequest::default();
     request.read_mask = Some(FieldMask::from_str(FULL_MASK));
     let stream = service
@@ -1888,7 +1956,6 @@ async fn subscribed_parts(checkpoints: &[Checkpoint], locally_built: bool) -> Ve
         .await
         .unwrap()
         .into_inner();
-    // Publishing drops the sender, which ends the stream once it has sent every checkpoint.
     publish();
     stream
         .filter_map(|frame| async move { frame.unwrap().part })
@@ -2198,7 +2265,6 @@ mod v2_checkpoint_rendering {
     use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId as V2CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService as V2LedgerService;
     use sui_types::digests::TransactionDigest;
-    use sui_types::full_checkpoint_content::LocallyBuiltCheckpoint;
     use sui_types::object::Object;
 
     type ProtoCheckpoint = sui_rpc::proto::sui::rpc::v2::Checkpoint;
@@ -2292,49 +2358,10 @@ mod v2_checkpoint_rendering {
             );
         }
 
-        let registry = prometheus::Registry::new();
-        let checkpoints = checkpoints.to_vec();
-        let (publish, handle): (Box<dyn FnOnce()>, _) = if locally_built {
-            let (sender, handle) =
-                crate::subscription::SubscriptionService::build_for_locally_built_checkpoints(
-                    &registry,
-                    None,
-                    None,
-                    Some(1),
-                );
-            let publish = move || {
-                for checkpoint in checkpoints {
-                    let checkpoint = LocallyBuiltCheckpoint {
-                        summary: checkpoint.summary.into_data(),
-                        contents: checkpoint.contents,
-                        transactions: checkpoint.transactions,
-                        object_set: checkpoint.object_set,
-                    };
-                    sender.send(Arc::new(checkpoint)).unwrap();
-                }
-            };
-            (Box::new(publish), handle)
-        } else {
-            let (sender, handle) = crate::subscription::SubscriptionService::build(
-                &registry,
-                None,
-                None,
-                None,
-                Some(1),
-                None,
-            );
-            let publish = move || {
-                for checkpoint in checkpoints {
-                    sender.send(Arc::new(checkpoint)).unwrap();
-                }
-            };
-            (Box::new(publish), handle)
-        };
-        service.with_subscription_service(handle);
+        let publish = super::attach_subscription(&mut service, checkpoints, locally_built);
         let mut request = SubscribeCheckpointsRequest::default();
         request.read_mask = Some(FieldMask::from_str(read_mask));
         let stream = super::subscribe_checkpoints(&service, request).await;
-        // Publishing drops the sender, which ends the stream once it has sent every checkpoint.
         publish();
         let subscribed = stream.collect().await;
         Rendered { get, subscribed }

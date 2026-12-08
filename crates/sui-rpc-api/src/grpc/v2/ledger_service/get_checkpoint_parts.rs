@@ -163,7 +163,7 @@ fn next_parts_chunk(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let rendered = checkpoint.render_next(service, mask)?;
+    let rendered = checkpoint.render_next(service, mask, read_budget)?;
     let is_last = rendered.is_last();
     let read_budget = read_budget.saturating_sub(rendered.store_bytes_read);
     let mut response = GetCheckpointPartsResponse::default();

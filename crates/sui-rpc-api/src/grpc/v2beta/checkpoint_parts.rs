@@ -296,13 +296,22 @@ impl<'a> TransactionSource<'a> {
         }
     }
 
-    /// Takes the bytes the source read from the store since the last call. A checkpoint held in
-    /// memory reads none.
-    fn take_bytes_read(&mut self) -> usize {
+    /// The bytes the source read from the store since the last `take_bytes_read`. A checkpoint
+    /// held in memory reads none.
+    fn bytes_read(&self) -> usize {
         match self {
             Self::Loaded { .. } => 0,
-            Self::Stored(cache) => std::mem::take(&mut cache.bytes_read),
+            Self::Stored(cache) => cache.bytes_read,
         }
+    }
+
+    /// Takes the bytes the source read from the store since the last call.
+    fn take_bytes_read(&mut self) -> usize {
+        let bytes_read = self.bytes_read();
+        if let Self::Stored(cache) = self {
+            cache.bytes_read = 0;
+        }
+        bytes_read
     }
 }
 
@@ -590,29 +599,28 @@ fn field_len(len: usize) -> usize {
     1 + prost::length_delimiter_len(len) + len
 }
 
-/// Renders the part `progress.cursor` names, and moves `progress` to the next one.
+/// Renders the part `progress.cursor` names, and moves `progress` to the next one. Once the part
+/// has read `read_budget` bytes from the store, it ends after the transaction it is rendering.
 pub(crate) fn render_part(
     service: &RpcService,
     mask: &PartsReadMask,
     checkpoint: &CheckpointData<'_>,
     transactions: &mut TransactionSource<'_>,
     progress: &mut PartProgress,
+    read_budget: usize,
 ) -> Result<RenderedPart, RpcError> {
     let cursor = progress.cursor;
-    let mut writer = PartWriter::new(
-        service,
-        mask,
-        checkpoint,
-        transactions.overlay(),
-        cursor.next_part_index,
-    );
+    let mut writer = PartWriter::new(service, mask, checkpoint, cursor.next_part_index);
     let next = if !mask.splits_transactions() {
         None
     } else {
         match cursor.position {
-            PartPosition::Transaction { index } => {
-                writer.fill_transactions(transactions, &mut progress.json_budget, index)?
-            }
+            PartPosition::Transaction { index } => writer.fill_transactions(
+                transactions,
+                &mut progress.json_budget,
+                index,
+                read_budget,
+            )?,
             continuation => writer.continue_transaction(
                 transactions,
                 &mut progress.json_budget,
@@ -657,9 +665,6 @@ struct PartWriter<'r> {
     service: &'r RpcService,
     mask: &'r PartsReadMask,
     checkpoint: &'r CheckpointData<'r>,
-    /// The object set that type layouts resolve against before the store, when the checkpoint
-    /// is held in memory.
-    overlay: Option<&'r ObjectSet>,
     target_size: usize,
     part: CheckpointPart,
     /// The encoded size of the part so far, approximately.
@@ -685,7 +690,6 @@ impl<'r> PartWriter<'r> {
         service: &'r RpcService,
         mask: &'r PartsReadMask,
         checkpoint: &'r CheckpointData<'r>,
-        overlay: Option<&'r ObjectSet>,
         part_index: u32,
     ) -> Self {
         let mut part = CheckpointPart::default();
@@ -699,7 +703,6 @@ impl<'r> PartWriter<'r> {
             service,
             mask,
             checkpoint,
-            overlay,
             target_size: service.config.checkpoint_part_target_size(),
             part,
             size,
@@ -729,12 +732,15 @@ impl<'r> PartWriter<'r> {
             && self.objects.is_empty()
     }
 
-    /// Fills the part with transactions from `first`, and returns where the next part starts.
+    /// Fills the part with transactions from `first`, and returns where the next part starts. The
+    /// part ends after a transaction that brings its store reads to `read_budget`, so a narrow
+    /// read mask cannot read a whole checkpoint into one part.
     fn fill_transactions(
         &mut self,
         transactions: &mut TransactionSource<'_>,
         json_budget: &mut usize,
         first: u64,
+        read_budget: usize,
     ) -> Result<Option<PartPosition>, RpcError> {
         let total = self.checkpoint.total_transactions();
         for index in first..total {
@@ -749,7 +755,12 @@ impl<'r> PartWriter<'r> {
                 alone,
             )?;
             match stopped_at {
-                None => self.accept(index, unit),
+                None => {
+                    self.accept(index, unit);
+                    if transactions.bytes_read() + self.objects_bytes_read.get() >= read_budget {
+                        return Ok(self.after_transaction(index));
+                    }
+                }
                 Some(position) if alone => {
                     self.accept(index, unit);
                     return Ok(Some(position));
@@ -777,21 +788,6 @@ impl<'r> PartWriter<'r> {
             self.render_transaction(transactions, json_budget, position, true)?;
         self.accept(index, unit);
         Ok(stopped_at.or_else(|| self.after_transaction(index)))
-    }
-
-    /// The object set to render a transaction with, which holds at least the objects `keys`
-    /// names.
-    fn object_set(&self, keys: &[ObjectKey]) -> Result<Cow<'r, ObjectSet>, RpcError> {
-        match self.overlay {
-            Some(object_set) => Ok(Cow::Borrowed(object_set)),
-            None => {
-                let mut object_set = ObjectSet::default();
-                for object in self.read_objects(keys)? {
-                    object_set.insert(object);
-                }
-                Ok(Cow::Owned(object_set))
-            }
-        }
     }
 
     /// Reads the objects `keys` names from the store, and counts their bytes.
@@ -884,6 +880,7 @@ impl<'r> PartWriter<'r> {
         }
 
         let read_events = first_event.is_some() && self.mask.event_messages().is_some();
+        let overlay = transactions.overlay();
         let transaction =
             transactions.transaction(self.service, self.checkpoint.contents, index, read_events)?;
         let needs_object_set = starts_transaction && self.mask.transaction_needs_objects;
@@ -892,10 +889,19 @@ impl<'r> PartWriter<'r> {
         } else {
             Vec::new()
         };
-        let object_set = if needs_object_set {
-            Some(self.object_set(&keys)?)
-        } else {
-            None
+        // A checkpoint held in memory carries every object its transactions use. A stored
+        // checkpoint reads a transaction's objects when its message needs them, and otherwise
+        // reads the objects a part sends as it sends them.
+        let object_set = match overlay {
+            Some(overlay) => Some(Cow::Borrowed(overlay)),
+            None if needs_object_set => {
+                let mut object_set = ObjectSet::default();
+                for object in self.read_objects(&keys)? {
+                    object_set.insert(object);
+                }
+                Some(Cow::Owned(object_set))
+            }
+            None => None,
         };
         if starts_transaction && let Some(transaction_mask) = &self.mask.transaction {
             let message = self.render_transaction_message(
@@ -920,8 +926,7 @@ impl<'r> PartWriter<'r> {
         if let (Some(first_event), Some(event_mask), Some(events)) =
             (first_event, self.mask.event_messages(), &transaction.events)
         {
-            let context =
-                RenderContext::new(&self.service.reader, object_set.as_deref().or(self.overlay));
+            let context = RenderContext::new(&self.service.reader, object_set.as_deref());
             for (event_index, event) in events.data.iter().enumerate().skip(first_event) {
                 let budget_before = *json_budget;
                 let event =
@@ -955,24 +960,20 @@ impl<'r> PartWriter<'r> {
                 .copied()
                 .collect::<Vec<_>>();
             let mut stopped_at = None;
-            self.visit_objects(
-                object_set.as_deref().or(self.overlay),
-                &new_keys,
-                |object_index, object| {
-                    let message = ProtoObject::merge_from(object, object_mask);
-                    let size = field_len(message.encoded_len());
-                    if !fits(unit.size, size) {
-                        stopped_at = Some(PartPosition::Objects {
-                            transaction_index: index,
-                            next_object_index: (first_object + object_index) as u32,
-                        });
-                        return ControlFlow::Break(());
-                    }
-                    unit.size += size;
-                    unit.objects.push((new_keys[object_index], message));
-                    ControlFlow::Continue(())
-                },
-            )?;
+            self.visit_objects(object_set.as_deref(), &new_keys, |object_index, object| {
+                let message = ProtoObject::merge_from(object, object_mask);
+                let size = field_len(message.encoded_len());
+                if !fits(unit.size, size) {
+                    stopped_at = Some(PartPosition::Objects {
+                        transaction_index: index,
+                        next_object_index: (first_object + object_index) as u32,
+                    });
+                    return ControlFlow::Break(());
+                }
+                unit.size += size;
+                unit.objects.push((new_keys[object_index], message));
+                ControlFlow::Continue(())
+            })?;
             return Ok((unit, stopped_at));
         }
         Ok((unit, None))
@@ -1274,13 +1275,14 @@ impl StoredCheckpointParts {
         end - self.contents.size() as u64..end
     }
 
-    /// Renders the next part. Pruning can pass the checkpoint while its part is read, so a
-    /// checkpoint below the serving floor after the reads is refused as pruned, whatever the
-    /// reads returned.
+    /// Renders the next part, which ends after the transaction that brings its store reads to
+    /// `read_budget`. Pruning can pass the checkpoint while its part is read, so a checkpoint
+    /// below the serving floor after the reads is refused as pruned, whatever the reads returned.
     pub(crate) fn render_next(
         &mut self,
         service: &RpcService,
         mask: &PartsReadMask,
+        read_budget: usize,
     ) -> Result<RenderedPart, RpcError> {
         let Self {
             summary,
@@ -1300,6 +1302,7 @@ impl StoredCheckpointParts {
             &checkpoint,
             &mut TransactionSource::Stored(cache),
             progress,
+            read_budget,
         );
         let floor = service.reader.get_lowest_available_checkpoint()?;
         if sequence_number < floor {

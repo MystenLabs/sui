@@ -307,7 +307,7 @@ fn next_parts_chunk(
         if let Some(checkpoint) = listing.current.as_mut() {
             let sequence_number = checkpoint.sequence_number();
             let render_started = metrics.map(|_| Instant::now());
-            let rendered = checkpoint.render_next(service, mask)?;
+            let rendered = checkpoint.render_next(service, mask, listing.read_budget)?;
             if let (Some(metrics), Some(render_started)) = (metrics, render_started) {
                 metrics.observe_render(render_started.elapsed());
             }

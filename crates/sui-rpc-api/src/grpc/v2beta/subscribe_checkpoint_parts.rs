@@ -82,6 +82,9 @@ impl SubscriptionService for RpcService {
                                 &data,
                                 &mut transactions,
                                 &mut progress,
+                                // The checkpoint is in memory, so its parts read nothing from
+                                // the store.
+                                usize::MAX,
                             ) {
                                 Ok(rendered) => rendered,
                                 Err(error) => {
@@ -120,7 +123,7 @@ impl SubscriptionService for RpcService {
                             &options,
                         );
                         // The stream resumes at the start of the checkpoint after the tick's.
-                        let next = checkpoint + 1;
+                        let next = checkpoint.saturating_add(1);
                         let mut response = SubscribeCheckpointPartsResponse::default();
                         response.watermark = Some(boundary_watermark(
                             Position::Checkpoints { checkpoint: next },
