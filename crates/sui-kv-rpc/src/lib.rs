@@ -18,7 +18,6 @@ use sui_kvstore::CHECKPOINTS_PIPELINE;
 pub use sui_kvstore::ChannelHealthConfig;
 use sui_kvstore::EPOCH_END_PIPELINE;
 use sui_kvstore::EPOCH_START_PIPELINE;
-use sui_kvstore::KeyValueStoreReader;
 use sui_kvstore::OBJECTS_PIPELINE;
 use sui_kvstore::PACKAGES_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PACKAGES_BY_ID_PIPELINE;
@@ -28,6 +27,7 @@ pub use sui_kvstore::ReadRowsRetryConfig;
 use sui_kvstore::SYSTEM_PACKAGES_PIPELINE;
 use sui_kvstore::TRANSACTIONS_PIPELINE;
 use sui_kvstore::TX_SEQ_DIGEST_PIPELINE;
+use sui_kvstore::tables::checkpoints;
 use sui_package_resolver::PackageStore;
 use sui_package_resolver::PackageStoreWithLruCache;
 use sui_package_resolver::Resolver;
@@ -471,7 +471,7 @@ impl KvRpcServer {
         .await?
         .with_read_rows_retry(read_rows_retry);
         let genesis = client
-            .get_checkpoints(&[0])
+            .get_checkpoints_filtered(&[0], Some(&[checkpoints::col::SUMMARY]))
             .await?
             .pop()
             .expect("failed to fetch genesis checkpoint from the KV store");

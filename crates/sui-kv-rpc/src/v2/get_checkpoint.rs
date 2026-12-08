@@ -139,11 +139,10 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use sui_kvstore::tables::checkpoints::col;
     use sui_kvstore::tables::{checkpoints_by_digest, transactions};
     use sui_kvstore::testing::{
-        MockBigtableServer, ReadRowsResponseOrder, insert_checkpoint_rows,
-        insert_checkpoint_rows_with,
+        ContentsColumns, MockBigtableServer, ReadRowsResponseOrder,
+        checkpoints_with_user_signatures, insert_checkpoint_rows, insert_checkpoint_rows_with,
     };
     use sui_types::crypto::{AccountKeyPair, Signature, get_key_pair};
     use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
@@ -153,7 +152,6 @@ mod tests {
 
     use super::*;
     use crate::bigtable_client::{Metrics, stage};
-    use crate::v2::test_utils::checkpoints_with_user_signatures;
 
     /// A mock BigTable holding checkpoints 0 and 1, one transaction each, both findable by
     /// digest. Returns the mock, its server task, a client connected to it, and checkpoint 1's
@@ -338,24 +336,6 @@ mod tests {
         server.abort();
     }
 
-    /// Which contents columns a checkpoint's row has.
-    #[derive(Clone, Copy, Debug)]
-    enum ContentsColumns {
-        OnlyC,
-        OnlyCs,
-        Both,
-    }
-
-    impl ContentsColumns {
-        fn keeps(self, column: &str) -> bool {
-            match self {
-                Self::OnlyC => column != col::CONTENTS_WITHOUT_SIGNATURES,
-                Self::OnlyCs => column != col::CONTENTS,
-                Self::Both => true,
-            }
-        }
-    }
-
     /// A mock BigTable holding [`checkpoints_with_user_signatures`], whose `checkpoints` rows
     /// have the contents columns `contents_columns`, and which returns rows in the reverse of
     /// the order a read asks for them. Returns the mock, its server task, a request client
@@ -375,8 +355,7 @@ mod tests {
             .expect("connect to mock BigTable");
         let checkpoints = checkpoints_with_user_signatures();
         for checkpoint in &checkpoints {
-            insert_checkpoint_rows_with(&mock, checkpoint, |column| contents_columns.keeps(column))
-                .await;
+            insert_checkpoint_rows_with(&mock, checkpoint, contents_columns).await;
         }
         mock.set_read_rows_response_order(ReadRowsResponseOrder::ReverseRequestOrder)
             .await;
