@@ -623,8 +623,8 @@ impl ListStreamFrame for ListTransactionsResponse {
         self.transaction.is_some()
     }
 
-    fn set_end(&mut self, end: QueryEnd) {
-        self.end = Some(end);
+    fn end_mut(&mut self) -> &mut Option<QueryEnd> {
+        &mut self.end
     }
 }
 

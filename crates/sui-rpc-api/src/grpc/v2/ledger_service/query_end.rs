@@ -28,13 +28,9 @@ pub(super) trait ListStreamFrame: prost::Message + Send + 'static {
     /// Whether the frame carries a payload, rather than only a watermark.
     fn is_data(&self) -> bool;
 
-    fn set_end(&mut self, end: QueryEnd);
-
-    /// Whether the chunk that produced this frame ended the page with it, before the page's item
-    /// limit, as `ListCheckpointParts` does once a request has spent its read budget.
-    fn ends_page(&self) -> bool {
-        false
-    }
+    /// The frame's `QueryEnd`. A chunk that ends the page before its item limit sets it on the
+    /// page's last frame, as `ListCheckpointParts` does once a request has spent its read budget.
+    fn end_mut(&mut self) -> &mut Option<QueryEnd>;
 }
 
 /// How a List stream that ends below its item limit sends its last frame.
@@ -67,7 +63,7 @@ pub(super) fn finish_scan_terminal<F>(
 /// terminal watermark claims. Hitting the scan's item limit takes precedence over the scan's
 /// terminal, including a terminal that would fail the stream: the frame that completes the last
 /// item ends the page with `ITEM_LIMIT`, as does a frame that ends the page early
-/// ([`ListStreamFrame::ends_page`]). Otherwise `finish_terminal` turns the scan's terminal and
+/// ([`ListStreamFrame::end_mut`]). Otherwise `finish_terminal` turns the scan's terminal and
 /// the covered checkpoint bound into the stream's last frame, or into an error that fails the
 /// stream before it sends one. Only a stream that ends successfully records its query end and
 /// logs its completion.
@@ -102,9 +98,9 @@ where
             if let Some(checkpoint) = frame.watermark_checkpoint() {
                 covered_checkpoint_bound = Some(checkpoint);
             }
-            if frame.ends_page() || (scan.produced() == limit_items && scan.exhausted()) {
+            if frame.end_mut().is_some() || (scan.produced() == limit_items && scan.exhausted()) {
                 page_ended = true;
-                frame.set_end(query_end(QueryEndReason::ItemLimit));
+                *frame.end_mut() = Some(query_end(QueryEndReason::ItemLimit));
                 request_metrics.finish_success(
                     QueryEndReason::ItemLimit,
                     filtered.then(|| scan.bitmap_buckets_evaluated()),
@@ -126,7 +122,7 @@ where
         } else {
             match finish_terminal(terminal, covered_checkpoint_bound)? {
                 TerminalAction::End { reason, mut frame } => {
-                    frame.set_end(query_end(reason));
+                    *frame.end_mut() = Some(query_end(reason));
                     request_metrics.observe_frame(&frame, false);
                     request_metrics.finish_success(reason, bitmap_buckets_evaluated);
                     let yield_started = request_metrics.yield_clock();

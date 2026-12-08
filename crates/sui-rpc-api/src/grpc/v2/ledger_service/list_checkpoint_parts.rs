@@ -213,12 +213,8 @@ impl ListStreamFrame for ListCheckpointPartsResponse {
         self.part.is_some()
     }
 
-    fn set_end(&mut self, end: QueryEnd) {
-        self.end = Some(end);
-    }
-
-    fn ends_page(&self) -> bool {
-        self.end.is_some()
+    fn end_mut(&mut self) -> &mut Option<QueryEnd> {
+        &mut self.end
     }
 }
 
