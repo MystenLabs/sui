@@ -88,6 +88,17 @@ pub struct RpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_part_target_size: Option<usize>,
 
+    /// Bytes that one `GetCheckpointParts` or `ListCheckpointParts` request
+    /// of the `sui.rpc.v2beta` checkpoint parts RPCs reads from the store
+    /// (checkpoint contents, transactions, effects, events and objects, by
+    /// their BCS size) before it ends. A request ends successfully after the
+    /// part that reaches the budget, and the client continues with that
+    /// part's resume token. Every request sends at least one part.
+    ///
+    /// Defaults to `128 MiB` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_parts_read_budget: Option<usize>,
+
     /// Configuration for RPC index initialization and bulk loading
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_initialization: Option<RpcIndexInitConfig>,
@@ -235,6 +246,11 @@ impl RpcConfig {
         self.checkpoint_part_target_size.unwrap_or(4 * 1024 * 1024)
     }
 
+    pub fn checkpoint_parts_read_budget(&self) -> usize {
+        self.checkpoint_parts_read_budget
+            .unwrap_or(128 * 1024 * 1024)
+    }
+
     pub fn index_initialization_config(&self) -> Option<&RpcIndexInitConfig> {
         self.index_initialization.as_ref()
     }
@@ -299,6 +315,10 @@ impl RpcConfig {
         anyhow::ensure!(
             self.checkpoint_part_target_size() > 0,
             "rpc.checkpoint-part-target-size must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.checkpoint_parts_read_budget() > 0,
+            "rpc.checkpoint-parts-read-budget must be greater than zero",
         );
         self.ledger_history().validate()
     }

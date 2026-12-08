@@ -1042,6 +1042,123 @@ async fn list_checkpoint_parts_resumes_from_any_frame() {
     }
 }
 
+/// A service whose checkpoint parts requests each read about `read_budget` bytes from the store.
+fn service_with_read_budget(read_budget: usize) -> RpcService {
+    let mut service = service(TARGET);
+    service.with_config(crate::Config {
+        checkpoint_part_target_size: Some(TARGET),
+        checkpoint_parts_read_budget: Some(read_budget),
+        ..Default::default()
+    });
+    service
+}
+
+/// A `GetCheckpointParts` request ends after the part that spends its read budget, and a client
+/// that resumes with the last part's token receives the whole checkpoint, however much larger
+/// than the budget it is.
+#[tokio::test]
+async fn get_checkpoint_parts_ends_at_the_read_budget() {
+    let request = |resume_token| {
+        get_request(
+            Some(CheckpointId::SequenceNumber(1)),
+            FULL_MASK,
+            resume_token,
+        )
+    };
+    let whole = get_parts(&service(TARGET), request(None))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|response| response.part.unwrap())
+        .collect::<Vec<_>>();
+    for read_budget in [1, 20_000, usize::MAX] {
+        let service = service_with_read_budget(read_budget);
+        let mut received = Vec::new();
+        let mut token = None;
+        let mut calls = 0;
+        loop {
+            let responses = get_parts(&service, request(token.take())).await.unwrap();
+            calls += 1;
+            token = responses
+                .last()
+                .expect("every request sends a part")
+                .resume_token
+                .clone();
+            received.extend(responses.into_iter().map(|response| response.part.unwrap()));
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(received, whole, "read budget {read_budget}");
+        match read_budget {
+            1 => assert_eq!(calls, whole.len(), "one part per request"),
+            usize::MAX => assert_eq!(calls, 1),
+            _ => assert!(1 < calls && calls < whole.len(), "{calls} requests"),
+        }
+    }
+}
+
+/// A listing ends with `ITEM_LIMIT` after the part that spends its read budget, partway through a
+/// checkpoint when the budget runs out there, and a client that resumes with the final frame's
+/// token receives every part the listing sends without a budget.
+#[tokio::test]
+async fn list_checkpoint_parts_ends_at_the_read_budget() {
+    let parts = |frames: &[ListCheckpointPartsResponse]| {
+        frames
+            .iter()
+            .filter_map(|frame| frame.part.clone())
+            .collect::<Vec<_>>()
+    };
+    for ordering in [Ordering::Ascending, Ordering::Descending] {
+        let whole = parts(&list_ok(&service(TARGET), list_request(FULL_MASK, ordering)).await);
+        for read_budget in [1, 20_000] {
+            let service = service_with_read_budget(read_budget);
+            let mut received = Vec::new();
+            let mut stopped_partway = false;
+            let mut token = None;
+            loop {
+                let mut request = list_request(FULL_MASK, ordering);
+                request.resume_token = token.take();
+                let frames = list_ok(&service, request).await;
+                received.extend(parts(&frames));
+                if end_reason(&frames) != Some(QueryEndReason::ItemLimit) {
+                    break;
+                }
+                let last = frames.last().unwrap();
+                let final_part = last
+                    .part
+                    .as_ref()
+                    .expect("a read budget stop ends on a part");
+                stopped_partway |= !final_part.is_last();
+                token = last.resume_token.clone();
+            }
+            let context = format!("{ordering:?}, read budget {read_budget}");
+            assert_eq!(received, whole, "{context}");
+            assert!(stopped_partway, "{context}");
+        }
+    }
+}
+
+/// The read budget counts what a request reads from the store, not what it sends: a mask that
+/// renders only transaction digests still reads whole transactions.
+#[tokio::test]
+async fn read_budget_counts_store_reads_not_rendered_bytes() {
+    let read_budget = 1_000;
+    let frames = list_ok(
+        &service_with_read_budget(read_budget),
+        list_request("transactions.digest", Ordering::Ascending),
+    )
+    .await;
+    let sent = frames
+        .iter()
+        .filter_map(|frame| frame.part.as_ref())
+        .map(prost::Message::encoded_len)
+        .sum::<usize>();
+    assert!(sent < read_budget, "{sent} bytes sent");
+    assert_eq!(listed_checkpoints(&frames), [0]);
+    assert_eq!(end_reason(&frames), Some(QueryEndReason::ItemLimit));
+}
+
 #[tokio::test]
 async fn list_checkpoint_parts_refuses_conflicting_tokens() {
     let service = service(TARGET);

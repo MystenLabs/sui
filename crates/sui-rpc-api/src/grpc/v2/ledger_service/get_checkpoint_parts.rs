@@ -132,8 +132,12 @@ enum GetPartsState {
         requested: RequestedCheckpoint,
         token: Option<ResumeToken>,
     },
-    /// The checkpoint is partway sent.
-    Sending(Box<StoredCheckpointParts>),
+    /// The checkpoint is partway sent, and the request has `read_budget` bytes left to read from
+    /// the store.
+    Sending {
+        checkpoint: Box<StoredCheckpointParts>,
+        read_budget: usize,
+    },
 }
 
 type GetPartsChunk = ScanChunkDone<GetPartsState, GetCheckpointPartsResponse, ()>;
@@ -145,9 +149,15 @@ fn next_parts_chunk(
     state: GetPartsState,
     cancel: &CancellationToken,
 ) -> Result<GetPartsChunk, RpcError> {
-    let mut checkpoint = match state {
-        GetPartsState::Open { requested, token } => open_checkpoint(service, requested, token)?,
-        GetPartsState::Sending(checkpoint) => checkpoint,
+    let (mut checkpoint, read_budget) = match state {
+        GetPartsState::Open { requested, token } => (
+            open_checkpoint(service, requested, token)?,
+            service.config.checkpoint_parts_read_budget(),
+        ),
+        GetPartsState::Sending {
+            checkpoint,
+            read_budget,
+        } => (checkpoint, read_budget),
     };
     let sequence_number = checkpoint.sequence_number();
     if cancel.is_cancelled() {
@@ -155,6 +165,7 @@ fn next_parts_chunk(
     }
     let rendered = checkpoint.render_next(service, mask)?;
     let is_last = rendered.is_last();
+    let read_budget = read_budget.saturating_sub(rendered.store_bytes_read);
     let mut response = GetCheckpointPartsResponse::default();
     // The last part leaves nothing to resume.
     response.resume_token = rendered
@@ -164,7 +175,12 @@ fn next_parts_chunk(
     Ok(GetPartsChunk {
         items: vec![response],
         produced: usize::from(is_last),
-        next_state: (!is_last).then_some(GetPartsState::Sending(checkpoint)),
+        // A request that has spent its read budget ends after this part, and the client resumes
+        // with the part's token.
+        next_state: (!is_last && read_budget > 0).then_some(GetPartsState::Sending {
+            checkpoint,
+            read_budget,
+        }),
         terminal: (),
         remaining_scan_budget: 0,
     })

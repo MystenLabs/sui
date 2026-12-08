@@ -75,6 +75,7 @@ use super::list_checkpoints::scan_checkpoint_chunk;
 use super::query_end::ListStreamFrame;
 use super::query_end::drive_ledger_list_stream;
 use super::query_end::finish_scan_terminal;
+use super::query_end::query_end;
 
 const METHOD: &str = "list_checkpoint_parts";
 
@@ -215,6 +216,10 @@ impl ListStreamFrame for ListCheckpointPartsResponse {
     fn set_end(&mut self, end: QueryEnd) {
         self.end = Some(end);
     }
+
+    fn ends_page(&self) -> bool {
+        self.end.is_some()
+    }
 }
 
 /// A request's `resume_token`, decoded, with its bytes.
@@ -243,6 +248,8 @@ struct PartsListing {
     /// The checkpoint partway sent.
     current: Option<StoredCheckpointParts>,
     covered_checkpoint_bound: Option<u64>,
+    /// Bytes the request can still read from the store.
+    read_budget: usize,
     terminal: PartsTerminal,
 }
 
@@ -292,6 +299,7 @@ fn next_parts_chunk(
     // A chunk scans once, as a `ListCheckpoints` chunk does: a scan that stops short of the
     // chunk's item limit has run out of window or of scan budget.
     let mut scanned = false;
+    let mut read_budget_spent = false;
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled());
@@ -304,6 +312,10 @@ fn next_parts_chunk(
                 metrics.observe_render(render_started.elapsed());
             }
             let is_last = rendered.is_last();
+            listing.read_budget = listing
+                .read_budget
+                .saturating_sub(rendered.store_bytes_read);
+            read_budget_spent = listing.read_budget == 0;
             let (watermark, covered) = part_watermark(
                 options,
                 sequence_number,
@@ -315,12 +327,17 @@ fn next_parts_chunk(
             size += rendered.part.encoded_len();
             let mut response = frame(watermark, resume_token.encode());
             response.part = Some(rendered.part);
+            if read_budget_spent {
+                // The listing ends with this part, possibly partway through its checkpoint, as
+                // it ends at its item limit; the client resumes with the part's token.
+                response.end = Some(query_end(QueryEndReason::ItemLimit));
+            }
             items.push(response);
             if is_last {
                 listing.current = None;
                 completed += 1;
             }
-            if size >= target_size {
+            if read_budget_spent || size >= target_size {
                 break;
             }
             continue;
@@ -372,7 +389,8 @@ fn next_parts_chunk(
         scan: listing.terminal.scan.clone(),
         resume_token: listing.terminal.resume_token.clone(),
     };
-    let more = listing.current.is_some() || !listing.pending.is_empty() || listing.scan.is_some();
+    let more = !read_budget_spent
+        && (listing.current.is_some() || !listing.pending.is_empty() || listing.scan.is_some());
     Ok(PartsChunk {
         items,
         produced: completed,
@@ -469,6 +487,7 @@ fn open_listing(
         pending: VecDeque::new(),
         current,
         covered_checkpoint_bound: None,
+        read_budget: service.config.checkpoint_parts_read_budget(),
         terminal: PartsTerminal {
             scan: terminal,
             resume_token: echoed_token,

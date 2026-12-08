@@ -16,6 +16,7 @@
 //! a stored checkpoint than its contents and the transactions the part needs.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -258,6 +259,8 @@ pub(crate) struct TransactionCache {
     /// Transactions by checkpoint-local index, from the one returned last, which keeps the events
     /// a part read for it, to those read ahead without their events.
     read_ahead: VecDeque<(u64, ExecutedTransaction)>,
+    /// Bytes read from the store that no rendered part has reported yet.
+    bytes_read: usize,
 }
 
 impl<'a> TransactionSource<'a> {
@@ -292,40 +295,33 @@ impl<'a> TransactionSource<'a> {
             Self::Stored(_) => None,
         }
     }
+
+    /// Takes the bytes the source read from the store since the last call. A checkpoint held in
+    /// memory reads none.
+    fn take_bytes_read(&mut self) -> usize {
+        match self {
+            Self::Loaded { .. } => 0,
+            Self::Stored(cache) => std::mem::take(&mut cache.bytes_read),
+        }
+    }
 }
 
-/// Calls `visit` with each object `keys` names, in order, with its index in `keys`, until it
-/// breaks. Objects come from `object_set` when it is set, and from the store otherwise. Every
-/// source fails on an object it does not hold, so an index into `keys` names the same object
-/// whichever source minted or resumes it.
-fn visit_objects(
-    service: &RpcService,
-    object_set: Option<&ObjectSet>,
-    keys: &[ObjectKey],
-    mut visit: impl FnMut(usize, &Object) -> ControlFlow<()>,
-) -> Result<(), RpcError> {
-    if let Some(object_set) = object_set {
-        for (index, key) in keys.iter().enumerate() {
-            let object = object_set.get(key).ok_or_else(|| {
-                RpcError::new(
-                    tonic::Code::Internal,
-                    format!("checkpoint object set has no object {key:?}"),
-                )
-            })?;
-            if visit(index, object).is_break() {
-                break;
-            }
-        }
-        return Ok(());
-    }
-    for (batch_index, batch) in keys.chunks(OBJECT_READ_BATCH).enumerate() {
-        for (index, object) in read_objects(service, batch)?.iter().enumerate() {
-            if visit(batch_index * OBJECT_READ_BATCH + index, object).is_break() {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
+/// The BCS size of `value`, which approximates the bytes the store keeps for it.
+fn stored_size(value: &impl serde::Serialize) -> Result<usize, RpcError> {
+    bcs::serialized_size(value).map_err(|error| {
+        RpcError::new(
+            tonic::Code::Internal,
+            format!("unable to measure a stored value: {error}"),
+        )
+    })
+}
+
+/// The bytes the store keeps for `transaction`, without its events.
+fn stored_transaction_size(transaction: &ExecutedTransaction) -> Result<usize, RpcError> {
+    Ok(stored_size(&transaction.transaction)?
+        + stored_size(&transaction.signatures)?
+        + stored_size(&transaction.effects)?
+        + stored_size(&transaction.unchanged_loaded_runtime_objects)?)
 }
 
 /// Reads the objects `keys` names. A missing object is a replaced version this node does not
@@ -380,6 +376,9 @@ impl TransactionCache {
                 .saturating_add(READ_AHEAD_TRANSACTIONS)
                 .min(contents.size() as u64);
             self.read_ahead = read_transactions(service, contents, index..end)?;
+            for (_, transaction) in &self.read_ahead {
+                self.bytes_read += stored_transaction_size(transaction)?;
+            }
         }
         let Some((_, transaction)) = self.read_ahead.front_mut() else {
             return Err(RpcError::new(
@@ -392,13 +391,14 @@ impl TransactionCache {
             && transaction.effects.events_digest().is_some()
         {
             let digest = transaction.effects.transaction_digest();
-            transaction.events =
-                Some(service.reader.inner().get_events(digest).ok_or_else(|| {
-                    RpcError::new(
-                        tonic::Code::Internal,
-                        format!("missing events of transaction {digest}"),
-                    )
-                })?);
+            let events = service.reader.inner().get_events(digest).ok_or_else(|| {
+                RpcError::new(
+                    tonic::Code::Internal,
+                    format!("missing events of transaction {digest}"),
+                )
+            })?;
+            self.bytes_read += stored_size(&events)?;
+            transaction.events = Some(events);
         }
         Ok(transaction)
     }
@@ -484,6 +484,10 @@ pub(crate) struct RenderedPart {
     pub(crate) part: CheckpointPart,
     /// Where the next part starts, `None` after the checkpoint's last part.
     pub(crate) next: Option<PartCursor>,
+    /// Bytes read from the store since the stream's previous part, which a request's read
+    /// budget counts. The first part a stream renders of a stored checkpoint also counts the
+    /// checkpoint's contents.
+    pub(crate) store_bytes_read: usize,
 }
 
 impl RenderedPart {
@@ -640,9 +644,11 @@ pub(crate) fn render_part(
     if let Some(next) = next {
         progress.cursor = next;
     }
+    let store_bytes_read = transactions.take_bytes_read() + writer.objects_bytes_read.get();
     Ok(RenderedPart {
         part: writer.finish(next.map(|next| next.position)),
         next,
+        store_bytes_read,
     })
 }
 
@@ -660,6 +666,8 @@ struct PartWriter<'r> {
     size: usize,
     /// The part's objects, in (`object_id`, `version`) order, each once.
     objects: BTreeMap<ObjectKey, ProtoObject>,
+    /// Bytes of the objects the part read from the store.
+    objects_bytes_read: Cell<usize>,
 }
 
 /// One transaction's share of a part: its contents entry, its message with the events that fit,
@@ -696,6 +704,7 @@ impl<'r> PartWriter<'r> {
             part,
             size,
             objects: BTreeMap::new(),
+            objects_bytes_read: Cell::new(0),
         }
     }
 
@@ -777,12 +786,58 @@ impl<'r> PartWriter<'r> {
             Some(object_set) => Ok(Cow::Borrowed(object_set)),
             None => {
                 let mut object_set = ObjectSet::default();
-                for object in read_objects(self.service, keys)? {
+                for object in self.read_objects(keys)? {
                     object_set.insert(object);
                 }
                 Ok(Cow::Owned(object_set))
             }
         }
+    }
+
+    /// Reads the objects `keys` names from the store, and counts their bytes.
+    fn read_objects(&self, keys: &[ObjectKey]) -> Result<Vec<Object>, RpcError> {
+        let objects = read_objects(self.service, keys)?;
+        let mut bytes = 0;
+        for object in &objects {
+            bytes += stored_size(object)?;
+        }
+        self.objects_bytes_read
+            .set(self.objects_bytes_read.get() + bytes);
+        Ok(objects)
+    }
+
+    /// Calls `visit` with each object `keys` names, in order, with its index in `keys`, until it
+    /// breaks. Objects come from `object_set` when it is set, and from the store otherwise. Every
+    /// source fails on an object it does not hold, so an index into `keys` names the same object
+    /// whichever source minted or resumes it.
+    fn visit_objects(
+        &self,
+        object_set: Option<&ObjectSet>,
+        keys: &[ObjectKey],
+        mut visit: impl FnMut(usize, &Object) -> ControlFlow<()>,
+    ) -> Result<(), RpcError> {
+        if let Some(object_set) = object_set {
+            for (index, key) in keys.iter().enumerate() {
+                let object = object_set.get(key).ok_or_else(|| {
+                    RpcError::new(
+                        tonic::Code::Internal,
+                        format!("checkpoint object set has no object {key:?}"),
+                    )
+                })?;
+                if visit(index, object).is_break() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        for (batch_index, batch) in keys.chunks(OBJECT_READ_BATCH).enumerate() {
+            for (index, object) in self.read_objects(batch)?.iter().enumerate() {
+                if visit(batch_index * OBJECT_READ_BATCH + index, object).is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Renders the transaction `position` names as far as the part has room for it, and returns
@@ -900,8 +955,7 @@ impl<'r> PartWriter<'r> {
                 .copied()
                 .collect::<Vec<_>>();
             let mut stopped_at = None;
-            visit_objects(
-                self.service,
+            self.visit_objects(
                 object_set.as_deref().or(self.overlay),
                 &new_keys,
                 |object_index, object| {
@@ -1192,7 +1246,10 @@ impl StoredCheckpointParts {
             .inner()
             .get_checkpoint_contents_by_sequence_number(sequence_number)
             .ok_or(CheckpointNotFoundError::sequence_number(sequence_number))?;
-        let mut cache = TransactionCache::default();
+        let mut cache = TransactionCache {
+            bytes_read: stored_size(&contents)?,
+            ..Default::default()
+        };
         let checkpoint = CheckpointData {
             summary: summary.data(),
             signature: Some(summary.auth_sig()),

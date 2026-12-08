@@ -29,6 +29,12 @@ pub(super) trait ListStreamFrame: prost::Message + Send + 'static {
     fn is_data(&self) -> bool;
 
     fn set_end(&mut self, end: QueryEnd);
+
+    /// Whether the chunk that produced this frame ended the page with it, before the page's item
+    /// limit, as `ListCheckpointParts` does once a request has spent its read budget.
+    fn ends_page(&self) -> bool {
+        false
+    }
 }
 
 /// How a List stream that ends below its item limit sends its last frame.
@@ -60,10 +66,11 @@ pub(super) fn finish_scan_terminal<F>(
 /// Every frame's watermark coverage claim updates the covered checkpoint bound that the scan's
 /// terminal watermark claims. Hitting the scan's item limit takes precedence over the scan's
 /// terminal, including a terminal that would fail the stream: the frame that completes the last
-/// item ends the page with `ITEM_LIMIT`. Below the item limit, `finish_terminal` turns the scan's
-/// terminal and the covered checkpoint bound into the stream's last frame, or into an error that
-/// fails the stream before it sends one. Only a stream that ends successfully records its query
-/// end and logs its completion.
+/// item ends the page with `ITEM_LIMIT`, as does a frame that ends the page early
+/// ([`ListStreamFrame::ends_page`]). Otherwise `finish_terminal` turns the scan's terminal and
+/// the covered checkpoint bound into the stream's last frame, or into an error that fails the
+/// stream before it sends one. Only a stream that ends successfully records its query end and
+/// logs its completion.
 pub(super) fn drive_ledger_list_stream<Frame, State, Spawn, Terminal>(
     method: &'static str,
     started: Instant,
@@ -90,11 +97,13 @@ where
         let mut scan = make_scan();
         let limit_items = scan.limit_items();
         let mut covered_checkpoint_bound = None;
+        let mut page_ended = false;
         while let Some(mut frame) = scan.next_item().await? {
             if let Some(checkpoint) = frame.watermark_checkpoint() {
                 covered_checkpoint_bound = Some(checkpoint);
             }
-            if scan.produced() == limit_items && scan.exhausted() {
+            if frame.ends_page() || (scan.produced() == limit_items && scan.exhausted()) {
+                page_ended = true;
                 frame.set_end(query_end(QueryEndReason::ItemLimit));
                 request_metrics.finish_success(
                     QueryEndReason::ItemLimit,
@@ -110,8 +119,9 @@ where
         let produced = scan.produced();
         let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
         let terminal = scan.into_terminal().expect("query emits terminal state");
-        // A page that fills its item limit already ended with its last item frame.
-        let terminal_reason = if produced == limit_items {
+        // A page that fills its item limit, or that a frame ended early, already ended with its
+        // last frame.
+        let terminal_reason = if page_ended || produced == limit_items {
             QueryEndReason::ItemLimit
         } else {
             match finish_terminal(terminal, covered_checkpoint_bound)? {
@@ -148,7 +158,7 @@ where
     .boxed()
 }
 
-fn query_end(reason: QueryEndReason) -> QueryEnd {
+pub(super) fn query_end(reason: QueryEndReason) -> QueryEnd {
     let mut end = QueryEnd::default();
     end.reason = Some(reason as i32);
     end
