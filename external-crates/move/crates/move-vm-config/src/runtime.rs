@@ -43,6 +43,9 @@ pub struct VMConfig {
     /// When true, `LdConst` charges for the abstract value size of the constant instead of its
     /// serialized byte length.
     pub charge_ld_const_abstract_size: bool,
+    /// When set, charge predicted type-operand nodes strictly above this threshold before runtime
+    /// type computation.
+    pub type_instantiation_charge_threshold: Option<u64>,
 }
 
 impl VMConfig {
@@ -82,6 +85,7 @@ impl VMConfig {
             deprecate_global_storage_ops_during_deserialization: false,
             normalize_depth_formula: true,
             charge_ld_const_abstract_size: true,
+            type_instantiation_charge_threshold: None,
         }
     }
 }

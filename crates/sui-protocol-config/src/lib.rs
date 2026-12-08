@@ -457,7 +457,7 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
-// Version 147:
+// Version 147: Charge for type instantiations.
 // Version 148: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
@@ -1946,6 +1946,10 @@ pub struct ProtocolConfig {
     // Maximal nodes which are allowed when converting to a type layout.
     max_type_to_layout_nodes: Option<u64>,
 
+    /// When set, enable type-instantiation charging and charge only the number of realized type
+    /// nodes strictly above this threshold.
+    type_instantiation_charge_threshold: Option<u64>,
+
     // Maximal size in bytes that a PTB value can be
     max_ptb_value_size: Option<u64>,
 
@@ -3002,6 +3006,7 @@ impl ProtocolConfig {
             max_event_emit_size: Some(250 * 1024),
             max_move_vector_len: Some(256 * 1024),
             max_type_to_layout_nodes: None,
+            type_instantiation_charge_threshold: None,
             max_ptb_value_size: None,
 
             max_back_edges_per_function: Some(10_000),
@@ -5281,7 +5286,9 @@ impl ProtocolConfig {
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
                 }
-                147 => {}
+                147 => {
+                    cfg.type_instantiation_charge_threshold = Some(2);
+                }
                 148 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
