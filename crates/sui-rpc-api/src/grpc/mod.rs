@@ -278,7 +278,6 @@ mod tests {
                     Duration::from_secs(5),
                     1,
                     None,
-                    None,
                 )))
                 .add_service(ImmediateLedgerService)
                 .into_router(empty_request_log())

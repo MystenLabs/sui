@@ -375,7 +375,6 @@ impl RpcService {
                     self.reader.inner().indexes().is_some(),
                     self.config.monotonic_read_wait_timeout(),
                     self.config.monotonic_read_max_lag_checkpoints(),
-                    self.config.grpc_timeout(),
                     self.monotonic_read_metrics.clone(),
                 )
             });

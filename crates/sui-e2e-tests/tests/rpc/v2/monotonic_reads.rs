@@ -155,7 +155,7 @@ async fn indexed_fullnode_honors_the_floor() {
 /// and is served at that height rather than at the one it had when the request arrived.
 #[sim_test]
 async fn request_waits_for_its_floor() {
-    const WAIT: Duration = Duration::from_secs(60);
+    const WAIT: Duration = Duration::from_secs(30);
     let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
@@ -189,8 +189,7 @@ async fn request_waits_for_its_floor() {
 }
 
 /// On a halted node, a floor one above it waits out the configured wait and is refused, naming the
-/// first checkpoint the node lacks. A client deadline shorter than the wait cuts the wait short,
-/// and the client still gets that retryable refusal rather than `DEADLINE_EXCEEDED`.
+/// first checkpoint the node lacks.
 #[sim_test]
 async fn floor_above_a_halted_node_is_refused_after_the_wait() {
     const WAIT: Duration = Duration::from_secs(2);
@@ -211,14 +210,6 @@ async fn floor_above_a_halted_node_is_refused_after_the_wait() {
     let waited = start.elapsed();
     assert_eq!(assert_floor_not_reached(&status, floor), floor);
     assert!(waited >= WAIT && waited < WAIT * 2, "{waited:?}");
-
-    let mut request = at_floor(latest_checkpoint(), &floor.to_string());
-    request.set_timeout(Duration::from_millis(500));
-    let start = Instant::now();
-    let status = client.get_checkpoint(request).await.unwrap_err();
-    let waited = start.elapsed();
-    assert_eq!(assert_floor_not_reached(&status, floor), floor);
-    assert!(waited < WAIT / 2, "{waited:?}");
 }
 
 /// A fullnode without the rpc indexes still honors the floor: point reads wait on its executed

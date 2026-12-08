@@ -35,10 +35,6 @@ use crate::reader::NotServedHereCause;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
 
-/// How long before a request's deadline its wait ends, so its refusal reaches the client before
-/// the deadline turns it into a `DEADLINE_EXCEEDED`, which nothing retries.
-const DEADLINE_MARGIN: Duration = Duration::from_millis(10);
-
 /// Holds each opted-in request until the height of its method's group reaches the request's
 /// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
 /// the floor, or the height does not reach the floor within the wait. Requests without the
@@ -47,8 +43,9 @@ const DEADLINE_MARGIN: Duration = Duration::from_millis(10);
 /// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). The response to a request it held carries
 /// how long in [`MonotonicReadWait`].
 ///
-/// The wait ends at the earliest of `wait_timeout` and 10ms before the client's `grpc-timeout`
-/// and the server's own timeout.
+/// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
+/// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
+/// `RpcConfig::validate` keeps the server's own timeout longer than the wait.
 #[derive(Clone)]
 pub struct MonotonicReadLayer {
     admission: Arc<Admission>,
@@ -59,7 +56,6 @@ struct Admission {
     has_rpc_indexes: bool,
     wait_timeout: Duration,
     max_lag: u64,
-    server_timeout: Option<Duration>,
     metrics: Option<Arc<MonotonicReadMetrics>>,
 }
 
@@ -69,7 +65,6 @@ impl MonotonicReadLayer {
         has_rpc_indexes: bool,
         wait_timeout: Duration,
         max_lag: u64,
-        server_timeout: Option<Duration>,
         metrics: Option<Arc<MonotonicReadMetrics>>,
     ) -> Self {
         Self {
@@ -78,7 +73,6 @@ impl MonotonicReadLayer {
                 has_rpc_indexes,
                 wait_timeout,
                 max_lag,
-                server_timeout,
                 metrics,
             }),
         }
@@ -188,11 +182,11 @@ impl Admission {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
         }
 
-        // The wait ends when the group reaches the floor, stops being ready, or the budget runs
-        // out; the height read after it decides the outcome either way.
+        // The wait ends when the group reaches the floor, stops being ready, or times out; the
+        // height read after it decides the outcome either way.
         let start = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
-            self.wait_budget(headers),
+            self.wait_timeout,
             heights.wait_for(
                 |heights| !matches!(heights.get(group), GroupHeight::Ready(h) if h < floor),
             ),
@@ -209,16 +203,6 @@ impl Admission {
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
         }
-    }
-
-    /// How long a request with `headers` may wait: `wait_timeout`, cut to end
-    /// [`DEADLINE_MARGIN`] before the client's and the server's deadlines.
-    fn wait_budget(&self, headers: &HeaderMap) -> Duration {
-        [grpc_timeout(headers), self.server_timeout]
-            .into_iter()
-            .flatten()
-            .map(|deadline| deadline.saturating_sub(DEADLINE_MARGIN))
-            .fold(self.wait_timeout, Duration::min)
     }
 
     fn refuse_not_ready(&self, group: MethodGroup, cause: NotReadyCause) -> RpcError {
@@ -254,28 +238,6 @@ impl Admission {
                 .inc();
         }
     }
-}
-
-/// The client's `grpc-timeout`, `None` when it sent none or one that does not parse (which
-/// `GrpcTimeout` also ignores).
-fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get("grpc-timeout")?.to_str().ok()?;
-    let unit_at = value.len().checked_sub(1)?;
-    let (amount, unit) = value.split_at(unit_at);
-    // The gRPC spec allows at most 8 digits, which also keeps the conversions below in range.
-    if amount.is_empty() || amount.len() > 8 {
-        return None;
-    }
-    let amount: u64 = amount.parse().ok()?;
-    Some(match unit {
-        "H" => Duration::from_secs(amount * 60 * 60),
-        "M" => Duration::from_secs(amount * 60),
-        "S" => Duration::from_secs(amount),
-        "m" => Duration::from_millis(amount),
-        "u" => Duration::from_micros(amount),
-        "n" => Duration::from_nanos(amount),
-        _ => return None,
-    })
 }
 
 /// Metrics of the wait layer and the heights it waits on, labeled by method group. How long
@@ -368,18 +330,10 @@ mod tests {
     async fn respond(
         heights: &watch::Sender<GroupHeights>,
         has_rpc_indexes: bool,
-        server_timeout: Option<Duration>,
         path: &str,
         headers: &[(&str, &str)],
     ) -> http::Response<()> {
-        let layer = MonotonicReadLayer::new(
-            heights.subscribe(),
-            has_rpc_indexes,
-            WAIT,
-            1,
-            server_timeout,
-            None,
-        );
+        let layer = MonotonicReadLayer::new(heights.subscribe(), has_rpc_indexes, WAIT, 1, None);
         let service = layer.layer(service_fn(|_request: http::Request<()>| async {
             Ok::<_, Infallible>(http::Response::new(()))
         }));
@@ -395,13 +349,12 @@ mod tests {
     async fn call(
         heights: &watch::Sender<GroupHeights>,
         has_rpc_indexes: bool,
-        server_timeout: Option<Duration>,
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<(), Status> {
         use prost::Message;
 
-        let response = respond(heights, has_rpc_indexes, server_timeout, path, headers).await;
+        let response = respond(heights, has_rpc_indexes, path, headers).await;
         match tonic::Status::from_header_map(response.headers()) {
             Some(status) => Err(Status::decode(status.details()).unwrap()),
             None => Ok(()),
@@ -415,7 +368,6 @@ mod tests {
         let mut response = Box::pin(call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5")],
         ));
@@ -435,7 +387,6 @@ mod tests {
             respond(
                 heights,
                 true,
-                None,
                 GET_CHECKPOINT,
                 &[(X_SUI_MIN_CHECKPOINT, floor)],
             )
@@ -470,7 +421,6 @@ mod tests {
         let status = call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "5")],
         )
@@ -481,44 +431,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wait_ends_before_the_client_and_server_deadlines() {
-        let heights = heights(Some(4));
-
-        let start = tokio::time::Instant::now();
-        let status = call(
-            &heights,
-            true,
-            None,
-            GET_CHECKPOINT,
-            &[(X_SUI_MIN_CHECKPOINT, "5"), ("grpc-timeout", "30m")],
-        )
-        .await
-        .unwrap_err();
-        assert_floor_not_reached(&status, 5, 5);
-        assert_eq!(start.elapsed(), Duration::from_millis(20));
-
-        let start = tokio::time::Instant::now();
-        let status = call(
-            &heights,
-            true,
-            Some(Duration::from_millis(40)),
-            GET_CHECKPOINT,
-            &[(X_SUI_MIN_CHECKPOINT, "5")],
-        )
-        .await
-        .unwrap_err();
-        assert_floor_not_reached(&status, 5, 5);
-        assert_eq!(start.elapsed(), Duration::from_millis(30));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn height_more_than_max_lag_below_the_floor_is_refused_at_once() {
         let heights = heights(Some(4));
         let start = tokio::time::Instant::now();
         let status = call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "6")],
         )
@@ -535,7 +453,6 @@ mod tests {
             call(
                 &heights,
                 true,
-                None,
                 GET_CHECKPOINT,
                 &[(X_SUI_MIN_CHECKPOINT, floor)],
             )
@@ -551,7 +468,6 @@ mod tests {
         let status = call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
@@ -570,7 +486,6 @@ mod tests {
         let status = call(
             &heights,
             true,
-            None,
             LIST_TRANSACTIONS,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
@@ -585,7 +500,6 @@ mod tests {
         call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "10")],
         )
@@ -599,7 +513,6 @@ mod tests {
         let status = call(
             &heights,
             false,
-            None,
             LIST_TRANSACTIONS,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
         )
@@ -609,16 +522,13 @@ mod tests {
         call(
             &heights,
             false,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "4")],
         )
         .await
         .unwrap();
         // Without the header, nothing changes.
-        call(&heights, false, None, LIST_TRANSACTIONS, &[])
-            .await
-            .unwrap();
+        call(&heights, false, LIST_TRANSACTIONS, &[]).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -626,24 +536,15 @@ mod tests {
         // Nothing published, so any request that waited would be refused.
         let heights = heights(None);
         // Without the header.
-        call(&heights, true, None, GET_CHECKPOINT, &[])
+        call(&heights, true, GET_CHECKPOINT, &[]).await.unwrap();
+        // Execution, even far behind the floor.
+        call(&heights, true, EXECUTE, &[(X_SUI_MIN_CHECKPOINT, "1000")])
             .await
             .unwrap();
-        // Execution, even far behind the floor.
-        call(
-            &heights,
-            true,
-            None,
-            EXECUTE,
-            &[(X_SUI_MIN_CHECKPOINT, "1000")],
-        )
-        .await
-        .unwrap();
         // Methods outside the table.
         call(
             &heights,
             true,
-            None,
             "/grpc.health.v1.Health/Check",
             &[(X_SUI_MIN_CHECKPOINT, "1000")],
         )
@@ -657,30 +558,11 @@ mod tests {
         let status = call(
             &heights,
             true,
-            None,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "latest")],
         )
         .await
         .unwrap_err();
         assert_eq!(status.code, tonic::Code::InvalidArgument as i32);
-    }
-
-    #[test]
-    fn grpc_timeout_units() {
-        let parse = |value: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert("grpc-timeout", value.parse().unwrap());
-            grpc_timeout(&headers)
-        };
-        assert_eq!(parse("2H"), Some(Duration::from_secs(7200)));
-        assert_eq!(parse("3M"), Some(Duration::from_secs(180)));
-        assert_eq!(parse("5S"), Some(Duration::from_secs(5)));
-        assert_eq!(parse("50m"), Some(Duration::from_millis(50)));
-        assert_eq!(parse("7u"), Some(Duration::from_micros(7)));
-        assert_eq!(parse("9n"), Some(Duration::from_nanos(9)));
-        for invalid in ["", "m", "5", "5x", "123456789m"] {
-            assert_eq!(parse(invalid), None, "{invalid:?}");
-        }
     }
 }
