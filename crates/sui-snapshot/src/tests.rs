@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::FileCompression;
+use crate::RestoredObjects;
 use crate::reader::{StateAccumulatorSender, StateSnapshotReaderV1};
 use crate::uploader::StateSnapshotUploader;
 use crate::writer::StateSnapshotWriterV1;
@@ -19,10 +20,11 @@ use sui_core::checkpoints::CheckpointStore;
 use sui_core::global_state_hasher::GlobalStateHasher;
 use sui_protocol_config::ProtocolConfig;
 use sui_storage::object_store::ObjectStoreListExt;
-use sui_types::base_types::ObjectID;
+use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
 use sui_types::object::Object;
+use sui_types::storage::RuntimeObjectResolver;
 use tempfile::tempdir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -343,5 +345,43 @@ async fn test_snapshot_restore_from_archive() -> Result<(), anyhow::Error> {
         .read(restored_perpetual_db.clone(), abort_registration, None)
         .await?;
     compare_live_objects(&perpetual_db, &restored_perpetual_db, true)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_restored_objects_read_child_object() -> Result<(), anyhow::Error> {
+    let db = AuthorityPerpetualTables::open(&temp_dir(), None, None);
+    let parent = ObjectID::random();
+    let child = ObjectID::random();
+    let object = Object::with_object_owner_for_testing(child, parent);
+    let version = object.version();
+    db.insert_object_test_only(object.clone())?;
+    let objects = RestoredObjects(&db);
+
+    assert_eq!(
+        objects.read_child_object(&parent, &child, version)?,
+        Some(object.clone())
+    );
+    assert_eq!(
+        objects.read_child_object(&parent, &child, SequenceNumber::MAX)?,
+        Some(object)
+    );
+    assert_eq!(
+        objects.read_child_object(
+            &parent,
+            &child,
+            SequenceNumber::from_u64(version.value() - 1)
+        )?,
+        None
+    );
+    assert_eq!(
+        objects.read_child_object(&parent, &ObjectID::random(), version)?,
+        None
+    );
+    assert!(
+        objects
+            .read_child_object(&ObjectID::random(), &child, version)
+            .is_err()
+    );
     Ok(())
 }

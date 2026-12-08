@@ -3,7 +3,8 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use crate::base_types::ObjectID;
+use self::validator_pq_pubkey::{ValidatorPqPubkeyRole, get_validator_pq_public_key};
+use crate::base_types::{AuthorityName, ObjectID, SequenceNumber};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
 use crate::dynamic_field::{
@@ -12,7 +13,7 @@ use crate::dynamic_field::{
 use crate::error::{SuiError, SuiErrorKind};
 use crate::gas::GasCostSummary;
 use crate::object::{MoveObject, Object};
-use crate::storage::ObjectStore;
+use crate::storage::{ObjectStore, RuntimeObjectResolver};
 use crate::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use crate::sui_system_state::sui_system_state_inner_v2::SuiSystemStateInnerV2;
 use crate::versioned::Versioned;
@@ -20,10 +21,12 @@ use crate::{MoveTypeTagTrait, SUI_SYSTEM_ADDRESS, SUI_SYSTEM_STATE_OBJECT_ID, id
 use anyhow::Result;
 use enum_dispatch::enum_dispatch;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::StructTag};
+use mysten_common::debug_fatal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
-use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 
 pub mod epoch_start_sui_system_state;
 pub mod mock;
@@ -228,6 +231,71 @@ impl SuiSystemState {
 
     pub fn version(&self) -> u64 {
         self.system_state_version()
+    }
+
+    /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds
+    /// the post-quantum public keys of the committee, which the Sui system state object does not
+    /// hold.
+    ///
+    /// The result has the keys only if the protocol version of this state supports them on
+    /// `chain`. A node that runs a protocol version without them stores the same epoch start
+    /// state as before, which an earlier version of the node can read.
+    ///
+    /// The keys are read as of `system_state_object_version`, the version of the Sui system
+    /// state object that this state was read from.
+    pub fn into_epoch_start_state_with_pq_pubkeys(
+        self,
+        chain: Chain,
+        object_resolver: &dyn RuntimeObjectResolver,
+        system_state_object_version: SequenceNumber,
+    ) -> EpochStartSystemState {
+        // A node that does not support the protocol version shuts down when it starts the epoch.
+        let supports_pq_pubkeys =
+            ProtocolConfig::get_for_version_if_supported(self.protocol_version().into(), chain)
+                .is_some_and(|protocol_config| protocol_config.validator_pq_pubkeys());
+        if !supports_pq_pubkeys {
+            return self.into_epoch_start_state();
+        }
+        let validators = match &self {
+            Self::V1(state) => state.validators.active_validators.as_slice(),
+            Self::V2(state) => state.validators.active_validators.as_slice(),
+            // The simtest system states come from framework packages without post-quantum
+            // public keys.
+            #[cfg(msim)]
+            _ => &[],
+        };
+        let mut validator_pq_pubkeys = BTreeMap::new();
+        // The bag of a validator without post-quantum public keys is empty. The filter avoids
+        // the lookups for that validator.
+        for validator in validators
+            .iter()
+            .filter(|validator| validator.metadata.extra_fields.size > 0)
+        {
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            for role in ValidatorPqPubkeyRole::ALL {
+                match get_validator_pq_public_key(
+                    object_resolver,
+                    &validator.metadata,
+                    system_state_object_version,
+                    role,
+                ) {
+                    Ok(Some(pubkey)) => {
+                        validator_pq_pubkeys.insert((authority, role), pubkey);
+                    }
+                    Ok(None) => {}
+                    // Every node reads the same object, so every node fails in the same way,
+                    // and the validator has no key for the role in this epoch.
+                    Err(err) => debug_fatal!(
+                        "Failed to read the post-quantum public key of validator {} for role {:?}: {}",
+                        validator.metadata.sui_address,
+                        role,
+                        err
+                    ),
+                }
+            }
+        }
+        self.into_epoch_start_state()
+            .with_validator_pq_pubkeys(validator_pq_pubkeys)
     }
 }
 

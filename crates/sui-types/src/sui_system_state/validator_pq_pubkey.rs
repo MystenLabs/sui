@@ -22,7 +22,7 @@ use fastcrypto_pq::mldsa65::{MLDSA65KeyPair, MLDSA65PublicKey, MLDSA65Signature}
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
@@ -30,7 +30,7 @@ const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
 
 /// What a validator uses a post-quantum public key for. The values are the role constants of
 /// `sui_system::validator`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ValidatorPqPubkeyRole {
     /// Signs on behalf of the validator, for example checkpoints.
@@ -39,6 +39,10 @@ pub enum ValidatorPqPubkeyRole {
     Network = 1,
     /// Signs the consensus blocks of the validator.
     Worker = 2,
+}
+
+impl ValidatorPqPubkeyRole {
+    pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
 }
 
 /// A post-quantum public key of a validator. Its byte encoding is
@@ -91,6 +95,19 @@ impl ValidatorPqPublicKey {
                 key.verify(&digest, &MLDSA65Signature::from_bytes(proof_of_possession)?)
             }
         }
+    }
+}
+
+impl Serialize for ValidatorPqPublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_bytes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatorPqPublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::from_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
 
@@ -172,8 +189,10 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// key, so the latest key can belong to a later epoch than the system state that the caller
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
-// TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
-// once at the start of the epoch, and the node reads them from there.
+///
+/// A node reads the keys of the committee once for each epoch, when it builds the
+/// `EpochStartSystemState` of the epoch. Code that needs a key during the epoch reads it from
+/// that state.
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,

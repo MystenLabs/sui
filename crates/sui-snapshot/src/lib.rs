@@ -33,10 +33,16 @@ use sui_core::global_state_hasher::WrappedObject;
 use sui_protocol_config::Chain;
 use sui_storage::object_store::util::path_to_filesystem;
 use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
-use sui_types::base_types::ObjectID;
+use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
+use sui_types::base_types::{EpochId, ObjectID, SequenceNumber};
+use sui_types::error::{SuiErrorKind, SuiResult};
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
-use sui_types::sui_system_state::SuiSystemStateTrait;
+use sui_types::object::{Object, Owner};
+use sui_types::storage::{
+    BackingPackageStore, ObjectStore, PackageObject, RuntimeObjectResolver,
+    load_package_object_from_object_store,
+};
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::sui_system_state::get_sui_system_state;
 use tokio::time::Instant;
@@ -225,6 +231,54 @@ pub fn create_file_metadata(
     Ok(file_metadata)
 }
 
+/// Reads the child objects of a restored database for `setup_db_state`.
+struct RestoredObjects<'a>(&'a AuthorityPerpetualTables);
+
+impl BackingPackageStore for RestoredObjects<'_> {
+    fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
+        load_package_object_from_object_store(self.0, package_id)
+    }
+}
+
+impl RuntimeObjectResolver for RestoredObjects<'_> {
+    fn read_child_object(
+        &self,
+        parent: &ObjectID,
+        child: &ObjectID,
+        child_version_upper_bound: SequenceNumber,
+    ) -> SuiResult<Option<Object>> {
+        let Some(child_object) = self
+            .0
+            .find_object_lt_or_eq_version(*child, child_version_upper_bound)?
+        else {
+            return Ok(None);
+        };
+        if child_object.owner != Owner::ObjectOwner((*parent).into()) {
+            return Err(SuiErrorKind::InvalidChildObjectAccess {
+                object: *child,
+                given_parent: *parent,
+                actual_owner: child_object.owner.clone(),
+            }
+            .into());
+        }
+        Ok(Some(child_object))
+    }
+
+    fn get_object_received_at_version(
+        &self,
+        _owner: &ObjectID,
+        _receiving_object_id: &ObjectID,
+        _receive_object_at_version: SequenceNumber,
+        _epoch_id: EpochId,
+    ) -> SuiResult<Option<Object>> {
+        // A restored database does not record which objects were received.
+        Err(SuiErrorKind::UnsupportedFeatureError {
+            error: "RestoredObjects does not read received objects".to_owned(),
+        }
+        .into())
+    }
+}
+
 pub async fn setup_db_state(
     epoch: u64,
     accumulator: GlobalStateHash,
@@ -239,7 +293,15 @@ pub async fn setup_db_state(
     // This function should be called once state accumulator based hash verification
     // is complete and live object set state is downloaded to local store
     let system_state_object = get_sui_system_state(&perpetual_db)?;
-    let new_epoch_start_state = system_state_object.into_epoch_start_state();
+    let system_state_object_version = perpetual_db
+        .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+        .expect("the Sui system state object was read above")
+        .version();
+    let new_epoch_start_state = system_state_object.into_epoch_start_state_with_pq_pubkeys(
+        chain,
+        &RestoredObjects(&perpetual_db),
+        system_state_object_version,
+    );
     let next_epoch_committee = new_epoch_start_state.get_sui_committee();
     let root_digest: ECMHLiveObjectSetDigest = accumulator.digest().into();
     let last_checkpoint = checkpoint_store

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use enum_dispatch::enum_dispatch;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use crate::base_types::{AuthorityName, EpochId, SuiAddress};
 use crate::committee::{Committee, CommitteeWithNetworkMetadata, NetworkMetadata, StakeUnit};
 use crate::crypto::{AuthorityPublicKey, NetworkPublicKey};
 use crate::multiaddr::Multiaddr;
+use crate::sui_system_state::validator_pq_pubkey::{ValidatorPqPubkeyRole, ValidatorPqPublicKey};
 use anemo::PeerId;
 use consensus_config::{Authority, Committee as ConsensusCommittee};
 use mysten_common::ZipDebugEqIteratorExt;
@@ -31,6 +33,12 @@ pub trait EpochStartSystemStateTrait {
     -> Vec<(PeerId, Multiaddr)>;
     fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId>;
     fn get_authority_names_to_hostnames(&self) -> HashMap<AuthorityName, String>;
+    /// The post-quantum public key that `authority` uses for `role` in this epoch, if it has one.
+    fn get_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<&ValidatorPqPublicKey>;
 }
 
 /// This type captures the minimum amount of information from SuiSystemState needed by a validator
@@ -44,6 +52,7 @@ pub trait EpochStartSystemStateTrait {
 #[enum_dispatch(EpochStartSystemStateTrait)]
 pub enum EpochStartSystemState {
     V1(EpochStartSystemStateV1),
+    V2(EpochStartSystemStateV2),
 }
 
 impl EpochStartSystemState {
@@ -67,21 +76,35 @@ impl EpochStartSystemState {
         })
     }
 
+    /// Adds the post-quantum public keys that the validators of the committee use in this
+    /// epoch. A validator has no entry for a role that it has no key for.
+    pub fn with_validator_pq_pubkeys(
+        self,
+        validator_pq_pubkeys: BTreeMap<
+            (AuthorityName, ValidatorPqPubkeyRole),
+            ValidatorPqPublicKey,
+        >,
+    ) -> Self {
+        let state = match self {
+            Self::V1(state) => state,
+            Self::V2(state) => state.state,
+        };
+        Self::V2(EpochStartSystemStateV2 {
+            state,
+            validator_pq_pubkeys,
+        })
+    }
+
     pub fn new_for_testing_with_epoch(epoch: EpochId) -> Self {
         Self::V1(EpochStartSystemStateV1::new_for_testing_with_epoch(epoch))
     }
 
     pub fn new_at_next_epoch_for_testing(&self) -> Self {
-        // Only need to support the latest version for testing.
         match self {
-            Self::V1(state) => Self::V1(EpochStartSystemStateV1 {
-                epoch: state.epoch + 1,
-                protocol_version: state.protocol_version,
-                reference_gas_price: state.reference_gas_price,
-                safe_mode: state.safe_mode,
-                epoch_start_timestamp_ms: state.epoch_start_timestamp_ms,
-                epoch_duration_ms: state.epoch_duration_ms,
-                active_validators: state.active_validators.clone(),
+            Self::V1(state) => Self::V1(state.new_at_next_epoch_for_testing()),
+            Self::V2(state) => Self::V2(EpochStartSystemStateV2 {
+                state: state.state.new_at_next_epoch_for_testing(),
+                validator_pq_pubkeys: state.validator_pq_pubkeys.clone(),
             }),
         }
     }
@@ -112,6 +135,18 @@ impl EpochStartSystemStateV1 {
             epoch_start_timestamp_ms: 0,
             epoch_duration_ms: 1000,
             active_validators: vec![],
+        }
+    }
+
+    fn new_at_next_epoch_for_testing(&self) -> Self {
+        Self {
+            epoch: self.epoch + 1,
+            protocol_version: self.protocol_version,
+            reference_gas_price: self.reference_gas_price,
+            safe_mode: self.safe_mode,
+            epoch_start_timestamp_ms: self.epoch_start_timestamp_ms,
+            epoch_duration_ms: self.epoch_duration_ms,
+            active_validators: self.active_validators.clone(),
         }
     }
 }
@@ -256,6 +291,104 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
             })
             .collect()
     }
+
+    fn get_pq_public_key(
+        &self,
+        _authority: &AuthorityName,
+        _role: ValidatorPqPubkeyRole,
+    ) -> Option<&ValidatorPqPublicKey> {
+        None
+    }
+}
+
+/// `EpochStartSystemStateV1` and the post-quantum public keys of the committee.
+///
+/// The keys are not in the Sui system state object. The node reads them from the store when it
+/// builds this state, so that code that needs a key during the epoch does not read the store.
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
+pub struct EpochStartSystemStateV2 {
+    state: EpochStartSystemStateV1,
+    validator_pq_pubkeys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
+}
+
+// A post-quantum public key is about 2 KB, and the node logs this state.
+impl fmt::Debug for EpochStartSystemStateV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let validator_pq_pubkeys: Vec<_> = self
+            .validator_pq_pubkeys
+            .iter()
+            .map(|((authority, role), pubkey)| (authority, role, pubkey.scheme()))
+            .collect();
+        f.debug_struct("EpochStartSystemStateV2")
+            .field("state", &self.state)
+            .field("validator_pq_pubkeys", &validator_pq_pubkeys)
+            .finish()
+    }
+}
+
+impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
+    fn epoch(&self) -> EpochId {
+        self.state.epoch()
+    }
+
+    fn protocol_version(&self) -> ProtocolVersion {
+        self.state.protocol_version()
+    }
+
+    fn reference_gas_price(&self) -> u64 {
+        self.state.reference_gas_price()
+    }
+
+    fn safe_mode(&self) -> bool {
+        self.state.safe_mode()
+    }
+
+    fn epoch_start_timestamp_ms(&self) -> u64 {
+        self.state.epoch_start_timestamp_ms()
+    }
+
+    fn epoch_duration_ms(&self) -> u64 {
+        self.state.epoch_duration_ms()
+    }
+
+    fn get_validator_addresses(&self) -> Vec<SuiAddress> {
+        self.state.get_validator_addresses()
+    }
+
+    fn get_sui_committee(&self) -> Committee {
+        self.state.get_sui_committee()
+    }
+
+    fn get_sui_committee_with_network_metadata(&self) -> CommitteeWithNetworkMetadata {
+        self.state.get_sui_committee_with_network_metadata()
+    }
+
+    fn get_consensus_committee(&self) -> ConsensusCommittee {
+        self.state.get_consensus_committee()
+    }
+
+    fn get_validator_as_p2p_peers(
+        &self,
+        excluding_self: AuthorityName,
+    ) -> Vec<(PeerId, Multiaddr)> {
+        self.state.get_validator_as_p2p_peers(excluding_self)
+    }
+
+    fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId> {
+        self.state.get_authority_names_to_peer_ids()
+    }
+
+    fn get_authority_names_to_hostnames(&self) -> HashMap<AuthorityName, String> {
+        self.state.get_authority_names_to_hostnames()
+    }
+
+    fn get_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<&ValidatorPqPublicKey> {
+        self.validator_pq_pubkeys.get(&(*authority, role))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -284,12 +417,117 @@ mod test {
     use crate::committee::CommitteeTrait;
     use crate::crypto::{AuthorityKeyPair, NetworkKeyPair, get_key_pair};
     use crate::sui_system_state::epoch_start_sui_system_state::{
-        EpochStartSystemStateTrait, EpochStartSystemStateV1, EpochStartValidatorInfoV1,
+        EpochStartSystemState, EpochStartSystemStateTrait, EpochStartSystemStateV1,
+        EpochStartValidatorInfoV1,
+    };
+    use crate::sui_system_state::validator_pq_pubkey::{
+        ValidatorPqPubkeyRole, ValidatorPqPublicKey,
     };
     use fastcrypto::traits::KeyPair;
+    use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
     use mysten_network::Multiaddr;
     use rand::thread_rng;
+    use std::collections::BTreeMap;
     use sui_protocol_config::ProtocolVersion;
+
+    fn validator_info(index: usize) -> EpochStartValidatorInfoV1 {
+        let (sui_address, protocol_key): (SuiAddress, AuthorityKeyPair) = get_key_pair();
+        let network_key = NetworkKeyPair::generate(&mut thread_rng());
+        EpochStartValidatorInfoV1 {
+            sui_address,
+            protocol_pubkey: protocol_key.public().clone(),
+            narwhal_network_pubkey: network_key.public().clone(),
+            narwhal_worker_pubkey: network_key.public().clone(),
+            sui_net_address: Multiaddr::empty(),
+            p2p_address: Multiaddr::empty(),
+            narwhal_primary_address: Multiaddr::empty(),
+            narwhal_worker_address: Multiaddr::empty(),
+            voting_power: 2_500,
+            hostname: format!("host-{index}"),
+        }
+    }
+
+    // A node reads the state that it stored before it was upgraded.
+    #[test]
+    fn test_stored_v1_state_deserializes() {
+        let mut bytes = vec![0];
+        for value in [7u64, 147, 1_000] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.push(1);
+        for value in [42u64, 86_400_000] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.push(0);
+
+        let state: EpochStartSystemState = bcs::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            state,
+            EpochStartSystemState::new_v1(7, 147, 1_000, true, 42, 86_400_000, vec![])
+        );
+
+        let validators: Vec<_> = (0..4).map(validator_info).collect();
+        let state = EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators);
+        let EpochStartSystemState::V1(inner) = &state else {
+            unreachable!()
+        };
+        let bytes = [vec![0], bcs::to_bytes(inner).unwrap()].concat();
+        assert_eq!(bcs::to_bytes(&state).unwrap(), bytes);
+        assert_eq!(
+            bcs::from_bytes::<EpochStartSystemState>(&bytes).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn test_v2_state_holds_pq_public_keys() {
+        let validators: Vec<_> = (0..4).map(validator_info).collect();
+        let authorities: Vec<_> = validators.iter().map(|v| v.authority_name()).collect();
+        let v1 = || EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators.clone());
+        let network = ValidatorPqPubkeyRole::Network;
+        let worker = ValidatorPqPubkeyRole::Worker;
+        let pubkey = || {
+            ValidatorPqPublicKey::MLDSA65(
+                MLDSA65KeyPair::generate(&mut thread_rng()).public().clone(),
+            )
+        };
+        let pubkeys = BTreeMap::from([
+            ((authorities[0], network), pubkey()),
+            ((authorities[0], worker), pubkey()),
+            ((authorities[2], network), pubkey()),
+        ]);
+
+        let state = v1().with_validator_pq_pubkeys(pubkeys.clone());
+        assert!(matches!(state, EpochStartSystemState::V2(_)));
+        for authority in &authorities {
+            for role in ValidatorPqPubkeyRole::ALL {
+                assert_eq!(
+                    state.get_pq_public_key(authority, role),
+                    pubkeys.get(&(*authority, role))
+                );
+                assert_eq!(v1().get_pq_public_key(authority, role), None);
+            }
+        }
+        assert_eq!(state.get_sui_committee(), v1().get_sui_committee());
+        assert_eq!(state.epoch(), 7);
+
+        let bytes = bcs::to_bytes(&state).unwrap();
+        assert_eq!(bytes[0], 1);
+        assert_eq!(
+            bcs::from_bytes::<EpochStartSystemState>(&bytes).unwrap(),
+            state
+        );
+
+        let next = state.new_at_next_epoch_for_testing();
+        assert_eq!(next.epoch(), 8);
+        assert_eq!(
+            next.get_pq_public_key(&authorities[2], network),
+            pubkeys.get(&(authorities[2], network))
+        );
+
+        // The node logs the state, and a public key is about 2 KB.
+        assert!(format!("{state:?}").len() < format!("{:?}", v1()).len() + 1_000);
+    }
 
     #[test]
     fn test_sui_and_mysticeti_committee_are_same() {
