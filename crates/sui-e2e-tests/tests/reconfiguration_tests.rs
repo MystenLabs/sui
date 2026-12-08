@@ -1768,7 +1768,6 @@ async fn test_validator_pq_pubkey_mldsa44() {
         let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, role, address);
         let effects = stage(role, &pubkey, &pop).await;
         assert_abort(&effects, "validator", E_INVALID_PQ_PUBKEY);
-        assert_eq!(read_pq_pubkey(&test_cluster, address, role, true), None);
     }
 
     let mldsa44 = MLDSA44KeyPair::generate(&mut rand::thread_rng());

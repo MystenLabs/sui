@@ -3,7 +3,7 @@
 
 //! Post-quantum public keys of validators.
 //!
-//! A post-quantum public key is about 2 KB. The system state object holds the metadata of every
+//! A post-quantum public key is 1 KB to 2 KB. The system state object holds the metadata of every
 //! active validator and every staking transaction writes it, so these keys are not stored in it.
 //! Each key is a dynamic field of the `extra_fields` bag of the validator's metadata.
 
