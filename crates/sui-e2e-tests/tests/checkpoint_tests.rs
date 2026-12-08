@@ -527,3 +527,225 @@ async fn test_checkpoint_contents_v2_alias_versions() {
         }
     });
 }
+
+// A validator restarts while it holds checkpoints that it built but did not execute. Executing
+// them requires rebuilding them from replayed consensus commits, so backpressure must stay
+// suppressed until the rebuild completes, or the paused consensus handler deadlocks the node.
+#[cfg(msim)]
+#[sim_test]
+async fn test_backpressure_suppressed_during_checkpoint_rebuild() {
+    use std::collections::HashSet;
+    use sui_config::ExecutionCacheConfig;
+    use sui_config::node::AuthorityOverloadConfig;
+    use sui_macros::{register_fail_point, register_fail_point_async};
+    use sui_simulator::task::NodeId;
+    use sui_types::effects::TransactionEffectsAPI;
+
+    let mut cache_config = ExecutionCacheConfig::default();
+    match &mut cache_config {
+        ExecutionCacheConfig::WritebackCache {
+            backpressure_threshold,
+            backpressure_threshold_for_rpc,
+            ..
+        } => {
+            *backpressure_threshold = Some(1);
+            // The load must still be able to submit transactions during backpressure.
+            *backpressure_threshold_for_rpc = Some(10000);
+        }
+        _ => panic!(),
+    }
+    let test_cluster = Arc::new(
+        TestClusterBuilder::new()
+            .with_num_validators(4)
+            .with_epoch_duration_ms(600_000)
+            .disable_fullnode_pruning()
+            // A restarted validator holds queued certificates that are missing dependencies, which
+            // can trigger overload protection.
+            .with_authority_overload_config(AuthorityOverloadConfig {
+                check_system_overload_at_signing: false,
+                max_txn_age_in_queue: Duration::from_secs(10000),
+                max_transaction_manager_queue_length: 10000,
+                max_transaction_manager_per_object_queue_length: 10000,
+                ..Default::default()
+            })
+            .with_execution_cache_config(cache_config)
+            .build()
+            .await,
+    );
+
+    let validator = test_cluster.get_validator_pubkeys()[0];
+    let node_handle = || {
+        test_cluster
+            .swarm
+            .node(&validator)
+            .unwrap()
+            .get_node_handle()
+            .unwrap()
+    };
+    let highest_built = || {
+        node_handle()
+            .with(|node| node.clone_checkpoint_store())
+            .get_latest_locally_computed_checkpoint()
+            .unwrap()
+            .map_or(0, |checkpoint| checkpoint.sequence_number)
+    };
+    let highest_executed = || {
+        node_handle()
+            .with(|node| node.clone_checkpoint_store())
+            .get_highest_executed_checkpoint_seq_number()
+            .unwrap()
+            .unwrap_or(0)
+    };
+
+    // Stall checkpoint execution on the validator so that it builds checkpoints it does not
+    // execute.
+    let stalled_node: Arc<Mutex<Option<NodeId>>> = Default::default();
+    {
+        let stalled_node = stalled_node.clone();
+        register_fail_point_async("checkpoint-executor-before-execute", move || {
+            let stalled =
+                *stalled_node.lock().unwrap() == Some(sui_simulator::current_simnode_id());
+            async move {
+                if stalled {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+    }
+
+    // Space out the replayed commits after the restart, so that the transactions of one commit
+    // execute before the next commit checks for backpressure. The rebuild is then still pending
+    // when backpressure first applies.
+    let original_nodes: HashSet<NodeId> = test_cluster
+        .all_node_handles()
+        .iter()
+        .map(|handle| handle.with(|node| node.get_sim_node_id()))
+        .collect();
+    let delayed_commits = Arc::new(AtomicUsize::new(0));
+    register_fail_point_async("before-handle-consensus-commit", move || {
+        let delay = !original_nodes.contains(&sui_simulator::current_simnode_id())
+            && delayed_commits.fetch_add(1, Ordering::Relaxed) < 20;
+        async move {
+            if delay {
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+
+    let suppressed_nodes: Arc<Mutex<HashSet<NodeId>>> = Default::default();
+    {
+        let suppressed_nodes = suppressed_nodes.clone();
+        register_fail_point("backpressure-suppressed-by-rebuild", move || {
+            suppressed_nodes
+                .lock()
+                .unwrap()
+                .insert(sui_simulator::current_simnode_id());
+        });
+    }
+
+    let paused_nodes: Arc<Mutex<HashSet<NodeId>>> = Default::default();
+    {
+        let paused_nodes = paused_nodes.clone();
+        register_fail_point("backpressure-paused", move || {
+            paused_nodes
+                .lock()
+                .unwrap()
+                .insert(sui_simulator::current_simnode_id());
+        });
+    }
+
+    // Each gas object pays for a sequence of transfers, so that commits hold several transactions.
+    let gas_price = test_cluster.wallet.get_reference_gas_price().await.unwrap();
+    let mut load = Vec::new();
+    for (sender, gas_objects) in test_cluster
+        .wallet
+        .get_all_accounts_and_gas_objects()
+        .await
+        .unwrap()
+    {
+        for mut gas in gas_objects {
+            let test_cluster = test_cluster.clone();
+            load.push(tokio::spawn(async move {
+                loop {
+                    let tx = test_cluster
+                        .wallet
+                        .sign_transaction(
+                            &TestTransactionBuilder::new(sender, gas, gas_price)
+                                .transfer_sui(Some(1), sender)
+                                .build(),
+                        )
+                        .await;
+                    gas = match test_cluster.wallet.execute_transaction_may_fail(tx).await {
+                        Ok(executed) => executed.effects.gas_object().unwrap().0,
+                        // The restart can fail a transfer. Refresh the gas reference in case the
+                        // transfer executed anyway.
+                        Err(_) => {
+                            sleep(Duration::from_millis(100)).await;
+                            test_cluster.get_latest_object_ref(&gas.0).await
+                        }
+                    };
+                }
+            }));
+        }
+    }
+    sleep(Duration::from_secs(5)).await;
+
+    // After the stall starts, wait for checkpoint executions already past the failpoint to finish,
+    // so that the executed checkpoint stays fixed.
+    *stalled_node.lock().unwrap() = Some(node_handle().with(|node| node.get_sim_node_id()));
+    sleep(Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while highest_built() <= highest_executed() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("validator did not build checkpoints while its checkpoint execution was stalled");
+    let executed_before_stop = highest_executed();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        highest_executed(),
+        executed_before_stop,
+        "checkpoint execution did not stall"
+    );
+
+    let built_before_stop = highest_built();
+    assert!(executed_before_stop < built_before_stop);
+    info!(
+        built_before_stop,
+        executed_before_stop, "restarting validator"
+    );
+    test_cluster.stop_node(&validator);
+    *stalled_node.lock().unwrap() = None;
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.start_node(&validator).await;
+    let node_id = node_handle().with(|node| node.get_sim_node_id());
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while highest_executed() <= built_before_stop {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restarted validator did not execute past its previously built checkpoint");
+    assert!(
+        suppressed_nodes.lock().unwrap().contains(&node_id),
+        "backpressure was not suppressed during the checkpoint rebuild"
+    );
+
+    // Backpressure can pause the consensus handler only after the rebuild-pending flag is
+    // cleared, so any pause of the restarted node shows that the flag was cleared. Stalling
+    // execution again makes the pause certain.
+    *stalled_node.lock().unwrap() = Some(node_id);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !paused_nodes.lock().unwrap().contains(&node_id) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("backpressure did not engage after the checkpoint rebuild");
+
+    for task in load {
+        task.abort();
+    }
+}
