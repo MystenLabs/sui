@@ -476,7 +476,7 @@ or active validator has, as a current key or as a staged key. The value is the a
 that validator.
 
 The entries make a post-quantum public key unique among validators and among the roles of
-one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is about
+one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is 1 KB to
 2 KB.
 
 

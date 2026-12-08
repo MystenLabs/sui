@@ -200,7 +200,7 @@ public(package) fun request_add_validator_candidate(
 /// that validator.
 ///
 /// The entries make a post-quantum public key unique among validators and among the roles of
-/// one validator. `pubkey_hash` is the Blake2b-256 hash of the key, because the key is about
+/// one validator. `pubkey_hash` is the Blake2b-256 hash of the key, because the key is 1 KB to
 /// 2 KB.
 public struct RegisteredPqPubkey has copy, drop, store {
     pubkey_hash: vector<u8>,
