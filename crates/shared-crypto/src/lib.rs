@@ -2,3 +2,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod intent;
+pub mod merkle_accumulator;
+pub mod signed_info;

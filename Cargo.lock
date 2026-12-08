@@ -12882,8 +12882,10 @@ dependencies = [
  "bcs",
  "eyre",
  "fastcrypto",
+ "rand 0.8.5",
  "serde",
  "serde_repr",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
