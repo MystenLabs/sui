@@ -37,11 +37,10 @@ use crate::reader::not_ready;
 /// Holds each opted-in request until the height of its method's group reaches the request's
 /// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
 /// the floor, or the height does not reach the floor within the wait. Requests without the
-/// header, methods outside the table (`ExecuteTransaction` included), and methods of a group
-/// nothing publishes a height for pass straight through. On a server without the rpc indexes
-/// (`has_rpc_indexes` false), methods that need them are refused with `NOT_SERVED_HERE`
-/// (`no_rpc_indexes`). The response to a request it held carries how long in
-/// [`MonotonicReadWait`].
+/// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
+/// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
+/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). The response to a request it held carries
+/// how long in [`MonotonicReadWait`].
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -168,10 +167,7 @@ impl Admission {
             return Err(indexes_disabled());
         }
 
-        let Some(height) = self.heights.get(group) else {
-            return Ok(());
-        };
-        let mut height = height.clone();
+        let mut height = self.heights.get(group).clone();
         let current = match *height.borrow_and_update() {
             GroupHeight::Ready(current) => current,
             GroupHeight::NotReady(cause) => return Err(self.refuse_not_ready(group, cause)),
@@ -305,7 +301,6 @@ mod tests {
     use tokio::sync::watch;
 
     const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
-    const SUBSCRIBE_CHECKPOINTS: &str = "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints";
     const LIST_TRANSACTIONS: &str = "/sui.rpc.v2.LedgerService/ListTransactions";
     const EXECUTE: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
     const WAIT: Duration = Duration::from_millis(100);
@@ -542,19 +537,6 @@ mod tests {
             &heights,
             true,
             "/grpc.health.v1.Health/Check",
-            &[(X_SUI_MIN_CHECKPOINT, "1000")],
-        )
-        .await
-        .unwrap();
-        // Subscriptions, on a server without the subscription service.
-        let without_subscriptions = GroupHeights {
-            streams: None,
-            ..GroupHeights::from(&heights)
-        };
-        call(
-            without_subscriptions,
-            true,
-            SUBSCRIBE_CHECKPOINTS,
             &[(X_SUI_MIN_CHECKPOINT, "1000")],
         )
         .await

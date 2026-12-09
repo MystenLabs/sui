@@ -33,23 +33,22 @@ pub struct GroupHeights {
     pub history: watch::Receiver<GroupHeight>,
     pub live: watch::Receiver<GroupHeight>,
     /// The highest checkpoint the subscription service has delivered, since a new subscription
-    /// starts after it. `None` without the subscription service, whose methods are then not
-    /// mounted: their requests pass through.
-    pub streams: Option<watch::Receiver<GroupHeight>>,
+    /// starts after it.
+    pub streams: watch::Receiver<GroupHeight>,
     pub simulation: watch::Receiver<GroupHeight>,
     pub non_ledger: watch::Receiver<GroupHeight>,
 }
 
 impl GroupHeights {
-    /// The receiver of `group`'s height, `None` for a group nothing publishes.
-    pub fn get(&self, group: MethodGroup) -> Option<&watch::Receiver<GroupHeight>> {
+    /// The receiver of `group`'s height.
+    pub fn get(&self, group: MethodGroup) -> &watch::Receiver<GroupHeight> {
         match group {
-            MethodGroup::Tip => Some(&self.tip),
-            MethodGroup::History => Some(&self.history),
-            MethodGroup::Live => Some(&self.live),
-            MethodGroup::Streams => self.streams.as_ref(),
-            MethodGroup::Simulation => Some(&self.simulation),
-            MethodGroup::NonLedger => Some(&self.non_ledger),
+            MethodGroup::Tip => &self.tip,
+            MethodGroup::History => &self.history,
+            MethodGroup::Live => &self.live,
+            MethodGroup::Streams => &self.streams,
+            MethodGroup::Simulation => &self.simulation,
+            MethodGroup::NonLedger => &self.non_ledger,
         }
     }
 }
@@ -62,7 +61,7 @@ impl From<&watch::Sender<GroupHeight>> for GroupHeights {
             tip: publisher.subscribe(),
             history: publisher.subscribe(),
             live: publisher.subscribe(),
-            streams: Some(publisher.subscribe()),
+            streams: publisher.subscribe(),
             simulation: publisher.subscribe(),
             non_ledger: publisher.subscribe(),
         }
@@ -215,7 +214,7 @@ pub struct HeightChanges {
 pub(crate) fn spawn_fullnode_heights_task(
     reader: Arc<dyn RpcStateReader>,
     changes: HeightChanges,
-    streams: Option<watch::Receiver<GroupHeight>>,
+    streams: watch::Receiver<GroupHeight>,
     metrics: Option<Arc<MonotonicReadMetrics>>,
 ) -> GroupHeights {
     // In the order of `StoreHeights`' fields.

@@ -166,8 +166,9 @@ impl RpcService {
 
     /// Honors `x-sui-min-checkpoint`: each opted-in request waits until the height its method
     /// reads from reaches the request's floor, or is refused (see [`monotonic_read`]). The heights
-    /// are refreshed each time `changes` reports that one of their sources moved. Without this,
-    /// the header is ignored.
+    /// are refreshed each time `changes` reports that one of their sources moved. Requires
+    /// [`RpcService::with_subscription_service`], whose position is the Streams group's height.
+    /// Without this, the header is ignored.
     pub fn with_monotonic_reads(&mut self, changes: monotonic_read::HeightChanges) {
         self.height_changes = Some(changes);
     }
@@ -235,7 +236,10 @@ impl RpcService {
                 changes,
                 self.subscription_service
                     .as_ref()
-                    .map(|service| service.handle.delivered_height.clone()),
+                    .expect("monotonic reads need the subscription service")
+                    .handle
+                    .delivered_height
+                    .clone(),
                 self.monotonic_read_metrics.clone(),
             )
         });
