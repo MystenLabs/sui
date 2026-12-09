@@ -143,8 +143,8 @@ async fn request_waits_for_its_floor() {
     let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
-        // Wait for the floor however far `GetCheckpoint`'s checkpoint is above the indexed one.
-        monotonic_read_max_lag_checkpoints: Some(1_000),
+        // The checkpoint `GetCheckpoint` returns can be read a moment before the heights see it.
+        monotonic_read_max_lag_checkpoints: Some(10),
         ..Default::default()
     })
     .await;

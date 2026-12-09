@@ -125,10 +125,8 @@ impl FullnodeSources {
     }
 
     /// Each group's height, never above A: until the executor writes A, reads of the latest
-    /// checkpoint still answer from below it. History is catching up when a restore backfill is
-    /// pending, or C trails min(A, B) by more than `max_lag`: Tip then falls back to min(A, B)
-    /// and History refuses.
-    fn group_heights(&self, max_lag: u64) -> GroupHeights {
+    /// checkpoint still answer from below it.
+    fn group_heights(&self) -> GroupHeights {
         use GroupHeight::*;
 
         let executed = self.executed;
@@ -148,41 +146,31 @@ impl FullnodeSources {
 
         let index_empty = NotReady(NotReadyCause::IndexEmpty);
         let up_to_executed = |checkpoint: u64| checkpoint.min(executed);
-        let indexed = indexes.indexed.map(up_to_executed);
-        let live_tip = indexes.live_indexed.map(up_to_executed);
-        let history_catching_up = indexes.restore_backfill_pending
-            || match (indexed, live_tip) {
-                (Some(indexed), Some(live_tip)) => indexed.saturating_add(max_lag) < live_tip,
-                _ => true,
-            };
-
-        let tip = match (indexed, live_tip) {
-            (Some(indexed), _) if !history_catching_up => Ready(indexed),
-            (_, Some(live_tip)) => Ready(live_tip),
-            (_, None) => index_empty,
-        };
-        let history = match indexed {
+        // Reads of the latest checkpoint answer at min(A, B), streams start from the live
+        // indexes, and simulation selects gas from the owned-object index.
+        let live_tip = indexes
+            .live_indexed
+            .map_or(index_empty, |live_indexed| Ready(up_to_executed(live_indexed)));
+        // History waits on C however far C trails, so a floor at or below C is served. Only a
+        // restore backfill refuses: rows below the restore checkpoint are still missing.
+        let history = match indexes.indexed {
             _ if indexes.restore_backfill_pending => NotReady(NotReadyCause::RestoreBackfill),
             None => index_empty,
-            Some(_) if history_catching_up => NotReady(NotReadyCause::HistoryCatchingUp),
-            Some(indexed) => Ready(indexed),
+            Some(indexed) => Ready(up_to_executed(indexed)),
         };
         // With the snapshot window off, live reads read current state, which is at or above B.
         let live = match indexes.newest_snapshot {
-            NewestSnapshot::Disabled => live_tip.map_or(index_empty, Ready),
+            NewestSnapshot::Disabled => live_tip,
             NewestSnapshot::Empty => index_empty,
             NewestSnapshot::At(checkpoint) => Ready(up_to_executed(checkpoint)),
         };
 
-        // Streams start from the live indexes, and simulation selects gas from the owned-object
-        // index.
-        let live_tip_height = live_tip.map_or(index_empty, Ready);
         GroupHeights {
-            tip,
+            tip: live_tip,
             history,
             live,
-            streams: live_tip_height,
-            simulation: live_tip_height,
+            streams: live_tip,
+            simulation: live_tip,
             non_ledger: Ready(executed),
         }
     }
@@ -210,7 +198,6 @@ pub struct HeightChanges {
 pub(crate) fn spawn_fullnode_heights_task(
     reader: Arc<dyn RpcStateReader>,
     changes: HeightChanges,
-    max_lag: u64,
     metrics: Option<Arc<MonotonicReadMetrics>>,
 ) -> watch::Receiver<GroupHeights> {
     let (publisher, heights) = watch::channel(GroupHeights::starting());
@@ -225,7 +212,7 @@ pub(crate) fn spawn_fullnode_heights_task(
         loop {
             match FullnodeSources::read(reader.as_ref()) {
                 Ok(sources) => {
-                    let refreshed = sources.group_heights(max_lag);
+                    let refreshed = sources.group_heights();
                     publisher.send_if_modified(|heights| {
                         let modified = *heights != refreshed;
                         *heights = refreshed;
@@ -291,11 +278,11 @@ mod tests {
 
     #[test]
     fn caught_up_node_waits_on_the_indexed_height() {
-        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::At(9)).group_heights(1);
+        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::At(9)).group_heights();
         assert_eq!(
             heights,
             GroupHeights {
-                tip: Ready(10),
+                tip: Ready(11),
                 history: Ready(10),
                 live: Ready(9),
                 streams: Ready(11),
@@ -311,7 +298,7 @@ mod tests {
     /// latest checkpoint, which stop at A.
     #[test]
     fn indexes_ahead_of_the_executed_checkpoint_wait_for_it() {
-        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::At(10)).group_heights(1);
+        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::At(10)).group_heights();
         assert_eq!(
             heights,
             GroupHeights {
@@ -323,18 +310,18 @@ mod tests {
                 non_ledger: Ready(9),
             }
         );
-        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::Disabled).group_heights(1);
+        let heights = indexed(9, Some(10), Some(10), NewestSnapshot::Disabled).group_heights();
         assert_eq!(heights.live, Ready(9));
     }
 
     #[test]
-    fn history_catching_up_moves_tip_to_the_live_tip_and_refuses_history() {
-        let heights = indexed(30, Some(20), Some(5), NewestSnapshot::At(20)).group_heights(1);
+    fn history_waits_on_its_indexes_however_far_they_trail() {
+        let heights = indexed(30, Some(20), Some(5), NewestSnapshot::At(20)).group_heights();
         assert_eq!(heights.tip, Ready(20));
-        assert_eq!(heights.history, NotReady(NotReadyCause::HistoryCatchingUp));
+        assert_eq!(heights.history, Ready(5));
 
         // A history pipeline with no watermark yet, as after a restore before its seed.
-        let heights = indexed(30, Some(20), None, NewestSnapshot::At(20)).group_heights(1);
+        let heights = indexed(30, Some(20), None, NewestSnapshot::At(20)).group_heights();
         assert_eq!(heights.tip, Ready(20));
         assert_eq!(heights.history, NotReady(NotReadyCause::IndexEmpty));
     }
@@ -343,23 +330,23 @@ mod tests {
     fn restore_backfill_refuses_history() {
         let mut sources = indexed(30, Some(30), Some(30), NewestSnapshot::At(30));
         sources.indexes.as_mut().unwrap().restore_backfill_pending = true;
-        let heights = sources.group_heights(1);
+        let heights = sources.group_heights();
         assert_eq!(heights.tip, Ready(30));
         assert_eq!(heights.history, NotReady(NotReadyCause::RestoreBackfill));
     }
 
     #[test]
     fn live_waits_on_the_live_index_without_a_snapshot_window() {
-        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::Disabled).group_heights(1);
+        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::Disabled).group_heights();
         assert_eq!(heights.live, Ready(11));
 
-        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::Empty).group_heights(1);
+        let heights = indexed(12, Some(11), Some(10), NewestSnapshot::Empty).group_heights();
         assert_eq!(heights.live, NotReady(NotReadyCause::IndexEmpty));
     }
 
     #[test]
     fn empty_live_index_is_not_ready() {
-        let heights = indexed(3, None, None, NewestSnapshot::Disabled).group_heights(1);
+        let heights = indexed(3, None, None, NewestSnapshot::Disabled).group_heights();
         let index_empty = NotReady(NotReadyCause::IndexEmpty);
         assert_eq!(
             heights,
@@ -380,7 +367,7 @@ mod tests {
             executed: 7,
             indexes: None,
         }
-        .group_heights(1);
+        .group_heights();
         assert_eq!(
             heights,
             GroupHeights {

@@ -233,7 +233,6 @@ impl RpcService {
             monotonic_read::spawn_fullnode_heights_task(
                 self.reader.inner().clone(),
                 changes,
-                self.config.monotonic_read_max_lag_checkpoints(),
                 self.monotonic_read_metrics.clone(),
             )
         });

@@ -191,8 +191,7 @@ pub struct RpcConfig {
     /// How many checkpoints below a request's `x-sui-min-checkpoint` this
     /// node may be and still wait for it. A node further behind refuses the
     /// request at once with `UNAVAILABLE`, since it cannot catch up within the
-    /// wait. Also the lag, in checkpoints, of the ledger-history indexes behind
-    /// the live-object indexes above which history counts as catching up.
+    /// wait. 0 refuses every request the node has not reached, without waiting.
     ///
     /// Defaults to 3. Checkpoints often arrive in bursts, so a node a few
     /// checkpoints behind usually catches up within the default wait.
@@ -283,12 +282,6 @@ impl RpcConfig {
                 "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
             );
         }
-        // With 0, History would count as catching up whenever its indexes commit a checkpoint
-        // after the live ones, and refuse between every pair of commits.
-        anyhow::ensure!(
-            self.monotonic_read_max_lag_checkpoints() >= 1,
-            "rpc.monotonic-read-max-lag-checkpoints must be at least 1"
-        );
         // The server's timeout starts before the wait, so a wait as long as it would end with
         // `DEADLINE_EXCEEDED`, which clients do not retry on another replica. Validators ignore
         // `x-sui-min-checkpoint` and never wait.
@@ -542,17 +535,6 @@ mod validator_rpc_tests {
 #[cfg(test)]
 mod monotonic_read_tests {
     use super::*;
-
-    #[test]
-    fn max_lag_must_be_at_least_one() {
-        let config = |max_lag| RpcConfig {
-            monotonic_read_max_lag_checkpoints: max_lag,
-            ..Default::default()
-        };
-        assert!(config(Some(0)).validate().is_err());
-        assert!(config(Some(1)).validate().is_ok());
-        assert!(config(None).validate().is_ok());
-    }
 
     #[test]
     fn wait_must_be_shorter_than_the_server_timeout() {

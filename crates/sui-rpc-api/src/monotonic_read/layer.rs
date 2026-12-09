@@ -481,7 +481,7 @@ mod tests {
         );
 
         let mut published = all_at(GroupHeight::Ready(10));
-        published.history = GroupHeight::NotReady(NotReadyCause::HistoryCatchingUp);
+        published.history = GroupHeight::NotReady(NotReadyCause::RestoreBackfill);
         heights.send_replace(published);
         let status = call(
             &heights,
@@ -495,7 +495,7 @@ mod tests {
             &status,
             tonic::Code::Unavailable,
             crate::ErrorReason::NotReady,
-            "history_catching_up",
+            "restore_backfill",
         );
         call(
             &heights,
