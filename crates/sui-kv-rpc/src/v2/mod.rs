@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use sui_kvstore::{BigTableClient, KeyValueStoreReader};
 use sui_rpc::proto::sui::rpc::v2::{
     BatchGetObjectsRequest, BatchGetObjectsResponse, BatchGetTransactionsRequest,
     BatchGetTransactionsResponse, GetCheckpointRequest, GetCheckpointResponse, GetEpochRequest,
@@ -13,14 +12,12 @@ use sui_rpc::proto::sui::rpc::v2::{
 };
 use sui_rpc_api::RequestSummary;
 use sui_rpc_api::proto::timestamp_ms_to_proto;
-use sui_rpc_api::{
-    CheckpointNotFoundError, NotServedHereCause, RpcError, ServerVersion, not_served_here,
-};
-use sui_types::digests::{ChainIdentifier, CheckpointDigest};
+use sui_rpc_api::{NotServedHereCause, not_served_here};
+use sui_types::digests::CheckpointDigest;
 use tonic::codegen::BoxStream;
 
 use crate::KvRpcServer;
-use crate::admission::AdmittedServiceInfo;
+use crate::admission::AdmittedView;
 use crate::operation::OperationSpec;
 use crate::served_height::ServedHeight;
 
@@ -43,11 +40,19 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<GetServiceInfoRequest>,
     ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
-        // Unavailable only before the replica's first served checkpoint, while `/health` reports
-        // it not ready.
-        let info = AdmittedServiceInfo::of(&request)?
-            .ok_or_else(crate::served_height::no_served_height_yet)?;
-        Ok(tonic::Response::new(info.clone()))
+        // Unavailable only before the replica's first served watermarks, while `/health` reports
+        // it not ready. `GetServiceInfo` reads every pipeline, so its watermark is the lowest.
+        let watermark = AdmittedView::of(&request)?;
+        let mut message = GetServiceInfoResponse::default();
+        message.chain_id = Some(CheckpointDigest::new(*self.chain_id.as_bytes()).base58_encode());
+        message.chain = Some(self.chain_id.chain().as_str().into());
+        message.epoch = Some(watermark.epoch);
+        message.checkpoint_height = Some(watermark.checkpoint);
+        message.timestamp = Some(timestamp_ms_to_proto(watermark.timestamp_ms));
+        message.lowest_available_checkpoint = Some(0);
+        message.lowest_available_checkpoint_objects = Some(0);
+        message.server = self.server_version.as_ref().map(ToString::to_string);
+        Ok(tonic::Response::new(message))
     }
 
     async fn get_object(
@@ -238,51 +243,6 @@ impl LedgerService for KvRpcServer {
     }
 }
 
-pub(crate) async fn get_service_info(
-    mut client: BigTableClient,
-    chain_id: ChainIdentifier,
-    server_version: Option<ServerVersion>,
-    watermark_pipelines: &[&str],
-) -> Result<GetServiceInfoResponse, RpcError> {
-    let Some(wm) = client
-        .get_watermark_for_pipelines(watermark_pipelines)
-        .await?
-    else {
-        return Err(CheckpointNotFoundError::sequence_number(0).into());
-    };
-    let Some(checkpoint_hi_inclusive) = wm.checkpoint_hi_inclusive else {
-        return Err(CheckpointNotFoundError::sequence_number(0).into());
-    };
-    Ok(service_info(
-        chain_id,
-        server_version.as_ref(),
-        wm.epoch_hi_inclusive,
-        checkpoint_hi_inclusive,
-        wm.timestamp_ms_hi_inclusive,
-    ))
-}
-
-/// The `GetServiceInfo` answer of a replica that serves every checkpoint up to
-/// `checkpoint_height`, which belongs to `epoch` and has consensus timestamp `timestamp_ms`.
-pub(crate) fn service_info(
-    chain_id: ChainIdentifier,
-    server_version: Option<&ServerVersion>,
-    epoch: u64,
-    checkpoint_height: u64,
-    timestamp_ms: u64,
-) -> GetServiceInfoResponse {
-    let mut message = GetServiceInfoResponse::default();
-    message.chain_id = Some(CheckpointDigest::new(*chain_id.as_bytes()).base58_encode());
-    message.chain = Some(chain_id.chain().as_str().into());
-    message.epoch = Some(epoch);
-    message.checkpoint_height = Some(checkpoint_height);
-    message.timestamp = Some(timestamp_ms_to_proto(timestamp_ms));
-    message.lowest_available_checkpoint = Some(0);
-    message.lowest_available_checkpoint_objects = Some(0);
-    message.server = server_version.map(ToString::to_string);
-    message
-}
-
 #[cfg(test)]
 pub(crate) mod test_utils {
     use std::net::SocketAddr;
@@ -329,7 +289,7 @@ pub(crate) mod test_utils {
     use crate::operation::QueryContext;
     use crate::package_store::BigTablePackageStore;
     use crate::served_height::ServedHeight;
-    use crate::service_info_watermark_pipelines;
+    use crate::served_watermarks::ServedPipelines;
     use crate::tests::seed_watermarks;
 
     /// A served height above every checkpoint and epoch, for tests of what a handler serves
@@ -568,11 +528,11 @@ pub(crate) mod test_utils {
         let mut client = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".into())
             .await
             .expect("connect to mock BigTable");
-        let pipelines = service_info_watermark_pipelines(
+        let served = ServedPipelines::new(
             LedgerHistoryConfig::default().bitmap_schema(),
             alpha_features,
         );
-        seed_watermarks(&mut client, &pipelines, height).await;
+        seed_watermarks(&mut client, &served, height).await;
         let config = KvRpcConfig::default();
         let kv_rpc = KvRpcServer::new_local_with_config(
             addr.to_string(),
@@ -821,7 +781,6 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use futures::TryStreamExt;
     use prometheus::core::Collector;
@@ -841,6 +800,7 @@ mod tests {
     use crate::StagesConfig;
     use crate::WatermarkSource;
     use crate::bigtable_client::stage;
+    use crate::served_watermarks::Watermark;
     use crate::v2::test_utils::insert_epoch_protocol_version;
     use crate::v2::test_utils::insert_protocol_configs_v2_row;
     use crate::v2::test_utils::start_kv_rpc;
@@ -890,8 +850,18 @@ mod tests {
         }
 
         fn publish(&self, checkpoint: u64) {
-            let info = service_info(self.server.chain_id, None, 0, checkpoint, checkpoint);
-            self.server.cache.send_replace(Some(Arc::new(info)));
+            let watermarks = self
+                .server
+                .served_pipelines
+                .watermarks(|_| {
+                    Some(Watermark {
+                        checkpoint,
+                        epoch: 0,
+                        timestamp_ms: checkpoint,
+                    })
+                })
+                .expect("every pipeline has a watermark");
+            self.server.publish_watermarks(watermarks);
         }
 
         /// `message` admitted at checkpoint 1, with checkpoint 2 published after admission.

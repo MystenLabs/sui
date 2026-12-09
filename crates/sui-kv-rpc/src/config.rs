@@ -13,9 +13,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use sui_inverted_index::SkipPolicy;
 use sui_kvstore::BitmapSchema;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
-use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
-use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
 use sui_types::traffic_control::ClientIdSource;
@@ -456,7 +453,8 @@ pub struct LedgerHistoryConfig {
     /// `kvstore_transaction_dimensions` and `kvstore_event_dimensions` pipelines. `v2` reads
     /// `transaction_bitmap_index_v2` and `event_bitmap_index_v2`, written by the
     /// `kvstore_transaction_dimensions_v2` and `kvstore_event_dimensions_v2` pipelines. The
-    /// watermarks of the pipelines that write the chosen tables bound the served checkpoint.
+    /// watermarks of the pipelines that write the chosen tables bound the height of the filtered
+    /// List APIs.
     ///
     /// Defaults to `v1` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -574,17 +572,20 @@ const DEFAULT_METRICS_PORT: u16 = 9184;
 
 /// Features served from alpha kvstore pipelines, which the indexer runs only when asked to.
 /// Operators enable each one with its `enable-*` setting once its pipelines have been backfilled
-/// from genesis. Each enabled feature adds its pipelines to the watermarks that bound the served
-/// checkpoint (see [`AlphaFeatures::watermark_pipelines`]).
+/// from genesis. Each enabled feature adds its pipelines to the served pipelines, whose watermarks
+/// bound the height of every method that reads them. A row missing below that height then means
+/// the chain has no such data, rather than that the pipeline has not reached it yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AlphaFeatures {
     /// Serve `at_checkpoint` and `max_version` object reads, every `ListObjectVersions` request,
     /// and the running epoch's `GetEpoch.system_state` from the
-    /// [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] and [`OBJECT_TOMBSTONES_PIPELINE`] tables (see
+    /// [`sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] and
+    /// [`sui_kvstore::OBJECT_TOMBSTONES_PIPELINE`] tables (see
     /// [`KvRpcConfig::enable_object_at_checkpoint`]).
     pub object_at_checkpoint: bool,
     /// Serve `GetProtocolConfig`, and `GetEpoch`'s `protocol_config`, from the
-    /// [`PROTOCOL_CONFIGS_V2_PIPELINE`] table (see [`KvRpcConfig::enable_protocol_configs_v2`]).
+    /// [`sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE`] table (see
+    /// [`KvRpcConfig::enable_protocol_configs_v2`]).
     pub protocol_configs_v2: bool,
 }
 
@@ -595,23 +596,6 @@ impl AlphaFeatures {
             object_at_checkpoint: true,
             protocol_configs_v2: true,
         }
-    }
-
-    /// The pipelines of the enabled features. Bounding the served checkpoint by them makes a row
-    /// missing below it mean the chain has no such data, rather than that the pipeline has not
-    /// reached it yet.
-    pub fn watermark_pipelines(&self) -> impl Iterator<Item = &'static str> {
-        let Self {
-            object_at_checkpoint,
-            protocol_configs_v2,
-        } = *self;
-        [
-            (object_at_checkpoint, OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
-            (object_at_checkpoint, OBJECT_TOMBSTONES_PIPELINE),
-            (protocol_configs_v2, PROTOCOL_CONFIGS_V2_PIPELINE),
-        ]
-        .into_iter()
-        .filter_map(|(enabled, pipeline)| enabled.then_some(pipeline))
     }
 }
 
@@ -760,7 +744,8 @@ pub struct KvRpcConfig {
     /// `max_version`, every `ListObjectVersions` request (bounded by `end_checkpoint - 1`, or by
     /// the served height when it is unset), and the running epoch's `GetEpoch.system_state`, and
     /// fold the alpha `kvstore_object_versions_by_checkpoint` and `kvstore_object_tombstones`
-    /// pipelines into the `GetServiceInfo` checkpoint height. Defaults to `false`, which rejects
+    /// pipelines into the heights of the methods that read them and into the `GetServiceInfo`
+    /// checkpoint height. Defaults to `false`, which rejects
     /// those requests with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
     ///
     /// Enable this only after both pipelines have been backfilled from genesis. The versions
@@ -789,8 +774,9 @@ pub struct KvRpcConfig {
     pub enable_object_at_checkpoint: Option<bool>,
 
     /// Serve `GetProtocolConfig`, and the `protocol_config` of `GetEpoch`, from the alpha
-    /// `kvstore_protocol_configs_v2` pipeline's table, and fold that pipeline into the
-    /// `GetServiceInfo` checkpoint height. Defaults to `false`, which rejects `GetProtocolConfig`
+    /// `kvstore_protocol_configs_v2` pipeline's table, and fold that pipeline into the heights of
+    /// `GetProtocolConfig` and `GetEpoch` and into the `GetServiceInfo` checkpoint height.
+    /// Defaults to `false`, which rejects `GetProtocolConfig`
     /// with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`) and computes
     /// `GetEpoch`'s `protocol_config` from the protocol configs compiled into this binary.
     ///
@@ -808,8 +794,8 @@ pub struct KvRpcConfig {
     ///
     /// The kvstore indexer must run a binary that supports the next protocol version before the
     /// epoch that adopts it. Otherwise the pipeline cannot write that version's row at the
-    /// end-of-epoch checkpoint that decides it, and the `GetServiceInfo` height, which bounds
-    /// every request, stops at the checkpoint before it.
+    /// end-of-epoch checkpoint that decides it, and the heights of `GetProtocolConfig`,
+    /// `GetEpoch` and `GetServiceInfo` stop at the checkpoint before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_protocol_configs_v2: Option<bool>,
 
@@ -837,10 +823,10 @@ pub struct KvRpcConfig {
     /// indexer serves with `--rpc-listen-address`) whose watermark streams set the checkpoint this
     /// instance serves. Each must be a plaintext `http://` URL with a host; startup fails
     /// otherwise. When the list is not empty, each pipeline counts with the highest watermark
-    /// any indexer has streamed for it, and this instance serves up to the lowest of those across
-    /// the pipelines it serves. Bigtable's watermark rows are then never read: while every stream
-    /// is down, the served checkpoint keeps its last value until a stream delivers again. Unset or
-    /// empty polls Bigtable's watermark rows instead.
+    /// any indexer has streamed for it, and each method is served up to the lowest of those
+    /// across the served pipelines it reads. Bigtable's watermark rows are then never read: while
+    /// every stream is down, the served watermarks keep their last values until a stream delivers
+    /// again. Unset or empty polls Bigtable's watermark rows instead.
     ///
     /// This instance must read from the same Bigtable cluster that every listed indexer writes to:
     /// its app profile must route reads to the cluster the indexers' app profile writes to. A
@@ -1084,7 +1070,15 @@ impl KvRpcConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service_info_watermark_pipelines;
+    use crate::served_watermarks::ServedPipelines;
+    use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
+
+    /// The names of the pipelines a replica configured by `cfg` serves.
+    fn served_names(cfg: &KvRpcConfig) -> Vec<&'static str> {
+        ServedPipelines::new(cfg.ledger_history().bitmap_schema(), cfg.alpha_features())
+            .names()
+            .collect()
+    }
 
     #[test]
     fn validate_rejects_budget_below_literal_cap() {
@@ -1475,18 +1469,12 @@ render-ahead = 3
     fn bitmap_schema_selects_the_bitmap_pipelines_that_bound_the_height() {
         let v1 = KvRpcConfig::default();
         v1.validate().unwrap();
-        let v1_pipelines = service_info_watermark_pipelines(
-            v1.ledger_history().bitmap_schema(),
-            AlphaFeatures::default(),
-        );
+        let v1_pipelines = served_names(&v1);
 
         let v2: KvRpcConfig =
             serde_yaml::from_str("ledger-history:\n  bitmap-schema: v2\n").unwrap();
         v2.validate().unwrap();
-        let v2_pipelines = service_info_watermark_pipelines(
-            v2.ledger_history().bitmap_schema(),
-            AlphaFeatures::default(),
-        );
+        let v2_pipelines = served_names(&v2);
 
         for (pipeline, in_v1, in_v2) in [
             ("kvstore_tx_seq_digest", true, true),
@@ -1510,10 +1498,7 @@ render-ahead = 3
         ];
         let cfg = KvRpcConfig::default();
         assert!(!cfg.alpha_features().object_at_checkpoint);
-        let pipelines = service_info_watermark_pipelines(
-            cfg.ledger_history().bitmap_schema(),
-            cfg.alpha_features(),
-        );
+        let pipelines = served_names(&cfg);
         for pipeline in object_pipelines {
             assert!(!pipelines.contains(&pipeline), "{pipeline}");
         }
@@ -1527,10 +1512,7 @@ render-ahead = 3
                 ..Default::default()
             }
         );
-        let pipelines = service_info_watermark_pipelines(
-            cfg.ledger_history().bitmap_schema(),
-            cfg.alpha_features(),
-        );
+        let pipelines = served_names(&cfg);
         for pipeline in object_pipelines {
             assert!(
                 pipelines.contains(&pipeline),
@@ -1543,13 +1525,7 @@ render-ahead = 3
     fn protocol_configs_v2_off_by_default_and_bounds_the_watermark_set() {
         let cfg = KvRpcConfig::default();
         assert_eq!(cfg.alpha_features(), AlphaFeatures::default());
-        assert!(
-            !service_info_watermark_pipelines(
-                cfg.ledger_history().bitmap_schema(),
-                cfg.alpha_features()
-            )
-            .contains(&PROTOCOL_CONFIGS_V2_PIPELINE)
-        );
+        assert!(!served_names(&cfg).contains(&PROTOCOL_CONFIGS_V2_PIPELINE));
 
         let cfg: KvRpcConfig = toml::from_str("enable-protocol-configs-v2 = true\n").unwrap();
         assert_eq!(
@@ -1560,11 +1536,7 @@ render-ahead = 3
             }
         );
         assert!(
-            service_info_watermark_pipelines(
-                cfg.ledger_history().bitmap_schema(),
-                cfg.alpha_features()
-            )
-            .contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
+            served_names(&cfg).contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
             "the protocol configs v2 pipeline must bound the height",
         );
     }

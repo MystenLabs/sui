@@ -237,7 +237,7 @@ impl Admission {
             metrics
                 .refusal_gap_checkpoints
                 .with_label_values(&[group.as_str()])
-                .observe((floor - height) as f64);
+                .observe((floor - height).min(MAX_RECORDED_REFUSAL_GAP) as f64);
         }
         floor_not_reached(floor, Some(height))
     }
@@ -251,6 +251,15 @@ impl Admission {
         }
     }
 }
+
+/// How many buckets the refusal-gap histogram has: powers of two from 1 to 2^15.
+const REFUSAL_GAP_BUCKETS: usize = 16;
+
+/// The largest gap the refusal-gap histogram records. The client chooses the floor, so a gap can
+/// be as large as `u64::MAX`, and one such observation would dwarf the histogram's sum for the
+/// life of the process. A larger gap is recorded as this value, which lands in the `+Inf` bucket
+/// as the real gap would.
+const MAX_RECORDED_REFUSAL_GAP: u64 = 1 << REFUSAL_GAP_BUCKETS;
 
 /// Metrics of the wait layer and the heights it waits on, labeled by method group. How long
 /// requests waited, per route, is in [`crate::RpcMetrics`].
@@ -276,10 +285,13 @@ impl MonotonicReadMetrics {
             .unwrap(),
             refusal_gap_checkpoints: register_histogram_vec_with_registry!(
                 "rpc_monotonic_read_refusal_gap_checkpoints",
-                "At each refusal for a floor not reached, how many checkpoints the method \
-                 group's height was below the floor.",
+                format!(
+                    "At each refusal for a floor not reached, how many checkpoints the method \
+                     group's height was below the floor. Gaps above {MAX_RECORDED_REFUSAL_GAP} \
+                     are recorded as {MAX_RECORDED_REFUSAL_GAP}."
+                ),
                 &["group"],
-                prometheus::exponential_buckets(1.0, 2.0, 16).unwrap(),
+                prometheus::exponential_buckets(1.0, 2.0, REFUSAL_GAP_BUCKETS).unwrap(),
                 registry,
             )
             .unwrap(),
@@ -306,6 +318,7 @@ impl MonotonicReadMetrics {
 mod tests {
     use std::convert::Infallible;
 
+    use prometheus::core::Metric as _;
     use tower::ServiceExt;
     use tower::service_fn;
 
@@ -599,5 +612,34 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status.code, tonic::Code::InvalidArgument as i32);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_gap_metric_caps_a_client_chosen_floor() {
+        let metrics = Arc::new(MonotonicReadMetrics::new(&Registry::new()));
+        let heights = heights(Some(4));
+        let layer =
+            MonotonicReadLayer::new((&heights).into(), true, WAIT, 1, Some(metrics.clone()));
+        let service = layer.layer(service_fn(|_: http::Request<()>| async {
+            Ok::<_, Infallible>(http::Response::new(()))
+        }));
+        for floor in [u64::MAX, 6] {
+            let request = http::Request::builder()
+                .uri(GET_CHECKPOINT)
+                .header(X_SUI_MIN_CHECKPOINT, floor.to_string())
+                .body(())
+                .unwrap();
+            let response = service.clone().oneshot(request).await.unwrap();
+            assert!(tonic::Status::from_header_map(response.headers()).is_some());
+        }
+        let gaps = metrics
+            .refusal_gap_checkpoints
+            .with_label_values(&[MethodGroup::Tip.as_str()]);
+        assert_eq!(gaps.get_sample_count(), 2);
+        assert_eq!(gaps.get_sample_sum(), (MAX_RECORDED_REFUSAL_GAP + 2) as f64);
+        // The capped gap stays out of every finite bucket, as the real gap would.
+        let histogram = gaps.metric();
+        let last_finite_bucket = histogram.get_histogram().get_bucket().last().unwrap();
+        assert_eq!(last_finite_bucket.cumulative_count(), 1);
     }
 }

@@ -14,9 +14,13 @@ use sui_indexer_alt_reader::ledger_grpc_reader::MAX_BATCH_GET_TRANSACTIONS;
 use sui_indexer_alt_reader::monotonic_read::CheckpointFloor;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::X_SUI_MIN_CHECKPOINT;
+use sui_kvstore::CHECKPOINTS_BY_DIGEST_PIPELINE;
+use sui_kvstore::CHECKPOINTS_PIPELINE;
 use sui_kvstore::ConcurrentLayer;
+use sui_kvstore::OBJECTS_PIPELINE;
 use sui_kvstore::PipelineLayer;
 use sui_kvstore::SequentialLayer;
+use sui_kvstore::TRANSACTIONS_PIPELINE;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_rpc::proto::sui::rpc::v2::ListTransactionsRequest;
@@ -33,10 +37,8 @@ use tonic::transport::Channel;
 const DEFAULT_GAS_BUDGET: u64 = 5_000_000_000;
 
 /// A cluster whose list-index BigTable pipelines (`tx_seq_digest`, `transaction_bitmap_index`,
-/// `event_bitmap_index`) are throttled to a slow, fixed rate, so the base `checkpoints` pipeline
-/// can race ahead of them — reproducing the gap between an unqualified "latest" `GetCheckpoint`
-/// (bounded only by the `checkpoints` pipeline) and `GetServiceInfo`'s List-API-aware
-/// `checkpoint_height` (bounded by all three).
+/// `event_bitmap_index`) are throttled to a slow, fixed rate, so the pipelines the point lookups
+/// read can race ahead of them.
 async fn cluster_with_lagging_list_index_pipelines() -> FullCluster {
     let throttled_concurrent = ConcurrentLayer {
         max_rows_per_second: Some(1),
@@ -91,13 +93,14 @@ async fn transfer_self(
         .expect("gas mutated")
 }
 
-/// `LedgerGrpcReader::checkpoint_watermark()` must resolve the checkpoint via `GetServiceInfo`'s
-/// `checkpoint_height`, which is bounded by the list-index pipelines, not an unqualified "latest"
-/// `GetCheckpoint`, which is only bounded by the base `checkpoints` pipeline. With the list-index
-/// pipelines throttled well behind, the two diverge — reproducing the race a caller reading the
-/// unqualified "latest" would hit against a real, indexing-in-progress deployment.
+/// A lagging pipeline holds back only the methods that read it. With the list-index pipelines
+/// throttled well behind, `GetServiceInfo`, which reports the height every method can serve, stays
+/// below the checkpoints the point lookups have indexed. Latest `GetCheckpoint` reads none of the
+/// list-index pipelines, so it serves a floor above that height, while `ListTransactions` refuses
+/// the same floor. The checkpoint watermark a reader takes its floor from stays at the
+/// `GetServiceInfo` height, so its floor never makes the List methods refuse.
 #[tokio::test]
-async fn checkpoint_watermark_tracks_list_api_lag() {
+async fn lagging_list_pipelines_hold_back_only_the_methods_that_read_them() {
     let mut cluster = cluster_with_lagging_list_index_pipelines().await;
     let (sender, kp, mut gas) = cluster.funded_account(10 * DEFAULT_GAS_BUDGET).unwrap();
 
@@ -117,18 +120,30 @@ async fn checkpoint_watermark_tracks_list_api_lag() {
             .await
             .sequence_number;
     }
+    cluster
+        .wait_for_bigtable(
+            &[
+                CHECKPOINTS_PIPELINE,
+                CHECKPOINTS_BY_DIGEST_PIPELINE,
+                TRANSACTIONS_PIPELINE,
+                OBJECTS_PIPELINE,
+            ],
+            latest_base_checkpoint,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("Timed out waiting for the pipelines GetCheckpoint reads");
 
-    let mut raw_client = LedgerServiceClient::connect(cluster.kv_rpc_url().to_string())
+    let mut client = LedgerServiceClient::connect(cluster.kv_rpc_url().to_string())
         .await
         .expect("connect to kv-rpc");
-    let list_api_checkpoint_height = raw_client
+    let list_api_checkpoint_height = client
         .get_service_info(GetServiceInfoRequest::default())
         .await
         .expect("GetServiceInfo")
         .into_inner()
         .checkpoint_height
         .expect("checkpoint_height present");
-
     assert!(
         list_api_checkpoint_height < latest_base_checkpoint,
         "test setup didn't reproduce a lag: list-index pipelines (height {list_api_checkpoint_height}) \
@@ -146,17 +161,43 @@ async fn checkpoint_watermark_tracks_list_api_lag() {
     )
     .await
     .expect("construct LedgerGrpcReader");
-
     let watermark = reader
         .checkpoint_watermark()
         .await
-        .expect("checkpoint_watermark should succeed");
-
-    assert_eq!(
-        watermark.sequence_number, list_api_checkpoint_height,
-        "checkpoint_watermark() must track GetServiceInfo's List-API-aware checkpoint_height, \
-         not the base checkpoint pipeline's (unbounded by list-index lag) latest checkpoint",
+        .expect("checkpoint watermark")
+        .sequence_number;
+    assert!(
+        (list_api_checkpoint_height..latest_base_checkpoint).contains(&watermark),
+        "checkpoint watermark {watermark} is not the GetServiceInfo height \
+         {list_api_checkpoint_height} or a later one below latest GetCheckpoint \
+         {latest_base_checkpoint}",
     );
+    client
+        .list_transactions(request_at(ListTransactionsRequest::default(), watermark))
+        .await
+        .expect("ListTransactions serves the checkpoint watermark as a floor");
+
+    let latest = client
+        .get_checkpoint(request_at(
+            GetCheckpointRequest::default(),
+            latest_base_checkpoint,
+        ))
+        .await
+        .expect("GetCheckpoint reads no lagging pipeline")
+        .into_inner()
+        .checkpoint
+        .and_then(|checkpoint| checkpoint.sequence_number)
+        .expect("latest checkpoint has a sequence number");
+    assert!(latest >= latest_base_checkpoint);
+
+    let err = client
+        .list_transactions(request_at(
+            ListTransactionsRequest::default(),
+            latest_base_checkpoint,
+        ))
+        .await
+        .expect_err("ListTransactions reads the lagging list-index pipelines");
+    assert_eq!(err.code(), tonic::Code::Unavailable);
 }
 
 /// A cluster serving the List APIs at full pipeline speed, a client, and the highest checkpoint
@@ -184,9 +225,10 @@ async fn cluster_at_tip(
     )
     .await
     .expect("Failed to create cluster");
-    // kv-rpc serves the lowest of its per-pipeline watermarks, so it serves this checkpoint only
-    // once every pipeline it reads has reached it. `create_checkpoint` would additionally wait on
-    // the indexer, consistent store and GraphQL, which no assertion here reads.
+    // `wait_for_kv_rpc` waits on `GetServiceInfo`, which reports the lowest watermark of every
+    // pipeline kv-rpc serves, so every method serves this checkpoint once it returns.
+    // `create_checkpoint` would additionally wait on the indexer, consistent store and GraphQL,
+    // which no assertion here reads.
     let tip = cluster
         .create_checkpoint_before_list_apis_sync()
         .await

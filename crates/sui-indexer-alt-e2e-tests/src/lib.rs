@@ -763,10 +763,10 @@ impl OffchainCluster {
         .await
     }
 
-    /// Waits until kv-rpc's served height, which bounds every answer it gives, has reached the
-    /// given `checkpoint`, or the `timeout` is reached (an error). The height comes from
-    /// `GetServiceInfo`: a cached copy of the BigTable watermarks that kv-rpc refreshes in the
-    /// background, so it can trail them.
+    /// Waits until kv-rpc's `GetServiceInfo` height, the lowest watermark of every pipeline it
+    /// serves and so a height every method has reached, is at least the given `checkpoint`, or
+    /// the `timeout` is reached (an error). kv-rpc refreshes those watermarks in the background,
+    /// so the height can trail the BigTable watermark rows.
     pub async fn wait_for_kv_rpc(&self, checkpoint: u64, timeout: Duration) -> Result<(), Elapsed> {
         let url = self.kv_rpc_url().to_string();
         tokio::time::timeout(timeout, async move {
