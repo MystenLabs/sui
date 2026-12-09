@@ -34,8 +34,8 @@ pub(crate) struct ClientIdentity {
     pub(crate) client_ip: Option<IpAddr>,
     /// The TCP peer of the connection, which is a proxy when one sits in front of this server.
     pub(crate) peer: Option<SocketAddr>,
-    /// The `x-forwarded-for` header as received, lines joined by `", "`, capped at
-    /// [`MAX_FORWARDED_FOR_BYTES`].
+    /// The `x-forwarded-for` header as received, lines joined by `", "`, keeping the last
+    /// [`MAX_FORWARDED_FOR_BYTES`] bytes.
     pub(crate) forwarded_for: Option<String>,
     /// The caller's `x-sui-rpc-request-id`, capped at [`MAX_REQUEST_ID_BYTES`]. Any client can
     /// set it, so it identifies a request only when `peer` is a known caller such as a GraphQL

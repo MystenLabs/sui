@@ -84,7 +84,6 @@ use crate::error::PanicHandler;
 use crate::extensions::logging::LoggedSubscription;
 use crate::extensions::logging::Logging;
 use crate::extensions::logging::REQUEST_ID_HEADER;
-use crate::extensions::logging::REQUEST_ID_HEADER_NAME;
 use crate::extensions::logging::Session;
 use crate::extensions::logging::SubscriptionLog;
 use crate::metrics::RpcMetrics;
@@ -596,7 +595,7 @@ fn with_upstream_clients(
     // every header it forwards.
     let mut ledger_headers = HeadersInterceptor::new();
     ledger_headers.headers_mut().insert(
-        REQUEST_ID_HEADER_NAME,
+        REQUEST_ID_HEADER,
         MetadataValue::try_from(session.uuid.to_string())
             .expect("a UUID's string form is valid metadata"),
     );
@@ -858,7 +857,7 @@ mod tests {
             }
 
             let response = request.send().await.unwrap();
-            let request_id = response.headers()[REQUEST_ID_HEADER_NAME]
+            let request_id = response.headers()[REQUEST_ID_HEADER]
                 .to_str()
                 .unwrap()
                 .to_owned();
@@ -936,7 +935,7 @@ mod tests {
                     version.or(Some(sdk_default.as_str()))
                 );
                 assert_eq!(
-                    header(&headers, REQUEST_ID_HEADER_NAME),
+                    header(&headers, REQUEST_ID_HEADER),
                     Some(response.request_id.as_str())
                 );
                 assert!(!headers.contains_key("authorization"));
@@ -957,7 +956,7 @@ mod tests {
         let response = upstream.send(GRAPHQL_PATH, direct, Some("138")).await;
         let headers = upstream.next_call().await;
         assert_eq!(
-            header(&headers, REQUEST_ID_HEADER_NAME),
+            header(&headers, REQUEST_ID_HEADER),
             Some(response.request_id.as_str())
         );
         assert_eq!(
@@ -970,7 +969,7 @@ mod tests {
         let response = upstream.send(GRAPHQL_PATH, batched, Some("138")).await;
         assert!(response.body["errors"].is_array(), "{}", response.body);
         let headers = upstream.next_call().await;
-        assert_eq!(header(&headers, REQUEST_ID_HEADER_NAME), None);
+        assert_eq!(header(&headers, REQUEST_ID_HEADER), None);
         assert_eq!(
             header(&headers, X_SUI_CLIENT_PROTOCOL_VERSION),
             Some(sdk_default.as_str())
@@ -1002,7 +1001,7 @@ mod tests {
             assert!(response.body["errors"].is_array(), "{}", response.body);
             let headers = upstream.next_call().await;
             assert_eq!(
-                header(&headers, REQUEST_ID_HEADER_NAME),
+                header(&headers, REQUEST_ID_HEADER),
                 Some(response.request_id.as_str())
             );
             assert_eq!(

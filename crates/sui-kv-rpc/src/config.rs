@@ -674,12 +674,12 @@ pub struct KvRpcConfig {
     pub plaintext_address: Option<String>,
 
     /// How the `address` listener identifies each request's client IP for its `grpc_access` log
-    /// lines (`RUST_LOG=info,grpc_access=debug`): `socket-addr` (the TCP peer, the default) or
-    /// `x-forwarded-for: <hops>`, where `<hops>` counts the operator's own proxies in front of
+    /// lines (`RUST_LOG=info,grpc_access=debug`): `"socket-addr"` (the TCP peer, the default) or
+    /// `{ x-forwarded-for = <hops> }`, where `<hops>` counts the operator's own proxies in front of
     /// this server. With `x-forwarded-for`, a request whose header is missing, has fewer entries
-    /// than `<hops>`, or does not parse logs no client IP. `x-forwarded-for: 0` logs none and only
-    /// helps discover the hop count from the raw header on those lines. The `plaintext-address`
-    /// listener always uses `socket-addr`.
+    /// than `<hops>`, or does not parse logs no client IP. `{ x-forwarded-for = 0 }` logs none and
+    /// only helps discover the hop count from the raw header on those lines. The
+    /// `plaintext-address` listener always uses `"socket-addr"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
     pub client_id_source: Option<ClientIdSource>,

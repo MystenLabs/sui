@@ -64,7 +64,7 @@ const TRAFFIC_SINK_TIMEOUT_SEC: u64 = 300;
 ///     [<known client IP>] <--- number of hops is 1
 ///     ["1.2.3.4", <known client IP>, "5.6.7.8", "9.10.11.12"] <--- number of hops is 3
 /// ```
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[derive(Clone, Debug, Deserialize, Serialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClientIdSource {
     #[default]

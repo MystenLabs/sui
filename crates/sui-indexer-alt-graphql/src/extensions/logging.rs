@@ -57,18 +57,16 @@ use crate::error::error_codes;
 use crate::error::fill_error_code;
 use crate::metrics::RpcMetrics;
 
-/// The name of the response header that carries the request's unique id. The id appears in the
-/// logs, and calls that GraphQL makes on the request's behalf to the fullnode and to kv-rpc carry
-/// it under the same header name, so those services can log it too.
-pub(crate) const REQUEST_ID_HEADER_NAME: &str = "x-sui-rpc-request-id";
-
-/// This custom response header contains a unique request-id used for debugging and appears in the logs.
-pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER_NAME);
+/// The header that carries the request's unique id. GraphQL returns it in each response, and calls
+/// that GraphQL makes on the request's behalf to the fullnode and to kv-rpc carry it too, so the
+/// id joins those services' logs to GraphQL's.
+pub const REQUEST_ID_HEADER: &str = "x-sui-rpc-request-id";
 
 /// Header whose entries name the client and the proxies a request passed through.
 const X_FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
 
-/// Longest `x-forwarded-for` value logged; longer values are cut at a character boundary.
+/// Longest `x-forwarded-for` value logged. Longer values keep their last bytes, which hold the
+/// entries the operator's proxies appended.
 const MAX_FORWARDED_FOR_BYTES: usize = 256;
 
 /// Header identifying the SDK that issued the request. The value flows into the
