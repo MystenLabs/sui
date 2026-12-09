@@ -7,8 +7,10 @@
 //! requests can be answered from views at different checkpoints. A caller that has already
 //! observed a checkpoint raises a [`CheckpointFloor`], and the ledger readers built with it stamp
 //! it on every request as [`X_SUI_MIN_CHECKPOINT`]. A replica that has not reached the floor holds
-//! the request briefly and then answers `Unavailable`; the readers resend it so a load balancer
-//! that spreads requests across replicas can route the next attempt to one that has.
+//! the request briefly and then answers `Unavailable`, or answers `Unavailable` at once when it is
+//! too far behind to catch up within its wait or cannot serve the request yet (still starting, or
+//! backfilling its indexes after a restore). The readers resend it so a load balancer that spreads
+//! requests across replicas can route the next attempt to one that has.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
