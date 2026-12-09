@@ -24,13 +24,13 @@ use crate::served_height::ServedHeight;
 pub(crate) mod get_checkpoint;
 mod get_epoch;
 mod get_object;
-mod get_protocol_config;
+pub(crate) mod get_protocol_config;
 pub(crate) mod get_transaction;
-mod list_checkpoints;
+pub(crate) mod list_checkpoints;
 mod list_events;
 mod list_object_versions;
-mod list_transactions;
-mod move_package_service;
+pub(crate) mod list_transactions;
+pub(crate) mod move_package_service;
 #[cfg(test)]
 mod resume_tests;
 
@@ -138,6 +138,7 @@ impl LedgerService for KvRpcServer {
             &self.stages,
             ServedHeight::of(&request)?,
             request.into_inner(),
+            &self.package_resolver,
         )
         .await
         .map(|response| summary.attach(tonic::Response::new(response)))
@@ -249,6 +250,7 @@ pub(crate) mod test_utils {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use move_core_types::account_address::AccountAddress;
     use prometheus::Registry;
     use prometheus::proto::{Counter, Histogram, MetricFamily};
     use sui_kvstore::BigTableClient as InnerBigTableClient;
@@ -283,6 +285,7 @@ pub(crate) mod test_utils {
     use crate::KvRpcServer;
     use crate::LedgerHistoryConfig;
     use crate::LedgerHistoryMethodConfig;
+    use crate::PackageResolver;
     use crate::StageConfig;
     use crate::StagesConfig;
     use crate::bigtable_client::BigTableClient;
@@ -306,6 +309,24 @@ pub(crate) mod test_utils {
         object_at_checkpoint: true,
         protocol_configs_v2: false,
     };
+
+    /// A package resolver with no packages, for tests that render no Move values.
+    pub(crate) fn empty_package_resolver() -> PackageResolver {
+        struct EmptyPackageStore;
+
+        #[async_trait::async_trait]
+        impl PackageStore for EmptyPackageStore {
+            async fn fetch(
+                &self,
+                id: AccountAddress,
+            ) -> sui_package_resolver::Result<Arc<sui_package_resolver::Package>> {
+                Err(sui_package_resolver::error::Error::PackageNotFound(id))
+            }
+        }
+
+        let store: Arc<dyn PackageStore> = Arc::new(EmptyPackageStore);
+        Arc::new(Resolver::new(store))
+    }
 
     pub(crate) fn two_transaction_object_checkpoint() -> Checkpoint {
         TestCheckpointBuilder::new(0)
@@ -605,7 +626,7 @@ pub(crate) mod test_utils {
         }
     }
 
-    pub(super) fn ascending_options() -> QueryOptions {
+    pub(crate) fn ascending_options() -> QueryOptions {
         let mut options = QueryOptions::default();
         options.limit = Some(10);
         options.ordering = Some(Ordering::Ascending as i32);

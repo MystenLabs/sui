@@ -508,6 +508,10 @@ impl TransactionEffectsAPI for TransactionEffectsV2 {
         &mut self.dependencies
     }
 
+    fn executed_epoch_mut_for_testing(&mut self) -> &mut EpochId {
+        &mut self.executed_epoch
+    }
+
     fn unsafe_add_input_consensus_object_for_testing(&mut self, kind: InputConsensusObject) {
         match kind {
             InputConsensusObject::Mutate(obj_ref) => self.changed_objects.push((

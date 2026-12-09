@@ -20,6 +20,7 @@ use sui_rpc_api::{
 use sui_types::base_types::TransactionDigest;
 
 use crate::bigtable_client::BigTableClient;
+use crate::clever_error::CleverErrorResolver;
 use crate::config::{DEFAULT_RENDER_AHEAD, PipelineStage, StagesConfig};
 use crate::pipeline::{RenderAheadError, ResolvedWatermarked, render_ahead};
 use crate::render::transaction_to_response;
@@ -68,6 +69,7 @@ pub async fn get_transaction(
 
     let read_mask = validate_read_mask(request.read_mask)?;
 
+    let clever_errors = CleverErrorResolver::new(client.clone(), resolver.clone());
     let transactions_stage = stages.stage(PipelineStage::Transactions);
     let objects_stage = stages.stage(PipelineStage::Objects);
     // Read to the end rather than stopping at the first item, so no read is dropped before
@@ -85,7 +87,14 @@ pub async fn get_transaction(
     .pop()
     .ok_or(TransactionNotFoundError(transaction_digest.into()))?;
     Ok(GetTransactionResponse::new(
-        transaction_to_response(transaction, &read_mask, objects.as_ref(), resolver).await?,
+        transaction_to_response(
+            transaction,
+            &read_mask,
+            objects.as_ref(),
+            resolver,
+            &clever_errors,
+        )
+        .await?,
     ))
 }
 
@@ -139,6 +148,7 @@ pub async fn batch_get_transactions(
         }) += 1;
     }
 
+    let clever_errors = Arc::new(CleverErrorResolver::new(client.clone(), resolver.clone()));
     let transactions_stage = stages.stage(PipelineStage::Transactions);
     let objects_stage = stages.stage(PipelineStage::Objects);
     let resolved: BoxStream<'static, Result<ResolvedWatermarked<ResolvedTransaction>, RpcError>> =
@@ -159,14 +169,20 @@ pub async fn batch_get_transactions(
         move |(digest, transaction, objects): ResolvedTransaction| {
             let read_mask = read_mask.clone();
             let resolver = resolver.clone();
+            let clever_errors = clever_errors.clone();
             async move {
-                let result =
-                    match transaction_to_response(transaction, &read_mask, &objects, &resolver)
-                        .await
-                    {
-                        Ok(transaction) => GetTransactionResult::new_transaction(transaction),
-                        Err(err) => GetTransactionResult::new_error(err.into_status_proto()),
-                    };
+                let result = match transaction_to_response(
+                    transaction,
+                    &read_mask,
+                    &objects,
+                    &resolver,
+                    &clever_errors,
+                )
+                .await
+                {
+                    Ok(transaction) => GetTransactionResult::new_transaction(transaction),
+                    Err(err) => GetTransactionResult::new_error(err.into_status_proto()),
+                };
                 Ok::<_, Infallible>((digest, result))
             }
         }
