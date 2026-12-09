@@ -34,9 +34,7 @@ pub mod subscription;
 
 pub use access_log::{ACCESS_LOG_TARGET, MakeAccessLog, RequestSummary};
 pub use client::Client;
-pub use client_identity::{
-    ClientIdentity, ClientIdentityLayer, ClientIdentityService, X_SUI_RPC_REQUEST_ID,
-};
+pub use client_identity::X_SUI_RPC_REQUEST_ID;
 pub use client_protocol_version::{X_SUI_CLIENT_PROTOCOL_VERSION, client_protocol_version};
 pub use config::Config;
 pub use error::{
@@ -165,7 +163,9 @@ impl RpcService {
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
     }
 
-    /// Selects how each request's client IP is resolved for logging; see [`ClientIdentity`].
+    /// Selects how the access log resolves each request's client IP; see [`ClientIdSource`].
+    ///
+    /// [`ClientIdSource`]: sui_types::traffic_control::ClientIdSource
     pub fn with_client_id_source(
         &mut self,
         client_id_source: sui_types::traffic_control::ClientIdSource,
@@ -378,7 +378,7 @@ impl RpcService {
             services
                 .merge_router(extra_routes)
                 .add_service(health_service)
-                .into_router(request_log)
+                .into_router(request_log, client_id_source)
         };
 
         let health_endpoint = axum::Router::new()
@@ -415,8 +415,6 @@ impl RpcService {
                     router
                 }
             })
-            // Outermost, so the access log inside the gRPC router can read the client identity.
-            .layer(ClientIdentityLayer::new(client_id_source))
     }
 
     pub async fn start_service(self, socket_address: std::net::SocketAddr) {

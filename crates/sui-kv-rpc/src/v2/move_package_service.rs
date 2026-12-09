@@ -19,7 +19,6 @@ use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServic
 use sui_rpc_api::AtCheckpointUpperBound;
 use sui_rpc_api::ErrorReason;
 use sui_rpc_api::RpcError;
-use sui_rpc_api::grpc::v2::ledger_service::request_summary;
 use sui_rpc_api::grpc::v2::move_package_service::AllPackageVersionsQuery;
 use sui_rpc_api::grpc::v2::move_package_service::PackageVersionsQuery;
 use sui_rpc_api::grpc::v2::move_package_service::check_checkpoint_range;
@@ -46,17 +45,13 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<GetPackageRequest>,
     ) -> Result<tonic::Response<GetPackageResponse>, tonic::Status> {
-        let summary = request_summary::checkpoint(match request.get_ref().selector {
-            Some(Selector::AtCheckpoint(at_checkpoint)) => Some(at_checkpoint),
-            _ => None,
-        });
         get_package(
             self.limited_client("GetPackage"),
             ServedHeight::of(&request)?,
             request.into_inner(),
         )
         .await
-        .map(|response| summary.attach(tonic::Response::new(response)))
+        .map(tonic::Response::new)
         .map_err(Into::into)
     }
 
@@ -92,17 +87,13 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<ListPackageVersionsRequest>,
     ) -> Result<tonic::Response<ListPackageVersionsResponse>, tonic::Status> {
-        let summary = request_summary::list(
-            request.get_ref().start_checkpoint,
-            request.get_ref().end_checkpoint,
-        );
         list_package_versions(
             self.limited_client("ListPackageVersions"),
             ServedHeight::of(&request)?,
             request.into_inner(),
         )
         .await
-        .map(|response| summary.attach(tonic::Response::new(response)))
+        .map(tonic::Response::new)
         .map_err(Into::into)
     }
 
@@ -110,14 +101,13 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<ListSystemPackagesRequest>,
     ) -> Result<tonic::Response<ListSystemPackagesResponse>, tonic::Status> {
-        let summary = request_summary::checkpoint(request.get_ref().at_checkpoint);
         list_system_packages(
             self.limited_client("ListSystemPackages"),
             ServedHeight::of(&request)?,
             request.into_inner(),
         )
         .await
-        .map(|response| summary.attach(tonic::Response::new(response)))
+        .map(tonic::Response::new)
         .map_err(Into::into)
     }
 }

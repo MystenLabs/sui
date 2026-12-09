@@ -31,7 +31,7 @@ pub struct RpcMetrics {
     simulate_client_protocol_versions: IntCounterVec,
 }
 
-const GRPC_STATUS: http::HeaderName = http::HeaderName::from_static("grpc-status");
+pub(crate) const GRPC_STATUS: http::HeaderName = http::HeaderName::from_static("grpc-status");
 const GRPC_WEB_CONTENT_TYPE: &str = "application/grpc-web";
 
 const LATENCY_SEC_BUCKETS: &[f64] = &[
@@ -372,7 +372,7 @@ fn compute_metric_label(
     }
 }
 
-fn is_grpc_content_type(content_type: &http::HeaderValue) -> bool {
+pub(crate) fn is_grpc_content_type(content_type: &http::HeaderValue) -> bool {
     content_type
         .as_bytes()
         .starts_with(tonic::metadata::GRPC_CONTENT_TYPE.as_bytes())
@@ -1705,6 +1705,7 @@ mod tests {
                         .add_service(TestService)
                         .into_router(
                             GrpcRequestLogLayer::from_encoded_file_descriptor_sets([]).unwrap(),
+                            Default::default(),
                         )
                         .layer(metrics_layer);
                     let handle = sui_http::Builder::new()

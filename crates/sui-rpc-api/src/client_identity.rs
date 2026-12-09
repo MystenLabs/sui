@@ -1,14 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Who sent a request: the client IP, the TCP peer, and the caller's request id, resolved once per
-//! request by [`ClientIdentityLayer`] and read by handlers and log lines through
-//! [`ClientIdentity::of`].
+//! Who sent a request, as far as this server can tell: the client IP, the TCP peer, and the
+//! caller's request id. Resolved by the access log for each request it logs.
 
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::task::Context;
-use std::task::Poll;
 
 use http::HeaderMap;
 use http::HeaderName;
@@ -23,57 +20,46 @@ pub const X_SUI_RPC_REQUEST_ID: &str = "x-sui-rpc-request-id";
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
-/// Longest `x-forwarded-for` value kept for logging; longer values are cut at a character
-/// boundary.
+/// Longest `x-forwarded-for` value kept for logging. Longer values keep their end, which holds the
+/// entries the operator's proxies appended.
 const MAX_FORWARDED_FOR_BYTES: usize = 256;
 
 /// Longest `x-sui-rpc-request-id` value kept for logging.
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
-/// Who sent one request, as far as this server can tell.
-#[derive(Clone, Debug, Default)]
-pub struct ClientIdentity {
+pub(crate) struct ClientIdentity {
     /// The client IP selected by the configured [`ClientIdSource`]: the TCP peer for
     /// `socket-addr`, or an `x-forwarded-for` entry. `None` when the configured source cannot
     /// supply one (a missing, short or unparseable header, or `x-forwarded-for: 0`).
-    pub client_ip: Option<IpAddr>,
+    pub(crate) client_ip: Option<IpAddr>,
     /// The TCP peer of the connection, which is a proxy when one sits in front of this server.
-    pub peer: Option<SocketAddr>,
+    pub(crate) peer: Option<SocketAddr>,
     /// The `x-forwarded-for` header as received, lines joined by `", "`, capped at
     /// [`MAX_FORWARDED_FOR_BYTES`].
-    pub forwarded_for: Option<String>,
+    pub(crate) forwarded_for: Option<String>,
     /// The caller's `x-sui-rpc-request-id`, capped at [`MAX_REQUEST_ID_BYTES`]. Any client can
     /// set it, so it identifies a request only when `peer` is a known caller such as a GraphQL
     /// pod.
-    pub upstream_request_id: Option<String>,
+    pub(crate) upstream_request_id: Option<String>,
 }
 
 impl ClientIdentity {
-    /// The identity [`ClientIdentityLayer`] resolved for `request`, or an empty one on a server
-    /// without that layer.
-    pub fn of<T>(request: &tonic::Request<T>) -> Self {
-        request
-            .extensions()
-            .get::<Self>()
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// `client_ip` as a log field, absent from the line when unknown.
-    pub fn client_ip_field(&self) -> Option<tracing::field::DisplayValue<IpAddr>> {
-        self.client_ip.map(tracing::field::display)
-    }
-
-    fn resolve(
+    pub(crate) fn resolve(
         source: &ClientIdSource,
         headers: &HeaderMap,
         extensions: &http::Extensions,
     ) -> Self {
         let peer = peer_addr(extensions);
-        let forwarded_for = forwarded_for_for_logging(headers);
         let client_ip = match source {
             ClientIdSource::SocketAddr => peer.map(|peer| peer.ip()),
-            ClientIdSource::XForwardedFor(num_hops) => forwarded_for_client_ip(headers, *num_hops),
+            ClientIdSource::XForwardedFor(num_hops) => {
+                let lines: Vec<&[u8]> = headers
+                    .get_all(X_FORWARDED_FOR)
+                    .iter()
+                    .map(|line| line.as_bytes())
+                    .collect();
+                client_ip_from_forwarded_for(&lines, *num_hops).ok()
+            }
         };
         let upstream_request_id = headers
             .get(X_SUI_RPC_REQUEST_ID)
@@ -82,7 +68,7 @@ impl ClientIdentity {
         Self {
             client_ip,
             peer,
-            forwarded_for,
+            forwarded_for: forwarded_for_for_logging(headers),
             upstream_request_id,
         }
     }
@@ -102,94 +88,15 @@ fn peer_addr(extensions: &http::Extensions) -> Option<SocketAddr> {
         .and_then(|info| info.get_ref().remote_addr())
 }
 
-fn forwarded_for_client_ip(headers: &HeaderMap, num_hops: usize) -> Option<IpAddr> {
-    let mut values = headers.get_all(X_FORWARDED_FOR).iter();
-    let first = values.next()?.to_str().ok()?;
-    let Some(second) = values.next() else {
-        return client_ip_from_forwarded_for(&[first], num_hops).ok();
-    };
-    let lines = [Ok(first), second.to_str()]
-        .into_iter()
-        .chain(values.map(|value| value.to_str()))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    client_ip_from_forwarded_for(&lines, num_hops).ok()
-}
-
 fn forwarded_for_for_logging(headers: &HeaderMap) -> Option<String> {
-    let mut joined: Option<String> = None;
-    for value in headers.get_all(X_FORWARDED_FOR) {
-        let line = String::from_utf8_lossy(value.as_bytes());
-        match &mut joined {
-            None => joined = Some(line.into_owned()),
-            Some(joined) => {
-                joined.push_str(", ");
-                joined.push_str(&line);
-            }
-        }
-        if joined
-            .as_ref()
-            .is_some_and(|j| j.len() >= MAX_FORWARDED_FOR_BYTES)
-        {
-            break;
-        }
+    let mut lines = headers.get_all(X_FORWARDED_FOR).iter();
+    let mut joined = lines.next()?.as_bytes().to_vec();
+    for line in lines {
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(line.as_bytes());
     }
-    joined.map(|mut joined| {
-        joined.truncate(joined.floor_char_boundary(MAX_FORWARDED_FOR_BYTES));
-        joined
-    })
-}
-
-/// Resolves each request's [`ClientIdentity`] into its extensions.
-///
-/// Must sit outside every layer and handler that reads the identity, including the access log
-/// ([`crate::MakeAccessLog`]).
-#[derive(Clone, Debug, Default)]
-pub struct ClientIdentityLayer {
-    source: ClientIdSource,
-}
-
-impl ClientIdentityLayer {
-    pub fn new(source: ClientIdSource) -> Self {
-        Self { source }
-    }
-}
-
-impl<S> tower::Layer<S> for ClientIdentityLayer {
-    type Service = ClientIdentityService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        ClientIdentityService {
-            inner,
-            source: self.source.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ClientIdentityService<S> {
-    inner: S,
-    source: ClientIdSource,
-}
-
-impl<S, B> tower::Service<http::Request<B>> for ClientIdentityService<S>
-where
-    S: tower::Service<http::Request<B>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
-        let identity =
-            ClientIdentity::resolve(&self.source, request.headers(), request.extensions());
-        request.extensions_mut().insert(identity);
-        self.inner.call(request)
-    }
+    let start = joined.len().saturating_sub(MAX_FORWARDED_FOR_BYTES);
+    Some(String::from_utf8_lossy(&joined[start..]).into_owned())
 }
 
 #[cfg(test)]
@@ -248,12 +155,15 @@ mod tests {
     }
 
     #[test]
-    fn logged_forwarded_for_is_capped() {
-        let long = ["1.1.1.1"; 100].join(", ");
-        let identity = resolve(ClientIdSource::SocketAddr, &[&*long, &*long], None);
-        assert_eq!(
-            identity.forwarded_for.unwrap().len(),
-            MAX_FORWARDED_FOR_BYTES
+    fn logged_forwarded_for_keeps_the_proxy_appended_end() {
+        let padding = ["6.6.6.6"; 100].join(", ");
+        let identity = resolve(
+            ClientIdSource::SocketAddr,
+            &[&*padding, "1.1.1.1, 34.1.1.1"],
+            None,
         );
+        let logged = identity.forwarded_for.unwrap();
+        assert_eq!(logged.len(), MAX_FORWARDED_FOR_BYTES);
+        assert!(logged.ends_with("1.1.1.1, 34.1.1.1"), "{logged}");
     }
 }

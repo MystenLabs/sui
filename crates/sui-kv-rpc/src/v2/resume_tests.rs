@@ -431,7 +431,6 @@ async fn context(
         checkpoint_hi_exclusive,
         ledger_history,
         StagesConfig::default(),
-        Default::default(),
     );
     (ctx, server)
 }

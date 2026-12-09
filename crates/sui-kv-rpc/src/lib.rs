@@ -336,10 +336,9 @@ pub struct ServerConfig {
     /// same `LedgerService` as the primary listener without TLS. See
     /// [`KvRpcConfig::plaintext_address`] for the rationale.
     pub plaintext_address: Option<SocketAddr>,
-    /// How the primary listener resolves each request's client IP for logging.
+    /// How the primary listener resolves each request's client IP for its access log. The
+    /// plaintext listener, reached without a proxy, uses `socket-addr`.
     pub client_id_source: ClientIdSource,
-    /// How the plaintext listener resolves each request's client IP for logging.
-    pub plaintext_client_id_source: ClientIdSource,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -380,9 +379,9 @@ fn spawn_listener(
     use sui_rpc_api::RpcMetricsMakeCallbackHandler;
 
     let mut router = builder
-        // Outermost, so every layer and handler below can read the request's client identity.
-        .layer(sui_rpc_api::ClientIdentityLayer::new(client_id_source))
-        .layer(CallbackLayer::new(sui_rpc_api::MakeAccessLog))
+        .layer(CallbackLayer::new(sui_rpc_api::MakeAccessLog::new(
+            client_id_source,
+        )))
         .layer(CallbackLayer::new(
             RpcMetricsMakeCallbackHandler::with_grpc_method_allowlist(
                 rpc_metrics,
@@ -685,7 +684,7 @@ impl KvRpcServer {
                 rpc_metrics,
                 grpc_method_allowlist,
                 request_log_layer,
-                config.plaintext_client_id_source,
+                ClientIdSource::SocketAddr,
                 config.enable_reflection,
                 &file_descriptor_sets,
             )?;

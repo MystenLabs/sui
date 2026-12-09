@@ -101,8 +101,8 @@ pub(crate) struct Session {
     /// The client's IP address, resolved according to `LoggingConfig::client_id_source`. `None`
     /// if it could not be resolved.
     pub client_ip: Option<IpAddr>,
-    /// The raw `x-forwarded-for` header, lines joined by `", "` and capped at
-    /// [`MAX_FORWARDED_FOR_BYTES`], kept only when `client_id_source` is `x-forwarded-for`, so
+    /// The raw `x-forwarded-for` header, lines joined by `", "`, keeping the last
+    /// [`MAX_FORWARDED_FOR_BYTES`]. Kept only when `client_id_source` is `x-forwarded-for`, so
     /// operators can find the right number of hops from the logs.
     pub forwarded_for: Option<String>,
     pub client: ClientInfo,
@@ -175,38 +175,36 @@ impl Session {
 }
 
 /// The client's IP address according to `source`. With `x-forwarded-for`, the address comes only
-/// from that header. There is no client IP if the header is missing, is not valid UTF-8, has too
-/// few entries, or holds an entry that is not an IP address, or if the configured number of hops
-/// is 0. The peer address is not used in those cases, because it belongs to a proxy.
+/// from that header. There is no client IP if the header is missing, has too few entries, or the
+/// selected entry is not an IP address, or if the configured number of hops is 0. The peer address
+/// is not used in those cases, because it belongs to a proxy.
 fn client_ip(source: &ClientIdSource, addr: SocketAddr, headers: &HeaderMap) -> Option<IpAddr> {
     let num_hops = match source {
         ClientIdSource::SocketAddr => return Some(addr.ip()),
         ClientIdSource::XForwardedFor(num_hops) => *num_hops,
     };
 
-    let header_lines = headers
+    let header_lines: Vec<&[u8]> = headers
         .get_all(X_FORWARDED_FOR_HEADER)
         .iter()
-        .map(|value| value.to_str().ok())
-        .collect::<Option<Vec<_>>>()?;
+        .map(|value| value.as_bytes())
+        .collect();
 
     client_ip_from_forwarded_for(&header_lines, num_hops).ok()
 }
 
-/// The `x-forwarded-for` header lines joined by `", "` and capped at [`MAX_FORWARDED_FOR_BYTES`],
-/// or `None` without the header.
+/// The `x-forwarded-for` header lines joined by `", "`, keeping the last
+/// [`MAX_FORWARDED_FOR_BYTES`], which hold the entries the operator's proxies appended. `None`
+/// without the header.
 fn forwarded_for_for_logging(headers: &HeaderMap) -> Option<String> {
     let mut lines = headers.get_all(X_FORWARDED_FOR_HEADER).iter();
-    let mut joined = String::from_utf8_lossy(lines.next()?.as_bytes()).into_owned();
+    let mut joined = lines.next()?.as_bytes().to_vec();
     for line in lines {
-        if joined.len() >= MAX_FORWARDED_FOR_BYTES {
-            break;
-        }
-        joined.push_str(", ");
-        joined.push_str(&String::from_utf8_lossy(line.as_bytes()));
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(line.as_bytes());
     }
-    joined.truncate(joined.floor_char_boundary(MAX_FORWARDED_FOR_BYTES));
-    Some(joined)
+    let start = joined.len().saturating_sub(MAX_FORWARDED_FOR_BYTES);
+    Some(String::from_utf8_lossy(&joined[start..]).into_owned())
 }
 
 impl ClientInfo {
@@ -495,7 +493,8 @@ impl Drop for SubscriptionLog {
         let kv_checkpoints_loaded = session.kv_load_counts.checkpoints();
         let kv_objects_loaded = session.kv_load_counts.objects();
         let kv_transactions_loaded = session.kv_load_counts.transactions();
-        info!(request_id = %session.uuid, elapsed_ms, payloads_sent = *payloads_sent, end_reason, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, "Subscription ended");
+        let client_ip = session.client_ip.map(display);
+        info!(request_id = %session.uuid, client_ip, elapsed_ms, payloads_sent = *payloads_sent, end_reason, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, "Subscription ended");
     }
 }
 
@@ -824,13 +823,9 @@ mod tests {
             client_ip(&two_hops, peer, &forwarded_for(&[b"unknown, 2.2.2.2"])),
             None,
         );
-        // A header line is not valid UTF-8, even though it is not the one that holds the entry.
+        // The selected entry is not valid UTF-8.
         assert_eq!(
-            client_ip(
-                &two_hops,
-                peer,
-                &forwarded_for(&[b"\xff", b"1.1.1.1, 2.2.2.2"])
-            ),
+            client_ip(&two_hops, peer, &forwarded_for(&[b"\xff, 2.2.2.2"])),
             None,
         );
         // Zero hops only discovers the hop count.
@@ -842,6 +837,29 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn client_ip_forwarded_for_ignores_bytes_in_client_written_entries() {
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        assert_eq!(
+            client_ip(
+                &ClientIdSource::XForwardedFor(2),
+                peer,
+                &forwarded_for(&[b"\xff", b"1.1.1.1, 2.2.2.2"])
+            ),
+            Some("1.1.1.1".parse().unwrap()),
+        );
+    }
+
+    #[test]
+    fn logged_forwarded_for_keeps_the_proxy_appended_end() {
+        let padding = ["6.6.6.6"; 100].join(", ");
+        let logged =
+            forwarded_for_for_logging(&forwarded_for(&[padding.as_bytes(), b"1.1.1.1, 2.2.2.2"]))
+                .unwrap();
+        assert_eq!(logged.len(), MAX_FORWARDED_FOR_BYTES);
+        assert!(logged.ends_with("1.1.1.1, 2.2.2.2"), "{logged}");
     }
 
     #[test]

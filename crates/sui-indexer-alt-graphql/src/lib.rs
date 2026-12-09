@@ -465,7 +465,6 @@ pub async fn start_rpc(
         .data(pg_reader)
         .data(consistent_reader)
         .data(pg_loader)
-        .data(ledger_grpc_reader)
         .data(package_store)
         // Each request gets its own `KvLoader` handle, created from this one.
         .layer(kv_loader);
@@ -553,7 +552,7 @@ async fn graphql(
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
     headers: axum::http::HeaderMap,
     fullnode_client: Option<Extension<FullnodeClient>>,
-    kv_loader: Option<Extension<KvLoader>>,
+    Extension(kv_loader): Extension<KvLoader>,
     request: GraphQLRequest,
 ) -> GraphQLResponse {
     let session = Session::from_http_request(addr, &headers, &logging);
@@ -583,16 +582,15 @@ async fn graphql(
 /// The fullnode client and the ledger reader send the request id on every call they make, so the
 /// fullnode and kv-rpc can attribute those calls to this request. The fullnode client also sends
 /// the caller's protocol version. The ledger reader does not, because GraphQL decodes its responses
-/// itself. Request data shadows the schema-level `LedgerGrpcReader`, and keeps these headers
-/// isolated from other requests. The `KvLoader` handle batches its loads with other requests'
-/// loads, so those batched calls carry no request id; the handle counts the keys this request asks
-/// for in `session`.
+/// itself. These headers stay isolated from other requests. The `KvLoader` handle batches its
+/// loads with other requests' loads, so those batched calls carry no request id; the handle counts
+/// the keys this request asks for in `session`.
 fn with_upstream_clients(
     mut request: async_graphql::Request,
     session: &Session,
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
     fullnode_client: Option<Extension<FullnodeClient>>,
-    kv_loader: Option<Extension<KvLoader>>,
+    kv_loader: KvLoader,
 ) -> async_graphql::Request {
     // `Client::with_headers` replaces a client's headers, so each client gets one interceptor with
     // every header it forwards.
@@ -615,14 +613,10 @@ fn with_upstream_clients(
         request = request.data(client.with_headers(fullnode_headers));
     }
 
-    if let Some(Extension(kv_loader)) = kv_loader {
-        let reader = kv_loader.reader().clone().with_headers(ledger_headers);
-        request = request
-            .data(kv_loader.for_request(reader.clone(), session.kv_load_counts.clone()))
-            .data(reader);
-    }
-
+    let reader = kv_loader.reader().clone().with_headers(ledger_headers);
     request
+        .data(kv_loader.for_request(reader.clone(), session.kv_load_counts.clone()))
+        .data(reader)
 }
 
 /// Handler for GET requests on the GraphQL path. Serves the GraphiQL IDE when enabled,
@@ -653,7 +647,7 @@ async fn graphql_subscriptions(
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
     headers: axum::http::HeaderMap,
     fullnode_client: Option<Extension<FullnodeClient>>,
-    kv_loader: Option<Extension<KvLoader>>,
+    Extension(kv_loader): Extension<KvLoader>,
     request: GraphQLRequest,
 ) -> axum::response::Response {
     if !subscriptions_enabled {
@@ -839,7 +833,6 @@ mod tests {
             })
             .data(Limits::default())
             .data(package_store)
-            .data(reader)
             .run()
             .await
             .unwrap();

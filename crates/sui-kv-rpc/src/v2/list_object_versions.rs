@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use futures::StreamExt;
@@ -13,9 +12,7 @@ use sui_kvstore::tables::objects::ObjectVersionRow;
 use sui_rpc::proto::sui::rpc::v2::ListObjectVersionsRequest;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc_api::AtCheckpointUpperBound;
-use sui_rpc_api::ClientIdentity;
 use sui_rpc_api::RpcError;
-use sui_rpc_api::ledger_history::object_versions::CheckpointWindow;
 use sui_rpc_api::ledger_history::object_versions::ObjectVersionFrames;
 use sui_rpc_api::ledger_history::object_versions::ObjectVersionItem;
 use sui_rpc_api::ledger_history::object_versions::ObjectVersionsQuery;
@@ -60,7 +57,6 @@ pub(crate) async fn list_object_versions(
 ) -> Result<ObjectVersionFrames, RpcError> {
     let started = Instant::now();
     let served_height = ServedHeight::of(&request);
-    let client_identity = ClientIdentity::of(&request);
     let request = request.into_inner();
     let config = server.ledger_history.list_object_versions();
     let query =
@@ -71,28 +67,13 @@ pub(crate) async fn list_object_versions(
     let reads = server.at_checkpoint_reads(client.clone(), served_height)?;
     let upper_bound = AtCheckpointUpperBound::new(reads.served_height.checkpoint);
     let window = query.checkpoint_window(&upper_bound)?;
-    let ctx = server.query_context(
-        OPERATION,
-        client.clone(),
-        reads.served_height,
-        client_identity,
-    )?;
+    let ctx = server.query_context(OPERATION, client.clone(), reads.served_height)?;
     let object_id = query.object_id;
     let read_mask = query.read_mask.clone();
     let lists_removal_transactions = query.lists_removal_transactions();
     let with_contents = !needs_only_object_id_and_version(&read_mask);
     let resolution = if with_contents { "objects" } else { "versions" };
-    let observed = |versions, frames| {
-        observe_frames(
-            ctx.clone(),
-            resolution,
-            &query,
-            window,
-            versions,
-            started,
-            frames,
-        )
-    };
+    let observed = |frames| observe_frames(ctx.clone(), resolution, &query, started, frames);
     // The object's versions at the window's two edges. An empty checkpoint range lists nothing,
     // so it reads no version at its checkpoints.
     let version_at = async |checkpoint: Option<u64>| match checkpoint {
@@ -110,17 +91,13 @@ pub(crate) async fn list_object_versions(
     let bounding_checkpoint = window.bounding_checkpoint;
     let end_cursor = query.end_cursor(&plan, bounding_checkpoint);
     let Some(versions) = plan.versions else {
-        return Ok(observed(
-            None,
-            query.frames(
-                bounding_checkpoint,
-                stream::empty().boxed(),
-                plan.end,
-                std::future::ready(end_cursor),
-            ),
-        ));
+        return Ok(observed(query.frames(
+            bounding_checkpoint,
+            stream::empty().boxed(),
+            plan.end,
+            std::future::ready(end_cursor),
+        )));
     };
-    let scan_versions = versions.clone();
 
     let rows = client
         .object_versions_stream(
@@ -171,42 +148,29 @@ pub(crate) async fn list_object_versions(
         Err(RenderAheadError::Upstream(error) | RenderAheadError::Render(error)) => Err(error),
     })
     .boxed();
-    Ok(observed(
-        Some(scan_versions),
-        query.frames(
-            bounding_checkpoint,
-            listed,
-            plan.end,
-            std::future::ready(end_cursor),
-        ),
-    ))
+    Ok(observed(query.frames(
+        bounding_checkpoint,
+        listed,
+        plan.end,
+        std::future::ready(end_cursor),
+    )))
 }
 
 /// `frames`, recording what ListCheckpoints, ListTransactions and ListEvents record for theirs:
 /// each poll's wait (`kv_rpc_final_stream_poll_wait_ms`), each item frame's encoded size
 /// (`kv_rpc_response_page_bytes`), the terminal-only frame
 /// (`kv_rpc_stream_watermark_frames_total`), the latency to the first frame, the wait after
-/// yielding each frame, and the completion log, which reports `window`'s checkpoints and the
-/// `versions` the listing reads (`None` when none is left to list). Every frame of `frames` but
-/// the last carries an item, and the frame with `end` is the last.
+/// yielding each frame, and the completion log. Every frame of `frames` but the last carries an
+/// item, and the frame with `end` is the last.
 fn observe_frames(
     ctx: QueryContext,
     resolution: &'static str,
     query: &ObjectVersionsQuery,
-    window: CheckpointWindow,
-    versions: Option<RangeInclusive<SequenceNumber>>,
     started: Instant,
     mut frames: ObjectVersionFrames,
 ) -> ObjectVersionFrames {
     let limit_items = query.limit;
     let descending = query.descending;
-    let (start_checkpoint, end_checkpoint) = (query.start_checkpoint, query.end_checkpoint);
-    // The window as a half-open checkpoint range: above `below_start`, through
-    // `bounding_checkpoint`.
-    let scan_start = window.below_start.map_or(0, |checkpoint| checkpoint + 1);
-    let scan_end = window.bounding_checkpoint + 1;
-    let scan_first_version = versions.as_ref().map(|versions| versions.start().value());
-    let scan_last_version = versions.map(|versions| versions.end().value());
     async_stream::try_stream! {
         let mut emitted = 0usize;
         let mut first_frame_emitted = false;
@@ -234,14 +198,6 @@ fn observe_frames(
             }
         };
         info!(
-            client_ip = ctx.client_identity().client_ip_field(),
-            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
-            start_checkpoint,
-            end_checkpoint,
-            scan_start,
-            scan_end,
-            scan_first_version,
-            scan_last_version,
             limit_items,
             descending,
             emitted,

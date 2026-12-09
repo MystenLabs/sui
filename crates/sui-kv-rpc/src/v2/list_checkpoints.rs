@@ -1,7 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -153,12 +152,6 @@ pub(crate) async fn list_checkpoints(
 
     if cp_range.is_empty() {
         info!(
-            client_ip = ctx.client_identity().client_ip_field(),
-            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
-            start_checkpoint,
-            end_checkpoint,
-            scan_start = cp_range.start,
-            scan_end = cp_range.end,
             filtered,
             limit_items,
             ?ordering,
@@ -334,15 +327,10 @@ pub(crate) async fn list_checkpoints(
         entry_checkpoint,
         direction,
         filtered,
-        (start_checkpoint, end_checkpoint),
-        cp_range,
         started,
     ))
 }
 
-/// The response stream of `rendered_stream`. `requested_checkpoints` holds the request's
-/// `start_checkpoint` and `end_checkpoint`, and `scan_checkpoints` the checkpoints it scans once
-/// its cursors apply; the completion log line reports both.
 fn drive_rendered_checkpoints(
     ctx: QueryContext,
     mut rendered_stream: RenderedCheckpointStream,
@@ -352,11 +340,8 @@ fn drive_rendered_checkpoints(
     entry_checkpoint: u64,
     direction: ScanDirection,
     filtered: bool,
-    requested_checkpoints: (Option<u64>, Option<u64>),
-    scan_checkpoints: Range<u64>,
     started: Instant,
 ) -> ListCheckpointsStream {
-    let (start_checkpoint, end_checkpoint) = requested_checkpoints;
     async_stream::try_stream! {
         let limit_items = options.limit_items;
         let ordering = options.ordering;
@@ -452,12 +437,6 @@ fn drive_rendered_checkpoints(
             }
         };
         info!(
-            client_ip = ctx.client_identity().client_ip_field(),
-            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
-            start_checkpoint,
-            end_checkpoint,
-            scan_start = scan_checkpoints.start,
-            scan_end = scan_checkpoints.end,
             filtered,
             limit_items,
             ?ordering,
@@ -764,7 +743,6 @@ mod tests {
                     checkpoint: 1,
                     epoch: 0,
                 },
-                Default::default(),
             )
             .unwrap();
         let mut request = ListCheckpointsRequest::default();
@@ -841,7 +819,6 @@ mod tests {
                     checkpoint: 0,
                     epoch: 0,
                 },
-                Default::default(),
             )
             .unwrap();
         let mut request = ListCheckpointsRequest::default();
@@ -980,8 +957,6 @@ mod tests {
             7,
             ScanDirection::Ascending,
             false,
-            (None, None),
-            7..10,
             Instant::now(),
         )
         .try_collect()

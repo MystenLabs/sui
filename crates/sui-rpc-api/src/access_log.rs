@@ -14,20 +14,21 @@
 use std::time::Instant;
 
 use http::HeaderMap;
-use http::HeaderName;
 use http::request;
 use http::response;
 use sui_http::middleware::callback::MakeCallbackHandler;
-use sui_http::middleware::callback::RequestHandler;
 use sui_http::middleware::callback::ResponseHandler;
+use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
+use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
+use sui_types::traffic_control::ClientIdSource;
 use tonic::Code;
 
 use crate::client_identity::ClientIdentity;
+use crate::metrics::GRPC_STATUS;
+use crate::metrics::is_grpc_content_type;
 
 /// The tracing target of the access line.
 pub const ACCESS_LOG_TARGET: &str = "grpc_access";
-
-const GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
 
 /// Request parameters a handler reports for the access line, by inserting this into its
 /// response's extensions (see [`RequestSummary::attach`]). Unset fields are left off the line.
@@ -46,53 +47,94 @@ pub struct RequestSummary {
 }
 
 impl RequestSummary {
+    /// A request that names `checkpoint` by sequence number, or no checkpoint.
+    pub fn checkpoint(checkpoint: Option<u64>) -> Self {
+        Self {
+            checkpoint,
+            ..Default::default()
+        }
+    }
+
+    /// A `GetCheckpoint` request, which names its checkpoint by sequence number or digest, or
+    /// asks for the latest one.
+    pub fn get_checkpoint(request: &GetCheckpointRequest) -> Self {
+        match &request.checkpoint_id {
+            Some(CheckpointId::SequenceNumber(sequence_number)) => {
+                Self::checkpoint(Some(*sequence_number))
+            }
+            Some(CheckpointId::Digest(_)) => Self {
+                by_digest: true,
+                ..Default::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// A batch request naming `batch_size` keys.
+    pub fn batch(batch_size: usize) -> Self {
+        Self {
+            batch_size: Some(batch_size),
+            ..Default::default()
+        }
+    }
+
+    /// A list request over the checkpoints from `start_checkpoint` to `end_checkpoint`, as
+    /// requested.
+    pub fn list(start_checkpoint: Option<u64>, end_checkpoint: Option<u64>) -> Self {
+        Self {
+            start_checkpoint,
+            end_checkpoint,
+            ..Default::default()
+        }
+    }
+
     pub fn attach<T>(self, mut response: tonic::Response<T>) -> tonic::Response<T> {
         response.extensions_mut().insert(self);
         response
     }
 }
 
-/// Builds one [`AccessLog`] per request, for `sui_http`'s `CallbackLayer`.
-///
-/// Must sit inside [`crate::ClientIdentityLayer`], whose identity it logs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MakeAccessLog;
+/// Builds one [`AccessLog`] per request, for `sui_http`'s `CallbackLayer`. `client_id_source`
+/// selects how the logged client IP is resolved; see [`ClientIdSource`].
+#[derive(Clone, Debug, Default)]
+pub struct MakeAccessLog {
+    client_id_source: ClientIdSource,
+}
+
+impl MakeAccessLog {
+    pub fn new(client_id_source: ClientIdSource) -> Self {
+        Self { client_id_source }
+    }
+}
 
 impl MakeCallbackHandler for MakeAccessLog {
-    type RequestHandler = AccessLogRequest;
+    type RequestHandler = ();
     type ResponseHandler = AccessLog;
 
-    fn make_handler(&self, request: &request::Parts) -> (AccessLogRequest, AccessLog) {
+    fn make_handler(&self, request: &request::Parts) -> ((), AccessLog) {
         let entry = (tracing::enabled!(target: ACCESS_LOG_TARGET, tracing::Level::DEBUG)
-            && is_grpc(&request.headers))
+            && request
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(is_grpc_content_type))
         .then(|| {
             Box::new(Entry {
                 uri: request.uri.clone(),
                 start: Instant::now(),
-                identity: request
-                    .extensions
-                    .get::<ClientIdentity>()
-                    .cloned()
-                    .unwrap_or_default(),
-                summary: None,
+                identity: ClientIdentity::resolve(
+                    &self.client_id_source,
+                    &request.headers,
+                    &request.extensions,
+                ),
+                summary: RequestSummary::default(),
                 code: None,
-                messages_sent: 0,
+                frames_sent: 0,
                 bytes_sent: 0,
             })
         });
-        (AccessLogRequest, AccessLog { entry })
+        ((), AccessLog { entry })
     }
 }
-
-fn is_grpc(headers: &HeaderMap) -> bool {
-    headers
-        .get(http::header::CONTENT_TYPE)
-        .is_some_and(|content_type| content_type.as_bytes().starts_with(b"application/grpc"))
-}
-
-pub struct AccessLogRequest;
-
-impl RequestHandler for AccessLogRequest {}
 
 /// Collects one request's access line and writes it when the response ends.
 pub struct AccessLog {
@@ -105,12 +147,12 @@ struct Entry {
     uri: http::Uri,
     start: Instant,
     identity: ClientIdentity,
-    summary: Option<RequestSummary>,
+    summary: RequestSummary,
     /// The gRPC status code, from the response headers of a trailers-only response or from the
     /// trailers.
     code: Option<Code>,
-    /// Response body data frames sent.
-    messages_sent: u64,
+    /// Response body data frames sent. A frame may hold several gRPC messages.
+    frames_sent: u64,
     /// Response body bytes sent, after compression.
     bytes_sent: u64,
 }
@@ -124,16 +166,16 @@ impl Entry {
 
     fn log(&self, ended: &'static str) {
         let identity = &self.identity;
-        let summary = self.summary.unwrap_or_default();
+        let summary = &self.summary;
         tracing::debug!(
             target: ACCESS_LOG_TARGET,
             method = self.uri.path(),
             code = self.code.map(tracing::field::debug),
             ended,
             elapsed_ms = self.start.elapsed().as_millis() as u64,
-            messages_sent = self.messages_sent,
+            frames_sent = self.frames_sent,
             bytes_sent = self.bytes_sent,
-            client_ip = identity.client_ip_field(),
+            client_ip = identity.client_ip.map(tracing::field::display),
             peer = identity.peer.map(tracing::field::display),
             forwarded_for = identity.forwarded_for.as_deref(),
             upstream_request_id = identity.upstream_request_id.as_deref(),
@@ -158,7 +200,9 @@ impl AccessLog {
 impl ResponseHandler for AccessLog {
     fn on_response(&mut self, response: &response::Parts) {
         if let Some(entry) = &mut self.entry {
-            entry.summary = response.extensions.get::<RequestSummary>().copied();
+            if let Some(summary) = response.extensions.get::<RequestSummary>() {
+                entry.summary = *summary;
+            }
             if response.headers.contains_key(GRPC_STATUS) {
                 entry.record_code(&response.headers);
                 self.finish("trailers_only");
@@ -178,7 +222,7 @@ impl ResponseHandler for AccessLog {
         B: bytes::Buf,
     {
         if let Some(entry) = &mut self.entry {
-            entry.messages_sent += 1;
+            entry.frames_sent += 1;
             entry.bytes_sent += chunk.remaining() as u64;
         }
     }
@@ -243,29 +287,29 @@ mod tests {
             .collect()
     }
 
-    fn grpc_request(identity: Option<ClientIdentity>) -> request::Parts {
+    fn grpc_request() -> request::Parts {
         let (mut parts, ()) = http::Request::builder()
             .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
             .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("x-forwarded-for", "6.6.6.6, 1.1.1.1, 34.1.1.1")
+            .header(crate::X_SUI_RPC_REQUEST_ID, "graphql-request-7")
             .body(())
             .unwrap()
             .into_parts();
-        if let Some(identity) = identity {
-            parts.extensions.insert(identity);
-        }
+        parts
+            .extensions
+            .insert(sui_http::ConnectInfo::<std::net::SocketAddr> {
+                local_addr: "127.0.0.1:9000".parse().unwrap(),
+                remote_addr: "10.0.0.1:5000".parse().unwrap(),
+            });
         parts
     }
 
     #[test]
     fn logs_one_line_with_identity_summary_and_trailer_status() {
         let lines = capture(|| {
-            let identity = ClientIdentity {
-                client_ip: Some("1.1.1.1".parse().unwrap()),
-                peer: Some("10.0.0.1:5000".parse().unwrap()),
-                forwarded_for: Some("1.1.1.1, 34.1.1.1".to_owned()),
-                upstream_request_id: Some("graphql-request-7".to_owned()),
-            };
-            let (_, mut log) = MakeAccessLog.make_handler(&grpc_request(Some(identity)));
+            let (_, mut log) =
+                MakeAccessLog::new(ClientIdSource::XForwardedFor(2)).make_handler(&grpc_request());
 
             let (mut response, ()) = http::Response::new(()).into_parts();
             response.extensions.insert(RequestSummary {
@@ -288,11 +332,11 @@ mod tests {
             "method=\"/sui.rpc.v2.LedgerService/GetCheckpoint\"",
             "code=NotFound",
             "ended=\"end_of_stream\"",
-            "messages_sent=2",
+            "frames_sent=2",
             "bytes_sent=8",
             "client_ip=1.1.1.1",
             "peer=10.0.0.1:5000",
-            "forwarded_for=\"1.1.1.1, 34.1.1.1\"",
+            "forwarded_for=\"6.6.6.6, 1.1.1.1, 34.1.1.1\"",
             "upstream_request_id=\"graphql-request-7\"",
             "checkpoint=42",
         ] {
@@ -304,7 +348,7 @@ mod tests {
     #[test]
     fn trailers_only_response_is_logged_without_polling_the_body() {
         let lines = capture(|| {
-            let (_, mut log) = MakeAccessLog.make_handler(&grpc_request(None));
+            let (_, mut log) = MakeAccessLog::default().make_handler(&grpc_request());
             let (mut response, ()) = http::Response::new(()).into_parts();
             response.headers.insert(GRPC_STATUS, "4".parse().unwrap());
             log.on_response(&response);
@@ -319,7 +363,7 @@ mod tests {
     #[test]
     fn cancelled_stream_is_logged_when_dropped() {
         let lines = capture(|| {
-            let (_, mut log) = MakeAccessLog.make_handler(&grpc_request(None));
+            let (_, mut log) = MakeAccessLog::default().make_handler(&grpc_request());
             log.on_response(&http::Response::new(()).into_parts().0);
             log.on_body_chunk(&bytes::Bytes::from_static(b"1"));
             drop(log);
@@ -328,7 +372,8 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("ended=\"dropped\""), "{}", lines[0]);
         assert!(!lines[0].contains("code="), "{}", lines[0]);
-        assert!(!lines[0].contains("client_ip="), "{}", lines[0]);
+        // `socket-addr` logs the peer as the client.
+        assert!(lines[0].contains("client_ip=10.0.0.1"), "{}", lines[0]);
     }
 
     #[test]
@@ -339,7 +384,7 @@ mod tests {
                 .body(())
                 .unwrap()
                 .into_parts();
-            let (_, mut log) = MakeAccessLog.make_handler(&parts);
+            let (_, mut log) = MakeAccessLog::default().make_handler(&parts);
             log.on_response(&http::Response::new(()).into_parts().0);
             log.on_end_of_stream(None);
         });

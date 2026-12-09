@@ -2232,7 +2232,8 @@ impl ValidatorService {
                 let do_header_parse = |op: &MetadataValue<Ascii>| {
                     match op.to_str() {
                         Ok(header_val) => {
-                            match client_ip_from_forwarded_for(&[header_val], *num_hops) {
+                            match client_ip_from_forwarded_for(&[header_val.as_bytes()], *num_hops)
+                            {
                                 Ok(client_ip) => Some(client_ip),
                                 Err(ForwardedForError::HopsNotConfigured) => {
                                     error!(

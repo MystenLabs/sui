@@ -673,21 +673,16 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext_address: Option<String>,
 
-    /// How the `address` listener identifies each request's client IP for its log lines:
-    /// `socket-addr` (the TCP peer, the default) or `x-forwarded-for: <hops>`, where `<hops>`
-    /// counts the operator's own proxies in front of this server. With `x-forwarded-for`, a
-    /// request whose header is missing, has fewer entries than `<hops>`, or does not parse logs
-    /// no client IP. `x-forwarded-for: 0` logs none and only helps discover the hop count from
-    /// the raw header on `grpc_access` lines (`RUST_LOG=info,grpc_access=debug`).
+    /// How the `address` listener identifies each request's client IP for its `grpc_access` log
+    /// lines (`RUST_LOG=info,grpc_access=debug`): `socket-addr` (the TCP peer, the default) or
+    /// `x-forwarded-for: <hops>`, where `<hops>` counts the operator's own proxies in front of
+    /// this server. With `x-forwarded-for`, a request whose header is missing, has fewer entries
+    /// than `<hops>`, or does not parse logs no client IP. `x-forwarded-for: 0` logs none and only
+    /// helps discover the hop count from the raw header on those lines. The `plaintext-address`
+    /// listener always uses `socket-addr`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Value>")]
     pub client_id_source: Option<ClientIdSource>,
-
-    /// `client-id-source` for the `plaintext-address` listener, which is usually reached by
-    /// in-cluster callers without a proxy. Defaults to `socket-addr`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
-    pub plaintext_client_id_source: Option<ClientIdSource>,
 
     /// BigTable channels opened at startup. Defaults to the larger of 40 and
     /// `bigtable-min-pool-size`, but at most `bigtable-max-pool-size`.
@@ -915,10 +910,6 @@ impl KvRpcConfig {
 
     pub fn client_id_source(&self) -> ClientIdSource {
         self.client_id_source.clone().unwrap_or_default()
-    }
-
-    pub fn plaintext_client_id_source(&self) -> ClientIdSource {
-        self.plaintext_client_id_source.clone().unwrap_or_default()
     }
 
     pub fn metrics_host(&self) -> &str {
@@ -1340,24 +1331,15 @@ plaintext-address = "127.0.0.1:8001"
     fn client_id_source_parses_from_toml() {
         let cfg = KvRpcConfig::default();
         assert!(matches!(cfg.client_id_source(), ClientIdSource::SocketAddr));
-        assert!(matches!(
-            cfg.plaintext_client_id_source(),
-            ClientIdSource::SocketAddr
-        ));
 
         let config_toml = r#"
 instance-id = "my-instance"
 client-id-source = { x-forwarded-for = 2 }
-plaintext-client-id-source = "socket-addr"
 "#;
         let cfg: KvRpcConfig = toml::from_str(config_toml).unwrap();
         assert!(matches!(
             cfg.client_id_source(),
             ClientIdSource::XForwardedFor(2)
-        ));
-        assert!(matches!(
-            cfg.plaintext_client_id_source(),
-            ClientIdSource::SocketAddr
         ));
     }
 

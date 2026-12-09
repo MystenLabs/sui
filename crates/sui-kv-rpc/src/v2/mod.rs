@@ -11,7 +11,7 @@ use sui_rpc::proto::sui::rpc::v2::{
     ListEventsRequest, ListEventsResponse, ListObjectVersionsRequest, ListObjectVersionsResponse,
     ListTransactionsRequest, ListTransactionsResponse, ledger_service_server::LedgerService,
 };
-use sui_rpc_api::grpc::v2::ledger_service::request_summary;
+use sui_rpc_api::RequestSummary;
 use sui_rpc_api::proto::timestamp_ms_to_proto;
 use sui_rpc_api::{
     CheckpointNotFoundError, NotServedHereCause, RpcError, ServerVersion, not_served_here,
@@ -64,7 +64,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<BatchGetObjectsRequest>,
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
-        let summary = request_summary::batch(request.get_ref().requests.len());
+        let summary = RequestSummary::batch(request.get_ref().requests.len());
         get_object::batch_get_objects(self, request)
             .await
             .map(|response| summary.attach(tonic::Response::new(response)))
@@ -75,7 +75,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListObjectVersionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListObjectVersionsResponse>>, tonic::Status> {
-        let summary = request_summary::list(
+        let summary = RequestSummary::list(
             request.get_ref().start_checkpoint,
             request.get_ref().end_checkpoint,
         );
@@ -110,7 +110,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<BatchGetTransactionsRequest>,
     ) -> Result<tonic::Response<BatchGetTransactionsResponse>, tonic::Status> {
-        let summary = request_summary::batch(request.get_ref().digests.len());
+        let summary = RequestSummary::batch(request.get_ref().digests.len());
         get_transaction::batch_get_transactions(
             self.limited_client("BatchGetTransactions"),
             &self.stages,
@@ -127,7 +127,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
-        let summary = request_summary::get_checkpoint(request.get_ref());
+        let summary = RequestSummary::get_checkpoint(request.get_ref());
         get_checkpoint::get_checkpoint(
             self.limited_client("GetCheckpoint"),
             &self.stages,
@@ -184,7 +184,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListCheckpointsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListCheckpointsResponse>>, tonic::Status> {
-        let summary = request_summary::list(
+        let summary = RequestSummary::list(
             request.get_ref().start_checkpoint,
             request.get_ref().end_checkpoint,
         );
@@ -204,7 +204,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListTransactionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListTransactionsResponse>>, tonic::Status> {
-        let summary = request_summary::list(
+        let summary = RequestSummary::list(
             request.get_ref().start_checkpoint,
             request.get_ref().end_checkpoint,
         );
@@ -224,7 +224,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListEventsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListEventsResponse>>, tonic::Status> {
-        let summary = request_summary::list(
+        let summary = RequestSummary::list(
             request.get_ref().start_checkpoint,
             request.get_ref().end_checkpoint,
         );
@@ -768,7 +768,6 @@ pub(crate) mod test_utils {
                 checkpoint_hi_exclusive,
                 ledger_history,
                 stages,
-                Default::default(),
             ),
             registry,
             mock,

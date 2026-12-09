@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
-use std::ops::Range;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 use sui_rpc::proto::sui::rpc::v2::Watermark;
 use tokio::task::JoinHandle;
@@ -59,28 +56,6 @@ pub(crate) struct ChunkArgs {
 pub(crate) fn cancelled() -> RpcError {
     RpcError::new(tonic::Code::Cancelled, "request cancelled")
 }
-
-/// The range a list request scans, which its first chunk resolves on a blocking thread, for the
-/// request's completion log line.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ResolvedScanRange(Arc<OnceLock<Range<u64>>>);
-
-impl ResolvedScanRange {
-    /// Records the range. Only the first chunk of a request resolves its range, so the first
-    /// record is the only one.
-    pub(crate) fn record(&self, range: Range<u64>) {
-        let _ = self.0.set(range);
-    }
-
-    pub(crate) fn start(&self) -> Option<u64> {
-        self.0.get().map(|range| range.start)
-    }
-
-    pub(crate) fn end(&self) -> Option<u64> {
-        self.0.get().map(|range| range.end)
-    }
-}
-
 pub(crate) fn spawn_list_chunk<T, F>(
     metrics: Option<ListStreamMetrics>,
     work: F,

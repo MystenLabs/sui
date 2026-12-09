@@ -13,7 +13,6 @@ use sui_inverted_index::WatermarkPacing;
 use sui_kvstore::BitmapIndexSpec;
 use sui_rpc::proto::sui::rpc::v2::EventFilter;
 use sui_rpc::proto::sui::rpc::v2::TransactionFilter;
-use sui_rpc_api::ClientIdentity;
 use sui_rpc_api::RpcError;
 use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
 use tokio::time::Instant;
@@ -48,7 +47,6 @@ pub(crate) struct QueryContext {
     checkpoint_hi_exclusive: u64,
     ledger_history: LedgerHistoryConfig,
     stages: StagesConfig,
-    client_identity: std::sync::Arc<ClientIdentity>,
 }
 
 impl QueryContext {
@@ -60,7 +58,6 @@ impl QueryContext {
         checkpoint_hi_exclusive: u64,
         ledger_history: LedgerHistoryConfig,
         stages: StagesConfig,
-        client_identity: ClientIdentity,
     ) -> Self {
         Self {
             client,
@@ -70,13 +67,7 @@ impl QueryContext {
             checkpoint_hi_exclusive,
             ledger_history,
             stages,
-            client_identity: std::sync::Arc::new(client_identity),
         }
-    }
-
-    /// Who sent the request, for its log lines.
-    pub(crate) fn client_identity(&self) -> &ClientIdentity {
-        &self.client_identity
     }
 
     pub(crate) fn ledger_history(&self) -> &LedgerHistoryConfig {
@@ -230,14 +221,13 @@ impl KvRpcServer {
         )
     }
 
-    /// The context of an `operation` request from `client_identity` served at `served_height`,
-    /// reading through `client`, the request's gated client (see [`Self::limited_client`]).
+    /// The context of an `operation` request served at `served_height`, reading through
+    /// `client`, the request's gated client (see [`Self::limited_client`]).
     pub(crate) fn query_context(
         &self,
         operation: &'static str,
         client: BigTableClient,
         served_height: ServedHeight,
-        client_identity: ClientIdentity,
     ) -> Result<QueryContext, RpcError> {
         let checkpoint_hi_exclusive = served_height.checkpoint.checked_add(1).ok_or_else(|| {
             RpcError::new(
@@ -253,7 +243,6 @@ impl KvRpcServer {
             checkpoint_hi_exclusive,
             self.ledger_history.clone(),
             self.stages.clone(),
-            client_identity,
         ))
     }
 
@@ -273,7 +262,6 @@ impl KvRpcServer {
             spec.name,
             self.limited_client(spec.name),
             ServedHeight::of(&request)?,
-            ClientIdentity::of(&request),
         )?;
         self.serve_stream(spec, handler(ctx, request.into_inner()))
             .await

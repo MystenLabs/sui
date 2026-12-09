@@ -89,10 +89,11 @@ pub enum ForwardedForError {
 /// `header_lines` are the header's values in the order received. Their comma-separated entries
 /// form one list, and the client IP is the entry `num_hops` positions from its right end: each
 /// proxy the operator controls appends the address it received the request from, so entries
-/// further left were written by the client or by proxies the operator does not control.
-/// An entry may be an IP address or a socket address.
+/// further left were written by the client or by proxies the operator does not control. Only the
+/// selected entry is decoded, so bytes a client puts in its own entries cannot prevent the
+/// selection. An entry may be an IP address or a socket address.
 pub fn client_ip_from_forwarded_for(
-    header_lines: &[&str],
+    header_lines: &[&[u8]],
     num_hops: usize,
 ) -> Result<IpAddr, ForwardedForError> {
     let Some(hops_from_right) = num_hops.checked_sub(1) else {
@@ -101,22 +102,27 @@ pub fn client_ip_from_forwarded_for(
     let Some(entry) = header_lines
         .iter()
         .rev()
-        .flat_map(|line| line.rsplit(','))
+        .flat_map(|line| line.rsplit(|&byte| byte == b','))
         .nth(hops_from_right)
     else {
         return Err(ForwardedForError::TooFewEntries {
             entries: header_lines
                 .iter()
-                .map(|line| line.split(',').count())
+                .map(|line| line.split(|&byte| byte == b',').count())
                 .sum(),
             num_hops,
         });
     };
-    let entry = entry.trim();
-    entry
-        .parse::<IpAddr>()
-        .or_else(|_| entry.parse::<SocketAddr>().map(|addr| addr.ip()))
-        .map_err(|_| ForwardedForError::InvalidIp(entry.to_owned()))
+    let entry = entry.trim_ascii();
+    std::str::from_utf8(entry)
+        .ok()
+        .and_then(|entry| {
+            entry
+                .parse::<IpAddr>()
+                .or_else(|_| entry.parse::<SocketAddr>().map(|addr| addr.ip()))
+                .ok()
+        })
+        .ok_or_else(|| ForwardedForError::InvalidIp(String::from_utf8_lossy(entry).into_owned()))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -432,11 +438,29 @@ mod tests {
             (&[""], 1, Err(ForwardedForError::InvalidIp(String::new()))),
         ];
         for (lines, num_hops, expected) in cases {
+            let lines: Vec<&[u8]> = lines.iter().map(|line| line.as_bytes()).collect();
             assert_eq!(
-                &client_ip_from_forwarded_for(lines, *num_hops),
+                &client_ip_from_forwarded_for(&lines, *num_hops),
                 expected,
                 "lines {lines:?}, num_hops {num_hops}"
             );
         }
+    }
+
+    #[test]
+    fn client_ip_from_forwarded_for_ignores_bytes_in_unselected_entries() {
+        let ip = Ok("1.1.1.1".parse().unwrap());
+        assert_eq!(
+            client_ip_from_forwarded_for(&[b"\xff\x80", b"1.1.1.1, 34.1.1.1"], 2),
+            ip
+        );
+        assert_eq!(
+            client_ip_from_forwarded_for(&[b"\xff, 1.1.1.1, 34.1.1.1"], 2),
+            ip
+        );
+        assert!(matches!(
+            client_ip_from_forwarded_for(&[b"\xff, 34.1.1.1"], 2),
+            Err(ForwardedForError::InvalidIp(_))
+        ));
     }
 }
