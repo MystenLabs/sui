@@ -234,6 +234,26 @@ impl CompressedSignature {
     }
 }
 
+fn multisig_denied_schemes(
+    member_sigs: &[CompressedSignature],
+    is_denied: impl Fn(SignatureScheme) -> bool,
+) -> SuiResult<BTreeSet<SignatureScheme>> {
+    if is_denied(SignatureScheme::MultiSig) {
+        return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
+    }
+    let mut denied = BTreeSet::new();
+    for sig in member_sigs {
+        let mut schemes = BTreeSet::new();
+        sig.collect_schemes(&mut schemes)?;
+        schemes.retain(|s| is_denied(*s));
+        if schemes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        denied.extend(schemes);
+    }
+    Ok(denied)
+}
+
 impl GenericSignature {
     pub fn is_zklogin(&self) -> bool {
         matches!(self, GenericSignature::ZkLoginAuthenticator(_))
@@ -246,69 +266,33 @@ impl GenericSignature {
         matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::MLDSA65)
     }
 
-    /// Every signature scheme that appears in this signature: the multisig scheme and the
-    /// schemes of its signing members, the zkLogin ephemeral key, and the passkey key.
-    pub fn schemes(&self) -> SuiResult<BTreeSet<SignatureScheme>> {
-        let mut schemes = BTreeSet::new();
-        match self {
-            GenericSignature::Signature(s) => {
-                schemes.insert(s.scheme());
-            }
-            GenericSignature::MultiSig(m) => {
-                schemes.insert(SignatureScheme::MultiSig);
-                for sig in m.get_sigs() {
-                    sig.collect_schemes(&mut schemes)?;
-                }
-            }
-            GenericSignature::MultiSigLegacy(m) => {
-                schemes.insert(SignatureScheme::MultiSig);
-                for sig in m.get_sigs() {
-                    sig.collect_schemes(&mut schemes)?;
-                }
-            }
-            GenericSignature::ZkLoginAuthenticator(z) => schemes.extend([
-                SignatureScheme::ZkLoginAuthenticator,
-                z.user_signature.scheme(),
-            ]),
-            GenericSignature::PasskeyAuthenticator(_) => schemes.extend([
-                SignatureScheme::PasskeyAuthenticator,
-                SignatureScheme::Secp256r1,
-            ]),
-        }
-        Ok(schemes)
-    }
-
     /// Returns the denied schemes that prevent this signature from authorizing a transaction,
-    /// or an empty set if it may authorize one. A multisig is denied only if every member
+    /// or an empty set if it may authorize one. A zkLogin or passkey signature relies on its
+    /// inner key's scheme as well as its own. A multisig is denied only if every member
     /// signature relies on a denied scheme, so that a member that uses an enabled scheme, such
     /// as a post-quantum key, keeps the multisig usable. Denying `MultiSig` denies every multisig.
     pub fn denied_schemes(
         &self,
         is_denied: impl Fn(SignatureScheme) -> bool,
     ) -> SuiResult<BTreeSet<SignatureScheme>> {
-        let member_sigs = match self {
-            GenericSignature::MultiSig(m) => m.get_sigs(),
-            GenericSignature::MultiSigLegacy(m) => m.get_sigs(),
-            _ => {
-                let mut schemes = self.schemes()?;
-                schemes.retain(|s| is_denied(*s));
-                return Ok(schemes);
+        let schemes = match self {
+            GenericSignature::MultiSig(m) => {
+                return multisig_denied_schemes(m.get_sigs(), is_denied);
             }
+            GenericSignature::MultiSigLegacy(m) => {
+                return multisig_denied_schemes(m.get_sigs(), is_denied);
+            }
+            GenericSignature::Signature(s) => BTreeSet::from([s.scheme()]),
+            GenericSignature::ZkLoginAuthenticator(z) => BTreeSet::from([
+                SignatureScheme::ZkLoginAuthenticator,
+                z.user_signature.scheme(),
+            ]),
+            GenericSignature::PasskeyAuthenticator(_) => BTreeSet::from([
+                SignatureScheme::PasskeyAuthenticator,
+                SignatureScheme::Secp256r1,
+            ]),
         };
-        if is_denied(SignatureScheme::MultiSig) {
-            return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
-        }
-        let mut denied = BTreeSet::new();
-        for sig in member_sigs {
-            let mut schemes = BTreeSet::new();
-            sig.collect_schemes(&mut schemes)?;
-            schemes.retain(|s| is_denied(*s));
-            if schemes.is_empty() {
-                return Ok(BTreeSet::new());
-            }
-            denied.extend(schemes);
-        }
-        Ok(denied)
+        Ok(schemes.into_iter().filter(|s| is_denied(*s)).collect())
     }
 
     pub fn is_upgraded_multisig(&self) -> bool {

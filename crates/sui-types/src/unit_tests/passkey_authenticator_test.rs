@@ -520,7 +520,7 @@ async fn test_passkey_compact_public_key_gated_by_protocol_config() {
 }
 
 #[tokio::test]
-async fn test_signature_schemes_include_nested_schemes() {
+async fn test_denied_schemes_include_nested_schemes() {
     let origin = Url::parse("https://www.sui.io").unwrap();
     let request = make_credential_creation_option(&origin);
     let response = create_credential_and_sign_test_tx(&origin, request).await;
@@ -545,8 +545,12 @@ async fn test_signature_schemes_include_nested_schemes() {
         SignatureScheme::ZkLoginAuthenticator,
         SignatureScheme::ED25519,
     ]);
-    assert_eq!(passkey.schemes().unwrap(), passkey_schemes);
-    assert_eq!(zklogin.schemes().unwrap(), zklogin_schemes);
+    let deny_all = |_| true;
+    assert_eq!(passkey.denied_schemes(deny_all).unwrap(), passkey_schemes);
+    assert_eq!(zklogin.denied_schemes(deny_all).unwrap(), zklogin_schemes);
+
+    // Denying every scheme except MultiSig reports the schemes of the members.
+    let deny_members = |s| s != SignatureScheme::MultiSig;
 
     for (member, member_schemes) in [
         (passkey, passkey_schemes),
@@ -558,16 +562,19 @@ async fn test_signature_schemes_include_nested_schemes() {
     ] {
         let pk = MultiSigPublicKey::new(vec![member.to_public_key().unwrap()], vec![1], 1).unwrap();
         let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
-        let mut expected = member_schemes;
-        expected.insert(SignatureScheme::MultiSig);
-        assert_eq!(multisig.schemes().unwrap(), expected);
+        assert_eq!(
+            multisig.denied_schemes(deny_members).unwrap(),
+            member_schemes
+        );
     }
 
     let pk = MultiSigPublicKeyLegacy::new(vec![secp256k1.to_public_key().unwrap()], vec![1], 1);
     let legacy = MultiSigLegacy::combine(vec![secp256k1], pk.unwrap()).unwrap();
     assert_eq!(
-        GenericSignature::MultiSigLegacy(legacy).schemes().unwrap(),
-        BTreeSet::from([SignatureScheme::MultiSig, SignatureScheme::Secp256k1])
+        GenericSignature::MultiSigLegacy(legacy)
+            .denied_schemes(deny_members)
+            .unwrap(),
+        BTreeSet::from([SignatureScheme::Secp256k1])
     );
 }
 

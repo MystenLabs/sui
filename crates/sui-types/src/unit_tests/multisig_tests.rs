@@ -1067,6 +1067,10 @@ fn test_multisig_denied_unless_a_member_uses_an_enabled_scheme() {
             "{signers:?}"
         );
 
+        // Validators reject ML-DSA-65 members in the legacy format.
+        if members.contains(&3) {
+            continue;
+        }
         let pk = MultiSigPublicKeyLegacy::new(pks, weights, threshold).unwrap();
         let sig = GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(sigs, pk).unwrap());
         assert_eq!(
