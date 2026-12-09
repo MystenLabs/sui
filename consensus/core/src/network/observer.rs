@@ -192,7 +192,11 @@ impl ChannelPool {
             .user_agent("mysticeti")
             .unwrap()
             .tls_config(client_tls_config)
-            .unwrap();
+            .map_err(|e| {
+                ConsensusError::NetworkConfig(format!(
+                    "cannot derive TLS server name from '{address}': {e:?}"
+                ))
+            })?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let channel = loop {
@@ -588,17 +592,19 @@ impl<S: ObserverNetworkService> ObserverService for ObserverServiceProxy<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use bytes::Bytes;
+    use consensus_config::PeerRecord;
     use consensus_types::block::Round;
     use futures::{StreamExt as _, stream};
     use parking_lot::Mutex;
 
     use crate::{
         context::Context,
+        error::ConsensusError,
         network::{
-            BlockStreamFilter, ExtendedSerializedBlock, ObserverNetworkService,
+            BlockStreamFilter, ExtendedSerializedBlock, ObserverNetworkService, PeerId,
             SerializedBlockForm, test_network::TestService,
         },
     };
@@ -608,6 +614,31 @@ mod tests {
             block: SerializedBlockForm::Full(Bytes::from(vec![round as u8; 16])),
             excluded_ancestors: vec![],
         }
+    }
+
+    // tonic-rustls derives the TLS server name from the URI host, which keeps the brackets
+    // around an IPv6 literal. get_channel must return an error for such a peer, not panic.
+    #[tokio::test]
+    async fn observer_get_channel_ipv6_address_returns_error() {
+        let (mut context, keys) = Context::new_for_test(4);
+        let peer_key = keys[1].0.public();
+        context.parameters.observer.peers = vec![PeerRecord {
+            public_key: peer_key.clone(),
+            address: "/ip6/::1/udp/9000".parse().unwrap(),
+        }];
+        let channel_pool = super::ChannelPool::new(Arc::new(context));
+
+        let result = channel_pool
+            .get_channel(
+                keys[0].0.clone(),
+                PeerId::Observer(Box::new(peer_key)),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ConsensusError::NetworkConfig(_))),
+            "expected NetworkConfig error"
+        );
     }
 
     #[tokio::test]

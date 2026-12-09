@@ -41,6 +41,89 @@ use sui_types::transaction::Argument;
 use sui_types::transaction::ObjectArg;
 use sui_types::transaction::ProgrammableMoveCall;
 
+// A validator can set an IPv6 literal as its consensus (primary) address. Peers must not crash
+// when the address takes effect at the next epoch.
+#[sim_test]
+async fn test_ipv6_primary_address_does_not_halt_network() {
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let handle = test_cluster
+        .swarm
+        .validator_node_handles()
+        .into_iter()
+        .next()
+        .unwrap();
+    let address = handle.with(|node| node.get_config().sui_address());
+    let gas = test_cluster
+        .wallet
+        .get_one_gas_object_owned_by_address(address)
+        .await
+        .unwrap()
+        .unwrap();
+    let rgp = test_cluster.get_reference_gas_price().await;
+    let ipv6_address = "/ip6/::1/udp/8081";
+    let tx = handle.with(|node| {
+        TestTransactionBuilder::new(address, gas, rgp)
+            .move_call(
+                SUI_SYSTEM_PACKAGE_ID,
+                "sui_system",
+                "update_validator_next_epoch_primary_address",
+                vec![
+                    CallArg::SUI_SYSTEM_MUT,
+                    CallArg::Pure(bcs::to_bytes(ipv6_address.as_bytes()).unwrap()),
+                ],
+            )
+            .build_and_sign(node.get_config().account_key_pair.keypair())
+    });
+    test_cluster.execute_transaction(tx).await;
+
+    // The simulator does not support IPv6 sockets, so the validator that set the IPv6 address
+    // cannot bind its own consensus server. Stop it, and close each epoch on the remaining
+    // validators, which hold a quorum of the stake.
+    let name = handle.with(|node| node.state().name);
+    test_cluster.stop_node(&name);
+
+    let running: Vec<_> = test_cluster
+        .swarm
+        .validator_nodes()
+        .filter(|node| node.name() != name)
+        .map(|node| node.get_node_handle().unwrap())
+        .collect();
+
+    for epoch in 1..=2 {
+        for handle in &running {
+            handle
+                .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
+                .await;
+        }
+        // Wait until every running validator has swapped in the new epoch store, so that the
+        // next close_epoch_for_testing call closes this epoch and not the previous one. The
+        // epoch change broadcast is sent before the swap, so poll the store instead.
+        for handle in &running {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while handle.with(|node| node.state().epoch_store_for_testing().epoch()) < epoch {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if epoch == 1 {
+            let validator = running[0]
+                .with(|node| node.state().get_sui_system_state_object_for_testing())
+                .unwrap()
+                .into_sui_system_state_summary()
+                .active_validators
+                .into_iter()
+                .find(|v| v.sui_address == address)
+                .unwrap();
+            assert_eq!(validator.primary_address, ipv6_address);
+        }
+    }
+}
+
 #[sim_test]
 async fn basic_reconfig_end_to_end_test() {
     // TODO remove this sleep when this test passes consistently
