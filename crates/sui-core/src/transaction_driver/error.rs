@@ -10,6 +10,7 @@ use sui_types::{
     committee::{EpochId, StakeUnit},
     digests::TransactionEffectsDigest,
     error::{ErrorCategory, SuiError, SuiErrorKind},
+    transaction_driver_types::TransactionSubmissionError,
 };
 use thiserror::Error;
 
@@ -276,6 +277,29 @@ impl std::fmt::Debug for TransactionDriverError {
 
 impl std::error::Error for TransactionDriverError {}
 
+/// The client-facing error for a failed `TransactionDriver::drive_transaction`. A timeout keeps
+/// its last retriable error and its attempt count. Every other error becomes `TransactionFailed`
+/// with the error's category, which decides the status code and whether the client may retry.
+impl From<TransactionDriverError> for TransactionSubmissionError {
+    fn from(error: TransactionDriverError) -> Self {
+        match error {
+            TransactionDriverError::TimeoutWithLastRetriableError {
+                last_error,
+                attempts,
+                timeout,
+            } => TransactionSubmissionError::TimeoutBeforeFinalityWithErrors {
+                last_error: last_error.map(|e| e.to_string()).unwrap_or_default(),
+                attempts,
+                timeout,
+            },
+            other => TransactionSubmissionError::TransactionFailed {
+                category: other.categorize(),
+                details: other.to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Eq, PartialEq, Clone, Debug, Default)]
 pub struct AggregatedRequestErrors {
     pub errors: Vec<(String, Vec<AuthorityName>, StakeUnit, ErrorCategory)>,
@@ -371,5 +395,66 @@ impl AggregatedEffectsDigests {
     #[cfg(test)]
     pub fn total_stake(&self) -> StakeUnit {
         self.digests.iter().map(|(_, _, stake)| stake).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_keeps_its_last_error_and_attempts() {
+        let last_error = TransactionDriverError::ValidationFailed {
+            error: "bad input".to_string(),
+        };
+        let timeout = Duration::from_secs(60);
+
+        for (last_error, expected_last_error) in [
+            (Some(Box::new(last_error.clone())), last_error.to_string()),
+            (None, String::new()),
+        ] {
+            let error = TransactionSubmissionError::from(
+                TransactionDriverError::TimeoutWithLastRetriableError {
+                    last_error,
+                    attempts: 3,
+                    timeout,
+                },
+            );
+            assert_eq!(
+                error,
+                TransactionSubmissionError::TimeoutBeforeFinalityWithErrors {
+                    last_error: expected_last_error,
+                    attempts: 3,
+                    timeout,
+                }
+            );
+            assert!(error.is_retriable());
+        }
+    }
+
+    #[test]
+    fn other_errors_fail_with_their_category_and_message() {
+        for (error, category) in [
+            (
+                TransactionDriverError::ValidationFailed {
+                    error: "bad input".to_string(),
+                },
+                ErrorCategory::InvalidTransaction,
+            ),
+            (
+                TransactionDriverError::ClientInternal {
+                    error: "no validators".to_string(),
+                },
+                ErrorCategory::Internal,
+            ),
+        ] {
+            let details = error.to_string();
+            let error = TransactionSubmissionError::from(error);
+            assert_eq!(
+                error,
+                TransactionSubmissionError::TransactionFailed { category, details }
+            );
+            assert!(!error.is_retriable());
+        }
     }
 }
