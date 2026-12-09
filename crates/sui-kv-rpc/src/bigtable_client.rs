@@ -64,6 +64,7 @@ use sui_kvstore::TransactionData;
 use sui_kvstore::TxCheckpointPosition;
 use sui_kvstore::TxSeqDigestData;
 use sui_kvstore::tables::objects::ObjectVersionRow;
+use sui_kvstore::tables::objects_v2::ObjectsV2Row;
 use sui_rpc_api::RpcError;
 use sui_rpc_api::ledger_history::cursor::LedgerPoint;
 use sui_rpc_api::ledger_history::query_options::IntraTxCoordinate;
@@ -88,6 +89,7 @@ use crate::pipeline::drain_in_task_until;
 pub(crate) mod stage {
     pub const TRANSACTIONS: &str = "transactions";
     pub const OBJECTS: &str = "objects";
+    pub const OBJECTS_V2: &str = "objects_v2";
     pub const OBJECT_VERSIONS_BY_CHECKPOINT: &str = "object_versions_by_checkpoint";
     pub const TX_SEQ_DIGEST: &str = "tx_seq_digest";
     pub const TX_CP_RESOLVE: &str = "tx_cp_resolve";
@@ -98,8 +100,8 @@ pub(crate) mod stage {
 }
 
 /// Metrics for the request-scoped `BigTableClient` limiter and the reads it
-/// gates. Cardinality is bounded: per method, 9 stages for `permit_wait_ms`,
-/// `permit_hold_ms`, and `reads_started`, 9 stages × 3 outcomes for
+/// gates. Cardinality is bounded: per method, 10 stages for `permit_wait_ms`,
+/// `permit_hold_ms`, and `reads_started`, 10 stages × 3 outcomes for
 /// `reads_finished`, and one series each for the request-end `permits_peak`
 /// and `ops_total` histograms.
 #[derive(Clone)]
@@ -327,6 +329,31 @@ impl BigTableClient {
         .await
     }
 
+    /// Stream up to `limit` versions of `object_id` in `versions` from the `objects_v2` table,
+    /// live or removed, in ascending version order or descending if `descending`, each with its
+    /// row, read without live objects' contents unless `with_contents`. One range scan, holding
+    /// its permit until the stream is dropped. BigTable sends at most `limit` rows, so the read is
+    /// complete once the `limit`th arrives.
+    pub(crate) async fn object_versions_v2_stream(
+        &self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+    ) -> Result<
+        BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow), anyhow::Error>>,
+        RpcError,
+    > {
+        let mut inner = self.inner.clone();
+        self.open_gated_stream_with_rows_limit(
+            stage::OBJECTS_V2,
+            inner.object_versions_v2_stream(object_id, versions, limit, descending, with_contents),
+            Some(limit),
+        )
+        .await
+    }
+
     pub(crate) async fn resolve_tx_digests_stream(
         &self,
         tx_sequence_numbers: Vec<u64>,
@@ -525,6 +552,48 @@ impl BigTableClient {
         let mut inner = self.inner.clone();
         self.call_gated(stage::OBJECTS, inner.get_latest_object(&object_id))
             .await
+    }
+
+    /// Multi-get `object_keys` from the `objects_v2` table, live or removed, each with its row and
+    /// the checkpoint that wrote it, read without live objects' contents unless `with_contents`.
+    /// With `written_by`, BigTable leaves out every row written above that checkpoint, so a key
+    /// yields its row only if that version was written at or below it. One multi-get, holding
+    /// its permit until the stream is dropped.
+    pub(crate) async fn get_objects_v2_rows_stream(
+        &self,
+        object_keys: Vec<ObjectKey>,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<BoxStream<'static, Result<(ObjectKey, ObjectsV2Row), anyhow::Error>>, RpcError>
+    {
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(
+            stage::OBJECTS_V2,
+            inner.get_objects_v2_rows_stream(object_keys, written_by, with_contents),
+        )
+        .await
+    }
+
+    /// The newest row of `object_id` at or below `max_version` in the `objects_v2` table, live or
+    /// removed, with its version and the checkpoint that wrote it, read without live objects'
+    /// contents unless `with_contents`. With `written_by`, only rows written at or below that
+    /// checkpoint count, so the row is the object's state as of `max_version` at the end of that
+    /// checkpoint. One single-row scan, under one permit; it reads and skips the object's versions
+    /// at or below `max_version` written above `written_by`, so `written_by` should be near the
+    /// served height (see [`sui_kvstore::BigTableClient::get_newest_object_v2`]).
+    pub(crate) async fn get_newest_object_v2(
+        &self,
+        object_id: ObjectID,
+        max_version: SequenceNumber,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::OBJECTS_V2,
+            inner.get_newest_object_v2(object_id, max_version, written_by, with_contents),
+        )
+        .await
     }
 
     /// The objects at `object_keys` that exist, in one multi-get of the `objects` table, under

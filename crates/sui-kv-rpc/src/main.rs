@@ -64,9 +64,9 @@ struct App {
     app_profile_id: Option<String>,
     /// (deprecated, ignored) Pipeline watermark to include in GetServiceInfo
     /// checkpoint height. The set always includes the List API pipelines, plus
-    /// the object versions index and object tombstones when
-    /// `enable-object-at-checkpoint` is on, and the protocol configs v2 pipeline
-    /// when `enable-protocol-configs-v2` is on.
+    /// the protocol configs v2 pipeline when `enable-protocol-configs-v2` is
+    /// on, and the objects v2 pipeline and the object versions index when
+    /// `enable-objects-v2` is on.
     #[clap(
         long = "watermark-pipeline",
         value_name = "PIPELINE",
@@ -159,9 +159,10 @@ fn apply_deprecated_overrides(app: App, config: &mut KvRpcConfig) {
         tracing::warn!(
             pipelines = ?ignored_pipelines,
             "`watermark-pipeline` is deprecated and ignored; the GetServiceInfo \
-             watermark set always includes the List API pipelines, plus the object \
-             versions index and object tombstones when `enable-object-at-checkpoint` is on, \
-             and the protocol configs v2 pipeline when `enable-protocol-configs-v2` is on"
+             watermark set always includes the List API pipelines, plus the protocol \
+             configs v2 pipeline when `enable-protocol-configs-v2` is on, and the \
+             objects v2 pipeline and the object versions index when `enable-objects-v2` \
+             is on"
         );
     }
 }

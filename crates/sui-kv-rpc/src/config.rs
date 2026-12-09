@@ -13,8 +13,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use sui_inverted_index::SkipPolicy;
 use sui_kvstore::BitmapSchema;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
 use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
+use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
@@ -577,22 +577,23 @@ const DEFAULT_METRICS_PORT: u16 = 9184;
 /// checkpoint (see [`AlphaFeatures::watermark_pipelines`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AlphaFeatures {
-    /// Serve `at_checkpoint` and `max_version` object reads, every `ListObjectVersions` request,
-    /// and the running epoch's `GetEpoch.system_state` from the
-    /// [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] and [`OBJECT_TOMBSTONES_PIPELINE`] tables (see
-    /// [`KvRpcConfig::enable_object_at_checkpoint`]).
-    pub object_at_checkpoint: bool,
     /// Serve `GetProtocolConfig`, and `GetEpoch`'s `protocol_config`, from the
     /// [`PROTOCOL_CONFIGS_V2_PIPELINE`] table (see [`KvRpcConfig::enable_protocol_configs_v2`]).
     pub protocol_configs_v2: bool,
+    /// Serve object reads bounded by a checkpoint or a version, every `ListObjectVersions`
+    /// request and the running epoch's `GetEpoch.system_state` from the
+    /// [`sui_kvstore::OBJECTS_V2_PIPELINE`] and
+    /// [`sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] tables, and every `GetObject` and
+    /// `BatchGetObjects` row from `objects_v2` (see [`KvRpcConfig::enable_objects_v2`]).
+    pub objects_v2: bool,
 }
 
 impl AlphaFeatures {
     /// Every feature enabled.
     pub fn all() -> Self {
         Self {
-            object_at_checkpoint: true,
             protocol_configs_v2: true,
+            objects_v2: true,
         }
     }
 
@@ -601,13 +602,13 @@ impl AlphaFeatures {
     /// reached it yet.
     pub fn watermark_pipelines(&self) -> impl Iterator<Item = &'static str> {
         let Self {
-            object_at_checkpoint,
             protocol_configs_v2,
+            objects_v2,
         } = *self;
         [
-            (object_at_checkpoint, OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
-            (object_at_checkpoint, OBJECT_TOMBSTONES_PIPELINE),
             (protocol_configs_v2, PROTOCOL_CONFIGS_V2_PIPELINE),
+            (objects_v2, OBJECTS_V2_PIPELINE),
+            (objects_v2, OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
         ]
         .into_iter()
         .filter_map(|(enabled, pipeline)| enabled.then_some(pipeline))
@@ -737,43 +738,17 @@ pub struct KvRpcConfig {
     pub bigtable_http2_max_local_error_reset_streams: Option<usize>,
 
     /// Deprecated and ignored: the `GetServiceInfo` watermark set always
-    /// includes the List API pipelines, adds the object versions index and the
-    /// object tombstones when `enable-object-at-checkpoint` is on and the
-    /// protocol configs v2 pipeline when `enable-protocol-configs-v2` is on, and
-    /// cannot be chosen per pipeline.
+    /// includes the List API pipelines, adds the protocol configs v2 pipeline
+    /// when `enable-protocol-configs-v2` is on and the objects v2 pipeline and
+    /// the object versions index when `enable-objects-v2` is on, and cannot be
+    /// chosen per pipeline.
     /// Still parsed so existing config files keep loading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark_pipeline: Option<Vec<String>>,
 
-    /// Serve `GetObject` and `BatchGetObjects` requests that set `at_checkpoint` or
-    /// `max_version`, every `ListObjectVersions` request (bounded by `end_checkpoint - 1`, or by
-    /// the served height when it is unset), and the running epoch's `GetEpoch.system_state`, and
-    /// fold the alpha `kvstore_object_versions_by_checkpoint` and `kvstore_object_tombstones`
-    /// pipelines into the `GetServiceInfo` checkpoint height. Defaults to `false`, which rejects
-    /// those requests with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
-    ///
-    /// Enable this only after both pipelines have been backfilled from genesis. The versions
-    /// index has no restore floor, so an object unchanged since before the pipeline's first
-    /// checkpoint would wrongly read as `NotFound`. The tombstones must also come from a build
-    /// that records each removal's transaction (column `t`), since `ListObjectVersions` fails
-    /// with `Internal` on a tombstone without one when the request asks for it. `GetObject` and
-    /// `BatchGetObjects` describe removals with `OBJECT_REMOVED` only
-    /// while this is on. A read that resolves to the object's version at its checkpoint (for
-    /// `max_version` alone, the served height) reads it from the versions index, so when that
-    /// version is a removal its tombstone is required: the read answers `Internal` when the
-    /// tombstone is missing or records another removal than the index.
-    /// Other reads find tombstones by reading `objects` alone and cannot tell a missing one:
-    /// latest and `max_version` reads resolve to the version before it, and exact-version reads
-    /// answer `NotFound` without the detail. While this is off, reads answer `NotFound` without
-    /// the detail. The server cannot check this: a backfill run as a separate task writes its own
-    /// watermark row, so a main pipeline's `reader_lo` does not say whether history is complete.
-    /// Setting this flag is the operator's statement that it is.
-    ///
-    /// If this is on but either pipeline is not running, that pipeline has no watermark and the
-    /// `GetServiceInfo` height cannot be computed: `/health` reports this replica not ready, and
-    /// every request bounded by the served height fails with `Unavailable`. Requests that do not
-    /// use the served height, such as latest and exact-version `GetObject` reads, are still
-    /// served.
+    /// Deprecated: `enable-objects-v2` serves the reads this setting once enabled. Still parsed
+    /// so existing config files keep loading. Setting it to `true` without `enable-objects-v2`
+    /// fails validation, because those reads take their rows from `objects_v2`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_object_at_checkpoint: Option<bool>,
 
@@ -801,6 +776,40 @@ pub struct KvRpcConfig {
     /// every request, stops at the checkpoint before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_protocol_configs_v2: Option<bool>,
+
+    /// Serve object reads from the alpha `kvstore_objects_v2` pipeline's table, whose cells are
+    /// timestamped with the checkpoint that wrote them, and the reads by checkpoint from the alpha
+    /// `kvstore_object_versions_by_checkpoint` index. Folds both pipelines into the
+    /// `GetServiceInfo` checkpoint height, which bounds every request. Defaults to
+    /// `false`, which serves only latest and exact-version `GetObject` and `BatchGetObjects`
+    /// reads, from the `objects` table, and rejects the rest of the requests listed here with
+    /// `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
+    ///
+    /// With this on, every object row `GetObject`, `BatchGetObjects` and `ListObjectVersions` read
+    /// comes from `objects_v2`, and every read that resolves to a deletion or wrap describes it
+    /// with `OBJECT_REMOVED`. A `max_version` read, with or without `at_checkpoint`, is one scan
+    /// whose timestamp-range filter hides rows written above the served height, followed by a
+    /// check that the selected row was written by `at_checkpoint`. A `version` read with
+    /// `at_checkpoint` is one multi-get, followed by a check of the checkpoint that wrote the
+    /// row. A read with `at_checkpoint` alone finds its version in the versions index, then reads
+    /// that row: a scan of `objects_v2` would read every version written after the checkpoint.
+    /// `ListObjectVersions` (bounded by `end_checkpoint - 1`, or by the served height when it is
+    /// unset) finds its window's edges in the versions index and lists the rows between them.
+    /// The running epoch's `GetEpoch.system_state` is read from `objects_v2`, one read per object.
+    ///
+    /// Enable this only after both pipelines have been backfilled from genesis. A version missing
+    /// from `objects_v2` reads as one that does not exist (`NotFound`), and a missing tombstone
+    /// makes a read resolve to the version before the removal. The versions index has no restore
+    /// floor, so an object unchanged since before its first checkpoint would wrongly read as
+    /// `NotFound` at a checkpoint. The server cannot check this: a backfill run as a separate
+    /// task writes its own watermark row, so a main pipeline's `reader_lo` does not say whether
+    /// history is complete. Setting this flag is the operator's statement that it is.
+    ///
+    /// If this is on but either pipeline is not running, that pipeline has no watermark and the
+    /// `GetServiceInfo` height cannot be computed: `/health` reports this replica not ready, and
+    /// every request bounded by the served height fails with `Unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_objects_v2: Option<bool>,
 
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -911,8 +920,8 @@ impl KvRpcConfig {
     /// The alpha-pipeline features the `enable-*` settings turn on.
     pub fn alpha_features(&self) -> AlphaFeatures {
         AlphaFeatures {
-            object_at_checkpoint: self.enable_object_at_checkpoint.unwrap_or(false),
             protocol_configs_v2: self.enable_protocol_configs_v2.unwrap_or(false),
+            objects_v2: self.enable_objects_v2.unwrap_or(false),
         }
     }
 
@@ -1062,6 +1071,12 @@ impl KvRpcConfig {
                  buckets (TxSeqDigest, TxCpResolve)",
             );
         }
+        anyhow::ensure!(
+            self.enable_object_at_checkpoint != Some(true) || self.alpha_features().objects_v2,
+            "enable-object-at-checkpoint is deprecated: set enable-objects-v2, which serves reads \
+             by checkpoint from the objects_v2 table, once kvstore_objects_v2 and \
+             kvstore_object_versions_by_checkpoint are backfilled",
+        );
         self.ledger_history().validate()
     }
 }
@@ -1465,40 +1480,22 @@ render-ahead = 3
     }
 
     #[test]
-    fn object_at_checkpoint_off_by_default_and_bounds_the_watermark_set() {
-        let object_pipelines = [
-            sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
-            sui_kvstore::OBJECT_TOMBSTONES_PIPELINE,
-        ];
-        let cfg = KvRpcConfig::default();
-        assert!(!cfg.alpha_features().object_at_checkpoint);
-        let pipelines = service_info_watermark_pipelines(
-            cfg.ledger_history().bitmap_schema(),
-            cfg.alpha_features(),
-        );
-        for pipeline in object_pipelines {
-            assert!(!pipelines.contains(&pipeline), "{pipeline}");
-        }
+    fn object_at_checkpoint_needs_objects_v2() {
+        let cfg: KvRpcConfig = serde_yaml::from_str("enable-object-at-checkpoint: true\n").unwrap();
+        assert_eq!(cfg.alpha_features(), AlphaFeatures::default());
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("enable-objects-v2"), "{error}");
 
-        let yaml = "enable-object-at-checkpoint: true\n";
+        let yaml = "enable-object-at-checkpoint: true\nenable-objects-v2: true\n";
         let cfg: KvRpcConfig = serde_yaml::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
         assert_eq!(
             cfg.alpha_features(),
             AlphaFeatures {
-                object_at_checkpoint: true,
+                objects_v2: true,
                 ..Default::default()
             }
         );
-        let pipelines = service_info_watermark_pipelines(
-            cfg.ledger_history().bitmap_schema(),
-            cfg.alpha_features(),
-        );
-        for pipeline in object_pipelines {
-            assert!(
-                pipelines.contains(&pipeline),
-                "{pipeline} must bound the height"
-            );
-        }
     }
 
     #[test]
@@ -1529,6 +1526,42 @@ render-ahead = 3
             .contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
             "the protocol configs v2 pipeline must bound the height",
         );
+    }
+
+    #[test]
+    fn objects_v2_off_by_default_and_bounds_the_watermark_set() {
+        let served_names = |cfg: &KvRpcConfig| {
+            service_info_watermark_pipelines(
+                cfg.ledger_history().bitmap_schema(),
+                cfg.alpha_features(),
+            )
+        };
+        let object_pipelines = [
+            sui_kvstore::OBJECTS_V2_PIPELINE,
+            sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
+        ];
+        let cfg = KvRpcConfig::default();
+        assert!(!cfg.alpha_features().objects_v2);
+        let pipelines = served_names(&cfg);
+        for pipeline in object_pipelines {
+            assert!(!pipelines.contains(&pipeline), "{pipeline}");
+        }
+
+        let cfg: KvRpcConfig = toml::from_str("enable-objects-v2 = true\n").unwrap();
+        assert_eq!(
+            cfg.alpha_features(),
+            AlphaFeatures {
+                objects_v2: true,
+                ..Default::default()
+            }
+        );
+        let pipelines = served_names(&cfg);
+        for pipeline in object_pipelines {
+            assert!(
+                pipelines.contains(&pipeline),
+                "{pipeline} must bound the height"
+            );
+        }
     }
 
     #[test]

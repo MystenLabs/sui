@@ -1231,8 +1231,9 @@ impl BigTableClient {
     /// Stream up to `limit` versions of `object_id` whose version is in `versions`, live or
     /// removed, in ascending version order or descending if `descending`, each with its row: the
     /// object, or how it was removed. Without `with_contents`, live rows are read as keys alone
-    /// and list no object. Deletions and wraps are only recorded where the alpha
-    /// [`crate::OBJECT_TOMBSTONES_PIPELINE`] has run.
+    /// and list no object. The `objects` table holds deletions and wraps only where an earlier
+    /// indexer wrote them; [`Self::object_versions_v2_stream`] reads the `objects_v2` table, which
+    /// records every deletion and wrap.
     pub async fn object_versions_stream(
         &mut self,
         object_id: ObjectID,
@@ -1266,6 +1267,57 @@ impl BigTableClient {
             .map(move |row| {
                 let (row_key, row) = row?;
                 let version = tables::objects::decode_key(&row_key)?.1;
+                Ok((
+                    version,
+                    tables::objects::decode_version_row(&row, with_contents)?,
+                ))
+            })
+            .boxed())
+    }
+
+    /// Stream up to `limit` versions of `object_id` from the `objects_v2` table whose version is
+    /// in `versions`, live or removed, in ascending version order or descending if `descending`,
+    /// each with its row: the object, or how it was removed. Without `with_contents`, live rows
+    /// are read as keys alone and list no object.
+    ///
+    /// An object's rows sort newest version first, so a descending listing is one forward scan
+    /// from `(object_id, versions.end())` to `(object_id, versions.start())`, and an ascending
+    /// listing is one reversed scan over the same range.
+    pub async fn object_versions_v2_stream(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+    ) -> Result<BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow)>>> {
+        // A zero `rows_limit` means no limit to BigTable, so an empty scan is answered locally.
+        if versions.is_empty() || limit == 0 {
+            return Ok(futures::stream::empty().boxed());
+        }
+        let rows_limit = i64::try_from(limit).context("object versions limit exceeds i64")?;
+        let newest_key = Bytes::from(tables::objects_v2::encode_key(&ObjectKey(
+            object_id,
+            *versions.end(),
+        )));
+        let oldest_key = Bytes::from(tables::objects_v2::encode_key(&ObjectKey(
+            object_id,
+            *versions.start(),
+        )));
+        let rows = self
+            .range_scan_stream(
+                tables::objects_v2::NAME,
+                Bound::Included(newest_key),
+                Bound::Included(oldest_key),
+                rows_limit,
+                !descending,
+                Self::objects_v2_filter(None, with_contents),
+            )
+            .await?;
+        Ok(rows
+            .map(move |row| {
+                let (row_key, row) = row?;
+                let version = tables::objects_v2::decode_key(&row_key)?.1;
                 Ok((
                     version,
                     tables::objects::decode_version_row(&row, with_contents)?,
@@ -3932,6 +3984,165 @@ mod tests {
         assert_eq!(versions(page(0..=3, 10, true).await), [3, 2, 1]);
         assert!(page(6..=u64::MAX, 10, false).await.is_empty());
         assert_eq!(page(0..=u64::MAX, 10, false).await, history);
+    }
+
+    /// Listings of an object's `objects_v2` rows return its live versions and tombstones in the
+    /// range, up to the limit, in either direction, and never a neighbouring object's row. Each is
+    /// one scan of the range from its newest version to its oldest, forward for a descending
+    /// listing and reversed for an ascending one. Without contents, live rows come back without
+    /// their object and tombstones whole. An empty range or a zero limit sends no request.
+    #[tokio::test]
+    async fn object_versions_v2_listings_scan_newest_first_rows() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        // Live at 1, 2 and 4, wrapped at 3, and deleted at 5.
+        let id = ObjectID::from_single_byte(0x42);
+        let v = SequenceNumber::from_u64;
+        let tombstone = |status| ObjectTombstone {
+            status,
+            transaction: Some(TransactionDigest::random()),
+        };
+        let history: std::collections::BTreeMap<u64, Option<ObjectTombstone>> = [
+            (1, None),
+            (2, None),
+            (3, Some(tombstone(ObjectStatus::Wrapped))),
+            (4, None),
+            (5, Some(tombstone(ObjectStatus::Deleted))),
+        ]
+        .into_iter()
+        .collect();
+        let cells = |id, version, removed: Option<ObjectTombstone>| match removed {
+            None => tables::objects::encode(&Object::with_id_owner_version_for_testing(
+                id,
+                v(version),
+                sui_types::object::Owner::AddressOwner(Default::default()),
+            ))
+            .unwrap()
+            .to_vec(),
+            Some(ObjectTombstone {
+                status,
+                transaction,
+            }) => tables::objects::encode_tombstone(status, &transaction.unwrap())
+                .unwrap()
+                .to_vec(),
+        };
+        let key =
+            |id, version| Bytes::from(tables::objects_v2::encode_key(&ObjectKey(id, v(version))));
+        for (&version, &removed) in &history {
+            mock.insert_row(
+                tables::objects_v2::NAME,
+                key(id, version),
+                cells(id, version, removed),
+            )
+            .await;
+        }
+        // Rows at the first and last versions of the objects on both sides of `id`, so a scan
+        // that ran past `id`'s rows in either direction would find one.
+        for neighbour in [0x41, 0x43].map(ObjectID::from_single_byte) {
+            for version in [0, u64::MAX] {
+                let removed = Some(tombstone(ObjectStatus::Deleted));
+                mock.insert_row(
+                    tables::objects_v2::NAME,
+                    key(neighbour, version),
+                    cells(neighbour, version, removed),
+                )
+                .await;
+            }
+        }
+
+        let bounds = (0..=6).chain([u64::MAX]);
+        for start in bounds.clone() {
+            for end in bounds.clone().filter(|end| *end >= start) {
+                for limit in [1, 2, 10] {
+                    for descending in [false, true] {
+                        let mut expected: Vec<_> = history
+                            .range(start..=end)
+                            .map(|(version, removed)| (*version, *removed))
+                            .collect();
+                        if descending {
+                            expected.reverse();
+                        }
+                        expected.truncate(limit);
+                        for with_contents in [true, false] {
+                            let context = format!(
+                                "{start}..={end}, limit {limit}, descending {descending}, \
+                                 with contents {with_contents}"
+                            );
+                            mock.clear_read_rows_calls().await;
+                            let listed: Vec<(u64, Option<ObjectTombstone>)> = client
+                                .object_versions_v2_stream(
+                                    id,
+                                    v(start)..=v(end),
+                                    limit,
+                                    descending,
+                                    with_contents,
+                                )
+                                .await
+                                .unwrap()
+                                .map_ok(|(version, row)| {
+                                    let removed = match row {
+                                        ObjectVersionRow::Live(object) => {
+                                            assert_eq!(
+                                                object
+                                                    .map(|object| (object.id(), object.version())),
+                                                with_contents.then_some((id, version)),
+                                            );
+                                            None
+                                        }
+                                        ObjectVersionRow::Tombstone(tombstone) => Some(tombstone),
+                                    };
+                                    (version.value(), removed)
+                                })
+                                .try_collect()
+                                .await
+                                .unwrap();
+                            assert_eq!(listed, expected, "{context}");
+
+                            let calls = mock.read_rows_calls().await;
+                            assert_eq!(calls.len(), 1, "{context}: {calls:?}");
+                            let call = &calls[0];
+                            assert_eq!(call.table, tables::objects_v2::NAME);
+                            assert_eq!(call.reversed, !descending, "{context}");
+                            assert_eq!(call.rows_limit, limit as i64);
+                            assert_eq!(
+                                call.row_ranges,
+                                vec![RowRange {
+                                    start_key: Some(StartKey::StartKeyClosed(key(id, end))),
+                                    end_key: Some(EndKey::EndKeyClosed(key(id, start))),
+                                }],
+                                "{context}",
+                            );
+                            assert_eq!(call.timestamp_range_micros, None);
+                            assert!(!call.values_stripped);
+                            let stripped: &[Bytes] = if with_contents {
+                                &[]
+                            } else {
+                                &[Bytes::from_static(tables::objects::col::OBJECT.as_bytes())]
+                            };
+                            assert_eq!(call.values_stripped_in, stripped, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+
+        mock.clear_read_rows_calls().await;
+        for (versions, limit) in [(v(5)..=v(4), 10), (v(0)..=v(u64::MAX), 0)] {
+            let rows: Vec<_> = client
+                .object_versions_v2_stream(id, versions, limit, false, true)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(rows.is_empty());
+        }
+        assert!(mock.read_rows_calls().await.is_empty());
     }
 
     /// The state at checkpoint `C` is the first index row from `(id, C)` to `(id, 0)`, read in one
