@@ -20,7 +20,6 @@ use test_cluster::TestClusterBuilder;
 use tokio::time::Instant;
 use tonic::transport::Channel;
 
-use crate::rpc::transfer_coin;
 use crate::rpc::v2::RpcStatusExt;
 use crate::rpc::v2::error_info;
 use crate::rpc::v2::halt_chain;
@@ -75,8 +74,54 @@ fn assert_floor_not_reached(status: &tonic::Status, floor: u64) -> u64 {
     first_unavailable
 }
 
+/// How many opted-in Tip requests the fullnode has served after holding them for their floor.
+fn tip_requests_served_after_wait(cluster: &TestCluster) -> u64 {
+    let families = cluster
+        .fullnode_handle
+        .sui_node
+        .with(|node| node.prometheus_metrics_for_testing());
+    families
+        .iter()
+        .filter(|family| family.name() == "rpc_monotonic_read_outcomes")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == name)
+                    .map(|label| label.value())
+            };
+            label("group") == Some("tip") && label("outcome") == Some("served_after_wait")
+        })
+        .map(|metric| metric.get_counter().value() as u64)
+        .sum()
+}
+
+/// Asserts that a `GetCheckpoint` whose floor is a few checkpoints above `latest` is held, woken
+/// when the node reaches the floor, and served at or above it well before `wait` runs out. A
+/// waiter that is never woken would sit out the whole wait before its final check admits it.
+async fn assert_woken_at_floor(
+    cluster: &TestCluster,
+    client: &mut LedgerServiceClient<Channel>,
+    latest: u64,
+    wait: Duration,
+) {
+    // A few checkpoints ahead, so the node cannot reach the floor before the request arrives.
+    let floor = latest + 3;
+    let held_before = tip_requests_served_after_wait(cluster);
+    let start = Instant::now();
+    let served = client
+        .get_checkpoint(at_floor(latest_checkpoint(), &floor.to_string()))
+        .await
+        .unwrap();
+    assert!(sequence_number(served.into_inner()) >= floor);
+    assert!(start.elapsed() < wait / 2, "{:?}", start.elapsed());
+    assert_eq!(tip_requests_served_after_wait(cluster), held_before + 1);
+}
+
 /// The contract on an indexed fullnode, with the default maximum lag of three checkpoints and a
-/// wait long enough that a busy test host cannot time it out.
+/// wait long enough that a request refused at once is told apart from one that waited.
 #[sim_test]
 async fn indexed_fullnode_honors_the_floor() {
     const WAIT: Duration = Duration::from_secs(30);
@@ -135,8 +180,8 @@ async fn indexed_fullnode_honors_the_floor() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
-/// A request whose floor is just above the node waits for it, is woken when the node gets there,
-/// and is served at that height rather than at the one it had when the request arrived.
+/// A request whose floor is a few checkpoints above the node waits for it, is woken when the node
+/// gets there, and is served at that height rather than at the one it had when it arrived.
 #[sim_test]
 async fn request_waits_for_its_floor() {
     const WAIT: Duration = Duration::from_secs(30);
@@ -155,21 +200,7 @@ async fn request_waits_for_its_floor() {
             .unwrap()
             .into_inner(),
     );
-    let next = latest + 1;
-
-    // The transfer makes sure the next checkpoint comes. A waiter that is never woken would sit
-    // out the whole wait before its final check admits it, so the time it took tells the two
-    // apart.
-    let waiting = async {
-        let start = Instant::now();
-        let served = client
-            .get_checkpoint(at_floor(latest_checkpoint(), &next.to_string()))
-            .await;
-        (served, start.elapsed())
-    };
-    let ((served, waited), _) = tokio::join!(waiting, transfer_coin(&cluster.wallet));
-    assert!(sequence_number(served.unwrap().into_inner()) >= next);
-    assert!(waited < WAIT / 2, "{waited:?}");
+    assert_woken_at_floor(&cluster, &mut client, latest, WAIT).await;
 }
 
 /// On a halted node, a floor one above it waits out the configured wait and is refused, naming the
@@ -201,7 +232,7 @@ async fn floor_above_a_halted_node_is_refused_after_the_wait() {
 #[sim_test]
 async fn fullnode_without_indexes_honors_the_floor() {
     const WAIT: Duration = Duration::from_secs(30);
-    let (_cluster, mut client) = cluster(sui_config::RpcConfig {
+    let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(false),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
         // The checkpoint `GetCheckpoint` returns can be read a moment before the heights see it.
@@ -219,14 +250,7 @@ async fn fullnode_without_indexes_honors_the_floor() {
     );
 
     // The executed checkpoint is this node's only height, so its advance must wake the waiter.
-    let next = latest + 1;
-    let start = Instant::now();
-    let served = client
-        .get_checkpoint(at_floor(latest_checkpoint(), &next.to_string()))
-        .await
-        .unwrap();
-    assert!(sequence_number(served.into_inner()) >= next);
-    assert!(start.elapsed() < WAIT / 2, "{:?}", start.elapsed());
+    assert_woken_at_floor(&cluster, &mut client, latest, WAIT).await;
 
     let unreachable = latest + 1_000;
     let status = client
