@@ -37,7 +37,7 @@ use sui_types::transaction::{
 use sui_types::transaction_executor::TransactionChecks;
 use sui_types::utils::get_zklogin_user_address;
 use sui_types::utils::{
-    make_upgraded_multisig_tx, make_zklogin_tx, to_sender_signed_transaction,
+    keys, make_zklogin_tx, to_sender_signed_transaction,
     to_sender_signed_transaction_with_multi_signers,
 };
 
@@ -263,10 +263,30 @@ async fn test_signature_scheme_denied() {
     let (_, zklogin_tx, _) = make_zklogin_tx(get_zklogin_user_address(), false);
     assert_denied(&process_zklogin_tx(zklogin_tx.clone(), &state));
 
-    // The multisig is signed by its ed25519 and secp256k1 members. It is denied only if both
-    // members use denied schemes. The multisig has no coins, so a transaction that is not
-    // denied fails a later check.
-    let multisig_tx = make_upgraded_multisig_tx();
+    // A 2-of-3 multisig of ed25519, secp256k1 and secp256r1 keys is signed by its ed25519 and
+    // secp256k1 members. It is denied only if both members use denied schemes.
+    let keys = keys();
+    let pk =
+        MultiSigPublicKey::new(keys.iter().map(|k| k.public()).collect(), vec![1; 3], 2).unwrap();
+    let sender = SuiAddress::from(&pk);
+    let gas = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+    state.insert_genesis_object(gas.clone());
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let data = TransactionData::new_transfer_sui(
+        sender,
+        sender,
+        None,
+        gas.compute_object_reference(),
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER * rgp,
+        rgp,
+    );
+    let msg = IntentMessage::new(Intent::sui_transaction(), data.clone());
+    let sigs = keys[..2]
+        .iter()
+        .map(|k| Signature::new_secure(&msg, k).into())
+        .collect();
+    let multisig_tx =
+        Transaction::from_generic_sig_data(data, vec![MultiSig::combine(sigs, pk).unwrap().into()]);
     for (schemes, denied) in [
         (vec![SignatureScheme::MultiSig], true),
         (
@@ -282,19 +302,24 @@ async fn test_signature_scheme_denied() {
             config = config.add_denied_signature_scheme(*scheme);
         }
         state = reload_state_with_new_deny_config(&network_config, state, config.build()).await;
-        let verified_tx = VerifiedTransaction::new_from_verified(multisig_tx.clone());
-        let err = state
-            .handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx)
-            .unwrap_err();
+        let epoch_store = state.epoch_store_for_testing();
+        let verified_tx = epoch_store
+            .verify_transaction_require_no_aliases(multisig_tx.clone())
+            .unwrap()
+            .into_tx();
+        let result = state.handle_vote_transaction(&epoch_store, verified_tx);
+        if !denied {
+            result.unwrap();
+            continue;
+        }
+        assert_denied(&result);
         assert_eq!(
-            err.to_string().contains("temporarily disabled"),
-            denied,
-            "{schemes:?}: {err}"
-        );
-        assert_eq!(
-            err.to_string().contains("Every multisig member signature"),
-            denied && schemes != [SignatureScheme::MultiSig],
-            "{schemes:?}: {err}"
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Every multisig member signature"),
+            schemes != [SignatureScheme::MultiSig],
+            "{schemes:?}"
         );
     }
     state =
