@@ -311,8 +311,8 @@ pub struct KvRpcServer {
     /// running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
     /// `GetProtocolConfig` and computes `GetEpoch`'s `protocol_config` from the configs compiled
     /// into this binary. Each refusal is `Unimplemented` (`NOT_SERVED_HERE`, cause
-    /// `disabled_by_config`). With `objects_v2`, every object row comes from the `objects_v2`
-    /// table.
+    /// `disabled_by_config`). With `objects_v2`, every row `GetObject`, `BatchGetObjects` and
+    /// `ListObjectVersions` read comes from the `objects_v2` table.
     alpha_features: AlphaFeatures,
 }
 

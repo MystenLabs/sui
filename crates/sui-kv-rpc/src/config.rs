@@ -294,17 +294,20 @@ pub struct StagesConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transactions: Option<StageConfig>,
 
-    /// Multi-get reads of the `objects` table. A key the request has already
-    /// read, or is reading, is not read again, so reads are sized on the object
-    /// keys still to read. Defaults: `max-seeks-per-read` 100, `concurrency` 50.
+    /// Multi-get reads of the object rows table, `objects`, or `objects_v2` with
+    /// `enable-objects-v2`. A key the request has already read, or is reading,
+    /// is not read again, so reads are sized on the object keys still to read.
+    /// Defaults: `max-seeks-per-read` 100, `concurrency` 50.
     ///
-    /// Before those multi-gets, `BatchGetObjects` scans: one reverse scan of
-    /// `objects` per latest lookup, which shares this stage's `objects` metric
-    /// label, and one `object_versions_by_checkpoint` read per `at_checkpoint`
-    /// lookup. The scans run in groups of at most `max-seeks-per-read` lookups,
-    /// at most `concurrency` groups at a time. Groups are taken in order, and
-    /// within the group being taken each lookup's answer moves on as its scan
-    /// ends. `GetObject`'s reads use only `request-bigtable-concurrency`.
+    /// Before those multi-gets, `BatchGetObjects` scans: one scan of the rows
+    /// table per latest or `max_version` lookup, and one
+    /// `object_versions_by_checkpoint` read per `at_checkpoint` lookup alone.
+    /// The scans run in groups of at most `max-seeks-per-read` lookups, at most
+    /// `concurrency` groups at a time. Groups are taken in order, and within
+    /// the group being taken each lookup's answer moves on as its scan ends.
+    /// `GetObject`'s reads use only `request-bigtable-concurrency`. Reads of
+    /// `objects` share this stage's `objects` metric label, and reads of
+    /// `objects_v2` have their own, `objects_v2`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objects: Option<StageConfig>,
 
@@ -794,7 +797,8 @@ pub struct KvRpcConfig {
     ///
     /// Enable this only after both pipelines have been backfilled from genesis. A version missing
     /// from `objects_v2` reads as one that does not exist (`NotFound`), and a missing tombstone
-    /// makes a read resolve to the version before the removal. The versions index has no restore
+    /// makes a read resolve to the version before the removal. An `at_checkpoint` read whose
+    /// version the index names but `objects_v2` lacks is `Internal`. The versions index has no restore
     /// floor, so an object unchanged since before its first checkpoint would wrongly read as
     /// `NotFound` at a checkpoint. The server cannot check this: a backfill run as a separate
     /// task writes its own watermark row, so a main pipeline's `reader_lo` does not say whether
