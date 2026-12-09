@@ -40,6 +40,7 @@ use tracing::debug_span;
 use tracing::info;
 
 use crate::bigtable_client::BigTableClient;
+use crate::clever_error::CleverErrorResolver;
 use crate::config::PipelineStage;
 use crate::object_cache::ObjectMap;
 use crate::operation::QueryContext;
@@ -87,6 +88,7 @@ pub(crate) async fn list_transactions(
     let filtered = request.filter.is_some();
     let client: BigTableClient = ctx.client().clone();
     let resolver: crate::PackageResolver = ctx.package_resolver().clone();
+    let clever_errors = Arc::new(CleverErrorResolver::new(client.clone(), resolver.clone()));
     let checkpoint_hi_exclusive = ctx.checkpoint_hi_exclusive();
     let lh = ctx.ledger_history();
     let endpoint = lh.list_transactions();
@@ -260,15 +262,21 @@ pub(crate) async fn list_transactions(
         move |item| {
             let read_mask = read_mask.clone();
             let resolver = resolver.clone();
+            let clever_errors = clever_errors.clone();
             async move {
                 Ok::<_, RpcError>(match item {
                     TransactionListItem::Digest(row) => RenderedTransactionItem::Digest(row),
                     TransactionListItem::Full((tx_seq, tx_offset, tx_data, objects)) => {
                         let checkpoint = tx_data.checkpoint_number;
                         let render_started = Instant::now();
-                        let executed =
-                            transaction_to_response(*tx_data, &read_mask, &objects, &resolver)
-                                .await?;
+                        let executed = transaction_to_response(
+                            *tx_data,
+                            &read_mask,
+                            &objects,
+                            &resolver,
+                            &clever_errors,
+                        )
+                        .await?;
                         RenderedTransactionItem::Full {
                             tx_seq,
                             checkpoint,

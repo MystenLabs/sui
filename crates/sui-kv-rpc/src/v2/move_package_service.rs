@@ -531,7 +531,7 @@ async fn load_package_at_served_height(
 
 /// Load the package object a `packages` row names. Callers pass a row at or below the served
 /// height, and the kvstore never prunes objects, so a missing object is `Internal`.
-async fn load_package_version(
+pub(crate) async fn load_package_version(
     client: LimitedBigTableClient,
     data: PackageData,
 ) -> Result<MovePackage, RpcError> {
