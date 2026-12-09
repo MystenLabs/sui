@@ -21,7 +21,8 @@ use sui_rpc::{
         unchanged_consensus_object::UnchangedConsensusObjectKind,
     },
 };
-use sui_types::base_types::{ObjectID, SequenceNumber};
+use sui_types::base_types::{EpochId, ObjectID, SequenceNumber};
+use sui_types::effects::TransactionEffectsAPI;
 use sui_types::full_checkpoint_content::ObjectSet;
 use sui_types::is_system_package;
 use sui_types::storage::BackingPackageStore;
@@ -489,23 +490,24 @@ impl RpcService {
     /// against, or `None` if this node cannot tell that version for certain or does not store it.
     ///
     /// The version at a package ID never changes, except for system packages, which an upgrade
-    /// replaces in place. Only a transaction already in a checkpoint can have run against a
-    /// system package version that is no longer the latest.
+    /// replaces in place. For a transaction in a checkpoint, a system package is resolved as of
+    /// that checkpoint; otherwise the latest version is used.
     fn aborting_package(
         &self,
         package_id: ObjectID,
         executed_at: ExecutedAt,
     ) -> Option<sui_types::object::Object> {
         match executed_at {
-            ExecutedAt::Checkpoint(checkpoint) if is_system_package(package_id) => {
-                self.system_package_for_checkpoint(package_id, checkpoint)
+            ExecutedAt::Checkpoint { checkpoint, epoch } if is_system_package(package_id) => {
+                self.system_package_for_checkpoint(package_id, checkpoint, epoch)
             }
             _ => self.reader.inner().get_object(&package_id),
         }
     }
 
-    /// System package `package_id` at the version the transactions in `checkpoint` ran against,
-    /// or `None` if this node cannot tell that version for certain or does not store it.
+    /// System package `package_id` at the version the transactions in `checkpoint`, of `epoch`,
+    /// ran against, or `None` if this node cannot tell that version for certain or does not
+    /// store it.
     ///
     /// Only the end-of-epoch transaction upgrades system packages, and it is the last
     /// transaction of its epoch's last checkpoint. The transactions in `checkpoint`, the
@@ -516,19 +518,27 @@ impl RpcService {
         &self,
         package_id: ObjectID,
         checkpoint: u64,
+        epoch: EpochId,
     ) -> Option<sui_types::object::Object> {
         // Only genesis, which cannot abort, is in checkpoint 0.
         let previous_checkpoint = checkpoint.checked_sub(1)?;
         let store = self.reader.inner();
 
-        // The latest version is the one in force when it was written before `checkpoint`. That
-        // checkpoint is unknown once pruned, and briefly while an upgrade's checkpoint is being
-        // executed, so an unknown one goes to the package-version index.
+        // The latest version is the one in force when it was written before `checkpoint`. It
+        // was if the checkpoint that wrote it is known and lower, or if `epoch` is the current
+        // epoch and the writer did not execute in it: then the writer ran in an earlier epoch,
+        // whose system package writes all precede `epoch`'s first checkpoint. The writer's
+        // checkpoint is unknown once pruned, briefly while an upgrade's checkpoint is being
+        // executed, and always on validators; the current epoch is unknown to stores outside a
+        // node. Otherwise the package-version index answers.
         let latest = store.get_object(&package_id)?;
-        if store
+        let written_before_checkpoint = store
             .get_transaction_checkpoint(&latest.previous_transaction)
             .is_some_and(|written| written < checkpoint)
-        {
+            || store
+                .executed_in_current_epoch(&latest.previous_transaction)
+                .is_some_and(|(current_epoch, executed)| current_epoch == epoch && !executed);
+        if written_before_checkpoint {
             return Some(latest);
         }
 
@@ -613,7 +623,10 @@ impl RpcService {
                 effects,
                 objects,
                 &effects_mask,
-                ExecutedAt::Checkpoint(checkpoint),
+                ExecutedAt::Checkpoint {
+                    checkpoint,
+                    epoch: transaction.effects.executed_epoch(),
+                },
             );
         }
 
@@ -639,8 +652,8 @@ pub(crate) enum ExecutedAt {
     /// Against this node's latest state, in the request being answered: execution and
     /// simulation.
     LatestState,
-    /// In this checkpoint.
-    Checkpoint(u64),
+    /// In `checkpoint`, of `epoch`.
+    Checkpoint { checkpoint: u64, epoch: EpochId },
 }
 
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
@@ -1034,7 +1047,10 @@ mod tests {
         fn stdlib_version_in(&self, checkpoint: u64) -> Option<u64> {
             self.version_for(
                 ObjectID::from(MOVE_STDLIB_ADDRESS),
-                ExecutedAt::Checkpoint(checkpoint),
+                ExecutedAt::Checkpoint {
+                    checkpoint,
+                    epoch: 0,
+                },
             )
         }
 
@@ -1085,6 +1101,52 @@ mod tests {
         commit_every_pipeline(&fixture.db, UPGRADE_CHECKPOINT);
         assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), Some(2));
         assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), Some(1));
+    }
+
+    /// A validator records neither the checkpoint of a transaction nor rpc indexes, only which
+    /// transactions executed in its current epoch. A transaction of the current epoch ran
+    /// against the latest version unless that version's writer executed in the current epoch.
+    /// A transaction of an earlier epoch cannot be resolved, nor can any transaction on a store
+    /// that does not report the current epoch.
+    #[test]
+    fn validator_resolves_current_epoch_transactions_by_epoch() {
+        let versions = [
+            (1, TransactionDigest::new([1; 32])),
+            (2, upgrade_transaction()),
+        ];
+        let objects = versions
+            .into_iter()
+            .map(|(version, writer)| {
+                StoredObject::new_system_package(
+                    &[module(MOVE_STDLIB_ADDRESS, "a")],
+                    SequenceNumber::from_u64(version),
+                    vec![],
+                    writer,
+                )
+            })
+            .collect::<Vec<_>>();
+        let version_in = |current_epoch: Option<(EpochId, Vec<TransactionDigest>)>,
+                          epoch: EpochId| {
+            crate::stub_store::StubStore {
+                objects: objects.clone(),
+                current_epoch,
+                ..crate::stub_store::StubStore::new()
+            }
+            .into_service()
+            .aborting_package(
+                ObjectID::from(MOVE_STDLIB_ADDRESS),
+                ExecutedAt::Checkpoint {
+                    checkpoint: 20,
+                    epoch,
+                },
+            )
+            .map(|package| package.version().value())
+        };
+
+        assert_eq!(version_in(Some((1, vec![])), 1), Some(2));
+        assert_eq!(version_in(Some((1, vec![])), 0), None);
+        assert_eq!(version_in(Some((1, vec![upgrade_transaction()])), 1), None);
+        assert_eq!(version_in(None, 1), None);
     }
 
     /// A transaction after the upgrade checkpoint ran against the latest version, which is
@@ -1184,7 +1246,13 @@ mod tests {
         batch.commit().unwrap();
 
         assert_eq!(
-            fixture.version_for(package.id(), ExecutedAt::Checkpoint(UPGRADE_CHECKPOINT)),
+            fixture.version_for(
+                package.id(),
+                ExecutedAt::Checkpoint {
+                    checkpoint: UPGRADE_CHECKPOINT,
+                    epoch: 0,
+                },
+            ),
             Some(package.version().value()),
         );
     }

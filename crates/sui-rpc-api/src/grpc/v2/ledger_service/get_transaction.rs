@@ -25,6 +25,7 @@ use sui_rpc::proto::sui::rpc::v2::UserSignature;
 use sui_rpc::proto::timestamp_ms_to_proto;
 use sui_sdk_types::Digest;
 use sui_types::balance_change::derive_balance_changes_2;
+use sui_types::effects::TransactionEffectsAPI;
 use sui_types::full_checkpoint_content::ObjectSet;
 
 pub const MAX_BATCH_REQUESTS: usize = 200;
@@ -275,7 +276,10 @@ pub(crate) fn render_executed_transaction(
             &unchanged_loaded_runtime_objects,
             objects,
             &submask,
-            ExecutedAt::Checkpoint(checkpoint),
+            ExecutedAt::Checkpoint {
+                checkpoint,
+                epoch: effects.executed_epoch(),
+            },
         );
 
         message.effects = Some(effects);
@@ -323,7 +327,6 @@ pub(crate) fn render_executed_transaction(
 #[cfg(test)]
 mod tests {
     use sui_rpc::proto::sui::rpc::v2::get_transaction_result;
-    use sui_types::effects::TransactionEffectsAPI;
     use sui_types::full_checkpoint_content::Checkpoint;
 
     use super::*;
