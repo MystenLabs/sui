@@ -453,12 +453,14 @@ impl RpcService {
             let package_id = location.package().parse::<sui_sdk_types::Address>().ok()?;
             let module = location.module();
 
-            let package = {
-                let object = service.aborting_package(package_id.into(), executed_at)?;
-                sui_package_resolver::Package::read_from_object(&object).ok()?
-            };
-
+            let object = service.aborting_package(package_id.into(), executed_at)?;
+            let package = sui_package_resolver::Package::read_from_object(&object).ok()?;
             let clever_error = package.resolve_clever_error(module, abort_code)?;
+            // Checked once the abort code is known to be a clever error, so other aborts cost
+            // nothing more.
+            if !service.abort_location_names_its_version(&object, executed_at)? {
+                return None;
+            }
 
             let mut clever_error_message = CleverError::default();
 
@@ -491,9 +493,7 @@ impl RpcService {
     ///
     /// The version at a package ID never changes, except for system packages, which an upgrade
     /// replaces in place. For a transaction in a checkpoint, a system package is resolved as of
-    /// that checkpoint; otherwise the latest version is used. An ordinary package is the one the
-    /// abort ran in only if the abort names packages by storage ID (see
-    /// [`abort_locations_name_storage_id`]).
+    /// that checkpoint; otherwise the latest version is used.
     fn aborting_package(
         &self,
         package_id: ObjectID,
@@ -503,22 +503,29 @@ impl RpcService {
             ExecutedAt::Checkpoint { checkpoint, epoch } if is_system_package(package_id) => {
                 self.system_package_for_checkpoint(package_id, checkpoint, epoch)
             }
-            _ if is_system_package(package_id) => self.reader.inner().get_object(&package_id),
-            _ => {
-                if !self.abort_locations_name_storage_id_at(executed_at)? {
-                    return None;
-                }
-                self.reader.inner().get_object(&package_id)
-            }
+            _ => self.reader.inner().get_object(&package_id),
         }
     }
 
-    /// Whether the Move aborts of a transaction executed at `executed_at` name the aborting
-    /// package by its storage ID, or `None` if this node cannot tell the protocol version the
-    /// transaction ran at. A past epoch's version comes from the rpc indexes, and the live
-    /// epoch's from the live system state.
-    fn abort_locations_name_storage_id_at(&self, executed_at: ExecutedAt) -> Option<bool> {
+    /// Whether a Move abort whose location names `package`, from a transaction executed at
+    /// `executed_at`, ran in `package`'s code, or `None` if this node cannot tell.
+    ///
+    /// A location names a system package, whose versions share one ID, or a later version of an
+    /// upgraded package, whose ID only a storage ID location can name, exactly. A location naming
+    /// the first version of an ordinary package may instead name a later version's code (see
+    /// [`abort_locations_name_storage_id`]), so it needs the protocol version the transaction ran
+    /// at: a past epoch's from the rpc indexes, the live epoch's from the live system state.
+    fn abort_location_names_its_version(
+        &self,
+        package: &sui_types::object::Object,
+        executed_at: ExecutedAt,
+    ) -> Option<bool> {
         use sui_types::sui_system_state::SuiSystemStateTrait;
+
+        let move_package = package.data.try_as_package()?;
+        if is_system_package(package.id()) || move_package.original_package_id() != package.id() {
+            return Some(true);
+        }
 
         let live_epoch_protocol_version = || {
             let system_state = self.reader.get_system_state().ok()?;
@@ -542,7 +549,7 @@ impl RpcService {
                 }
             }
         };
-        abort_locations_name_storage_id(protocol_version)
+        Some(abort_locations_name_storage_id(protocol_version))
     }
 
     /// System package `package_id` at the version the transactions in `checkpoint`, of `epoch`,
@@ -697,24 +704,22 @@ pub(crate) enum ExecutedAt {
 }
 
 /// Whether the Move aborts of transactions run at `protocol_version` name the aborting package by
-/// its storage ID, or `None` for a protocol version this binary does not know.
+/// its storage ID.
 ///
 /// Before the `resolve_abort_locations_to_package_id` feature, an abort named the package by its
 /// runtime ID, which is the ID of the package's first version, even when the abort happened in
 /// the code of a later version. The package at the named ID is then not necessarily the one that
 /// aborted.
-pub fn abort_locations_name_storage_id(protocol_version: u64) -> Option<bool> {
-    // The feature is enabled at the same protocol version on every chain, and stays enabled.
+pub fn abort_locations_name_storage_id(protocol_version: u64) -> bool {
+    // The feature is enabled at the same protocol version on every chain and stays enabled, so
+    // a version newer than this binary knows has it too.
     static FIRST_VERSION: LazyLock<Option<u64>> = LazyLock::new(|| {
         (ProtocolVersion::MIN.as_u64()..=ProtocolVersion::MAX.as_u64()).find(|version| {
             ProtocolConfig::get_for_version((*version).into(), Chain::Unknown)
                 .resolve_abort_locations_to_package_id()
         })
     });
-    if protocol_version > ProtocolVersion::MAX.as_u64() {
-        return None;
-    }
-    Some(FIRST_VERSION.is_some_and(|first| protocol_version >= first))
+    FIRST_VERSION.is_some_and(|first| protocol_version >= first)
 }
 
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
@@ -1287,14 +1292,9 @@ mod tests {
     }
 
     /// An ordinary package is read by its ID whatever checkpoint the transaction is in, without
-    /// the package-version index, when the transaction's epoch ran a protocol version whose
-    /// aborts name packages by storage ID. An epoch whose aborts name the runtime ID, or whose
-    /// protocol version this node does not know, omits the clever error.
+    /// the package-version index.
     #[test]
-    fn ordinary_package_is_read_by_id_when_aborts_name_it() {
-        use sui_rpc_store::schema::epochs;
-        use sui_rpc_store::schema::primitives::U64Be;
-
+    fn ordinary_package_is_read_by_id() {
         let fixture = UpgradedStdlib::new(true);
         let package = user_package();
         let mut batch = fixture.db.batch();
@@ -1309,6 +1309,32 @@ mod tests {
                 &sui_rpc_store::schema::objects::store(&package),
             )
             .unwrap();
+        batch.commit().unwrap();
+
+        assert_eq!(
+            fixture.version_for(
+                package.id(),
+                ExecutedAt::Checkpoint {
+                    checkpoint: UPGRADE_CHECKPOINT,
+                    epoch: 0,
+                },
+            ),
+            Some(package.version().value()),
+        );
+    }
+
+    /// A location naming an ordinary package's first version names the code that aborted only in
+    /// an epoch whose aborts name packages by storage ID, and is unknown in an epoch whose
+    /// protocol version this node does not know. A location naming a later version of an
+    /// upgraded package always names the code that aborted.
+    #[test]
+    fn abort_location_names_its_version_by_protocol_version() {
+        use sui_rpc_store::schema::epochs;
+        use sui_rpc_store::schema::primitives::U64Be;
+        use sui_types::object::Data;
+
+        let fixture = UpgradedStdlib::new(true);
+        let mut batch = fixture.db.batch();
         for (epoch, protocol_version) in [(0, 47), (1, 48)] {
             batch
                 .put(
@@ -1320,17 +1346,36 @@ mod tests {
         }
         batch.commit().unwrap();
 
-        let version_in = |epoch| {
-            fixture.version_for(
-                package.id(),
+        let first = user_package();
+        let Data::Package(first_package) = &first.data else {
+            unreachable!("user_package builds a package");
+        };
+        let upgraded = StoredObject::new_package_from_data(
+            Data::Package(
+                first_package
+                    .new_upgraded(
+                        ObjectID::from_single_byte(0x43),
+                        &[module(AccountAddress::from_suffix(0x42), "a")],
+                        &ProtocolConfig::get_for_max_version_UNSAFE(),
+                        [],
+                    )
+                    .unwrap(),
+            ),
+            TransactionDigest::genesis_marker(),
+        );
+        let names_its_version = |package: &StoredObject, epoch| {
+            fixture.service.abort_location_names_its_version(
+                package,
                 ExecutedAt::Checkpoint {
                     checkpoint: UPGRADE_CHECKPOINT,
                     epoch,
                 },
             )
         };
-        assert_eq!(version_in(0), None);
-        assert_eq!(version_in(1), Some(package.version().value()));
-        assert_eq!(version_in(2), None);
+
+        assert_eq!(names_its_version(&first, 0), Some(false));
+        assert_eq!(names_its_version(&first, 1), Some(true));
+        assert_eq!(names_its_version(&first, 2), None);
+        assert_eq!(names_its_version(&upgraded, 2), Some(true));
     }
 }
