@@ -350,25 +350,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn request_waits_until_the_height_reaches_its_floor() {
-        let heights = heights(Some(4));
-        let start = tokio::time::Instant::now();
-        let mut response = Box::pin(call(
-            &heights,
-            true,
-            GET_CHECKPOINT,
-            &[(X_SUI_MIN_CHECKPOINT, "5")],
-        ));
-        tokio::time::timeout(Duration::from_millis(50), &mut response)
-            .await
-            .expect_err("held while the height is below the floor");
-        heights.send_replace(GroupHeight::Ready(5));
-        response.await.unwrap();
-        // Woken by the publish, not admitted by the check after its wait ran out.
-        assert_eq!(start.elapsed(), Duration::from_millis(50));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn response_records_how_long_the_request_was_held() {
         let heights = &heights(Some(4));
         let held = |floor: &'static str| async move {
@@ -390,14 +371,16 @@ mod tests {
         }
         // Refused once the wait ran out.
         assert_eq!(waited(held("5").await), Some(MonotonicReadWait(WAIT)));
-        // Served once the height reached the floor.
+        // Served once the height reached the floor, woken by the publish before the wait ran out.
         let mut response = Box::pin(held("5"));
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
             .expect_err("held while the height is below the floor");
         heights.send_replace(GroupHeight::Ready(5));
+        let response = response.await;
+        assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(
-            waited(response.await),
+            waited(response),
             Some(MonotonicReadWait(Duration::from_millis(50)))
         );
     }

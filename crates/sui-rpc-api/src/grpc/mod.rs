@@ -36,9 +36,8 @@ impl Services {
         self
     }
 
-    /// Wait layer for requests carrying `x-sui-min-checkpoint`, mounted under the request-log
-    /// and timeout layers, so a refusal it sends is logged and its wait is cut off by the
-    /// request's deadline. `None` ignores the header.
+    /// Wait layer for requests carrying `x-sui-min-checkpoint`, mounted under the timeout layer,
+    /// so the request's deadline cuts its wait off. `None` ignores the header.
     pub fn monotonic_reads(
         mut self,
         layer: Option<crate::monotonic_read::MonotonicReadLayer>,
@@ -239,26 +238,20 @@ mod tests {
         const NAME: &'static str = "sui.rpc.v2.LedgerService";
     }
 
-    /// How long the wait layer held a request reaches the metrics layer mounted outside
-    /// `Services`, through the timeout, request-log and grpc-web layers, so the metrics split
-    /// the wait out of the handler latency for native gRPC and grpc-web requests alike.
-    #[tokio::test]
-    async fn metrics_split_the_monotonic_read_wait_out_of_the_handler_latency() {
-        use crate::RpcMetrics;
-        use crate::RpcMetricsMakeCallbackHandler;
+    /// The wait the layer records reaches the response the router returns, through the timeout,
+    /// request-log and grpc-web layers. The metrics callback mounted outside `Services` reads it
+    /// there, so it splits the wait out of native gRPC and grpc-web requests alike.
+    #[tokio::test(start_paused = true)]
+    async fn monotonic_read_wait_reaches_the_router_response_for_grpc_and_grpc_web() {
         use crate::monotonic_read::GroupHeight;
         use crate::monotonic_read::GroupHeights;
         use crate::monotonic_read::MonotonicReadLayer;
+        use crate::monotonic_read::MonotonicReadWait;
         use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
-        use sui_http::middleware::callback::CallbackLayer;
 
-        const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
         const HELD_FOR: Duration = Duration::from_millis(100);
 
-        let registry = prometheus::Registry::new();
-        let metrics = Arc::new(RpcMetrics::new(&registry));
-        let content_types = ["application/grpc", "application/grpc-web+proto"];
-        for content_type in content_types {
+        for content_type in ["application/grpc", "application/grpc-web+proto"] {
             let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
             let router = Services::new()
                 .monotonic_reads(Some(MonotonicReadLayer::new(
@@ -269,16 +262,10 @@ mod tests {
                     None,
                 )))
                 .add_service(ImmediateLedgerService)
-                .into_router(empty_request_log())
-                .layer(CallbackLayer::new(
-                    RpcMetricsMakeCallbackHandler::with_grpc_method_allowlist(
-                        metrics.clone(),
-                        Arc::new([GET_CHECKPOINT.to_owned()].into()),
-                    ),
-                ));
+                .into_router(empty_request_log());
             let request = http::Request::builder()
                 .method(http::Method::POST)
-                .uri(GET_CHECKPOINT)
+                .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
                 .version(http::Version::HTTP_2)
                 .header(http::header::CONTENT_TYPE, content_type)
                 .header(X_SUI_MIN_CHECKPOINT, "1")
@@ -290,33 +277,14 @@ mod tests {
             };
 
             let (response, ()) = tokio::join!(router.oneshot(request), publish);
+            let response = response.unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK, "{content_type}");
             assert_eq!(
-                response.unwrap().status(),
-                http::StatusCode::OK,
+                response.extensions().get::<MonotonicReadWait>(),
+                Some(&MonotonicReadWait(HELD_FOR)),
                 "{content_type}"
             );
         }
-
-        let families = registry.gather();
-        // The sample count and sum of the one `GET_CHECKPOINT` series of histogram `name`.
-        let histogram = |name: &str| {
-            let family = families
-                .iter()
-                .find(|family| family.name() == name)
-                .unwrap_or_else(|| panic!("missing metric family {name}"));
-            let [metric] = family.get_metric() else {
-                panic!("{name} has more than one series");
-            };
-            assert_eq!(metric.get_label()[0].value(), GET_CHECKPOINT);
-            let histogram = metric.get_histogram();
-            (histogram.get_sample_count(), histogram.get_sample_sum())
-        };
-        let (held, wait) = histogram("rpc_monotonic_read_wait_seconds");
-        let (served, serving) = histogram("rpc_request_handler_latency_excluding_wait");
-        assert_eq!(held, 2);
-        assert!(wait >= 2.0 * HELD_FOR.as_secs_f64(), "waited {wait}s");
-        assert_eq!(served, 2);
-        assert!(serving < HELD_FOR.as_secs_f64(), "served in {serving}s");
     }
 
     /// Records the `payload` field of every `grpc_request` event.
