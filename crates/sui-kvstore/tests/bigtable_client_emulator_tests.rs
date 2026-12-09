@@ -215,45 +215,77 @@ async fn objects_v2_reads_are_bounded_by_the_writing_checkpoint() -> Result<()> 
             .await?;
     }
 
-    for written_by in std::iter::once(None).chain((0..=9).map(Some)) {
+    // What a read returned for a row: its version, writing checkpoint, and whether it is a live
+    // object with contents, a live object read as its key alone, or a tombstone.
+    let summary = |version: SequenceNumber, row: &tables::objects_v2::ObjectsV2Row| {
+        let kind = match &row.row {
+            tables::objects::ObjectVersionRow::Live(Some(_)) => "live",
+            tables::objects::ObjectVersionRow::Live(None) => "live key",
+            tables::objects::ObjectVersionRow::Tombstone(_) => "tombstone",
+        };
+        (version.value(), row.checkpoint, kind)
+    };
+    let checkpoint_bounds = std::iter::once(None).chain((0..=9).chain([u64::MAX]).map(Some));
+    for written_by in checkpoint_bounds {
         let visible = |checkpoint: u64| written_by.is_none_or(|bound| checkpoint <= bound);
         for version in 0..=10 {
-            let expected_newest = history
-                .iter()
-                .rev()
-                .find(|(changed, checkpoint, _)| *changed <= version && visible(*checkpoint))
-                .map(|(changed, checkpoint, live)| (*changed, *checkpoint, *live));
-            let newest = client
-                .get_newest_object_v2(id, SequenceNumber::from_u64(version), written_by, true)
-                .await?
-                .map(|(found, row)| {
-                    let live = matches!(row.row, tables::objects::ObjectVersionRow::Live(Some(_)));
-                    (found.value(), row.checkpoint, live)
-                });
-            assert_eq!(
-                newest, expected_newest,
-                "newest at or below {version}, written by {written_by:?}"
-            );
-
-            let expected_exact = history
-                .iter()
-                .find(|(changed, checkpoint, _)| *changed == version && visible(*checkpoint))
-                .map(|(_, checkpoint, _)| *checkpoint);
-            let exact: Vec<_> = futures::TryStreamExt::try_collect(
-                client
-                    .get_objects_v2_rows_stream(
-                        vec![ObjectKey(id, SequenceNumber::from_u64(version))],
+            for with_contents in [true, false] {
+                let expected = |&(changed, checkpoint, live): &(u64, u64, bool)| {
+                    let kind = match (live, with_contents) {
+                        (true, true) => "live",
+                        (true, false) => "live key",
+                        (false, _) => "tombstone",
+                    };
+                    (changed, checkpoint, kind)
+                };
+                let expected_newest = history
+                    .iter()
+                    .rev()
+                    .find(|(changed, checkpoint, _)| *changed <= version && visible(*checkpoint))
+                    .map(expected);
+                let newest = client
+                    .get_newest_object_v2(
+                        id,
+                        SequenceNumber::from_u64(version),
                         written_by,
-                        false,
+                        with_contents,
                     )
-                    .await?,
-            )
-            .await?;
-            assert_eq!(
-                exact.first().map(|(_, row)| row.checkpoint),
-                expected_exact,
-                "exactly {version}, written by {written_by:?}"
-            );
+                    .await?
+                    .map(|(found, row)| summary(found, &row));
+                assert_eq!(
+                    newest, expected_newest,
+                    "newest at or below {version}, written by {written_by:?}, \
+                     contents {with_contents}"
+                );
+
+                let expected_exact = history
+                    .iter()
+                    .find(|(changed, checkpoint, _)| *changed == version && visible(*checkpoint))
+                    .map(|entry| {
+                        (
+                            ObjectKey(id, SequenceNumber::from_u64(version)),
+                            expected(entry),
+                        )
+                    });
+                let exact: Vec<_> = futures::TryStreamExt::try_collect(
+                    client
+                        .get_objects_v2_rows_stream(
+                            vec![ObjectKey(id, SequenceNumber::from_u64(version))],
+                            written_by,
+                            with_contents,
+                        )
+                        .await?,
+                )
+                .await?;
+                assert_eq!(
+                    exact
+                        .iter()
+                        .map(|(key, row)| (*key, summary(key.1, row)))
+                        .collect::<Vec<_>>(),
+                    Vec::from_iter(expected_exact),
+                    "exactly {version}, written by {written_by:?}, contents {with_contents}"
+                );
+            }
         }
     }
 

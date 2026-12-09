@@ -727,7 +727,7 @@ impl BigTableIndexer {
                     &pipeline.objects,
                     build_rate_limiter(pipeline.objects.max_rows_per_second, base_rps, &global),
                 ),
-                pipeline.objects.clone().finish(base.clone()),
+                pipeline.objects.finish(base.clone()),
             )
             .await?;
         indexer
