@@ -681,7 +681,6 @@ pub struct KvRpcConfig {
     /// only helps discover the hop count from the raw header on those lines. The
     /// `plaintext-address` listener always uses `"socket-addr"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
     pub client_id_source: Option<ClientIdSource>,
 
     /// BigTable channels opened at startup. Defaults to the larger of 40 and
@@ -1341,6 +1340,13 @@ client-id-source = { x-forwarded-for = 2 }
             cfg.client_id_source(),
             ClientIdSource::XForwardedFor(2)
         ));
+    }
+
+    #[test]
+    fn schema_describes_client_id_source() {
+        let schema = KvRpcConfig::schema_json().unwrap();
+        assert!(schema.contains("\"socket-addr\""), "{schema}");
+        assert!(schema.contains("\"x-forwarded-for\""), "{schema}");
     }
 
     #[test]
