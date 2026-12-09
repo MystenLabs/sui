@@ -3,16 +3,16 @@ source: external-crates/move/crates/move-transactional-test-runner/src/framework
 ---
 processed 3 tasks
 
-// `mldsa65_verify` is not enabled on `testnet`, so the native aborts with `ENotSupported`
-// (code 0) in `sui::mldsa`.
+// `mldsa65_verify` is enabled on `testnet`, so the native verifies the signature and the call
+// succeeds.
 
-task 1, lines 9-16:
+task 1, lines 9-21:
 //# publish
 created: object(1,0)
 mutated: object(0,0)
-gas summary: computation_cost: 1031000000, storage_cost: 4354800,  storage_rebate: 0, non_refundable_storage_fee: 0
+gas summary: computation_cost: 1031000000, storage_cost: 44665200,  storage_rebate: 0, non_refundable_storage_fee: 0
 
-task 2, line 18:
+task 2, line 23:
 //# run test::mldsa::verify
-Error: Transaction Effects Status: Move Runtime Abort. Location: sui::mldsa::mldsa65_verify (function index 0) at offset 0, Abort Code: 0
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("mldsa") }, function: 0, instruction: 0, function_name: Some("mldsa65_verify") }, 0), source: Some(VMError { major_status: ABORTED, sub_status: Some(0), message: None, exec_state: None, location: Module(ModuleId { address: sui, name: Identifier("mldsa") }), indices: [], offsets: [(FunctionDefinitionIndex(0), 0)] }), command: Some(0) } }
+mutated: object(0,0)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 987901, non_refundable_storage_fee: 99

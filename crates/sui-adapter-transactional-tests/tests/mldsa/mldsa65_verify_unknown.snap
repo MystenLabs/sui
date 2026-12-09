@@ -3,8 +3,8 @@ source: external-crates/move/crates/move-transactional-test-runner/src/framework
 ---
 processed 3 tasks
 
-// `mldsa65_verify` is only enabled on `unknown` (devnet/local) chains, so on this chain the
-// native verifies the signature and the call succeeds.
+// `mldsa65_verify` is enabled on `unknown` (devnet/local) chains, so the native verifies the
+// signature and the call succeeds.
 
 task 1, lines 9-21:
 //# publish

@@ -1,8 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// `mldsa65_verify` is only enabled on `unknown` (devnet/local) chains, so on this chain the
-// native verifies the signature and the call succeeds.
+// `mldsa65_verify` is enabled on `unknown` (devnet/local) chains, so the native verifies the
+// signature and the call succeeds.
 
 //# init --addresses test=0x0 --chain unknown
 

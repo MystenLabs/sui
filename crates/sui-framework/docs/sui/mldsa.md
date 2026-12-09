@@ -4,7 +4,7 @@ title: Module `sui::mldsa`
 
 This module verifies ML-DSA signatures as specified in FIPS 204
 (https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf).
-It is only available on devnet.
+It is only available on devnet and testnet.
 
 
 -  [Constants](#@Constants_0)

@@ -460,7 +460,8 @@ const MAINNET_USDB: &str =
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
-//              Add the ML-DSA-65 signature verification native function and enable it on devnet.
+//              Add the ML-DSA-65 signature verification native function and enable it on devnet
+//              and testnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5261,6 +5262,8 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                    }
+                    if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;
                     }
                     cfg.feature_flags.share_transaction_deny_config_v2 = true;
