@@ -6,7 +6,7 @@ use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
 use crate::TransactionNotFoundError;
-use crate::grpc::v2::render::RenderContext;
+use crate::grpc::v2::render::{ExecutedAt, RenderContext};
 use crate::ledger_history::query_options::below_serving_floor;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -275,6 +275,7 @@ pub(crate) fn render_executed_transaction(
             &unchanged_loaded_runtime_objects,
             objects,
             &submask,
+            ExecutedAt::Checkpoint(checkpoint),
         );
 
         message.effects = Some(effects);

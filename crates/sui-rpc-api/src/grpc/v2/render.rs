@@ -418,8 +418,13 @@ impl RpcService {
         message
     }
 
-    // Renders clever error information in-place
-    pub fn render_clever_error(&self, effects: &mut TransactionEffects) {
+    /// Render clever error information in place, from the package the Move abort in `effects`
+    /// happened in, at the version the transaction ran against (see [`ExecutedAt`]).
+    pub(crate) fn render_clever_error(
+        &self,
+        effects: &mut TransactionEffects,
+        executed_at: ExecutedAt,
+    ) {
         use sui_rpc::proto::sui::rpc::v2::CleverError;
         use sui_rpc::proto::sui::rpc::v2::MoveAbort;
         use sui_rpc::proto::sui::rpc::v2::clever_error;
@@ -437,14 +442,18 @@ impl RpcService {
             return;
         };
 
-        fn render(service: &RpcService, move_abort: &MoveAbort) -> Option<CleverError> {
+        fn render(
+            service: &RpcService,
+            move_abort: &MoveAbort,
+            executed_at: ExecutedAt,
+        ) -> Option<CleverError> {
             let location = move_abort.location.as_ref()?;
             let abort_code = move_abort.abort_code();
             let package_id = location.package().parse::<sui_sdk_types::Address>().ok()?;
             let module = location.module();
 
             let package = {
-                let object = service.reader.inner().get_object(&package_id.into())?;
+                let object = service.aborting_package(package_id.into(), executed_at)?;
                 sui_package_resolver::Package::read_from_object(&object).ok()?
             };
 
@@ -473,15 +482,85 @@ impl RpcService {
             Some(clever_error_message)
         }
 
-        move_abort.clever_error = render(self, move_abort);
+        move_abort.clever_error = render(self, move_abort, executed_at);
     }
 
-    pub fn render_effects_to_proto(
+    /// The package `package_id` at the version a transaction executed at `executed_at` ran
+    /// against, or `None` if this node cannot tell that version for certain or does not store it.
+    ///
+    /// The version at a package ID never changes, except for system packages, which an upgrade
+    /// replaces in place. Only a transaction already in a checkpoint can have run against a
+    /// system package version that is no longer the latest.
+    fn aborting_package(
+        &self,
+        package_id: ObjectID,
+        executed_at: ExecutedAt,
+    ) -> Option<sui_types::object::Object> {
+        match executed_at {
+            ExecutedAt::Checkpoint(checkpoint) if is_system_package(package_id) => {
+                self.system_package_for_checkpoint(package_id, checkpoint)
+            }
+            _ => self.reader.inner().get_object(&package_id),
+        }
+    }
+
+    /// System package `package_id` at the version the transactions in `checkpoint` ran against,
+    /// or `None` if this node cannot tell that version for certain or does not store it.
+    ///
+    /// Only the end-of-epoch transaction upgrades system packages, and it is the last
+    /// transaction of its epoch's last checkpoint. The transactions in `checkpoint`, the
+    /// end-of-epoch transaction included, therefore ran against the version in force at the end
+    /// of the checkpoint before it, which is also the version in force at the first checkpoint
+    /// of their epoch.
+    fn system_package_for_checkpoint(
+        &self,
+        package_id: ObjectID,
+        checkpoint: u64,
+    ) -> Option<sui_types::object::Object> {
+        // Only genesis, which cannot abort, is in checkpoint 0.
+        let previous_checkpoint = checkpoint.checked_sub(1)?;
+        let store = self.reader.inner();
+
+        // The latest version is the one in force when it was written before `checkpoint`. That
+        // checkpoint is unknown once pruned, and briefly while an upgrade's checkpoint is being
+        // executed, so an unknown one goes to the package-version index.
+        let latest = store.get_object(&package_id)?;
+        if store
+            .get_transaction_checkpoint(&latest.previous_transaction)
+            .is_some_and(|written| written < checkpoint)
+        {
+            return Some(latest);
+        }
+
+        // The index names the version only once it has indexed `previous_checkpoint` and is not
+        // backfilling history after a restore.
+        self.reader
+            .at_checkpoint_upper_bound()
+            .ok()?
+            .check(previous_checkpoint)
+            .ok()?;
+        let (version, storage_id) = store
+            .indexes()?
+            .get_package_at_checkpoint(package_id, previous_checkpoint)
+            .ok()??;
+        let package = store.get_object_by_key(&storage_id, SequenceNumber::from_u64(version))?;
+        // Pruning past `previous_checkpoint` during the reads above may have removed the index
+        // rows or the object version they rely on.
+        self.reader
+            .at_checkpoint_lower_bound()
+            .ok()?
+            .check(previous_checkpoint)
+            .ok()?;
+        Some(package)
+    }
+
+    pub(crate) fn render_effects_to_proto(
         &self,
         effects: &sui_types::effects::TransactionEffects,
         unchanged_loaded_runtime_objects: &[sui_types::storage::ObjectKey],
         objects: &ObjectSet,
         mask: &FieldMaskTree,
+        executed_at: ExecutedAt,
     ) -> TransactionEffects {
         // TODO consider inlining this function here to avoid needing to do the extra parsing below
         let mut message = TransactionEffects::merge_from(effects, mask);
@@ -493,34 +572,35 @@ impl RpcService {
                 .collect();
         }
 
-        self.annotate_effects(&mut message, objects, mask);
+        self.annotate_effects(&mut message, objects, mask, executed_at);
 
         message
     }
 
     /// Fill the effects fields that `TransactionEffects::merge_from` cannot: object types (see
     /// `annotate_effects_object_types`) and the clever error of a Move abort.
-    pub fn annotate_effects(
+    pub(crate) fn annotate_effects(
         &self,
         effects: &mut TransactionEffects,
         objects: &ObjectSet,
         mask: &FieldMaskTree,
+        executed_at: ExecutedAt,
     ) {
         annotate_effects_object_types(effects, objects, mask);
-
-        // Try to render clever error info
-        self.render_clever_error(effects);
+        self.render_clever_error(effects, executed_at);
     }
 
-    /// Fill the parts of an `ExecutedTransaction` merged from checkpoint data
+    /// Fill the parts of an `ExecutedTransaction` in `checkpoint`, merged from checkpoint data,
     /// that `merge_from` cannot: effects object types and clever errors (see
     /// [`Self::annotate_effects`]) and event JSON, which needs the package
     /// resolver. Event JSON draws from `json_budget`, which the caller shares
     /// across every event in one response.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn annotate_checkpoint_transaction(
         &self,
         message: &mut ExecutedTransaction,
         transaction: &sui_types::full_checkpoint_content::ExecutedTransaction,
+        checkpoint: u64,
         objects: &ObjectSet,
         mask: &FieldMaskTree,
         json_budget: &mut usize,
@@ -529,7 +609,12 @@ impl RpcService {
         if let Some(effects_mask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD)
             && let Some(effects) = message.effects.as_mut()
         {
-            self.annotate_effects(effects, objects, &effects_mask);
+            self.annotate_effects(
+                effects,
+                objects,
+                &effects_mask,
+                ExecutedAt::Checkpoint(checkpoint),
+            );
         }
 
         if let Some(events_mask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD)
@@ -545,6 +630,17 @@ impl RpcService {
             }
         }
     }
+}
+
+/// When a transaction whose effects are rendered executed, which decides the system package
+/// versions its clever error is resolved against.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExecutedAt {
+    /// Against this node's latest state, in the request being answered: execution and
+    /// simulation.
+    LatestState,
+    /// In this checkpoint.
+    Checkpoint(u64),
 }
 
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
@@ -630,6 +726,7 @@ mod tests {
     use sui_types::storage::{ObjectKey, PackageObject};
 
     use super::*;
+    use crate::reader::tests::{commit_every_pipeline, record_restore_state};
 
     /// A module `<address>::<name>` that defines `struct Bar { x: u64 }`.
     fn module(address: AccountAddress, name: &str) -> CompiledModule {
@@ -824,5 +921,238 @@ mod tests {
             Some(object_type_to_string(read_only_root_object.into())),
         );
         assert_eq!(object_type(stream_ended), None);
+    }
+
+    /// The checkpoint whose end-of-epoch transaction upgrades `0x1` to version 2.
+    const UPGRADE_CHECKPOINT: u64 = 10;
+
+    /// An `RpcService` over an rpc-store in which genesis, in checkpoint 0, wrote `0x1` at
+    /// version 1, and the end-of-epoch transaction of `UPGRADE_CHECKPOINT` upgraded it to
+    /// version 2. The package-version index has a row for each version, but its watermarks
+    /// start uncommitted.
+    struct UpgradedStdlib {
+        _dir: tempfile::TempDir,
+        db: sui_consistent_store::Db,
+        schema: Arc<sui_rpc_store::RpcStoreSchema>,
+        service: RpcService,
+    }
+
+    impl UpgradedStdlib {
+        /// The fixture, with version 1's object stored only if `store_version_1`.
+        fn new(store_version_1: bool) -> Self {
+            use sui_rpc_store::schema::primitives::{U64Be, U64Varint};
+            use sui_rpc_store::schema::{
+                objects, package_versions, tx_metadata_by_seq, tx_seq_by_digest,
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let (db, schema) = sui_consistent_store::Db::open::<sui_rpc_store::RpcStoreSchema>(
+                dir.path(),
+                sui_consistent_store::DbOptions::default(),
+            )
+            .unwrap();
+            let schema = Arc::new(schema);
+
+            let mut batch = db.batch();
+            let writes = [
+                (1, TransactionDigest::new([1; 32]), 0, 0),
+                (2, TransactionDigest::new([2; 32]), 1, UPGRADE_CHECKPOINT),
+            ];
+            for (version, digest, tx_seq, checkpoint) in writes {
+                let package = StoredObject::new_system_package(
+                    &[module(MOVE_STDLIB_ADDRESS, "a")],
+                    SequenceNumber::from_u64(version),
+                    vec![],
+                    digest,
+                );
+                if version != 1 || store_version_1 {
+                    let key = objects::Key {
+                        id: package.id(),
+                        version: package.version(),
+                    };
+                    batch
+                        .put(&schema.objects, &key, &objects::store(&package))
+                        .unwrap();
+                }
+                let (key, value) =
+                    package_versions::store(package.id(), version, package.id(), checkpoint);
+                batch.put(&schema.package_versions, &key, &value).unwrap();
+                batch
+                    .put(
+                        &schema.tx_seq_by_digest,
+                        &tx_seq_by_digest::Key(digest),
+                        &U64Varint(tx_seq),
+                    )
+                    .unwrap();
+                let metadata = tx_metadata_by_seq::Metadata {
+                    digest,
+                    checkpoint_seq: checkpoint,
+                    ckpt_position: 0,
+                    event_count: 0,
+                    timestamp_ms: 0,
+                };
+                batch
+                    .put(
+                        &schema.tx_metadata_by_seq,
+                        &U64Be(tx_seq),
+                        &tx_metadata_by_seq::store(&metadata),
+                    )
+                    .unwrap();
+            }
+            // `RpcService::new` reads the chain id.
+            batch
+                .put(
+                    &sui_consistent_store::FrameworkSchema::new(db.clone()).chain_ids,
+                    &sui_consistent_store::PipelineTaskKey::new("test"),
+                    &sui_consistent_store::ChainId([1; 32]),
+                )
+                .unwrap();
+            batch.commit().unwrap();
+
+            let service = RpcService::new(Arc::new(sui_rpc_store::RpcStoreReader::new(
+                db.clone(),
+                schema.clone(),
+            )));
+            Self {
+                _dir: dir,
+                db,
+                schema,
+                service,
+            }
+        }
+
+        /// The version of `package_id` a clever error raised by a transaction executed at
+        /// `executed_at` resolves against, if any.
+        fn version_for(&self, package_id: ObjectID, executed_at: ExecutedAt) -> Option<u64> {
+            self.service
+                .aborting_package(package_id, executed_at)
+                .map(|package| package.version().value())
+        }
+
+        /// The version of `0x1` a clever error raised by a transaction in `checkpoint` resolves
+        /// against, if any.
+        fn stdlib_version_in(&self, checkpoint: u64) -> Option<u64> {
+            self.version_for(
+                ObjectID::from(MOVE_STDLIB_ADDRESS),
+                ExecutedAt::Checkpoint(checkpoint),
+            )
+        }
+
+        /// Prune object history below `lowest_available`.
+        fn prune(&self, lowest_available: u64) {
+            use sui_rpc_store::schema::pruning_watermark;
+
+            let (key, value) = pruning_watermark::store(&pruning_watermark::Watermarks {
+                tx_seq_lo: 0,
+                checkpoint_lo: lowest_available,
+            });
+            let mut batch = self.db.batch();
+            batch
+                .put(&self.schema.pruning_watermark, &key, &value)
+                .unwrap();
+            batch.commit().unwrap();
+        }
+    }
+
+    /// A transaction after the upgrade checkpoint ran against the latest version, which is
+    /// served without the package-version index. A transaction in or before the upgrade
+    /// checkpoint needs the index, which has not committed a checkpoint, so its clever error is
+    /// omitted. Execution and simulation always use the latest version.
+    #[test]
+    fn system_package_written_before_checkpoint_needs_no_index() {
+        let fixture = UpgradedStdlib::new(true);
+
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), Some(2));
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), None);
+        assert_eq!(fixture.stdlib_version_in(1), None);
+        assert_eq!(
+            fixture.version_for(ObjectID::from(MOVE_STDLIB_ADDRESS), ExecutedAt::LatestState),
+            Some(2),
+        );
+    }
+
+    /// Transactions in the upgrade checkpoint and before it ran against the replaced version,
+    /// which the package-version index names once it has indexed the checkpoint before theirs.
+    #[test]
+    fn system_package_upgraded_at_or_after_checkpoint_comes_from_index() {
+        let fixture = UpgradedStdlib::new(true);
+
+        commit_every_pipeline(&fixture.db, UPGRADE_CHECKPOINT - 2);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT - 1), Some(1));
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), None);
+
+        commit_every_pipeline(&fixture.db, UPGRADE_CHECKPOINT - 1);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), Some(1));
+        assert_eq!(fixture.stdlib_version_in(1), Some(1));
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), Some(2));
+    }
+
+    /// While a restore's history backfill is pending, the package-version index cannot name the
+    /// replaced version, so the clever error is omitted.
+    #[test]
+    fn system_package_from_index_is_omitted_during_restore_backfill() {
+        let fixture = UpgradedStdlib::new(true);
+        commit_every_pipeline(&fixture.db, 20);
+        record_restore_state(
+            &fixture.db,
+            &["object_version_by_checkpoint"],
+            sui_consistent_store::restore_state::State::InProgress(
+                sui_consistent_store::restore_state::InProgress::default(),
+            ),
+        );
+
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), None);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), Some(2));
+    }
+
+    /// A replaced version this node does not store, as on a node that keeps only each object's
+    /// latest version, omits the clever error.
+    #[test]
+    fn unstored_system_package_version_is_omitted() {
+        let fixture = UpgradedStdlib::new(false);
+        commit_every_pipeline(&fixture.db, 20);
+
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), None);
+    }
+
+    /// Once pruning passes the end of the checkpoint before the transaction's, the version the
+    /// index names may be gone or wrong, so the clever error is omitted even though the version
+    /// is still loaded.
+    #[test]
+    fn system_package_pruned_past_checkpoint_is_omitted() {
+        let fixture = UpgradedStdlib::new(true);
+        commit_every_pipeline(&fixture.db, 20);
+
+        fixture.prune(UPGRADE_CHECKPOINT);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), Some(1));
+
+        fixture.prune(UPGRADE_CHECKPOINT + 1);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), None);
+    }
+
+    /// An ordinary package is read by its ID whatever checkpoint the transaction is in, without
+    /// the package-version index.
+    #[test]
+    fn ordinary_package_is_read_by_id() {
+        let fixture = UpgradedStdlib::new(true);
+        let package = user_package();
+        let mut batch = fixture.db.batch();
+        let key = sui_rpc_store::schema::objects::Key {
+            id: package.id(),
+            version: package.version(),
+        };
+        batch
+            .put(
+                &fixture.schema.objects,
+                &key,
+                &sui_rpc_store::schema::objects::store(&package),
+            )
+            .unwrap();
+        batch.commit().unwrap();
+
+        assert_eq!(
+            fixture.version_for(package.id(), ExecutedAt::Checkpoint(UPGRADE_CHECKPOINT)),
+            Some(package.version().value()),
+        );
     }
 }
