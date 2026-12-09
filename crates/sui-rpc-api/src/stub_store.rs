@@ -51,6 +51,9 @@ pub(crate) struct StubStore {
     pub objects_read: AtomicBool,
     /// See [`RpcStateReader::retains_object_version_history`].
     pub retains_object_version_history: bool,
+    /// The epoch this node is executing and the transactions executed in it, which
+    /// [`RpcStateReader::executed_in_current_epoch`] reports when set.
+    pub current_epoch: Option<(EpochId, Vec<TransactionDigest>)>,
 }
 
 impl StubStore {
@@ -64,6 +67,7 @@ impl StubStore {
             pruned_to_during_reads: None,
             objects_read: AtomicBool::new(false),
             retains_object_version_history: true,
+            current_epoch: None,
         }
     }
 
@@ -323,6 +327,11 @@ impl RpcStateReader for StubStore {
 
     fn retains_object_version_history(&self) -> bool {
         self.retains_object_version_history
+    }
+
+    fn executed_in_current_epoch(&self, digest: &TransactionDigest) -> Option<(EpochId, bool)> {
+        let (epoch, executed) = self.current_epoch.as_ref()?;
+        Some((*epoch, executed.contains(digest)))
     }
 
     fn get_chain_identifier(&self) -> Result<ChainIdentifier> {

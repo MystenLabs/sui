@@ -4,7 +4,7 @@
 use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
-use crate::grpc::v2::render::RenderContext;
+use crate::grpc::v2::render::{ExecutedAt, RenderContext};
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -233,7 +233,13 @@ pub async fn execute_transaction(
                         objects.insert(object);
                     }
                 }
-                service.render_effects_to_proto(&effects, &[], &objects, &mask)
+                service.render_effects_to_proto(
+                    &effects,
+                    &[],
+                    &objects,
+                    &mask,
+                    ExecutedAt::LatestState,
+                )
             });
 
         let mut message = ExecutedTransaction::default();
