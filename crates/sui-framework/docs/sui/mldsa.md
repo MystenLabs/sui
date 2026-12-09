@@ -41,6 +41,9 @@ If the signature is a valid ML-DSA-65 signature of the message and public key, r
 Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
 with an empty context string.
 
+ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
+same key and message. Do not use signature bytes as an identifier or a replay key.
+
 Aborts with <code><a href="../sui/mldsa.md#sui_mldsa_ENotSupported">ENotSupported</a></code> if ML-DSA-65 verification is not enabled on the network.
 
 

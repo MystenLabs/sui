@@ -19,7 +19,7 @@ rand = { workspace = true, features = ["small_rng"] }
 
 fastcrypto-zkp.workspace = true
 fastcrypto-vdf.workspace = true
-fastcrypto-pq.workspace = true
+fastcrypto-pq = { workspace = true, features = ["native"] }
 fastcrypto.workspace = true
 move-binary-format.workspace = true
 move-core-types.workspace = true

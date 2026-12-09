@@ -17,6 +17,9 @@ const ENotSupported: u64 = 0; // Operation is not supported by the network.
 /// Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
 /// with an empty context string.
 ///
+/// ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
+/// same key and message. Do not use signature bytes as an identifier or a replay key.
+///
 /// Aborts with `ENotSupported` if ML-DSA-65 verification is not enabled on the network.
 public native fun mldsa65_verify(
     signature: &vector<u8>,
