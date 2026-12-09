@@ -80,7 +80,6 @@ pub use crate::handlers::EpochEndPipeline;
 pub use crate::handlers::EpochStartPipeline;
 pub use crate::handlers::EventBitmapProcessor;
 pub use crate::handlers::EventBitmapV2Processor;
-pub use crate::handlers::ObjectTombstonesPipeline;
 pub use crate::handlers::ObjectVersionsByCheckpointPipeline;
 pub use crate::handlers::ObjectsPipeline;
 pub use crate::handlers::ObjectsV2Pipeline;
@@ -147,8 +146,6 @@ pub const EVENT_BITMAP_INDEX_V2_PIPELINE: &str =
 pub const OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE: &str = <BigTableHandler<
     ObjectVersionsByCheckpointPipeline,
 > as sui_indexer_alt_framework::pipeline::Processor>::NAME;
-pub const OBJECT_TOMBSTONES_PIPELINE: &str =
-    <BigTableHandler<ObjectTombstonesPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const OBJECTS_V2_PIPELINE: &str =
     <BigTableHandler<ObjectsV2Pipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 
@@ -172,9 +169,8 @@ pub const ALL_PIPELINE_NAMES: [&str; 14] = [
 
 /// Pipelines the indexer registers only when they are named in the `alpha_pipelines` argument of
 /// [`BigTableIndexer::new`], so deployments do not start writing their tables by default.
-pub const ALPHA_PIPELINE_NAMES: [&str; 6] = [
+pub const ALPHA_PIPELINE_NAMES: [&str; 5] = [
     OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
-    OBJECT_TOMBSTONES_PIPELINE,
     BITMAP_INDEX_V2_PIPELINE,
     EVENT_BITMAP_INDEX_V2_PIPELINE,
     PROTOCOL_CONFIGS_V2_PIPELINE,
@@ -453,14 +449,15 @@ pub trait KeyValueStoreReader {
         pipelines: &[&str],
     ) -> Result<Option<WatermarkV1>>;
     /// The object's newest version. `None` if the object has no versions, or if it was deleted or
-    /// wrapped at its newest version. Deletions and wraps are only recorded where the alpha
-    /// [`OBJECT_TOMBSTONES_PIPELINE`] has run; elsewhere a removed object resolves to its last
-    /// live version.
+    /// wrapped at its newest version. The `objects` table holds deletions and wraps only where an
+    /// earlier indexer wrote them; elsewhere a removed object resolves to its last live version.
+    /// The `objects_v2` table records every deletion and wrap.
     async fn get_latest_object(&mut self, object_id: &ObjectID) -> Result<Option<Object>>;
     /// The object's newest version at or below `version`, like the fullnode's
     /// `find_object_lt_or_eq_version`. `None` if the object has no version at or below `version`,
-    /// or if it was deleted or wrapped at the newest one. Deletions and wraps are only recorded
-    /// where the alpha [`OBJECT_TOMBSTONES_PIPELINE`] has run.
+    /// or if it was deleted or wrapped at the newest one. The `objects` table holds deletions and
+    /// wraps only where an earlier indexer wrote them. The `objects_v2` table records every
+    /// deletion and wrap.
     async fn get_object_lt_or_eq_version(
         &mut self,
         object_id: ObjectID,
@@ -890,22 +887,6 @@ impl BigTableIndexer {
                         ),
                     ),
                     pipeline.object_versions_by_checkpoint.finish(base.clone()),
-                )
-                .await?;
-        }
-        if alpha_pipelines.contains(&OBJECT_TOMBSTONES_PIPELINE) {
-            indexer
-                .concurrent_pipeline(
-                    BigTableHandler::new(
-                        ObjectTombstonesPipeline,
-                        &pipeline.object_tombstones,
-                        build_rate_limiter(
-                            pipeline.object_tombstones.max_rows_per_second,
-                            base_rps,
-                            &global,
-                        ),
-                    ),
-                    pipeline.object_tombstones.finish(base.clone()),
                 )
                 .await?;
         }

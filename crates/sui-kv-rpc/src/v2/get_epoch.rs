@@ -1,10 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use futures::TryStreamExt;
 use sui_kvstore::EpochData;
-use sui_kvstore::ObjectStatus;
 use sui_kvstore::tables::epochs::col;
+use sui_kvstore::tables::objects::ObjectVersionRow;
+use sui_kvstore::tables::objects_v2::ObjectsV2Row;
 use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_rpc::field::{FieldMask, FieldMaskTree, FieldMaskUtil};
 use sui_rpc::merge::Merge;
@@ -20,9 +20,10 @@ use sui_rpc_api::{
 };
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
 use sui_types::messages_checkpoint::CheckpointCommitment;
 use sui_types::object::Object;
-use sui_types::storage::{EpochInfo, ObjectKey};
+use sui_types::storage::EpochInfo;
 use sui_types::sui_system_state::{
     SuiSystemState, SuiSystemStateTrait, get_sui_system_state, get_sui_system_state_wrapper,
     sui_system_state_inner_id,
@@ -40,13 +41,13 @@ pub const READ_MASK_DEFAULT: &str = sui_rpc_api::read_mask_defaults::EPOCH;
 /// fields are left out even when the indexer has already written them.
 ///
 /// `system_state` is the epoch-start snapshot for an epoch below the served one. For the served
-/// epoch it is the state at the served checkpoint, read from the object versions index when
-/// `alpha_features.object_at_checkpoint`, or at the checkpoint before it when the served checkpoint
-/// is the epoch's last: the change-epoch transaction there has already turned the state into the
-/// next epoch's. Without `alpha_features.object_at_checkpoint`, a request for the served epoch's
-/// `system_state` is `Unimplemented` / `NOT_SERVED_HERE` (cause `disabled_by_config`), refused
-/// before any read. `committee` comes from the same state when `system_state` is read too, and
-/// from the epoch-start snapshot otherwise; the committee does not change within an epoch.
+/// epoch it is the state at the served checkpoint, read from the `objects_v2` table with
+/// `alpha_features.objects_v2`, or at the checkpoint before it when the served checkpoint is the
+/// epoch's last: the change-epoch transaction there has already turned the state into the next
+/// epoch's. Without `objects_v2`, a request for the served epoch's `system_state` is
+/// `Unimplemented` / `NOT_SERVED_HERE` (cause `disabled_by_config`), refused before any read.
+/// `committee` comes from the same state when `system_state` is read too, and from the
+/// epoch-start snapshot otherwise; the committee does not change within an epoch.
 ///
 /// `protocol_config` comes from the `protocol_configs_v2` table with
 /// `alpha_features.protocol_configs_v2`, and otherwise from the protocol configs compiled into
@@ -83,11 +84,11 @@ pub async fn get_epoch(
     // `committee` without `system_state`.
     let reads_state_at_served_height =
         epoch == served_height.epoch && read_mask.contains(Epoch::SYSTEM_STATE_FIELD.name);
-    if reads_state_at_served_height && !alpha_features.object_at_checkpoint {
+    if reads_state_at_served_height && !alpha_features.objects_v2 {
         return Err(not_served_here(
             NotServedHereCause::DisabledByConfig,
-            "the running epoch's system_state needs at_checkpoint object reads, which are not \
-             enabled on this instance",
+            "the running epoch's system_state needs objects_v2, which is not enabled on this \
+             instance",
         ));
     }
     let columns = epoch_columns(&read_mask, !reads_state_at_served_height);
@@ -273,37 +274,31 @@ async fn live_system_state(
     })
 }
 
-/// The version of `id` live at the end of `checkpoint`, from the version index (a single-row
-/// forward read), read from the `objects` table. `Internal` if it is not live there: callers read
-/// only objects that always exist.
+/// The version of `id` live at the end of `checkpoint`: the newest row of `objects_v2` written by
+/// then, from one single-row scan that skips the versions written after the checkpoint, few for
+/// a checkpoint at or just below the served height. `Internal` if it is not live there: callers
+/// read only objects that always exist.
 async fn object_at_checkpoint(
     client: &BigTableClient,
     id: ObjectID,
     checkpoint: u64,
 ) -> Result<Object, RpcError> {
-    let internal = |message: String| RpcError::new(tonic::Code::Internal, message);
-    let version = match client
-        .get_object_version_at_checkpoint(id, checkpoint)
+    match client
+        .get_newest_object_v2(id, SequenceNumber::MAX, Some(checkpoint), true)
         .await?
     {
-        Some((version, ObjectStatus::Live)) => version,
-        other => {
-            return Err(internal(format!(
-                "object {id} is not live at checkpoint {checkpoint}: {other:?}"
-            )));
-        }
-    };
-    // The read runs to its end, so it finishes as completed rather than cut off.
-    let rows: Vec<Object> = client
-        .get_objects_stream(vec![ObjectKey(id, version)])
-        .await?
-        .try_collect()
-        .await?;
-    rows.into_iter().next().ok_or_else(|| {
-        internal(format!(
-            "object {id} version {version} is not in the objects table"
-        ))
-    })
+        Some((
+            _,
+            ObjectsV2Row {
+                row: ObjectVersionRow::Live(Some(object)),
+                ..
+            },
+        )) => Ok(object),
+        other => Err(RpcError::new(
+            tonic::Code::Internal,
+            format!("object {id} is not live in objects_v2 at checkpoint {checkpoint}: {other:?}"),
+        )),
+    }
 }
 
 /// Compute the set of BigTable columns needed for the given read mask. Always includes `ep` and
@@ -372,13 +367,16 @@ fn epoch_columns(mask: &FieldMaskTree, reads_snapshot: bool) -> Vec<&'static str
 mod tests {
     use bytes::Bytes;
     use sui_kvstore::BigTableClient as KvStoreClient;
-    use sui_kvstore::tables::{epochs, object_versions_by_checkpoint, objects};
+    use sui_kvstore::ObjectStatus;
+    use sui_kvstore::tables::{epochs, object_versions_by_checkpoint, objects, objects_v2};
     use sui_kvstore::testing::MockBigtableServer;
     use sui_types::base_types::SequenceNumber;
+    use sui_types::storage::ObjectKey;
     use sui_types::sui_system_state::mock;
 
     use super::*;
-    use crate::v2::test_utils::OBJECT_AT_CHECKPOINT;
+    use crate::v2::test_utils::OBJECTS_V2;
+    use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
 
     fn u64_cell(column: &'static str, value: u64) -> (&'static str, Bytes) {
         (column, Bytes::copy_from_slice(&value.to_be_bytes()))
@@ -398,8 +396,15 @@ mod tests {
 
     /// What a replica serving `protocol_config` from the `protocol_configs_v2` table runs with.
     const PROTOCOL_CONFIGS_V2: AlphaFeatures = AlphaFeatures {
-        object_at_checkpoint: false,
         protocol_configs_v2: true,
+        objects_v2: false,
+    };
+
+    /// What a replica serving `protocol_config` from the `protocol_configs_v2` table and the
+    /// running epoch's `system_state` from `objects_v2` runs with.
+    const PROTOCOL_CONFIGS_V2_AND_OBJECTS_V2: AlphaFeatures = AlphaFeatures {
+        protocol_configs_v2: true,
+        objects_v2: true,
     };
 
     async fn try_get(
@@ -452,24 +457,8 @@ mod tests {
         SuiSystemState::V2(inner)
     }
 
-    /// Record `id` at `version` with `status` in the version index, from `checkpoint`.
-    async fn insert_version(
-        mock: &MockBigtableServer,
-        id: ObjectID,
-        version: SequenceNumber,
-        status: ObjectStatus,
-        checkpoint: u64,
-    ) {
-        mock.insert_row(
-            object_versions_by_checkpoint::NAME,
-            object_versions_by_checkpoint::encode_key(&id, checkpoint),
-            object_versions_by_checkpoint::encode(version, status),
-        )
-        .await;
-    }
-
     /// Write `state`'s `0x5` wrapper and inner object, both live from `checkpoint` at an object
-    /// version equal to it.
+    /// version equal to it, to `objects_v2`.
     async fn insert_system_state(
         mock: &MockBigtableServer,
         state: SuiSystemState,
@@ -482,23 +471,23 @@ mod tests {
                 .try_as_move_mut()
                 .expect("move object")
                 .increment_version_to(version);
-            mock.insert_row(
-                objects::NAME,
-                objects::encode_key(&ObjectKey(object.id(), version)),
+            mock.insert_row_at(
+                objects_v2::NAME,
+                objects_v2::encode_key(&ObjectKey(object.id(), version)),
                 objects::encode(&object).unwrap(),
+                checkpoint_cell_timestamp_micros(checkpoint),
             )
             .await;
-            insert_version(mock, object.id(), version, ObjectStatus::Live, checkpoint).await;
         }
     }
 
-    /// The served epoch's `system_state` is the state at the served checkpoint, read through the
-    /// version index, never a version written above it, and following the inner object when it
-    /// migrates to a new `system_state_version` mid-epoch. At the epoch's last checkpoint it is the
-    /// state at the checkpoint before, since the change-epoch transaction there has already
+    /// The served epoch's `system_state` is the state at the served checkpoint, read from
+    /// `objects_v2`, never a version written above it, and following the inner object when it
+    /// migrates to a new `system_state_version` mid-epoch. At the epoch's last checkpoint it is
+    /// the state at the checkpoint before, since the change-epoch transaction there has already
     /// written the next epoch's state. A past epoch's is its epoch-start snapshot. Without
-    /// checkpoint-pinned reads the served epoch's `system_state` is `Unimplemented` /
-    /// `NOT_SERVED_HERE` with cause `disabled_by_config`, refused before any read.
+    /// `objects_v2` the served epoch's `system_state` is `Unimplemented` / `NOT_SERVED_HERE`
+    /// with cause `disabled_by_config`, refused before any read.
     #[tokio::test]
     async fn served_epoch_system_state_is_read_at_the_served_checkpoint() {
         let mock = MockBigtableServer::new();
@@ -526,12 +515,18 @@ mod tests {
         .await;
         insert_system_state(&mock, v1(100), 3).await;
         insert_system_state(&mock, v2(200), 12).await;
-        insert_version(
-            &mock,
-            sui_system_state_inner_id(1),
-            SequenceNumber::from_u64(12),
-            ObjectStatus::Deleted,
-            12,
+        mock.insert_row_at(
+            objects_v2::NAME,
+            objects_v2::encode_key(&ObjectKey(
+                sui_system_state_inner_id(1),
+                SequenceNumber::from_u64(12),
+            )),
+            objects::encode_tombstone(
+                ObjectStatus::Deleted,
+                &sui_types::digests::TransactionDigest::random(),
+            )
+            .unwrap(),
+            checkpoint_cell_timestamp_micros(12),
         )
         .await;
         insert_system_state(&mock, v2(300), 15).await;
@@ -547,25 +542,33 @@ mod tests {
                 .reference_gas_price
         };
 
+        // Two single-row `objects_v2` scans, and no version index or `objects` reads.
         for (checkpoint, expected) in [(10, 100), (12, 200), (14, 200), (15, 200)] {
-            let epoch = try_get(
-                &client,
-                OBJECT_AT_CHECKPOINT,
-                at(checkpoint),
-                None,
-                &["system_state"],
-            )
-            .await
-            .expect("get_epoch succeeds");
+            mock.clear_read_rows_calls().await;
+            let epoch = try_get(&client, OBJECTS_V2, at(checkpoint), None, &["system_state"])
+                .await
+                .expect("get_epoch succeeds");
             assert_eq!(
                 reference_gas_price(epoch),
                 Some(expected),
                 "served at checkpoint {checkpoint}",
             );
+            let calls = mock.read_rows_calls().await;
+            for (table, reads) in [
+                (objects_v2::NAME, 2),
+                (objects::NAME, 0),
+                (object_versions_by_checkpoint::NAME, 0),
+            ] {
+                assert_eq!(
+                    calls.iter().filter(|call| call.table == table).count(),
+                    reads,
+                    "{table} reads served at checkpoint {checkpoint}",
+                );
+            }
         }
 
-        // Once epoch 1 is served, epoch 0 is past: its snapshot, without touching the index, and
-        // without checkpoint-pinned reads.
+        // Once epoch 1 is served, epoch 0 is past: its snapshot, without reading any object, and
+        // without `objects_v2`.
         mock.clear_read_rows_calls().await;
         let inside_epoch_1 = ServedHeight {
             checkpoint: 20,
@@ -573,7 +576,7 @@ mod tests {
         };
         let past = try_get(
             &client,
-            OBJECT_AT_CHECKPOINT,
+            OBJECTS_V2,
             inside_epoch_1,
             Some(0),
             &["system_state"],
@@ -585,7 +588,7 @@ mod tests {
             mock.read_rows_calls()
                 .await
                 .iter()
-                .all(|call| call.table != object_versions_by_checkpoint::NAME),
+                .all(|call| call.table != objects_v2::NAME),
             "a past epoch's system_state reads no object versions",
         );
         let past = get(&client, inside_epoch_1, Some(0), &["system_state"]).await;
@@ -601,7 +604,7 @@ mod tests {
                 &["system_state"],
             )
             .await
-            .expect_err("system_state needs checkpoint-pinned reads");
+            .expect_err("system_state needs objects_v2");
             assert!(
                 mock.read_rows_calls().await.is_empty(),
                 "refused before any read, served at checkpoint {checkpoint}",
@@ -1009,10 +1012,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             get_epoch(
                 one_permit,
-                AlphaFeatures {
-                    object_at_checkpoint: true,
-                    protocol_configs_v2: true,
-                },
+                PROTOCOL_CONFIGS_V2_AND_OBJECTS_V2,
                 Chain::Unknown,
                 ServedHeight {
                     checkpoint: 10,
@@ -1044,7 +1044,7 @@ mod tests {
     /// With both `protocol_config` from the table and the running epoch's `system_state` failing,
     /// the protocol config's error is returned, even though the system state's fails first: rows
     /// arrive slowly, so the malformed `protocol_configs_v2` row is decoded long after the empty
-    /// read of `0x5`'s version index.
+    /// `objects_v2` scan of `0x5`.
     #[tokio::test]
     async fn protocol_config_error_takes_precedence_over_system_state_error() {
         use sui_kvstore::tables::protocol_configs_v2;
@@ -1055,7 +1055,7 @@ mod tests {
             .await
             .expect("connect to mock BigTable");
         // Epoch 0 runs protocol version 1, whose `protocol_configs_v2` row lacks its feature flags
-        // column; the system state has no version index rows at all.
+        // column; the system state has no `objects_v2` rows at all.
         crate::v2::test_utils::insert_epoch_protocol_version(&mock, 0, 1).await;
         let [attributes, _feature_flags] =
             protocol_configs_v2::encode(Default::default(), Default::default());
@@ -1070,10 +1070,7 @@ mod tests {
 
         let error = try_get(
             &client,
-            AlphaFeatures {
-                object_at_checkpoint: true,
-                protocol_configs_v2: true,
-            },
+            PROTOCOL_CONFIGS_V2_AND_OBJECTS_V2,
             ServedHeight {
                 checkpoint: 10,
                 epoch: 0,

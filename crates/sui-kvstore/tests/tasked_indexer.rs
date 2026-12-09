@@ -15,7 +15,7 @@ use sui_indexer_alt_framework::ingestion::ingestion_client::IngestionClientArgs;
 use sui_kvstore::BigTableClient;
 use sui_kvstore::BigTableIndexer;
 use sui_kvstore::IndexerConfig;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
+use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PipelineLayer;
 use sui_kvstore::default_committer_config;
 use sui_kvstore::testing::BigTableEmulator;
@@ -53,7 +53,7 @@ async fn tasked_indexer_runs_selected_concurrent_pipeline() {
 
     let indexer_args = IndexerArgs {
         last_checkpoint: Some(LAST_CHECKPOINT),
-        pipeline: vec![OBJECT_TOMBSTONES_PIPELINE.to_string()],
+        pipeline: vec![OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE.to_string()],
         task: TaskArgs::tasked("backfill".to_string(), 3_600_000),
         ..Default::default()
     };
@@ -72,16 +72,19 @@ async fn tasked_indexer_runs_selected_concurrent_pipeline() {
         default_committer_config(),
         IndexerConfig::default(),
         PipelineLayer::default(),
-        &[OBJECT_TOMBSTONES_PIPELINE],
+        &[OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE],
         Chain::Unknown,
         &prometheus::Registry::new(),
     )
     .await
     .unwrap();
 
-    assert_eq!(indexer.pipeline_names(), [OBJECT_TOMBSTONES_PIPELINE]);
+    assert_eq!(
+        indexer.pipeline_names(),
+        [OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE]
+    );
 
-    let task_watermark = format!("{OBJECT_TOMBSTONES_PIPELINE}@backfill");
+    let task_watermark = format!("{OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE}@backfill");
     assert_eq!(
         indexer.pipeline_tasks(),
         std::slice::from_ref(&task_watermark)
@@ -94,7 +97,7 @@ async fn tasked_indexer_runs_selected_concurrent_pipeline() {
         .unwrap();
 
     let watermarks = client
-        .get_pipeline_watermarks(&[OBJECT_TOMBSTONES_PIPELINE, &task_watermark])
+        .get_pipeline_watermarks(&[OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, &task_watermark])
         .await
         .unwrap();
     assert_eq!(
@@ -102,7 +105,7 @@ async fn tasked_indexer_runs_selected_concurrent_pipeline() {
         Some(LAST_CHECKPOINT)
     );
     assert!(
-        !watermarks.contains_key(OBJECT_TOMBSTONES_PIPELINE),
+        !watermarks.contains_key(OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
         "the main watermark row was written"
     );
 }

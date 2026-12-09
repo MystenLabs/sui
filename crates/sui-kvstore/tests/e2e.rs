@@ -36,14 +36,15 @@ use sui_kvstore::BitmapQuery;
 use sui_kvstore::BitmapSchema;
 use sui_kvstore::IndexerConfig;
 use sui_kvstore::KeyValueStoreReader;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
 use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
+use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::ObjectStatus;
 use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PipelineLayer;
 use sui_kvstore::ScanDirection;
 use sui_kvstore::default_committer_config;
 use sui_kvstore::tables::objects::ObjectVersionRow;
+use sui_kvstore::tables::objects_v2::ObjectsV2Row;
 use sui_kvstore::tables::{checkpoints, epochs, transactions};
 use sui_kvstore::testing::BigTableEmulator;
 use sui_kvstore::testing::INSTANCE_ID;
@@ -66,6 +67,7 @@ use sui_types::base_types::ObjectID;
 use sui_types::base_types::ObjectRef;
 use sui_types::base_types::SequenceNumber;
 use sui_types::base_types::SuiAddress;
+use sui_types::digests::TransactionDigest;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::message_envelope::Message;
@@ -1303,12 +1305,13 @@ async fn test_checkpoint_contents_without_signatures() -> Result<()> {
     Ok(())
 }
 
-/// Version-bounded object reads see the state left by the object's latest change at or below
-/// that version, through creation, mutation, wrapping, unwrapping, and deletion: tombstones hide
-/// the object at the versions where it was wrapped or deleted, and pages of live versions skip
-/// them.
+/// The `objects_v2` table records an object's every version through creation, mutation,
+/// wrapping, unwrapping, and deletion: live rows and tombstones, each with the transaction that
+/// wrote it and the checkpoint that indexed it. A read bounded by a version and a checkpoint sees
+/// the newest change at or below both, an exact read sees the change at that version, and
+/// listings return the object's history in either order.
 #[tokio::test]
-async fn test_object_tombstones() -> Result<()> {
+async fn test_objects_v2() -> Result<()> {
     let mut harness = TestHarness::new().await?;
 
     // Alpha pipelines are opt-in: an indexer that does not name them does not register them.
@@ -1316,7 +1319,7 @@ async fn test_object_tombstones() -> Result<()> {
     assert!(
         !default_indexer
             .pipeline_names()
-            .contains(&OBJECT_TOMBSTONES_PIPELINE),
+            .contains(&OBJECTS_V2_PIPELINE),
         "alpha pipeline registered by default",
     );
     drop(default_indexer);
@@ -1336,12 +1339,28 @@ async fn test_object_tombstones() -> Result<()> {
         .0
         .0;
 
-    // Drive an object through its lifecycle, one transaction per step, recording each change as
-    // (object, version, status). Wrapping creates a wrapper object, and unwrapping deletes it.
-    let sender = harness.cluster.get_address_0();
-    let mut changes: Vec<(ObjectID, SequenceNumber, ObjectStatus)> = Vec::new();
+    // A row as `(version, status, transaction)`, and the checkpoint that wrote it.
+    type Change = (
+        (SequenceNumber, ObjectStatus, Option<TransactionDigest>),
+        u64,
+    );
+    let change = |effects: &TransactionEffects, checkpoint: u64, status| -> Change {
+        (
+            (
+                effects.lamport_version(),
+                status,
+                Some(*effects.transaction_digest()),
+            ),
+            checkpoint,
+        )
+    };
 
-    let (create, _) = harness
+    // Drive an object through its lifecycle, one transaction per step, recording each change.
+    // Wrapping creates a wrapper object, and unwrapping deletes it.
+    let sender = harness.cluster.get_address_0();
+    let mut changes: Vec<(ObjectID, Change)> = Vec::new();
+
+    let (create, checkpoint) = harness
         .call_object_basics(
             package_id,
             "create",
@@ -1349,18 +1368,18 @@ async fn test_object_tombstones() -> Result<()> {
         )
         .await?;
     let object = created_object(&create);
-    changes.push((object, create.lamport_version(), ObjectStatus::Live));
+    changes.push((object, change(&create, checkpoint, ObjectStatus::Live)));
 
-    let (set_value, _) = harness
+    let (set_value, checkpoint) = harness
         .call_object_basics(
             package_id,
             "set_value",
             vec![owned_arg(output_ref(&create, object)), pure_arg(&8u64)],
         )
         .await?;
-    changes.push((object, set_value.lamport_version(), ObjectStatus::Live));
+    changes.push((object, change(&set_value, checkpoint, ObjectStatus::Live)));
 
-    let (wrap, _) = harness
+    let (wrap, checkpoint) = harness
         .call_object_basics(
             package_id,
             "wrap",
@@ -1368,18 +1387,18 @@ async fn test_object_tombstones() -> Result<()> {
         )
         .await?;
     let wrapper = created_object(&wrap);
-    changes.push((object, wrap.lamport_version(), ObjectStatus::Wrapped));
-    changes.push((wrapper, wrap.lamport_version(), ObjectStatus::Live));
+    changes.push((object, change(&wrap, checkpoint, ObjectStatus::Wrapped)));
+    changes.push((wrapper, change(&wrap, checkpoint, ObjectStatus::Live)));
 
-    let (unwrap, _) = harness
+    let (unwrap, checkpoint) = harness
         .call_object_basics(
             package_id,
             "unwrap",
             vec![owned_arg(output_ref(&wrap, wrapper))],
         )
         .await?;
-    changes.push((object, unwrap.lamport_version(), ObjectStatus::Live));
-    changes.push((wrapper, unwrap.lamport_version(), ObjectStatus::Deleted));
+    changes.push((object, change(&unwrap, checkpoint, ObjectStatus::Live)));
+    changes.push((wrapper, change(&unwrap, checkpoint, ObjectStatus::Deleted)));
 
     let (delete, last_cp) = harness
         .call_object_basics(
@@ -1388,125 +1407,161 @@ async fn test_object_tombstones() -> Result<()> {
             vec![owned_arg(output_ref(&unwrap, object))],
         )
         .await?;
-    changes.push((object, delete.lamport_version(), ObjectStatus::Deleted));
+    changes.push((object, change(&delete, last_cp, ObjectStatus::Deleted)));
     harness.wait_for_watermark(last_cp, 0).await?;
+
+    // No bound, and the checkpoints just before and at each change.
+    let change_checkpoints: std::collections::BTreeSet<u64> = changes
+        .iter()
+        .map(|(_, (_, checkpoint))| *checkpoint)
+        .collect();
+    let written_by_bounds: Vec<Option<u64>> = std::iter::once(None)
+        .chain(
+            change_checkpoints
+                .iter()
+                .flat_map(|checkpoint| [checkpoint - 1, *checkpoint])
+                .map(Some),
+        )
+        .collect();
 
     let first_version = create.lamport_version().value();
     let last_version = delete.lamport_version().value();
     for id in [object, wrapper] {
-        let history: Vec<(SequenceNumber, ObjectStatus)> = changes
+        let history: Vec<Change> = changes
             .iter()
-            .filter(|(changed, _, _)| *changed == id)
-            .map(|(_, version, status)| (*version, *status))
+            .filter(|(changed, _)| *changed == id)
+            .map(|(_, change)| *change)
             .collect();
-        let live_versions: Vec<SequenceNumber> = history
-            .iter()
-            .filter(|(_, status)| *status == ObjectStatus::Live)
-            .map(|(version, _)| *version)
-            .collect();
+        // A live row names its transaction through its object's `previous_transaction`, so only
+        // when read with contents. A tombstone always names it.
+        let as_read = |((version, status, transaction), checkpoint): Change, with_contents| {
+            let transaction = transaction.filter(|_| with_contents || status != ObjectStatus::Live);
+            ((version, status, transaction), checkpoint)
+        };
+        let read = |version: SequenceNumber, row: ObjectVersionRow| match row {
+            ObjectVersionRow::Live(object) => {
+                if let Some(object) = &object {
+                    assert_eq!((object.id(), object.version()), (id, version));
+                }
+                (
+                    version,
+                    ObjectStatus::Live,
+                    object.map(|object| object.previous_transaction),
+                )
+            }
+            ObjectVersionRow::Tombstone(tombstone) => {
+                (version, tombstone.status, tombstone.transaction)
+            }
+        };
+        let read_v2 = |version, row: ObjectsV2Row| (read(version, row.row), row.checkpoint);
 
-        // Every version from just before creation to just after deletion: the newest change at
-        // or below it decides whether the object exists, and which version it is.
+        // Every version from just before creation to just after deletion, as of every bound.
         for version in first_version - 1..=last_version + 1 {
             let version = SequenceNumber::from_u64(version);
-            let expected = history
-                .iter()
-                .rev()
-                .find(|(changed_at, _)| *changed_at <= version)
-                .and_then(|(changed_at, status)| {
-                    (*status == ObjectStatus::Live).then_some(*changed_at)
-                });
-            let found = harness
-                .bigtable_client()
-                .get_object_lt_or_eq_version(id, version)
-                .await?;
-            assert_eq!(
-                found.map(|o| (o.id(), o.version())),
-                expected.map(|live| (id, live)),
-                "{id} at version {version}",
-            );
+            for &written_by in &written_by_bounds {
+                let visible =
+                    |(_, checkpoint): &&Change| written_by.is_none_or(|bound| *checkpoint <= bound);
+                for with_contents in [true, false] {
+                    let context = format!(
+                        "{id} at version {version}, written by {written_by:?}, \
+                         with contents {with_contents}"
+                    );
+                    let expected_newest = history
+                        .iter()
+                        .rev()
+                        .filter(visible)
+                        .find(|((changed_at, _, _), _)| *changed_at <= version)
+                        .map(|change| as_read(*change, with_contents));
+                    let newest = harness
+                        .bigtable_client()
+                        .get_newest_object_v2(id, version, written_by, with_contents)
+                        .await?
+                        .map(|(found, row)| read_v2(found, row));
+                    assert_eq!(newest, expected_newest, "newest {context}");
 
-            // The exact-version read, and the row at that version read with and without the
-            // object's contents, which keeps a deletion or wrap there.
-            let expected_exact = live_versions.contains(&version).then_some(version);
-            let exact = harness
-                .bigtable_client()
-                .get_objects(&[ObjectKey(id, version)])
-                .await?;
-            assert_eq!(
-                exact.first().map(|o| o.version()),
-                expected_exact,
-                "{id} exactly at version {version}",
-            );
-            let changed_here = history
-                .iter()
-                .find(|(changed_at, _)| *changed_at == version)
-                .map(|(_, status)| *status);
-            for with_contents in [true, false] {
-                let rows: Vec<(ObjectKey, ObjectVersionRow)> = harness
-                    .bigtable_client()
-                    .get_object_rows_stream(vec![ObjectKey(id, version)], with_contents)
-                    .await?
-                    .try_collect()
-                    .await?;
-                let status = rows.first().map(|(_, row)| match row {
-                    ObjectVersionRow::Live(_) => ObjectStatus::Live,
-                    ObjectVersionRow::Tombstone(tombstone) => tombstone.status,
-                });
-                assert_eq!(
-                    status, changed_here,
-                    "{id} row at version {version}, with contents {with_contents}",
-                );
+                    let expected_exact: Vec<Change> = history
+                        .iter()
+                        .filter(visible)
+                        .filter(|((changed_at, _, _), _)| *changed_at == version)
+                        .map(|change| as_read(*change, with_contents))
+                        .collect();
+                    let exact: Vec<Change> = harness
+                        .bigtable_client()
+                        .get_objects_v2_rows_stream(
+                            vec![ObjectKey(id, version)],
+                            written_by,
+                            with_contents,
+                        )
+                        .await?
+                        .map_ok(|(key, row)| {
+                            assert_eq!(key, ObjectKey(id, version));
+                            read_v2(key.1, row)
+                        })
+                        .try_collect()
+                        .await?;
+                    assert_eq!(exact, expected_exact, "exactly {context}");
+                }
             }
         }
 
-        // Both objects end deleted, so neither has a latest version, even though their older
-        // live versions remain.
-        assert!(
-            harness
-                .bigtable_client()
-                .get_latest_object(&id)
-                .await?
-                .is_none(),
-            "{id} has a latest version after deletion",
-        );
-
-        // Pages of live versions skip the tombstones, which never take a slot in a page.
-        let all_versions = SequenceNumber::MIN..=SequenceNumber::MAX;
-        for limit in 1..=live_versions.len() + 1 {
+        // Listings of every version, in either order, with every limit.
+        for limit in 1..=history.len() + 1 {
             for descending in [false, true] {
-                let page: Vec<SequenceNumber> = harness
-                    .bigtable_client()
-                    .get_live_object_versions(id, all_versions.clone(), limit, descending)
-                    .await?
-                    .into_iter()
-                    .map(|o| {
-                        assert_eq!(o.id(), id);
-                        o.version()
-                    })
-                    .collect();
-                let mut expected = live_versions.clone();
-                if descending {
-                    expected.reverse();
+                for with_contents in [true, false] {
+                    let mut expected: Vec<_> = history
+                        .iter()
+                        .map(|change| as_read(*change, with_contents).0)
+                        .collect();
+                    if descending {
+                        expected.reverse();
+                    }
+                    expected.truncate(limit);
+                    let listed: Vec<_> = harness
+                        .bigtable_client()
+                        .object_versions_v2_stream(
+                            id,
+                            SequenceNumber::MIN..=SequenceNumber::MAX,
+                            limit,
+                            descending,
+                            with_contents,
+                        )
+                        .await?
+                        .map_ok(|(version, row)| read(version, row))
+                        .try_collect()
+                        .await?;
+                    assert_eq!(
+                        listed, expected,
+                        "{id} limit {limit}, descending {descending}, with contents {with_contents}",
+                    );
                 }
-                expected.truncate(limit);
-                assert_eq!(page, expected, "{id} limit {limit} descending {descending}");
             }
         }
     }
 
-    // A page bounded below a removal: the object's live versions before it was wrapped.
-    let before_wrap = SequenceNumber::MIN..=wrap.lamport_version();
-    let page: Vec<SequenceNumber> = harness
+    // A listing bounded at the wrap: the object's versions up to and including its wrapping.
+    let up_to_wrap: Vec<_> = harness
         .bigtable_client()
-        .get_live_object_versions(object, before_wrap, 10, true)
+        .object_versions_v2_stream(
+            object,
+            SequenceNumber::MIN..=wrap.lamport_version(),
+            10,
+            true,
+            false,
+        )
         .await?
-        .into_iter()
-        .map(|o| o.version())
-        .collect();
+        .map_ok(|(version, row)| match row {
+            ObjectVersionRow::Live(_) => (version, ObjectStatus::Live),
+            ObjectVersionRow::Tombstone(tombstone) => (version, tombstone.status),
+        })
+        .try_collect()
+        .await?;
     assert_eq!(
-        page,
-        vec![set_value.lamport_version(), create.lamport_version()]
+        up_to_wrap,
+        vec![
+            (wrap.lamport_version(), ObjectStatus::Wrapped),
+            (set_value.lamport_version(), ObjectStatus::Live),
+            (create.lamport_version(), ObjectStatus::Live),
+        ],
     );
 
     Ok(())

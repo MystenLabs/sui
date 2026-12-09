@@ -554,7 +554,7 @@ async fn test_object_reads_match_between_fullnode_and_kv_rpc() {
         },
         OffchainClusterConfig {
             kv_rpc_config: KvRpcConfig {
-                enable_object_at_checkpoint: Some(true),
+                enable_objects_v2: Some(true),
                 ..Default::default()
             },
             ..Default::default()

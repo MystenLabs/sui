@@ -17,9 +17,9 @@ use sui_kvstore::CHECKPOINTS_BY_DIGEST_PIPELINE;
 use sui_kvstore::CHECKPOINTS_PIPELINE;
 use sui_kvstore::EPOCH_END_PIPELINE;
 use sui_kvstore::EPOCH_START_PIPELINE;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
 use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::OBJECTS_PIPELINE;
+use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::PACKAGES_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PACKAGES_BY_ID_PIPELINE;
 use sui_kvstore::PACKAGES_PIPELINE;
@@ -38,7 +38,6 @@ pub(crate) enum Pipeline {
     CheckpointsByDigest,
     Transactions,
     Objects,
-    ObjectTombstones,
     ObjectVersionsByCheckpoint,
     EpochStart,
     EpochEnd,
@@ -50,6 +49,7 @@ pub(crate) enum Pipeline {
     TransactionBitmap,
     EventBitmap,
     ProtocolConfigsV2,
+    ObjectsV2,
 }
 
 impl Pipeline {
@@ -66,17 +66,16 @@ impl Pipeline {
     ) -> Option<&'static str> {
         let [transaction_bitmap, event_bitmap] = sui_kvstore::bitmap_index_pipelines(bitmap_schema);
         let AlphaFeatures {
-            object_at_checkpoint,
             protocol_configs_v2,
+            objects_v2,
         } = alpha_features;
         let (name, served) = match self {
             Self::Checkpoints => (CHECKPOINTS_PIPELINE, true),
             Self::CheckpointsByDigest => (CHECKPOINTS_BY_DIGEST_PIPELINE, true),
             Self::Transactions => (TRANSACTIONS_PIPELINE, true),
             Self::Objects => (OBJECTS_PIPELINE, true),
-            Self::ObjectTombstones => (OBJECT_TOMBSTONES_PIPELINE, object_at_checkpoint),
             Self::ObjectVersionsByCheckpoint => {
-                (OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, object_at_checkpoint)
+                (OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, objects_v2)
             }
             Self::EpochStart => (EPOCH_START_PIPELINE, true),
             Self::EpochEnd => (EPOCH_END_PIPELINE, true),
@@ -88,6 +87,7 @@ impl Pipeline {
             Self::TransactionBitmap => (transaction_bitmap, true),
             Self::EventBitmap => (event_bitmap, true),
             Self::ProtocolConfigsV2 => (PROTOCOL_CONFIGS_V2_PIPELINE, protocol_configs_v2),
+            Self::ObjectsV2 => (OBJECTS_V2_PIPELINE, objects_v2),
         };
         served.then_some(name)
     }
@@ -268,9 +268,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let alpha = [
-            Pipeline::ObjectTombstones,
             Pipeline::ObjectVersionsByCheckpoint,
             Pipeline::ProtocolConfigsV2,
+            Pipeline::ObjectsV2,
         ];
 
         let default = served(AlphaFeatures::default());
@@ -297,7 +297,7 @@ mod tests {
         let watermarks = served
             .watermarks(|name| match name {
                 OBJECTS_PIPELINE => Some(at(3)),
-                OBJECT_TOMBSTONES_PIPELINE => panic!("unserved pipeline {name} was asked for"),
+                OBJECTS_V2_PIPELINE => panic!("unserved pipeline {name} was asked for"),
                 _ => Some(at(5)),
             })
             .expect("every served pipeline has a watermark");
@@ -323,10 +323,10 @@ mod tests {
                 timestamp_ms: 52_000,
             }
         );
-        // The object tombstones pipeline is not served without `object_at_checkpoint`.
+        // The objects v2 pipeline is not served without `objects_v2`.
         assert_eq!(
             watermarks
-                .watermark(&[Pipeline::Objects, Pipeline::ObjectTombstones])
+                .watermark(&[Pipeline::Objects, Pipeline::ObjectsV2])
                 .checkpoint,
             60
         );

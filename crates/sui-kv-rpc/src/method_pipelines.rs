@@ -22,19 +22,14 @@ const CHECKPOINT: &[Pipeline] = &[Checkpoints, CheckpointsByDigest, Transactions
 /// Transaction lookups by digest: the transaction rows, and the objects their read mask asks for.
 const TRANSACTION: &[Pipeline] = &[Transactions, Objects];
 
-/// Object reads: the latest row, an exact version, or a version at a checkpoint through the
-/// version index. The `objects` table holds tombstones too.
-const OBJECT: &[Pipeline] = &[Objects, ObjectTombstones, ObjectVersionsByCheckpoint];
+/// `GetObject`, `BatchGetObjects` and `ListObjectVersions`: the latest row or an exact version
+/// from `objects` without `objects_v2`, and with it every row, live or removed, from `objects_v2`,
+/// with the version index for reads at a checkpoint and for the edges of a listing's window.
+const OBJECT: &[Pipeline] = &[Objects, ObjectVersionsByCheckpoint, ObjectsV2];
 
-/// `GetEpoch`: the epoch rows, the running epoch's system state at the served height, and its
-/// protocol config.
-const EPOCH: &[Pipeline] = &[
-    EpochStart,
-    EpochEnd,
-    Objects,
-    ObjectVersionsByCheckpoint,
-    ProtocolConfigsV2,
-];
+/// `GetEpoch`: the epoch rows, the running epoch's system state at the served height from
+/// `objects_v2`, and its protocol config.
+const EPOCH: &[Pipeline] = &[EpochStart, EpochEnd, ObjectsV2, ProtocolConfigsV2];
 
 /// `GetProtocolConfig`: the served epoch's protocol version and that version's row.
 const PROTOCOL_CONFIG: &[Pipeline] = &[EpochStart, ProtocolConfigsV2];
@@ -128,7 +123,7 @@ mod tests {
     use crate::KvRpcServer;
     use crate::served_watermarks::ServedPipelines;
     use crate::served_watermarks::testing::served_watermarks;
-    use crate::v2::test_utils::OBJECT_AT_CHECKPOINT;
+    use crate::v2::test_utils::OBJECTS_V2;
 
     /// Every method of the services kv-rpc mounts needs an entry, and every entry must name one:
     /// a method missing from the table would wait for every pipeline, and an entry for a method
@@ -172,20 +167,21 @@ mod tests {
     fn lagging_alpha_pipeline_holds_back_only_its_readers_when_served() {
         let height = |alpha_features, path| {
             let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
-            served_watermarks(
-                &served,
-                |pipeline| {
-                    if pipeline == ObjectTombstones { 10 } else { 50 }
-                },
-            )
+            served_watermarks(&served, |pipeline| {
+                if pipeline == ObjectVersionsByCheckpoint {
+                    10
+                } else {
+                    50
+                }
+            })
             .watermark(pipelines_read_by(path))
             .checkpoint
         };
         let get_object = "/sui.rpc.v2.LedgerService/GetObject";
         let get_transaction = "/sui.rpc.v2.LedgerService/GetTransaction";
 
-        assert_eq!(height(OBJECT_AT_CHECKPOINT, get_object), 10);
-        assert_eq!(height(OBJECT_AT_CHECKPOINT, get_transaction), 50);
+        assert_eq!(height(OBJECTS_V2, get_object), 10);
+        assert_eq!(height(OBJECTS_V2, get_transaction), 50);
         assert_eq!(height(AlphaFeatures::default(), get_object), 50);
         assert_eq!(
             height(
@@ -196,10 +192,44 @@ mod tests {
         );
         assert_eq!(
             height(
-                OBJECT_AT_CHECKPOINT,
+                OBJECTS_V2,
                 "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
             ),
             10
         );
+    }
+
+    /// A lagging `objects_v2` pipeline holds back the object reads, object version listings and
+    /// `GetEpoch` on a replica that serves it, but no method that does not read it.
+    #[test]
+    fn lagging_objects_v2_holds_back_object_reads_and_epochs_only() {
+        let height = |alpha_features, method: &str| {
+            let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
+            served_watermarks(
+                &served,
+                |pipeline| {
+                    if pipeline == ObjectsV2 { 10 } else { 50 }
+                },
+            )
+            .watermark(pipelines_read_by(&format!(
+                "/sui.rpc.v2.LedgerService/{method}"
+            )))
+            .checkpoint
+        };
+        for (method, held_back) in [
+            ("GetObject", true),
+            ("BatchGetObjects", true),
+            ("ListObjectVersions", true),
+            ("GetEpoch", true),
+            ("GetTransaction", false),
+            ("GetCheckpoint", false),
+        ] {
+            assert_eq!(
+                height(OBJECTS_V2, method),
+                if held_back { 10 } else { 50 },
+                "{method}",
+            );
+            assert_eq!(height(AlphaFeatures::default(), method), 50, "{method}");
+        }
     }
 }

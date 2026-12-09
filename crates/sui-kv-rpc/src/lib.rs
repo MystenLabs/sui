@@ -306,12 +306,13 @@ pub struct KvRpcServer {
     pub(crate) request_bigtable_concurrency: usize,
     pub(crate) monotonic_read_wait_timeout: Duration,
     pub(crate) stages: StagesConfig,
-    /// The alpha-pipeline features this instance serves. Without `object_at_checkpoint`, it
-    /// rejects `at_checkpoint` and `max_version` object reads, every `ListObjectVersions` request
-    /// and the running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
+    /// The alpha-pipeline features this instance serves. Without `objects_v2`, it rejects object
+    /// reads bounded by a checkpoint or a version, every `ListObjectVersions` request and the
+    /// running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
     /// `GetProtocolConfig` and computes `GetEpoch`'s `protocol_config` from the configs compiled
     /// into this binary. Each refusal is `Unimplemented` (`NOT_SERVED_HERE`, cause
-    /// `disabled_by_config`).
+    /// `disabled_by_config`). With `objects_v2`, every object row comes from the `objects_v2`
+    /// table.
     alpha_features: AlphaFeatures,
 }
 

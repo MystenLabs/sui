@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! [`ObjectStatus`], stored as one byte by the `object_versions_by_checkpoint` table and by
-//! tombstone rows in the `objects` table, and [`removed_objects`], which derives the removal
-//! statuses from transaction effects for the pipelines that write those tables.
+//! tombstone rows in the `objects` and `objects_v2` tables, and [`removed_objects`], which derives
+//! the removal statuses from transaction effects for the pipelines that write
+//! `object_versions_by_checkpoint` and `objects_v2`.
 
 use anyhow::{Result, bail};
 use sui_types::base_types::{ObjectID, SequenceNumber};
@@ -15,10 +16,11 @@ pub enum ObjectStatus {
     /// The object exists; its contents are in the `objects` table at that version.
     Live,
     /// The object was deleted at that version, including an object unwrapped and deleted by the
-    /// same transaction. The `objects` row at that version, if written, is a tombstone.
+    /// same transaction. The `objects_v2` row at that version is a tombstone, and so is the
+    /// `objects` row, if written.
     Deleted,
-    /// The object was wrapped into another object at that version. The `objects` row at that
-    /// version, if written, is a tombstone.
+    /// The object was wrapped into another object at that version. The `objects_v2` row at that
+    /// version is a tombstone, and so is the `objects` row, if written.
     Wrapped,
 }
 
