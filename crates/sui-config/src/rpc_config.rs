@@ -180,9 +180,10 @@ pub struct RpcConfig {
 
     /// How long, in milliseconds, a request carrying `x-sui-min-checkpoint`
     /// waits for this node to reach that checkpoint before it is refused with
-    /// `UNAVAILABLE`. On a fullnode it must be shorter than `grpc-timeout-ms`,
-    /// so the server's own timeout never ends a wait. A request whose
-    /// `grpc-timeout` ends during the wait gets `DEADLINE_EXCEEDED` instead.
+    /// `UNAVAILABLE`. On a fullnode that waits (`monotonic-read-max-lag-checkpoints`
+    /// above 0), it must be shorter than `grpc-timeout-ms`, so the server's own
+    /// timeout never ends a wait. A request whose `grpc-timeout` ends during the
+    /// wait gets `DEADLINE_EXCEEDED` instead.
     ///
     /// Defaults to 500.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,8 +285,9 @@ impl RpcConfig {
         }
         // The server's timeout starts before the wait, so a wait as long as it would end with
         // `DEADLINE_EXCEEDED`, which clients do not retry on another replica. Validators ignore
-        // `x-sui-min-checkpoint` and never wait.
+        // `x-sui-min-checkpoint`, and a maximum lag of 0 refuses instead of waiting.
         if !self.enable_validator_rpc()
+            && self.monotonic_read_max_lag_checkpoints() > 0
             && let Some(grpc_timeout) = self.grpc_timeout()
         {
             let wait = self.monotonic_read_wait_timeout();
@@ -556,6 +558,13 @@ mod monotonic_read_tests {
             ..fullnode(None, Some(400))
         };
         assert!(validator.validate().is_ok());
+
+        // A node that never waits takes any server timeout.
+        let never_waits = RpcConfig {
+            monotonic_read_max_lag_checkpoints: Some(0),
+            ..fullnode(None, Some(400))
+        };
+        assert!(never_waits.validate().is_ok());
     }
 }
 
