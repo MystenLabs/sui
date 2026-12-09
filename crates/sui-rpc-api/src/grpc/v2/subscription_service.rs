@@ -892,6 +892,7 @@ fn render_checkpoint_message(
             service.annotate_checkpoint_transaction(
                 message,
                 tx,
+                checkpoint.summary().sequence_number,
                 object_set,
                 &tx_mask,
                 &mut json_budget,
@@ -956,6 +957,7 @@ fn render_executed_transaction_message(
     service.annotate_checkpoint_transaction(
         &mut message,
         tx,
+        checkpoint,
         object_set,
         read_mask,
         &mut json_budget,

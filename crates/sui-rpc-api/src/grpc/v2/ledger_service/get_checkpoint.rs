@@ -236,6 +236,7 @@ fn render_checkpoint(
                         service.annotate_checkpoint_transaction(
                             &mut transaction,
                             &t,
+                            sequence_number,
                             &checkpoint_data.object_set,
                             &submask,
                             &mut json_budget,

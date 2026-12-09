@@ -6,7 +6,7 @@ use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
 use crate::error::InsufficientGasBalanceError;
-use crate::grpc::v2::render::RenderContext;
+use crate::grpc::v2::render::{ExecutedAt, RenderContext};
 use itertools::Itertools;
 use sui_protocol_config::ProtocolConfig;
 use sui_protocol_config::ProtocolVersion;
@@ -297,6 +297,7 @@ pub fn simulate_transaction(
                     &unchanged_loaded_runtime_objects,
                     &objects,
                     &mask,
+                    ExecutedAt::LatestState,
                 )
             });
 
@@ -824,7 +825,7 @@ fn simulation_failure_error(service: &RpcService, failure: ExecutionFailure) -> 
     // Move aborts.
     let mut effects = TransactionEffects::default();
     effects.status = Some(ExecutionStatus::Failure(failure).into());
-    service.render_clever_error(&mut effects);
+    service.render_clever_error(&mut effects, ExecutedAt::LatestState);
     let execution_error = effects
         .status
         .and_then(|status| status.error)
