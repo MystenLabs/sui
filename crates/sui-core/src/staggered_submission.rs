@@ -187,6 +187,7 @@ impl SignalClock {
 /// to the highest band whose enter ratio the window meets. Leaving level 0 also
 /// requires at least `min_excess_copies` in the window. On a quiet network the ratio
 /// has a small denominator, and this floor keeps that noise from turning staggering on.
+/// The time clock sets it to zero and relies on the volume floor instead.
 ///
 /// A window whose consensus commits hold fewer than `min_consensus_user_txns` user
 /// transactions, duplicates included, is a low-volume window. The signal does not
@@ -194,7 +195,7 @@ impl SignalClock {
 /// the exit dwell. This limits staggering to periods of high consensus load. Both floors
 /// are sums over the window, so one large commit passes them only if it carries a full
 /// window's worth of transactions. With the time clock the window has a fixed duration,
-/// so the floors are fixed rates per second whatever the commit rate is.
+/// so the volume floor is a fixed rate per second whatever the commit rate is.
 ///
 /// Staggering suppresses the duplication that the window measures. The ratio therefore
 /// drops soon after activation even when the attack continues, and an exit ratio alone
@@ -293,7 +294,6 @@ impl SignalConfig {
         .iter()
         .any(Option::is_some);
         let time_fields_set = [
-            config.staggered_submission_signal_min_excess_copies_per_second_as_option(),
             config
                 .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option(),
             config.staggered_submission_signal_exit_dwell_ms_as_option(),
@@ -362,8 +362,8 @@ impl SignalConfig {
         }
     }
 
-    /// Uses the time clock. The protocol config gives the floors per second, and the
-    /// signal compares the window's totals with these values times the window duration.
+    /// Uses the time clock. The protocol config gives the volume floor per second, and
+    /// the signal compares the window's total with it times the window duration.
     fn with_time_clock(
         config: &ProtocolConfig,
         window_ms: u64,
@@ -373,13 +373,6 @@ impl SignalConfig {
         let max_commit_gap_ms = config
             .staggered_submission_signal_max_commit_gap_ms_as_option()
             .expect("the time clock needs staggered_submission_signal_max_commit_gap_ms");
-        let min_excess_copies = per_window(
-            config
-                .staggered_submission_signal_min_excess_copies_per_second_as_option()
-                .expect(
-                    "the time clock needs staggered_submission_signal_min_excess_copies_per_second",
-                ),
-        );
         let min_consensus_user_txns = per_window(
             config
                 .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option()
@@ -394,7 +387,8 @@ impl SignalConfig {
         Self {
             clock: SignalClock::CommitTimeMs { max_commit_gap_ms },
             window: window_ms,
-            min_excess_copies,
+            // The volume floor alone gates escalation.
+            min_excess_copies: 0,
             min_consensus_user_txns,
             exit_dwell,
             bands,
@@ -1426,10 +1420,7 @@ mod tests {
                 config.set_staggered_submission_signal_exit_dwell_commits_for_testing(6_000)
             }),
         ];
-        let time_fields: [(&str, Set); 4] = [
-            ("min_excess_copies_per_second", |config| {
-                config.set_staggered_submission_signal_min_excess_copies_per_second_for_testing(30)
-            }),
+        let time_fields: [(&str, Set); 3] = [
             ("min_consensus_user_transactions_per_second", |config| {
                 config
                     .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
@@ -1470,7 +1461,6 @@ mod tests {
 
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
         config.disable_staggered_submission_signal_window_ms_for_testing();
-        config.disable_staggered_submission_signal_min_excess_copies_per_second_for_testing();
         config
             .disable_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing();
         config.disable_staggered_submission_signal_exit_dwell_ms_for_testing();
@@ -1551,14 +1541,10 @@ mod tests {
         use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 
         type Disable = fn(&mut ProtocolConfig);
-        let disables: [(&str, Disable); 4] = [
+        let disables: [(&str, Disable); 3] = [
             (
                 "staggered_submission_signal_max_commit_gap_ms",
                 ProtocolConfig::disable_staggered_submission_signal_max_commit_gap_ms_for_testing,
-            ),
-            (
-                "staggered_submission_signal_min_excess_copies_per_second",
-                ProtocolConfig::disable_staggered_submission_signal_min_excess_copies_per_second_for_testing,
             ),
             (
                 "staggered_submission_signal_min_consensus_user_transactions_per_second",
@@ -1608,7 +1594,7 @@ mod tests {
             v147.exit_dwell * COMMITS_PER_SECOND / 1_000,
             v144.exit_dwell
         );
-        assert_eq!(v147.min_excess_copies, v144.min_excess_copies);
+        assert_eq!(v147.min_excess_copies, 0);
         assert_eq!(v147.bands, v144.bands);
         // The v147 volume floor is 12,000 user transactions per second. At 15 commits
         // per second v144's floor is 15,000 per second.
@@ -1623,16 +1609,19 @@ mod tests {
         };
         assert!(max_commit_gap_ms >= 500, "{max_commit_gap_ms}");
 
-        // On testnet the v147 volume floor equals v144's.
-        let testnet = |version| {
-            SignalConfig::from_protocol_config(&ProtocolConfig::get_for_version(
-                ProtocolVersion::new(version),
-                Chain::Testnet,
-            ))
-        };
+        // Testnet's volume floor is 1,000 user transactions per second, well above its
+        // normal traffic, and the rest matches mainnet.
+        let testnet = SignalConfig::from_protocol_config(&ProtocolConfig::get_for_version(
+            ProtocolVersion::new(147),
+            Chain::Testnet,
+        ));
+        assert_eq!(testnet.min_consensus_user_txns, 1_000 * v147.window / 1_000);
         assert_eq!(
-            testnet(147).min_consensus_user_txns,
-            testnet(144).min_consensus_user_txns
+            SignalConfig {
+                min_consensus_user_txns: v147.min_consensus_user_txns,
+                ..testnet
+            },
+            v147
         );
         // Devnet and local networks use the mainnet values.
         assert_eq!(
@@ -1661,17 +1650,14 @@ mod tests {
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
         config.set_staggered_submission_signal_window_ms_for_testing(2_500);
         config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_000);
-        config.set_staggered_submission_signal_min_excess_copies_per_second_for_testing(3);
         config
             .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
-                1,
+                3,
             );
         let signal_config = SignalConfig::from_protocol_config(&config);
         // 3 * 2,500 / 1,000 rounds 7.5 down to 7. Rounding the window to whole seconds
         // first would give 6.
-        assert_eq!(signal_config.min_excess_copies, 7);
-        // 1 * 2,500 / 1,000 rounds 2.5 down to 2.
-        assert_eq!(signal_config.min_consensus_user_txns, 2);
+        assert_eq!(signal_config.min_consensus_user_txns, 7);
     }
 
     #[test]
@@ -1696,10 +1682,7 @@ mod tests {
             }
         );
         assert_eq!(config.window, window_ms);
-        assert_eq!(
-            config.min_excess_copies,
-            latest.staggered_submission_signal_min_excess_copies_per_second() * window_ms / 1_000
-        );
+        assert_eq!(config.min_excess_copies, 0);
         assert_eq!(
             config.min_consensus_user_txns,
             latest.staggered_submission_signal_min_consensus_user_transactions_per_second()

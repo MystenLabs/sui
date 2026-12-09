@@ -459,7 +459,8 @@ const MAINNET_USDB: &str =
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
 //              Measure the staggered-submission signal's window and exit dwell in
-//              consensus commit time, and set its floors per second instead of per commit.
+//              consensus commit time, set its volume floor per second instead of per
+//              commit, and drop its excess-copy floor.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -2441,12 +2442,9 @@ pub struct ProtocolConfig {
     /// Duration of the staggered-submission signal's window, in milliseconds of consensus
     /// commit time. A version that sets it measures the window and the exit dwell with
     /// commit timestamps, and the commit-based window, dwell and floors above must be
-    /// unset.
+    /// unset. The time clock has no excess-copy floor: the volume floor alone decides
+    /// whether the network is busy enough for the signal to escalate.
     staggered_submission_signal_window_ms: Option<u64>,
-    /// Excess copies per second of commit time that the signal requires before it turns
-    /// on. The signal compares the window's total with
-    /// `rate * staggered_submission_signal_window_ms / 1000`, rounded down.
-    staggered_submission_signal_min_excess_copies_per_second: Option<u64>,
     /// User transactions per second of commit time, duplicates included, that the
     /// signal requires. The signal compares the window's total with
     /// `rate * staggered_submission_signal_window_ms / 1000`, rounded down. Below that
@@ -3423,7 +3421,6 @@ impl ProtocolConfig {
             staggered_submission_signal_min_consensus_user_transactions_per_commit: None,
             staggered_submission_signal_exit_dwell_commits: None,
             staggered_submission_signal_window_ms: None,
-            staggered_submission_signal_min_excess_copies_per_second: None,
             staggered_submission_signal_min_consensus_user_transactions_per_second: None,
             staggered_submission_signal_exit_dwell_ms: None,
             staggered_submission_signal_max_commit_gap_ms: None,
@@ -5272,19 +5269,20 @@ impl ProtocolConfig {
                     // The staggering signal measures its window and dwell in consensus
                     // commit time instead of commits. Under load mainnet commits 10 to 13
                     // times per second instead of about 15, and a per-commit floor then
-                    // admits a lower rate per second. These values keep v144's behaviour
-                    // at 15 commits per second: a 40 s window (600 commits), a dwell of
-                    // about 6.7 minutes (6000 commits), 2 excess copies per commit and
-                    // 1000 user transactions per commit, except that the volume floor
-                    // is 12,000 per second, the rate at which v144's floor turned on
-                    // under load in the 2026-11-04 to 2026-11-19 mainnet replay.
+                    // admits a lower rate per second. The window and dwell keep v144's
+                    // behaviour at 15 commits per second: a 40 s window (600 commits)
+                    // and a dwell of about 6.7 minutes (6000 commits). The volume floor
+                    // is 12,000 user transactions per second, the rate at which v144's
+                    // floor turned on under load in the 2026-11-04 to 2026-11-19 mainnet
+                    // replay. The time clock has no excess-copy floor. On a network this
+                    // busy a band 1 ratio already means hundreds of excess copies per
+                    // second, so the volume floor alone gates escalation.
                     cfg.staggered_submission_signal_window_commits = None;
                     cfg.staggered_submission_signal_min_excess_copies_per_commit = None;
                     cfg.staggered_submission_signal_min_consensus_user_transactions_per_commit =
                         None;
                     cfg.staggered_submission_signal_exit_dwell_commits = None;
                     cfg.staggered_submission_signal_window_ms = Some(40_000);
-                    cfg.staggered_submission_signal_min_excess_copies_per_second = Some(30);
                     cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
                         Some(12_000);
                     cfg.staggered_submission_signal_exit_dwell_ms = Some(400_000);
@@ -5295,10 +5293,11 @@ impl ProtocolConfig {
                     // eighth of the window.
                     cfg.staggered_submission_signal_max_commit_gap_ms = Some(5_000);
                     if chain == Chain::Testnet {
-                        // This keeps v144's testnet floor of 5 user transactions per
-                        // commit at 15 commits per second.
+                        // Testnet carries about 12 user transactions per second and at
+                        // most 22 over 2026-10-31 to 2026-11-30. A floor of 1,000 keeps
+                        // the signal off outside load tests that exercise staggering.
                         cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
-                            Some(75);
+                            Some(1_000);
                     }
                 }
                 // Use this template when making changes:

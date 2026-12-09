@@ -283,10 +283,12 @@ async fn late_copies_activate_band_two(
 ) {
     let (state, mut setup, transaction) = setup_for_clock(clock, 1).await;
     let epoch_store = state.epoch_store_for_testing();
+    // The time clock has no excess floor, so one excess copy is enough there.
     let min_excess_copies = epoch_store
         .staggered_submission()
         .config()
-        .min_excess_copies;
+        .min_excess_copies
+        .max(1);
     commit_copies(&mut setup, &transaction, 1, 1).await;
     assert_eq!(setup.metrics.staggered_submission_active.get(), 0);
 
@@ -330,6 +332,8 @@ async fn volume_floor_delays_activation_until_the_window_has_enough_transactions
     .await;
     let epoch_store = state.epoch_store_for_testing();
     let config = epoch_store.staggered_submission().config().clone();
+    assert_eq!(config.min_excess_copies, 0);
+    let excess_copies = 1;
     assert_eq!(
         config.min_consensus_user_txns,
         min_consensus_user_transactions_per_second
@@ -339,28 +343,22 @@ async fn volume_floor_delays_activation_until_the_window_has_enough_transactions
             / 1_000
     );
 
-    // The excess copies pass the excess floor and band 2's ratio. The window holds
-    // three more user transactions than that, which is below the volume floor.
+    // The excess copy passes band 2's ratio. The window holds three more user
+    // transactions than that, which is below the volume floor.
     commit_copies(&mut setup, &transaction, 1, 1).await;
-    commit_copies(
-        &mut setup,
-        &transaction,
-        2,
-        config.min_excess_copies as usize + 2,
-    )
-    .await;
+    commit_copies(&mut setup, &transaction, 2, excess_copies as usize + 2).await;
     assert_eq!(
         setup
             .metrics
             .staggered_submission_excess_copies
             .get_sample_sum(),
-        config.min_excess_copies as f64,
+        excess_copies as f64,
     );
     assert_eq!(setup.metrics.staggered_submission_signal_band.get(), 0);
     assert_eq!(setup.metrics.staggered_submission_active.get(), 0);
 
     // The first copy and the two free duplicates count towards the volume floor.
-    let window_consensus_user_txns = config.min_excess_copies + 3;
+    let window_consensus_user_txns = excess_copies + 3;
     assert_eq!(
         setup
             .metrics
@@ -667,11 +665,13 @@ async fn dwell_follows_commit_time_and_caps_a_stall() {
         config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_000);
     })
     .await;
+    // The time clock has no excess floor, so one excess copy is enough.
     let min_excess_copies = state
         .epoch_store_for_testing()
         .staggered_submission()
         .config()
-        .min_excess_copies;
+        .min_excess_copies
+        .max(1);
     let band = setup.metrics.staggered_submission_signal_band.clone();
     let epoch_start_ms = epoch_start_ms(&setup);
     let at = |seconds: u64| epoch_start_ms + seconds * 1_000;
