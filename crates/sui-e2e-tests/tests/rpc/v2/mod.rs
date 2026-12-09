@@ -23,6 +23,7 @@ use sui_types::storage::RpcIndexes;
 use sui_types::transaction::{TransactionData, TransactionKind};
 
 mod ledger_service;
+mod monotonic_reads;
 mod move_package_service;
 mod signature_verification_service;
 mod state_service;

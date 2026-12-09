@@ -11,8 +11,13 @@ use crate::RpcService;
 use crate::error::ObjectNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::monotonic_read::AdmittedFloor;
+use crate::monotonic_read::GroupHeight;
+use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
+use crate::monotonic_read::floor_not_reached;
 use crate::reader::AtCheckpointUpperBound;
 use crate::reader::StateReader;
+use crate::reader::not_ready;
 use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -186,31 +191,22 @@ pub fn validate_get_object_requests(
     Ok((requests, read_mask))
 }
 
+/// `admitted` is what the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn get_object(
     service: &RpcService,
     mut request: GetObjectRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<GetObjectResponse, RpcError> {
     let read_mask = request.read_mask.take();
     let (requests, read_mask) =
         validate_get_object_requests(std::slice::from_ref(&request), read_mask, false)?;
-    let upper_bound = load_at_checkpoint_upper_bound(service, &requests)?;
-    let (object_id, selector) = requests[0];
-    let render_context = RenderContext::empty(&service.reader);
-    let read = get_object_impl(
-        service,
-        object_id,
-        selector,
-        upper_bound.as_ref(),
-        &read_mask,
-        &render_context,
-    );
-    let mut results = resolve_missing_versions(service, &requests, vec![read])?;
-    apply_at_checkpoint_lower_bound(service, &requests, upper_bound.as_ref(), &mut results)?;
+    let mut results = read_objects(service, &requests, &read_mask, admitted)?;
     // One request, so one result.
     results.swap_remove(0).map(GetObjectResponse::new)
 }
 
+/// `admitted` is as for [`get_object`].
 #[tracing::instrument(skip(service))]
 pub fn batch_get_objects(
     service: &RpcService,
@@ -219,6 +215,7 @@ pub fn batch_get_objects(
         read_mask,
         ..
     }: BatchGetObjectsRequest,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<BatchGetObjectsResponse, RpcError> {
     if requests.len() > MAX_BATCH_REQUESTS {
         return Err(RpcError::new(
@@ -228,25 +225,7 @@ pub fn batch_get_objects(
     }
 
     let (requests, read_mask) = validate_get_object_requests(&requests, read_mask, true)?;
-
-    let upper_bound = load_at_checkpoint_upper_bound(service, &requests)?;
-    let render_context = RenderContext::empty(&service.reader);
-    let reads: Vec<_> = requests
-        .iter()
-        .map(|&(object_id, selector)| {
-            get_object_impl(
-                service,
-                object_id,
-                selector,
-                upper_bound.as_ref(),
-                &read_mask,
-                &render_context,
-            )
-        })
-        .collect();
-    let mut results = resolve_missing_versions(service, &requests, reads)?;
-    apply_at_checkpoint_lower_bound(service, &requests, upper_bound.as_ref(), &mut results)?;
-    let objects = results
+    let objects = read_objects(service, &requests, &read_mask, admitted)?
         .into_iter()
         .map(|result| match result {
             Ok(object) => GetObjectResult::new_object(object),
@@ -254,6 +233,37 @@ pub fn batch_get_objects(
         })
         .collect();
     Ok(BatchGetObjectsResponse::new(objects))
+}
+
+/// Reads every item of a validated request, one result per item, then applies
+/// [`refuse_out_of_range_below_floor`] if the wait layer admitted the request.
+fn read_objects(
+    service: &RpcService,
+    requests: &[(Address, ObjectSelector)],
+    read_mask: &FieldMaskTree,
+    admitted: Option<AdmittedFloor>,
+) -> Result<Vec<Result<Object, RpcError>>, RpcError> {
+    let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
+    let render_context = RenderContext::empty(&service.reader);
+    let reads = requests
+        .iter()
+        .map(|&(object_id, selector)| {
+            get_object_impl(
+                service,
+                object_id,
+                selector,
+                upper_bound.as_ref(),
+                read_mask,
+                &render_context,
+            )
+        })
+        .collect();
+    let mut results = resolve_missing_versions(service, requests, reads)?;
+    apply_at_checkpoint_lower_bound(service, requests, upper_bound.as_ref(), &mut results)?;
+    if let Some(admitted) = admitted {
+        refuse_out_of_range_below_floor(&results, admitted)?;
+    }
+    Ok(results)
 }
 
 /// Before the reads, once per request, refuse the whole request if this node cannot serve one
@@ -280,6 +290,49 @@ fn load_at_checkpoint_upper_bound(
         service.reader.require_rpc_index_history()?;
     }
     Ok(None)
+}
+
+/// Refuses the request if one of `results` is `OUT_OF_RANGE`, other than `VERSION_NOT_RETAINED`,
+/// and the History height was below the floor when the wait layer admitted the request:
+/// [`floor_not_reached`], or [`not_ready`] with History's cause if History was not ready.
+///
+/// The wait layer admits `GetObject` and `BatchGetObjects` at the Tip height, min(executed
+/// checkpoint, live indexes), but some of their answers depend on every rpc index: a read at a
+/// checkpoint is answered only up to the checkpoint they have all committed, and on a pruned node
+/// a deletion or wrap the indexes have not recorded yet looks pruned. Both answer `OUT_OF_RANGE`,
+/// which clients do not retry. Once the History height reached the floor, every rpc index had
+/// committed it before these reads, so such an answer stands. Before that, it may come from the
+/// indexes' lag; the client has seen the floor, so a replica whose indexes have reached it
+/// answers the retry, with the same `OUT_OF_RANGE` if that answer was right.
+/// `VERSION_NOT_RETAINED` depends only on the node's configuration and its newest entry for the
+/// object, never on the indexes, so it always stands.
+fn refuse_out_of_range_below_floor<T>(
+    results: &[Result<T, RpcError>],
+    AdmittedFloor { floor, history }: AdmittedFloor,
+) -> Result<(), RpcError> {
+    let may_depend_on_index_lag = |error: &RpcError| {
+        error.code() == tonic::Code::OutOfRange
+            && !error.has_reason(ErrorReason::VersionNotRetained)
+    };
+    if matches!(history, GroupHeight::Ready(height) if height >= floor)
+        || !results
+            .iter()
+            .any(|result| result.as_ref().is_err_and(may_depend_on_index_lag))
+    {
+        return Ok(());
+    }
+    Err(match history {
+        GroupHeight::Ready(height) => floor_not_reached(floor, Some(height)),
+        GroupHeight::NotReady(cause) => not_ready(
+            cause,
+            format!(
+                "this replica's rpc indexes are not ready ({}), so it cannot confirm an \
+                 out-of-range answer for {X_SUI_MIN_CHECKPOINT} {floor}; retry, preferably on \
+                 another replica",
+                cause.as_str(),
+            ),
+        ),
+    })
 }
 
 /// After the reads: answer every item whose read found a version missing (`Ok(None)` from
@@ -2138,13 +2191,16 @@ mod version_without_history_tests {
     fn without_history_only_the_latest_version_is_served() {
         let (service, id) = store_with_two_versions(false);
 
-        assert_eq!(version_of(get_object(&service, request(id, None))), 2);
-        assert_eq!(version_of(get_object(&service, request(id, Some(2)))), 2);
-        assert_version_not_retained(get_object(&service, request(id, Some(1))).unwrap_err());
-        let error = get_object(&service, request(id, Some(3))).unwrap_err();
+        assert_eq!(version_of(get_object(&service, request(id, None), None)), 2);
+        assert_eq!(
+            version_of(get_object(&service, request(id, Some(2)), None)),
+            2
+        );
+        assert_version_not_retained(get_object(&service, request(id, Some(1)), None).unwrap_err());
+        let error = get_object(&service, request(id, Some(3)), None).unwrap_err();
         assert_eq!(error.into_status_proto().code, tonic::Code::NotFound as i32);
         let missing = Address::new([2; 32]);
-        let error = get_object(&service, request(missing, Some(1))).unwrap_err();
+        let error = get_object(&service, request(missing, Some(1)), None).unwrap_err();
         assert_eq!(error.into_status_proto().code, tonic::Code::NotFound as i32);
 
         let mut batch = BatchGetObjectsRequest::default();
@@ -2155,7 +2211,7 @@ mod version_without_history_tests {
             request(missing, Some(1)),
         ];
         batch.read_mask = Some(FieldMask::from_str("object_id,version"));
-        let response = batch_get_objects(&service, batch).unwrap();
+        let response = batch_get_objects(&service, batch, None).unwrap();
         let [older, latest, above_latest, never_existed] = response.objects.as_slice() else {
             panic!("expected four results in {response:?}");
         };
@@ -2193,8 +2249,11 @@ mod version_without_history_tests {
     fn with_history_any_stored_version_is_served() {
         let (service, id) = store_with_two_versions(true);
 
-        assert_eq!(version_of(get_object(&service, request(id, Some(1)))), 1);
-        let error = get_object(&service, request(id, Some(3))).unwrap_err();
+        assert_eq!(
+            version_of(get_object(&service, request(id, Some(1)), None)),
+            1
+        );
+        let error = get_object(&service, request(id, Some(3)), None).unwrap_err();
         assert_eq!(error.into_status_proto().code, tonic::Code::NotFound as i32);
     }
 
@@ -2217,18 +2276,21 @@ mod version_without_history_tests {
             max_version(2, Some(0)),
         ] {
             assert_not_served_here(
-                get_object(&service, request.clone()).unwrap_err(),
+                get_object(&service, request.clone(), None).unwrap_err(),
                 NotServedHereCause::NoRpcIndexes,
             );
             let mut batch = BatchGetObjectsRequest::default();
             batch.requests = vec![self::request(id, Some(1)), request];
             batch.read_mask = Some(FieldMask::from_str("object_id,version"));
             assert_not_served_here(
-                batch_get_objects(&service, batch).unwrap_err(),
+                batch_get_objects(&service, batch, None).unwrap_err(),
                 NotServedHereCause::NoRpcIndexes,
             );
         }
-        assert_eq!(version_of(get_object(&service, request(id, Some(1)))), 1);
+        assert_eq!(
+            version_of(get_object(&service, request(id, Some(1)), None)),
+            1
+        );
     }
 
     /// A node without object version history decides an exact `version` from the object's
@@ -2239,15 +2301,15 @@ mod version_without_history_tests {
     fn without_history_a_removed_object_is_answered_from_its_tombstone() {
         let (service, id) = store_with_removal(&[1, 2], 3);
 
-        let status = get_object(&service, request(id, Some(3)))
+        let status = get_object(&service, request(id, Some(3)), None)
             .unwrap_err()
             .into_status_proto();
         assert_eq!(removed_version(&status).as_deref(), Some("3"), "{status:?}");
-        let status = get_object(&service, request(id, Some(4)))
+        let status = get_object(&service, request(id, Some(4)), None)
             .unwrap_err()
             .into_status_proto();
         assert_eq!(status.code, tonic::Code::NotFound as i32, "{status:?}");
-        assert_version_not_retained(get_object(&service, request(id, Some(2))).unwrap_err());
+        assert_version_not_retained(get_object(&service, request(id, Some(2)), None).unwrap_err());
 
         let mut batch = BatchGetObjectsRequest::default();
         batch.requests = vec![
@@ -2256,7 +2318,7 @@ mod version_without_history_tests {
             request(id, Some(2)),
         ];
         batch.read_mask = Some(FieldMask::from_str("object_id,version"));
-        let response = batch_get_objects(&service, batch).unwrap();
+        let response = batch_get_objects(&service, batch, None).unwrap();
         let statuses: Vec<_> = response
             .objects
             .iter()
@@ -2283,5 +2345,52 @@ mod version_without_history_tests {
             tonic::Code::OutOfRange as i32,
             "{response:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod admitted_floor_tests {
+    use super::*;
+    use crate::monotonic_read::assert_floor_not_reached;
+    use crate::reader::NotReadyCause;
+    use crate::reader::assert_refusal;
+    use crate::reader::version_not_retained;
+
+    /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the
+    /// floor not reached while the History height was below 7 at admission, as not ready while
+    /// History was not ready, and stands once it had reached 7. `VERSION_NOT_RETAINED` and other
+    /// answers stand however far History trailed.
+    #[test]
+    fn out_of_range_before_the_indexes_reach_the_floor_is_refused_as_retryable() {
+        let admitted = |history| AdmittedFloor { floor: 7, history };
+        let answers = |error| -> [Result<(), RpcError>; 2] { [Ok(()), Err(error)] };
+        let out_of_range = || answers(RpcError::new(tonic::Code::OutOfRange, "answer"));
+        let restoring = admitted(GroupHeight::NotReady(NotReadyCause::RestoreBackfill));
+
+        for height in [5, 6] {
+            let status = refuse_out_of_range_below_floor(
+                &out_of_range(),
+                admitted(GroupHeight::Ready(height)),
+            )
+            .unwrap_err()
+            .into_status_proto();
+            assert_floor_not_reached(&status, 7, height + 1);
+        }
+        assert_refusal(
+            refuse_out_of_range_below_floor(&out_of_range(), restoring).unwrap_err(),
+            tonic::Code::Unavailable,
+            ErrorReason::NotReady,
+            "restore_backfill",
+        );
+        for height in [7, 8] {
+            refuse_out_of_range_below_floor(&out_of_range(), admitted(GroupHeight::Ready(height)))
+                .unwrap();
+        }
+        refuse_out_of_range_below_floor(&answers(version_not_retained()), restoring).unwrap();
+        refuse_out_of_range_below_floor(
+            &answers(RpcError::new(tonic::Code::NotFound, "answer")),
+            restoring,
+        )
+        .unwrap();
     }
 }

@@ -199,6 +199,8 @@ struct DbInner {
     /// share RocksDB's statistics object with the open database, so
     /// [`Db::compaction_bytes`] reads its tickers through them.
     db_options: rocksdb::Options,
+    /// See [`Db::subscribe_cohort_committed`].
+    cohort_committed: tokio::sync::watch::Sender<Option<u64>>,
 }
 
 /// Storage for a single snapshot. The contained [`rocksdb::Snapshot`]
@@ -349,6 +351,7 @@ impl Db {
                 cf_names,
                 db,
                 db_options,
+                cohort_committed: tokio::sync::watch::Sender::new(None),
             }),
         })
     }
@@ -422,6 +425,33 @@ impl Db {
     /// [`Batch::commit`] to apply them atomically.
     pub fn batch(&self) -> Batch {
         Batch::new(self.clone())
+    }
+
+    /// A receiver of the highest checkpoint every member of the
+    /// [`Synchronizer`](crate::Synchronizer)'s snapshot cohort has
+    /// committed, `None` until the cohort finishes its first checkpoint.
+    /// It changes each time the cohort finishes one, after the
+    /// snapshot at it (if snapshots are on) has been taken, so readers
+    /// can wait on index progress instead of polling the watermarks.
+    ///
+    /// Commits below the frontier (pipelines catching up to it,
+    /// including a required member that resumed behind the others) do
+    /// not change it, and neither do writes to a database without a
+    /// synchronizer.
+    ///
+    /// It is a wake-up signal, not a watermark: once a member departs,
+    /// the remaining members keep advancing it without that member's
+    /// commits and without snapshots, so it can run ahead of what every
+    /// pipeline has committed. Readers that need the committed state
+    /// read the pipelines' watermarks when it changes.
+    pub fn subscribe_cohort_committed(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.inner.cohort_committed.subscribe()
+    }
+
+    /// Publish that every remaining snapshot-cohort member has
+    /// committed `checkpoint`. See [`Self::subscribe_cohort_committed`].
+    pub(crate) fn set_cohort_committed(&self, checkpoint: u64) {
+        self.inner.cohort_committed.send_replace(Some(checkpoint));
     }
 
     /// Take a snapshot of the database state and store it under

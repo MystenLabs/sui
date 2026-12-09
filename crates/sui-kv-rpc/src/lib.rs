@@ -392,8 +392,10 @@ fn spawn_listener(
         // rejections are logged too.
         .layer(CallbackLayer::new(error_log::MakeServerErrorLog))
         .layer(request_log_layer)
-        // Innermost, so a request held or rejected here is still counted by the metrics layer and
-        // recorded by the request log above it.
+        // Innermost, so a request held or rejected here is still counted by the metrics layer,
+        // which splits the time it was held out of its latency. The request log above it records
+        // a request as its body is read, so it records held requests that are served, not
+        // rejected ones.
         .layer(AdmissionLayer::new(
             ledger.cache.subscribe(),
             ledger.monotonic_read_wait_timeout,

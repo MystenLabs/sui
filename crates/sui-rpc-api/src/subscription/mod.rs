@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::metrics::SubscriptionMetrics;
+use crate::monotonic_read::GroupHeight;
+use crate::reader::NotReadyCause;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -18,6 +20,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio::time::sleep;
 use tracing::info;
@@ -615,6 +618,9 @@ pub struct SubscriptionServiceHandle {
     admission_sender: mpsc::UnboundedSender<SubscriptionRequest>,
     counters: Arc<SubscriberCounts>,
     metrics: SubscriptionMetrics,
+    /// The Streams group's height for `x-sui-min-checkpoint`: see
+    /// [`SubscriptionService::delivered_height`].
+    pub(crate) delivered_height: watch::Receiver<GroupHeight>,
 }
 
 impl SubscriptionServiceHandle {
@@ -1032,6 +1038,10 @@ pub struct SubscriptionService {
     /// checkpoint clears the index gate). Cleared on broadcast lag until the
     /// next checkpoint re-establishes sequence continuity.
     last_checkpoint: Option<SubscriptionTip>,
+    /// The highest checkpoint delivered, published as the Streams group's height: a subscription
+    /// registered once it reaches a floor starts at or above the floor. Unlike `last_checkpoint`,
+    /// a lag does not clear it, and the next checkpoint delivered after a lag is above it.
+    delivered_height: watch::Sender<GroupHeight>,
     /// Next expected `LocallyExecutedTransaction::sequence_number` on
     /// `executed_tx_mailbox`.
     next_executed_tx_seq: u64,
@@ -1178,12 +1188,6 @@ impl SubscriptionService {
         let (admission_sender, admission_mailbox) = subscription_admission_channel();
         let counters = Arc::new(SubscriberCounts::new(max_subscribers));
         let active_tx_and_event_subscribers = Arc::clone(&counters.total_tx_and_event);
-        let handle = SubscriptionServiceHandle {
-            admission_sender,
-            counters: Arc::clone(&counters),
-            metrics: metrics.clone(),
-        };
-
         let per_tx_mode = matches!(checkpoint_mailbox, CheckpointMailbox::LocallyBuilt(_));
         let watermark_interval = watermark_interval
             .unwrap_or(DEFAULT_WATERMARK_INTERVAL)
@@ -1217,6 +1221,17 @@ impl SubscriptionService {
                 .is_none_or(|indexed| indexed().is_some_and(|hi| hi >= tip.checkpoint))
         });
         let completed_tx_tip = per_tx_mode.then_some(last_checkpoint).flatten();
+        let delivered_height = watch::Sender::new(
+            last_checkpoint.map_or(GroupHeight::NotReady(NotReadyCause::Starting), |tip| {
+                GroupHeight::Ready(tip.checkpoint)
+            }),
+        );
+        let handle = SubscriptionServiceHandle {
+            admission_sender,
+            counters: Arc::clone(&counters),
+            metrics: metrics.clone(),
+            delivered_height: delivered_height.subscribe(),
+        };
         let initial_untouched = highest_committed_checkpoint.map_or(0, |cp| cp.saturating_add(1));
         let next_untouched_checkpoint = Arc::new(AtomicU64::new(initial_untouched));
         let drained_seq = Arc::new(AtomicU64::new(0));
@@ -1249,6 +1264,7 @@ impl SubscriptionService {
                 counters,
                 indexed_checkpoint,
                 last_checkpoint,
+                delivered_height,
                 next_executed_tx_seq: 0,
                 next_executed_tx_seq_metric,
                 next_untouched_checkpoint: Arc::clone(&next_untouched_checkpoint),
@@ -1647,6 +1663,10 @@ impl SubscriptionService {
         // so subscribers admitted afterward immediately receive its start
         // frame, even when no subscribers were active for this checkpoint.
         self.last_checkpoint = Some(tip);
+        // Checkpoints are delivered in increasing order, a lag only skipping ahead, so the
+        // height never goes down.
+        self.delivered_height
+            .send_replace(GroupHeight::Ready(sequence_number));
 
         let per_tx_mode = self.is_per_tx_mode();
         let has_checkpoint_receivers = if per_tx_mode {
@@ -2069,6 +2089,7 @@ mod tests {
             counters,
             indexed_checkpoint,
             last_checkpoint: None,
+            delivered_height: watch::Sender::new(GroupHeight::NotReady(NotReadyCause::Starting)),
             next_executed_tx_seq: 0,
             next_executed_tx_seq_metric: Arc::new(AtomicU64::new(0)),
             next_untouched_checkpoint: Arc::new(AtomicU64::new(0)),
@@ -2311,6 +2332,7 @@ mod tests {
             admission_sender,
             counters: Arc::clone(&counters),
             metrics: SubscriptionMetrics::new(&prometheus::Registry::new()),
+            delivered_height: watch::channel(GroupHeight::NotReady(NotReadyCause::Starting)).1,
         };
 
         let pending_handle = handle.clone();
@@ -2375,6 +2397,7 @@ mod tests {
             admission_sender,
             counters: Arc::clone(&counters),
             metrics: SubscriptionMetrics::new(&prometheus::Registry::new()),
+            delivered_height: watch::channel(GroupHeight::NotReady(NotReadyCause::Starting)).1,
         };
 
         let result = tokio::time::timeout(
@@ -2405,6 +2428,7 @@ mod tests {
             admission_sender,
             counters: Arc::clone(&counters),
             metrics: SubscriptionMetrics::new(&prometheus::Registry::new()),
+            delivered_height: watch::channel(GroupHeight::NotReady(NotReadyCause::Starting)).1,
         };
 
         let result = handle.register_subscription(unfiltered()).await;
@@ -2904,6 +2928,41 @@ mod tests {
             service.metrics.index_wait_seconds.get_sample_sum() >= INDEX_WAIT_TIMEOUT.as_secs_f64()
         );
         assert_eq!(service.metrics.index_wait_timeouts_total.get(), 1);
+    }
+
+    /// A new subscription starts after the last checkpoint delivered, so the Streams group waits
+    /// on the highest checkpoint delivered. A lag does not lower it.
+    #[tokio::test(start_paused = true)]
+    async fn streams_height_is_the_highest_checkpoint_delivered() {
+        let indexed = Arc::new(AtomicU64::new(4));
+        let gate = indexed.clone();
+        let (mut service, _shards) = test_service_with(
+            1,
+            25,
+            Some(Arc::new(move || Some(gate.load(Ordering::SeqCst)))),
+        );
+        let height = service.delivered_height.subscribe();
+        assert_eq!(
+            *height.borrow(),
+            GroupHeight::NotReady(NotReadyCause::Starting)
+        );
+
+        service.handle_checkpoint(checkpoint(4).into()).await;
+        assert_eq!(*height.borrow(), GroupHeight::Ready(4));
+
+        // Checkpoint 5 is not delivered, so not published, until the index commits it.
+        {
+            let mut deliver = std::pin::pin!(service.handle_checkpoint(checkpoint(5).into()));
+            assert!(futures::poll!(&mut deliver).is_pending());
+            assert_eq!(*height.borrow(), GroupHeight::Ready(4));
+            indexed.store(5, Ordering::SeqCst);
+            tokio::time::advance(INDEX_WAIT_POLL_INTERVAL).await;
+            deliver.await;
+        }
+        assert_eq!(*height.borrow(), GroupHeight::Ready(5));
+
+        service.handle_lag(10).await;
+        assert_eq!(*height.borrow(), GroupHeight::Ready(5));
     }
 
     #[tokio::test]
