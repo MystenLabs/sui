@@ -64,6 +64,7 @@ impl Services {
     pub fn into_router(
         self,
         request_log: mysten_network::request_log::GrpcRequestLogLayer,
+        client_id_source: sui_types::traffic_control::ClientIdSource,
     ) -> axum::Router {
         let timeout = self.timeout;
         self.router
@@ -74,6 +75,12 @@ impl Services {
             // trailers-only DeadlineExceeded response is translated for
             // grpc-web clients too.
             .layer(layer_fn(move |service| GrpcTimeout::new(service, timeout)))
+            // Inside `GrpcWebLayer`, so it reads the status from standard gRPC trailers and counts
+            // gRPC frames for grpc-web(-text) requests too, and outside the timeout, so it logs the
+            // timeout's `DeadlineExceeded`.
+            .layer(sui_http::middleware::callback::CallbackLayer::new(
+                crate::MakeAccessLog::new(client_id_source),
+            ))
             .layer(tonic_web::GrpcWebLayer::new())
     }
 }
@@ -155,7 +162,7 @@ mod tests {
         let router = Services::new()
             .timeout(Some(Duration::from_millis(50)))
             .add_service(HangingService)
-            .into_router(empty_request_log());
+            .into_router(empty_request_log(), Default::default());
 
         let response = router.oneshot(request(None)).await.unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
@@ -169,7 +176,7 @@ mod tests {
         let router = Services::new()
             .timeout(None)
             .add_service(HangingService)
-            .into_router(empty_request_log());
+            .into_router(empty_request_log(), Default::default());
 
         let response = router.oneshot(request(Some("50m"))).await.unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
@@ -184,7 +191,7 @@ mod tests {
         let router = Services::new()
             .timeout(None)
             .add_service(HangingService)
-            .into_router(empty_request_log());
+            .into_router(empty_request_log(), Default::default());
 
         let response = tokio::time::timeout(
             Duration::from_secs(24 * 60 * 60),
@@ -244,6 +251,7 @@ mod tests {
                 tonic_health::pb::FILE_DESCRIPTOR_SET,
             ])
             .unwrap(),
+            Default::default(),
         );
 
         let message = tonic_health::pb::HealthCheckRequest {

@@ -18,6 +18,7 @@ use prometheus::Registry;
 use prost::Message as _;
 use prost_types::FieldMask;
 use sui_rpc::Client;
+use sui_rpc::client::HeadersInterceptor;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::google::rpc::ErrorInfo;
 use sui_rpc::proto::google::rpc::Status as RpcStatus;
@@ -259,6 +260,13 @@ impl LedgerGrpcReader {
             max_batch_get_transactions,
             max_batch_get_objects,
         })
+    }
+
+    /// Send `headers` with every request made by this reader clone. The headers replace any that
+    /// were set on this clone before.
+    pub fn with_headers(mut self, headers: HeadersInterceptor) -> Self {
+        self.client = self.client.with_headers(headers);
+        self
     }
 
     pub(crate) fn as_data_loader(&self) -> DataLoader<Self> {

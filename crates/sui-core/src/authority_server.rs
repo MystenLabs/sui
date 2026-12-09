@@ -40,7 +40,9 @@ use sui_types::messages_grpc::{
 use sui_types::multiaddr::Multiaddr;
 use sui_types::object::Object;
 use sui_types::sui_system_state::SuiSystemState;
-use sui_types::traffic_control::{ClientIdSource, Weight};
+use sui_types::traffic_control::{
+    ClientIdSource, ForwardedForError, Weight, client_ip_from_forwarded_for,
+};
 use sui_types::{
     base_types::ObjectID,
     digests::{TransactionDigest, TransactionEffectsDigest},
@@ -72,7 +74,7 @@ use crate::{
     authority::{AuthorityState, consensus_tx_status_cache::ConsensusTxStatus},
     consensus_adapter::{ConsensusAdapter, ConsensusAdapterMetrics, ConsensusOverloadChecker},
     consensus_handler::SequencedConsensusTransactionKey,
-    traffic_controller::{TrafficController, parse_ip, policies::TrafficTally},
+    traffic_controller::{TrafficController, policies::TrafficTally},
 };
 use crate::{
     authority::{
@@ -2230,41 +2232,34 @@ impl ValidatorService {
                 let do_header_parse = |op: &MetadataValue<Ascii>| {
                     match op.to_str() {
                         Ok(header_val) => {
-                            let header_contents =
-                                header_val.split(',').map(str::trim).collect::<Vec<_>>();
-                            if *num_hops == 0 {
-                                error!(
-                                    "x-forwarded-for: 0 specified. x-forwarded-for contents: {:?}. Please assign nonzero value for \
-                                    number of hops here, or use `socket-addr` client-id-source type if requests are not being proxied \
-                                    to this node. Skipping traffic controller request handling.",
-                                    header_contents,
-                                );
-                                return None;
+                            match client_ip_from_forwarded_for(&[header_val.as_bytes()], *num_hops)
+                            {
+                                Ok(client_ip) => Some(client_ip),
+                                Err(ForwardedForError::HopsNotConfigured) => {
+                                    error!(
+                                        "x-forwarded-for: 0 specified. x-forwarded-for contents: {:?}. Please assign nonzero value for \
+                                        number of hops here, or use `socket-addr` client-id-source type if requests are not being proxied \
+                                        to this node. Skipping traffic controller request handling.",
+                                        header_val,
+                                    );
+                                    None
+                                }
+                                Err(ForwardedForError::TooFewEntries { entries, num_hops }) => {
+                                    error!(
+                                        "x-forwarded-for header value of {:?} contains {} values, but {} hops were specified. \
+                                        Expected at least {} values. Please correctly set the `x-forwarded-for` value under \
+                                        `client-id-source` in the node config.",
+                                        header_val, entries, num_hops, num_hops,
+                                    );
+                                    self.metrics.client_id_source_config_mismatch.inc();
+                                    None
+                                }
+                                Err(e @ ForwardedForError::InvalidIp(_)) => {
+                                    error!("{e}");
+                                    self.metrics.forwarded_header_parse_error.inc();
+                                    None
+                                }
                             }
-                            let contents_len = header_contents.len();
-                            if contents_len < *num_hops {
-                                error!(
-                                    "x-forwarded-for header value of {:?} contains {} values, but {} hops were specified. \
-                                    Expected at least {} values. Please correctly set the `x-forwarded-for` value under \
-                                    `client-id-source` in the node config.",
-                                    header_contents, contents_len, num_hops, contents_len,
-                                );
-                                self.metrics.client_id_source_config_mismatch.inc();
-                                return None;
-                            }
-                            let Some(client_ip) = header_contents.get(contents_len - num_hops)
-                            else {
-                                error!(
-                                    "x-forwarded-for header value of {:?} contains {} values, but {} hops were specified. \
-                                    Expected at least {} values. Skipping traffic controller request handling.",
-                                    header_contents, contents_len, num_hops, contents_len,
-                                );
-                                return None;
-                            };
-                            parse_ip(client_ip).or_else(|| {
-                                self.metrics.forwarded_header_parse_error.inc();
-                                None
-                            })
                         }
                         Err(e) => {
                             // TODO: once we have confirmed that no legitimate traffic

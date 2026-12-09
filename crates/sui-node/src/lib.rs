@@ -3108,6 +3108,15 @@ async fn build_http_servers(
         }
 
         rpc_service.with_metrics(prometheus_registry);
+        // The fullnode's traffic-control policy describes the proxies in front of this RPC
+        // service, so its access log resolves client IPs the same way.
+        rpc_service.with_client_id_source(
+            config
+                .policy_config
+                .as_ref()
+                .map(|policy| policy.client_id_source.clone())
+                .unwrap_or_default(),
+        );
         rpc_service.with_subscription_service(subscription_service_handle);
 
         if let Some(transaction_orchestrator) = transaction_orchestrator {
