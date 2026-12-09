@@ -231,7 +231,7 @@ impl RpcService {
 
         // The task refreshing the heights stops once the router's wait layer, which holds their
         // receivers, is dropped.
-        let published_heights = self.height_changes.take().map(|changes| {
+        let monotonic_reads = self.height_changes.take().map(|changes| {
             let metrics = self
                 .metrics_registry
                 .as_ref()
@@ -247,7 +247,13 @@ impl RpcService {
                     .clone(),
                 metrics.clone(),
             );
-            (heights, metrics)
+            monotonic_read::MonotonicReadLayer::new(
+                heights,
+                self.reader.inner().indexes().is_some(),
+                self.config.monotonic_read_wait_timeout(),
+                self.config.monotonic_read_max_lag_checkpoints(),
+                metrics,
+            )
         });
 
         // Single source of truth for every encoded FileDescriptorSet that
@@ -377,15 +383,6 @@ impl RpcService {
                     .await;
             }
 
-            let monotonic_reads = published_heights.map(|(heights, metrics)| {
-                monotonic_read::MonotonicReadLayer::new(
-                    heights,
-                    self.reader.inner().indexes().is_some(),
-                    self.config.monotonic_read_wait_timeout(),
-                    self.config.monotonic_read_max_lag_checkpoints(),
-                    metrics,
-                )
-            });
             let mut services = grpc::Services::new()
                 .timeout(self.config.grpc_timeout())
                 .monotonic_reads(monotonic_reads)
