@@ -3,7 +3,8 @@
 
 //! `TransactionExecutionService` on kv-rpc.
 //!
-//! `ExecuteTransaction` submits each transaction to validators through the transaction driver that
+//! `ExecuteTransaction` verifies each transaction's user signatures under the served epoch's rules
+//! (see [`crate::signatures`]), submits it to validators through the transaction driver that
 //! [`crate::KvRpcServer::start_service`] starts when `enable-execute-transaction` is on, and
 //! answers as soon as the driver has certified effects. It renders the response from what
 //! validators return, as a fullnode does, because no indexed checkpoint holds the transaction
@@ -30,6 +31,7 @@ use sui_rpc_api::RpcError;
 use sui_rpc_api::grpc::v2::transaction_execution_service::ValidatedExecuteRequest;
 use sui_rpc_api::grpc::v2::transaction_execution_service::validate_execute_request;
 use sui_rpc_api::not_served_here;
+use sui_types::committee::EpochId;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::UnchangedConsensusKind;
 use sui_types::full_checkpoint_content::ObjectSet;
@@ -42,6 +44,8 @@ use crate::bigtable_client::BigTableClient;
 use crate::package_store::overlay_resolver;
 use crate::render::UnindexedTransaction;
 use crate::render::unindexed_transaction_to_response;
+use crate::served_height::ServedHeight;
+use crate::signatures::SignatureChecker;
 use crate::transaction_driver::SubmitTransaction;
 
 #[tonic::async_trait]
@@ -57,8 +61,11 @@ impl TransactionExecutionService for KvRpcServer {
             )
             .into());
         };
+        let served_epoch = ServedHeight::of(&request).map(|height| height.epoch);
         execute_transaction(
             submitter.as_ref(),
+            &self.signatures,
+            served_epoch,
             self.limited_client("ExecuteTransaction"),
             self.package_resolver.package_store().clone(),
             request.into_inner(),
@@ -80,9 +87,13 @@ impl TransactionExecutionService for KvRpcServer {
     }
 }
 
-/// Validate `request`, submit its transaction through `submitter`, and render what validators
-/// return under the request's read mask. Packages resolve from the transaction's own objects
-/// first, and then from `package_store`. A submission error maps to its status as on a fullnode.
+/// Validate `request`, verify its user signatures with `signatures` as validators running the
+/// served epoch do, submit its transaction through `submitter`, and render what validators return
+/// under the request's read mask. An invalid request is refused before `served_epoch`, which a
+/// replica without a served height does not have, is needed. Packages resolve from the
+/// transaction's own objects first, and then from `package_store`. A signature error or a
+/// submission error maps to its status as on a fullnode, and a transaction whose signatures fail
+/// is never submitted.
 ///
 /// Read-only consensus inputs are read through `client` only to type their unchanged consensus
 /// entries in the effects, as a fullnode reads them from its store. An input that BigTable does
@@ -91,6 +102,8 @@ impl TransactionExecutionService for KvRpcServer {
 /// its effects.
 async fn execute_transaction(
     submitter: &dyn SubmitTransaction,
+    signatures: &SignatureChecker,
+    served_epoch: Result<EpochId, RpcError>,
     client: BigTableClient,
     package_store: Arc<dyn PackageStore>,
     request: ExecuteTransactionRequest,
@@ -100,6 +113,10 @@ async fn execute_transaction(
         read_mask,
         ..
     } = validate_execute_request(request)?;
+
+    signatures
+        .check_transaction(&client, served_epoch?, &signed_transaction)
+        .await?;
 
     let QuorumTransactionResponse {
         effects: FinalizedEffects { effects, .. },
@@ -190,6 +207,7 @@ mod tests {
     use sui_kvstore::tables::objects;
     use sui_kvstore::testing::MockBigtableServer;
     use sui_protocol_config::ProtocolConfig;
+    use sui_protocol_config::ProtocolVersion;
     use sui_rpc::field::FieldMask;
     use sui_rpc::field::FieldMaskUtil;
     use sui_rpc::proto::google::rpc::ErrorInfo;
@@ -199,7 +217,9 @@ mod tests {
     use sui_rpc_api::ErrorReason;
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::base_types::ObjectID;
+    use sui_types::base_types::SuiAddress;
     use sui_types::crypto::AccountKeyPair;
+    use sui_types::crypto::deterministic_random_account_key;
     use sui_types::crypto::get_key_pair;
     use sui_types::digests::TransactionDigest;
     use sui_types::error::ErrorCategory;
@@ -218,6 +238,9 @@ mod tests {
     use crate::clever_error::CleverErrorResolver;
     use crate::render::transaction_to_response;
     use crate::tests::local_address;
+    use crate::v2::test_utils::insert_address_aliases;
+    use crate::v2::test_utils::insert_epoch_protocol_version;
+    use crate::v2::test_utils::insert_object;
     use crate::v2::test_utils::response_object_keys;
     use crate::v2::test_utils::start_kv_rpc;
 
@@ -423,12 +446,17 @@ mod tests {
             .build_checkpoint()
     }
 
-    /// The executed transaction of `checkpoint`, signed by a new key.
+    /// The key that signs for the checkpoint builder's sender, which has no key of its own, and
+    /// its address, which [`executing_server`] lists as the sender's alias.
+    fn sender_key() -> (SuiAddress, AccountKeyPair) {
+        deterministic_random_account_key()
+    }
+
+    /// The executed transaction of `checkpoint`, signed by [`sender_key`].
     fn signed_transaction(checkpoint: &Checkpoint) -> Transaction {
-        let (_, key): (_, AccountKeyPair) = get_key_pair();
         Transaction::from_data_and_signer(
             checkpoint.transactions[EXECUTED].transaction.clone(),
-            vec![&key],
+            vec![&sender_key().1],
         )
     }
 
@@ -502,16 +530,6 @@ mod tests {
         ObjectKey(id, *version)
     }
 
-    /// Write `object` to the mock's `objects` table.
-    async fn insert_object(mock: &MockBigtableServer, object: &Object) {
-        mock.insert_row(
-            objects::NAME,
-            objects::encode_key(&ObjectKey(object.id(), object.version())),
-            objects::encode(object).unwrap(),
-        )
-        .await;
-    }
-
     /// Reads of `key` from the `objects` table. Reads that resolve packages scan instead.
     async fn object_reads(mock: &MockBigtableServer, key: ObjectKey) -> usize {
         let row_key = Bytes::from(objects::encode_key(&key));
@@ -540,10 +558,19 @@ mod tests {
     }
 
     /// A kv-rpc server over `mock` that submits through a [`FakeSubmitter`] answering `result`.
+    /// It serves epoch 0, which runs the newest protocol version, in which [`sender_key`] signs
+    /// for the checkpoint builder's sender through the sender's `AddressAliases` object.
     async fn executing_server(
         mock: &MockBigtableServer,
         result: Result<QuorumTransactionResponse, TransactionSubmissionError>,
     ) -> (KvRpcServer, Arc<FakeSubmitter>, tokio::task::JoinHandle<()>) {
+        insert_epoch_protocol_version(mock, 0, ProtocolVersion::MAX.as_u64()).await;
+        insert_address_aliases(
+            mock,
+            TestCheckpointBuilder::derive_address(0),
+            vec![sender_key().0],
+        )
+        .await;
         let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
         let mut server =
             start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
@@ -843,6 +870,33 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(submitter.submitted.lock().unwrap().is_empty());
+    }
+
+    /// A transaction that a key other than the sender's aliases signs is refused before it is
+    /// submitted, with the status a fullnode refuses it with.
+    #[tokio::test]
+    async fn refuses_a_signature_validators_would_refuse_without_submitting() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let (_, other_key): (_, AccountKeyPair) = get_key_pair();
+        let transaction = Transaction::from_data_and_signer(
+            checkpoint.transactions[EXECUTED].transaction.clone(),
+            vec![&other_key],
+        );
+        let mock = MockBigtableServer::new();
+        let (server, submitter, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let status = execute(&server, request(&transaction, None))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(
+            status.message().starts_with("Invalid user signature: "),
+            "{status:?}"
+        );
         assert!(submitter.submitted.lock().unwrap().is_empty());
     }
 }

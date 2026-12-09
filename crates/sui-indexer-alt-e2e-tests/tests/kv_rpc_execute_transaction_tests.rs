@@ -273,7 +273,8 @@ async fn executes_and_answers_as_the_fullnode_answers() {
 }
 
 /// kv-rpc refuses each transaction that validators reject with the status the fullnode refuses it
-/// with.
+/// with. Both verify signatures before they submit, under the same rules, so a signature refusal
+/// has the fullnode's message too.
 #[tokio::test]
 async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
     let cluster = ExecutingCluster::new().await;
@@ -307,10 +308,10 @@ async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
         vec![&other_key],
     );
 
-    for (case, transaction) in [
-        ("underfunded gas", &underfunded),
-        ("stale input", &stale_input),
-        ("wrong signer", &wrong_signer),
+    for (case, transaction, same_message) in [
+        ("underfunded gas", &underfunded, false),
+        ("stale input", &stale_input, false),
+        ("wrong signer", &wrong_signer, true),
     ] {
         let on_kv_rpc = execute(&mut cluster.kv_rpc(), transaction, "effects")
             .await
@@ -328,6 +329,9 @@ async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
             tonic::Code::InvalidArgument,
             "{case}: {on_kv_rpc:?}",
         );
+        if same_message {
+            assert_eq!(on_kv_rpc.message(), on_fullnode.message(), "{case}");
+        }
     }
 }
 
