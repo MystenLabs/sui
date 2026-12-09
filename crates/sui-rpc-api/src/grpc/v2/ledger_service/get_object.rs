@@ -198,19 +198,7 @@ pub fn get_object(
     let read_mask = request.read_mask.take();
     let (requests, read_mask) =
         validate_get_object_requests(std::slice::from_ref(&request), read_mask, false)?;
-    let upper_bound = load_at_checkpoint_upper_bound(service, &requests, admitted_floor)?;
-    let (object_id, selector) = requests[0];
-    let render_context = RenderContext::empty(&service.reader);
-    let read = get_object_impl(
-        service,
-        object_id,
-        selector,
-        upper_bound.as_ref(),
-        &read_mask,
-        &render_context,
-    );
-    let mut results = resolve_missing_versions(service, &requests, vec![read])?;
-    apply_at_checkpoint_lower_bound(service, &requests, upper_bound.as_ref(), &mut results)?;
+    let mut results = read_objects(service, &requests, &read_mask, admitted_floor)?;
     // One request, so one result.
     results.swap_remove(0).map(GetObjectResponse::new)
 }
@@ -234,25 +222,7 @@ pub fn batch_get_objects(
     }
 
     let (requests, read_mask) = validate_get_object_requests(&requests, read_mask, true)?;
-
-    let upper_bound = load_at_checkpoint_upper_bound(service, &requests, admitted_floor)?;
-    let render_context = RenderContext::empty(&service.reader);
-    let reads: Vec<_> = requests
-        .iter()
-        .map(|&(object_id, selector)| {
-            get_object_impl(
-                service,
-                object_id,
-                selector,
-                upper_bound.as_ref(),
-                &read_mask,
-                &render_context,
-            )
-        })
-        .collect();
-    let mut results = resolve_missing_versions(service, &requests, reads)?;
-    apply_at_checkpoint_lower_bound(service, &requests, upper_bound.as_ref(), &mut results)?;
-    let objects = results
+    let objects = read_objects(service, &requests, &read_mask, admitted_floor)?
         .into_iter()
         .map(|result| match result {
             Ok(object) => GetObjectResult::new_object(object),
@@ -262,12 +232,48 @@ pub fn batch_get_objects(
     Ok(BatchGetObjectsResponse::new(objects))
 }
 
+/// Reads every item of a validated request, one result per item, then applies
+/// [`refuse_out_of_range_below_floor`] on a node with rpc indexes.
+fn read_objects(
+    service: &RpcService,
+    requests: &[(Address, ObjectSelector)],
+    read_mask: &FieldMaskTree,
+    admitted_floor: Option<u64>,
+) -> Result<Vec<Result<Object, RpcError>>, RpcError> {
+    let read = || {
+        let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
+        let render_context = RenderContext::empty(&service.reader);
+        let reads = requests
+            .iter()
+            .map(|&(object_id, selector)| {
+                get_object_impl(
+                    service,
+                    object_id,
+                    selector,
+                    upper_bound.as_ref(),
+                    read_mask,
+                    &render_context,
+                )
+            })
+            .collect();
+        let mut results = resolve_missing_versions(service, requests, reads)?;
+        apply_at_checkpoint_lower_bound(service, requests, upper_bound.as_ref(), &mut results)?;
+        Ok(results)
+    };
+    let results = read();
+    let Some(indexes) = service.reader.inner().indexes() else {
+        return results;
+    };
+    refuse_out_of_range_below_floor(results, admitted_floor, || {
+        Ok(indexes.get_highest_indexed_checkpoint_seq_number()?)
+    })
+}
+
 /// Before the reads, once per request, refuse the whole request if this node cannot serve one
 /// of its items, and load what the reads check:
 ///
 /// - If some item sets `at_checkpoint`, the upper bound the reads at a checkpoint check
-///   (`StateReader::at_checkpoint_upper_bound`), which needs the rpc indexes' history, after
-///   checking the items against the floor the request was admitted at ([`check_admitted_floor`]).
+///   (`StateReader::at_checkpoint_upper_bound`), which needs the rpc indexes' history.
 /// - Otherwise, a `max_version` item needs the rpc indexes' history
 ///   (`StateReader::require_rpc_index_history`): on a pruned node its read checks the version
 ///   it finds against them.
@@ -276,15 +282,12 @@ pub fn batch_get_objects(
 fn load_at_checkpoint_upper_bound(
     service: &RpcService,
     requests: &[(Address, ObjectSelector)],
-    admitted_floor: Option<u64>,
 ) -> Result<Option<AtCheckpointUpperBound>, RpcError> {
     let any = |predicate: fn(&ObjectSelector) -> bool| {
         requests.iter().any(|(_, selector)| predicate(selector))
     };
     if any(|selector| selector.at_checkpoint().is_some()) {
-        let upper_bound = service.reader.at_checkpoint_upper_bound()?;
-        check_admitted_floor(requests, &upper_bound, admitted_floor)?;
-        return Ok(Some(upper_bound));
+        return service.reader.at_checkpoint_upper_bound().map(Some);
     }
     if any(|selector| matches!(selector, ObjectSelector::MaxVersion { .. })) {
         service.reader.require_rpc_index_history()?;
@@ -292,32 +295,40 @@ fn load_at_checkpoint_upper_bound(
     Ok(None)
 }
 
-/// Refuses the request with [`floor_not_reached`] if one of its items reads at a checkpoint at or
-/// below `admitted_floor` that the rpc indexes have not committed (above `upper_bound`). The wait
-/// layer admits `GetObject` and `BatchGetObjects` at the Tip height, min(executed checkpoint, live
-/// indexes), but a read at a checkpoint needs every rpc index, and those can trail it. The client
-/// has seen that checkpoint, so another replica can answer it, while the item's own `OUT_OF_RANGE`
-/// is not retried. An item above the floor keeps that answer: it asks past what the client has
-/// seen.
-fn check_admitted_floor(
-    requests: &[(Address, ObjectSelector)],
-    upper_bound: &AtCheckpointUpperBound,
+/// `results`, unless the request was admitted at `admitted_floor` and its answer, or one of its
+/// items' answers, is `OUT_OF_RANGE` while the rpc indexes have not committed the floor
+/// (`highest_indexed` below it, or `None`); then [`floor_not_reached`] for the whole request.
+///
+/// The wait layer admits `GetObject` and `BatchGetObjects` at the Tip height, min(executed
+/// checkpoint, live indexes), but some of their answers depend on every rpc index: a read at a
+/// checkpoint is answered only up to the checkpoint they have all committed, and on a pruned node
+/// a deletion or wrap the indexes have not recorded yet looks pruned. While those indexes trail
+/// the floor, an `OUT_OF_RANGE` answer may come from that lag, and clients do not retry it. The
+/// client has seen the floor, so a replica whose indexes have reached it answers the request,
+/// with the same `OUT_OF_RANGE` if that answer was right. `highest_indexed` is read only for an
+/// `OUT_OF_RANGE` answer.
+fn refuse_out_of_range_below_floor<T>(
+    results: Result<Vec<Result<T, RpcError>>, RpcError>,
     admitted_floor: Option<u64>,
-) -> Result<(), RpcError> {
+    highest_indexed: impl FnOnce() -> Result<Option<u64>, RpcError>,
+) -> Result<Vec<Result<T, RpcError>>, RpcError> {
     let Some(floor) = admitted_floor else {
-        return Ok(());
+        return results;
     };
-    let highest_indexed = upper_bound.highest_indexed();
-    let unindexed_below_floor =
-        |checkpoint: u64| highest_indexed < checkpoint && checkpoint <= floor;
-    if requests
-        .iter()
-        .filter_map(|(_, selector)| selector.at_checkpoint())
-        .any(unindexed_below_floor)
-    {
-        return Err(floor_not_reached(floor, Some(highest_indexed)));
+    let out_of_range = |error: &RpcError| error.code() == tonic::Code::OutOfRange;
+    let any_out_of_range = match &results {
+        Ok(items) => items
+            .iter()
+            .any(|item| item.as_ref().is_err_and(out_of_range)),
+        Err(error) => out_of_range(error),
+    };
+    if any_out_of_range {
+        let highest_indexed = highest_indexed()?;
+        if highest_indexed.is_none_or(|indexed| indexed < floor) {
+            return Err(floor_not_reached(floor, highest_indexed));
+        }
     }
-    Ok(())
+    results
 }
 
 /// After the reads: answer every item whose read found a version missing (`Ok(None)` from
@@ -2338,46 +2349,63 @@ mod admitted_floor_tests {
     use super::*;
     use crate::monotonic_read::assert_floor_not_reached;
 
-    /// With the rpc indexes committed through checkpoint 5 and the request admitted at floor 7,
-    /// a read at checkpoint 6 or 7 refuses the whole request as the floor not reached. Reads at
-    /// or below 5, above the floor, or without `at_checkpoint`, and requests admitted without a
-    /// floor, are left to the reads.
-    #[test]
-    fn read_at_an_unindexed_checkpoint_below_the_floor_is_refused_as_retryable() {
-        let upper_bound = AtCheckpointUpperBound::new(5);
-        let id = Address::new([1; 32]);
-        let check = |selectors: &[ObjectSelector], admitted_floor: Option<u64>| {
-            let requests: Vec<_> = selectors.iter().map(|selector| (id, *selector)).collect();
-            check_admitted_floor(&requests, &upper_bound, admitted_floor)
-        };
+    fn out_of_range() -> RpcError {
+        RpcError::new(tonic::Code::OutOfRange, "out of range")
+    }
 
-        for unindexed in [
-            ObjectSelector::AtCheckpoint(6),
-            ObjectSelector::AtCheckpoint(7),
-            ObjectSelector::Version {
-                version: 1,
-                at_checkpoint: Some(6),
-            },
-            ObjectSelector::MaxVersion {
-                max_version: 1,
-                at_checkpoint: Some(7),
-            },
-        ] {
-            let selectors = [ObjectSelector::Latest, unindexed];
-            let status = check(&selectors, Some(7)).unwrap_err().into_status_proto();
-            assert_floor_not_reached(&status, 7, 6);
-            check(&selectors, None).unwrap();
-        }
-        for answered in [
-            ObjectSelector::Latest,
-            ObjectSelector::AtCheckpoint(5),
-            ObjectSelector::AtCheckpoint(8),
-            ObjectSelector::Version {
-                version: 1,
-                at_checkpoint: None,
-            },
-        ] {
-            check(&[answered], Some(7)).unwrap();
-        }
+    fn codes(results: Result<Vec<Result<(), RpcError>>, RpcError>) -> Vec<tonic::Code> {
+        results
+            .unwrap()
+            .iter()
+            .map(|item| item.as_ref().err().map_or(tonic::Code::Ok, RpcError::code))
+            .collect()
+    }
+
+    /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer, of an item or of the whole
+    /// request, refuses the request as the floor not reached while the rpc indexes are below 7 or
+    /// empty. Other answers, answers once the indexes reach the floor, and requests admitted
+    /// without a floor are left alone; only an `OUT_OF_RANGE` answer reads the indexes' height.
+    #[test]
+    fn out_of_range_while_the_indexes_trail_the_floor_is_refused_as_retryable() {
+        let refused = |results, highest_indexed: Option<u64>| {
+            let status = refuse_out_of_range_below_floor(results, Some(7), || Ok(highest_indexed))
+                .unwrap_err()
+                .into_status_proto();
+            let first_unavailable = highest_indexed.map_or(0, |indexed| indexed + 1);
+            assert_floor_not_reached(&status, 7, first_unavailable);
+        };
+        refused(Ok(vec![Ok(()), Err(out_of_range())]), Some(5));
+        refused(Ok(vec![Err(out_of_range())]), Some(6));
+        refused(Ok(vec![Err(out_of_range())]), None);
+        refused(Err(out_of_range()), Some(5));
+
+        assert_eq!(
+            codes(refuse_out_of_range_below_floor(
+                Ok(vec![Ok(()), Err(out_of_range())]),
+                Some(7),
+                || Ok(Some(7))
+            )),
+            [tonic::Code::Ok, tonic::Code::OutOfRange]
+        );
+        let not_read = || -> Result<Option<u64>, RpcError> {
+            panic!("the indexes' height is read only for an OUT_OF_RANGE answer with a floor")
+        };
+        let not_found = RpcError::new(tonic::Code::NotFound, "not found");
+        assert_eq!(
+            codes(refuse_out_of_range_below_floor(
+                Ok(vec![Ok(()), Err(not_found)]),
+                Some(7),
+                not_read
+            )),
+            [tonic::Code::Ok, tonic::Code::NotFound]
+        );
+        assert_eq!(
+            codes(refuse_out_of_range_below_floor(
+                Ok(vec![Err(out_of_range())]),
+                None,
+                not_read
+            )),
+            [tonic::Code::OutOfRange]
+        );
     }
 }

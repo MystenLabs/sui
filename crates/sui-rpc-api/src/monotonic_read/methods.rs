@@ -8,9 +8,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodGroup {
     /// Point reads of checkpoints, transactions and current state: objects, packages, name
-    /// records, coin info and the protocol config. `GetObject` and `BatchGetObjects` reads at a
-    /// checkpoint need the history indexes, so their handlers check those reads against the
-    /// admitted floor (`AdmittedFloor`).
+    /// records, coin info and the protocol config. Some `GetObject` and `BatchGetObjects` answers
+    /// depend on every rpc index, so their handlers refuse an `OUT_OF_RANGE` answer as the floor
+    /// not reached while those indexes trail the admitted floor (`AdmittedFloor`).
     Tip,
     /// Reads of the ledger-history indexes, and reads through them.
     History,

@@ -51,7 +51,7 @@ pub struct MonotonicReadWait(pub Duration);
 
 /// The floor the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
 /// extensions. The layer admits a request once its method group's height reaches the floor; a
-/// handler whose request can read data that trails that height checks those reads against it.
+/// handler whose answers can depend on data that trails that height checks them against it.
 /// Servers without the layer (validators, sui-fork, Simulacrum) never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedFloor(pub u64);
