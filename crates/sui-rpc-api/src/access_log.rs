@@ -97,7 +97,7 @@ fn access_log_enabled() -> bool {
     tracing::event_enabled!(target: ACCESS_LOG_TARGET, tracing::Level::DEBUG)
 }
 
-/// Builds one [`AccessLog`] per request, for `sui_http`'s `CallbackLayer`. `client_id_source`
+/// Builds one `AccessLog` per request, for `sui_http`'s `CallbackLayer`. `client_id_source`
 /// selects how the logged client IP is resolved; see [`ClientIdSource`].
 #[derive(Clone, Debug, Default)]
 pub struct MakeAccessLog {
