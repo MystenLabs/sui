@@ -161,8 +161,8 @@ pub struct TransactionDenyRulesV1 {
 
 impl TransactionDenyRulesV1 {
     /// Convert `rules`, dropping `denied_signature_schemes`, which V1 cannot represent.
-    // TODO: remove once `share_transaction_deny_config_v2` is enabled on all networks and
-    // validators no longer send V1.
+    // TODO: remove once protocol version 147, which enables `share_transaction_deny_config_v2`,
+    // is active on all networks and validators no longer send V1.
     pub fn from_rules_lossy(rules: TransactionDenyRules) -> Self {
         if !rules.denied_signature_schemes.is_empty() {
             tracing::warn!(
