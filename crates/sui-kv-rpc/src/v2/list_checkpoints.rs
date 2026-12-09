@@ -300,7 +300,7 @@ pub(crate) async fn list_checkpoints(
     );
 
     // Stage E: bounded ordered render-ahead builds the requested Checkpoint shape. Its only IO
-    // is the package reads that rendering clever errors needs.
+    // is the package and `epochs` reads that rendering clever errors needs.
     let rendered_stream = render_ahead(checkpoint_stream, endpoint.render_ahead, {
         let read_mask = read_mask.clone();
         move |item| {

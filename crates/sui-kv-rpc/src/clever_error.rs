@@ -52,18 +52,18 @@ type SharedPackageLoad = Arc<OnceCell<Option<Arc<Package>>>>;
 enum PackageLoad {
     /// An ordinary package, which never changes at its ID.
     Ordinary(ObjectID),
-    /// The version of a system package in force at the end of a checkpoint.
-    SystemAtEndOf {
+    /// The version of a system package that the transactions of an epoch ran against.
+    SystemInEpoch {
         package_id: ObjectID,
-        checkpoint: u64,
+        epoch: EpochId,
     },
-    /// One version of a system package. The checkpoints of one epoch share a version.
+    /// One version of a system package, which epochs without an upgrade between them share.
     SystemVersion { package_id: ObjectID, version: u64 },
 }
 
-/// Where a transaction whose effects are rendered executed: `checkpoint` decides the system
-/// package versions its clever error is resolved against, and the protocol version of `epoch`
-/// decides whether its abort names the aborting package by storage ID.
+/// Where a transaction whose effects are rendered executed: `epoch` decides the system package
+/// versions its clever error is resolved against, `checkpoint` locates them, and the protocol
+/// version of `epoch` decides whether its abort names the aborting package by storage ID.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExecutedAt {
     pub(crate) checkpoint: u64,
@@ -189,10 +189,7 @@ impl CleverErrorResolver {
         executed_at: ExecutedAt,
     ) -> Option<Arc<Package>> {
         if is_system_package(package_id) {
-            // Only genesis, which cannot abort, is in checkpoint 0.
-            let previous_checkpoint = executed_at.checkpoint.checked_sub(1)?;
-            self.system_package_at_end_of(package_id, previous_checkpoint)
-                .await
+            self.system_package_in_epoch(package_id, executed_at).await
         } else {
             self.shared_load(PackageLoad::Ordinary(package_id))
                 .get_or_init(|| async {
@@ -248,27 +245,30 @@ impl CleverErrorResolver {
             .await
     }
 
-    /// System package `package_id` at the version in force at the end of `checkpoint`.
+    /// System package `package_id` at the version the transactions of `executed_at`'s epoch ran
+    /// against.
     ///
     /// Only the end-of-epoch transaction upgrades system packages, and it is the last
-    /// transaction of its epoch's last checkpoint. Every transaction in a checkpoint, the
+    /// transaction of its epoch's last checkpoint. Every transaction of an epoch, the
     /// end-of-epoch transaction included, therefore ran against the version in force at the end
-    /// of the checkpoint before it. The caller's transaction is in a checkpoint at or below the
-    /// served height, so `checkpoint` is below it, and the `packages` rows through `checkpoint`
-    /// are written.
-    async fn system_package_at_end_of(
+    /// of the checkpoint before its own, which is the same for every checkpoint of the epoch.
+    /// The caller's transaction is in a checkpoint at or below the served height, so the
+    /// `packages` rows through the checkpoint before it are written.
+    async fn system_package_in_epoch(
         &self,
         package_id: ObjectID,
-        checkpoint: u64,
+        executed_at: ExecutedAt,
     ) -> Option<Arc<Package>> {
-        let load = self.shared_load(PackageLoad::SystemAtEndOf {
+        let load = self.shared_load(PackageLoad::SystemInEpoch {
             package_id,
-            checkpoint,
+            epoch: executed_at.epoch,
         });
         load.get_or_init(|| async {
+            // Only genesis, which cannot abort, is in checkpoint 0.
+            let previous_checkpoint = executed_at.checkpoint.checked_sub(1)?;
             let data = self
                 .client
-                .get_package_latest(package_id, checkpoint)
+                .get_package_latest(package_id, previous_checkpoint)
                 .await
                 .ok()??;
             let load = self.shared_load(PackageLoad::SystemVersion {
@@ -469,7 +469,8 @@ mod tests {
     /// [`TWO_ORDINARY_ABORTS`], whose transactions abort as [`abort_in`] says. Genesis, in
     /// checkpoint 0, published `0x1` at version 1 and `0x2`,
     /// whose object is not stored. The end-of-epoch transaction of [`UPGRADE_CHECKPOINT`]
-    /// upgraded `0x1` to version 2. Each version of `0x1` names its clever error after itself.
+    /// ended epoch 0 and upgraded `0x1` to version 2, and the later checkpoints are in epoch 1.
+    /// Each version of `0x1` names its clever error after itself.
     struct Fixture {
         ctx: QueryContext,
         mock: MockBigtableServer,
@@ -532,12 +533,19 @@ mod tests {
                 TransactionDigest::genesis_marker(),
             );
             insert_object(&mock, &upgraded).await;
-            // Every transaction is in epoch 0, whose aborts name packages by storage ID.
+            // Epoch 0 names packages by storage ID. Epoch 1 has no row, so its protocol version
+            // is unknown.
             insert_epoch_protocol_version(&mock, 0, PROTOCOL_VERSION).await;
 
             let mut builder = TestCheckpointBuilder::new(0);
             let mut checkpoints = Vec::new();
             for sequence_number in 0..=LAST_CHECKPOINT {
+                let epoch = if sequence_number > UPGRADE_CHECKPOINT {
+                    1
+                } else {
+                    0
+                };
+                builder = builder.with_epoch(epoch);
                 let transactions = if sequence_number == TWO_ORDINARY_ABORTS {
                     2
                 } else {
@@ -547,6 +555,9 @@ mod tests {
                     builder = builder.start_transaction(0).finish_transaction();
                 }
                 let mut checkpoint = builder.build_checkpoint();
+                for transaction in &mut checkpoint.transactions {
+                    *transaction.effects.executed_epoch_mut_for_testing() = epoch;
+                }
                 if let Some(status) = abort_in(sequence_number) {
                     for transaction in &mut checkpoint.transactions {
                         *transaction.effects.status_mut_for_testing() = status.clone();
@@ -647,6 +658,49 @@ mod tests {
         );
     }
 
+    /// Within one response, each epoch's protocol version decides alone whether an abort located
+    /// at an ordinary package's first version renders, and an epoch whose protocol version is
+    /// unknown omits the clever error.
+    #[tokio::test]
+    async fn abort_location_check_is_per_epoch() {
+        let fixture = Fixture::new().await;
+        let mut effects = fixture
+            .get_transaction(ORDINARY_ABORT, "effects.status")
+            .await
+            .effects
+            .expect("effects are requested");
+        let effects_mask = FieldMaskTree::from(FieldMask::from_str("status"));
+        let resolver = CleverErrorResolver::new(
+            fixture.ctx.client().clone(),
+            fixture.ctx.package_resolver().clone(),
+        );
+        for (epoch, expected_clever_error) in [
+            (0, expected("EOrdinary", 1)),
+            (1, None),
+            (0, expected("EOrdinary", 1)),
+        ] {
+            let executed_at = ExecutedAt {
+                checkpoint: ORDINARY_ABORT,
+                epoch,
+            };
+            resolver
+                .render(&mut effects, &effects_mask, executed_at)
+                .await;
+            let Some(ErrorDetails::Abort(move_abort)) = effects
+                .status
+                .as_ref()
+                .and_then(|status| status.error.as_ref())
+                .and_then(|error| error.error_details.as_ref())
+            else {
+                panic!("expected a Move abort");
+            };
+            assert_eq!(
+                move_abort.clever_error, expected_clever_error,
+                "epoch {epoch}"
+            );
+        }
+    }
+
     /// Aborts in one response that need the same ordinary package share one load of it, even
     /// when they are rendered concurrently.
     #[tokio::test]
@@ -724,7 +778,8 @@ mod tests {
     }
 
     /// Every ledger read that returns effects renders each clever error against the version in
-    /// force before its transaction's checkpoint, and one response loads each version once.
+    /// force before its transaction's checkpoint, and one response looks up each epoch's version
+    /// and loads each version once.
     #[tokio::test]
     async fn every_ledger_read_renders_against_the_transaction_checkpoint() {
         let fixture = Fixture::new().await;
@@ -762,10 +817,16 @@ mod tests {
                 "BatchGetTransactions, checkpoint {checkpoint}",
             );
         }
-        let version_one_reads = fixture
-            .mock
-            .read_rows_calls()
-            .await
+        let reads = fixture.mock.read_rows_calls().await;
+        let version_lookups = reads
+            .iter()
+            .filter(|call| call.table == tables::packages::NAME)
+            .count();
+        assert_eq!(
+            version_lookups, 2,
+            "one response looks up the version of each epoch once",
+        );
+        let version_one_reads = reads
             .into_iter()
             .filter(|call| call.table == tables::objects::NAME)
             .flat_map(|call| call.row_keys)
