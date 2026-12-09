@@ -417,6 +417,7 @@ pub struct PipelineLayer {
     pub event_bitmap_index: SequentialLayer,
     pub object_versions_by_checkpoint: ConcurrentLayer,
     pub object_tombstones: ConcurrentLayer,
+    pub objects_v2: ConcurrentLayer,
 }
 
 /// This type is identical to [`framework::ingestion::IngestionConfig`], but is set-up to be

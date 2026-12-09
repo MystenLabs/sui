@@ -83,6 +83,7 @@ pub use crate::handlers::EventBitmapV2Processor;
 pub use crate::handlers::ObjectTombstonesPipeline;
 pub use crate::handlers::ObjectVersionsByCheckpointPipeline;
 pub use crate::handlers::ObjectsPipeline;
+pub use crate::handlers::ObjectsV2Pipeline;
 pub use crate::handlers::PackagesByCheckpointPipeline;
 pub use crate::handlers::PackagesByIdPipeline;
 pub use crate::handlers::PackagesPipeline;
@@ -148,6 +149,8 @@ pub const OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE: &str = <BigTableHandler<
 > as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const OBJECT_TOMBSTONES_PIPELINE: &str =
     <BigTableHandler<ObjectTombstonesPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const OBJECTS_V2_PIPELINE: &str =
+    <BigTableHandler<ObjectsV2Pipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 
 /// Pipelines the indexer always registers. Excludes [`ALPHA_PIPELINE_NAMES`].
 pub const ALL_PIPELINE_NAMES: [&str; 14] = [
@@ -169,12 +172,13 @@ pub const ALL_PIPELINE_NAMES: [&str; 14] = [
 
 /// Pipelines the indexer registers only when they are named in the `alpha_pipelines` argument of
 /// [`BigTableIndexer::new`], so deployments do not start writing their tables by default.
-pub const ALPHA_PIPELINE_NAMES: [&str; 5] = [
+pub const ALPHA_PIPELINE_NAMES: [&str; 6] = [
     OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
     OBJECT_TOMBSTONES_PIPELINE,
     BITMAP_INDEX_V2_PIPELINE,
     EVENT_BITMAP_INDEX_V2_PIPELINE,
     PROTOCOL_CONFIGS_V2_PIPELINE,
+    OBJECTS_V2_PIPELINE,
 ];
 
 /// The transaction and event bitmap index pipelines that write the tables of `schema`.
@@ -680,7 +684,7 @@ impl BigTableIndexer {
                     &pipeline.objects,
                     build_rate_limiter(pipeline.objects.max_rows_per_second, base_rps, &global),
                 ),
-                pipeline.objects.finish(base.clone()),
+                pipeline.objects.clone().finish(base.clone()),
             )
             .await?;
         indexer
@@ -859,6 +863,22 @@ impl BigTableIndexer {
                         ),
                     ),
                     pipeline.object_tombstones.finish(base.clone()),
+                )
+                .await?;
+        }
+        if alpha_pipelines.contains(&OBJECTS_V2_PIPELINE) {
+            indexer
+                .concurrent_pipeline(
+                    BigTableHandler::new(
+                        ObjectsV2Pipeline,
+                        &pipeline.objects_v2,
+                        build_rate_limiter(
+                            pipeline.objects_v2.max_rows_per_second,
+                            base_rps,
+                            &global,
+                        ),
+                    ),
+                    pipeline.objects_v2.finish(base.clone()),
                 )
                 .await?;
         }
