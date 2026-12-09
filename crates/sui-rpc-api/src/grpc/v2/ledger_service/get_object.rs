@@ -11,6 +11,7 @@ use crate::RpcService;
 use crate::error::ObjectNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
+use crate::monotonic_read::AdmittedFloor;
 use crate::monotonic_read::floor_not_reached;
 use crate::reader::AtCheckpointUpperBound;
 use crate::reader::StateReader;
@@ -187,23 +188,22 @@ pub fn validate_get_object_requests(
     Ok((requests, read_mask))
 }
 
-/// `admitted_floor` is the floor the wait layer admitted the request at, if any (see
-/// [`crate::monotonic_read::AdmittedFloor`]).
+/// `admitted` is what the wait layer admitted the request at, if it did.
 #[tracing::instrument(skip(service))]
 pub fn get_object(
     service: &RpcService,
     mut request: GetObjectRequest,
-    admitted_floor: Option<u64>,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<GetObjectResponse, RpcError> {
     let read_mask = request.read_mask.take();
     let (requests, read_mask) =
         validate_get_object_requests(std::slice::from_ref(&request), read_mask, false)?;
-    let mut results = read_objects(service, &requests, &read_mask, admitted_floor)?;
+    let mut results = read_objects(service, &requests, &read_mask, admitted)?;
     // One request, so one result.
     results.swap_remove(0).map(GetObjectResponse::new)
 }
 
-/// `admitted_floor` is as for [`get_object`].
+/// `admitted` is as for [`get_object`].
 #[tracing::instrument(skip(service))]
 pub fn batch_get_objects(
     service: &RpcService,
@@ -212,7 +212,7 @@ pub fn batch_get_objects(
         read_mask,
         ..
     }: BatchGetObjectsRequest,
-    admitted_floor: Option<u64>,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<BatchGetObjectsResponse, RpcError> {
     if requests.len() > MAX_BATCH_REQUESTS {
         return Err(RpcError::new(
@@ -222,7 +222,7 @@ pub fn batch_get_objects(
     }
 
     let (requests, read_mask) = validate_get_object_requests(&requests, read_mask, true)?;
-    let objects = read_objects(service, &requests, &read_mask, admitted_floor)?
+    let objects = read_objects(service, &requests, &read_mask, admitted)?
         .into_iter()
         .map(|result| match result {
             Ok(object) => GetObjectResult::new_object(object),
@@ -233,40 +233,34 @@ pub fn batch_get_objects(
 }
 
 /// Reads every item of a validated request, one result per item, then applies
-/// [`refuse_out_of_range_below_floor`] on a node with rpc indexes.
+/// [`refuse_out_of_range_below_floor`] if the wait layer admitted the request.
 fn read_objects(
     service: &RpcService,
     requests: &[(Address, ObjectSelector)],
     read_mask: &FieldMaskTree,
-    admitted_floor: Option<u64>,
+    admitted: Option<AdmittedFloor>,
 ) -> Result<Vec<Result<Object, RpcError>>, RpcError> {
-    let read = || {
-        let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
-        let render_context = RenderContext::empty(&service.reader);
-        let reads = requests
-            .iter()
-            .map(|&(object_id, selector)| {
-                get_object_impl(
-                    service,
-                    object_id,
-                    selector,
-                    upper_bound.as_ref(),
-                    read_mask,
-                    &render_context,
-                )
-            })
-            .collect();
-        let mut results = resolve_missing_versions(service, requests, reads)?;
-        apply_at_checkpoint_lower_bound(service, requests, upper_bound.as_ref(), &mut results)?;
-        Ok(results)
-    };
-    let results = read();
-    let Some(indexes) = service.reader.inner().indexes() else {
-        return results;
-    };
-    refuse_out_of_range_below_floor(results, admitted_floor, || {
-        Ok(indexes.get_highest_indexed_checkpoint_seq_number()?)
-    })
+    let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
+    let render_context = RenderContext::empty(&service.reader);
+    let reads = requests
+        .iter()
+        .map(|&(object_id, selector)| {
+            get_object_impl(
+                service,
+                object_id,
+                selector,
+                upper_bound.as_ref(),
+                read_mask,
+                &render_context,
+            )
+        })
+        .collect();
+    let mut results = resolve_missing_versions(service, requests, reads)?;
+    apply_at_checkpoint_lower_bound(service, requests, upper_bound.as_ref(), &mut results)?;
+    if let Some(admitted) = admitted {
+        refuse_out_of_range_below_floor(&results, admitted)?;
+    }
+    Ok(results)
 }
 
 /// Before the reads, once per request, refuse the whole request if this node cannot serve one
@@ -295,40 +289,36 @@ fn load_at_checkpoint_upper_bound(
     Ok(None)
 }
 
-/// `results`, unless the request was admitted at `admitted_floor` and its answer, or one of its
-/// items' answers, is `OUT_OF_RANGE` while the rpc indexes have not committed the floor
-/// (`highest_indexed` below it, or `None`); then [`floor_not_reached`] for the whole request.
+/// [`floor_not_reached`] if one of `results` is `OUT_OF_RANGE` and the History height was below
+/// the floor, or not ready, when the wait layer admitted the request.
 ///
 /// The wait layer admits `GetObject` and `BatchGetObjects` at the Tip height, min(executed
 /// checkpoint, live indexes), but some of their answers depend on every rpc index: a read at a
 /// checkpoint is answered only up to the checkpoint they have all committed, and on a pruned node
-/// a deletion or wrap the indexes have not recorded yet looks pruned. While those indexes trail
-/// the floor, an `OUT_OF_RANGE` answer may come from that lag, and clients do not retry it. The
-/// client has seen the floor, so a replica whose indexes have reached it answers the request,
-/// with the same `OUT_OF_RANGE` if that answer was right. `highest_indexed` is read only for an
-/// `OUT_OF_RANGE` answer.
+/// a deletion or wrap the indexes have not recorded yet looks pruned. Both answer `OUT_OF_RANGE`,
+/// which clients do not retry. Once the History height reached the floor, every rpc index had
+/// committed it before these reads, so such an answer stands. Before that, it may come from the
+/// indexes' lag; the client has seen the floor, so a replica whose indexes have reached it
+/// answers the retry, with the same `OUT_OF_RANGE` if that answer was right. History is not ready
+/// during a restore backfill, so then every `OUT_OF_RANGE` answer to an opted-in request is
+/// refused this way.
 fn refuse_out_of_range_below_floor<T>(
-    results: Result<Vec<Result<T, RpcError>>, RpcError>,
-    admitted_floor: Option<u64>,
-    highest_indexed: impl FnOnce() -> Result<Option<u64>, RpcError>,
-) -> Result<Vec<Result<T, RpcError>>, RpcError> {
-    let Some(floor) = admitted_floor else {
-        return results;
-    };
-    let out_of_range = |error: &RpcError| error.code() == tonic::Code::OutOfRange;
-    let any_out_of_range = match &results {
-        Ok(items) => items
-            .iter()
-            .any(|item| item.as_ref().is_err_and(out_of_range)),
-        Err(error) => out_of_range(error),
-    };
-    if any_out_of_range {
-        let highest_indexed = highest_indexed()?;
-        if highest_indexed.is_none_or(|indexed| indexed < floor) {
-            return Err(floor_not_reached(floor, highest_indexed));
-        }
+    results: &[Result<T, RpcError>],
+    AdmittedFloor {
+        floor,
+        history_height,
+    }: AdmittedFloor,
+) -> Result<(), RpcError> {
+    if history_height.is_none_or(|height| height < floor)
+        && results.iter().any(|result| {
+            result
+                .as_ref()
+                .is_err_and(|error| error.code() == tonic::Code::OutOfRange)
+        })
+    {
+        return Err(floor_not_reached(floor, history_height));
     }
-    results
+    Ok(())
 }
 
 /// After the reads: answer every item whose read found a version missing (`Ok(None)` from
@@ -2349,63 +2339,36 @@ mod admitted_floor_tests {
     use super::*;
     use crate::monotonic_read::assert_floor_not_reached;
 
-    fn out_of_range() -> RpcError {
-        RpcError::new(tonic::Code::OutOfRange, "out of range")
-    }
-
-    fn codes(results: Result<Vec<Result<(), RpcError>>, RpcError>) -> Vec<tonic::Code> {
-        results
-            .unwrap()
-            .iter()
-            .map(|item| item.as_ref().err().map_or(tonic::Code::Ok, RpcError::code))
-            .collect()
-    }
-
-    /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer, of an item or of the whole
-    /// request, refuses the request as the floor not reached while the rpc indexes are below 7 or
-    /// empty. Other answers, answers once the indexes reach the floor, and requests admitted
-    /// without a floor are left alone; only an `OUT_OF_RANGE` answer reads the indexes' height.
+    /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the
+    /// floor not reached while the History height was below 7 or not ready at admission, and
+    /// stands once it had reached 7. Other answers stand however far History trailed.
     #[test]
-    fn out_of_range_while_the_indexes_trail_the_floor_is_refused_as_retryable() {
-        let refused = |results, highest_indexed: Option<u64>| {
-            let status = refuse_out_of_range_below_floor(results, Some(7), || Ok(highest_indexed))
-                .unwrap_err()
-                .into_status_proto();
-            let first_unavailable = highest_indexed.map_or(0, |indexed| indexed + 1);
-            assert_floor_not_reached(&status, 7, first_unavailable);
+    fn out_of_range_before_the_indexes_reach_the_floor_is_refused_as_retryable() {
+        let admitted = |history_height| AdmittedFloor {
+            floor: 7,
+            history_height,
         };
-        refused(Ok(vec![Ok(()), Err(out_of_range())]), Some(5));
-        refused(Ok(vec![Err(out_of_range())]), Some(6));
-        refused(Ok(vec![Err(out_of_range())]), None);
-        refused(Err(out_of_range()), Some(5));
+        let answers = |error_code| -> [Result<(), RpcError>; 2] {
+            [Ok(()), Err(RpcError::new(error_code, "answer"))]
+        };
 
-        assert_eq!(
-            codes(refuse_out_of_range_below_floor(
-                Ok(vec![Ok(()), Err(out_of_range())]),
-                Some(7),
-                || Ok(Some(7))
-            )),
-            [tonic::Code::Ok, tonic::Code::OutOfRange]
-        );
-        let not_read = || -> Result<Option<u64>, RpcError> {
-            panic!("the indexes' height is read only for an OUT_OF_RANGE answer with a floor")
-        };
-        let not_found = RpcError::new(tonic::Code::NotFound, "not found");
-        assert_eq!(
-            codes(refuse_out_of_range_below_floor(
-                Ok(vec![Ok(()), Err(not_found)]),
-                Some(7),
-                not_read
-            )),
-            [tonic::Code::Ok, tonic::Code::NotFound]
-        );
-        assert_eq!(
-            codes(refuse_out_of_range_below_floor(
-                Ok(vec![Err(out_of_range())]),
-                None,
-                not_read
-            )),
-            [tonic::Code::OutOfRange]
-        );
+        for history_height in [Some(5), Some(6), None] {
+            let status = refuse_out_of_range_below_floor(
+                &answers(tonic::Code::OutOfRange),
+                admitted(history_height),
+            )
+            .unwrap_err()
+            .into_status_proto();
+            let first_unavailable = history_height.map_or(0, |height| height + 1);
+            assert_floor_not_reached(&status, 7, first_unavailable);
+        }
+        for history_height in [Some(7), Some(8)] {
+            refuse_out_of_range_below_floor(
+                &answers(tonic::Code::OutOfRange),
+                admitted(history_height),
+            )
+            .unwrap();
+        }
+        refuse_out_of_range_below_floor(&answers(tonic::Code::NotFound), admitted(None)).unwrap();
     }
 }

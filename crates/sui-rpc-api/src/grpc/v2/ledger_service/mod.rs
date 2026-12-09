@@ -55,12 +55,9 @@ pub use get_object::validate_get_object_requests;
 
 pub(crate) use stream::serve_list_stream;
 
-/// The floor the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
-fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<u64> {
-    request
-        .extensions()
-        .get::<AdmittedFloor>()
-        .map(|floor| floor.0)
+/// What the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
+fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<AdmittedFloor> {
+    request.extensions().get::<AdmittedFloor>().copied()
 }
 
 #[tonic::async_trait]

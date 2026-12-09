@@ -15,9 +15,9 @@
 //!   executed checkpoint or the rpc indexes advance ([`HeightChanges`]), and at no other time.
 //!   The subscription service publishes Streams' as it delivers each checkpoint.
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
-//!   only the method path and the headers, never read masks or selectors. It hands the floor it
-//!   admitted a request at to the handler as `AdmittedFloor`, for selectors that read data the
-//!   method's group height does not cover.
+//!   only the method path and the headers, never read masks or selectors. It hands the handler
+//!   the floor it admitted a request at and the History height then (`AdmittedFloor`), for
+//!   answers that depend on data the method's group height does not cover.
 
 mod heights;
 mod layer;
@@ -49,12 +49,20 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonotonicReadWait(pub Duration);
 
-/// The floor the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
+/// What the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
 /// extensions. The layer admits a request once its method group's height reaches the floor; a
-/// handler whose answers can depend on data that trails that height checks them against it.
-/// Servers without the layer (validators, sui-fork, Simulacrum) never set it.
+/// handler whose answers can depend on data that trails that height checks them against
+/// `history_height`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AdmittedFloor(pub u64);
+pub(crate) struct AdmittedFloor {
+    pub floor: u64,
+    /// The History height when the layer admitted the request, `None` if History was not ready:
+    /// the highest checkpoint every rpc index had committed, capped at the executed checkpoint,
+    /// or the executed checkpoint on a server without rpc indexes. Published heights never run
+    /// ahead of the stores, so every rpc index has committed at least this checkpoint while the
+    /// handler runs.
+    pub history_height: Option<u64>,
+}
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`
 /// for a value that is not a checkpoint number, or for a header sent more than once.

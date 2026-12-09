@@ -41,7 +41,7 @@ use crate::reader::not_ready;
 /// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
 /// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
 /// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). An opted-in request it admits reaches the
-/// handler with its floor in `AdmittedFloor`. The response to a request it held carries how
+/// handler with its floor and the History height in `AdmittedFloor`. The response to a request it held carries how
 /// long in [`MonotonicReadWait`].
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
@@ -127,9 +127,9 @@ where
                 .admit(request.uri().path(), request.headers(), &mut waited)
                 .await;
             let mut response = match admitted {
-                Ok(floor) => {
-                    if let Some(floor) = floor {
-                        request.extensions_mut().insert(AdmittedFloor(floor));
+                Ok(admitted) => {
+                    if let Some(admitted) = admitted {
+                        request.extensions_mut().insert(admitted);
                     }
                     ready_inner.call(request).await?
                 }
@@ -144,15 +144,15 @@ where
 }
 
 impl Admission {
-    /// Admits the request for `path` with `headers`, or refuses it. Returns the floor it admitted
-    /// the request at, `None` for a request that ignores the floor. Sets `waited` to how long it
-    /// held the request, if it did.
+    /// Admits the request for `path` with `headers`, or refuses it. Returns what it admitted the
+    /// request at, `None` for a request that ignores the floor. Sets `waited` to how long it held
+    /// the request, if it did.
     async fn admit(
         &self,
         path: &str,
         headers: &HeaderMap,
         waited: &mut Option<Duration>,
-    ) -> Result<Option<u64>, RpcError> {
+    ) -> Result<Option<AdmittedFloor>, RpcError> {
         let Some(entry) = method_entry(path) else {
             return Ok(None);
         };
@@ -182,7 +182,7 @@ impl Admission {
         };
         if current >= floor {
             self.count(group, "served_without_wait", "");
-            return Ok(Some(floor));
+            return Ok(Some(self.admitted(floor)));
         }
         if floor - current > self.max_lag {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
@@ -202,10 +202,22 @@ impl Admission {
         match after {
             GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
-                Ok(Some(floor))
+                Ok(Some(self.admitted(floor)))
             }
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
+        }
+    }
+
+    /// A request admitted at `floor`, with the History height now.
+    fn admitted(&self, floor: u64) -> AdmittedFloor {
+        let history_height = match *self.heights.get(MethodGroup::History).borrow() {
+            GroupHeight::Ready(height) => Some(height),
+            GroupHeight::NotReady(_) => None,
+        };
+        AdmittedFloor {
+            floor,
+            history_height,
         }
     }
 
@@ -394,7 +406,10 @@ mod tests {
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(
             response.extensions().get::<AdmittedFloor>(),
-            Some(&AdmittedFloor(5))
+            Some(&AdmittedFloor {
+                floor: 5,
+                history_height: Some(5)
+            })
         );
         assert_eq!(
             waited(response),
@@ -448,7 +463,35 @@ mod tests {
             assert!(tonic::Status::from_header_map(response.headers()).is_none());
             assert_eq!(
                 response.extensions().get::<AdmittedFloor>(),
-                Some(&AdmittedFloor(floor))
+                Some(&AdmittedFloor {
+                    floor,
+                    history_height: Some(4)
+                })
+            );
+        }
+        // The handler gets the History height, not the height the request was admitted at.
+        for (history, history_height) in [
+            (GroupHeight::Ready(2), Some(2)),
+            (GroupHeight::NotReady(NotReadyCause::RestoreBackfill), None),
+        ] {
+            let history = watch::Sender::new(history);
+            let history_behind = GroupHeights {
+                history: history.subscribe(),
+                ..GroupHeights::from(&heights)
+            };
+            let response = respond(
+                history_behind,
+                true,
+                GET_CHECKPOINT,
+                &[(X_SUI_MIN_CHECKPOINT, "4")],
+            )
+            .await;
+            assert_eq!(
+                response.extensions().get::<AdmittedFloor>(),
+                Some(&AdmittedFloor {
+                    floor: 4,
+                    history_height
+                })
             );
         }
         // A request without a floor reaches the service with none.

@@ -7,10 +7,11 @@
 /// [`super::GroupHeights`] for each group's height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodGroup {
-    /// Point reads of checkpoints, transactions and current state: objects, packages, name
-    /// records, coin info and the protocol config. Some `GetObject` and `BatchGetObjects` answers
-    /// depend on every rpc index, so their handlers refuse an `OUT_OF_RANGE` answer as the floor
-    /// not reached while those indexes trail the admitted floor (`AdmittedFloor`).
+    /// Point reads of checkpoints, transactions and current state: objects, Move datatypes and
+    /// functions, name records, coin info and the protocol config. Some `GetObject` and
+    /// `BatchGetObjects` answers depend on every rpc index, so their handlers refuse an
+    /// `OUT_OF_RANGE` answer as the floor not reached unless those indexes had reached the floor
+    /// when the request was admitted (`AdmittedFloor`).
     Tip,
     /// Reads of the ledger-history indexes, and reads through them.
     History,
