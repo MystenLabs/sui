@@ -769,6 +769,16 @@ pub trait RpcStateReader: ReadStore + super::RuntimeObjectResolver + Send + Sync
         true
     }
 
+    /// The epoch this node is executing, and whether transaction `digest` executed in it.
+    ///
+    /// A transaction is reported as executed in the epoch before any of its outputs become
+    /// visible, and stays reported until the epoch ends. An object whose `previous_transaction`
+    /// is reported as not executed was therefore written in an earlier epoch. `None` if this
+    /// store cannot tell.
+    fn executed_in_current_epoch(&self, _digest: &TransactionDigest) -> Option<(EpochId, bool)> {
+        None
+    }
+
     /// The first checkpoint the rpc indexes have history for.
     ///
     /// The indexes record each change made at or above this checkpoint with the checkpoint that

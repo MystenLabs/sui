@@ -519,6 +519,20 @@ fn retains_object_version_history(state: &AuthorityState) -> bool {
     )
 }
 
+/// [`RpcStateReader::executed_in_current_epoch`] for the node `state` runs on. Execution records
+/// a transaction in the epoch store before it writes the transaction's outputs, and the record
+/// lasts the epoch: in memory until the transaction's checkpoint is finalized, then in the
+/// epoch's `executed_transactions_to_checkpoint` table, which finalization writes before it
+/// commits the outputs to disk.
+fn executed_in_current_epoch(
+    state: &AuthorityState,
+    digest: &TransactionDigest,
+) -> Option<(EpochId, bool)> {
+    let epoch_store = state.load_epoch_store_one_call_per_task();
+    let executed = epoch_store.transactions_executed_in_cur_epoch(std::slice::from_ref(digest));
+    Some((epoch_store.epoch(), executed[0]))
+}
+
 /// [`RpcStateReader::get_latest_object_or_tombstone`] through the execution cache, which also
 /// holds a removal not yet committed to the store.
 fn latest_object_or_tombstone(
@@ -723,6 +737,10 @@ impl RpcStateReader for RestReadStore {
 
     fn retains_object_version_history(&self) -> bool {
         retains_object_version_history(&self.state)
+    }
+
+    fn executed_in_current_epoch(&self, digest: &TransactionDigest) -> Option<(EpochId, bool)> {
+        executed_in_current_epoch(&self.state, digest)
     }
 
     fn get_chain_identifier(&self) -> Result<sui_types::digests::ChainIdentifier> {
@@ -1179,6 +1197,10 @@ impl RpcStateReader for RpcStoreReadStore {
 
     fn retains_object_version_history(&self) -> bool {
         retains_object_version_history(&self.state)
+    }
+
+    fn executed_in_current_epoch(&self, digest: &TransactionDigest) -> Option<(EpochId, bool)> {
+        executed_in_current_epoch(&self.state, digest)
     }
 
     fn get_chain_identifier(&self) -> Result<sui_types::digests::ChainIdentifier> {
