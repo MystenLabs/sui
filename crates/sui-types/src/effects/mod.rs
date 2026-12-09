@@ -455,6 +455,7 @@ pub trait TransactionEffectsAPI {
     fn gas_cost_summary_mut_for_testing(&mut self) -> &mut GasCostSummary;
     fn transaction_digest_mut_for_testing(&mut self) -> &mut TransactionDigest;
     fn dependencies_mut_for_testing(&mut self) -> &mut Vec<TransactionDigest>;
+    fn executed_epoch_mut_for_testing(&mut self) -> &mut EpochId;
     fn unsafe_add_input_consensus_object_for_testing(&mut self, kind: InputConsensusObject);
 
     // Adding an old version of a live object.
