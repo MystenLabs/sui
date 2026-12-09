@@ -463,9 +463,10 @@ impl SnapshotCoordinator {
     /// Advance the frontier to the next checkpoint and reset the
     /// round, releasing every parked member. Caller holds `cohort`.
     ///
-    /// Every member has committed through `frontier - 1`, which is
-    /// published to the database's readers
-    /// ([`Db::subscribe_cohort_committed`](crate::Db::subscribe_cohort_committed)).
+    /// Every remaining member has committed through `frontier - 1`,
+    /// which is published to the database's readers
+    /// ([`Db::subscribe_cohort_committed`](crate::Db::subscribe_cohort_committed));
+    /// after a member departs, that no longer covers its commits.
     /// The frontier starts one above the highest committed watermark,
     /// so it is at least 1.
     fn advance(&self, cohort: &mut Cohort, frontier: u64) {

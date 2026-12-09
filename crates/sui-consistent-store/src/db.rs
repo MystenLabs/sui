@@ -438,12 +438,18 @@ impl Db {
     /// including a required member that resumed behind the others) do
     /// not change it, and neither do writes to a database without a
     /// synchronizer.
+    ///
+    /// It is a wake-up signal, not a watermark: once a member departs,
+    /// the remaining members keep advancing it without that member's
+    /// commits and without snapshots, so it can run ahead of what every
+    /// pipeline has committed. Readers that need the committed state
+    /// read the pipelines' watermarks when it changes.
     pub fn subscribe_cohort_committed(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
         self.inner.cohort_committed.subscribe()
     }
 
-    /// Publish that every snapshot-cohort member has committed
-    /// `checkpoint`. See [`Self::subscribe_cohort_committed`].
+    /// Publish that every remaining snapshot-cohort member has
+    /// committed `checkpoint`. See [`Self::subscribe_cohort_committed`].
     pub(crate) fn set_cohort_committed(&self, checkpoint: u64) {
         self.inner.cohort_committed.send_replace(Some(checkpoint));
     }
