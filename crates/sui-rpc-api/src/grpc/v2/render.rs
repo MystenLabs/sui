@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use futures::FutureExt;
 use move_core_types::account_address::AccountAddress;
@@ -12,7 +12,7 @@ use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::Struct;
 use sui_package_resolver::error::Error as ResolverError;
 use sui_package_resolver::{Limits as ResolverLimits, Package, SyncPackageStore, SyncResolver};
-use sui_protocol_config::{ProtocolConfig, max_across_protocol};
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion, max_across_protocol};
 use sui_rpc::{
     field::FieldMaskTree,
     merge::Merge,
@@ -428,7 +428,6 @@ impl RpcService {
     ) {
         use sui_rpc::proto::sui::rpc::v2::CleverError;
         use sui_rpc::proto::sui::rpc::v2::MoveAbort;
-        use sui_rpc::proto::sui::rpc::v2::clever_error;
         use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
 
         let Some(move_abort) = effects
@@ -453,34 +452,16 @@ impl RpcService {
             let package_id = location.package().parse::<sui_sdk_types::Address>().ok()?;
             let module = location.module();
 
-            let package = {
-                let object = service.aborting_package(package_id.into(), executed_at)?;
-                sui_package_resolver::Package::read_from_object(&object).ok()?
-            };
-
+            let object = service.aborting_package(package_id.into(), executed_at)?;
+            let package = sui_package_resolver::Package::read_from_object(&object).ok()?;
             let clever_error = package.resolve_clever_error(module, abort_code)?;
-
-            let mut clever_error_message = CleverError::default();
-
-            match clever_error.error_info {
-                sui_package_resolver::ErrorConstants::None => {}
-                sui_package_resolver::ErrorConstants::Rendered {
-                    identifier,
-                    constant,
-                } => {
-                    clever_error_message.constant_name = Some(identifier);
-                    clever_error_message.value = Some(clever_error::Value::Rendered(constant));
-                }
-                sui_package_resolver::ErrorConstants::Raw { identifier, bytes } => {
-                    clever_error_message.constant_name = Some(identifier);
-                    clever_error_message.value = Some(clever_error::Value::Raw(bytes.into()));
-                }
+            // Checked once the abort code is known to be a clever error, so other aborts cost
+            // nothing more.
+            if !service.abort_location_names_its_version(&object, executed_at)? {
+                return None;
             }
 
-            clever_error_message.error_code = clever_error.error_code.map(Into::into);
-            clever_error_message.line_number = Some(clever_error.source_line_number.into());
-
-            Some(clever_error_message)
+            Some(clever_error_to_proto(clever_error))
         }
 
         move_abort.clever_error = render(self, move_abort, executed_at);
@@ -503,6 +484,51 @@ impl RpcService {
             }
             _ => self.reader.inner().get_object(&package_id),
         }
+    }
+
+    /// Whether a Move abort whose location names `package`, from a transaction executed at
+    /// `executed_at`, ran in `package`'s code, or `None` if this node cannot tell.
+    ///
+    /// A location names a system package, whose versions share one ID, or a later version of an
+    /// upgraded package, whose ID only a storage ID location can name, exactly. A location naming
+    /// the first version of an ordinary package may instead name a later version's code (see
+    /// [`abort_locations_name_storage_id`]), so it needs the protocol version the transaction ran
+    /// at: a past epoch's from the rpc indexes, the live epoch's from the live system state.
+    fn abort_location_names_its_version(
+        &self,
+        package: &sui_types::object::Object,
+        executed_at: ExecutedAt,
+    ) -> Option<bool> {
+        use sui_types::sui_system_state::SuiSystemStateTrait;
+
+        let move_package = package.data.try_as_package()?;
+        if is_system_package(package.id()) || move_package.original_package_id() != package.id() {
+            return Some(true);
+        }
+
+        let live_epoch_protocol_version = || {
+            let system_state = self.reader.get_system_state().ok()?;
+            Some((system_state.epoch(), system_state.protocol_version()))
+        };
+        let protocol_version = match executed_at {
+            ExecutedAt::LatestState => live_epoch_protocol_version()?.1,
+            ExecutedAt::Checkpoint { epoch, .. } => {
+                let indexed = self
+                    .reader
+                    .inner()
+                    .indexes()
+                    .and_then(|indexes| indexes.get_epoch_info(epoch).ok().flatten())
+                    .and_then(|info| info.protocol_version);
+                match indexed {
+                    Some(protocol_version) => protocol_version,
+                    None => {
+                        let (live_epoch, protocol_version) = live_epoch_protocol_version()?;
+                        (live_epoch == epoch).then_some(protocol_version)?
+                    }
+                }
+            }
+        };
+        Some(abort_locations_name_storage_id(protocol_version))
     }
 
     /// System package `package_id` at the version the transactions in `checkpoint`, of `epoch`,
@@ -654,6 +680,54 @@ pub(crate) enum ExecutedAt {
     LatestState,
     /// In `checkpoint`, of `epoch`.
     Checkpoint { checkpoint: u64, epoch: EpochId },
+}
+
+/// Whether the Move aborts of transactions run at `protocol_version` name the aborting package by
+/// its storage ID.
+///
+/// Before the `resolve_abort_locations_to_package_id` feature, an abort named the package by its
+/// runtime ID, which is the ID of the package's first version, even when the abort happened in
+/// the code of a later version. The package at the named ID is then not necessarily the one that
+/// aborted.
+pub fn abort_locations_name_storage_id(protocol_version: u64) -> bool {
+    // The feature is enabled at the same protocol version on every chain and stays enabled, so
+    // a version newer than this binary knows has it too.
+    static FIRST_VERSION: LazyLock<Option<u64>> = LazyLock::new(|| {
+        (ProtocolVersion::MIN.as_u64()..=ProtocolVersion::MAX.as_u64()).find(|version| {
+            ProtocolConfig::get_for_version((*version).into(), Chain::Unknown)
+                .resolve_abort_locations_to_package_id()
+        })
+    });
+    FIRST_VERSION.is_some_and(|first| protocol_version >= first)
+}
+
+/// `clever_error` as the `CleverError` proto message.
+pub fn clever_error_to_proto(
+    clever_error: sui_package_resolver::CleverError,
+) -> sui_rpc::proto::sui::rpc::v2::CleverError {
+    use sui_rpc::proto::sui::rpc::v2::clever_error;
+
+    let mut clever_error_message = sui_rpc::proto::sui::rpc::v2::CleverError::default();
+
+    match clever_error.error_info {
+        sui_package_resolver::ErrorConstants::None => {}
+        sui_package_resolver::ErrorConstants::Rendered {
+            identifier,
+            constant,
+        } => {
+            clever_error_message.constant_name = Some(identifier);
+            clever_error_message.value = Some(clever_error::Value::Rendered(constant));
+        }
+        sui_package_resolver::ErrorConstants::Raw { identifier, bytes } => {
+            clever_error_message.constant_name = Some(identifier);
+            clever_error_message.value = Some(clever_error::Value::Raw(bytes.into()));
+        }
+    }
+
+    clever_error_message.error_code = clever_error.error_code.map(Into::into);
+    clever_error_message.line_number = Some(clever_error.source_line_number.into());
+
+    clever_error_message
 }
 
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
@@ -1255,5 +1329,61 @@ mod tests {
             ),
             Some(package.version().value()),
         );
+    }
+
+    /// A location naming an ordinary package's first version names the code that aborted only in
+    /// an epoch whose aborts name packages by storage ID, and is unknown in an epoch whose
+    /// protocol version this node does not know. A location naming a later version of an
+    /// upgraded package always names the code that aborted.
+    #[test]
+    fn abort_location_names_its_version_by_protocol_version() {
+        use sui_rpc_store::schema::epochs;
+        use sui_rpc_store::schema::primitives::U64Be;
+        use sui_types::object::Data;
+
+        let fixture = UpgradedStdlib::new(true);
+        let mut batch = fixture.db.batch();
+        for (epoch, protocol_version) in [(0, 47), (1, 48)] {
+            batch
+                .put(
+                    &fixture.schema.epochs,
+                    &U64Be(epoch),
+                    &epochs::start(protocol_version, 0, 0, Some(0), None),
+                )
+                .unwrap();
+        }
+        batch.commit().unwrap();
+
+        let first = user_package();
+        let Data::Package(first_package) = &first.data else {
+            unreachable!("user_package builds a package");
+        };
+        let upgraded = StoredObject::new_package_from_data(
+            Data::Package(
+                first_package
+                    .new_upgraded(
+                        ObjectID::from_single_byte(0x43),
+                        &[module(AccountAddress::from_suffix(0x42), "a")],
+                        &ProtocolConfig::get_for_max_version_UNSAFE(),
+                        [],
+                    )
+                    .unwrap(),
+            ),
+            TransactionDigest::genesis_marker(),
+        );
+        let names_its_version = |package: &StoredObject, epoch| {
+            fixture.service.abort_location_names_its_version(
+                package,
+                ExecutedAt::Checkpoint {
+                    checkpoint: UPGRADE_CHECKPOINT,
+                    epoch,
+                },
+            )
+        };
+
+        assert_eq!(names_its_version(&first, 0), Some(false));
+        assert_eq!(names_its_version(&first, 1), Some(true));
+        assert_eq!(names_its_version(&first, 2), None);
+        assert_eq!(names_its_version(&upgraded, 2), Some(true));
     }
 }

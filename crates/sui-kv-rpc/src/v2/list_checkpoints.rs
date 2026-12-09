@@ -46,6 +46,7 @@ use tracing::info;
 
 use crate::bigtable_client::BigTableClient;
 use crate::bigtable_client::stage;
+use crate::clever_error::CleverErrorResolver;
 use crate::config::PipelineStage;
 use crate::operation::QueryContext;
 use crate::pipeline::InputOrderEmitter;
@@ -96,6 +97,10 @@ pub(crate) async fn list_checkpoints(
     let started = Instant::now();
     let filtered = request.filter.is_some();
     let client: BigTableClient = ctx.client().clone();
+    let clever_errors = Arc::new(CleverErrorResolver::new(
+        client.clone(),
+        ctx.package_resolver().clone(),
+    ));
     let checkpoint_hi_exclusive = ctx.checkpoint_hi_exclusive();
     let lh = ctx.ledger_history();
     let endpoint = lh.list_checkpoints();
@@ -294,11 +299,13 @@ pub(crate) async fn list_checkpoints(
         std::convert::identity,
     );
 
-    // Stage E: bounded ordered render-ahead builds the requested Checkpoint shape (CPU-only, with no further IO).
+    // Stage E: bounded ordered render-ahead builds the requested Checkpoint shape. Its only IO
+    // is the package and `epochs` reads that rendering clever errors needs.
     let rendered_stream = render_ahead(checkpoint_stream, endpoint.render_ahead, {
         let read_mask = read_mask.clone();
         move |item| {
             let read_mask = read_mask.clone();
+            let clever_errors = clever_errors.clone();
             async move {
                 let item_checkpoint = match &item {
                     CheckpointListItem::Summary(item_checkpoint, _) => *item_checkpoint,
@@ -310,7 +317,8 @@ pub(crate) async fn list_checkpoints(
                         crate::render::checkpoint_to_response(cp_data, &read_mask)?
                     }
                     CheckpointListItem::Full((_, cp_data, txs, objects)) => {
-                        render_full_checkpoint(cp_data, txs, objects, &read_mask)?
+                        render_full_checkpoint(cp_data, txs, objects, &read_mask, &clever_errors)
+                            .await?
                     }
                 };
                 Ok::<_, RpcError>((item_checkpoint, message, render_started.elapsed()))

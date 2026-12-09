@@ -15326,6 +15326,7 @@ dependencies = [
  "futures",
  "http 1.3.1",
  "move-binary-format",
+ "move-command-line-common",
  "move-core-types",
  "mysten-common",
  "mysten-metrics",

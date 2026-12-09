@@ -40,6 +40,7 @@ use tracing::error;
 
 mod admission;
 mod bigtable_client;
+mod clever_error;
 mod config;
 mod error_log;
 mod indexer_streams;
