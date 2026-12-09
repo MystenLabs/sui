@@ -65,6 +65,10 @@ const PACKAGE_VERSIONS: &[Pipeline] = &[Objects, Packages, PackagesById, Package
 /// `ListSystemPackages`: the system package IDs and each one's version at the checkpoint.
 const SYSTEM_PACKAGES: &[Pipeline] = &[SystemPackages, Packages];
 
+/// `ExecuteTransaction`: the read-only consensus inputs that type the effects' unchanged
+/// consensus entries, and the packages that render events. Both are read from the `objects` table.
+const EXECUTE_TRANSACTION: &[Pipeline] = &[Objects];
+
 /// Every method of the services kv-rpc mounts, with the pipelines it reads.
 const METHODS: &[(&str, &[Pipeline])] = &[
     // `GetServiceInfo` reports the height every method can serve.
@@ -103,6 +107,15 @@ const METHODS: &[(&str, &[Pipeline])] = &[
         "/sui.rpc.v2.MovePackageService/ListSystemPackages",
         SYSTEM_PACKAGES,
     ),
+    (
+        "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
+        EXECUTE_TRANSACTION,
+    ),
+    // Refused without reads until kv-rpc simulates transactions.
+    (
+        "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
+        EVERY,
+    ),
 ];
 
 /// The pipelines the gRPC method at `path` (`/package.Service/Method`) reads. A path outside the
@@ -121,6 +134,7 @@ mod tests {
     use sui_kvstore::BitmapSchema;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
     use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServiceServer;
+    use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
     use tonic::server::NamedService;
 
     use super::*;
@@ -138,6 +152,7 @@ mod tests {
         let mounted = [
             <LedgerServiceServer<KvRpcServer> as NamedService>::NAME,
             <MovePackageServiceServer<KvRpcServer> as NamedService>::NAME,
+            <TransactionExecutionServiceServer<KvRpcServer> as NamedService>::NAME,
         ];
         let served: HashSet<String> = sui_rpc_api::grpc_method_paths_from_file_descriptor_sets(&[
             sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
