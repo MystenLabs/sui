@@ -43,8 +43,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[derive(Clone, Default, Debug)]
 pub struct CheckpointFloor(Arc<AtomicU64>);
 
-/// Stamps [`X_SUI_MIN_CHECKPOINT`] from a [`CheckpointFloor`] on every request, and resends a
-/// request that a replica answers `Unavailable`, re-reading the floor for each attempt.
+/// Stamps [`X_SUI_MIN_CHECKPOINT`] from a [`CheckpointFloor`] on every request, unless the request
+/// already carries a higher one, and resends a request that a replica answers `Unavailable`,
+/// re-reading the floor for each attempt.
 ///
 /// Request bodies are buffered so they can be resent. Every `sui.rpc` RPC sends a single request
 /// message, so no request is streamed. Each attempt is resent with the request's original
@@ -116,14 +117,20 @@ where
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             let body = body.collect().await?.to_bytes();
+            let request_floor = parts
+                .headers
+                .get(X_SUI_MIN_CHECKPOINT)
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(0);
 
             let mut attempt = 1;
             loop {
                 let mut request =
                     http::Request::from_parts(parts.clone(), Body::new(Full::new(body.clone())));
-                request
-                    .headers_mut()
-                    .insert(X_SUI_MIN_CHECKPOINT, HeaderValue::from(floor.get()));
+                request.headers_mut().insert(
+                    X_SUI_MIN_CHECKPOINT,
+                    HeaderValue::from(floor.get().max(request_floor)),
+                );
 
                 let response = {
                     let mut inner = inner.lock().await;
@@ -227,6 +234,28 @@ mod tests {
         let response = send(&mut service).await;
         assert!(is_unavailable(&response));
         assert_eq!(stamped.lock().unwrap().len(), MAX_UNAVAILABLE_ATTEMPTS);
+    }
+
+    /// A request that already carries a floor above the caller's keeps it, until the caller's
+    /// floor passes it.
+    #[tokio::test]
+    async fn a_higher_floor_on_the_request_is_kept() {
+        let floor = CheckpointFloor::default();
+        floor.raise(10);
+        let stamped = Arc::new(SyncMutex::new(vec![]));
+        let mut service = scripted(
+            floor,
+            vec![tonic::Code::Unavailable, tonic::Code::Unavailable],
+            stamped.clone(),
+        );
+
+        let mut request = http::Request::new(Body::empty());
+        request
+            .headers_mut()
+            .insert(X_SUI_MIN_CHECKPOINT, HeaderValue::from(11u64));
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert!(!is_unavailable(&response));
+        assert_eq!(*stamped.lock().unwrap(), ["11", "11", "12"]);
     }
 
     #[tokio::test]

@@ -5,8 +5,8 @@
 //!
 //! The table has a row for each protocol version the chain ran, written at the checkpoint that
 //! decided the version: genesis, or the end-of-epoch checkpoint of the epoch before the one that
-//! runs it. A replica that serves this table counts its pipeline's watermark toward the served
-//! height (see [`crate::service_info_watermark_pipelines`]), so below that height a missing row
+//! runs it. A replica that serves this table counts its pipeline's watermark toward the height of
+//! the methods that read it (see [`crate::method_pipelines`]), so below that height a missing row
 //! means the chain never ran the version. The row for the next epoch's version exists from the
 //! last checkpoint of the current epoch, while the current version is still in force, so a
 //! version above the one in force at the served height is not found either.
