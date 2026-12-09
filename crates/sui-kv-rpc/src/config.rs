@@ -799,6 +799,18 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_protocol_configs_v2: Option<bool>,
 
+    /// Start a transaction driver, which submits transactions to validators. Startup reads the
+    /// system state of the genesis epoch and of the latest epoch from the `epochs` table, and fails
+    /// if either is missing. The driver connects to the latest epoch's validators and moves to the
+    /// committee of each later epoch once this instance serves it. It also pings every validator
+    /// about every 15 seconds to rank them by latency, so this instance must be able to reach every
+    /// validator. Defaults to `false`.
+    ///
+    /// `ExecuteTransaction` does not use the driver yet: it answers `Unimplemented`
+    /// (`NOT_SERVED_HERE`, cause `disabled_by_config`) whether or not this is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_execute_transaction: Option<bool>,
+
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_history: Option<LedgerHistoryConfig>,
@@ -915,6 +927,11 @@ impl KvRpcConfig {
             object_at_checkpoint: self.enable_object_at_checkpoint.unwrap_or(false),
             protocol_configs_v2: self.enable_protocol_configs_v2.unwrap_or(false),
         }
+    }
+
+    /// Whether to start a transaction driver (see `enable-execute-transaction`).
+    pub fn enable_execute_transaction(&self) -> bool {
+        self.enable_execute_transaction.unwrap_or(false)
     }
 
     /// TLS identity, when both cert and key are set and non-empty.
@@ -1539,6 +1556,14 @@ render-ahead = 3
             served_names(&cfg).contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
             "the protocol configs v2 pipeline must bound the height",
         );
+    }
+
+    #[test]
+    fn execute_transaction_off_by_default() {
+        assert!(!KvRpcConfig::default().enable_execute_transaction());
+
+        let cfg: KvRpcConfig = toml::from_str("enable-execute-transaction = true\n").unwrap();
+        assert!(cfg.enable_execute_transaction());
     }
 
     #[test]

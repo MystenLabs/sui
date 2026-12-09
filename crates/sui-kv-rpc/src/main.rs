@@ -240,6 +240,7 @@ async fn main() -> Result<()> {
         enable_reflection: true,
         plaintext_address: config.plaintext_address().map(str::parse).transpose()?,
         client_id_source: config.client_id_source(),
+        execute_transaction: config.enable_execute_transaction(),
     };
 
     let health = server.health();

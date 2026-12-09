@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
 use prometheus::IntGauge;
@@ -56,6 +57,7 @@ mod request_cache;
 mod resolve;
 mod served_height;
 mod served_watermarks;
+mod transaction_driver;
 mod v2;
 
 use admission::AdmissionLayer;
@@ -347,6 +349,10 @@ pub struct ServerConfig {
     /// How the primary listener resolves each request's client IP for its access log. The
     /// plaintext listener, reached without a proxy, uses `socket-addr`.
     pub client_id_source: ClientIdSource,
+    /// Start a transaction driver for the validators of the latest epoch in the `epochs` table,
+    /// which follows each later epoch this replica serves. See
+    /// [`KvRpcConfig::enable_execute_transaction`].
+    pub execute_transaction: bool,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -639,8 +645,9 @@ impl KvRpcServer {
         }
     }
 
-    /// Start this server as a tonic gRPC service on the given address, and start following the
-    /// indexer watermark streams if `watermark_source` names them.
+    /// Start this server as a tonic gRPC service on the given address, start following the indexer
+    /// watermark streams if `watermark_source` names them, and start a transaction driver if
+    /// `config.execute_transaction` is set.
     /// Returns a `Service` handle for lifecycle management.
     pub async fn start_service(
         self,
@@ -678,6 +685,15 @@ impl KvRpcServer {
         // against `registry`, and doing that twice would panic on duplicate
         // registration.
         let rpc_metrics = Arc::new(RpcMetrics::new(&registry));
+
+        // Started before the listeners, so that a replica that cannot read its validator committee
+        // fails startup before any address is bound. The driver's background tasks own it, so it
+        // keeps running after this handle is dropped.
+        if config.execute_transaction {
+            transaction_driver::start(self.client.clone(), self.cache.subscribe(), &registry)
+                .await
+                .context("failed to start the transaction driver")?;
+        }
         let request_log_layer =
             mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets(
                 file_descriptor_sets.iter().copied(),
@@ -941,6 +957,76 @@ mod tests {
         wait_for_served_checkpoint(&server, 25).await;
         assert_eq!(server.metrics.served_checkpoint_timestamp_ms.get(), 25_000);
         assert_eq!(pipeline_gauge(OBJECTS_PIPELINE), 30);
+    }
+
+    /// A replica that executes transactions starts its transaction driver before it binds any
+    /// address, so it fails to start without the `epochs` table's genesis row, and starts once the
+    /// row is present. One that does not execute transactions never reads the `epochs` table.
+    #[tokio::test]
+    async fn execute_transaction_starts_the_driver_before_the_listeners() {
+        let mock = MockBigtableServer::new();
+        let (bigtable, _mock_server) = mock.start().await.expect("start mock BigTable");
+        let server = start_v2_server(bigtable, AlphaFeatures::default()).await;
+        let address = local_address();
+
+        let error = server
+            .clone()
+            .start_service(
+                address,
+                ServerConfig {
+                    execute_transaction: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the epochs table has no row for epoch 0"),
+            "{error:#}"
+        );
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+
+        mock.clear_read_rows_calls().await;
+        let _service = server
+            .clone()
+            .start_service(address, ServerConfig::default())
+            .await
+            .expect("start without a transaction driver");
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the listener is bound");
+        let epoch_reads = mock
+            .read_rows_calls()
+            .await
+            .iter()
+            .filter(|call| call.table == sui_kvstore::tables::epochs::NAME)
+            .count();
+        assert_eq!(epoch_reads, 0);
+
+        // The driver's metrics share the registry with the RPC metrics, and registering a name
+        // twice would panic.
+        let genesis = transaction_driver::tests::genesis_system_state();
+        transaction_driver::tests::insert_epoch(
+            &mock,
+            0,
+            &transaction_driver::tests::system_state_at(&genesis, 0),
+        )
+        .await;
+        let address = local_address();
+        let _service = server
+            .start_service(
+                address,
+                ServerConfig {
+                    execute_transaction: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("start with a transaction driver");
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the listener is bound");
     }
 
     /// The protocol configs v2 pipeline bounds the served checkpoint only on a replica that serves
