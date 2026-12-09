@@ -48,9 +48,10 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 pub struct MonotonicReadWait(pub Duration);
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`
-/// for a value that is not a checkpoint number.
+/// for a value that is not a checkpoint number, or for a header sent more than once.
 pub fn min_checkpoint_from_headers(headers: &HeaderMap) -> Result<Option<u64>, RpcError> {
-    let Some(value) = headers.get(X_SUI_MIN_CHECKPOINT) else {
+    let mut values = headers.get_all(X_SUI_MIN_CHECKPOINT).iter();
+    let Some(value) = values.next() else {
         return Ok(None);
     };
 
@@ -62,6 +63,11 @@ pub fn min_checkpoint_from_headers(headers: &HeaderMap) -> Result<Option<u64>, R
             format!("{X_SUI_MIN_CHECKPOINT}: {detail}"),
         )
     };
+    // The values may name different floors, and the server cannot tell which one the client
+    // has seen.
+    if values.next().is_some() {
+        return Err(invalid("header is sent more than once".to_owned()));
+    }
 
     let value = value
         .to_str()
@@ -157,5 +163,13 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(X_SUI_MIN_CHECKPOINT, "5".parse().unwrap());
+        repeated.append(X_SUI_MIN_CHECKPOINT, "10".parse().unwrap());
+        assert_eq!(
+            min_checkpoint_from_headers(&repeated).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }
