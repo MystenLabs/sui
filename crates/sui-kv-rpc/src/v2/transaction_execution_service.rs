@@ -3,30 +3,69 @@
 
 //! `TransactionExecutionService` on kv-rpc.
 //!
-//! Both methods refuse every request with `Unimplemented` (`NOT_SERVED_HERE`, cause
-//! `disabled_by_config`), as kv-rpc refuses its disabled alpha features.
+//! `ExecuteTransaction` submits each transaction to validators through the transaction driver that
+//! [`crate::KvRpcServer::start_service`] starts when `enable-execute-transaction` is on, and
+//! answers as soon as the driver has certified effects. It renders the response from what
+//! validators return, as a fullnode does, because no indexed checkpoint holds the transaction
+//! yet: `checkpoint` and `timestamp` stay unset. Without a driver it refuses with `Unimplemented`
+//! (`NOT_SERVED_HERE`, cause `disabled_by_config`), as kv-rpc refuses its disabled alpha features.
+//!
+//! `SimulateTransaction` always refuses the same way.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sui_core::transaction_driver::QuorumTransactionResponse;
+use sui_package_resolver::PackageStore;
+use sui_rpc::field::FieldMaskTree;
 use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionResponse;
+use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
+use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
 use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
 use sui_rpc_api::NotServedHereCause;
+use sui_rpc_api::RpcError;
+use sui_rpc_api::grpc::v2::transaction_execution_service::ValidatedExecuteRequest;
+use sui_rpc_api::grpc::v2::transaction_execution_service::validate_execute_request;
 use sui_rpc_api::not_served_here;
+use sui_types::effects::TransactionEffectsAPI;
+use sui_types::effects::UnchangedConsensusKind;
+use sui_types::full_checkpoint_content::ObjectSet;
+use sui_types::object::Object;
+use sui_types::storage::ObjectKey;
+use sui_types::transaction_driver_types::FinalizedEffects;
 
 use crate::KvRpcServer;
+use crate::bigtable_client::BigTableClient;
+use crate::package_store::overlay_resolver;
+use crate::render::UnindexedTransaction;
+use crate::render::unindexed_transaction_to_response;
+use crate::transaction_driver::SubmitTransaction;
 
 #[tonic::async_trait]
 impl TransactionExecutionService for KvRpcServer {
     async fn execute_transaction(
         &self,
-        _request: tonic::Request<ExecuteTransactionRequest>,
+        request: tonic::Request<ExecuteTransactionRequest>,
     ) -> Result<tonic::Response<ExecuteTransactionResponse>, tonic::Status> {
-        Err(not_served_here(
-            NotServedHereCause::DisabledByConfig,
-            "ExecuteTransaction is not enabled on this instance",
+        let Some(submitter) = &self.transaction_submitter else {
+            return Err(not_served_here(
+                NotServedHereCause::DisabledByConfig,
+                "ExecuteTransaction is not enabled on this instance",
+            )
+            .into());
+        };
+        execute_transaction(
+            submitter.as_ref(),
+            self.limited_client("ExecuteTransaction"),
+            self.package_resolver.package_store().clone(),
+            request.into_inner(),
         )
-        .into())
+        .await
+        .map(tonic::Response::new)
+        .map_err(Into::into)
     }
 
     async fn simulate_transaction(
@@ -41,22 +80,145 @@ impl TransactionExecutionService for KvRpcServer {
     }
 }
 
+/// Validate `request`, submit its transaction through `submitter`, and render what validators
+/// return under the request's read mask. Packages resolve from the transaction's own objects
+/// first, and then from `package_store`. A submission error maps to its status as on a fullnode.
+///
+/// Read-only consensus inputs are read through `client` only to type their unchanged consensus
+/// entries in the effects, as a fullnode reads them from its store. An input that BigTable does
+/// not hold yet stays untyped. A failed read fails the request, so that a response never looks
+/// complete when it is not. The transaction has executed by then, and resubmitting it returns
+/// its effects.
+async fn execute_transaction(
+    submitter: &dyn SubmitTransaction,
+    client: BigTableClient,
+    package_store: Arc<dyn PackageStore>,
+    request: ExecuteTransactionRequest,
+) -> Result<ExecuteTransactionResponse, RpcError> {
+    let ValidatedExecuteRequest {
+        signed_transaction,
+        read_mask,
+        ..
+    } = validate_execute_request(request)?;
+
+    let QuorumTransactionResponse {
+        effects: FinalizedEffects { effects, .. },
+        events,
+        input_objects,
+        output_objects,
+        auxiliary_data: _,
+    } = submitter.submit(signed_transaction.clone()).await?;
+
+    let mut objects = ObjectSet::default();
+    for object in input_objects.into_iter().chain(output_objects).flatten() {
+        objects.insert(object);
+    }
+    let source = UnindexedTransaction {
+        transaction: signed_transaction,
+        effects,
+        events,
+        objects,
+    };
+
+    let read_only_objects = if types_unchanged_consensus_objects(&read_mask) {
+        read_only_consensus_inputs(&client, &source).await?
+    } else {
+        HashMap::new()
+    };
+
+    let resolver = overlay_resolver(&source.objects, package_store);
+    let transaction =
+        unindexed_transaction_to_response(&source, &read_only_objects, &read_mask, &resolver).await;
+    Ok(ExecuteTransactionResponse::default().with_transaction(transaction))
+}
+
+/// Whether `read_mask` renders the unchanged consensus entries of the effects, whose types need
+/// the read-only consensus inputs.
+fn types_unchanged_consensus_objects(read_mask: &FieldMaskTree) -> bool {
+    read_mask
+        .subtree(ExecutedTransaction::EFFECTS_FIELD)
+        .is_some_and(|mask| mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD))
+}
+
+/// The read-only consensus inputs of `source` that BigTable holds, by key.
+async fn read_only_consensus_inputs(
+    client: &BigTableClient,
+    source: &UnindexedTransaction,
+) -> Result<HashMap<ObjectKey, Object>, RpcError> {
+    let keys: Vec<ObjectKey> = source
+        .effects
+        .unchanged_consensus_objects()
+        .into_iter()
+        .filter_map(|(object_id, kind)| match kind {
+            UnchangedConsensusKind::ReadOnlyRoot((version, _)) => {
+                Some(ObjectKey(object_id, version))
+            }
+            _ => None,
+        })
+        .collect();
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let objects = client.get_objects(&keys).await.map_err(|error| {
+        RpcError::new(
+            error.code(),
+            format!(
+                "transaction {} executed, but reading its read-only consensus inputs failed; \
+                 resubmit it to read its effects: {error}",
+                source.transaction.digest()
+            ),
+        )
+    })?;
+    Ok(objects
+        .into_iter()
+        .map(|object| (ObjectKey(object.id(), object.version()), object))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
+    use bytes::Bytes;
+    use move_binary_format::file_format::basic_test_module;
+    use move_core_types::account_address::AccountAddress;
+    use move_core_types::identifier::Identifier;
+    use move_core_types::language_storage::StructTag;
     use prometheus::Registry;
+    use prost_types::value::Kind;
+    use sui_kvstore::tables::objects;
     use sui_kvstore::testing::MockBigtableServer;
+    use sui_protocol_config::ProtocolConfig;
+    use sui_rpc::field::FieldMask;
+    use sui_rpc::field::FieldMaskUtil;
     use sui_rpc::proto::google::rpc::ErrorInfo;
+    use sui_rpc::proto::sui::rpc::v2::Transaction as ProtoTransaction;
+    use sui_rpc::proto::sui::rpc::v2::UserSignature as ProtoUserSignature;
     use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
     use sui_rpc_api::ErrorReason;
+    use sui_types::balance_change::derive_balance_changes_2;
+    use sui_types::base_types::ObjectID;
+    use sui_types::crypto::AccountKeyPair;
+    use sui_types::crypto::get_key_pair;
+    use sui_types::digests::TransactionDigest;
+    use sui_types::error::ErrorCategory;
+    use sui_types::event::Event;
+    use sui_types::full_checkpoint_content::Checkpoint;
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
+    use sui_types::transaction::Transaction;
+    use sui_types::transaction_driver_types::EffectsFinalityInfo;
+    use sui_types::transaction_driver_types::TransactionSubmissionError;
 
     use super::*;
     use crate::AlphaFeatures;
     use crate::ServerConfig;
     use crate::StagesConfig;
     use crate::X_SUI_MIN_CHECKPOINT;
+    use crate::clever_error::CleverErrorResolver;
+    use crate::render::transaction_to_response;
     use crate::tests::local_address;
+    use crate::v2::test_utils::response_object_keys;
     use crate::v2::test_utils::start_kv_rpc;
 
     const EXECUTE_PATH: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
@@ -119,7 +281,8 @@ mod tests {
         (path.to_owned(), status.to_owned())
     }
 
-    /// Both methods refuse, even on an instance that serves every alpha feature.
+    /// Both methods refuse on an instance without a transaction driver, even one that serves every
+    /// alpha feature.
     #[tokio::test]
     async fn both_methods_refuse_as_disabled_by_config() {
         let mock = MockBigtableServer::new();
@@ -202,5 +365,484 @@ mod tests {
                 (series(SIMULATE_PATH, "unimplemented"), 2),
             ])
         );
+    }
+
+    /// The index of the executed transaction in [`executed_checkpoint`].
+    const EXECUTED: usize = 1;
+
+    /// Object 1 is owned, object 2 is shared, and object 3 is a coin the executed transaction
+    /// creates.
+    const OWNED: u64 = 1;
+    const SHARED: u64 = 2;
+
+    /// A package that no indexed checkpoint holds, whose module `DUMMY` defines
+    /// `struct Bar { x: u64 }`.
+    fn unindexed_package() -> Object {
+        let mut module = basic_test_module();
+        module.address_identifiers[0] = AccountAddress::from(ObjectID::from_single_byte(0xAA));
+        Object::new_package(
+            &[module],
+            TransactionDigest::genesis_marker(),
+            &ProtocolConfig::get_for_max_version_UNSAFE(),
+            [],
+        )
+        .expect("build the package")
+    }
+
+    /// A `Bar { x }` event of `package`.
+    fn bar_event(package: &Object, x: u64) -> Event {
+        Event {
+            package_id: package.id(),
+            transaction_module: Identifier::new("DUMMY").unwrap(),
+            sender: TestCheckpointBuilder::derive_address(0),
+            type_: StructTag {
+                address: package.id().into(),
+                module: Identifier::new("DUMMY").unwrap(),
+                name: Identifier::new("Bar").unwrap(),
+                type_params: vec![],
+            },
+            contents: bcs::to_bytes(&x).unwrap(),
+        }
+    }
+
+    /// A checkpoint whose first transaction creates the owned and the shared object, and whose
+    /// second (executed) transaction mutates the owned object, reads the shared object, creates a
+    /// coin, and emits a `Bar` event of `package`.
+    fn executed_checkpoint(package: &Object) -> Checkpoint {
+        TestCheckpointBuilder::new(0)
+            .start_transaction(0)
+            .create_owned_object(OWNED)
+            .create_shared_object(SHARED)
+            .finish_transaction()
+            .start_transaction(0)
+            .mutate_owned_object(OWNED)
+            .read_shared_object(SHARED)
+            .create_sui_object(3, 1_000)
+            .with_events(vec![bar_event(package, 42)])
+            .finish_transaction()
+            .build_checkpoint()
+    }
+
+    /// The executed transaction of `checkpoint`, signed by a new key.
+    fn signed_transaction(checkpoint: &Checkpoint) -> Transaction {
+        let (_, key): (_, AccountKeyPair) = get_key_pair();
+        Transaction::from_data_and_signer(
+            checkpoint.transactions[EXECUTED].transaction.clone(),
+            vec![&key],
+        )
+    }
+
+    /// A request to execute `transaction` under `read_mask`.
+    fn request(transaction: &Transaction, read_mask: Option<&str>) -> ExecuteTransactionRequest {
+        let mut request = ExecuteTransactionRequest::default();
+        request.transaction = Some(ProtoTransaction::from(
+            transaction.transaction_data().clone(),
+        ));
+        request.signatures = transaction
+            .tx_signatures()
+            .iter()
+            .map(ProtoUserSignature::from)
+            .collect();
+        request.read_mask = read_mask.map(FieldMask::from_str);
+        request
+    }
+
+    /// What validators return for the executed transaction of `checkpoint`: its effects and
+    /// events, the objects it modified at their input versions, and the objects it wrote, with
+    /// `published` among them.
+    fn validator_response(
+        checkpoint: &Checkpoint,
+        published: &Object,
+    ) -> QuorumTransactionResponse {
+        let transaction = &checkpoint.transactions[EXECUTED];
+        let object = |key: ObjectKey| {
+            checkpoint
+                .object_set
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| panic!("the checkpoint has no object {key:?}"))
+        };
+        let input_objects = transaction
+            .effects
+            .modified_at_versions()
+            .into_iter()
+            .map(|(id, version)| object(ObjectKey(id, version)))
+            .collect();
+        let mut output_objects: Vec<_> = transaction
+            .effects
+            .all_changed_objects()
+            .into_iter()
+            .map(|(object_ref, _, _)| object(ObjectKey::from(object_ref)))
+            .collect();
+        output_objects.push(published.clone());
+        QuorumTransactionResponse {
+            effects: FinalizedEffects {
+                effects: transaction.effects.clone(),
+                finality_info: EffectsFinalityInfo::QuorumExecuted(0),
+            },
+            events: transaction.events.clone(),
+            input_objects: Some(input_objects),
+            output_objects: Some(output_objects),
+            auxiliary_data: None,
+        }
+    }
+
+    /// The key of the shared object as the executed transaction read it.
+    fn read_shared_key(checkpoint: &Checkpoint) -> ObjectKey {
+        let id = TestCheckpointBuilder::derive_object_id(SHARED);
+        let reads: Vec<_> = checkpoint.transactions[EXECUTED]
+            .effects
+            .unchanged_consensus_objects()
+            .into_iter()
+            .filter(|(object_id, _)| *object_id == id)
+            .collect();
+        let [(_, UnchangedConsensusKind::ReadOnlyRoot((version, _)))] = reads.as_slice() else {
+            panic!("expected one read-only root read of the shared object: {reads:?}");
+        };
+        ObjectKey(id, *version)
+    }
+
+    /// Write `object` to the mock's `objects` table.
+    async fn insert_object(mock: &MockBigtableServer, object: &Object) {
+        mock.insert_row(
+            objects::NAME,
+            objects::encode_key(&ObjectKey(object.id(), object.version())),
+            objects::encode(object).unwrap(),
+        )
+        .await;
+    }
+
+    /// Reads of `key` from the `objects` table. Reads that resolve packages scan instead.
+    async fn object_reads(mock: &MockBigtableServer, key: ObjectKey) -> usize {
+        let row_key = Bytes::from(objects::encode_key(&key));
+        mock.read_rows_calls()
+            .await
+            .iter()
+            .filter(|call| call.table == objects::NAME && call.row_keys.contains(&row_key))
+            .count()
+    }
+
+    /// A submitter that records each transaction and answers with `result`.
+    struct FakeSubmitter {
+        result: Result<QuorumTransactionResponse, TransactionSubmissionError>,
+        submitted: Mutex<Vec<Transaction>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SubmitTransaction for FakeSubmitter {
+        async fn submit(
+            &self,
+            transaction: Transaction,
+        ) -> Result<QuorumTransactionResponse, TransactionSubmissionError> {
+            self.submitted.lock().unwrap().push(transaction);
+            self.result.clone()
+        }
+    }
+
+    /// A kv-rpc server over `mock` that submits through a [`FakeSubmitter`] answering `result`.
+    async fn executing_server(
+        mock: &MockBigtableServer,
+        result: Result<QuorumTransactionResponse, TransactionSubmissionError>,
+    ) -> (KvRpcServer, Arc<FakeSubmitter>, tokio::task::JoinHandle<()>) {
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let mut server =
+            start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
+        let submitter = Arc::new(FakeSubmitter {
+            result,
+            submitted: Mutex::new(vec![]),
+        });
+        server.transaction_submitter = Some(submitter.clone());
+        (server, submitter, mock_server)
+    }
+
+    async fn execute(
+        server: &KvRpcServer,
+        request: ExecuteTransactionRequest,
+    ) -> Result<ExecutedTransaction, tonic::Status> {
+        TransactionExecutionService::execute_transaction(server, server.admitted_request(request))
+            .await
+            .map(|response| {
+                response
+                    .into_inner()
+                    .transaction
+                    .expect("the response has a transaction")
+            })
+    }
+
+    /// The submitter gets the request's signed transaction, and the response renders what
+    /// validators returned as `GetTransaction` renders the indexed transaction: the read-only
+    /// shared input types its effects entry from BigTable, and the event's JSON resolves from the
+    /// package the transaction published. `checkpoint` and `timestamp` stay unset, and `objects`
+    /// lists the validators' objects in (id, version) order.
+    #[tokio::test]
+    async fn executes_and_renders_as_get_transaction_renders_the_indexed_transaction() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let response = validator_response(&checkpoint, &package);
+        let mock = MockBigtableServer::new();
+        insert_object(
+            &mock,
+            checkpoint
+                .object_set
+                .get(&read_shared_key(&checkpoint))
+                .unwrap(),
+        )
+        .await;
+        let (server, submitter, _mock_server) = executing_server(&mock, Ok(response.clone())).await;
+
+        let shared_paths = "digest,transaction,signatures,effects,events,balance_changes";
+        let executed = execute(
+            &server,
+            request(
+                &transaction,
+                Some(&format!("{shared_paths},checkpoint,timestamp,objects")),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *submitter.submitted.lock().unwrap(),
+            std::slice::from_ref(&transaction)
+        );
+
+        let effects = &checkpoint.transactions[EXECUTED].effects;
+        let indexed = sui_kvstore::TransactionData {
+            digest: *transaction.digest(),
+            transaction_data: Some(transaction.transaction_data().clone()),
+            signatures: Some(transaction.tx_signatures().to_vec()),
+            effects: Some(effects.clone()),
+            events: checkpoint.transactions[EXECUTED].events.clone(),
+            checkpoint_number: 0,
+            timestamp: 0,
+            balance_changes: derive_balance_changes_2(effects, &checkpoint.object_set),
+            unchanged_loaded_runtime_objects: vec![],
+        };
+        let mut all_objects: HashMap<ObjectKey, Object> = checkpoint
+            .object_set
+            .iter()
+            .map(|object| (ObjectKey(object.id(), object.version()), object.clone()))
+            .collect();
+        all_objects.insert(ObjectKey(package.id(), package.version()), package.clone());
+        let mut package_set = ObjectSet::default();
+        package_set.insert(package.clone());
+        let resolver = overlay_resolver(
+            &package_set,
+            server.package_resolver.package_store().clone(),
+        );
+        let clever_errors =
+            CleverErrorResolver::new(server.limited_client("GetTransaction"), resolver.clone());
+        let expected = transaction_to_response(
+            indexed,
+            &FieldMaskTree::from(FieldMask::from_str(shared_paths)),
+            &all_objects,
+            &resolver,
+            &clever_errors,
+        )
+        .await
+        .unwrap();
+
+        let mut shared_fields = executed.clone();
+        shared_fields.checkpoint = None;
+        shared_fields.timestamp = None;
+        shared_fields.objects = None;
+        assert_eq!(shared_fields, expected);
+        assert!(executed.checkpoint.is_none());
+        assert!(executed.timestamp.is_none());
+
+        // The comparison holds only if the parts it relies on are present.
+        let unchanged = &executed
+            .effects
+            .as_ref()
+            .unwrap()
+            .unchanged_consensus_objects;
+        assert!(
+            unchanged.iter().all(|entry| entry.object_type.is_some()),
+            "{unchanged:?}"
+        );
+        assert!(!executed.balance_changes.is_empty());
+        let event = &executed.events.as_ref().unwrap().events[0];
+        let Some(Kind::StructValue(json)) = event.json.as_ref().and_then(|json| json.kind.clone())
+        else {
+            panic!("the event has no struct JSON: {event:?}");
+        };
+        assert_eq!(
+            json.fields["x"].kind,
+            Some(Kind::StringValue("42".to_owned()))
+        );
+
+        let mut validator_objects: Vec<ObjectKey> = response
+            .input_objects
+            .iter()
+            .chain(&response.output_objects)
+            .flatten()
+            .map(|object| ObjectKey(object.id(), object.version()))
+            .collect();
+        validator_objects.sort();
+        assert_eq!(response_object_keys(&executed), validator_objects);
+    }
+
+    /// Without a read mask the response has the effects alone, as on a fullnode.
+    #[tokio::test]
+    async fn the_default_read_mask_returns_the_effects() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let mock = MockBigtableServer::new();
+        let (server, _, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let executed = execute(&server, request(&transaction, None)).await.unwrap();
+
+        let mut expected = ExecutedTransaction::default();
+        expected.effects = executed.effects.clone();
+        assert_eq!(executed, expected);
+        assert!(expected.effects.is_some());
+    }
+
+    /// A read-only shared input that BigTable does not hold leaves its effects entry untyped, and
+    /// the response still succeeds. Changed objects are typed from the validators' objects.
+    #[tokio::test]
+    async fn a_read_only_input_missing_from_bigtable_stays_untyped() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let mock = MockBigtableServer::new();
+        let (server, _, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let executed = execute(&server, request(&transaction, Some("effects")))
+            .await
+            .unwrap();
+
+        let effects = executed.effects.unwrap();
+        let [unchanged] = effects.unchanged_consensus_objects.as_slice() else {
+            panic!("expected one unchanged consensus entry: {effects:?}");
+        };
+        assert!(unchanged.object_type.is_none(), "{unchanged:?}");
+        assert!(
+            effects
+                .changed_objects
+                .iter()
+                .all(|changed| changed.object_type.is_some()),
+            "{effects:?}"
+        );
+        assert_eq!(object_reads(&mock, read_shared_key(&checkpoint)).await, 1);
+    }
+
+    /// A failed read of the read-only inputs fails the request with a message that says the
+    /// transaction executed.
+    #[tokio::test]
+    async fn a_failed_read_of_the_read_only_inputs_fails_the_request() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let mock = MockBigtableServer::new();
+        mock.insert_row(
+            objects::NAME,
+            objects::encode_key(&read_shared_key(&checkpoint)),
+            [(objects::col::OBJECT, Bytes::from_static(b"not an object"))],
+        )
+        .await;
+        let (server, _, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let status = execute(&server, request(&transaction, Some("effects")))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+        assert!(
+            status.message().contains(&format!(
+                "transaction {} executed, but reading its read-only consensus inputs failed",
+                transaction.digest()
+            )),
+            "{status:?}"
+        );
+    }
+
+    /// A read mask that does not render the effects' unchanged consensus entries does not read the
+    /// read-only inputs.
+    #[tokio::test]
+    async fn reads_the_read_only_inputs_only_for_unchanged_consensus_entries() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let mock = MockBigtableServer::new();
+        let (server, _, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let shared = read_shared_key(&checkpoint);
+        for mask in ["digest", "effects.changed_objects", "events,objects"] {
+            mock.clear_read_rows_calls().await;
+            execute(&server, request(&transaction, Some(mask)))
+                .await
+                .unwrap();
+            assert_eq!(object_reads(&mock, shared).await, 0, "{mask}");
+        }
+        execute(
+            &server,
+            request(&transaction, Some("effects.unchanged_consensus_objects")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(object_reads(&mock, shared).await, 1);
+    }
+
+    /// A submission error answers with the status a fullnode answers with.
+    #[tokio::test]
+    async fn submission_errors_map_to_the_fullnodes_status() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let transaction = signed_transaction(&checkpoint);
+        let cases = [
+            (
+                TransactionSubmissionError::TransactionFailed {
+                    category: ErrorCategory::InvalidTransaction,
+                    details: "insufficient gas".to_owned(),
+                },
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                TransactionSubmissionError::TimeoutBeforeFinalityWithErrors {
+                    last_error: "validators are busy".to_owned(),
+                    attempts: 3,
+                    timeout: std::time::Duration::from_secs(1),
+                },
+                tonic::Code::Unavailable,
+            ),
+        ];
+        for (error, code) in cases {
+            let mock = MockBigtableServer::new();
+            let (server, _, _mock_server) = executing_server(&mock, Err(error.clone())).await;
+
+            let status = execute(&server, request(&transaction, None))
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                tonic::Status::from(RpcError::from(error)).code(),
+                code,
+                "the fullnode's mapping"
+            );
+            assert_eq!(status.code(), code, "{status:?}");
+        }
+    }
+
+    /// An invalid request is refused before anything is submitted.
+    #[tokio::test]
+    async fn refuses_an_invalid_request_without_submitting() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let mock = MockBigtableServer::new();
+        let (server, submitter, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let status = execute(&server, ExecuteTransactionRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(submitter.submitted.lock().unwrap().is_empty());
     }
 }

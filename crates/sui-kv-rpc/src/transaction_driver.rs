@@ -6,7 +6,8 @@
 //! kv-rpc has no local chain state to reconfigure from, so it learns each epoch's validators from
 //! the epoch-start system state in BigTable's `epochs` table. [`start`] builds the driver for the
 //! latest epoch row, and [`KvRpcReconfigObserver`] then moves it to the committee of each later
-//! epoch this replica serves.
+//! epoch this replica serves. `ExecuteTransaction` submits through [`SubmitTransaction`], which
+//! [`DriverSubmitter`] implements with the driver.
 //!
 //! The driver's validator clients check signatures against a `CommitteeStore`, which needs the
 //! committee of every epoch whose signatures they check. The store is a RocksDB database in a
@@ -24,7 +25,9 @@ use sui_core::authority_client::NetworkAuthorityClient;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::safe_client::SafeClientMetricsBase;
 use sui_core::transaction_driver::AuthorityAggregatorUpdatable;
+use sui_core::transaction_driver::QuorumTransactionResponse;
 use sui_core::transaction_driver::ReconfigObserver;
+use sui_core::transaction_driver::SubmitTransactionOptions;
 use sui_core::transaction_driver::TransactionDriver;
 use sui_core::transaction_driver::TransactionDriverMetrics;
 use sui_core::validator_client_monitor::ValidatorClientMetrics;
@@ -33,9 +36,12 @@ use sui_kvstore::EpochData;
 use sui_kvstore::tables::epochs;
 use sui_types::committee::Committee;
 use sui_types::committee::EpochId;
+use sui_types::messages_grpc::SubmitTxRequest;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+use sui_types::transaction::Transaction;
+use sui_types::transaction_driver_types::TransactionSubmissionError;
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tracing::info;
@@ -87,6 +93,43 @@ pub(crate) async fn start(
         None,
         Arc::new(ValidatorClientMetrics::new(registry)),
     ))
+}
+
+/// Submits a signed transaction to validators and waits for its certified effects.
+#[async_trait::async_trait]
+pub(crate) trait SubmitTransaction: Send + Sync {
+    /// The certified effects of `transaction`, with its events and the objects it read and wrote,
+    /// or the reason it did not reach finality.
+    async fn submit(
+        &self,
+        transaction: Transaction,
+    ) -> Result<QuorumTransactionResponse, TransactionSubmissionError>;
+}
+
+/// Submits with a [`TransactionDriver`], giving each transaction `finality_timeout` to reach
+/// finality.
+pub(crate) struct DriverSubmitter {
+    pub(crate) driver: Arc<TransactionDriver<NetworkAuthorityClient>>,
+    pub(crate) finality_timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl SubmitTransaction for DriverSubmitter {
+    async fn submit(
+        &self,
+        transaction: Transaction,
+    ) -> Result<QuorumTransactionResponse, TransactionSubmissionError> {
+        // No client address is forwarded and no validator is excluded, as on a fullnode whose
+        // gRPC handler executes a transaction.
+        self.driver
+            .drive_transaction(
+                SubmitTxRequest::new_transaction(transaction),
+                SubmitTransactionOptions::default(),
+                Some(self.finality_timeout),
+            )
+            .await
+            .map_err(TransactionSubmissionError::from)
+    }
 }
 
 /// A `CommitteeStore` that holds `genesis`, in a temporary directory that is removed when the

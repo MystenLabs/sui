@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use clap::Parser;
+use sui_kv_rpc::ExecuteTransactionConfig;
 use sui_kv_rpc::Health;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::KvRpcServer;
@@ -240,7 +241,11 @@ async fn main() -> Result<()> {
         enable_reflection: true,
         plaintext_address: config.plaintext_address().map(str::parse).transpose()?,
         client_id_source: config.client_id_source(),
-        execute_transaction: config.enable_execute_transaction(),
+        execute_transaction: config.enable_execute_transaction().then(|| {
+            ExecuteTransactionConfig {
+                finality_timeout: config.execute_transaction_finality_timeout(),
+            }
+        }),
     };
 
     let health = server.health();

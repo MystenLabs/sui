@@ -317,6 +317,10 @@ pub struct KvRpcServer {
     /// into this binary. Each refusal is `Unimplemented` (`NOT_SERVED_HERE`, cause
     /// `disabled_by_config`).
     alpha_features: AlphaFeatures,
+    /// Submits the transactions `ExecuteTransaction` executes, once
+    /// [`KvRpcServer::start_service`] starts a transaction driver. Without one,
+    /// `ExecuteTransaction` refuses as `disabled_by_config`.
+    transaction_submitter: Option<Arc<dyn transaction_driver::SubmitTransaction>>,
 }
 
 /// Answers whether a replica is ready for traffic, for its `/health` endpoint.
@@ -349,10 +353,18 @@ pub struct ServerConfig {
     /// How the primary listener resolves each request's client IP for its access log. The
     /// plaintext listener, reached without a proxy, uses `socket-addr`.
     pub client_id_source: ClientIdSource,
-    /// Start a transaction driver for the validators of the latest epoch in the `epochs` table,
-    /// which follows each later epoch this replica serves. See
+    /// Serve `ExecuteTransaction` with a transaction driver for the validators of the latest
+    /// epoch in the `epochs` table, which follows each later epoch this replica serves. See
     /// [`KvRpcConfig::enable_execute_transaction`].
-    pub execute_transaction: bool,
+    pub execute_transaction: Option<ExecuteTransactionConfig>,
+}
+
+/// How [`KvRpcServer::start_service`] serves `ExecuteTransaction`.
+#[derive(Clone, Copy, Debug)]
+pub struct ExecuteTransactionConfig {
+    /// How long a transaction may take to reach finality. See
+    /// [`KvRpcConfig::execute_transaction_finality_timeout_ms`].
+    pub finality_timeout: Duration,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -597,6 +609,7 @@ impl KvRpcServer {
             monotonic_read_wait_timeout,
             stages,
             alpha_features,
+            transaction_submitter: None,
         };
 
         if server.watermark_source == WatermarkSource::Bigtable {
@@ -646,11 +659,11 @@ impl KvRpcServer {
     }
 
     /// Start this server as a tonic gRPC service on the given address, start following the indexer
-    /// watermark streams if `watermark_source` names them, and start a transaction driver if
-    /// `config.execute_transaction` is set.
+    /// watermark streams if `watermark_source` names them, and start a transaction driver that
+    /// serves `ExecuteTransaction` if `config.execute_transaction` is set.
     /// Returns a `Service` handle for lifecycle management.
     pub async fn start_service(
-        self,
+        mut self,
         listen_address: SocketAddr,
         config: ServerConfig,
     ) -> anyhow::Result<sui_futures::service::Service> {
@@ -687,12 +700,17 @@ impl KvRpcServer {
         let rpc_metrics = Arc::new(RpcMetrics::new(&registry));
 
         // Started before the listeners, so that a replica that cannot read its validator committee
-        // fails startup before any address is bound. The driver's background tasks own it, so it
-        // keeps running after this handle is dropped.
-        if config.execute_transaction {
-            transaction_driver::start(self.client.clone(), self.cache.subscribe(), &registry)
-                .await
-                .context("failed to start the transaction driver")?;
+        // fails startup before any address is bound, and before `self` is cloned for the second
+        // listener, so that both listeners submit through it.
+        if let Some(execute) = config.execute_transaction {
+            let driver =
+                transaction_driver::start(self.client.clone(), self.cache.subscribe(), &registry)
+                    .await
+                    .context("failed to start the transaction driver")?;
+            self.transaction_submitter = Some(Arc::new(transaction_driver::DriverSubmitter {
+                driver,
+                finality_timeout: execute.finality_timeout,
+            }));
         }
         let request_log_layer =
             mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets(
@@ -758,8 +776,10 @@ mod tests {
     use sui_kvstore::WatermarkV1;
     use sui_kvstore::tables::watermarks;
     use sui_kvstore::testing::MockBigtableServer;
+    use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionRequest;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+    use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
     use tokio::time::timeout;
 
     use super::*;
@@ -959,9 +979,16 @@ mod tests {
         assert_eq!(pipeline_gauge(OBJECTS_PIPELINE), 30);
     }
 
+    fn execute_config() -> ExecuteTransactionConfig {
+        ExecuteTransactionConfig {
+            finality_timeout: Duration::from_secs(1),
+        }
+    }
+
     /// A replica that executes transactions starts its transaction driver before it binds any
-    /// address, so it fails to start without the `epochs` table's genesis row, and starts once the
-    /// row is present. One that does not execute transactions never reads the `epochs` table.
+    /// address, so it fails to start without the `epochs` table's genesis row. Once the row is
+    /// present it starts, and both listeners execute through the driver. One that does not execute
+    /// transactions never reads the `epochs` table, and refuses `ExecuteTransaction`.
     #[tokio::test]
     async fn execute_transaction_starts_the_driver_before_the_listeners() {
         let mock = MockBigtableServer::new();
@@ -974,7 +1001,7 @@ mod tests {
             .start_service(
                 address,
                 ServerConfig {
-                    execute_transaction: true,
+                    execute_transaction: Some(execute_config()),
                     ..Default::default()
                 },
             )
@@ -1013,20 +1040,35 @@ mod tests {
             &transaction_driver::tests::system_state_at(&genesis, 0),
         )
         .await;
-        let address = local_address();
+        let primary = local_address();
+        let plaintext = local_address();
         let _service = server
             .start_service(
-                address,
+                primary,
                 ServerConfig {
-                    execute_transaction: true,
+                    execute_transaction: Some(execute_config()),
+                    plaintext_address: Some(plaintext),
                     ..Default::default()
                 },
             )
             .await
             .expect("start with a transaction driver");
-        tokio::net::TcpStream::connect(address)
-            .await
-            .expect("the listener is bound");
+
+        // An empty request reaches request validation only on a replica that executes
+        // transactions. One that does not refuses it as `Unimplemented`.
+        for (address, code) in [
+            (address, tonic::Code::Unimplemented),
+            (primary, tonic::Code::InvalidArgument),
+            (plaintext, tonic::Code::InvalidArgument),
+        ] {
+            let status = TransactionExecutionServiceClient::connect(format!("http://{address}"))
+                .await
+                .unwrap_or_else(|e| panic!("connect to {address}: {e}"))
+                .execute_transaction(ExecuteTransactionRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), code, "{address}: {status:?}");
+        }
     }
 
     /// The protocol configs v2 pipeline bounds the served checkpoint only on a replica that serves
