@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A seizing transaction may split from the frozen address up to its seize's reservation, redeemed or not.
-// Simulator mode skips the signing check, which rejects a seize that uses the frozen object as an
-// input, so execution decides.
+// Each vault is wrapped in a Locker, so signing does not see the vault's ID.
 
-//# init --accounts A --addresses test=0x0 vault=0x0 vault2=0x0 --simulator
+//# init --accounts A --addresses test=0x0 vault=0x0 vault2=0x0
 
 //# publish --sender A
 module test::regulated_coin;
@@ -17,8 +16,13 @@ use sui::funds_accumulator::Withdrawal;
 
 public struct REGULATED_COIN has drop {}
 
-public struct Vault has key {
+public struct Vault has key, store {
     id: UID,
+}
+
+public struct Locker has key {
+    id: UID,
+    vault: Vault,
 }
 
 fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
@@ -48,12 +52,16 @@ public fun fund(vault: &Vault, coin: Coin<REGULATED_COIN>) {
     coin.send_funds(vault.id.to_address());
 }
 
-public fun withdrawal(vault: &mut Vault, amount: u64): Withdrawal<Balance<REGULATED_COIN>> {
-    balance::withdraw_funds_from_object(&mut vault.id, amount)
+public fun lock(vault: Vault, ctx: &mut TxContext) {
+    transfer::transfer(Locker { id: object::new(ctx), vault }, ctx.sender());
 }
 
-public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
-    balance::redeem_funds(vault.withdrawal(amount)).send_funds(recipient);
+public fun withdrawal(locker: &mut Locker, amount: u64): Withdrawal<Balance<REGULATED_COIN>> {
+    balance::withdraw_funds_from_object(&mut locker.vault.id, amount)
+}
+
+public fun withdraw_to(locker: &mut Locker, amount: u64, recipient: address) {
+    balance::redeem_funds(locker.withdrawal(amount)).send_funds(recipient);
 }
 
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
@@ -73,6 +81,10 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 
 //# set-address vault2 object(4,0)
 
+//# run test::regulated_coin::lock --args object(3,0) --sender A
+
+//# run test::regulated_coin::lock --args object(4,0) --sender A
+
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault2 --type-args test::regulated_coin::REGULATED_COIN --sender A
@@ -88,28 +100,28 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //# advance-epoch
 
 // Denied: the redeemed seize and the runtime withdrawal split 80 against a reservation of 40.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(11,0)) object(11,0) @A object(3,0) 40
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(13,0)) object(13,0) @A object(9,0) 40
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 //> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
 
 // Denied: 60 of the seize and 41 from the object exceed the reservation of 100 by one.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(11,0)) object(11,0) @A object(3,0) 60u256 41
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(13,0)) object(13,0) @A object(9,0) 60u256 41
 //> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
 //> 1: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Result(0));
 //> 2: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(1), Input(2));
 //> test::regulated_coin::withdraw_to(Input(3), Input(5), Input(2))
 
 // Denied: a reservation from vault does not cover a split from vault2.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@vault,object(11,0)) object(11,0) object(12,0) object(4,0) 10 @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@vault,object(13,0)) object(13,0) object(14,0) object(10,0) 10 @A
 //> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(5))
 
 // A seize that no command redeems splits nothing.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(200,@vault,object(11,0)) object(11,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(200,@vault,object(13,0)) object(13,0) @A
 //> sui::tx_context::sender()
 
 // 60 of the seize and 40 from the object fill the reservation of 100.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(11,0)) object(11,0) @A object(3,0) 60u256 40
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(13,0)) object(13,0) @A object(9,0) 60u256 40
 //> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
 //> 1: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Result(0));
 //> 2: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(1), Input(2));
@@ -118,7 +130,7 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //# create-checkpoint
 
 // A runtime withdrawal joined into part of the seize is redeemed as one split within the reservation.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 30u256 20
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(13,0)) object(13,0) @A object(9,0) 30u256 20
 //> 0: sui::funds_accumulator::withdrawal_split<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Input(0), Input(4));
 //> 1: test::regulated_coin::withdrawal(Input(3), Input(5));
 //> 2: sui::funds_accumulator::withdrawal_join<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(Result(0), Result(1));
@@ -128,5 +140,5 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //# create-checkpoint
 
 // An unredeemed seize covers a runtime withdrawal of its whole reservation.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(11,0)) object(11,0) @A object(3,0) 50
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(50,@vault,object(13,0)) object(13,0) @A object(9,0) 50
 //> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))

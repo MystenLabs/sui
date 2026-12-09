@@ -90,6 +90,11 @@ public fun receive(
 //> 1: sui::object::id_address<test::regulated_coin::Parent>(Input(2));
 //> TransferObjects([Result(0)], Result(1))
 
+// A names a Coin whose ID is frozen without receiving it.
+//# programmable --sender A --inputs receiving(4,2) 0 @A
+//> 0: SplitCoins(Gas, [Input(1)]);
+//> TransferObjects([Result(0)], Input(2))
+
 // A names a Coin sent to the frozen parent without receiving it.
 //# programmable --sender A --inputs receiving(4,1) 0 @A
 //> 0: SplitCoins(Gas, [Input(1)]);
