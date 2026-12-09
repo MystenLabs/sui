@@ -128,8 +128,6 @@ mod tests {
     use itertools::Itertools;
     use regex::Regex;
     use telemetry_subscribers::TelemetryConfig;
-
-    use crate::extensions::logging::ClientInfo;
     use uuid::Uuid;
 
     use crate::error::code;
@@ -308,8 +306,7 @@ mod tests {
             // Timeout reads session data normally supplied by the GraphQL framework.
             .data(Session {
                 uuid: Uuid::from_bytes([255; 16]),
-                addr: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-                client: ClientInfo::default(),
+                ..Session::new(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))
             })
             .extension(Timeout::new(TimeoutConfig {
                 query: query_timeout,

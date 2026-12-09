@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use async_graphql::dataloader::DataLoader;
@@ -67,8 +69,27 @@ pub struct KvArgs {
 /// - Objects by id and version
 /// - Checkpoints by sequence number
 /// - Transactions by digest
+///
+/// [`KvLoader::for_request`] creates a handle for one GraphQL request. All handles share one
+/// `DataLoader`, so keys from concurrent requests are batched together, and the batched calls
+/// carry no request-specific headers. Calls that bypass the `DataLoader` go through the handle's
+/// own reader, and each handle counts the keys its request asks for.
 #[derive(Clone)]
-pub struct KvLoader(Arc<DataLoader<LedgerGrpcReader>>);
+pub struct KvLoader {
+    loader: Arc<DataLoader<LedgerGrpcReader>>,
+    /// Reader for calls that bypass `loader`.
+    reader: LedgerGrpcReader,
+    load_counts: Arc<KvLoadCounts>,
+}
+
+/// Number of keys that `KvLoader` handles were asked to load, by key type. A key is counted when it
+/// is requested, whether or not the `DataLoader` batches it with keys from other requests.
+#[derive(Debug, Default)]
+pub struct KvLoadCounts {
+    checkpoints: AtomicU64,
+    objects: AtomicU64,
+    transactions: AtomicU64,
+}
 
 /// A wrapper for the contents of a transaction, either from Ledger gRPC or just executed.
 #[allow(clippy::large_enum_variant)]
@@ -149,7 +170,26 @@ impl KvArgs {
 
 impl KvLoader {
     pub fn new(ledger_grpc: LedgerGrpcReader) -> Self {
-        Self(Arc::new(ledger_grpc.as_data_loader()))
+        Self {
+            loader: Arc::new(ledger_grpc.as_data_loader()),
+            reader: ledger_grpc,
+            load_counts: Arc::default(),
+        }
+    }
+
+    /// A handle for one request. It shares this loader's `DataLoader`, sends calls that bypass the
+    /// `DataLoader` through `reader`, and adds the keys it is asked for to `load_counts`.
+    pub fn for_request(&self, reader: LedgerGrpcReader, load_counts: Arc<KvLoadCounts>) -> Self {
+        Self {
+            loader: self.loader.clone(),
+            reader,
+            load_counts,
+        }
+    }
+
+    /// The reader this handle uses for calls that bypass the `DataLoader`.
+    pub fn reader(&self) -> &LedgerGrpcReader {
+        &self.reader
     }
 
     pub async fn load_one_object(
@@ -157,14 +197,16 @@ impl KvLoader {
         id: ObjectID,
         version: u64,
     ) -> Result<Option<Object>, Error> {
-        self.0.load_one(VersionedObjectKey(id, version)).await
+        self.load_counts.add_objects(1);
+        self.loader.load_one(VersionedObjectKey(id, version)).await
     }
 
     pub async fn load_many_objects(
         &self,
         keys: Vec<VersionedObjectKey>,
     ) -> Result<HashMap<VersionedObjectKey, Object>, Error> {
-        self.0.load_many(keys).await
+        self.load_counts.add_objects(keys.len());
+        self.loader.load_many(keys).await
     }
 
     /// Load a checkpoint's summary and validator signature, without its contents.
@@ -172,7 +214,10 @@ impl KvLoader {
         &self,
         sequence_number: u64,
     ) -> Result<Option<(CheckpointSummary, AuthorityQuorumSignInfo<true>)>, Error> {
-        self.0.load_one(CheckpointSummaryKey(sequence_number)).await
+        self.load_counts.add_checkpoints(1);
+        self.loader
+            .load_one(CheckpointSummaryKey(sequence_number))
+            .await
     }
 
     /// Load a checkpoint's BCS-serialized `CheckpointContents`, as returned by the ledger service.
@@ -180,7 +225,8 @@ impl KvLoader {
         &self,
         sequence_number: u64,
     ) -> Result<Option<Bytes>, Error> {
-        self.0
+        self.load_counts.add_checkpoints(1);
+        self.loader
             .load_one(CheckpointContentsKey(sequence_number))
             .await
     }
@@ -196,8 +242,8 @@ impl KvLoader {
         &self,
         digest: CheckpointDigest,
     ) -> Result<Option<u64>, Error> {
-        self.0
-            .loader()
+        self.load_counts.add_checkpoints(1);
+        self.reader
             .checkpoint_seq_by_digest(digest)
             .await
             .map_err(Error::from)
@@ -207,8 +253,9 @@ impl KvLoader {
         &self,
         digest: TransactionDigest,
     ) -> Result<Option<TransactionContents>, Error> {
+        self.load_counts.add_transactions(1);
         Ok(self
-            .0
+            .loader
             .load_one(TransactionKey(digest))
             .await?
             .map(TransactionContents::LedgerGrpc))
@@ -218,7 +265,8 @@ impl KvLoader {
         &self,
         digest: TransactionDigest,
     ) -> Result<Option<u64>, Error> {
-        self.0.load_one(TransactionTimestampKey(digest)).await
+        self.load_counts.add_transactions(1);
+        self.loader.load_one(TransactionTimestampKey(digest)).await
     }
 
     /// Load a transaction's effects as rendered by the ledger service.
@@ -226,20 +274,22 @@ impl KvLoader {
         &self,
         digest: TransactionDigest,
     ) -> Result<Option<grpc::TransactionEffects>, Error> {
-        self.0.load_one(ProtoEffectsKey(digest)).await
+        self.load_counts.add_transactions(1);
+        self.loader.load_one(ProtoEffectsKey(digest)).await
     }
 
     pub async fn load_many_transaction_events(
         &self,
         digests: Vec<TransactionDigest>,
     ) -> Result<HashMap<TransactionDigest, grpc::ExecutedTransaction>, Arc<Error>> {
+        self.load_counts.add_transactions(digests.len());
         let keys = digests
             .iter()
             .map(|d| TransactionEventsKey(*d))
             .collect::<Vec<_>>();
 
         Ok(self
-            .0
+            .loader
             .load_many(keys)
             .await?
             .into_iter()
@@ -251,18 +301,48 @@ impl KvLoader {
         &self,
         digests: Vec<TransactionDigest>,
     ) -> Result<HashMap<TransactionDigest, TransactionContents>, Arc<Error>> {
+        self.load_counts.add_transactions(digests.len());
         let keys = digests
             .iter()
             .map(|d| TransactionKey(*d))
             .collect::<Vec<_>>();
 
         Ok(self
-            .0
+            .loader
             .load_many(keys)
             .await?
             .into_iter()
             .map(|(key, txn)| (key.0, TransactionContents::LedgerGrpc(txn)))
             .collect())
+    }
+}
+
+impl KvLoadCounts {
+    /// Checkpoint keys requested: summaries, contents, and digest lookups.
+    pub fn checkpoints(&self) -> u64 {
+        self.checkpoints.load(Ordering::Relaxed)
+    }
+
+    /// Object keys requested.
+    pub fn objects(&self) -> u64 {
+        self.objects.load(Ordering::Relaxed)
+    }
+
+    /// Transaction keys requested: contents, timestamps, rendered effects, and events.
+    pub fn transactions(&self) -> u64 {
+        self.transactions.load(Ordering::Relaxed)
+    }
+
+    fn add_checkpoints(&self, keys: usize) {
+        self.checkpoints.fetch_add(keys as u64, Ordering::Relaxed);
+    }
+
+    fn add_objects(&self, keys: usize) {
+        self.objects.fetch_add(keys as u64, Ordering::Relaxed);
+    }
+
+    fn add_transactions(&self, keys: usize) {
+        self.transactions.fetch_add(keys as u64, Ordering::Relaxed);
     }
 }
 
@@ -479,5 +559,46 @@ impl TransactionContents {
             Self::LedgerGrpc(txn) => txn.cp_sequence_number,
             Self::ExecutedTransaction(tx) => tx.cp_sequence_number,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger_grpc_reader::test_support::mock_reader;
+
+    /// A request's handle counts the keys it is asked to load, by key type. Loads through other
+    /// handles that share the same `DataLoader` do not change its counts.
+    #[tokio::test]
+    async fn request_handle_counts_requested_keys() {
+        let (reader, _mock, server) = mock_reader().await;
+        let loader = KvLoader::new(reader.clone());
+        let counts = Arc::new(KvLoadCounts::default());
+        let handle = loader.for_request(reader, counts.clone());
+        let digest = TransactionDigest::new([1; 32]);
+
+        // The mock service has no data, so only the counts matter, not the results.
+        let _ = handle.load_one_checkpoint_summary(7).await;
+        let _ = handle
+            .load_many_objects(vec![
+                VersionedObjectKey(ObjectID::ZERO, 1),
+                VersionedObjectKey(ObjectID::ZERO, 2),
+            ])
+            .await;
+        let _ = handle
+            .load_many_transactions(vec![digest, TransactionDigest::new([2; 32])])
+            .await;
+        let _ = handle.load_one_transaction_timestamp(digest).await;
+        let _ = loader.load_one_object(ObjectID::ZERO, 3).await;
+
+        assert_eq!(
+            (
+                counts.checkpoints(),
+                counts.objects(),
+                counts.transactions()
+            ),
+            (1, 2, 3)
+        );
+        server.abort();
     }
 }

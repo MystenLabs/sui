@@ -18,6 +18,7 @@ use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
+use sui_types::traffic_control::ClientIdSource;
 
 use crate::WatermarkSource;
 
@@ -672,6 +673,16 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext_address: Option<String>,
 
+    /// How the `address` listener identifies each request's client IP for its `grpc_access` log
+    /// lines (`RUST_LOG=info,grpc_access=debug`): `"socket-addr"` (the TCP peer, the default) or
+    /// `{ x-forwarded-for = <hops> }`, where `<hops>` counts the operator's own proxies in front of
+    /// this server. With `x-forwarded-for`, a request whose header is missing, has fewer entries
+    /// than `<hops>`, or does not parse logs no client IP. Every line logs the raw header as
+    /// `forwarded_for`, so the hop count can be read from lines logged with `"socket-addr"`. The
+    /// `plaintext-address` listener always uses `"socket-addr"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id_source: Option<ClientIdSource>,
+
     /// BigTable channels opened at startup. Defaults to the larger of 40 and
     /// `bigtable-min-pool-size`, but at most `bigtable-max-pool-size`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -894,6 +905,10 @@ impl KvRpcConfig {
 
     pub fn plaintext_address(&self) -> Option<&str> {
         self.plaintext_address.as_deref()
+    }
+
+    pub fn client_id_source(&self) -> ClientIdSource {
+        self.client_id_source.clone().unwrap_or_default()
     }
 
     pub fn metrics_host(&self) -> &str {
@@ -1309,6 +1324,29 @@ plaintext-address = "127.0.0.1:8001"
         let cfg: KvRpcConfig = toml::from_str(config_toml).unwrap();
         assert_eq!(cfg.plaintext_address(), Some("127.0.0.1:8001"));
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn client_id_source_parses_from_toml() {
+        let cfg = KvRpcConfig::default();
+        assert!(matches!(cfg.client_id_source(), ClientIdSource::SocketAddr));
+
+        let config_toml = r#"
+instance-id = "my-instance"
+client-id-source = { x-forwarded-for = 2 }
+"#;
+        let cfg: KvRpcConfig = toml::from_str(config_toml).unwrap();
+        assert!(matches!(
+            cfg.client_id_source(),
+            ClientIdSource::XForwardedFor(2)
+        ));
+    }
+
+    #[test]
+    fn schema_describes_client_id_source() {
+        let schema = KvRpcConfig::schema_json().unwrap();
+        assert!(schema.contains("\"socket-addr\""), "{schema}");
+        assert!(schema.contains("\"x-forwarded-for\""), "{schema}");
     }
 
     #[test]

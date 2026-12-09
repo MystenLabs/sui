@@ -45,6 +45,7 @@ use sui_indexer_alt_reader::consistent_reader::ConsistentReader;
 use sui_indexer_alt_reader::consistent_reader::ConsistentReaderArgs;
 use sui_indexer_alt_reader::fullnode_client::FullnodeArgs;
 use sui_indexer_alt_reader::fullnode_client::FullnodeClient;
+use sui_indexer_alt_reader::fullnode_client::X_SUI_CLIENT_PROTOCOL_VERSION;
 use sui_indexer_alt_reader::kv_loader::KvArgs;
 use sui_indexer_alt_reader::kv_loader::KvLoader;
 use sui_indexer_alt_reader::monotonic_read::CheckpointFloor;
@@ -54,6 +55,7 @@ use sui_indexer_alt_reader::pg_reader::PgReader;
 use sui_indexer_alt_reader::pg_reader::db::DbArgs;
 use sui_indexer_alt_reader::system_package_task::SystemPackageTask;
 use sui_indexer_alt_reader::system_package_task::SystemPackageTaskArgs;
+use sui_rpc::client::HeadersInterceptor;
 use task::chain_identifier;
 use task::streaming::CheckpointStreamTask;
 use task::streaming::StreamedCacheEvictionTask;
@@ -79,9 +81,11 @@ use crate::api::mutation::Mutation;
 use crate::api::query::Query;
 use crate::api::subscription::Subscription;
 use crate::error::PanicHandler;
-use crate::extensions::logging::ClientInfo;
+use crate::extensions::logging::LoggedSubscription;
 use crate::extensions::logging::Logging;
+use crate::extensions::logging::REQUEST_ID_HEADER;
 use crate::extensions::logging::Session;
+use crate::extensions::logging::SubscriptionLog;
 use crate::metrics::RpcMetrics;
 use crate::metrics::SubscriptionMetrics;
 use crate::middleware::client_protocol_version::ClientProtocolVersion;
@@ -460,9 +464,9 @@ pub async fn start_rpc(
         .data(pg_reader)
         .data(consistent_reader)
         .data(pg_loader)
-        .data(kv_loader)
-        .data(ledger_grpc_reader)
-        .data(package_store);
+        .data(package_store)
+        // Each request gets its own `KvLoader` handle, created from this one.
+        .layer(kv_loader);
 
     if let Some(fullnode_client) = fullnode_client {
         rpc = rpc.layer(fullnode_client);
@@ -547,12 +551,13 @@ async fn graphql(
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
     headers: axum::http::HeaderMap,
     fullnode_client: Option<Extension<FullnodeClient>>,
+    Extension(kv_loader): Extension<KvLoader>,
     request: GraphQLRequest,
 ) -> GraphQLResponse {
+    let session = Session::from_http_request(addr, &headers, &logging);
     let mut request = request
         .into_inner()
         .data(content_length)
-        .data(Session::new(addr).with_client_info(ClientInfo::from_headers(&headers, &logging)))
         .data(watermark.read().await.clone())
         .data(rich::Meter::default());
 
@@ -560,27 +565,57 @@ async fn graphql(
         request = request.data(show_usage);
     }
 
-    let request = with_fullnode_client(request, fullnode_client, client_protocol_version);
+    let request = with_upstream_clients(
+        request,
+        &session,
+        client_protocol_version,
+        fullnode_client,
+        kv_loader,
+    )
+    .data(session);
     schema.execute(request).await.into()
 }
 
-fn with_fullnode_client(
-    request: async_graphql::Request,
-    fullnode_client: Option<Extension<FullnodeClient>>,
+/// Add the clients that `request` uses to call the fullnode and the ledger service to its data.
+///
+/// The fullnode client and the ledger reader send the request id on every call they make, so the
+/// fullnode and kv-rpc can attribute those calls to this request. The fullnode client also sends
+/// the caller's protocol version. The ledger reader does not, because GraphQL decodes its responses
+/// itself. These headers stay isolated from other requests. The `KvLoader` handle batches its
+/// loads with other requests' loads, so those batched calls carry no request id; the handle counts
+/// the keys this request asks for in `session`.
+fn with_upstream_clients(
+    mut request: async_graphql::Request,
+    session: &Session,
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
+    fullnode_client: Option<Extension<FullnodeClient>>,
+    kv_loader: KvLoader,
 ) -> async_graphql::Request {
-    let Some(Extension(mut client)) = fullnode_client else {
-        return request;
-    };
+    // `Client::with_headers` replaces a client's headers, so each client gets one interceptor with
+    // every header it forwards.
+    let mut ledger_headers = HeadersInterceptor::new();
+    ledger_headers.headers_mut().insert(
+        REQUEST_ID_HEADER,
+        MetadataValue::try_from(session.uuid.to_string())
+            .expect("a UUID's string form is valid metadata"),
+    );
 
-    if let Some(version) = client_protocol_version
-        .and_then(|TypedHeader(version)| MetadataValue::try_from(version.0.as_bytes()).ok())
-    {
-        client = client.with_client_protocol_version(version);
+    if let Some(Extension(client)) = fullnode_client {
+        let mut fullnode_headers = ledger_headers.clone();
+        if let Some(version) = client_protocol_version
+            .and_then(|TypedHeader(version)| MetadataValue::try_from(version.0.as_bytes()).ok())
+        {
+            fullnode_headers
+                .headers_mut()
+                .insert(X_SUI_CLIENT_PROTOCOL_VERSION, version);
+        }
+        request = request.data(client.with_headers(fullnode_headers));
     }
 
-    // Request data keeps the forwarded version isolated from other callers sharing the schema.
-    request.data(client)
+    let reader = kv_loader.reader().clone().with_headers(ledger_headers);
+    request
+        .data(kv_loader.for_request(reader.clone(), session.kv_load_counts.clone()))
+        .data(reader)
 }
 
 /// Handler for GET requests on the GraphQL path. Serves the GraphiQL IDE when enabled,
@@ -607,8 +642,11 @@ async fn graphql_subscriptions(
     Extension(SubscriptionsEnabled(subscriptions_enabled)): Extension<SubscriptionsEnabled>,
     Extension(throttle_cfg): Extension<SubscriptionThrottle>,
     Extension(watermark): Extension<WatermarksLock>,
+    Extension(logging): Extension<LoggingConfig>,
     client_protocol_version: Option<TypedHeader<ClientProtocolVersion>>,
+    headers: axum::http::HeaderMap,
     fullnode_client: Option<Extension<FullnodeClient>>,
+    Extension(kv_loader): Extension<KvLoader>,
     request: GraphQLRequest,
 ) -> axum::response::Response {
     if !subscriptions_enabled {
@@ -619,6 +657,12 @@ async fn graphql_subscriptions(
             .into_response();
     }
 
+    // Subscriptions do not run the logging extension's `request` hook, which logs queries and
+    // sets their request id response header, so this handler does both.
+    let session = Session::from_http_request(addr, &headers, &logging);
+    let request_id = axum::http::HeaderValue::try_from(session.uuid.to_string())
+        .expect("a UUID's string form is a valid header value");
+
     let watermarks = watermark.read().await.clone();
     // Query depth is computed once by the query-limits extension during validation and stashed here,
     // so the throttle can add its depth surcharge to each payload's cost.
@@ -626,12 +670,19 @@ async fn graphql_subscriptions(
     let throttle = Throttle::new(throttle_cfg.nodes_per_second, throttle_cfg.delay_metric);
     let req = request
         .into_inner()
-        .data(Session::new(addr))
         .data(watermarks)
         .data(rich::Meter::default())
         .data(query_depth.clone());
 
-    let req = with_fullnode_client(req, fullnode_client, client_protocol_version);
+    let req = with_upstream_clients(
+        req,
+        &session,
+        client_protocol_version,
+        fullnode_client,
+        kv_loader,
+    )
+    .data(session.clone());
+    let log = SubscriptionLog::start(session);
 
     // Pace delivery per subscriber, then serialize each payload into an SSE event.
     let stream = throttle
@@ -645,13 +696,15 @@ async fn graphql_subscriptions(
             )
         });
 
-    axum::response::sse::Sse::new(stream)
+    let mut response = axum::response::sse::Sse::new(LoggedSubscription::new(stream, log))
         .keep_alive(
             axum::response::sse::KeepAlive::default()
                 .interval(Duration::from_secs(15))
                 .text("keep-alive"),
         )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(REQUEST_ID_HEADER, request_id);
+    response
 }
 
 #[cfg(test)]
@@ -672,68 +725,179 @@ mod tests {
     use fastcrypto::encoding::Base64;
     use fastcrypto::encoding::Encoding;
     use insta::assert_snapshot;
+    use prometheus::Histogram;
+    use prometheus::HistogramOpts;
     use reqwest::Client;
     use serde_json::Value;
     use serde_json::json;
-    use sui_indexer_alt_reader::fullnode_client::X_SUI_CLIENT_PROTOCOL_VERSION;
+    use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcArgs;
+    use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
+    use sui_indexer_alt_reader::ledger_grpc_reader::MAX_BATCH_GET_OBJECTS;
+    use sui_indexer_alt_reader::ledger_grpc_reader::MAX_BATCH_GET_TRANSACTIONS;
     use sui_pg_db::temp::get_available_port;
     use sui_types::base_types::SuiAddress;
     use sui_types::transaction::ProgrammableTransaction;
     use sui_types::transaction::TransactionData;
     use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
 
+    use crate::config::Limits;
     use crate::error::code;
     use crate::extensions::logging::Session;
 
     use super::*;
 
+    /// A GraphQL service whose fullnode client and ledger reader both call a fake gRPC upstream.
+    /// The upstream records the headers of each call it receives and fails the call.
+    struct RecordingUpstream {
+        address: SocketAddr,
+        received: mpsc::Receiver<axum::http::HeaderMap>,
+        upstream_task: JoinHandle<()>,
+        _service: Service,
+    }
+
+    /// The parts of a GraphQL response that these tests inspect.
+    struct RecordedResponse {
+        request_id: String,
+        body: Value,
+    }
+
+    impl RecordingUpstream {
+        async fn start() -> Self {
+            let (sent, received) = mpsc::channel(1);
+            let upstream = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(headers).await.unwrap();
+                    // Stop before response decoding: these tests only need the outgoing metadata.
+                    [
+                        ("content-type", "application/grpc"),
+                        ("grpc-status", "3"),
+                        ("grpc-message", "metadata-recorded"),
+                    ]
+                }
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+            let upstream_task = tokio::spawn(async move {
+                axum::serve(listener, upstream).await.unwrap();
+            });
+
+            let registry = Registry::new();
+            let fullnode = FullnodeClient::new(
+                None,
+                FullnodeArgs::new(upstream_url.parse().unwrap()),
+                &registry,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let reader = LedgerGrpcReader::new(
+                upstream_url.parse().unwrap(),
+                LedgerGrpcArgs::default(),
+                None,
+                &registry,
+                MAX_BATCH_GET_TRANSACTIONS,
+                MAX_BATCH_GET_OBJECTS,
+                None,
+            )
+            .await
+            .unwrap();
+            let package_store = Arc::new(PackageCache::new(GrpcPackageStore::new(&reader)));
+
+            let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), get_available_port());
+            let watermarks: WatermarksLock = Default::default();
+            let service = RpcService::new(
+                RpcArgs {
+                    rpc_listen_address: address,
+                    no_ide: true,
+                },
+                "test",
+                schema(),
+                &registry,
+            )
+            .route(GRAPHQL_PATH, post(super::graphql))
+            .route(
+                GRAPHQL_SUBSCRIPTIONS_PATH,
+                post(super::graphql_subscriptions),
+            )
+            .layer(fullnode)
+            .layer(KvLoader::new(reader.clone()))
+            .layer(watermarks)
+            .layer(LoggingConfig::default())
+            .layer(SubscriptionsEnabled(true))
+            .layer(SubscriptionThrottle {
+                nodes_per_second: 0,
+                delay_metric: Histogram::with_opts(HistogramOpts::new("delay", "delay")).unwrap(),
+            })
+            .data(Limits::default())
+            .data(package_store)
+            .run()
+            .await
+            .unwrap();
+
+            Self {
+                address,
+                received,
+                upstream_task,
+                _service: service,
+            }
+        }
+
+        /// Send `query` to the GraphQL endpoint at `path`, forwarding `version` as the client
+        /// protocol version if it is set. A response from the subscriptions endpoint must hold
+        /// exactly one payload.
+        async fn send(&self, path: &str, query: &str, version: Option<&str>) -> RecordedResponse {
+            let mut request = Client::new()
+                .post(format!("http://{}{path}", self.address))
+                .header("authorization", "do-not-forward")
+                .json(&json!({ "query": query }));
+            if let Some(version) = version {
+                request = request.header("X-Sui-Client-Protocol-Version", version);
+            }
+
+            let response = request.send().await.unwrap();
+            let request_id = response.headers()[REQUEST_ID_HEADER]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let text = response.text().await.unwrap();
+            let body = if path == GRAPHQL_SUBSCRIPTIONS_PATH {
+                let payloads: Vec<&str> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect();
+                assert_eq!(payloads.len(), 1, "{text}");
+                serde_json::from_str(payloads[0]).unwrap()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+
+            RecordedResponse { request_id, body }
+        }
+
+        /// The headers of the next call the upstream received.
+        async fn next_call(&mut self) -> axum::http::HeaderMap {
+            tokio::time::timeout(Duration::from_secs(5), self.received.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    impl Drop for RecordingUpstream {
+        fn drop(&mut self) {
+            self.upstream_task.abort();
+        }
+    }
+
+    fn header<'h>(headers: &'h axum::http::HeaderMap, name: &str) -> Option<&'h str> {
+        headers.get(name).map(|value| value.to_str().unwrap())
+    }
+
     #[tokio::test]
     async fn test_forward_client_protocol_version() {
-        let (sent, mut received) = mpsc::channel(1);
-        let upstream = Router::new().fallback(move |headers: axum::http::HeaderMap| {
-            let sent = sent.clone();
-            async move {
-                sent.send(headers).await.unwrap();
-                // Stop before response decoding: these tests only need the outgoing metadata.
-                [
-                    ("content-type", "application/grpc"),
-                    ("grpc-status", "3"),
-                    ("grpc-message", "metadata-recorded"),
-                ]
-            }
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fullnode_url = format!("http://{}", listener.local_addr().unwrap());
-        let upstream_task = tokio::spawn(async move {
-            axum::serve(listener, upstream).await.unwrap();
-        });
-        let registry = Registry::new();
-        let fullnode = FullnodeClient::new(
-            None,
-            FullnodeArgs::new(fullnode_url.parse().unwrap()),
-            &registry,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), get_available_port());
-        let watermarks: WatermarksLock = Default::default();
-        let _service = RpcService::new(
-            RpcArgs {
-                rpc_listen_address: address,
-                no_ide: true,
-            },
-            "test",
-            schema(),
-            &registry,
-        )
-        .route(GRAPHQL_PATH, post(super::graphql))
-        .layer(fullnode)
-        .layer(watermarks)
-        .layer(LoggingConfig::default())
-        .run()
-        .await
-        .unwrap();
+        let mut upstream = RecordingUpstream::start().await;
 
         let tx = TransactionData::new_programmable(
             SuiAddress::ZERO,
@@ -752,40 +916,99 @@ mod tests {
                 "mutation {{ executeTransaction(transactionDataBcs: \"{bcs}\", signatures: []) {{ effects {{ status }} }} }}"
             ),
         ];
-        let client = Client::new();
         for query in queries {
             for version in [Some("138"), Some("7"), None, Some("malformed"), None] {
-                let mut request = client
-                    .post(format!("http://{address}{GRAPHQL_PATH}"))
-                    .header("authorization", "do-not-forward")
-                    .json(&json!({ "query": query }));
-                if let Some(version) = version {
-                    request = request.header("X-Sui-Client-Protocol-Version", version);
-                }
-                let response: Value = request.send().await.unwrap().json().await.unwrap();
+                let response = upstream.send(GRAPHQL_PATH, &query, version).await;
                 assert!(
-                    response["errors"][0]["message"]
+                    response.body["errors"][0]["message"]
                         .as_str()
                         .unwrap()
                         .contains("metadata-recorded"),
-                    "{response}"
+                    "{}",
+                    response.body
                 );
-                let headers = tokio::time::timeout(Duration::from_secs(5), received.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let headers = upstream.next_call().await;
                 // Without a caller header, sui-rpc's client fills in its own version.
                 let sdk_default = sui_rpc::headers::MAX_PROTOCOL_VERSION.to_string();
                 assert_eq!(
-                    headers
-                        .get(X_SUI_CLIENT_PROTOCOL_VERSION)
-                        .map(|v| v.to_str().unwrap()),
+                    header(&headers, X_SUI_CLIENT_PROTOCOL_VERSION),
                     version.or(Some(sdk_default.as_str()))
+                );
+                assert_eq!(
+                    header(&headers, REQUEST_ID_HEADER),
+                    Some(response.request_id.as_str())
                 );
                 assert!(!headers.contains_key("authorization"));
             }
         }
-        upstream_task.abort();
+    }
+
+    /// Calls to the ledger service that bypass the `KvLoader`'s `DataLoader` carry the request id.
+    /// Batched loads are shared between requests, so they do not. Neither forwards the caller's
+    /// protocol version: the SDK sends its own, because GraphQL decodes the responses.
+    #[tokio::test]
+    async fn test_forward_request_id_to_ledger_service() {
+        let mut upstream = RecordingUpstream::start().await;
+        let sdk_default = sui_rpc::headers::MAX_PROTOCOL_VERSION.to_string();
+
+        let direct =
+            "{ checkpoint(digest: \"11111111111111111111111111111111\") { sequenceNumber } }";
+        let response = upstream.send(GRAPHQL_PATH, direct, Some("138")).await;
+        let headers = upstream.next_call().await;
+        assert_eq!(
+            header(&headers, REQUEST_ID_HEADER),
+            Some(response.request_id.as_str())
+        );
+        assert_eq!(
+            header(&headers, X_SUI_CLIENT_PROTOCOL_VERSION),
+            Some(sdk_default.as_str())
+        );
+        assert!(!headers.contains_key("authorization"));
+
+        let batched = "{ checkpoint(sequenceNumber: 0) { digest } }";
+        let response = upstream.send(GRAPHQL_PATH, batched, Some("138")).await;
+        assert!(response.body["errors"].is_array(), "{}", response.body);
+        let headers = upstream.next_call().await;
+        assert_eq!(header(&headers, REQUEST_ID_HEADER), None);
+        assert_eq!(
+            header(&headers, X_SUI_CLIENT_PROTOCOL_VERSION),
+            Some(sdk_default.as_str())
+        );
+    }
+
+    /// Calls made while executing an operation sent to the subscriptions endpoint carry the request
+    /// id that the endpoint returns in its response headers.
+    #[tokio::test]
+    async fn test_forward_request_id_from_subscription_stream() {
+        let mut upstream = RecordingUpstream::start().await;
+        let sdk_default = sui_rpc::headers::MAX_PROTOCOL_VERSION.to_string();
+
+        // The fullnode call forwards the caller's protocol version; the ledger call does not.
+        let queries = [
+            (
+                "{ simulateTransaction(transaction: {}) { effects { status } } }",
+                "138",
+            ),
+            (
+                "{ checkpoint(digest: \"11111111111111111111111111111111\") { sequenceNumber } }",
+                sdk_default.as_str(),
+            ),
+        ];
+        for (query, protocol_version) in queries {
+            let response = upstream
+                .send(GRAPHQL_SUBSCRIPTIONS_PATH, query, Some("138"))
+                .await;
+            assert!(response.body["errors"].is_array(), "{}", response.body);
+            let headers = upstream.next_call().await;
+            assert_eq!(
+                header(&headers, REQUEST_ID_HEADER),
+                Some(response.request_id.as_str())
+            );
+            assert_eq!(
+                header(&headers, X_SUI_CLIENT_PROTOCOL_VERSION),
+                Some(protocol_version)
+            );
+        }
     }
 
     /// Check that the exported schema is up-to-date.
