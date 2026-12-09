@@ -11,8 +11,12 @@ use nonempty::NonEmpty;
 use parking_lot::RwLock;
 use prometheus::{IntCounter, Registry, register_int_counter_with_registry};
 use shared_crypto::intent::Intent;
+use std::str::FromStr;
 use std::sync::Arc;
+use sui_protocol_config::Chain;
+use sui_protocol_config::ProtocolConfig;
 use sui_types::address_alias;
+use sui_types::address_alias::AddressAliases;
 use sui_types::base_types::{SequenceNumber, SuiAddress};
 use sui_types::digests::SenderSignedDataDigest;
 use sui_types::digests::ZKLoginInputsDigest;
@@ -47,42 +51,119 @@ pub struct SignatureVerifier {
     /// very cheaply.
     jwks: RwLock<ImHashMap<JwkId, JWK>>,
 
-    /// Params that contains a list of supported providers for ZKLogin and the environment (prod/test) the code runs in.
-    zk_login_params: ZkLoginParams,
-
-    /// If true, uses address aliases during signature verification.
-    enable_address_aliases: bool,
+    /// The epoch's rules for user signatures, apart from its JWKs.
+    params: SignatureVerificationParams,
 
     pub metrics: Arc<SignatureVerifierMetrics>,
 }
 
-/// Contains two parameters to pass in to verify a ZkLogin signature.
-#[derive(Clone)]
-struct ZkLoginParams {
+/// The rules a validator verifies user signatures under in an epoch: the zkLogin providers,
+/// environment, and circuits it accepts, the schemes multisig may hold, and whether a signer may
+/// sign through the aliases of its address. Only the epoch's active JWKs are missing to make them
+/// [`VerifyParams`]. Every verifier that must agree with validators builds them here, from the
+/// epoch's protocol config, so that a new protocol flag reaches all of them.
+#[derive(Clone, Debug)]
+pub struct SignatureVerificationParams {
     /// A list of supported OAuth providers for ZkLogin.
-    pub supported_providers: Vec<OIDCProvider>,
+    supported_providers: Vec<OIDCProvider>,
     /// The environment (prod/test) the code runs in. It decides which verifying key to use in fastcrypto.
-    pub env: ZkLoginEnv,
+    zklogin_env: ZkLoginEnv,
     /// zkLogin circuit verify mode: 0 = v1 circuit only, 1 = v2 circuit with
     /// fallback to v1, 2 = v2 circuit only.
-    pub zklogin_circuit_mode: u64,
+    zklogin_circuit_mode: u64,
     /// Flag to determine whether legacy address (derived from padded address seed) should be verified.
-    pub verify_legacy_zklogin_address: bool,
+    verify_legacy_zklogin_address: bool,
     // Flag to determine whether zkLogin inside multisig is accepted.
-    pub accept_zklogin_in_multisig: bool,
+    accept_zklogin_in_multisig: bool,
     // Flag to determine whether passkey inside multisig is accepted.
-    pub accept_passkey_in_multisig: bool,
+    accept_passkey_in_multisig: bool,
     /// Flag to determine whether ML-DSA-65 inside multisig is accepted; fed by
     /// the `mldsa65_auth` protocol flag, which covers standalone use as well.
-    pub accept_mldsa65_in_multisig: bool,
+    accept_mldsa65_in_multisig: bool,
     /// Value that sets the upper bound for max_epoch in zkLogin signature.
-    pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
+    zklogin_max_epoch_upper_bound_delta: Option<u64>,
     /// Flag to determine whether additional multisig checks are performed.
-    pub additional_multisig_checks: bool,
+    additional_multisig_checks: bool,
     /// Flag to determine whether additional zkLogin public identifier structure is validated.
-    pub validate_zklogin_public_identifier: bool,
+    validate_zklogin_public_identifier: bool,
     /// Flag to determine whether secp256r1 public keys in the SEC1 compact encoding are rejected.
-    pub secp256r1_strict_public_keys: bool,
+    secp256r1_strict_public_keys: bool,
+    /// If true, uses address aliases during signature verification.
+    enable_address_aliases: bool,
+}
+
+impl SignatureVerificationParams {
+    /// The rules of an epoch that runs `protocol_config` on `chain`.
+    pub fn new(protocol_config: &ProtocolConfig, chain: Chain) -> Self {
+        let zklogin_env = match chain {
+            // Testnet and mainnet are treated the same since it is permanent.
+            Chain::Mainnet | Chain::Testnet => ZkLoginEnv::Prod,
+            _ => ZkLoginEnv::Test,
+        };
+        let supported_providers = protocol_config
+            .zklogin_supported_providers()
+            .iter()
+            .map(|s| OIDCProvider::from_str(s).expect("Invalid provider string"))
+            .collect();
+        Self {
+            supported_providers,
+            zklogin_env,
+            zklogin_circuit_mode: protocol_config.zklogin_circuit_mode(),
+            verify_legacy_zklogin_address: protocol_config.verify_legacy_zklogin_address(),
+            accept_zklogin_in_multisig: protocol_config.accept_zklogin_in_multisig(),
+            accept_passkey_in_multisig: protocol_config.accept_passkey_in_multisig(),
+            accept_mldsa65_in_multisig: protocol_config.mldsa65_auth(),
+            zklogin_max_epoch_upper_bound_delta: protocol_config
+                .zklogin_max_epoch_upper_bound_delta(),
+            additional_multisig_checks: protocol_config.additional_multisig_checks(),
+            validate_zklogin_public_identifier: protocol_config
+                .validate_zklogin_public_identifier(),
+            secp256r1_strict_public_keys: protocol_config.secp256r1_strict_public_keys(),
+            enable_address_aliases: protocol_config.address_aliases(),
+        }
+    }
+
+    /// Whether a signer may sign through the aliases of its address, which the signer's
+    /// `AddressAliases` object lists.
+    pub fn address_aliases_enabled(&self) -> bool {
+        self.enable_address_aliases
+    }
+
+    /// These rules, with `jwks` as the active JWKs that zkLogin signatures verify against.
+    pub fn verify_params(&self, jwks: ImHashMap<JwkId, JWK>) -> VerifyParams {
+        VerifyParams::new(
+            jwks,
+            self.supported_providers.clone(),
+            self.zklogin_env,
+            self.zklogin_circuit_mode,
+            self.verify_legacy_zklogin_address,
+            self.accept_zklogin_in_multisig,
+            self.accept_passkey_in_multisig,
+            self.zklogin_max_epoch_upper_bound_delta,
+            self.additional_multisig_checks,
+            self.validate_zklogin_public_identifier,
+        )
+        .with_mldsa65_in_multisig(self.accept_mldsa65_in_multisig)
+        .with_secp256r1_strict_public_keys(self.secp256r1_strict_public_keys)
+    }
+}
+
+/// The addresses whose signature may stand for `signer`'s: the ones its `AddressAliases` object
+/// lists when it has one, and `signer` alone when it has none.
+pub fn signer_alias_set(
+    signer: SuiAddress,
+    aliases: Option<&AddressAliases>,
+) -> NonEmpty<SuiAddress> {
+    let Some(aliases) = aliases else {
+        return NonEmpty::singleton(signer);
+    };
+    NonEmpty::from_vec(aliases.aliases.contents.clone()).unwrap_or_else(|| {
+        debug_fatal!(
+            "AddressAliases struct has empty aliases field for signer {}",
+            signer
+        );
+        NonEmpty::singleton(signer)
+    })
 }
 
 impl SignatureVerifier {
@@ -90,18 +171,7 @@ impl SignatureVerifier {
         committee: Arc<Committee>,
         object_store: Arc<dyn ObjectStore + Send + Sync>,
         metrics: Arc<SignatureVerifierMetrics>,
-        supported_providers: Vec<OIDCProvider>,
-        zklogin_env: ZkLoginEnv,
-        zklogin_circuit_mode: u64,
-        verify_legacy_zklogin_address: bool,
-        accept_zklogin_in_multisig: bool,
-        accept_passkey_in_multisig: bool,
-        accept_mldsa65_in_multisig: bool,
-        zklogin_max_epoch_upper_bound_delta: Option<u64>,
-        additional_multisig_checks: bool,
-        validate_zklogin_public_identifier: bool,
-        secp256r1_strict_public_keys: bool,
-        enable_address_aliases: bool,
+        params: SignatureVerificationParams,
     ) -> Self {
         Self {
             committee,
@@ -117,21 +187,8 @@ impl SignatureVerifier {
                 metrics.zklogin_inputs_cache_evictions.clone(),
             )),
             jwks: Default::default(),
-            enable_address_aliases,
+            params,
             metrics,
-            zk_login_params: ZkLoginParams {
-                supported_providers,
-                env: zklogin_env,
-                zklogin_circuit_mode,
-                verify_legacy_zklogin_address,
-                accept_zklogin_in_multisig,
-                accept_passkey_in_multisig,
-                accept_mldsa65_in_multisig,
-                zklogin_max_epoch_upper_bound_delta,
-                additional_multisig_checks,
-                validate_zklogin_public_identifier,
-                secp256r1_strict_public_keys,
-            },
         }
     }
 
@@ -171,7 +228,7 @@ impl SignatureVerifier {
         // Look up aliases for each address at the current version.
         let signers = signed_tx.intent_message().value.required_signers();
         for signer in signers {
-            if !self.enable_address_aliases {
+            if !self.params.address_aliases_enabled() {
                 alias_versions_by_signer.push((signer, None));
                 aliases.push((signer, NonEmpty::singleton(signer)));
             } else {
@@ -182,19 +239,7 @@ impl SignatureVerifier {
                 alias_versions_by_signer.push((signer, address_aliases.as_ref().map(|(_, v)| *v)));
                 aliases.push((
                     signer,
-                    address_aliases
-                        .map(|(aliases, _)| {
-                            NonEmpty::from_vec(aliases.aliases.contents.clone()).unwrap_or_else(
-                                || {
-                                    debug_fatal!(
-                                    "AddressAliases struct has empty aliases field for signer {}",
-                                    signer
-                                );
-                                    NonEmpty::singleton(signer)
-                                },
-                            )
-                        })
-                        .unwrap_or(NonEmpty::singleton(signer)),
+                    signer_alias_set(signer, address_aliases.as_ref().map(|(aliases, _)| aliases)),
                 ));
             }
         }
@@ -233,21 +278,7 @@ impl SignatureVerifier {
             return Ok(indices);
         }
 
-        let jwks = self.jwks.read().clone();
-        let verify_params = VerifyParams::new(
-            jwks,
-            self.zk_login_params.supported_providers.clone(),
-            self.zk_login_params.env,
-            self.zk_login_params.zklogin_circuit_mode,
-            self.zk_login_params.verify_legacy_zklogin_address,
-            self.zk_login_params.accept_zklogin_in_multisig,
-            self.zk_login_params.accept_passkey_in_multisig,
-            self.zk_login_params.zklogin_max_epoch_upper_bound_delta,
-            self.zk_login_params.additional_multisig_checks,
-            self.zk_login_params.validate_zklogin_public_identifier,
-        )
-        .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
-        .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys);
+        let verify_params = self.params.verify_params(self.jwks.read().clone());
         let indices = verify_sender_signed_data_message_signatures(
             signed_tx,
             self.committee.epoch(),
@@ -337,4 +368,120 @@ pub(crate) fn batch_verify_checkpoints(
     }
 
     obligation.verify_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use sui_protocol_config::ProtocolVersion;
+    use sui_types::base_types::ObjectID;
+    use sui_types::collection_types::VecSet;
+    use sui_types::id::UID;
+
+    use super::*;
+
+    /// Each rule follows its own protocol flag in every protocol version, so two flags enabled in
+    /// different versions cannot trade places, and the chain alone decides the zkLogin environment.
+    #[test]
+    fn params_follow_the_protocol_config_and_chain() {
+        let jwk_id = JwkId::new("https://accounts.google.com".to_owned(), "kid".to_owned());
+        let jwk = JWK {
+            kty: "RSA".to_owned(),
+            e: "AQAB".to_owned(),
+            n: "n".to_owned(),
+            alg: "RS256".to_owned(),
+        };
+        let jwks: ImHashMap<JwkId, JWK> = [(jwk_id, jwk)].into_iter().collect();
+
+        for (chain, zk_login_env) in [
+            (Chain::Mainnet, ZkLoginEnv::Prod),
+            (Chain::Testnet, ZkLoginEnv::Prod),
+            (Chain::Unknown, ZkLoginEnv::Test),
+        ] {
+            for version in ProtocolVersion::MIN.as_u64()..=ProtocolVersion::MAX.as_u64() {
+                let config = ProtocolConfig::get_for_version(version.into(), chain);
+                let params = SignatureVerificationParams::new(&config, chain);
+                let verify = params.verify_params(jwks.clone());
+                let context = format!("{chain:?} version {version}");
+
+                assert_eq!(verify.oidc_provider_jwks, jwks, "{context}");
+                let providers: Vec<OIDCProvider> = config
+                    .zklogin_supported_providers()
+                    .iter()
+                    .map(|s| OIDCProvider::from_str(s).unwrap())
+                    .collect();
+                assert_eq!(verify.supported_providers, providers, "{context}");
+                assert_eq!(verify.zk_login_env, zk_login_env, "{context}");
+                assert_eq!(
+                    verify.zklogin_circuit_mode,
+                    config.zklogin_circuit_mode(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.verify_legacy_zklogin_address,
+                    config.verify_legacy_zklogin_address(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.accept_zklogin_in_multisig,
+                    config.accept_zklogin_in_multisig(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.accept_passkey_in_multisig,
+                    config.accept_passkey_in_multisig(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.accept_mldsa65_in_multisig,
+                    config.mldsa65_auth(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.zklogin_max_epoch_upper_bound_delta,
+                    config.zklogin_max_epoch_upper_bound_delta(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.additional_multisig_checks,
+                    config.additional_multisig_checks(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.validate_zklogin_public_identifier,
+                    config.validate_zklogin_public_identifier(),
+                    "{context}"
+                );
+                assert_eq!(
+                    verify.secp256r1_strict_public_keys,
+                    config.secp256r1_strict_public_keys(),
+                    "{context}"
+                );
+                assert_eq!(
+                    params.address_aliases_enabled(),
+                    config.address_aliases(),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    /// A signer without an `AddressAliases` object signs only as itself, and a signer with one
+    /// signs as any address it lists, which need not include the signer.
+    #[test]
+    fn aliases_replace_the_signer_only_when_it_has_them() {
+        let signer = SuiAddress::random_for_testing_only();
+        let alias = SuiAddress::random_for_testing_only();
+        let aliases = AddressAliases {
+            id: UID::new(ObjectID::random()),
+            aliases: VecSet {
+                contents: vec![alias],
+            },
+        };
+
+        assert_eq!(signer_alias_set(signer, None), NonEmpty::singleton(signer));
+        assert_eq!(
+            signer_alias_set(signer, Some(&aliases)),
+            NonEmpty::singleton(alias)
+        );
+    }
 }
