@@ -3140,7 +3140,12 @@ async fn build_http_servers(
             }
         }
 
-        rpc_service.into_router().await
+        // Tasks the router spawns, such as the one refreshing the monotonic-read heights, run on
+        // the RPC runtime with the rest of the RPC tasks.
+        match rpc_runtime {
+            Some(rpc_runtime) => rpc_runtime.spawn(rpc_service.into_router()).await?,
+            None => rpc_service.into_router().await,
+        }
     };
 
     let http_address = config.fullnode_http_address();
