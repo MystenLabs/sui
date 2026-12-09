@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use move_command_line_common::error_bitset::ErrorBitset;
+use sui_kvstore::tables::epochs;
 use sui_package_resolver::ErrorConstants;
 use sui_package_resolver::Package;
 use sui_package_resolver::PackageStore;
@@ -24,6 +25,8 @@ use sui_rpc::proto::sui::rpc::v2::MoveAbort;
 use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
 use sui_rpc::proto::sui::rpc::v2::clever_error;
 use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
+use sui_rpc_api::grpc::v2::abort_locations_name_storage_id;
+use sui_types::base_types::EpochId;
 use sui_types::base_types::ObjectID;
 use sui_types::is_system_package;
 use tokio::sync::OnceCell;
@@ -60,6 +63,15 @@ enum PackageLoad {
     SystemVersion { package_id: ObjectID, version: u64 },
 }
 
+/// Where a transaction whose effects are rendered executed: `checkpoint` decides the system
+/// package versions its clever error is resolved against, and the protocol version of `epoch`
+/// decides whether its abort names the aborting package by storage ID.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExecutedAt {
+    pub(crate) checkpoint: u64,
+    pub(crate) epoch: EpochId,
+}
+
 /// Renders the clever errors of the Move aborts in the effects one response returns. Each
 /// response builds its own, because it shares each package load among the aborts that need it.
 ///
@@ -69,6 +81,8 @@ pub(crate) struct CleverErrorResolver {
     client: BigTableClient,
     resolver: PackageResolver,
     loads: Mutex<HashMap<PackageLoad, SharedPackageLoad>>,
+    /// Per epoch, whether its aborts name the aborting package by storage ID.
+    abort_locations: Mutex<HashMap<EpochId, Arc<OnceCell<bool>>>>,
 }
 
 impl CleverErrorResolver {
@@ -77,6 +91,7 @@ impl CleverErrorResolver {
             client,
             resolver,
             loads: Mutex::default(),
+            abort_locations: Mutex::default(),
         }
     }
 
@@ -91,12 +106,12 @@ impl CleverErrorResolver {
     }
 
     /// Set the clever error of the Move abort in `effects`, rendered under `effects_mask`, of a
-    /// transaction in `checkpoint`, if the mask asks for it.
+    /// transaction executed at `executed_at`, if the mask asks for it.
     pub(crate) async fn render(
         &self,
         effects: &mut TransactionEffects,
         effects_mask: &FieldMaskTree,
-        checkpoint: u64,
+        executed_at: ExecutedAt,
     ) {
         if !effects_mask.contains(CLEVER_ERROR_PATH.as_str()) {
             return;
@@ -112,16 +127,16 @@ impl CleverErrorResolver {
         else {
             return;
         };
-        move_abort.clever_error = self.resolve(move_abort, checkpoint).await;
+        move_abort.clever_error = self.resolve(move_abort, executed_at).await;
     }
 
-    /// [`Self::render`] for the effects of every transaction of `message`, a checkpoint rendered
-    /// under `read_mask`.
+    /// [`Self::render`] for the effects of every transaction of `message`, a checkpoint executed
+    /// at `executed_at` and rendered under `read_mask`.
     pub(crate) async fn render_checkpoint(
         &self,
         message: &mut Checkpoint,
         read_mask: &FieldMaskTree,
-        checkpoint: u64,
+        executed_at: ExecutedAt,
     ) {
         let Some(effects_mask) = read_mask
             .subtree(Checkpoint::TRANSACTIONS_FIELD.name)
@@ -137,18 +152,22 @@ impl CleverErrorResolver {
                 .transactions
                 .iter_mut()
                 .filter_map(|transaction| transaction.effects.as_mut())
-                .map(|effects| self.render(effects, &effects_mask, checkpoint)),
+                .map(|effects| self.render(effects, &effects_mask, executed_at)),
         )
         .await;
     }
 
-    async fn resolve(&self, move_abort: &MoveAbort, checkpoint: u64) -> Option<CleverError> {
+    async fn resolve(
+        &self,
+        move_abort: &MoveAbort,
+        executed_at: ExecutedAt,
+    ) -> Option<CleverError> {
         let abort_code = move_abort.abort_code();
         // An abort code that is not a clever error needs no package.
         ErrorBitset::from_u64(abort_code)?;
         let location = move_abort.location.as_ref()?;
         let package_id = location.package().parse::<ObjectID>().ok()?;
-        let package = self.aborting_package(package_id, checkpoint).await?;
+        let package = self.aborting_package(package_id, executed_at).await?;
         let clever_error = package.resolve_clever_error(location.module(), abort_code)?;
 
         let mut message = CleverError::default();
@@ -171,14 +190,16 @@ impl CleverErrorResolver {
         Some(message)
     }
 
-    /// The package `package_id` at the version a transaction in `checkpoint` ran against.
+    /// The package `package_id` at the version a transaction executed at `executed_at` ran
+    /// against.
     ///
     /// The package at an ID never changes, except for system packages, which an upgrade replaces
-    /// in place.
+    /// in place. An ordinary package is the one the abort ran in only if the abort names packages
+    /// by storage ID (see [`abort_locations_name_storage_id`]).
     async fn aborting_package(
         &self,
         package_id: ObjectID,
-        checkpoint: u64,
+        ExecutedAt { checkpoint, epoch }: ExecutedAt,
     ) -> Option<Arc<Package>> {
         if is_system_package(package_id) {
             // Only genesis, which cannot abort, is in checkpoint 0.
@@ -186,6 +207,9 @@ impl CleverErrorResolver {
             self.system_package_at_end_of(package_id, previous_checkpoint)
                 .await
         } else {
+            if !self.abort_locations_name_storage_id_in(epoch).await {
+                return None;
+            }
             self.shared_load(PackageLoad::Ordinary(package_id))
                 .get_or_init(|| async {
                     self.resolver
@@ -197,6 +221,38 @@ impl CleverErrorResolver {
                 .await
                 .clone()
         }
+    }
+
+    /// Whether the Move aborts of transactions in `epoch` name the aborting package by its
+    /// storage ID, from the protocol version in the epoch's `epochs` row. `false` when that
+    /// version cannot be read. The transaction's epoch has started at or below the served height,
+    /// which bounds the epoch-start pipeline, so its row is written.
+    async fn abort_locations_name_storage_id_in(&self, epoch: EpochId) -> bool {
+        let answer = self
+            .abort_locations
+            .lock()
+            .expect("CleverErrorResolver abort_locations mutex poisoned")
+            .entry(epoch)
+            .or_default()
+            .clone();
+        *answer
+            .get_or_init(|| async {
+                let Ok(mut rows) = self
+                    .client
+                    .get_epochs_filtered(
+                        &[epoch],
+                        Some(&[epochs::col::EPOCH, epochs::col::PROTOCOL_VERSION]),
+                    )
+                    .await
+                else {
+                    return false;
+                };
+                rows.pop()
+                    .and_then(|row| row.protocol_version)
+                    .and_then(abort_locations_name_storage_id)
+                    .unwrap_or(false)
+            })
+            .await
     }
 
     /// System package `package_id` at the version in force at the end of `checkpoint`.
@@ -277,7 +333,8 @@ mod tests {
     use crate::v2::list_checkpoints::list_checkpoints;
     use crate::v2::list_transactions::list_transactions;
     use crate::v2::test_utils::{
-        UNBOUNDED_SERVED_HEIGHT, ascending_options, query_context_with_mock_and_registry,
+        UNBOUNDED_SERVED_HEIGHT, ascending_options, insert_epoch_protocol_version,
+        query_context_with_mock_and_registry,
     };
 
     /// The checkpoint whose end-of-epoch transaction upgrades `0x1` from version 1 to version 2.
@@ -304,6 +361,8 @@ mod tests {
     /// The source line, error code, and constant pool indexes [`clever_abort_code`] packs.
     const LINE: u16 = 7;
     const ERROR_CODE: u8 = 3;
+    /// The protocol version of epoch 0, whose aborts name packages by storage ID.
+    const PROTOCOL_VERSION: u64 = 48;
 
     fn ordinary_package_id() -> ObjectID {
         ObjectID::from_single_byte(0xAA)
@@ -453,6 +512,8 @@ mod tests {
             )
             .unwrap();
             insert_object(&mock, &ordinary).await;
+            // Every transaction is in epoch 0, whose aborts name packages by storage ID.
+            insert_epoch_protocol_version(&mock, 0, PROTOCOL_VERSION).await;
 
             let mut builder = TestCheckpointBuilder::new(0);
             let mut checkpoints = Vec::new();
@@ -539,6 +600,26 @@ mod tests {
             fixture.clever_error_in(ORDINARY_ABORT).await,
             expected("EOrdinary", 1),
         );
+    }
+
+    /// Before `resolve_abort_locations_to_package_id`, an abort named an upgraded package's
+    /// first version even when a later version aborted, so an ordinary package abort of such an
+    /// epoch omits its clever error. System packages, which keep one ID across upgrades, still
+    /// render.
+    #[tokio::test]
+    async fn ordinary_package_abort_before_storage_id_locations_omits_clever_error() {
+        let fixture = Fixture::new().await;
+        insert_epoch_protocol_version(&fixture.mock, 0, 47).await;
+
+        let transaction = fixture
+            .get_transaction(ORDINARY_ABORT, "effects.status")
+            .await;
+        assert_eq!(
+            move_abort_of(&transaction).abort_code,
+            Some(clever_abort_code()),
+        );
+        assert_eq!(clever_error_of(&transaction), None);
+        assert_eq!(fixture.clever_error_in(5).await, expected("EVersionOne", 1));
     }
 
     /// Aborts in one response that need the same ordinary package share one load of it, even

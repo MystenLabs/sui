@@ -25,6 +25,7 @@ use sui_rpc_api::proto::timestamp_ms_to_proto;
 use sui_types::TypeTag;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
+use sui_types::effects::TransactionEffectsAPI;
 use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
 use sui_types::full_checkpoint_content::ExecutedTransaction as FullExecutedTransaction;
 use sui_types::full_checkpoint_content::ObjectSet;
@@ -35,7 +36,7 @@ use sui_types::storage::ObjectKey;
 use tracing::warn;
 
 use crate::PackageResolver;
-use crate::clever_error::CleverErrorResolver;
+use crate::clever_error::{CleverErrorResolver, ExecutedAt};
 use crate::object_cache::ObjectMap;
 use crate::resolve::compute_object_keys;
 
@@ -147,6 +148,10 @@ pub(crate) async fn render_full_checkpoint(
     let summary = checkpoint
         .summary
         .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))?;
+    let executed_at = ExecutedAt {
+        checkpoint: summary.sequence_number,
+        epoch: summary.epoch,
+    };
     let cp_seq = summary.sequence_number;
     let signatures = checkpoint.signatures.ok_or_else(|| {
         RpcError::new(
@@ -222,7 +227,7 @@ pub(crate) async fn render_full_checkpoint(
         }
     }
     clever_errors
-        .render_checkpoint(&mut message, read_mask, cp_seq)
+        .render_checkpoint(&mut message, read_mask, executed_at)
         .await;
     Ok(message)
 }
@@ -283,6 +288,10 @@ pub(crate) async fn transaction_to_response(
     if let Some(submask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD.name)
         && let Some(effects) = source.effects
     {
+        let executed_at = ExecutedAt {
+            checkpoint: source.checkpoint_number,
+            epoch: effects.executed_epoch(),
+        };
         let mut effects = TransactionEffects::merge_from(&effects, &submask);
         if submask.contains(TransactionEffects::UNCHANGED_LOADED_RUNTIME_OBJECTS_FIELD.name) {
             effects.unchanged_loaded_runtime_objects = source
@@ -321,7 +330,7 @@ pub(crate) async fn transaction_to_response(
         }
 
         clever_errors
-            .render(&mut effects, &submask, source.checkpoint_number)
+            .render(&mut effects, &submask, executed_at)
             .await;
         message.effects = Some(effects);
     }
