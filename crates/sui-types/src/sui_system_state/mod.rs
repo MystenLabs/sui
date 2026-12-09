@@ -3,7 +3,7 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use crate::base_types::ObjectID;
+use crate::base_types::{ObjectID, SuiAddress};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
 use crate::dynamic_field::{
@@ -13,8 +13,13 @@ use crate::error::{SuiError, SuiErrorKind};
 use crate::gas::GasCostSummary;
 use crate::object::{MoveObject, Object};
 use crate::storage::ObjectStore;
-use crate::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
+use crate::sui_system_state::epoch_start_sui_system_state::{
+    EpochStartSystemState, EpochStartValidatorPqPubkeysV1,
+};
 use crate::sui_system_state::sui_system_state_inner_v2::SuiSystemStateInnerV2;
+use crate::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, get_latest_validator_pq_public_key_bytes,
+};
 use crate::versioned::Versioned;
 use crate::{MoveTypeTagTrait, SUI_SYSTEM_ADDRESS, SUI_SYSTEM_STATE_OBJECT_ID, id::UID};
 use anyhow::Result;
@@ -22,6 +27,7 @@ use enum_dispatch::enum_dispatch;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::StructTag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 
@@ -228,6 +234,47 @@ impl SuiSystemState {
 
     pub fn version(&self) -> u64 {
         self.system_state_version()
+    }
+
+    /// Builds the epoch start state with the current post-quantum public keys of the active
+    /// validators. `object_store` must hold this system state as its latest system state, with no
+    /// later transaction executed. A key that cannot be read is left out with a warning, so that
+    /// the epoch change does not depend on it.
+    pub fn into_epoch_start_state_with_pq_pubkeys(
+        self,
+        object_store: &dyn ObjectStore,
+    ) -> EpochStartSystemState {
+        let active_validators = match &self {
+            SuiSystemState::V1(inner) => &inner.validators.active_validators,
+            SuiSystemState::V2(inner) => &inner.validators.active_validators,
+            #[cfg(msim)]
+            _ => return self.into_epoch_start_state(),
+        };
+        let mut pq_pubkeys: HashMap<SuiAddress, EpochStartValidatorPqPubkeysV1> = HashMap::new();
+        // A validator stores its post-quantum keys in `extra_fields`, so an empty bag has none.
+        for validator in active_validators
+            .iter()
+            .filter(|validator| validator.metadata.extra_fields.size > 0)
+        {
+            let mut pubkeys = EpochStartValidatorPqPubkeysV1::default();
+            for role in ValidatorPqPubkeyRole::ALL {
+                match get_latest_validator_pq_public_key_bytes(
+                    object_store,
+                    &validator.metadata,
+                    role,
+                ) {
+                    Ok(pubkey) => pubkeys.set(role, pubkey),
+                    Err(err) => tracing::warn!(
+                        validator = ?validator.metadata.sui_address,
+                        ?role,
+                        "Failed to read post-quantum public key: {err}",
+                    ),
+                }
+            }
+            pq_pubkeys.insert(validator.metadata.sui_address, pubkeys);
+        }
+        self.into_epoch_start_state()
+            .with_pq_pubkeys(|address| pq_pubkeys.remove(&address).unwrap_or_default())
     }
 }
 

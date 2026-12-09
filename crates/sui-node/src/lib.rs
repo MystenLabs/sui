@@ -2168,7 +2168,8 @@ impl SuiNode {
             }
 
             cur_epoch_store.record_is_safe_mode_metric(latest_system_state.safe_mode());
-            let new_epoch_start_state = latest_system_state.into_epoch_start_state();
+            let new_epoch_start_state = latest_system_state
+                .into_epoch_start_state_with_pq_pubkeys(self.state.get_object_store().as_ref());
 
             self.auth_agg.store(Arc::new(
                 self.auth_agg

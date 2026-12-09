@@ -36,7 +36,6 @@ use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
 use sui_types::base_types::ObjectID;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
-use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::sui_system_state::get_sui_system_state;
 use tokio::time::Instant;
@@ -239,7 +238,8 @@ pub async fn setup_db_state(
     // This function should be called once state accumulator based hash verification
     // is complete and live object set state is downloaded to local store
     let system_state_object = get_sui_system_state(&perpetual_db)?;
-    let new_epoch_start_state = system_state_object.into_epoch_start_state();
+    let new_epoch_start_state =
+        system_state_object.into_epoch_start_state_with_pq_pubkeys(perpetual_db.as_ref());
     let next_epoch_committee = new_epoch_start_state.get_sui_committee();
     let root_digest: ECMHLiveObjectSetDigest = accumulator.digest().into();
     let last_checkpoint = checkpoint_store

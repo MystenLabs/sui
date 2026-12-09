@@ -4,6 +4,7 @@
 use fastcrypto::traits::KeyPair as _;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use rand::rngs::OsRng;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sui_macros::sim_test;
@@ -15,7 +16,7 @@ use sui_swarm_config::genesis_config::{
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
-use sui_types::base_types::{SequenceNumber, SuiAddress};
+use sui_types::base_types::{AuthorityName, SequenceNumber, SuiAddress};
 use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
@@ -24,6 +25,9 @@ use sui_types::error::SuiErrorKind;
 use sui_types::execution_status::{ExecutionFailureStatus, ExecutionStatus};
 use sui_types::governance::{
     VALIDATOR_LOW_POWER_PHASE_1, VALIDATOR_MIN_POWER_PHASE_1, VALIDATOR_VERY_LOW_POWER_PHASE_1,
+};
+use sui_types::sui_system_state::epoch_start_sui_system_state::{
+    EpochStartSystemState, EpochStartSystemStateTrait,
 };
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
@@ -1756,6 +1760,115 @@ async fn test_validator_pq_pubkey_feature_deny() {
     )
     .await;
     assert_abort(&effects, "validator", E_PQ_PUBKEY_NOT_SUPPORTED);
+
+    test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_pq_pubkeys(&test_cluster, network, &HashMap::new());
+}
+
+/// Checks that every running node has the post-quantum keys `expected` for `role` in its epoch
+/// start state, and that the state is V1 exactly when no validator has a key in any role.
+fn assert_epoch_start_pq_pubkeys(
+    test_cluster: &TestCluster,
+    role: ValidatorPqPubkeyRole,
+    expected: &HashMap<AuthorityName, Vec<u8>>,
+) {
+    for handle in test_cluster.all_node_handles() {
+        handle.with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            let state = epoch_store.epoch_start_state();
+            let pubkeys: HashMap<AuthorityName, Vec<u8>> = state
+                .get_authority_names_to_pq_public_keys(role)
+                .into_iter()
+                .map(|(name, pubkey)| (name, pubkey.to_bytes()))
+                .collect();
+            assert_eq!(&pubkeys, expected, "role {role:?}");
+            let has_any_key = ValidatorPqPubkeyRole::ALL
+                .into_iter()
+                .any(|role| !state.get_authority_names_to_pq_public_keys(role).is_empty());
+            assert_eq!(matches!(state, EpochStartSystemState::V2(_)), has_any_key);
+            if role == ValidatorPqPubkeyRole::Network {
+                let peer_ids = state.get_authority_names_to_peer_ids();
+                let by_peer_id: HashMap<_, Vec<u8>> = expected
+                    .iter()
+                    .map(|(name, pubkey)| (peer_ids[name], pubkey.clone()))
+                    .collect();
+                let actual: HashMap<_, Vec<u8>> = state
+                    .get_peer_ids_to_pq_network_public_keys()
+                    .into_iter()
+                    .map(|(peer_id, pubkey)| (peer_id, pubkey.to_bytes()))
+                    .collect();
+                assert_eq!(actual, by_peer_id);
+            }
+        });
+    }
+}
+
+// The epoch change puts the current post-quantum keys of the committee into the epoch start
+// state of every node, and a restarted node loads them from its database.
+#[sim_test]
+async fn test_epoch_start_state_pq_pubkeys() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let account_key_pairs = validator_account_key_pairs(&test_cluster);
+    let names = test_cluster.get_validator_pubkeys();
+    let network = ValidatorPqPubkeyRole::Network;
+    let worker = ValidatorPqPubkeyRole::Worker;
+
+    let stage_key = |validator: usize, role: ValidatorPqPubkeyRole| {
+        let account_key_pair = &account_key_pairs[validator];
+        let test_cluster = &test_cluster;
+        async move {
+            let address = SuiAddress::from(&account_key_pair.public());
+            let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+            let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, role, address);
+            let effects = execute_update_pq_pubkey(
+                test_cluster,
+                account_key_pair,
+                NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+                role as u8,
+                &pubkey,
+                &pop,
+            )
+            .await;
+            assert!(effects.status().is_ok(), "{:?}", effects.status());
+            pubkey
+        }
+    };
+
+    assert_epoch_start_pq_pubkeys(&test_cluster, network, &HashMap::new());
+
+    let first_network_key = stage_key(0, network).await;
+    let worker_key = stage_key(1, worker).await;
+    assert_epoch_start_pq_pubkeys(&test_cluster, network, &HashMap::new());
+
+    test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_pq_pubkeys(
+        &test_cluster,
+        network,
+        &HashMap::from([(names[0], first_network_key)]),
+    );
+    let expected_worker_keys = HashMap::from([(names[1], worker_key)]);
+    assert_epoch_start_pq_pubkeys(&test_cluster, worker, &expected_worker_keys);
+    assert_epoch_start_pq_pubkeys(
+        &test_cluster,
+        ValidatorPqPubkeyRole::Protocol,
+        &HashMap::new(),
+    );
+
+    let second_network_key = stage_key(0, network).await;
+    test_cluster.trigger_reconfiguration().await;
+    let expected_network_keys = HashMap::from([(names[0], second_network_key)]);
+    assert_epoch_start_pq_pubkeys(&test_cluster, network, &expected_network_keys);
+    assert_epoch_start_pq_pubkeys(&test_cluster, worker, &expected_worker_keys);
+
+    test_cluster.stop_node(&names[2]);
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.start_node(&names[2]).await;
+    assert_epoch_start_pq_pubkeys(&test_cluster, network, &expected_network_keys);
+    assert_epoch_start_pq_pubkeys(&test_cluster, worker, &expected_worker_keys);
 }
 
 // A candidate registers a key that is current at once, and keeps it when it joins the committee.

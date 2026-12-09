@@ -13,7 +13,7 @@ use crate::base_types::{SequenceNumber, SuiAddress};
 use crate::crypto::{DefaultHash, SignatureScheme};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::{SuiErrorKind, SuiResult};
-use crate::storage::RuntimeObjectResolver;
+use crate::storage::{ObjectStore, RuntimeObjectResolver};
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
@@ -39,6 +39,10 @@ pub enum ValidatorPqPubkeyRole {
     Network = 1,
     /// Signs the consensus blocks of the validator.
     Worker = 2,
+}
+
+impl ValidatorPqPubkeyRole {
+    pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
 }
 
 /// A post-quantum public key of a validator. Its byte encoding is
@@ -172,8 +176,6 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// key, so the latest key can belong to a later epoch than the system state that the caller
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
-// TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
-// once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -205,6 +207,33 @@ pub fn get_validator_next_epoch_pq_public_key(
         role,
         true,
     )
+}
+
+/// Reads the bytes of the post-quantum public key that the validator with `metadata` uses for
+/// `role`, as the validator registered them. The bytes are not decoded, so the result does not
+/// depend on the schemes that this binary supports.
+///
+/// The key is read from the latest objects of `object_store`. The caller must hold `metadata`
+/// from the latest system state of `object_store`, so that the key belongs to the same epoch.
+pub fn get_latest_validator_pq_public_key_bytes(
+    object_store: &dyn ObjectStore,
+    metadata: &ValidatorMetadataV1,
+    role: ValidatorPqPubkeyRole,
+) -> SuiResult<Option<Vec<u8>>> {
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch: false,
+    };
+    let Some(field) = DynamicFieldKey(
+        metadata.extra_fields.id.id.bytes,
+        key,
+        PqPubkeyKey::get_type_tag(),
+    )
+    .into_unbounded_id()?
+    .load_object(object_store) else {
+        return Ok(None);
+    };
+    field.load_value::<Vec<u8>>().map(Some)
 }
 
 fn read_pq_public_key(
