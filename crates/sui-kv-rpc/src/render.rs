@@ -35,6 +35,7 @@ use sui_types::storage::ObjectKey;
 use tracing::warn;
 
 use crate::PackageResolver;
+use crate::clever_error::CleverErrorResolver;
 use crate::object_cache::ObjectMap;
 use crate::resolve::compute_object_keys;
 
@@ -136,11 +137,12 @@ pub(crate) fn checkpoint_to_response(
 /// map is folded into the rendered `ObjectSet`. Takes the `ObjectMap` by value
 /// so objects can be moved into the `ObjectSet` when the map is uniquely owned
 /// (the common case: one map per checkpoint); a shared map falls back to a clone.
-pub(crate) fn render_full_checkpoint(
+pub(crate) async fn render_full_checkpoint(
     checkpoint: CheckpointData,
     txs: Vec<TransactionData>,
     objects: ObjectMap,
     read_mask: &FieldMaskTree,
+    clever_errors: &CleverErrorResolver,
 ) -> Result<Checkpoint, RpcError> {
     let summary = checkpoint
         .summary
@@ -219,6 +221,9 @@ pub(crate) fn render_full_checkpoint(
             transaction.balance_changes = balance_changes.into_iter().map(Into::into).collect();
         }
     }
+    clever_errors
+        .render_checkpoint(&mut message, read_mask, cp_seq)
+        .await;
     Ok(message)
 }
 
@@ -231,6 +236,7 @@ pub(crate) async fn transaction_to_response(
     mask: &FieldMaskTree,
     objects: &HashMap<ObjectKey, Object>,
     resolver: &PackageResolver,
+    clever_errors: &CleverErrorResolver,
 ) -> Result<ExecutedTransaction, RpcError> {
     let digest = source.digest;
     let object_mask = mask
@@ -314,6 +320,9 @@ pub(crate) async fn transaction_to_response(
             }
         }
 
+        clever_errors
+            .render(&mut effects, &submask, source.checkpoint_number)
+            .await;
         message.effects = Some(effects);
     }
 
@@ -377,9 +386,7 @@ fn object_type_to_string(object_type: sui_types::base_types::ObjectType) -> Stri
 mod tests {
     use super::*;
     use move_core_types::account_address::AccountAddress;
-    use std::sync::Arc;
     use sui_kvstore::TransactionData as KvTransactionData;
-    use sui_package_resolver::{Package, PackageStore, Resolver};
     use sui_rpc::field::{FieldMask, FieldMaskUtil};
     use sui_rpc::proto::sui::rpc::v2::BalanceChange as ProtoBalanceChange;
     use sui_rpc::proto::sui::rpc::v2::ObjectReference;
@@ -397,7 +404,8 @@ mod tests {
     use sui_types::type_input::{StructInput, TypeInput};
 
     use crate::v2::test_utils::{
-        assert_identity_only_object_mask, canonical_transaction_object_keys, kv_transaction_data,
+        assert_identity_only_object_mask, canonical_transaction_object_keys,
+        empty_package_resolver, kv_transaction_data, query_context_with_mock_and_registry,
         response_object_keys, two_transaction_object_checkpoint,
     };
     use sui_types::digests::TransactionDigest;
@@ -421,19 +429,14 @@ mod tests {
         (*tx.digest(), data)
     }
 
-    /// Empty package store for tests that don't exercise JSON rendering.
-    struct EmptyPackageStore;
-
-    #[async_trait::async_trait]
-    impl PackageStore for EmptyPackageStore {
-        async fn fetch(&self, id: AccountAddress) -> sui_package_resolver::Result<Arc<Package>> {
-            Err(sui_package_resolver::error::Error::PackageNotFound(id))
-        }
-    }
-
-    fn test_resolver() -> PackageResolver {
-        let store: Arc<dyn PackageStore> = Arc::new(EmptyPackageStore);
-        Arc::new(Resolver::new(store))
+    /// A clever error resolver for tests that render no Move aborts, and the task of the mock
+    /// BigTable it would read from.
+    async fn test_clever_errors() -> (CleverErrorResolver, tokio::task::JoinHandle<()>) {
+        let (ctx, _registry, _mock, server) =
+            query_context_with_mock_and_registry("render", 0).await;
+        let clever_errors =
+            CleverErrorResolver::new(ctx.client().clone(), empty_package_resolver());
+        (clever_errors, server)
     }
 
     #[tokio::test]
@@ -458,11 +461,13 @@ mod tests {
             unchanged_loaded_runtime_objects: vec![],
         };
         let mask = FieldMaskTree::from(FieldMask::from_str("balance_changes"));
-        let resolver = test_resolver();
+        let resolver = empty_package_resolver();
+        let (clever_errors, _server) = test_clever_errors().await;
 
-        let response = transaction_to_response(source, &mask, &HashMap::new(), &resolver)
-            .await
-            .expect("render should succeed");
+        let response =
+            transaction_to_response(source, &mask, &HashMap::new(), &resolver, &clever_errors)
+                .await
+                .expect("render should succeed");
 
         assert_eq!(
             response.balance_changes,
@@ -505,9 +510,16 @@ mod tests {
         };
         let mask = FieldMaskTree::from(FieldMask::from_paths(["transaction.bcs"]));
 
-        let response = transaction_to_response(source, &mask, &HashMap::new(), &test_resolver())
-            .await
-            .expect("historical malformed type input should render");
+        let (clever_errors, _server) = test_clever_errors().await;
+        let response = transaction_to_response(
+            source,
+            &mask,
+            &HashMap::new(),
+            &empty_package_resolver(),
+            &clever_errors,
+        )
+        .await
+        .expect("historical malformed type input should render");
 
         assert_eq!(
             response
@@ -541,11 +553,13 @@ mod tests {
         let mask = FieldMaskTree::from(FieldMask::from_str(
             "effects.unchanged_loaded_runtime_objects",
         ));
-        let resolver = test_resolver();
+        let resolver = empty_package_resolver();
+        let (clever_errors, _server) = test_clever_errors().await;
 
-        let response = transaction_to_response(source, &mask, &HashMap::new(), &resolver)
-            .await
-            .expect("render should succeed");
+        let response =
+            transaction_to_response(source, &mask, &HashMap::new(), &resolver, &clever_errors)
+                .await
+                .expect("render should succeed");
 
         let effects = response.effects.expect("effects should be present");
         assert_eq!(
@@ -566,7 +580,8 @@ mod tests {
         let expected_keys = canonical_transaction_object_keys(&checkpoint, 0);
         let sibling_created_id =
             sui_types::test_checkpoint_data_builder::TestCheckpointBuilder::derive_object_id(11);
-        let resolver = test_resolver();
+        let resolver = empty_package_resolver();
+        let (clever_errors, _server) = test_clever_errors().await;
 
         for (mask, identity_only) in [
             (FieldMask::from_paths(["objects"]), false),
@@ -580,6 +595,7 @@ mod tests {
                 &FieldMaskTree::from(mask),
                 &objects,
                 &resolver,
+                &clever_errors,
             )
             .await
             .expect("render should succeed");
@@ -609,12 +625,13 @@ mod tests {
             .map(|object| (ObjectKey(object.id(), object.version()), object))
             .collect::<HashMap<_, _>>();
         let mask = FieldMaskTree::from(FieldMask::from_paths(["objects"]));
-        let resolver = test_resolver();
+        let resolver = empty_package_resolver();
+        let (clever_errors, _server) = test_clever_errors().await;
 
         let mut missing_data = source.clone();
         missing_data.transaction_data = None;
         let status = tonic::Status::from(
-            transaction_to_response(missing_data, &mask, &objects, &resolver)
+            transaction_to_response(missing_data, &mask, &objects, &resolver, &clever_errors)
                 .await
                 .expect_err("missing transaction data should fail"),
         );
@@ -627,7 +644,7 @@ mod tests {
         let mut missing_effects = source.clone();
         missing_effects.effects = None;
         let status = tonic::Status::from(
-            transaction_to_response(missing_effects, &mask, &objects, &resolver)
+            transaction_to_response(missing_effects, &mask, &objects, &resolver, &clever_errors)
                 .await
                 .expect_err("missing effects should fail"),
         );
@@ -641,9 +658,15 @@ mod tests {
         let missing_key = canonical_transaction_object_keys(&checkpoint, 0)[0];
         missing_object_map.remove(&missing_key);
         let status = tonic::Status::from(
-            transaction_to_response(source, &mask, &missing_object_map, &resolver)
-                .await
-                .expect_err("missing canonical object should fail"),
+            transaction_to_response(
+                source,
+                &mask,
+                &missing_object_map,
+                &resolver,
+                &clever_errors,
+            )
+            .await
+            .expect_err("missing canonical object should fail"),
         );
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(

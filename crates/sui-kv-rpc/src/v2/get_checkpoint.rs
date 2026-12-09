@@ -10,7 +10,9 @@ use sui_rpc_api::{
 };
 use sui_types::digests::CheckpointDigest;
 
+use crate::PackageResolver;
 use crate::bigtable_client::BigTableClient;
+use crate::clever_error::CleverErrorResolver;
 use crate::config::{PipelineStage, ResolvedStageConfig, StagesConfig};
 use crate::render;
 use crate::resolve;
@@ -26,6 +28,7 @@ pub async fn get_checkpoint(
     stages: &StagesConfig,
     served_height: ServedHeight,
     request: GetCheckpointRequest,
+    resolver: &PackageResolver,
 ) -> Result<GetCheckpointResponse, RpcError> {
     let read_mask = {
         let read_mask = request
@@ -85,6 +88,7 @@ pub async fn get_checkpoint(
             &read_mask,
             transactions_stage,
             objects_stage,
+            resolver,
         )
         .await?
     } else if read_mask.contains(Checkpoint::CONTENTS_FIELD) {
@@ -110,8 +114,10 @@ async fn resolve_full_checkpoint(
     read_mask: &FieldMaskTree,
     transactions_stage: ResolvedStageConfig,
     objects_stage: ResolvedStageConfig,
+    resolver: &PackageResolver,
 ) -> Result<Checkpoint, RpcError> {
     let cp_seq = checkpoint_sequence_number(&checkpoint)?;
+    let clever_errors = CleverErrorResolver::new(client.clone(), resolver.clone());
 
     let (_, cp_data, txs, objects) = resolve::resolve_checkpoint(
         client,
@@ -123,7 +129,7 @@ async fn resolve_full_checkpoint(
     )
     .await?;
 
-    render::render_full_checkpoint(cp_data, txs, objects, read_mask)
+    render::render_full_checkpoint(cp_data, txs, objects, read_mask, &clever_errors).await
 }
 
 fn checkpoint_sequence_number(checkpoint: &CheckpointData) -> Result<u64, RpcError> {
@@ -152,6 +158,7 @@ mod tests {
 
     use super::*;
     use crate::bigtable_client::{Metrics, stage};
+    use crate::v2::test_utils::empty_package_resolver;
 
     /// A mock BigTable holding checkpoints 0 and 1, one transaction each, both findable by
     /// digest. Returns the mock, its server task, a client connected to it, and checkpoint 1's
@@ -196,6 +203,7 @@ mod tests {
         let digest_1 = digest_1.to_string();
 
         let stages = StagesConfig::default();
+        let resolver = empty_package_resolver();
         let get = |served_checkpoint: u64, checkpoint_id: Option<CheckpointId>| {
             let mut request = GetCheckpointRequest::default();
             request.checkpoint_id = checkpoint_id;
@@ -211,6 +219,7 @@ mod tests {
                     epoch: 0,
                 },
                 request,
+                &resolver,
             )
         };
         let sequence_number = |response: Result<GetCheckpointResponse, RpcError>| {
@@ -299,6 +308,7 @@ mod tests {
                         epoch: 0,
                     },
                     request,
+                    &empty_package_resolver(),
                 ),
             )
             .await
@@ -397,6 +407,7 @@ mod tests {
                         epoch: 0,
                     },
                     request,
+                    &empty_package_resolver(),
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{row:?}, {paths:?}: {error:?}"));
@@ -442,6 +453,7 @@ mod tests {
                 epoch: 0,
             },
             request,
+            &empty_package_resolver(),
         )
         .await;
         let status = tonic::Status::from(response.expect_err("contents do not rebuild"));
