@@ -1,15 +1,16 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sets the checkpoint a replica serves from the `WatermarkService` streams of kvstore indexers,
+//! Sets the watermarks a replica serves from the `WatermarkService` streams of kvstore indexers,
 //! without reading Bigtable's watermark rows.
 //!
 //! Every kvstore indexer writes the same Bigtable instance, and a durable watermark that any of
 //! them reports for a pipeline means that pipeline's rows up to it are in the cluster that indexer
 //! writes to. So each pipeline counts with the highest watermark any indexer has reported
-//! ([`sui_kvstore::streamed_watermarks`] merges them), and the replica serves up to the lowest of
-//! those across the pipelines it serves, the same bound it takes over Bigtable's watermark rows.
-//! Merged watermarks only move forward, so neither does the served checkpoint.
+//! ([`sui_kvstore::streamed_watermarks`] merges them), the same watermark the replica would read
+//! from Bigtable's watermark rows, and each request is served up to the lowest of those across the
+//! pipelines its method reads (see [`crate::served_watermarks`]). Merged watermarks only move
+//! forward, so neither does any served height.
 //!
 //! Bigtable replicates rows between clusters only later, so this bound holds only if the replica
 //! reads from the cluster the indexers write to. Polling Bigtable's watermark rows needs no such
@@ -26,13 +27,10 @@
 //! every served pipeline has a watermark, requests that depend on the served checkpoint are
 //! answered `Unavailable`, and [`crate::Health`] reports the replica not ready.
 
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use sui_futures::service::Service;
-use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_kvstore::streamed_watermarks;
 use sui_kvstore::streamed_watermarks::StreamedWatermarks;
 use tokio::sync::watch;
@@ -41,7 +39,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::KvRpcServer;
-use crate::v2;
+use crate::served_watermarks::Watermark;
 
 /// Minimum time between log lines naming the served pipelines that no indexer has streamed a
 /// watermark for.
@@ -60,7 +58,7 @@ pub enum WatermarkSource {
     IndexerStreams(Vec<String>),
 }
 
-/// Follow the indexers at `indexer_urls` and publish the service info their streams support to
+/// Follow the indexers at `indexer_urls` and publish the watermarks their streams support to
 /// `server`'s cache. Following stops when the returned service shuts down.
 pub(crate) fn follow(server: &KvRpcServer, indexer_urls: &[String]) -> anyhow::Result<Service> {
     anyhow::ensure!(
@@ -74,67 +72,51 @@ pub(crate) fn follow(server: &KvRpcServer, indexer_urls: &[String]) -> anyhow::R
         "Following kvstore indexer watermark streams; Bigtable watermark rows are not read"
     );
 
-    let publisher = Service::new().spawn_aborting(publish_service_info(server.clone(), streamed));
+    let publisher =
+        Service::new().spawn_aborting(publish_streamed_watermarks(server.clone(), streamed));
     Ok(follower.merge(publisher))
 }
 
-/// Publish the service info that `streamed` supports to `server`'s cache whenever the served
-/// checkpoint changes, until the sender behind `streamed` is dropped. The cache is never cleared,
-/// so while every stream is down the replica keeps serving the last checkpoint they supported.
-async fn publish_service_info(
+/// Publish the watermarks that `streamed` holds for the pipelines `server` serves to `server`'s
+/// cache whenever one of them changes, until the sender behind `streamed` is dropped. The cache is
+/// never cleared, so while every stream is down the replica keeps serving the last watermarks they
+/// supported.
+async fn publish_streamed_watermarks(
     server: KvRpcServer,
     mut streamed: watch::Receiver<StreamedWatermarks>,
 ) -> anyhow::Result<()> {
-    let pipelines = &server.service_info_watermark_pipelines;
-    let mut served_checkpoint: Option<u64> = None;
+    let served = &server.served_pipelines;
+    let mut published = false;
     let mut missing_logged_at: Option<Instant> = None;
 
     loop {
-        let (lowest, missing) = {
+        let (watermarks, settled) = {
             let state = streamed.borrow_and_update();
-            let lowest = lowest_watermark(&state.watermarks, pipelines).copied();
-            // Until every indexer has answered or failed once, a missing pipeline can still arrive
-            // in an indexer's first response.
-            let missing: Vec<&str> = if lowest.is_none() && state.unsettled_instances == 0 {
-                pipelines
-                    .iter()
-                    .copied()
-                    .filter(|pipeline| !state.watermarks.contains_key(*pipeline))
-                    .collect()
-            } else {
-                vec![]
-            };
-            (lowest, missing)
+            let watermarks =
+                served.watermarks(|name| state.watermarks.get(name).map(Watermark::from));
+            (watermarks, state.unsettled_instances == 0)
         };
 
-        match lowest {
-            // Most updates advance a pipeline that does not bound the served checkpoint. Publishing
-            // them would wake every monotonic read waiting on the cache without changing its
-            // answer. A checkpoint's epoch and timestamp are fixed, so the checkpoint alone tells
-            // whether the answer changed.
-            Some(watermark) if served_checkpoint != Some(watermark.checkpoint_hi_inclusive) => {
-                if served_checkpoint.is_none() {
+        match watermarks {
+            // `publish_watermarks` skips updates that move no served pipeline, so they do not wake
+            // the monotonic reads waiting on the cache.
+            Ok(watermarks) => {
+                if !published {
                     info!(
-                        checkpoint = watermark.checkpoint_hi_inclusive,
                         "Every served pipeline has a streamed watermark; the served checkpoint is \
                          available",
                     );
+                    published = true;
                 }
-                served_checkpoint = Some(watermark.checkpoint_hi_inclusive);
-                let info = v2::service_info(
-                    server.chain_id,
-                    server.server_version.as_ref(),
-                    watermark.epoch_hi_inclusive,
-                    watermark.checkpoint_hi_inclusive,
-                    watermark.timestamp_ms_hi_inclusive,
-                );
-                server.metrics.observe_served_service_info(&info);
-                server.cache.send_replace(Some(Arc::new(info)));
+                server.publish_watermarks(watermarks);
             }
-            Some(_) => {}
-            None if !missing.is_empty()
-                && missing_logged_at
-                    .is_none_or(|logged| logged.elapsed() >= MISSING_PIPELINES_LOG_INTERVAL) =>
+            // Until every indexer has answered or failed once, a missing pipeline can still arrive
+            // in an indexer's first response.
+            Err(missing)
+                if settled
+                    && missing_logged_at.is_none_or(|logged| {
+                        logged.elapsed() >= MISSING_PIPELINES_LOG_INTERVAL
+                    }) =>
             {
                 warn!(
                     ?missing,
@@ -143,7 +125,7 @@ async fn publish_service_info(
                 );
                 missing_logged_at = Some(Instant::now());
             }
-            None => {}
+            Err(_) => {}
         }
 
         if streamed.changed().await.is_err() {
@@ -152,32 +134,17 @@ async fn publish_service_info(
     }
 }
 
-/// The watermark with the lowest checkpoint among those of `pipelines`, or `None` while any of
-/// `pipelines` has no watermark in `watermarks`.
-fn lowest_watermark<'w>(
-    watermarks: &'w HashMap<String, CommitterWatermark>,
-    pipelines: &[&str],
-) -> Option<&'w CommitterWatermark> {
-    let mut lowest: Option<&CommitterWatermark> = None;
-    for &pipeline in pipelines {
-        let watermark = watermarks.get(pipeline)?;
-        if lowest
-            .is_none_or(|lowest| watermark.checkpoint_hi_inclusive < lowest.checkpoint_hi_inclusive)
-        {
-            lowest = Some(watermark);
-        }
-    }
-    lowest
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use sui_indexer_alt_framework_store_traits::CommitterWatermark;
     use sui_kvstore::BigTableClient;
     use sui_kvstore::BitmapSchema;
     use sui_kvstore::EPOCH_END_PIPELINE;
+    use sui_kvstore::EVENT_BITMAP_INDEX_V2_PIPELINE;
     use sui_kvstore::OBJECTS_PIPELINE;
     use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
     use sui_kvstore::rpc::RpcService;
@@ -195,7 +162,9 @@ mod tests {
     use crate::ServerConfig;
     use crate::StagesConfig;
     use crate::served_height::ServedHeight;
-    use crate::service_info_watermark_pipelines;
+    use crate::served_watermarks::Pipeline;
+    use crate::served_watermarks::ServedPipelines;
+    use crate::served_watermarks::ServedWatermarks;
     use crate::tests::get_service_info;
     use crate::tests::seed_watermarks;
     use crate::tests::v2_ledger_history;
@@ -221,9 +190,9 @@ mod tests {
     /// A watermark for every pipeline a replica serving every alpha feature reads, at the
     /// checkpoint `checkpoint` picks for it.
     fn served_watermarks(checkpoint: impl Fn(&str) -> u64) -> HashMap<String, CommitterWatermark> {
-        service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::all())
-            .iter()
-            .map(|&pipeline| (pipeline.to_string(), watermark(checkpoint(pipeline))))
+        ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::all())
+            .names()
+            .map(|pipeline| (pipeline.to_string(), watermark(checkpoint(pipeline))))
             .collect()
     }
 
@@ -295,21 +264,34 @@ mod tests {
         (server, service)
     }
 
+    /// The `GetServiceInfo` answer once the lowest served watermark is `checkpoint`.
     async fn wait_for_served_checkpoint(
         server: &KvRpcServer,
         checkpoint: u64,
     ) -> GetServiceInfoResponse {
+        wait_for_height(server, Pipeline::ALL, checkpoint).await;
+        get_service_info(server).await.expect("GetServiceInfo")
+    }
+
+    /// The served watermarks once the height of a method reading `pipelines` is `checkpoint`.
+    async fn wait_for_height(
+        server: &KvRpcServer,
+        pipelines: &[Pipeline],
+        checkpoint: u64,
+    ) -> ServedWatermarks {
         let mut cache = server.cache.subscribe();
-        let info = timeout(
+        let served = timeout(
             WAIT,
-            cache.wait_for(|info| {
-                info.as_ref().and_then(|info| info.checkpoint_height) == Some(checkpoint)
+            cache.wait_for(|served| {
+                served
+                    .as_ref()
+                    .is_some_and(|served| served.watermark(pipelines).checkpoint == checkpoint)
             }),
         )
         .await
-        .unwrap_or_else(|_| panic!("served checkpoint never reached {checkpoint}"))
+        .unwrap_or_else(|_| panic!("height of {pipelines:?} never reached {checkpoint}"))
         .expect("service info sender dropped");
-        GetServiceInfoResponse::clone(info.as_ref().unwrap())
+        served.clone().unwrap()
     }
 
     fn cached_checkpoint(server: &KvRpcServer) -> Option<u64> {
@@ -317,23 +299,7 @@ mod tests {
             .cache
             .borrow()
             .as_ref()
-            .and_then(|info| info.checkpoint_height)
-    }
-
-    #[test]
-    fn lowest_watermark_needs_every_pipeline_and_ignores_others() {
-        let mut watermarks = HashMap::from([
-            ("a".to_string(), watermark(10)),
-            ("b".to_string(), watermark(7)),
-            ("unserved".to_string(), watermark(3)),
-        ]);
-        assert_eq!(lowest_watermark(&watermarks, &["a", "b", "c"]), None);
-
-        watermarks.insert("c".to_string(), watermark(9));
-        assert_eq!(
-            lowest_watermark(&watermarks, &["a", "b", "c"]),
-            Some(&watermark(7))
-        );
+            .map(|served| served.lowest().checkpoint)
     }
 
     #[tokio::test]
@@ -367,6 +333,9 @@ mod tests {
         assert_eq!(info.lowest_available_checkpoint, Some(0));
         assert_eq!(server.metrics.served_checkpoint.get(), 28);
         assert_eq!(server.metrics.served_checkpoint_timestamp_ms.get(), 28_000);
+        // Each pipeline keeps its own merged watermark.
+        let served = wait_for_height(&server, &[Pipeline::Objects], 30).await;
+        assert_eq!(served.lowest().checkpoint, 28);
 
         // Indexer `a` passes `b` on every pipeline but objects, so objects bounds the served
         // checkpoint, at `a`'s 30 rather than `b`'s 12.
@@ -378,6 +347,15 @@ mod tests {
         assert_eq!(info.timestamp, Some(timestamp_ms_to_proto(30_000)));
         assert_eq!(server.metrics.served_checkpoint.get(), 30);
         assert_eq!(server.metrics.served_checkpoint_timestamp_ms.get(), 30_000);
+
+        // A pipeline above the lowest moving alone is published too, for the methods that read
+        // it, and leaves the lowest where it is.
+        a.record(HashMap::from([(
+            EVENT_BITMAP_INDEX_V2_PIPELINE.to_string(),
+            watermark(50),
+        )]));
+        let served = wait_for_height(&server, &[Pipeline::EventBitmap], 50).await;
+        assert_eq!(served.lowest().checkpoint, 30);
 
         assert_eq!(watermark_reads(&mock).await, 0);
     }
@@ -417,9 +395,8 @@ mod tests {
         let mut client = BigTableClient::new_local(bigtable.to_string(), "test".to_string())
             .await
             .expect("connect to mock Bigtable");
-        let pipelines =
-            service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::default());
-        seed_watermarks(&mut client, &pipelines, |_| 50).await;
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        seed_watermarks(&mut client, &served, |_| 50).await;
         mock.clear_read_rows_calls().await;
 
         // The only indexer has not advanced the epoch end pipeline since it started.

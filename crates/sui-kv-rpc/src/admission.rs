@@ -3,11 +3,12 @@
 
 //! Admission: the view of the ledger each request is served at.
 //!
-//! [`AdmissionLayer`] reads this replica's cached service info once per request, as it admits the
-//! request, and records it in the request's extensions as [`AdmittedServiceInfo`]. Every handler
-//! bounds its answer by that recorded view (see [`crate::served_height::ServedHeight::of`]) rather
-//! than by the live cache, so a refresh that lands while a request is in flight does not change
-//! what the request reads.
+//! [`AdmissionLayer`] reads this replica's served watermarks once per request, as it admits the
+//! request, and records in the request's extensions, as [`AdmittedView`], the watermark the
+//! request is served at: the lowest watermark of the pipelines its method reads (see
+//! [`crate::method_pipelines`]). Every handler bounds its answer by that recorded watermark (see
+//! [`crate::served_height::ServedHeight::of`]) rather than by the live watermarks, so a refresh
+//! that lands while a request is in flight does not change what the request reads.
 //!
 //! # Monotonic reads across load-balanced replicas
 //!
@@ -16,81 +17,89 @@
 //! view older than one it has already been shown, and sees time run backwards.
 //!
 //! A client avoids that by stamping the checkpoint it has already observed on each request.
-//! [`AdmissionLayer`] holds the request until this replica's view reaches that checkpoint, admits it
-//! at the view that reached it, and answers [`tonic::Code::Unavailable`] if none does within its
-//! timeout. The response to a request it held carries how long in [`MonotonicReadWait`], from which
-//! the RPC metrics split the wait out of the request's latency. Requests without the header are
-//! admitted at whatever view the replica holds, so clients that do not need monotonic reads are
-//! unaffected.
+//! [`AdmissionLayer`] holds the request until the height of its method on this replica reaches that
+//! checkpoint, admits it at the view that reached it, and answers [`tonic::Code::Unavailable`] if
+//! none does within its timeout. A lagging pipeline therefore holds back only the methods that read
+//! it. The response to a request it held carries how long in [`MonotonicReadWait`], from which the
+//! RPC metrics split the wait out of the request's latency. Requests without the header are
+//! admitted at whatever view the replica holds.
 //!
 //! The header is a floor on the view, not a request to read *as of* that checkpoint: an answer may
-//! be newer, never older. The layer applies it to every method rather than only those whose answer
-//! is bounded by the watermark, so the guarantee a caller gets does not depend on which method they
-//! called.
+//! be newer, never older. A path outside the method table waits for every served pipeline, so the
+//! guarantee a caller gets does not depend on which method they called.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 
 use http::HeaderMap;
-use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+use sui_rpc_api::NotReadyCause;
 use sui_rpc_api::RpcError;
 use sui_rpc_api::monotonic_read::MonotonicReadWait;
 use sui_rpc_api::monotonic_read::floor_not_reached;
 use sui_rpc_api::monotonic_read::min_checkpoint_from_headers;
+use sui_rpc_api::not_ready;
 use tokio::sync::watch;
 use tonic::Status;
 use tower::Layer;
 use tower::Service;
 
+use crate::method_pipelines::pipelines_read_by;
+use crate::served_watermarks::Pipeline;
+use crate::served_watermarks::ServedWatermarks;
+use crate::served_watermarks::Watermark;
+
 pub use sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
 
-/// The view of the ledger a request is served at: this replica's cached service info when
-/// [`AdmissionLayer`] admitted the request, `None` if the replica had none yet.
-#[derive(Clone, Debug)]
-pub(crate) struct AdmittedServiceInfo(Option<Arc<GetServiceInfoResponse>>);
+/// The watermark a request is served at: the lowest watermark of the pipelines its method reads,
+/// `None` if the replica had no served watermarks when [`AdmissionLayer`] admitted the request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdmittedView(Option<Watermark>);
 
-impl AdmittedServiceInfo {
-    /// The service info `request` is served at, `None` if the replica had none when it admitted
-    /// the request. `Internal` for a request that did not pass through [`AdmissionLayer`].
-    pub(crate) fn of<T>(
-        request: &tonic::Request<T>,
-    ) -> Result<Option<&GetServiceInfoResponse>, RpcError> {
-        request
-            .extensions()
-            .get::<Self>()
-            .map(|admitted| admitted.0.as_deref())
-            .ok_or_else(|| {
-                RpcError::new(
-                    tonic::Code::Internal,
-                    "request reached its handler without being admitted",
-                )
-            })
+impl AdmittedView {
+    /// The watermark `request` is served at. `Unavailable` / `NOT_READY` (`starting`) if the
+    /// replica had none when it admitted the request, and `Internal` for a request that did not
+    /// pass through [`AdmissionLayer`].
+    pub(crate) fn of<T>(request: &tonic::Request<T>) -> Result<Watermark, RpcError> {
+        let admitted = request.extensions().get::<Self>().ok_or_else(|| {
+            RpcError::new(
+                tonic::Code::Internal,
+                "request reached its handler without being admitted",
+            )
+        })?;
+        admitted.0.ok_or_else(no_served_height_yet)
     }
+}
+
+/// The refusal before this replica's first served watermarks: `Unavailable` / `NOT_READY`
+/// (`starting`), retried on another replica.
+fn no_served_height_yet() -> RpcError {
+    not_ready(
+        NotReadyCause::Starting,
+        "this replica has no served height yet; retry, preferably on another replica",
+    )
 }
 
 /// Admits every request reaching the services below it: holds a request that asks for a monotonic
 /// read until this replica can serve it, and records the view each request is served at.
 ///
-/// `service_info` carries this replica's view of the ledger, `None` before it has one, and its
-/// `checkpoint_height` is the highest checkpoint the replica can serve. Its owner must publish
-/// every change to that view; a waiter re-evaluates on each publish.
+/// `watermarks` carries this replica's served watermarks, `None` before it has them. Its owner
+/// must publish every change to them; a waiter re-evaluates on each publish.
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
-    service_info: watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
+    watermarks: watch::Receiver<Option<ServedWatermarks>>,
     timeout: Duration,
 }
 
 impl AdmissionLayer {
     pub(crate) fn new(
-        service_info: watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
+        watermarks: watch::Receiver<Option<ServedWatermarks>>,
         timeout: Duration,
     ) -> Self {
         Self {
-            service_info,
+            watermarks,
             timeout,
         }
     }
@@ -102,7 +111,7 @@ impl<S> Layer<S> for AdmissionLayer {
     fn layer(&self, inner: S) -> Self::Service {
         Admission {
             inner,
-            service_info: self.service_info.clone(),
+            watermarks: self.watermarks.clone(),
             timeout: self.timeout,
         }
     }
@@ -112,7 +121,7 @@ impl<S> Layer<S> for AdmissionLayer {
 #[derive(Clone)]
 pub(crate) struct Admission<S> {
     inner: S,
-    service_info: watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
+    watermarks: watch::Receiver<Option<ServedWatermarks>>,
     timeout: Duration,
 }
 
@@ -137,19 +146,27 @@ where
         // https://docs.rs/tower/latest/tower/trait.Service.html#be-careful-when-cloning-inner-services
         let not_ready_inner = self.inner.clone();
         let mut ready_inner = std::mem::replace(&mut self.inner, not_ready_inner);
-        let mut service_info = self.service_info.clone();
+        let mut watermarks = self.watermarks.clone();
         let timeout = self.timeout;
+        let pipelines = pipelines_read_by(request.uri().path());
 
         Box::pin(async move {
             let mut waited = None;
-            let mut response =
-                match admit(&mut service_info, timeout, request.headers(), &mut waited).await {
-                    Ok(admitted) => {
-                        request.extensions_mut().insert(admitted);
-                        ready_inner.call(request).await?
-                    }
-                    Err(status) => status.into_http(),
-                };
+            let admitted = admit(
+                &mut watermarks,
+                timeout,
+                pipelines,
+                request.headers(),
+                &mut waited,
+            )
+            .await;
+            let mut response = match admitted {
+                Ok(admitted) => {
+                    request.extensions_mut().insert(admitted);
+                    ready_inner.call(request).await?
+                }
+                Err(status) => status.into_http(),
+            };
             if let Some(waited) = waited {
                 response.extensions_mut().insert(MonotonicReadWait(waited));
             }
@@ -158,67 +175,69 @@ where
     }
 }
 
-/// The view a request with `headers` is served at. Without a checkpoint to wait for, that is the
-/// replica's current view. With one, it is the first view at or above that checkpoint, waiting up
-/// to `timeout` for the replica to reach it, and otherwise the floor refusal the fullnode also
-/// sends (`UNAVAILABLE` / `ABOVE_LATEST_AVAILABLE`, `bound` `min_checkpoint`). Before the replica
-/// has a served height, such a request is refused at once with `UNAVAILABLE` / `NOT_READY`
+/// The watermark a request with `headers`, whose method reads `pipelines`, is served at. Without
+/// a checkpoint to wait for, that is the replica's current watermark for `pipelines`. With one, it
+/// is the first published watermark for `pipelines` at or above that checkpoint, waiting up to
+/// `timeout` for the replica to reach it, and otherwise the floor refusal the fullnode also sends
+/// (`UNAVAILABLE` / `ABOVE_LATEST_AVAILABLE`, `bound` `min_checkpoint`). Before the replica has
+/// served watermarks, such a request is refused at once with `UNAVAILABLE` / `NOT_READY`
 /// (`starting`), as on the fullnode. Sets `waited` to how long it held the request, if it did.
 async fn admit(
-    service_info: &mut watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
+    watermarks: &mut watch::Receiver<Option<ServedWatermarks>>,
     timeout: Duration,
+    pipelines: &'static [Pipeline],
     headers: &HeaderMap,
     waited: &mut Option<Duration>,
-) -> Result<AdmittedServiceInfo, Status> {
-    let Some(checkpoint) = min_checkpoint_from_headers(headers)? else {
-        return Ok(AdmittedServiceInfo(service_info.borrow().clone()));
+) -> Result<AdmittedView, Status> {
+    let watermark_of = |served: &Option<ServedWatermarks>| {
+        served.as_ref().map(|served| served.watermark(pipelines))
+    };
+    let Some(floor) = min_checkpoint_from_headers(headers)? else {
+        return Ok(AdmittedView(watermark_of(&watermarks.borrow())));
     };
 
-    let current = service_info.borrow_and_update().clone();
-    let Some(height) = current.as_ref().and_then(|info| info.checkpoint_height) else {
-        return Err(crate::served_height::no_served_height_yet().into());
+    let Some(current) = watermark_of(&watermarks.borrow_and_update()) else {
+        return Err(no_served_height_yet().into());
     };
-    if height >= checkpoint {
-        return Ok(AdmittedServiceInfo(current));
+    if current.checkpoint >= floor {
+        return Ok(AdmittedView(Some(current)));
     }
 
     let catch_up = async {
-        service_info
-            .wait_for(|info| {
-                info.as_ref()
-                    .and_then(|info| info.checkpoint_height)
-                    .is_some_and(|height| height >= checkpoint)
+        watermarks
+            .wait_for(|served| {
+                watermark_of(served).is_some_and(|watermark| watermark.checkpoint >= floor)
             })
             .await
-            .map(|info| info.clone())
+            .map(|served| watermark_of(&served))
     };
 
     let start = tokio::time::Instant::now();
     let caught_up = tokio::time::timeout(timeout, catch_up).await;
     *waited = Some(start.elapsed());
-    match caught_up {
-        Ok(Ok(info)) => Ok(AdmittedServiceInfo(info)),
-        Ok(Err(_)) | Err(_) => {
-            let info = service_info.borrow().clone();
-            let height = info.as_ref().and_then(|info| info.checkpoint_height);
-            match height {
-                // Published between the timeout and this read.
-                Some(height) if height >= checkpoint => Ok(AdmittedServiceInfo(info)),
-                _ => Err(floor_not_reached(checkpoint, height).into()),
-            }
+    let reached = match caught_up {
+        Ok(Ok(watermark)) => watermark,
+        // A publish may land between the timeout and this read.
+        Ok(Err(_)) | Err(_) => watermark_of(&watermarks.borrow()),
+    };
+    match reached {
+        Some(watermark) if watermark.checkpoint >= floor => Ok(AdmittedView(Some(watermark))),
+        watermark => {
+            Err(floor_not_reached(floor, watermark.map(|watermark| watermark.checkpoint)).into())
         }
     }
 }
 
 #[cfg(test)]
 impl crate::KvRpcServer {
-    /// `message` as a request admitted at this replica's current view, as [`AdmissionLayer`]
-    /// admits a request without [`X_SUI_MIN_CHECKPOINT`].
+    /// `message` as a request admitted at this replica's current watermarks, as
+    /// [`AdmissionLayer`] admits a request without [`X_SUI_MIN_CHECKPOINT`] to a method that
+    /// reads every pipeline.
     pub(crate) fn admitted_request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        request
-            .extensions_mut()
-            .insert(AdmittedServiceInfo(self.cache.borrow().clone()));
+        request.extensions_mut().insert(AdmittedView(
+            self.cache.borrow().as_ref().map(ServedWatermarks::lowest),
+        ));
         request
     }
 }
@@ -227,61 +246,108 @@ impl crate::KvRpcServer {
 mod tests {
     use std::convert::Infallible;
 
+    use sui_kvstore::BitmapSchema;
     use tower::ServiceExt;
     use tower::service_fn;
 
     use super::*;
+    use crate::AlphaFeatures;
+    use crate::served_watermarks::ServedPipelines;
+    use crate::served_watermarks::testing::served_watermarks;
 
-    fn info_at(checkpoint: u64) -> Option<Arc<GetServiceInfoResponse>> {
-        let mut info = GetServiceInfoResponse::default();
-        info.checkpoint_height = Some(checkpoint);
-        Some(Arc::new(info))
+    const GET_OBJECT: &str = "/sui.rpc.v2.LedgerService/GetObject";
+    const LIST_EVENTS: &str = "/sui.rpc.v2.LedgerService/ListEvents";
+    const GET_SERVICE_INFO: &str = "/sui.rpc.v2.LedgerService/GetServiceInfo";
+
+    /// A replica's served watermarks, each pipeline at the checkpoint `checkpoint_of` names.
+    fn watermarks(checkpoint_of: impl Fn(Pipeline) -> u64) -> Option<ServedWatermarks> {
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        Some(served_watermarks(&served, checkpoint_of))
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn monotonic_read_is_admitted_at_the_height_that_reached_its_floor() {
-        let (publish, service_info) = watch::channel(info_at(4));
-        // Answers with the checkpoint height its request was admitted at.
-        let admission = AdmissionLayer::new(service_info, Duration::from_secs(5)).layer(
-            service_fn(|request: http::Request<()>| async move {
-                let admitted = request
-                    .extensions()
-                    .get::<AdmittedServiceInfo>()
-                    .and_then(|admitted| admitted.0.as_deref())
-                    .and_then(|info| info.checkpoint_height);
-                Ok::<_, Infallible>(http::Response::new(admitted))
-            }),
-        );
-        let request = |floor: u64| {
-            let mut request = http::Request::new(());
+    /// Every pipeline at `checkpoint` but the event bitmap, which lags at `event_bitmap`.
+    fn event_bitmap_lagging(checkpoint: u64, event_bitmap: u64) -> Option<ServedWatermarks> {
+        watermarks(|pipeline| {
+            if pipeline == Pipeline::EventBitmap {
+                event_bitmap
+            } else {
+                checkpoint
+            }
+        })
+    }
+
+    fn request(path: &str, floor: Option<u64>) -> http::Request<()> {
+        let mut request = http::Request::builder().uri(path).body(()).unwrap();
+        if let Some(floor) = floor {
             request
                 .headers_mut()
                 .insert(X_SUI_MIN_CHECKPOINT, floor.into());
-            request
+        }
+        request
+    }
+
+    /// An admission layer over `watermarks`, in front of a service that answers with the
+    /// checkpoint its request was admitted at.
+    fn admission(
+        watermarks: watch::Receiver<Option<ServedWatermarks>>,
+        timeout: Duration,
+    ) -> impl Service<http::Request<()>, Response = http::Response<Option<u64>>, Error = Infallible>
+    + Clone {
+        AdmissionLayer::new(watermarks, timeout).layer(service_fn(
+            |request: http::Request<()>| async move {
+                let admitted = request
+                    .extensions()
+                    .get::<AdmittedView>()
+                    .and_then(|admitted| admitted.0)
+                    .map(|watermark| watermark.checkpoint);
+                Ok::<_, Infallible>(http::Response::new(admitted))
+            },
+        ))
+    }
+
+    /// A lagging pipeline holds back only the methods that read it, and every request, with the
+    /// header or without, is served at the height of its own method.
+    #[tokio::test(start_paused = true)]
+    async fn lagging_pipeline_holds_back_only_the_methods_that_read_it() {
+        let (publish, served) = watch::channel(event_bitmap_lagging(9, 4));
+        let admission = admission(served, Duration::from_secs(5));
+        let admitted_at = |path, floor| {
+            let admission = admission.clone();
+            async move {
+                let response = admission.oneshot(request(path, floor)).await.unwrap();
+                assert_eq!(response.extensions().get::<MonotonicReadWait>(), None);
+                *response.body()
+            }
         };
 
-        // At or below the replica's height: admitted at once, not held.
-        let response = admission.clone().oneshot(request(4)).await.unwrap();
-        assert_eq!(*response.body(), Some(4));
-        assert_eq!(response.extensions().get::<MonotonicReadWait>(), None);
+        assert_eq!(admitted_at(GET_OBJECT, Some(9)).await, Some(9));
+        assert_eq!(admitted_at(GET_OBJECT, None).await, Some(9));
+        assert_eq!(admitted_at(LIST_EVENTS, None).await, Some(4));
+        assert_eq!(admitted_at(GET_SERVICE_INFO, None).await, Some(4));
 
-        let mut response = Box::pin(admission.oneshot(request(5)));
+        let mut response = Box::pin(admission.clone().oneshot(request(LIST_EVENTS, Some(9))));
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
-            .expect_err("held while the replica is below the floor");
-        publish.send_replace(info_at(5));
+            .expect_err("held while the event bitmap is below the floor");
+        // Publishes that do not bring the event bitmap to the floor leave it held.
+        publish.send_replace(event_bitmap_lagging(12, 8));
+        tokio::time::timeout(Duration::from_millis(50), &mut response)
+            .await
+            .expect_err("held while the event bitmap is below the floor");
+        publish.send_replace(event_bitmap_lagging(12, 9));
         let response = response.await.unwrap();
-        assert_eq!(*response.body(), Some(5));
+        assert_eq!(*response.body(), Some(9));
         assert_eq!(
             response.extensions().get::<MonotonicReadWait>(),
-            Some(&MonotonicReadWait(Duration::from_millis(50)))
+            Some(&MonotonicReadWait(Duration::from_millis(100)))
         );
     }
 
-    /// The refusal of a request with floor `floor` by a replica whose service info is
-    /// `service_info`: its code, its one `ErrorInfo`, and how long the request was held.
+    /// The refusal of a request to `path` with floor `floor` by a replica whose served watermarks
+    /// are `served`: its code, its one `ErrorInfo`, and how long the request was held.
     async fn refusal(
-        service_info: Option<Arc<GetServiceInfoResponse>>,
+        served: Option<ServedWatermarks>,
+        path: &str,
         floor: u64,
     ) -> (
         tonic::Code,
@@ -291,17 +357,11 @@ mod tests {
         use prost::Message;
         use sui_rpc::proto::google::rpc::ErrorInfo;
 
-        let (_publish, service_info) = watch::channel(service_info);
-        let admission = AdmissionLayer::new(service_info, Duration::from_millis(100)).layer(
-            service_fn(|_request: http::Request<()>| async {
-                Ok::<_, Infallible>(http::Response::new(()))
-            }),
-        );
-        let mut request = http::Request::new(());
-        request
-            .headers_mut()
-            .insert(X_SUI_MIN_CHECKPOINT, floor.into());
-        let response = admission.oneshot(request).await.unwrap();
+        let (_publish, served) = watch::channel(served);
+        let response = admission(served, Duration::from_millis(100))
+            .oneshot(request(path, Some(floor)))
+            .await
+            .unwrap();
 
         let status = Status::from_header_map(response.headers()).expect("a refusal");
         let details = sui_rpc::proto::google::rpc::Status::decode(status.details()).unwrap();
@@ -316,11 +376,12 @@ mod tests {
         (status.code(), error_info, waited)
     }
 
-    /// A floor the replica does not reach in time gets the same structured refusal as on the
-    /// fullnode, so one client retry policy covers both servers.
+    /// A floor the method's pipelines do not reach in time gets the same structured refusal as on
+    /// the fullnode, so one client retry policy covers both servers. The refusal reports the
+    /// method's own height.
     #[tokio::test(start_paused = true)]
     async fn floor_not_reached_is_refused_with_its_error_info() {
-        let (code, error_info, waited) = refusal(info_at(4), 9).await;
+        let (code, error_info, waited) = refusal(event_bitmap_lagging(9, 4), LIST_EVENTS, 9).await;
         assert_eq!(code, tonic::Code::Unavailable);
         assert_eq!(waited, Some(MonotonicReadWait(Duration::from_millis(100))));
         assert_eq!(error_info.reason, "ABOVE_LATEST_AVAILABLE");
@@ -336,12 +397,12 @@ mod tests {
         );
     }
 
-    /// Before its first served height, a replica refuses a floor at once as not ready, as the
+    /// Before its first served watermarks, a replica refuses a floor at once as not ready, as the
     /// fullnode does before it first publishes its heights.
     #[tokio::test(start_paused = true)]
     async fn floor_before_the_first_served_height_is_not_ready() {
         let start = tokio::time::Instant::now();
-        let (code, error_info, waited) = refusal(None, 0).await;
+        let (code, error_info, waited) = refusal(None, GET_OBJECT, 0).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(waited, None);
         assert_eq!(code, tonic::Code::Unavailable);

@@ -402,6 +402,22 @@ pub struct WatermarkV1 {
     pub bucket_start_cp: Option<u64>,
 }
 
+impl WatermarkV1 {
+    /// The committer watermark this row records, or `None` if readers treat the row as missing:
+    /// it has no checkpoint, or its checkpoint is below `reader_lo`.
+    pub fn readable(&self) -> Option<sui_indexer_alt_framework_store_traits::CommitterWatermark> {
+        let checkpoint_hi_inclusive = self
+            .checkpoint_hi_inclusive
+            .filter(|checkpoint| *checkpoint >= self.reader_lo)?;
+        Some(sui_indexer_alt_framework_store_traits::CommitterWatermark {
+            epoch_hi_inclusive: self.epoch_hi_inclusive,
+            checkpoint_hi_inclusive,
+            tx_hi: self.tx_hi,
+            timestamp_ms_hi_inclusive: self.timestamp_ms_hi_inclusive,
+        })
+    }
+}
+
 #[async_trait]
 pub trait KeyValueStoreReader {
     /// The live objects among `objects`. Keys with no object at that version, including keys at

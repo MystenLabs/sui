@@ -7,31 +7,20 @@ use std::sync::Arc;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
 use prometheus::IntGauge;
+use prometheus::IntGaugeVec;
 use prometheus::Registry;
 use prometheus::register_histogram_vec_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
+use prometheus::register_int_gauge_vec_with_registry;
 use prometheus::register_int_gauge_with_registry;
 use sui_kvstore::BigTableClient;
-use sui_kvstore::BitmapSchema;
-use sui_kvstore::CHECKPOINTS_BY_DIGEST_PIPELINE;
-use sui_kvstore::CHECKPOINTS_PIPELINE;
 pub use sui_kvstore::ChannelHealthConfig;
-use sui_kvstore::EPOCH_END_PIPELINE;
-use sui_kvstore::EPOCH_START_PIPELINE;
-use sui_kvstore::OBJECTS_PIPELINE;
-use sui_kvstore::PACKAGES_BY_CHECKPOINT_PIPELINE;
-use sui_kvstore::PACKAGES_BY_ID_PIPELINE;
-use sui_kvstore::PACKAGES_PIPELINE;
 pub use sui_kvstore::PoolConfig;
 pub use sui_kvstore::ReadRowsRetryConfig;
-use sui_kvstore::SYSTEM_PACKAGES_PIPELINE;
-use sui_kvstore::TRANSACTIONS_PIPELINE;
-use sui_kvstore::TX_SEQ_DIGEST_PIPELINE;
 use sui_kvstore::tables::checkpoints;
 use sui_package_resolver::PackageStore;
 use sui_package_resolver::PackageStoreWithLruCache;
 use sui_package_resolver::Resolver;
-use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
 use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageService;
@@ -54,6 +43,7 @@ mod bigtable_client;
 mod config;
 mod error_log;
 mod indexer_streams;
+mod method_pipelines;
 mod object_cache;
 mod operation;
 mod package_store;
@@ -62,6 +52,7 @@ mod render;
 mod request_cache;
 mod resolve;
 mod served_height;
+mod served_watermarks;
 mod v2;
 
 use admission::AdmissionLayer;
@@ -78,6 +69,9 @@ pub use config::StageConfig;
 pub use config::StagesConfig;
 pub use indexer_streams::WatermarkSource;
 use package_store::BigTablePackageStore;
+use served_watermarks::PipelineWatermark;
+use served_watermarks::ServedPipelines;
+use served_watermarks::ServedWatermarks;
 
 pub type PackageResolver = Arc<Resolver<Arc<dyn PackageStore>>>;
 
@@ -95,6 +89,7 @@ pub(crate) struct KvRpcMetrics {
     bitmap_leaf_seeks: HistogramVec,
     served_checkpoint: IntGauge,
     served_checkpoint_timestamp_ms: IntGauge,
+    served_pipeline_checkpoint: IntGaugeVec,
 }
 
 impl KvRpcMetrics {
@@ -186,18 +181,29 @@ impl KvRpcMetrics {
                 registry,
             )
             .unwrap(),
+            served_pipeline_checkpoint: register_int_gauge_vec_with_registry!(
+                "kv_rpc_served_pipeline_checkpoint",
+                "Watermark checkpoint (checkpoint_hi_inclusive) of each pipeline this replica serves, as this replica sees it, from the same refresh as kv_rpc_served_checkpoint. A request is served at the lowest of these among the pipelines its method reads, so a pipeline below the others holds back exactly the methods that read it. Keeps its last value whenever kv_rpc_served_checkpoint does, and has no series until that gauge's first successful refresh.",
+                &["pipeline"],
+                registry,
+            )
+            .unwrap(),
         })
     }
 
-    /// Record the checkpoint `info` (a `GetServiceInfo` answer) says this replica serves.
-    fn observe_served_service_info(&self, info: &GetServiceInfoResponse) {
-        if let Some(checkpoint) = info.checkpoint_height {
-            self.served_checkpoint.set(checkpoint as i64);
+    /// Record the watermarks `served` says this replica serves. The per-pipeline gauges are set
+    /// first, so a reader that sees `kv_rpc_served_checkpoint` move sees them as of the same
+    /// refresh.
+    fn observe_served_watermarks(&self, served: &ServedWatermarks) {
+        for pipeline in served.watermarks() {
+            self.served_pipeline_checkpoint
+                .with_label_values(&[pipeline.name])
+                .set(pipeline.watermark.checkpoint as i64);
         }
-        if let Some(timestamp) = &info.timestamp {
-            self.served_checkpoint_timestamp_ms
-                .set(timestamp.seconds * 1_000 + i64::from(timestamp.nanos) / 1_000_000);
-        }
+        let lowest = served.lowest();
+        self.served_checkpoint.set(lowest.checkpoint as i64);
+        self.served_checkpoint_timestamp_ms
+            .set(lowest.timestamp_ms as i64);
     }
 
     fn observe_response_render(
@@ -284,15 +290,14 @@ pub struct KvRpcServer {
     chain_id: ChainIdentifier,
     client: BigTableClient,
     server_version: Option<ServerVersion>,
-    service_info_watermark_pipelines: Vec<&'static str>,
-    /// Latest service info this replica serves, `None` until the first successful refresh.
-    /// Refreshed from Bigtable's watermark rows by the task spawned in
+    served_pipelines: ServedPipelines,
+    /// Latest watermarks of the pipelines this replica serves, `None` until every one of them has
+    /// a watermark. Refreshed from Bigtable's watermark rows by the task spawned in
     /// [`KvRpcServer::init`], or from indexer watermark streams by the service started in
-    /// [`KvRpcServer::start_service`], as `watermark_source` selects.
-    /// A `watch` channel so a monotonic read can await a refresh rather than poll for one, and
-    /// behind an `Arc` so admitting a request records the info it is served at without copying it
-    /// (see [`admission`]).
-    cache: Arc<watch::Sender<Option<Arc<GetServiceInfoResponse>>>>,
+    /// [`KvRpcServer::start_service`], as `watermark_source` selects, and published only when a
+    /// watermark changes (see [`KvRpcServer::publish_watermarks`]).
+    /// A `watch` channel so a monotonic read can await a refresh rather than poll for one.
+    cache: Arc<watch::Sender<Option<ServedWatermarks>>>,
     watermark_source: WatermarkSource,
     package_resolver: PackageResolver,
     metrics: Arc<KvRpcMetrics>,
@@ -312,7 +317,7 @@ pub struct KvRpcServer {
 /// Answers whether a replica is ready for traffic, for its `/health` endpoint.
 #[derive(Clone)]
 pub struct Health {
-    served: watch::Receiver<Option<Arc<GetServiceInfoResponse>>>,
+    served: watch::Receiver<Option<ServedWatermarks>>,
 }
 
 impl Health {
@@ -560,10 +565,7 @@ impl KvRpcServer {
             chain_id,
             client,
             server_version,
-            service_info_watermark_pipelines: service_info_watermark_pipelines(
-                ledger_history.bitmap_schema(),
-                alpha_features,
-            ),
+            served_pipelines: ServedPipelines::new(ledger_history.bitmap_schema(), alpha_features),
             cache,
             watermark_source,
             package_resolver,
@@ -578,20 +580,15 @@ impl KvRpcServer {
         if server.watermark_source == WatermarkSource::Bigtable {
             let server_clone = server.clone();
             tokio::spawn(async move {
+                let mut client = server_clone.client.clone();
                 loop {
-                    match v2::get_service_info(
-                        server_clone.client.clone(),
-                        server_clone.chain_id,
-                        server_clone.server_version.clone(),
-                        &server_clone.service_info_watermark_pipelines,
-                    )
-                    .await
+                    match server_clone
+                        .served_pipelines
+                        .read_from_bigtable(&mut client)
+                        .await
                     {
-                        Ok(info) => {
-                            server_clone.metrics.observe_served_service_info(&info);
-                            server_clone.cache.send_replace(Some(Arc::new(info)));
-                        }
-                        Err(e) => error!("Failed to update service info cache: {:?}", e),
+                        Ok(watermarks) => server_clone.publish_watermarks(watermarks),
+                        Err(e) => error!("Failed to refresh the served watermarks: {:?}", e),
                     }
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -599,6 +596,24 @@ impl KvRpcServer {
         }
 
         Ok(server)
+    }
+
+    /// Publish `watermarks`, one per served pipeline, as this replica's served watermarks, unless
+    /// they are the ones already published: every publish wakes every monotonic read waiting on
+    /// them.
+    fn publish_watermarks(&self, watermarks: Vec<PipelineWatermark>) {
+        self.cache.send_if_modified(|published| {
+            if published
+                .as_ref()
+                .is_some_and(|published| published.watermarks() == watermarks.as_slice())
+            {
+                return false;
+            }
+            let served = ServedWatermarks::new(watermarks);
+            self.metrics.observe_served_watermarks(&served);
+            *published = Some(served);
+            true
+        });
     }
 
     /// The readiness this replica reports on its `/health` endpoint.
@@ -701,44 +716,18 @@ impl KvRpcServer {
     }
 }
 
-/// Pipelines whose watermarks bound the checkpoint height reported by `GetServiceInfo`, so an
-/// instance does not advertise a height it cannot serve. They include the packages pipelines, so
-/// a package lookup bounded by the served height sees every package published by then, and the
-/// pipelines of the enabled `alpha_features`.
-pub fn service_info_watermark_pipelines(
-    bitmap_schema: BitmapSchema,
-    alpha_features: AlphaFeatures,
-) -> Vec<&'static str> {
-    let [transaction_bitmap, event_bitmap] = sui_kvstore::bitmap_index_pipelines(bitmap_schema);
-    let mut pipelines = vec![
-        // Point lookups.
-        CHECKPOINTS_PIPELINE,
-        CHECKPOINTS_BY_DIGEST_PIPELINE,
-        TRANSACTIONS_PIPELINE,
-        OBJECTS_PIPELINE,
-        EPOCH_START_PIPELINE,
-        EPOCH_END_PIPELINE,
-        PACKAGES_PIPELINE,
-        PACKAGES_BY_ID_PIPELINE,
-        PACKAGES_BY_CHECKPOINT_PIPELINE,
-        SYSTEM_PACKAGES_PIPELINE,
-        // List APIs, which read the bitmap tables of `bitmap_schema`.
-        TX_SEQ_DIGEST_PIPELINE,
-        transaction_bitmap,
-        event_bitmap,
-    ];
-    pipelines.extend(alpha_features.watermark_pipelines());
-    pipelines
-}
-
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use sui_kvstore::BitmapSchema;
+    use sui_kvstore::OBJECTS_PIPELINE;
     use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
+    use sui_kvstore::SYSTEM_PACKAGES_PIPELINE;
     use sui_kvstore::WatermarkV1;
     use sui_kvstore::tables::watermarks;
     use sui_kvstore::testing::MockBigtableServer;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+    use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
     use tokio::time::timeout;
 
     use super::*;
@@ -794,14 +783,14 @@ mod tests {
         .expect("start kv-rpc server")
     }
 
-    /// Write a watermark row for each of `pipelines`, at the checkpoint `checkpoint_of` names for
-    /// it.
+    /// Write a watermark row for each of the `served` pipelines, at the checkpoint
+    /// `checkpoint_of` names for it.
     pub(crate) async fn seed_watermarks(
         client: &mut BigTableClient,
-        pipelines: &[&str],
+        served: &ServedPipelines,
         checkpoint_of: impl Fn(&str) -> u64,
     ) {
-        for &pipeline in pipelines {
+        for pipeline in served.names() {
             let checkpoint = checkpoint_of(pipeline);
             client
                 .create_pipeline_watermark_if_absent(
@@ -848,9 +837,8 @@ mod tests {
         let error = get_service_info(&server).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
 
-        let pipelines =
-            service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::default());
-        seed_watermarks(&mut client, &pipelines, |_| 20).await;
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        seed_watermarks(&mut client, &served, |_| 20).await;
         timeout(WAIT, server.cache.subscribe().wait_for(Option::is_some))
             .await
             .expect("service info never refreshed")
@@ -870,9 +858,8 @@ mod tests {
 
         // The objects pipeline lags, so it bounds the served checkpoint, and the timestamp must
         // come from its watermark rather than from a pipeline that is further ahead.
-        let pipelines =
-            service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::default());
-        seed_watermarks(&mut client, &pipelines, |pipeline| {
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        seed_watermarks(&mut client, &served, |pipeline| {
             if pipeline == OBJECTS_PIPELINE { 20 } else { 25 }
         })
         .await;
@@ -884,6 +871,17 @@ mod tests {
             .expect("service info sender dropped");
         assert_eq!(server.metrics.served_checkpoint.get(), 20);
         assert_eq!(server.metrics.served_checkpoint_timestamp_ms.get(), 20_000);
+        // Each pipeline's own watermark is kept, so a method that does not read the objects
+        // table is served above it.
+        let pipeline_gauge = |pipeline| {
+            server
+                .metrics
+                .served_pipeline_checkpoint
+                .with_label_values(&[pipeline])
+                .get()
+        };
+        assert_eq!(pipeline_gauge(OBJECTS_PIPELINE), 20);
+        assert_eq!(pipeline_gauge(SYSTEM_PACKAGES_PIPELINE), 25);
 
         // Hide the objects watermark (checkpoint_hi_inclusive < reader_lo), so every refresh
         // fails. Once a second watermark read arrives, the refresh behind the first has finished.
@@ -918,6 +916,7 @@ mod tests {
         .await;
         wait_for_served_checkpoint(&server, 25).await;
         assert_eq!(server.metrics.served_checkpoint_timestamp_ms.get(), 25_000);
+        assert_eq!(pipeline_gauge(OBJECTS_PIPELINE), 30);
     }
 
     /// The protocol configs v2 pipeline bounds the served checkpoint only on a replica that serves
@@ -929,8 +928,8 @@ mod tests {
         let mut client = BigTableClient::new_local(addr.to_string(), "test".to_string())
             .await
             .expect("connect to mock BigTable");
-        let pipelines = service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::all());
-        seed_watermarks(&mut client, &pipelines, |pipeline| {
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::all());
+        seed_watermarks(&mut client, &served, |pipeline| {
             if pipeline == PROTOCOL_CONFIGS_V2_PIPELINE {
                 20
             } else {
