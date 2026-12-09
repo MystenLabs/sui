@@ -101,7 +101,10 @@ pub struct RpcService {
     client_id_source: sui_types::traffic_control::ClientIdSource,
     /// Set by [`RpcService::with_monotonic_reads`].
     height_changes: Option<monotonic_read::HeightChanges>,
-    monotonic_read_metrics: Option<Arc<monotonic_read::MonotonicReadMetrics>>,
+    /// Set by [`RpcService::with_metrics`]. The monotonic-read metrics are registered in it only
+    /// when the router honors `x-sui-min-checkpoint`, so a server that ignores the header does not
+    /// export a heights gauge that never updates.
+    metrics_registry: Option<prometheus::Registry>,
 }
 
 impl RpcService {
@@ -123,7 +126,7 @@ impl RpcService {
             validator_role: false,
             client_id_source: Default::default(),
             height_changes: None,
-            monotonic_read_metrics: None,
+            metrics_registry: None,
         }
     }
 
@@ -176,9 +179,7 @@ impl RpcService {
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
         self.metrics = Some(Arc::new(RpcMetrics::new(registry)));
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
-        self.monotonic_read_metrics = Some(Arc::new(monotonic_read::MonotonicReadMetrics::new(
-            registry,
-        )));
+        self.metrics_registry = Some(registry.clone());
     }
 
     /// Selects how the access log resolves each request's client IP; see [`ClientIdSource`].
@@ -231,7 +232,11 @@ impl RpcService {
         // The task refreshing the heights stops once the router's wait layer, which holds their
         // receivers, is dropped.
         let published_heights = self.height_changes.take().map(|changes| {
-            monotonic_read::spawn_fullnode_heights_task(
+            let metrics = self
+                .metrics_registry
+                .as_ref()
+                .map(|registry| Arc::new(monotonic_read::MonotonicReadMetrics::new(registry)));
+            let heights = monotonic_read::spawn_fullnode_heights_task(
                 self.reader.inner().clone(),
                 changes,
                 self.subscription_service
@@ -240,8 +245,9 @@ impl RpcService {
                     .handle
                     .delivered_height
                     .clone(),
-                self.monotonic_read_metrics.clone(),
-            )
+                metrics.clone(),
+            );
+            (heights, metrics)
         });
 
         // Single source of truth for every encoded FileDescriptorSet that
@@ -371,13 +377,13 @@ impl RpcService {
                     .await;
             }
 
-            let monotonic_reads = published_heights.map(|heights| {
+            let monotonic_reads = published_heights.map(|(heights, metrics)| {
                 monotonic_read::MonotonicReadLayer::new(
                     heights,
                     self.reader.inner().indexes().is_some(),
                     self.config.monotonic_read_wait_timeout(),
                     self.config.monotonic_read_max_lag_checkpoints(),
-                    self.monotonic_read_metrics.clone(),
+                    metrics,
                 )
             });
             let mut services = grpc::Services::new()
