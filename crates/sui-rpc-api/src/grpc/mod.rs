@@ -262,7 +262,7 @@ mod tests {
                     None,
                 )))
                 .add_service(ImmediateLedgerService)
-                .into_router(empty_request_log());
+                .into_router(empty_request_log(), Default::default());
             let request = http::Request::builder()
                 .method(http::Method::POST)
                 .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
@@ -307,7 +307,7 @@ mod tests {
                 None,
             )))
             .add_service(ImmediateLedgerService)
-            .into_router(empty_request_log());
+            .into_router(empty_request_log(), Default::default());
         let request = http::Request::builder()
             .method(http::Method::POST)
             .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
