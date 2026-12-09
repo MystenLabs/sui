@@ -46,7 +46,7 @@ impl LedgerService for KvRpcServer {
         // Unavailable only before the replica's first served checkpoint, while `/health` reports
         // it not ready.
         let info = AdmittedServiceInfo::of(&request)?
-            .ok_or_else(|| tonic::Status::unavailable("served checkpoint not known yet"))?;
+            .ok_or_else(crate::served_height::no_served_height_yet)?;
         Ok(tonic::Response::new(info.clone()))
     }
 

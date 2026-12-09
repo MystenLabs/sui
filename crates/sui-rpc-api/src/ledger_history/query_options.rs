@@ -276,7 +276,23 @@ pub(crate) fn above_latest_available(
              checkpoints below {checkpoint_hi_exclusive} are available"
         )
     };
-    let error_info = ledger_error_info(
+    RpcError::new(tonic::Code::OutOfRange, message).with_details(
+        ErrorDetails::new().with_error_info(above_latest_available_info(
+            bound,
+            requested_checkpoint,
+            checkpoint_hi_exclusive,
+        )),
+    )
+}
+
+/// The `ABOVE_LATEST_AVAILABLE` [`ErrorInfo`] for `bound` at `requested_checkpoint` on a server
+/// that serves only the checkpoints below `checkpoint_hi_exclusive`.
+pub(crate) fn above_latest_available_info(
+    bound: &str,
+    requested_checkpoint: u64,
+    checkpoint_hi_exclusive: u64,
+) -> ErrorInfo {
+    ledger_error_info(
         ErrorReason::AboveLatestAvailable,
         [
             ("bound", bound.to_owned()),
@@ -286,9 +302,7 @@ pub(crate) fn above_latest_available(
                 checkpoint_hi_exclusive.to_string(),
             ),
         ],
-    );
-    RpcError::new(tonic::Code::OutOfRange, message)
-        .with_details(ErrorDetails::new().with_error_info(error_info))
+    )
 }
 
 /// An [`ErrorInfo`] in the [`ErrorReason::DOMAIN`] domain with `reason` and `metadata`.
