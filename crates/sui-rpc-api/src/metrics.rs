@@ -84,7 +84,8 @@ impl RpcMetrics {
                 "rpc_request_handler_latency of each request minus the time it was held for \
                  x-sui-min-checkpoint (rpc_monotonic_read_wait_seconds): the time spent serving \
                  the request. Equal to rpc_request_handler_latency for requests that were not \
-                 held.",
+                 held, and for held requests whose deadline ended them while held or while \
+                 being served.",
                 &["path"],
                 LATENCY_SEC_BUCKETS.to_vec(),
                 registry,
@@ -94,8 +95,9 @@ impl RpcMetrics {
                 "rpc_monotonic_read_wait_seconds",
                 "Time requests carrying x-sui-min-checkpoint were held, per route, for this \
                  server to reach their floor, whether or not it did, before their handler ran \
-                 or they were refused. Observed only for requests that were held. Cut off at the \
-                 wait timeout.",
+                 or they were refused. Observed only for requests that were held, and not for \
+                 those whose deadline ended them while held or while being served. Cut off at \
+                 the wait timeout.",
                 &["path"],
                 prometheus::exponential_buckets(0.0005, 2.0, 12).unwrap(),
                 registry,

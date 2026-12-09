@@ -44,8 +44,10 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 /// until the height reached it or the wait ran out. The fullnode's [`MonotonicReadLayer`] and
 /// kv-rpc's admission layer put it in the extensions of the response to every request they held,
 /// whether they then served or refused it; a response to a request that was not held carries
-/// none. [`crate::RpcMetricsMakeCallbackHandler`] reads it to split each request's latency into
-/// this wait and the time spent serving the request.
+/// none. A request whose deadline ends it while it is held, or while its handler runs after the
+/// wait, gets its response from the timeout layer above, which carries none either.
+/// [`crate::RpcMetricsMakeCallbackHandler`] reads it to split each request's latency into this
+/// wait and the time spent serving the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonotonicReadWait(pub Duration);
 
