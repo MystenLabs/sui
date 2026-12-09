@@ -44,6 +44,7 @@ use sui_indexer_alt_reader::consistent_reader::ConsistentReaderArgs;
 use sui_indexer_alt_reader::fullnode_client::FullnodeArgs;
 use sui_indexer_alt_reader::kv_loader::KvArgs;
 use sui_indexer_alt_reader::system_package_task::SystemPackageTaskArgs;
+use sui_kv_rpc::ExecuteTransactionConfig;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::KvRpcServer;
 use sui_kvstore::ALL_PIPELINE_NAMES;
@@ -87,6 +88,10 @@ pub mod find;
 pub mod graphql;
 pub mod move_helpers;
 pub mod transaction;
+
+/// How long [`OffchainCluster::new`] waits for kv-rpc to serve a checkpoint before it starts
+/// kv-rpc's transaction driver.
+const KV_RPC_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A simulation of the network, accompanied by off-chain services (database, indexer, RPC),
 /// connected by local data ingestion.
@@ -909,7 +914,8 @@ pub async fn write_checkpoint(path: &Path, checkpoint: Checkpoint) -> anyhow::Re
     Ok(())
 }
 
-/// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc.
+/// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc. If
+/// `kv_rpc_config` enables `ExecuteTransaction`, kv-rpc starts once it serves a checkpoint.
 async fn start_archival(
     client_args: ClientArgs,
     kv_rpc_address: SocketAddr,
@@ -976,11 +982,33 @@ async fn start_archival(
     )
     .await
     .context("Failed to create KvRpcServer")?;
+
+    // The transaction driver reads its validators from the `epochs` table when it starts. kv-rpc is
+    // ready once every pipeline it serves has indexed a checkpoint, so by then the indexer has
+    // written the genesis epoch.
+    let execute_transaction = if kv_rpc_config.enable_execute_transaction() {
+        let health = kv_rpc_server.health();
+        tokio::time::timeout(KV_RPC_READY_TIMEOUT, async {
+            let mut interval = interval(Duration::from_millis(100));
+            while !health.is_ready() {
+                interval.tick().await;
+            }
+        })
+        .await
+        .context("kv-rpc did not serve a checkpoint, so its transaction driver cannot start")?;
+        Some(ExecuteTransactionConfig {
+            finality_timeout: kv_rpc_config.execute_transaction_finality_timeout(),
+        })
+    } else {
+        None
+    };
+
     let kv_rpc_service = kv_rpc_server
         .start_service(
             kv_rpc_address,
             sui_kv_rpc::ServerConfig {
                 plaintext_address: kv_rpc_plaintext_address,
+                execute_transaction,
                 ..Default::default()
             },
         )
