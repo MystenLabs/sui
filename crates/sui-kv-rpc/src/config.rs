@@ -585,9 +585,9 @@ pub struct AlphaFeatures {
     pub protocol_configs_v2: bool,
     /// Serve object reads bounded by a checkpoint or a version, every `ListObjectVersions`
     /// request and the running epoch's `GetEpoch.system_state` from the
-    /// [`sui_kvstore::OBJECTS_V2_PIPELINE`] and
-    /// [`sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] tables, and every `GetObject` and
-    /// `BatchGetObjects` row from `objects_v2` (see [`KvRpcConfig::enable_objects_v2`]).
+    /// [`OBJECTS_V2_PIPELINE`] and [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] tables, and every
+    /// `GetObject` and `BatchGetObjects` row from `objects_v2` (see
+    /// [`KvRpcConfig::enable_objects_v2`]).
     pub objects_v2: bool,
 }
 
@@ -783,10 +783,10 @@ pub struct KvRpcConfig {
     /// Serve object reads from the alpha `kvstore_objects_v2` pipeline's table, whose cells are
     /// timestamped with the checkpoint that wrote them, and the reads by checkpoint from the alpha
     /// `kvstore_object_versions_by_checkpoint` index. Folds both pipelines into the
-    /// `GetServiceInfo` checkpoint height, which bounds every request. Defaults to
-    /// `false`, which serves only latest and exact-version `GetObject` and `BatchGetObjects`
-    /// reads, from the `objects` table, and rejects the rest of the requests listed here with
-    /// `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
+    /// `GetServiceInfo` checkpoint height, which bounds every read by a checkpoint or a version.
+    /// Defaults to `false`, which serves only latest and exact-version `GetObject` and
+    /// `BatchGetObjects` reads, from the `objects` table, and rejects the rest of the requests
+    /// listed here with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
     ///
     /// With this on, every object row `GetObject`, `BatchGetObjects` and `ListObjectVersions` read
     /// comes from `objects_v2`, and every read that resolves to a deletion or wrap describes it
