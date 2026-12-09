@@ -6,10 +6,10 @@
 //! `RUST_LOG=info,grpc_access=debug`.
 //!
 //! The line is written when the response body ends, fails, or is dropped (a client that cancels a
-//! stream), so it covers streaming responses through their last message. A response whose status
-//! is in its headers (a trailers-only gRPC response, how a handler's `Err` is sent, or a plain
-//! HTTP error such as an unknown path) is final and its empty body may never be polled, so it is
-//! logged when the headers arrive. Non-gRPC requests (such as `/health`) are not logged.
+//! stream), so it covers streaming responses through their last message. A trailers-only response
+//! (a status in the response headers, how a handler's `Err` is sent) is final and its empty body
+//! may never be polled, so it is logged when the headers arrive. Non-gRPC requests (such as
+//! `/health`) are not logged.
 //!
 //! Request parameters come from the [`RequestSummary`] a handler attaches to a successful
 //! response, so lines for failed requests carry none: a `tonic::Status` has no extensions.
@@ -131,7 +131,6 @@ impl MakeCallbackHandler for MakeAccessLog {
                 ),
                 summary: RequestSummary::default(),
                 code: None,
-                http_status: None,
                 frames_sent: 0,
                 bytes_sent: 0,
             })
@@ -155,9 +154,6 @@ struct Entry {
     /// The gRPC status code, from the response headers of a trailers-only response or from the
     /// trailers.
     code: Option<Code>,
-    /// The HTTP status of a response that is not a gRPC response (no `grpc-status`, and not
-    /// `200 OK`), such as `404 Not Found` for an unknown path.
-    http_status: Option<http::StatusCode>,
     /// Response body data frames sent. A frame may hold several gRPC messages.
     frames_sent: u64,
     /// Response body bytes sent, after compression.
@@ -182,7 +178,6 @@ impl Entry {
             target: ACCESS_LOG_TARGET,
             method = self.uri.path(),
             code = self.code.map(tracing::field::debug),
-            http_status = self.http_status.map(|status| status.as_u16()),
             ended,
             elapsed_ms = self.start.elapsed().as_millis() as u64,
             frames_sent = self.frames_sent,
@@ -217,9 +212,6 @@ impl ResponseHandler for AccessLog {
             }
             if entry.record_code(&response.headers) {
                 self.finish("trailers_only");
-            } else if response.status != http::StatusCode::OK {
-                entry.http_status = Some(response.status);
-                self.finish("http_error");
             }
         }
     }
@@ -388,21 +380,6 @@ mod tests {
         assert!(!lines[0].contains("code="), "{}", lines[0]);
         // `socket-addr` logs the peer as the client.
         assert!(lines[0].contains("client_ip=10.0.0.1"), "{}", lines[0]);
-    }
-
-    #[test]
-    fn plain_http_error_is_logged_with_its_status() {
-        let lines = capture(|| {
-            let (_, mut log) = MakeAccessLog::default().make_handler(&grpc_request());
-            let (mut response, ()) = http::Response::new(()).into_parts();
-            response.status = http::StatusCode::NOT_FOUND;
-            log.on_response(&response);
-            drop(log);
-        });
-
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("http_status=404"), "{}", lines[0]);
-        assert!(lines[0].contains("ended=\"http_error\""), "{}", lines[0]);
     }
 
     #[test]

@@ -65,6 +65,10 @@ const TRAFFIC_SINK_TIMEOUT_SEC: u64 = 300;
 ///     ["1.2.3.4", <known client IP>, "5.6.7.8", "9.10.11.12"] <--- number of hops is 3
 /// ```
 #[derive(Clone, Debug, Deserialize, Serialize, Default, schemars::JsonSchema)]
+#[schemars(
+    description = "Where the client IP is read from: `socket-addr` (the TCP peer) or `x-forwarded-for` \
+                   with the number of operator-controlled proxy hops in front of the server."
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClientIdSource {
     #[default]
