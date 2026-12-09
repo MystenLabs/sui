@@ -7,10 +7,11 @@
 //! aborting module. Decoding it needs that module's bytecode at the version the transaction ran
 //! against.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex;
 
-use dashmap::DashMap;
 use move_command_line_common::error_bitset::ErrorBitset;
 use sui_package_resolver::ErrorConstants;
 use sui_package_resolver::Package;
@@ -45,20 +46,29 @@ static CLEVER_ERROR_PATH: LazyLock<String> = LazyLock::new(|| {
 /// `None` when the package cannot be loaded.
 type SharedPackageLoad = Arc<OnceCell<Option<Arc<Package>>>>;
 
+/// What a [`SharedPackageLoad`] loads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PackageLoad {
+    /// An ordinary package, which never changes at its ID.
+    Ordinary(ObjectID),
+    /// The version of a system package in force at the end of a checkpoint.
+    SystemAtEndOf {
+        package_id: ObjectID,
+        checkpoint: u64,
+    },
+    /// One version of a system package. The checkpoints of one epoch share a version.
+    SystemVersion { package_id: ObjectID, version: u64 },
+}
+
 /// Renders the clever errors of the Move aborts in the effects one response returns. Each
-/// response builds its own, because it caches the system package versions it loads.
+/// response builds its own, because it shares each package load among the aborts that need it.
 ///
 /// A clever error is optional: when the aborting package's version cannot be loaded, or cannot
 /// be determined for certain, `clever_error` stays unset and the raw abort code remains.
 pub(crate) struct CleverErrorResolver {
     client: BigTableClient,
     resolver: PackageResolver,
-    /// The version of a system package in force at the end of a checkpoint, keyed by
-    /// `(package ID, checkpoint)`.
-    system_packages_at_checkpoint: DashMap<(ObjectID, u64), SharedPackageLoad>,
-    /// Loaded system package versions, keyed by `(package ID, version)`. The checkpoints of one
-    /// epoch share a version.
-    system_package_versions: DashMap<(ObjectID, u64), SharedPackageLoad>,
+    loads: Mutex<HashMap<PackageLoad, SharedPackageLoad>>,
 }
 
 impl CleverErrorResolver {
@@ -66,9 +76,18 @@ impl CleverErrorResolver {
         Self {
             client,
             resolver,
-            system_packages_at_checkpoint: DashMap::new(),
-            system_package_versions: DashMap::new(),
+            loads: Mutex::default(),
         }
+    }
+
+    /// The shared load of `load`, the same for every caller in this response.
+    fn shared_load(&self, load: PackageLoad) -> SharedPackageLoad {
+        self.loads
+            .lock()
+            .expect("CleverErrorResolver loads mutex poisoned")
+            .entry(load)
+            .or_default()
+            .clone()
     }
 
     /// Set the clever error of the Move abort in `effects`, rendered under `effects_mask`, of a
@@ -167,11 +186,16 @@ impl CleverErrorResolver {
             self.system_package_at_end_of(package_id, previous_checkpoint)
                 .await
         } else {
-            self.resolver
-                .package_store()
-                .fetch(package_id.into())
+            self.shared_load(PackageLoad::Ordinary(package_id))
+                .get_or_init(|| async {
+                    self.resolver
+                        .package_store()
+                        .fetch(package_id.into())
+                        .await
+                        .ok()
+                })
                 .await
-                .ok()
+                .clone()
         }
     }
 
@@ -188,22 +212,20 @@ impl CleverErrorResolver {
         package_id: ObjectID,
         checkpoint: u64,
     ) -> Option<Arc<Package>> {
-        let load = self
-            .system_packages_at_checkpoint
-            .entry((package_id, checkpoint))
-            .or_default()
-            .clone();
+        let load = self.shared_load(PackageLoad::SystemAtEndOf {
+            package_id,
+            checkpoint,
+        });
         load.get_or_init(|| async {
             let data = self
                 .client
                 .get_package_latest(package_id, checkpoint)
                 .await
                 .ok()??;
-            let load = self
-                .system_package_versions
-                .entry((package_id, data.package_version))
-                .or_default()
-                .clone();
+            let load = self.shared_load(PackageLoad::SystemVersion {
+                package_id,
+                version: data.package_version,
+            });
             load.get_or_init(|| async {
                 let package = load_package_version(self.client.clone(), data).await.ok()?;
                 Package::read_from_package(&package).ok().map(Arc::new)
@@ -275,6 +297,9 @@ mod tests {
     /// The checkpoint whose transaction aborts in `0x1` with an abort code that is not a clever
     /// error.
     const PLAIN_ABORT: u64 = 9;
+    /// The checkpoint whose two transactions both abort in an ordinary package with a clever
+    /// error.
+    const TWO_ORDINARY_ABORTS: u64 = 4;
 
     /// The source line, error code, and constant pool indexes [`clever_abort_code`] packs.
     const LINE: u16 = 7;
@@ -341,7 +366,7 @@ mod tests {
             checkpoint if STDLIB_ABORTS.contains(&checkpoint) => {
                 move_abort(MOVE_STDLIB_PACKAGE_ID, clever)
             }
-            ORDINARY_ABORT => move_abort(ordinary_package_id(), clever),
+            ORDINARY_ABORT | TWO_ORDINARY_ABORTS => move_abort(ordinary_package_id(), clever),
             UNSTORED_VERSION_ABORT => move_abort(SUI_FRAMEWORK_PACKAGE_ID, clever),
             UNPUBLISHED_ABORT => move_abort(SUI_SYSTEM_PACKAGE_ID, clever),
             PLAIN_ABORT => move_abort(MOVE_STDLIB_PACKAGE_ID, 3),
@@ -378,8 +403,9 @@ mod tests {
         .await;
     }
 
-    /// Checkpoints 0 through [`LAST_CHECKPOINT`], one transaction each, whose transactions abort
-    /// as [`abort_in`] says. Genesis, in checkpoint 0, published `0x1` at version 1 and `0x2`,
+    /// Checkpoints 0 through [`LAST_CHECKPOINT`], one transaction each except
+    /// [`TWO_ORDINARY_ABORTS`], whose transactions abort as [`abort_in`] says. Genesis, in
+    /// checkpoint 0, published `0x1` at version 1 and `0x2`,
     /// whose object is not stored. The end-of-epoch transaction of [`UPGRADE_CHECKPOINT`]
     /// upgraded `0x1` to version 2. Each version of `0x1` names its clever error after itself.
     struct Fixture {
@@ -431,10 +457,19 @@ mod tests {
             let mut builder = TestCheckpointBuilder::new(0);
             let mut checkpoints = Vec::new();
             for sequence_number in 0..=LAST_CHECKPOINT {
-                builder = builder.start_transaction(0).finish_transaction();
+                let transactions = if sequence_number == TWO_ORDINARY_ABORTS {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..transactions {
+                    builder = builder.start_transaction(0).finish_transaction();
+                }
                 let mut checkpoint = builder.build_checkpoint();
                 if let Some(status) = abort_in(sequence_number) {
-                    *checkpoint.transactions[0].effects.status_mut_for_testing() = status;
+                    for transaction in &mut checkpoint.transactions {
+                        *transaction.effects.status_mut_for_testing() = status.clone();
+                    }
                 }
                 insert_checkpoint_rows(&mock, &checkpoint).await;
                 checkpoints.push(checkpoint);
@@ -504,6 +539,41 @@ mod tests {
             fixture.clever_error_in(ORDINARY_ABORT).await,
             expected("EOrdinary", 1),
         );
+    }
+
+    /// Aborts in one response that need the same ordinary package share one load of it, even
+    /// when they are rendered concurrently.
+    #[tokio::test]
+    async fn aborts_in_one_response_share_a_package_load() {
+        let fixture = Fixture::new().await;
+        fixture.tables_read().await;
+
+        let mut request = GetCheckpointRequest::default();
+        request.checkpoint_id = Some(CheckpointId::SequenceNumber(TWO_ORDINARY_ABORTS));
+        request.read_mask = Some(FieldMask::from_str("transactions.effects.status"));
+        let message = get_checkpoint(
+            fixture.ctx.client().clone(),
+            &StagesConfig::default(),
+            UNBOUNDED_SERVED_HEIGHT,
+            request,
+            fixture.ctx.package_resolver(),
+        )
+        .await
+        .expect("GetCheckpoint succeeds")
+        .checkpoint
+        .expect("response carries the checkpoint");
+
+        assert_eq!(message.transactions.len(), 2);
+        for transaction in &message.transactions {
+            assert_eq!(clever_error_of(transaction), expected("EOrdinary", 1));
+        }
+        let object_reads = fixture
+            .tables_read()
+            .await
+            .into_iter()
+            .filter(|table| table == tables::objects::NAME)
+            .count();
+        assert_eq!(object_reads, 1, "the package is loaded once");
     }
 
     /// A system package version that cannot be loaded, because its object is not stored or no

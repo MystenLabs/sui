@@ -299,7 +299,8 @@ pub(crate) async fn list_checkpoints(
         std::convert::identity,
     );
 
-    // Stage E: bounded ordered render-ahead builds the requested Checkpoint shape (CPU-only, with no further IO).
+    // Stage E: bounded ordered render-ahead builds the requested Checkpoint shape. Its only IO
+    // is the package reads that rendering clever errors needs.
     let rendered_stream = render_ahead(checkpoint_stream, endpoint.render_ahead, {
         let read_mask = read_mask.clone();
         move |item| {
