@@ -90,7 +90,8 @@ pub(crate) async fn list_events(
     let tx_seq_digest_stage = ctx.stage(PipelineStage::TxSeqDigest);
     let transactions_stage = ctx.stage(PipelineStage::Transactions);
 
-    validate_checkpoint_bounds(request.start_checkpoint, request.end_checkpoint)?;
+    let (start_checkpoint, end_checkpoint) = (request.start_checkpoint, request.end_checkpoint);
+    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
     let positions = CheckpointPositions::from_events_request(&request)?;
     let read_mask = Arc::new(validate_event_read_mask(request.read_mask)?);
     let options = QueryOptions::events_from_proto(
@@ -106,8 +107,8 @@ pub(crate) async fn list_events(
         .map(|filter| ctx.event_filter_query(filter))
         .transpose()?;
     let checkpoint_range = ResolvedCheckpointRange::from_request(
-        request.start_checkpoint,
-        request.end_checkpoint,
+        start_checkpoint,
+        end_checkpoint,
         checkpoint_hi_exclusive,
         &options,
     )?;
@@ -124,9 +125,18 @@ pub(crate) async fn list_events(
     let exhaustion = event_range.exhaustion;
     let entry_checkpoint = event_range.entry_checkpoint;
     let event_bounds = event_range.bounds;
+    let scan_tx_seqs = event_bounds.tx_range();
+    let scan_start_tx_seq = scan_tx_seqs.as_ref().map(|range| range.start);
+    let scan_end_tx_seq = scan_tx_seqs.map(|range| range.end);
 
     if event_range.is_empty() {
         info!(
+            client_ip = ctx.client_identity().client_ip_field(),
+            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq,
+            scan_end_tx_seq,
             filtered,
             wants_json,
             limit_items,
@@ -367,6 +377,12 @@ pub(crate) async fn list_events(
             }
         };
         info!(
+            client_ip = ctx.client_identity().client_ip_field(),
+            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq,
+            scan_end_tx_seq,
             filtered,
             wants_json,
             limit_items,
@@ -1267,6 +1283,7 @@ mod tests {
                     checkpoint: 0,
                     epoch: 0,
                 },
+                Default::default(),
             )
             .unwrap();
         let mut request = ListEventsRequest::default();

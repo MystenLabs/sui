@@ -94,7 +94,8 @@ pub(crate) async fn list_transactions(
     let transactions_stage = ctx.stage(PipelineStage::Transactions);
     let objects_stage = ctx.stage(PipelineStage::Objects);
 
-    validate_checkpoint_bounds(request.start_checkpoint, request.end_checkpoint)?;
+    let (start_checkpoint, end_checkpoint) = (request.start_checkpoint, request.end_checkpoint);
+    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
     let positions = CheckpointPositions::from_transactions_request(&request)?;
     let read_mask = validate_read_mask(request.read_mask)?;
     let needs_objects = needs_transaction_objects(&read_mask);
@@ -113,8 +114,8 @@ pub(crate) async fn list_transactions(
         .map(|filter| ctx.transaction_filter_query(filter))
         .transpose()?;
     let checkpoint_range = ResolvedCheckpointRange::from_request(
-        request.start_checkpoint,
-        request.end_checkpoint,
+        start_checkpoint,
+        end_checkpoint,
         checkpoint_hi_exclusive,
         &options,
     )?;
@@ -128,9 +129,16 @@ pub(crate) async fn list_transactions(
     let exhaustion = tx_range.exhaustion;
     let entry_checkpoint = tx_range.entry_checkpoint;
     let tx_range = tx_range.range();
+    let (scan_start_tx_seq, scan_end_tx_seq) = (tx_range.start, tx_range.end);
 
     if tx_range.is_empty() {
         info!(
+            client_ip = ctx.client_identity().client_ip_field(),
+            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq,
+            scan_end_tx_seq,
             filtered,
             limit_items,
             ?ordering,
@@ -412,6 +420,12 @@ pub(crate) async fn list_transactions(
         };
 
         info!(
+            client_ip = ctx.client_identity().client_ip_field(),
+            upstream_request_id = ctx.client_identity().upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq,
+            scan_end_tx_seq,
             filtered,
             limit_items,
             ?ordering,
@@ -741,6 +755,7 @@ mod tests {
                     checkpoint: 0,
                     epoch: 0,
                 },
+                Default::default(),
             )
             .unwrap();
         let mut request = ListTransactionsRequest::default();

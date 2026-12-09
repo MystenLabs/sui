@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::task::Context;
 use std::task::Poll;
+use std::task::ready;
+use std::time::Instant;
 
 use async_graphql::Request;
 use async_graphql::Response;
@@ -30,11 +33,16 @@ use async_graphql::parser::types::ExecutableDocument;
 use async_graphql::parser::types::OperationType;
 use axum::http::HeaderMap;
 use axum::http::HeaderName;
+use futures::Stream;
 use pin_project::pin_project;
 use pin_project::pinned_drop;
 use prometheus::HistogramTimer;
 use serde_json::json;
+use sui_indexer_alt_reader::kv_loader::KvLoadCounts;
+use sui_types::traffic_control::ClientIdSource;
+use sui_types::traffic_control::client_ip_from_forwarded_for;
 use tracing::debug;
+use tracing::field::display;
 use tracing::info;
 use tracing::log::Level;
 use tracing::log::log_enabled;
@@ -49,8 +57,19 @@ use crate::error::error_codes;
 use crate::error::fill_error_code;
 use crate::metrics::RpcMetrics;
 
+/// The name of the response header that carries the request's unique id. The id appears in the
+/// logs, and calls that GraphQL makes on the request's behalf to the fullnode and to kv-rpc carry
+/// it under the same header name, so those services can log it too.
+pub(crate) const REQUEST_ID_HEADER_NAME: &str = "x-sui-rpc-request-id";
+
 /// This custom response header contains a unique request-id used for debugging and appears in the logs.
-pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-sui-rpc-request-id");
+pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER_NAME);
+
+/// Header whose entries name the client and the proxies a request passed through.
+const X_FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
+
+/// Longest `x-forwarded-for` value logged; longer values are cut at a character boundary.
+const MAX_FORWARDED_FOR_BYTES: usize = 256;
 
 /// Header identifying the SDK that issued the request. The value flows into the
 /// `client_sdk_type` Prometheus label, matched against `SDK_TYPE_WHITELIST`. Add a new entry to
@@ -77,8 +96,18 @@ const CLIENT_LABEL_OTHER: &str = "other";
 #[derive(Clone)]
 pub(crate) struct Session {
     pub uuid: Uuid,
+    /// The peer address of the connection the request arrived on.
     pub addr: SocketAddr,
+    /// The client's IP address, resolved according to `LoggingConfig::client_id_source`. `None`
+    /// if it could not be resolved.
+    pub client_ip: Option<IpAddr>,
+    /// The raw `x-forwarded-for` header, lines joined by `", "` and capped at
+    /// [`MAX_FORWARDED_FOR_BYTES`], kept only when `client_id_source` is `x-forwarded-for`, so
+    /// operators can find the right number of hops from the logs.
+    pub forwarded_for: Option<String>,
     pub client: ClientInfo,
+    /// The keys that this request asked `KvLoader` to load.
+    pub kv_load_counts: Arc<KvLoadCounts>,
 }
 
 /// Information about the SDK that issued the request, extracted from request headers. Lives on
@@ -119,16 +148,65 @@ impl Session {
         Self {
             uuid: Uuid::new_v4(),
             addr,
+            client_ip: None,
+            forwarded_for: None,
             client: ClientInfo::default(),
+            kv_load_counts: Arc::default(),
         }
     }
 
-    /// Builder used at the HTTP entry point to attach client identifiers extracted from request
-    /// headers. All other code paths keep the default (empty) `ClientInfo`.
-    pub(crate) fn with_client_info(mut self, client: ClientInfo) -> Self {
-        self.client = client;
-        self
+    /// The session for a request received over HTTP from the peer at `addr`. The client IP and
+    /// SDK identifiers are resolved from `addr` and the request's headers.
+    pub(crate) fn from_http_request(
+        addr: SocketAddr,
+        headers: &HeaderMap,
+        config: &LoggingConfig,
+    ) -> Self {
+        Self {
+            client_ip: client_ip(&config.client_id_source, addr, headers),
+            forwarded_for: match config.client_id_source {
+                ClientIdSource::SocketAddr => None,
+                ClientIdSource::XForwardedFor(_) => forwarded_for_for_logging(headers),
+            },
+            client: ClientInfo::from_headers(headers, config),
+            ..Self::new(addr)
+        }
     }
+}
+
+/// The client's IP address according to `source`. With `x-forwarded-for`, the address comes only
+/// from that header. There is no client IP if the header is missing, is not valid UTF-8, has too
+/// few entries, or holds an entry that is not an IP address, or if the configured number of hops
+/// is 0. The peer address is not used in those cases, because it belongs to a proxy.
+fn client_ip(source: &ClientIdSource, addr: SocketAddr, headers: &HeaderMap) -> Option<IpAddr> {
+    let num_hops = match source {
+        ClientIdSource::SocketAddr => return Some(addr.ip()),
+        ClientIdSource::XForwardedFor(num_hops) => *num_hops,
+    };
+
+    let header_lines = headers
+        .get_all(X_FORWARDED_FOR_HEADER)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .collect::<Option<Vec<_>>>()?;
+
+    client_ip_from_forwarded_for(&header_lines, num_hops).ok()
+}
+
+/// The `x-forwarded-for` header lines joined by `", "` and capped at [`MAX_FORWARDED_FOR_BYTES`],
+/// or `None` without the header.
+fn forwarded_for_for_logging(headers: &HeaderMap) -> Option<String> {
+    let mut lines = headers.get_all(X_FORWARDED_FOR_HEADER).iter();
+    let mut joined = String::from_utf8_lossy(lines.next()?.as_bytes()).into_owned();
+    for line in lines {
+        if joined.len() >= MAX_FORWARDED_FOR_BYTES {
+            break;
+        }
+        joined.push_str(", ");
+        joined.push_str(&String::from_utf8_lossy(line.as_bytes()));
+    }
+    joined.truncate(joined.floor_char_boundary(MAX_FORWARDED_FOR_BYTES));
+    Some(joined)
 }
 
 impl ClientInfo {
@@ -294,17 +372,23 @@ where
         ext.metrics.queries_in_flight.dec();
 
         // SAFETY: This is set by `prepare_request`.
-        let Session { uuid, addr, client } = ext.session.get().unwrap();
-        let client_sdk_type = client.sdk_type.as_deref().unwrap_or("");
-        let client_sdk_version = client.sdk_version.as_deref().unwrap_or("");
+        let session = ext.session.get().unwrap();
+        let Session { uuid, addr, .. } = session;
+        let client_ip = session.client_ip.map(display);
+        let forwarded_for = session.forwarded_for.as_deref();
+        let client_sdk_type = session.client.sdk_type.as_deref().unwrap_or("");
+        let client_sdk_version = session.client.sdk_version.as_deref().unwrap_or("");
+        let kv_checkpoints_loaded = session.kv_load_counts.checkpoints();
+        let kv_objects_loaded = session.kv_load_counts.objects();
+        let kv_transactions_loaded = session.kv_load_counts.transactions();
         let request_id = uuid.to_string().try_into().unwrap();
         resp.http_headers.insert(REQUEST_ID_HEADER, request_id);
 
         if resp.is_ok() {
             if log_enabled!(Level::Debug) {
-                debug!(request_id = %uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, query = ext.query.get().unwrap(), response = %json!(resp), "Request succeeded");
+                debug!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, query = ext.query.get().unwrap(), response = %json!(resp), "Request succeeded");
             } else {
-                info!(request_id = %uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, "Request succeeded");
+                info!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, "Request succeeded");
             }
             ext.metrics.queries_succeeded.inc();
         } else {
@@ -314,11 +398,11 @@ where
 
             // Log internal errors, timeouts, and unknown errors at a higher log level than other errors.
             if is_loud_query(&codes) {
-                warn!(request_id = %uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, query = ext.query.get().unwrap(), response = %json!(resp), "Request failed");
+                warn!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, query = ext.query.get().unwrap(), response = %json!(resp), "Request failed");
             } else if log_enabled!(Level::Debug) {
-                debug!(request_id = %uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, query = ext.query.get().unwrap(), response = %json!(resp), "Request failed");
+                debug!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, query = ext.query.get().unwrap(), response = %json!(resp), "Request failed");
             } else {
-                info!(request_id = %uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, ?codes, "Request failed");
+                info!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, ?codes, "Request failed");
             }
 
             if codes.is_empty() {
@@ -341,14 +425,98 @@ where
 impl<F> PinnedDrop for MetricsFuture<F> {
     fn drop(self: Pin<&mut Self>) {
         if let Some(RequestMetrics { timer, ext }) = self.project().metrics.take() {
-            let Session { uuid, addr, client } = ext.session.get().unwrap();
-            let client_sdk_type = client.sdk_type.as_deref().unwrap_or("");
-            let client_sdk_version = client.sdk_version.as_deref().unwrap_or("");
+            let session = ext.session.get().unwrap();
+            let Session { uuid, addr, .. } = session;
+            let client_ip = session.client_ip.map(display);
+            let forwarded_for = session.forwarded_for.as_deref();
+            let client_sdk_type = session.client.sdk_type.as_deref().unwrap_or("");
+            let client_sdk_version = session.client.sdk_version.as_deref().unwrap_or("");
+            let kv_checkpoints_loaded = session.kv_load_counts.checkpoints();
+            let kv_objects_loaded = session.kv_load_counts.objects();
+            let kv_transactions_loaded = session.kv_load_counts.transactions();
             let elapsed_ms = timer.stop_and_record() * 1000.0;
             ext.metrics.queries_in_flight.dec();
             ext.metrics.queries_cancelled.inc();
-            info!(%uuid, %addr, elapsed_ms, client_sdk_type, client_sdk_version, "Request cancelled");
+            info!(request_id = %uuid, client_ip, forwarded_for, %addr, elapsed_ms, client_sdk_type, client_sdk_version, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, "Request cancelled");
         }
+    }
+}
+
+/// Logs the start of a subscription when created and its end when dropped. The subscription's
+/// response stream owns it, so the end line is logged when the stream finishes, or when the stream
+/// is dropped because the client disconnected or the server is shutting down.
+pub(crate) struct SubscriptionLog {
+    session: Session,
+    started: Instant,
+    payloads_sent: u64,
+    stream_ended: bool,
+}
+
+/// A subscription's response stream, which counts the payloads it yields in a `SubscriptionLog`.
+#[pin_project]
+pub(crate) struct LoggedSubscription<S> {
+    #[pin]
+    inner: S,
+    log: SubscriptionLog,
+}
+
+impl SubscriptionLog {
+    pub(crate) fn start(session: Session) -> Self {
+        let Session { uuid, addr, .. } = &session;
+        let client_ip = session.client_ip.map(display);
+        let forwarded_for = session.forwarded_for.as_deref();
+        let client_sdk_type = session.client.sdk_type.as_deref().unwrap_or("");
+        let client_sdk_version = session.client.sdk_version.as_deref().unwrap_or("");
+        info!(request_id = %uuid, client_ip, forwarded_for, %addr, client_sdk_type, client_sdk_version, "Subscription started");
+
+        Self {
+            session,
+            started: Instant::now(),
+            payloads_sent: 0,
+            stream_ended: false,
+        }
+    }
+}
+
+impl Drop for SubscriptionLog {
+    fn drop(&mut self) {
+        let Self {
+            session,
+            started,
+            payloads_sent,
+            stream_ended,
+        } = &*self;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let end_reason = if *stream_ended {
+            "stream-ended"
+        } else {
+            "dropped"
+        };
+        let kv_checkpoints_loaded = session.kv_load_counts.checkpoints();
+        let kv_objects_loaded = session.kv_load_counts.objects();
+        let kv_transactions_loaded = session.kv_load_counts.transactions();
+        info!(request_id = %session.uuid, elapsed_ms, payloads_sent = *payloads_sent, end_reason, kv_checkpoints_loaded, kv_objects_loaded, kv_transactions_loaded, "Subscription ended");
+    }
+}
+
+impl<S> LoggedSubscription<S> {
+    pub(crate) fn new(inner: S, log: SubscriptionLog) -> Self {
+        Self { inner, log }
+    }
+}
+
+impl<S: Stream> Stream for LoggedSubscription<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        let this = self.project();
+        let item = ready!(this.inner.poll_next(cx));
+        if item.is_some() {
+            this.log.payloads_sent += 1;
+        } else {
+            this.log.stream_ended = true;
+        }
+        Poll::Ready(item)
     }
 }
 
@@ -596,12 +764,84 @@ mod tests {
                 "rust".to_string(),
                 BTreeSet::from(["1.69.0".to_string()]),
             )]),
+            ..Default::default()
         };
 
         let info = ClientInfo::from_headers(&headers, &config);
 
         assert_eq!(info.sdk_type.as_deref(), Some("rust"));
         assert_eq!(info.sdk_version.as_deref(), Some("1.69.0"));
+    }
+
+    /// Headers holding one `x-forwarded-for` line per element of `lines`, in order.
+    fn forwarded_for(lines: &[&[u8]]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(
+                X_FORWARDED_FOR_HEADER,
+                HeaderValue::from_bytes(line).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn client_ip_socket_addr_uses_peer_and_ignores_forwarded_for() {
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let headers = forwarded_for(&[b"1.1.1.1"]);
+
+        assert_eq!(
+            client_ip(&ClientIdSource::SocketAddr, peer, &headers),
+            Some(peer.ip()),
+        );
+    }
+
+    #[test]
+    fn client_ip_forwarded_for_counts_hops_across_header_lines() {
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let headers = forwarded_for(&[b"1.1.1.1, 2.2.2.2", b"3.3.3.3:5000"]);
+        let with_hops = |hops| client_ip(&ClientIdSource::XForwardedFor(hops), peer, &headers);
+
+        assert_eq!(with_hops(1), Some("3.3.3.3".parse().unwrap()));
+        assert_eq!(with_hops(2), Some("2.2.2.2".parse().unwrap()));
+        assert_eq!(with_hops(3), Some("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn client_ip_forwarded_for_never_falls_back_to_peer() {
+        let peer: SocketAddr = "10.0.0.1:4000".parse().unwrap();
+        let two_hops = ClientIdSource::XForwardedFor(2);
+
+        // The header is missing.
+        assert_eq!(client_ip(&two_hops, peer, &HeaderMap::new()), None);
+        // The header has fewer entries than hops.
+        assert_eq!(
+            client_ip(&two_hops, peer, &forwarded_for(&[b"1.1.1.1"])),
+            None
+        );
+        // The selected entry is not an IP address.
+        assert_eq!(
+            client_ip(&two_hops, peer, &forwarded_for(&[b"unknown, 2.2.2.2"])),
+            None,
+        );
+        // A header line is not valid UTF-8, even though it is not the one that holds the entry.
+        assert_eq!(
+            client_ip(
+                &two_hops,
+                peer,
+                &forwarded_for(&[b"\xff", b"1.1.1.1, 2.2.2.2"])
+            ),
+            None,
+        );
+        // Zero hops only discovers the hop count.
+        assert_eq!(
+            client_ip(
+                &ClientIdSource::XForwardedFor(0),
+                peer,
+                &forwarded_for(&[b"1.1.1.1, 2.2.2.2"]),
+            ),
+            None,
+        );
     }
 
     #[test]

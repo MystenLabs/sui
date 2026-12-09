@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::ClientIdentity;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::ledger_service::get_checkpoint::read_stored_checkpoint;
@@ -48,6 +49,7 @@ use super::bitmap_scan::TX_BITMAP_BUCKET_SIZE;
 use super::bitmap_scan::drain_bitmap_hits_with_budget;
 use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
+use super::chunked_scan::ResolvedScanRange;
 use super::chunked_scan::ScanChunkDone;
 use super::chunked_scan::cancelled;
 use super::chunked_scan::scan_limit_or_range;
@@ -86,6 +88,7 @@ pub(crate) type ListCheckpointsStream =
 
 pub(crate) async fn list_checkpoints(
     service: RpcService,
+    client_identity: ClientIdentity,
     request: ListCheckpointsRequest,
 ) -> Result<ListCheckpointsStream, RpcError> {
     let started = Instant::now();
@@ -123,10 +126,12 @@ pub(crate) async fn list_checkpoints(
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let resolved_scan = ResolvedScanRange::default();
     let initial_state = CheckpointScanState::Init {
         start_checkpoint,
         end_checkpoint,
         filter_query,
+        resolved_scan: resolved_scan.clone(),
     };
 
     Ok(async_stream::try_stream! {
@@ -211,6 +216,12 @@ pub(crate) async fn list_checkpoints(
             request_metrics.observe_yield_wait(yield_started);
         }
         info!(
+            client_ip = client_identity.client_ip_field(),
+            upstream_request_id = client_identity.upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start = resolved_scan.start(),
+            scan_end = resolved_scan.end(),
             filtered,
             limit_items,
             ?ordering,
@@ -257,6 +268,7 @@ enum CheckpointScanState {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
         filter_query: Option<BitmapQuery>,
+        resolved_scan: ResolvedScanRange,
     },
     Unfiltered {
         range: Range<u64>,
@@ -294,6 +306,7 @@ fn next_checkpoint_chunk(
             start_checkpoint,
             end_checkpoint,
             filter_query,
+            resolved_scan,
         } => {
             let checkpoint_range = ResolvedCheckpointRange::from_request(
                 start_checkpoint,
@@ -337,6 +350,7 @@ fn next_checkpoint_chunk(
                 cp_range.apply_serving_floor(floor, floor, &options)?;
             }
             let range = cp_range.range();
+            resolved_scan.record(range.clone());
             let range_end = |cp_range: &ResolvedScan<u64>| {
                 cp_range.range_end(&window, &options, |checkpoint, _| Position::Checkpoints {
                     checkpoint,

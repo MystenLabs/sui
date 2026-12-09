@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::ClientIdentity;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::ledger_service::get_transaction::render_executed_transaction;
@@ -48,6 +49,7 @@ use super::bitmap_scan::TX_BITMAP_BUCKET_SIZE;
 use super::bitmap_scan::drain_bitmap_hits_with_budget;
 use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
+use super::chunked_scan::ResolvedScanRange;
 use super::chunked_scan::ScanChunkDone;
 use super::chunked_scan::cancelled;
 use super::chunked_scan::scan_limit_or_range;
@@ -82,6 +84,7 @@ pub(crate) type ListTransactionsStream =
 
 pub(crate) async fn list_transactions(
     service: RpcService,
+    client_identity: ClientIdentity,
     request: ListTransactionsRequest,
 ) -> Result<ListTransactionsStream, RpcError> {
     let started = Instant::now();
@@ -120,11 +123,13 @@ pub(crate) async fn list_transactions(
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let resolved_scan = ResolvedScanRange::default();
     let initial_state = TransactionScanState::Init {
         start_checkpoint,
         end_checkpoint,
         positions,
         filter_query,
+        resolved_scan: resolved_scan.clone(),
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
@@ -211,6 +216,12 @@ pub(crate) async fn list_transactions(
             request_metrics.observe_yield_wait(yield_started);
         }
         info!(
+            client_ip = client_identity.client_ip_field(),
+            upstream_request_id = client_identity.upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq = resolved_scan.start(),
+            scan_end_tx_seq = resolved_scan.end(),
             filtered,
             limit_items,
             ?ordering,
@@ -260,6 +271,7 @@ enum TransactionScanState {
         end_checkpoint: Option<u64>,
         positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
+        resolved_scan: ResolvedScanRange,
     },
     Unfiltered {
         range: Range<u64>,
@@ -302,6 +314,7 @@ fn next_transaction_chunk(
                 end_checkpoint,
                 positions,
                 filter_query,
+                resolved_scan,
             } => {
                 let checkpoint_range = ResolvedCheckpointRange::from_request(
                     start_checkpoint,
@@ -318,6 +331,7 @@ fn next_transaction_chunk(
                 )?;
                 let entry_checkpoint = tx_range.entry_checkpoint;
                 let range = tx_range.range();
+                resolved_scan.record(range.clone());
                 if range.is_empty() {
                     return Ok(TransactionChunkDone {
                         items: Vec::new(),

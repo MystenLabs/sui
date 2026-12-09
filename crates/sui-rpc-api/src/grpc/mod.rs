@@ -74,6 +74,12 @@ impl Services {
             // trailers-only DeadlineExceeded response is translated for
             // grpc-web clients too.
             .layer(layer_fn(move |service| GrpcTimeout::new(service, timeout)))
+            // Inside `GrpcWebLayer`, so it reads the status from standard gRPC trailers and counts
+            // gRPC frames for grpc-web(-text) requests too, and outside the timeout, so it logs the
+            // timeout's `DeadlineExceeded`.
+            .layer(sui_http::middleware::callback::CallbackLayer::new(
+                crate::MakeAccessLog,
+            ))
             .layer(tonic_web::GrpcWebLayer::new())
     }
 }

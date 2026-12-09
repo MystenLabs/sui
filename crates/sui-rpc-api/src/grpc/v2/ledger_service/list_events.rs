@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::ClientIdentity;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::render::RenderContext;
@@ -44,6 +45,7 @@ use crate::read_mask_defaults;
 use super::bitmap_scan::PendingBitmapBucket;
 use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
+use super::chunked_scan::ResolvedScanRange;
 use super::chunked_scan::ScanChunkDone;
 use super::chunked_scan::cancelled;
 use super::chunked_scan::scan_limit_or_range;
@@ -77,6 +79,7 @@ fn resolution(read_mask: &FieldMaskTree) -> &'static str {
 
 pub(crate) async fn list_events(
     service: RpcService,
+    client_identity: ClientIdentity,
     request: ListEventsRequest,
 ) -> Result<ListEventsStream, RpcError> {
     let started = Instant::now();
@@ -115,11 +118,13 @@ pub(crate) async fn list_events(
         .map(|filter| event_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let resolved_scan = ResolvedScanRange::default();
     let initial_state = EventScanState::Init {
         start_checkpoint,
         end_checkpoint,
         positions,
         filter_query,
+        resolved_scan: resolved_scan.clone(),
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
@@ -206,6 +211,12 @@ pub(crate) async fn list_events(
             request_metrics.observe_yield_wait(yield_started);
         }
         info!(
+            client_ip = client_identity.client_ip_field(),
+            upstream_request_id = client_identity.upstream_request_id.as_deref(),
+            start_checkpoint,
+            end_checkpoint,
+            scan_start_tx_seq = resolved_scan.start(),
+            scan_end_tx_seq = resolved_scan.end(),
             filtered,
             limit_items,
             ?ordering,
@@ -255,6 +266,7 @@ enum EventScanState {
         end_checkpoint: Option<u64>,
         positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
+        resolved_scan: ResolvedScanRange,
     },
     Unfiltered {
         bounds: IntraTxScanBounds,
@@ -300,6 +312,7 @@ fn next_event_chunk(
             end_checkpoint,
             positions,
             filter_query,
+            resolved_scan,
         } => {
             let checkpoint_range = ResolvedCheckpointRange::from_request(
                 start_checkpoint,
@@ -318,6 +331,9 @@ fn next_event_chunk(
                 return Err(cancelled());
             }
             let bounds = event_range.bounds;
+            if let Some(tx_range) = bounds.tx_range() {
+                resolved_scan.record(tx_range);
+            }
             if event_range.is_empty() {
                 return Ok(EventChunkDone {
                     items: Vec::new(),

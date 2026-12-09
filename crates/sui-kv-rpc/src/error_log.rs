@@ -60,11 +60,14 @@ impl MakeCallbackHandler for MakeServerErrorLog {
         let req_handler = ServerErrorLogRequest {
             request_body_failed: request_body_failed.clone(),
         };
+        let identity = request.extensions.get::<sui_rpc_api::ClientIdentity>();
         let resp_handler = ServerErrorLog {
             uri: request.uri.clone(),
             start: Instant::now(),
             messages_sent: 0,
             request_body_failed,
+            client_ip: identity.and_then(|identity| identity.client_ip),
+            upstream_request_id: identity.and_then(|identity| identity.upstream_request_id.clone()),
         };
         (req_handler, resp_handler)
     }
@@ -93,6 +96,10 @@ pub(crate) struct ServerErrorLog {
     messages_sent: u64,
     /// Whether polling the inbound request body yielded a transport error.
     request_body_failed: Arc<AtomicBool>,
+    /// The client IP from the request's `ClientIdentity`, which `ClientIdentityLayer` resolves
+    /// outside this layer.
+    client_ip: Option<std::net::IpAddr>,
+    upstream_request_id: Option<String>,
 }
 
 impl ServerErrorLog {
@@ -104,6 +111,8 @@ impl ServerErrorLog {
             method = self.uri.path(),
             ?code,
             ended_in,
+            client_ip = self.client_ip.map(tracing::field::display),
+            upstream_request_id = self.upstream_request_id.as_deref(),
             messages_sent = self.messages_sent,
             elapsed_ms = self.start.elapsed().as_millis() as u64,
             suppressed,

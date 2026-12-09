@@ -14,6 +14,7 @@ use sui_protocol_config::ProtocolConfig;
 use sui_protocol_config::max_across_protocol;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SuiAddress;
+use sui_types::traffic_control::ClientIdSource;
 
 use crate::extensions::query_limits::QueryLimitsConfig;
 use crate::extensions::timeout::TimeoutConfig;
@@ -365,12 +366,21 @@ pub struct LoggingConfig {
     /// Versions outside this list map to `"other"`. Add an entry only when explicitly tracking
     /// adoption or retention of a specific SDK version.
     pub sdk_version_allowlist: BTreeMap<String, BTreeSet<String>>,
+
+    /// Where request logs read the client's IP address from: the connection's peer address
+    /// (`"socket-addr"`), or the `x-forwarded-for` entry the given number of hops from the right
+    /// (`{ x-forwarded-for = N }`). A request whose `x-forwarded-for` header cannot supply that
+    /// entry is logged without a client IP. With `x-forwarded-for`, request logs also include the
+    /// raw header as `forwarded_for`; `{ x-forwarded-for = 0 }` logs no client IP and helps find
+    /// the number of hops from those lines.
+    pub client_id_source: ClientIdSource,
 }
 
 #[derive(Default, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct LoggingLayer {
     pub sdk_version_allowlist: Option<BTreeMap<String, BTreeSet<String>>>,
+    pub client_id_source: Option<ClientIdSource>,
 }
 
 impl LoggingLayer {
@@ -379,6 +389,7 @@ impl LoggingLayer {
             sdk_version_allowlist: self
                 .sdk_version_allowlist
                 .unwrap_or(base.sdk_version_allowlist),
+            client_id_source: self.client_id_source.unwrap_or(base.client_id_source),
         }
     }
 }
@@ -387,6 +398,7 @@ impl From<LoggingConfig> for LoggingLayer {
     fn from(value: LoggingConfig) -> Self {
         Self {
             sdk_version_allowlist: Some(value.sdk_version_allowlist),
+            client_id_source: Some(value.client_id_source),
         }
     }
 }

@@ -3108,6 +3108,7 @@ async fn build_http_servers(
         }
 
         rpc_service.with_metrics(prometheus_registry);
+        rpc_service.with_client_id_source(rpc_client_id_source(config));
         rpc_service.with_subscription_service(subscription_service_handle);
 
         if let Some(transaction_orchestrator) = transaction_orchestrator {
@@ -3249,10 +3250,21 @@ async fn build_validator_rpc_router(
     rpc_service.with_server_version(server_version);
     rpc_service.with_config(rpc_config);
     rpc_service.with_metrics(prometheus_registry);
+    rpc_service.with_client_id_source(rpc_client_id_source(config));
     rpc_service.with_subscription_service(subscription_service_handle);
     rpc_service.with_validator_role();
 
     Ok((rpc_service.into_router().await, channels.checkpoint_sender))
+}
+
+/// How the RPC service resolves each request's client IP for its log lines: the traffic-control
+/// policy's `client-id-source`, so the node is configured once for the proxies in front of it.
+fn rpc_client_id_source(config: &NodeConfig) -> sui_types::traffic_control::ClientIdSource {
+    config
+        .policy_config
+        .as_ref()
+        .map(|policy| policy.client_id_source.clone())
+        .unwrap_or_default()
 }
 
 fn with_rpc_http_layers(router: axum::Router) -> axum::Router {

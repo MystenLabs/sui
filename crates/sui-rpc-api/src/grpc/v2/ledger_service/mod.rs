@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::ClientIdentity;
 use crate::RpcService;
 
 use sui_rpc::proto::sui::rpc::v2::BatchGetObjectsRequest;
@@ -46,6 +47,7 @@ mod list_object_versions;
 mod list_transactions;
 mod object_set;
 mod query_end;
+pub mod request_summary;
 mod stream;
 pub use get_epoch::{protocol_config_from_parts, protocol_config_to_proto, set_epoch_end_fields};
 pub use get_object::ObjectSelector;
@@ -77,13 +79,14 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<BatchGetObjectsRequest>,
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
+        let summary = request_summary::batch(request.get_ref().requests.len());
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             get_object::batch_get_objects(&service, request.into_inner())
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_objects task failed: {e}")))?
-        .map(tonic::Response::new)
+        .map(|response| summary.attach(tonic::Response::new(response)))
         .map_err(Into::into)
     }
 
@@ -91,12 +94,15 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListObjectVersionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListObjectVersionsResponse>>, tonic::Status> {
+        let request = request.into_inner();
+        let summary = request_summary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_object_versions",
             self.config.ledger_history().list_object_versions().timeout,
-            list_object_versions::list_object_versions(self.clone(), request.into_inner()),
+            list_object_versions::list_object_versions(self.clone(), request),
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn get_transaction(
@@ -112,13 +118,14 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<BatchGetTransactionsRequest>,
     ) -> Result<tonic::Response<BatchGetTransactionsResponse>, tonic::Status> {
+        let summary = request_summary::batch(request.get_ref().digests.len());
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             get_transaction::batch_get_transactions(&service, request.into_inner())
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_transactions task failed: {e}")))?
-        .map(tonic::Response::new)
+        .map(|response| summary.attach(tonic::Response::new(response)))
         .map_err(Into::into)
     }
 
@@ -126,8 +133,9 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
+        let summary = request_summary::get_checkpoint(request.get_ref());
         get_checkpoint::get_checkpoint(self, request.into_inner())
-            .map(tonic::Response::new)
+            .map(|response| summary.attach(tonic::Response::new(response)))
             .map_err(Into::into)
     }
 
@@ -153,35 +161,47 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<ListCheckpointsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListCheckpointsResponse>>, tonic::Status> {
+        let client_identity = ClientIdentity::of(&request);
+        let request = request.into_inner();
+        let summary = request_summary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_checkpoints",
             self.config.ledger_history().list_checkpoints().timeout,
-            list_checkpoints::list_checkpoints(self.clone(), request.into_inner()),
+            list_checkpoints::list_checkpoints(self.clone(), client_identity, request),
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn list_transactions(
         &self,
         request: tonic::Request<ListTransactionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListTransactionsResponse>>, tonic::Status> {
+        let client_identity = ClientIdentity::of(&request);
+        let request = request.into_inner();
+        let summary = request_summary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_transactions",
             self.config.ledger_history().list_transactions().timeout,
-            list_transactions::list_transactions(self.clone(), request.into_inner()),
+            list_transactions::list_transactions(self.clone(), client_identity, request),
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn list_events(
         &self,
         request: tonic::Request<ListEventsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListEventsResponse>>, tonic::Status> {
+        let client_identity = ClientIdentity::of(&request);
+        let request = request.into_inner();
+        let summary = request_summary::list(request.start_checkpoint, request.end_checkpoint);
         serve_list_stream(
             "list_events",
             self.config.ledger_history().list_events().timeout,
-            list_events::list_events(self.clone(), request.into_inner()),
+            list_events::list_events(self.clone(), client_identity, request),
         )
         .await
+        .map(|response| summary.attach(response))
     }
 }

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize, de::Deserializer};
 use serde_with::serde_as;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 // These values set to loosely attempt to limit
@@ -69,6 +70,53 @@ pub enum ClientIdSource {
     #[default]
     SocketAddr,
     XForwardedFor(usize),
+}
+
+/// Why [`client_ip_from_forwarded_for`] could not select a client IP.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ForwardedForError {
+    /// `x-forwarded-for: 0` is configured, which only discovers the hop count.
+    #[error("x-forwarded-for: 0 is configured; set the number of hops")]
+    HopsNotConfigured,
+    #[error("x-forwarded-for has {entries} entries, fewer than the {num_hops} configured hops")]
+    TooFewEntries { entries: usize, num_hops: usize },
+    #[error("x-forwarded-for entry {0:?} is not an IP address or socket address")]
+    InvalidIp(String),
+}
+
+/// Selects the client IP from the `x-forwarded-for` header lines of one request.
+///
+/// `header_lines` are the header's values in the order received. Their comma-separated entries
+/// form one list, and the client IP is the entry `num_hops` positions from its right end: each
+/// proxy the operator controls appends the address it received the request from, so entries
+/// further left were written by the client or by proxies the operator does not control.
+/// An entry may be an IP address or a socket address.
+pub fn client_ip_from_forwarded_for(
+    header_lines: &[&str],
+    num_hops: usize,
+) -> Result<IpAddr, ForwardedForError> {
+    let Some(hops_from_right) = num_hops.checked_sub(1) else {
+        return Err(ForwardedForError::HopsNotConfigured);
+    };
+    let Some(entry) = header_lines
+        .iter()
+        .rev()
+        .flat_map(|line| line.rsplit(','))
+        .nth(hops_from_right)
+    else {
+        return Err(ForwardedForError::TooFewEntries {
+            entries: header_lines
+                .iter()
+                .map(|line| line.split(',').count())
+                .sum(),
+            num_hops,
+        });
+    };
+    let entry = entry.trim();
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .map_err(|_| ForwardedForError::InvalidIp(entry.to_owned()))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -335,4 +383,60 @@ pub fn default_dry_run() -> bool {
 
 pub fn default_spam_sample_rate() -> Weight {
     Weight::new(0.2).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn client_ip_from_forwarded_for_counts_hops_from_the_right() {
+        let cases: &[(&[&str], usize, Result<IpAddr, ForwardedForError>)] = &[
+            (&["1.1.1.1"], 1, Ok(ip("1.1.1.1"))),
+            // The client forged a leading entry; the operator's two proxies appended the rest.
+            (&["6.6.6.6, 1.1.1.1, 34.1.1.1"], 2, Ok(ip("1.1.1.1"))),
+            (&["1.1.1.1,34.1.1.1"], 2, Ok(ip("1.1.1.1"))),
+            (&["  1.1.1.1  ,  34.1.1.1 "], 2, Ok(ip("1.1.1.1"))),
+            (&["2001:db8::1, 34.1.1.1"], 2, Ok(ip("2001:db8::1"))),
+            (&["[2001:db8::1]:443"], 1, Ok(ip("2001:db8::1"))),
+            (&["1.1.1.1:5000"], 1, Ok(ip("1.1.1.1"))),
+            // Entries of every header line form one list, in order.
+            (&["6.6.6.6", "1.1.1.1, 34.1.1.1"], 2, Ok(ip("1.1.1.1"))),
+            (&["6.6.6.6, 1.1.1.1", "34.1.1.1"], 2, Ok(ip("1.1.1.1"))),
+            (
+                &["1.1.1.1"],
+                2,
+                Err(ForwardedForError::TooFewEntries {
+                    entries: 1,
+                    num_hops: 2,
+                }),
+            ),
+            (
+                &[],
+                1,
+                Err(ForwardedForError::TooFewEntries {
+                    entries: 0,
+                    num_hops: 1,
+                }),
+            ),
+            (&["1.1.1.1"], 0, Err(ForwardedForError::HopsNotConfigured)),
+            (
+                &["unknown, 34.1.1.1"],
+                2,
+                Err(ForwardedForError::InvalidIp("unknown".to_owned())),
+            ),
+            (&[""], 1, Err(ForwardedForError::InvalidIp(String::new()))),
+        ];
+        for (lines, num_hops, expected) in cases {
+            assert_eq!(
+                &client_ip_from_forwarded_for(lines, *num_hops),
+                expected,
+                "lines {lines:?}, num_hops {num_hops}"
+            );
+        }
+    }
 }

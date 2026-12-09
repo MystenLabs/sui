@@ -239,6 +239,8 @@ async fn main() -> Result<()> {
         metrics_registry: Some(registry),
         enable_reflection: true,
         plaintext_address: config.plaintext_address().map(str::parse).transpose()?,
+        client_id_source: config.client_id_source(),
+        plaintext_client_id_source: config.plaintext_client_id_source(),
     };
 
     let health = server.health();
