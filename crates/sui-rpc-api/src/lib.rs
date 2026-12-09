@@ -228,11 +228,14 @@ impl RpcService {
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
 
         // The task refreshing the heights stops once the router's wait layer, which holds their
-        // receiver, is dropped.
+        // receivers, is dropped.
         let published_heights = self.height_changes.take().map(|changes| {
             monotonic_read::spawn_fullnode_heights_task(
                 self.reader.inner().clone(),
                 changes,
+                self.subscription_service
+                    .as_ref()
+                    .map(|service| service.handle.delivered_height.clone()),
                 self.monotonic_read_metrics.clone(),
             )
         });

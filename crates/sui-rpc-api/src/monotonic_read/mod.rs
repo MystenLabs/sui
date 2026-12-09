@@ -10,9 +10,10 @@
 //!
 //! - The method table ([`method_entry`]) maps every gRPC method the fullnode mounts to its
 //!   [`MethodGroup`], which names the height its requests wait for.
-//! - [`GroupHeights`] holds each group's current [`GroupHeight`], published as one value on a
-//!   `watch` channel. On the fullnode a task refreshes it from the node's stores whenever the
+//! - [`GroupHeights`] holds a `watch` receiver of each group's [`GroupHeight`]. On the fullnode a
+//!   task refreshes every group's height but Streams' from the node's stores whenever the
 //!   executed checkpoint or the rpc indexes advance ([`HeightChanges`]), and at no other time.
+//!   The subscription service publishes Streams' as it delivers each checkpoint.
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
 //!   only the method path and the headers, never read masks or selectors.
 

@@ -18,7 +18,6 @@ use prometheus::Registry;
 use prometheus::register_histogram_vec_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
 use prometheus::register_int_gauge_with_registry;
-use tokio::sync::watch;
 use tower::Layer;
 use tower::Service;
 
@@ -38,10 +37,11 @@ use crate::reader::not_ready;
 /// Holds each opted-in request until the height of its method's group reaches the request's
 /// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
 /// the floor, or the height does not reach the floor within the wait. Requests without the
-/// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
-/// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
-/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). The response to a request it held carries
-/// how long in [`MonotonicReadWait`].
+/// header, methods outside the table (`ExecuteTransaction` included), and methods of a group
+/// nothing publishes a height for pass straight through. On a server without the rpc indexes
+/// (`has_rpc_indexes` false), methods that need them are refused with `NOT_SERVED_HERE`
+/// (`no_rpc_indexes`). The response to a request it held carries how long in
+/// [`MonotonicReadWait`].
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -52,7 +52,7 @@ pub struct MonotonicReadLayer {
 }
 
 struct Admission {
-    heights: watch::Receiver<GroupHeights>,
+    heights: GroupHeights,
     has_rpc_indexes: bool,
     wait_timeout: Duration,
     max_lag: u64,
@@ -61,7 +61,7 @@ struct Admission {
 
 impl MonotonicReadLayer {
     pub fn new(
-        heights: watch::Receiver<GroupHeights>,
+        heights: GroupHeights,
         has_rpc_indexes: bool,
         wait_timeout: Duration,
         max_lag: u64,
@@ -168,9 +168,11 @@ impl Admission {
             return Err(indexes_disabled());
         }
 
-        let mut heights = self.heights.clone();
-        let current = heights.borrow_and_update().get(group);
-        let current = match current {
+        let Some(height) = self.heights.get(group) else {
+            return Ok(());
+        };
+        let mut height = height.clone();
+        let current = match *height.borrow_and_update() {
             GroupHeight::Ready(current) => current,
             GroupHeight::NotReady(cause) => return Err(self.refuse_not_ready(group, cause)),
         };
@@ -187,14 +189,12 @@ impl Admission {
         let start = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             self.wait_timeout,
-            heights.wait_for(
-                |heights| !matches!(heights.get(group), GroupHeight::Ready(h) if h < floor),
-            ),
+            height.wait_for(|height| !matches!(height, GroupHeight::Ready(h) if *h < floor)),
         )
         .await;
         *waited = Some(start.elapsed());
 
-        let after = heights.borrow().get(group);
+        let after = *height.borrow();
         match after {
             GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
@@ -302,38 +302,31 @@ mod tests {
     use crate::proto::google::rpc::Status;
     use crate::reader::assert_status_not_served_here;
     use crate::reader::assert_status_refusal;
+    use tokio::sync::watch;
 
     const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
+    const SUBSCRIBE_CHECKPOINTS: &str = "/sui.rpc.v2.SubscriptionService/SubscribeCheckpoints";
     const LIST_TRANSACTIONS: &str = "/sui.rpc.v2.LedgerService/ListTransactions";
     const EXECUTE: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
     const WAIT: Duration = Duration::from_millis(100);
 
-    fn all_at(height: GroupHeight) -> GroupHeights {
-        GroupHeights {
-            tip: height,
-            history: height,
-            live: height,
-            streams: height,
-            simulation: height,
-            non_ledger: height,
-        }
-    }
-
-    /// The heights a test's wait layer reads, with every group at `height`, or not yet published.
-    fn heights(height: Option<u64>) -> watch::Sender<GroupHeights> {
-        watch::Sender::new(height.map_or_else(GroupHeights::starting, |height| {
-            all_at(GroupHeight::Ready(height))
-        }))
+    /// The publisher of the heights a test's wait layer reads, with every group at `height`, or
+    /// not yet published.
+    fn heights(height: Option<u64>) -> watch::Sender<GroupHeight> {
+        watch::Sender::new(height.map_or(
+            GroupHeight::NotReady(NotReadyCause::Starting),
+            GroupHeight::Ready,
+        ))
     }
 
     /// Calls `path` with `headers` through a wait layer over a service that answers `OK`.
     async fn respond(
-        heights: &watch::Sender<GroupHeights>,
+        heights: impl Into<GroupHeights>,
         has_rpc_indexes: bool,
         path: &str,
         headers: &[(&str, &str)],
     ) -> http::Response<()> {
-        let layer = MonotonicReadLayer::new(heights.subscribe(), has_rpc_indexes, WAIT, 1, None);
+        let layer = MonotonicReadLayer::new(heights.into(), has_rpc_indexes, WAIT, 1, None);
         let service = layer.layer(service_fn(|_request: http::Request<()>| async {
             Ok::<_, Infallible>(http::Response::new(()))
         }));
@@ -347,7 +340,7 @@ mod tests {
     /// Calls `path` with `headers` as [`respond`] does, and returns the refusal's
     /// `google.rpc.Status`, if any.
     async fn call(
-        heights: &watch::Sender<GroupHeights>,
+        heights: impl Into<GroupHeights>,
         has_rpc_indexes: bool,
         path: &str,
         headers: &[(&str, &str)],
@@ -374,7 +367,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
             .expect_err("held while the height is below the floor");
-        heights.send_replace(all_at(GroupHeight::Ready(5)));
+        heights.send_replace(GroupHeight::Ready(5));
         response.await.unwrap();
         // Woken by the publish, not admitted by the check after its wait ran out.
         assert_eq!(start.elapsed(), Duration::from_millis(50));
@@ -407,7 +400,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), &mut response)
             .await
             .expect_err("held while the height is below the floor");
-        heights.send_replace(all_at(GroupHeight::Ready(5)));
+        heights.send_replace(GroupHeight::Ready(5));
         assert_eq!(
             waited(response.await),
             Some(MonotonicReadWait(Duration::from_millis(50)))
@@ -480,11 +473,14 @@ mod tests {
             "starting",
         );
 
-        let mut published = all_at(GroupHeight::Ready(10));
-        published.history = GroupHeight::NotReady(NotReadyCause::RestoreBackfill);
-        heights.send_replace(published);
+        heights.send_replace(GroupHeight::Ready(10));
+        let restoring = watch::Sender::new(GroupHeight::NotReady(NotReadyCause::RestoreBackfill));
+        let history_restoring = GroupHeights {
+            history: restoring.subscribe(),
+            ..GroupHeights::from(&heights)
+        };
         let status = call(
-            &heights,
+            history_restoring.clone(),
             true,
             LIST_TRANSACTIONS,
             &[(X_SUI_MIN_CHECKPOINT, "0")],
@@ -498,7 +494,7 @@ mod tests {
             "restore_backfill",
         );
         call(
-            &heights,
+            history_restoring,
             true,
             GET_CHECKPOINT,
             &[(X_SUI_MIN_CHECKPOINT, "10")],
@@ -546,6 +542,19 @@ mod tests {
             &heights,
             true,
             "/grpc.health.v1.Health/Check",
+            &[(X_SUI_MIN_CHECKPOINT, "1000")],
+        )
+        .await
+        .unwrap();
+        // Subscriptions, on a server without the subscription service.
+        let without_subscriptions = GroupHeights {
+            streams: None,
+            ..GroupHeights::from(&heights)
+        };
+        call(
+            without_subscriptions,
+            true,
+            SUBSCRIBE_CHECKPOINTS,
             &[(X_SUI_MIN_CHECKPOINT, "1000")],
         )
         .await

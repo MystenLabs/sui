@@ -13,7 +13,9 @@ pub enum MethodGroup {
     History,
     /// Reads of the live-object indexes, which hold only current state.
     Live,
-    /// `SubscriptionService`: waits before the subscription is registered.
+    /// `SubscriptionService`: waits, before the subscription is registered, until the
+    /// subscription service has delivered the floor, since a new subscription starts after the
+    /// last checkpoint delivered.
     Streams,
     /// `SimulateTransaction`: runs against the node's live state, and its gas selection reads the
     /// owned-object index.

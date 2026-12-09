@@ -254,26 +254,15 @@ mod tests {
 
         const GET_CHECKPOINT: &str = "/sui.rpc.v2.LedgerService/GetCheckpoint";
         const HELD_FOR: Duration = Duration::from_millis(100);
-        let all_at = |height| {
-            let height = GroupHeight::Ready(height);
-            GroupHeights {
-                tip: height,
-                history: height,
-                live: height,
-                streams: height,
-                simulation: height,
-                non_ledger: height,
-            }
-        };
 
         let registry = prometheus::Registry::new();
         let metrics = Arc::new(RpcMetrics::new(&registry));
         let content_types = ["application/grpc", "application/grpc-web+proto"];
         for content_type in content_types {
-            let heights = tokio::sync::watch::Sender::new(all_at(0));
+            let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
             let router = Services::new()
                 .monotonic_reads(Some(MonotonicReadLayer::new(
-                    heights.subscribe(),
+                    GroupHeights::from(&heights),
                     true,
                     Duration::from_secs(5),
                     1,
@@ -297,7 +286,7 @@ mod tests {
                 .unwrap();
             let publish = async {
                 tokio::time::sleep(HELD_FOR).await;
-                heights.send_replace(all_at(1));
+                heights.send_replace(GroupHeight::Ready(1));
             };
 
             let (response, ()) = tokio::join!(router.oneshot(request), publish);

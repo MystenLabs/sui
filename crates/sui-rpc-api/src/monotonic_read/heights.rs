@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use mysten_common::ZipDebugEqIteratorExt;
 use sui_types::storage::CheckpointIndexes;
 use sui_types::storage::RpcStateReader;
 use sui_types::storage::error::Result as StorageResult;
@@ -23,43 +24,60 @@ pub enum GroupHeight {
     NotReady(NotReadyCause),
 }
 
-/// Every group's height, published as one value on a `watch` channel, so a request reads all of
-/// them as of one refresh. Every group is [`NotReadyCause::Starting`] until the first publish.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The receivers of every method group's height. Each group has its own `watch` channel, so a
+/// change wakes only the requests waiting on that group. A group is [`NotReadyCause::Starting`]
+/// until its first publish.
+#[derive(Clone)]
 pub struct GroupHeights {
-    pub tip: GroupHeight,
-    pub history: GroupHeight,
-    pub live: GroupHeight,
-    pub streams: GroupHeight,
-    pub simulation: GroupHeight,
-    pub non_ledger: GroupHeight,
+    pub tip: watch::Receiver<GroupHeight>,
+    pub history: watch::Receiver<GroupHeight>,
+    pub live: watch::Receiver<GroupHeight>,
+    /// The highest checkpoint the subscription service has delivered, since a new subscription
+    /// starts after it. `None` without the subscription service, whose methods are then not
+    /// mounted: their requests pass through.
+    pub streams: Option<watch::Receiver<GroupHeight>>,
+    pub simulation: watch::Receiver<GroupHeight>,
+    pub non_ledger: watch::Receiver<GroupHeight>,
 }
 
 impl GroupHeights {
-    /// The value before the first publish.
-    pub fn starting() -> Self {
-        let starting = GroupHeight::NotReady(NotReadyCause::Starting);
-        Self {
-            tip: starting,
-            history: starting,
-            live: starting,
-            streams: starting,
-            simulation: starting,
-            non_ledger: starting,
-        }
-    }
-
-    /// `group`'s height.
-    pub fn get(&self, group: MethodGroup) -> GroupHeight {
+    /// The receiver of `group`'s height, `None` for a group nothing publishes.
+    pub fn get(&self, group: MethodGroup) -> Option<&watch::Receiver<GroupHeight>> {
         match group {
-            MethodGroup::Tip => self.tip,
-            MethodGroup::History => self.history,
-            MethodGroup::Live => self.live,
-            MethodGroup::Streams => self.streams,
-            MethodGroup::Simulation => self.simulation,
-            MethodGroup::NonLedger => self.non_ledger,
+            MethodGroup::Tip => Some(&self.tip),
+            MethodGroup::History => Some(&self.history),
+            MethodGroup::Live => Some(&self.live),
+            MethodGroup::Streams => self.streams.as_ref(),
+            MethodGroup::Simulation => Some(&self.simulation),
+            MethodGroup::NonLedger => Some(&self.non_ledger),
         }
     }
+}
+
+/// Heights whose every group reads `publisher`.
+#[cfg(test)]
+impl From<&watch::Sender<GroupHeight>> for GroupHeights {
+    fn from(publisher: &watch::Sender<GroupHeight>) -> Self {
+        Self {
+            tip: publisher.subscribe(),
+            history: publisher.subscribe(),
+            live: publisher.subscribe(),
+            streams: Some(publisher.subscribe()),
+            simulation: publisher.subscribe(),
+            non_ledger: publisher.subscribe(),
+        }
+    }
+}
+
+/// The heights the fullnode's heights task computes from the node's stores: every group's but
+/// Streams', which the subscription service publishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreHeights {
+    tip: GroupHeight,
+    history: GroupHeight,
+    live: GroupHeight,
+    simulation: GroupHeight,
+    non_ledger: GroupHeight,
 }
 
 /// The newest snapshot of the live-object indexes.
@@ -126,7 +144,7 @@ impl FullnodeSources {
 
     /// Each group's height, never above A: until the executor writes A, reads of the latest
     /// checkpoint still answer from below it.
-    fn group_heights(&self) -> GroupHeights {
+    fn group_heights(&self) -> StoreHeights {
         use GroupHeight::*;
 
         let executed = self.executed;
@@ -134,11 +152,10 @@ impl FullnodeSources {
         // Live included) before it reads a height, and everything else waits on A.
         let Some(indexes) = self.indexes else {
             let executed = Ready(executed);
-            return GroupHeights {
+            return StoreHeights {
                 tip: executed,
                 history: executed,
                 live: executed,
-                streams: executed,
                 simulation: executed,
                 non_ledger: executed,
             };
@@ -146,11 +163,11 @@ impl FullnodeSources {
 
         let index_empty = NotReady(NotReadyCause::IndexEmpty);
         let up_to_executed = |checkpoint: u64| checkpoint.min(executed);
-        // Reads of the latest checkpoint answer at min(A, B), streams start from the live
-        // indexes, and simulation selects gas from the owned-object index.
-        let live_tip = indexes
-            .live_indexed
-            .map_or(index_empty, |live_indexed| Ready(up_to_executed(live_indexed)));
+        // Reads of the latest checkpoint answer at min(A, B), and simulation selects gas from the
+        // owned-object index.
+        let live_tip = indexes.live_indexed.map_or(index_empty, |live_indexed| {
+            Ready(up_to_executed(live_indexed))
+        });
         // History waits on C however far C trails, so a floor at or below C is served. Only a
         // restore backfill refuses: rows below the restore checkpoint are still missing.
         let history = match indexes.indexed {
@@ -165,11 +182,10 @@ impl FullnodeSources {
             NewestSnapshot::At(checkpoint) => Ready(up_to_executed(checkpoint)),
         };
 
-        GroupHeights {
+        StoreHeights {
             tip: live_tip,
             history,
             live,
-            streams: live_tip,
             simulation: live_tip,
             non_ledger: Ready(executed),
         }
@@ -191,16 +207,30 @@ pub struct HeightChanges {
     pub index_progress: Option<watch::Receiver<Option<u64>>>,
 }
 
-/// Spawns the task that refreshes the heights from `reader` once at start and then on every
-/// change `changes` reports, and returns the receiver of the heights. The task stops once every
-/// receiver is dropped. A failed read keeps the last published value: answers stay correct as of
-/// the old heights, and requests above them are refused once their wait times out.
+/// Spawns the task that refreshes every group's height but Streams' from `reader` once at start
+/// and then on every change `changes` reports. Returns the receivers of every group's height, with
+/// `streams` as the Streams group's. The task stops once every receiver of the heights it
+/// publishes is dropped. A failed read keeps the last published heights: answers stay correct as
+/// of the old heights, and requests above them are refused once their wait times out.
 pub(crate) fn spawn_fullnode_heights_task(
     reader: Arc<dyn RpcStateReader>,
     changes: HeightChanges,
+    streams: Option<watch::Receiver<GroupHeight>>,
     metrics: Option<Arc<MonotonicReadMetrics>>,
-) -> watch::Receiver<GroupHeights> {
-    let (publisher, heights) = watch::channel(GroupHeights::starting());
+) -> GroupHeights {
+    // In the order of `StoreHeights`' fields.
+    let publishers: [watch::Sender<GroupHeight>; 5] =
+        std::array::from_fn(|_| watch::Sender::new(GroupHeight::NotReady(NotReadyCause::Starting)));
+    let [tip, history, live, simulation, non_ledger] =
+        publishers.each_ref().map(|publisher| publisher.subscribe());
+    let heights = GroupHeights {
+        tip,
+        history,
+        live,
+        streams,
+        simulation,
+        non_ledger,
+    };
     let HeightChanges {
         executed_checkpoint,
         index_progress,
@@ -212,12 +242,21 @@ pub(crate) fn spawn_fullnode_heights_task(
         loop {
             match FullnodeSources::read(reader.as_ref()) {
                 Ok(sources) => {
-                    let refreshed = sources.group_heights();
-                    publisher.send_if_modified(|heights| {
-                        let modified = *heights != refreshed;
-                        *heights = refreshed;
-                        modified
-                    });
+                    let StoreHeights {
+                        tip,
+                        history,
+                        live,
+                        simulation,
+                        non_ledger,
+                    } = sources.group_heights();
+                    let refreshed = [tip, history, live, simulation, non_ledger];
+                    for (publisher, refreshed) in publishers.iter().zip_debug_eq(refreshed) {
+                        publisher.send_if_modified(|height| {
+                            let modified = *height != refreshed;
+                            *height = refreshed;
+                            modified
+                        });
+                    }
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
                     }
@@ -233,7 +272,11 @@ pub(crate) fn spawn_fullnode_heights_task(
             }
 
             tokio::select! {
-                _ = publisher.closed() => return,
+                () = async {
+                    for publisher in &publishers {
+                        publisher.closed().await;
+                    }
+                } => return,
                 () = changed(&mut executed_checkpoint) => {}
                 () = changed(&mut index_progress) => {}
             }
@@ -281,11 +324,10 @@ mod tests {
         let heights = indexed(12, Some(11), Some(10), NewestSnapshot::At(9)).group_heights();
         assert_eq!(
             heights,
-            GroupHeights {
+            StoreHeights {
                 tip: Ready(11),
                 history: Ready(10),
                 live: Ready(9),
-                streams: Ready(11),
                 // Gas selection reads the owned-object index, so simulation waits for it.
                 simulation: Ready(11),
                 non_ledger: Ready(12),
@@ -301,11 +343,10 @@ mod tests {
         let heights = indexed(9, Some(10), Some(10), NewestSnapshot::At(10)).group_heights();
         assert_eq!(
             heights,
-            GroupHeights {
+            StoreHeights {
                 tip: Ready(9),
                 history: Ready(9),
                 live: Ready(9),
-                streams: Ready(9),
                 simulation: Ready(9),
                 non_ledger: Ready(9),
             }
@@ -350,11 +391,10 @@ mod tests {
         let index_empty = NotReady(NotReadyCause::IndexEmpty);
         assert_eq!(
             heights,
-            GroupHeights {
+            StoreHeights {
                 tip: index_empty,
                 history: index_empty,
                 live: index_empty,
-                streams: index_empty,
                 simulation: index_empty,
                 non_ledger: Ready(3),
             }
@@ -370,11 +410,10 @@ mod tests {
         .group_heights();
         assert_eq!(
             heights,
-            GroupHeights {
+            StoreHeights {
                 tip: Ready(7),
                 history: Ready(7),
                 live: Ready(7),
-                streams: Ready(7),
                 simulation: Ready(7),
                 non_ledger: Ready(7),
             }
