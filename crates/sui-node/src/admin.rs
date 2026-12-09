@@ -31,7 +31,7 @@ use sui_types::{
 };
 use telemetry_subscribers::TracingHandle;
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{info, warn};
 
 // Example commands:
 //
@@ -729,10 +729,19 @@ async fn submit_transaction_deny_config_update(
         .transaction_deny_config_manager()
         .submit_broadcast(rules, &consensus_adapter, &epoch_store)
     {
-        Ok(generation) => (
-            StatusCode::OK,
-            format!("UpdateTransactionDenyConfig submitted at generation {generation}\n{note}"),
-        ),
+        Ok(generation) => {
+            if !note.is_empty() {
+                warn!(
+                    generation,
+                    "Transaction deny config broadcast: {}",
+                    note.trim_end()
+                );
+            }
+            (
+                StatusCode::OK,
+                format!("UpdateTransactionDenyConfig submitted at generation {generation}\n{note}"),
+            )
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")),
     }
 }

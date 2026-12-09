@@ -370,7 +370,7 @@ impl TransactionDenyConfigManager {
             rules => rules,
         };
         if let Some(rules) = &rules {
-            rules.check_share_limits().map_err(SuiError::from)?;
+            check_share_limits(rules, use_v2).map_err(SuiError::from)?;
         }
         let generation = self.allocate_next_broadcast_generation()?;
         if use_v2 {
@@ -431,6 +431,17 @@ impl TransactionDenyConfigManager {
 /// signature schemes.
 pub fn omits_signature_schemes(rules: &TransactionDenyRules, use_v2: bool) -> bool {
     !use_v2 && !rules.denied_signature_schemes.is_empty()
+}
+
+/// Check `rules` against the share limits in the encoding that the current protocol
+/// version sends, which is the encoding that receivers check.
+pub fn check_share_limits(rules: &TransactionDenyRules, use_v2: bool) -> Result<(), String> {
+    if use_v2 {
+        rules.check_share_limits()
+    } else {
+        TransactionDenyRulesV1::from_rules_lossy(shareable_rules(rules.clone(), use_v2))
+            .check_share_limits()
+    }
 }
 
 /// The subset of `rules` that the current protocol version can share.
@@ -1632,6 +1643,81 @@ mod tests {
             ..Default::default()
         };
         assert!(manager.build_share_message(Some(oversized), true).is_err());
+    }
+
+    /// Rules whose V1 encoding is exactly at the byte limit are shareable as V1, though their
+    /// V2 encoding is one byte over, because receivers check the encoding they receive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_limits_apply_to_the_sent_encoding() {
+        let limit = TransactionDenyRules::MAX_SHARE_SERIALIZED_BYTES as usize;
+        let v1_size = |rules: &TransactionDenyRules| {
+            bcs::serialized_size(&TransactionDenyRulesV1::from_rules_lossy(rules.clone())).unwrap()
+        };
+        let mut rules = TransactionDenyRules::default();
+        let width = TransactionDenyRules::MAX_ZKLOGIN_PROVIDER_LENGTH;
+        while limit - v1_size(&rules) > 2 * width {
+            let i = rules.zklogin_disabled_providers.len();
+            rules
+                .zklogin_disabled_providers
+                .insert(format!("{i:0>width$}"));
+        }
+        // Two providers of distinct letters fill the remainder exactly.
+        let remaining = limit - v1_size(&rules);
+        // Each provider adds its length plus a length prefix of at most two bytes, and the
+        // set's count prefix can grow by one byte.
+        let fill = (1..=width)
+            .rev()
+            .flat_map(|a| (remaining.saturating_sub(a + 5)..=remaining - a).map(move |b| (a, b)))
+            .filter(|(_, b)| (1..=width).contains(b))
+            .find_map(|(a, b)| {
+                let mut candidate = rules.clone();
+                candidate.zklogin_disabled_providers.insert("x".repeat(a));
+                candidate.zklogin_disabled_providers.insert("y".repeat(b));
+                (v1_size(&candidate) == limit).then_some(candidate)
+            })
+            .unwrap_or_else(|| panic!("no fill for {remaining} bytes"));
+        assert_eq!(v1_size(&fill), limit);
+
+        assert!(check_share_limits(&fill, false).is_ok());
+        assert!(check_share_limits(&fill, true).is_err());
+        let v1 = SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(TransactionDenyRulesV1::from_rules_lossy(fill.clone())),
+        });
+        assert!(v1.check_share_limits().is_ok());
+        let v2 = SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(fill),
+        });
+        assert!(v2.check_share_limits().is_err());
+    }
+
+    /// Persisted votes and blocks from older binaries encode V1 as variant 0, so the variant
+    /// indices must not change.
+    #[test]
+    fn shared_deny_config_variant_indices() {
+        let v1 = SharedTransactionDenyConfigV1 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(TransactionDenyRulesV1::from_rules_lossy(
+                rules_with_objects(&[1]),
+            )),
+        };
+        let v2 = SharedTransactionDenyConfigV2 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(rules_with_objects(&[1])),
+        };
+        assert_eq!(
+            bcs::to_bytes(&SharedTransactionDenyConfig::V1(v1.clone())).unwrap(),
+            [vec![0], bcs::to_bytes(&v1).unwrap()].concat()
+        );
+        assert_eq!(
+            bcs::to_bytes(&SharedTransactionDenyConfig::V2(v2.clone())).unwrap(),
+            [vec![1], bcs::to_bytes(&v2).unwrap()].concat()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

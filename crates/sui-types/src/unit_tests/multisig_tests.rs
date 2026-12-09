@@ -1038,7 +1038,7 @@ fn test_multisig_denied_unless_a_member_uses_an_enabled_scheme() {
             vec![ed25519, secp256k1],
             vec![],
         ),
-        // A 2-of-2 wallet with a classical key and a post-quantum key.
+        // These cases model a 2-of-2 wallet that holds a classical key and a post-quantum key.
         (vec![0, 3], 2, vec![0, 3], vec![ed25519], vec![]),
         (
             vec![0, 3],
@@ -1047,7 +1047,7 @@ fn test_multisig_denied_unless_a_member_uses_an_enabled_scheme() {
             vec![ed25519, mldsa65],
             vec![ed25519, mldsa65],
         ),
-        // A 2-of-3 wallet with two ed25519 keys and one post-quantum key.
+        // These cases model a 2-of-3 wallet that holds two ed25519 keys and a post-quantum key.
         (vec![0, 4, 3], 2, vec![0, 3], vec![ed25519], vec![]),
         (vec![0, 4, 3], 2, vec![0, 4], vec![ed25519], vec![ed25519]),
     ];
@@ -1090,5 +1090,35 @@ fn test_multisig_denied_unless_a_member_uses_an_enabled_scheme() {
             .denied_schemes(|s| s == secp256k1)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn test_multisig_denied_schemes_rejects_signatures_beyond_bitmap() {
+    use crate::crypto::SignatureScheme;
+
+    let keys = keys();
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let sigs: Vec<GenericSignature> = keys
+        .iter()
+        .map(|k| Signature::new_secure(&msg, k).into())
+        .collect();
+    let pk =
+        MultiSigPublicKey::new(keys.iter().map(|k| k.public()).collect(), vec![1; 3], 1).unwrap();
+    let all = MultiSig::combine(sigs, pk.clone()).unwrap();
+
+    // The bitmap marks only the ed25519 member, so verification never checks the secp256k1
+    // and secp256r1 signatures that follow it.
+    let padded =
+        GenericSignature::MultiSig(MultiSig::insecure_new(all.get_sigs().to_vec(), 0b001, pk));
+    assert!(
+        padded
+            .denied_schemes(|s| s == SignatureScheme::ED25519)
+            .is_err()
     );
 }

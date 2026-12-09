@@ -118,7 +118,9 @@ use sui_core::rpc_store_embed::EmbeddedRpcStore;
 use sui_core::signature_verifier::SignatureVerifierMetrics;
 use sui_core::storage::RocksDbStore;
 use sui_core::storage::RpcStoreReadStore;
-use sui_core::transaction_deny_config_manager::{omits_signature_schemes, shareable_rules};
+use sui_core::transaction_deny_config_manager::{
+    check_share_limits, omits_signature_schemes, shareable_rules,
+};
 use sui_core::transaction_orchestrator::TransactionOrchestrator;
 use sui_core::{
     authority::{AuthorityState, AuthorityStore},
@@ -2122,6 +2124,7 @@ impl SuiNode {
                         should_broadcast,
                         is_startup,
                         manager.may_have_outstanding_broadcast(),
+                        use_v2,
                     );
                     // Warn only when the omission changes what is sent: a broadcast without
                     // the schemes, or a withdrawal because only schemes were configured.
@@ -3354,8 +3357,9 @@ fn deny_config_broadcast_payload(
     broadcast: bool,
     is_startup: bool,
     may_have_prior_broadcast: bool,
+    use_v2: bool,
 ) -> DenyConfigBroadcastAction {
-    let shareable = local_rules.is_empty() || local_rules.check_share_limits().is_ok();
+    let shareable = local_rules.is_empty() || check_share_limits(local_rules, use_v2).is_ok();
     if broadcast && shareable {
         // An empty local config broadcasts a withdrawal.
         if local_rules.is_empty() {
@@ -3431,37 +3435,37 @@ mod tests {
 
         // broadcast=true: (re-)broadcast the current local config.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, true, true, false),
+            deny_config_broadcast_payload(&populated, true, true, false, true),
             DenyConfigBroadcastAction::Broadcast(populated.clone()),
         );
         // broadcast=true with an empty local config: broadcast a withdrawal.
         assert_eq!(
-            deny_config_broadcast_payload(&empty, true, true, false),
+            deny_config_broadcast_payload(&empty, true, true, false, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         // Not broadcasting, startup, prior vote -> withdraw it.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, true, true),
+            deny_config_broadcast_payload(&populated, false, true, true, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         // Not broadcasting, startup, no prior vote -> nothing.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, true, false),
+            deny_config_broadcast_payload(&populated, false, true, false, true),
             DenyConfigBroadcastAction::Skip,
         );
         // Epoch change (not startup) without broadcast -> nothing, even with a prior vote.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, false, true),
+            deny_config_broadcast_payload(&populated, false, false, true, true),
             DenyConfigBroadcastAction::Skip,
         );
         // An oversized local config is unshareable: broadcast=true falls back to
         // withdrawing a prior vote instead of attempting an (oversized) broadcast.
         assert_eq!(
-            deny_config_broadcast_payload(&oversized, true, true, true),
+            deny_config_broadcast_payload(&oversized, true, true, true, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         assert_eq!(
-            deny_config_broadcast_payload(&oversized, true, true, false),
+            deny_config_broadcast_payload(&oversized, true, true, false, true),
             DenyConfigBroadcastAction::Skip,
         );
     }

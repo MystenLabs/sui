@@ -234,12 +234,22 @@ impl CompressedSignature {
     }
 }
 
+/// `bitmap_len` is the number of members that the bitmap marks as signers.
 fn multisig_denied_schemes(
     member_sigs: &[CompressedSignature],
+    bitmap_len: usize,
     is_denied: impl Fn(SignatureScheme) -> bool,
 ) -> SuiResult<BTreeSet<SignatureScheme>> {
     if is_denied(SignatureScheme::MultiSig) {
         return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
+    }
+    // Verification ignores signatures beyond the bitmap, so an unverified extra signature
+    // that uses an enabled scheme must not clear the denial.
+    if member_sigs.len() != bitmap_len {
+        return Err(SuiErrorKind::InvalidSignature {
+            error: "Multisig bitmap does not match the number of signatures".to_string(),
+        }
+        .into());
     }
     let mut denied = BTreeSet::new();
     for sig in member_sigs {
@@ -277,10 +287,11 @@ impl GenericSignature {
     ) -> SuiResult<BTreeSet<SignatureScheme>> {
         let schemes = match self {
             GenericSignature::MultiSig(m) => {
-                return multisig_denied_schemes(m.get_sigs(), is_denied);
+                return multisig_denied_schemes(m.get_sigs(), m.get_indices()?.len(), is_denied);
             }
             GenericSignature::MultiSigLegacy(m) => {
-                return multisig_denied_schemes(m.get_sigs(), is_denied);
+                let bitmap_len = m.get_bitmap().len() as usize;
+                return multisig_denied_schemes(m.get_sigs(), bitmap_len, is_denied);
             }
             GenericSignature::Signature(s) => BTreeSet::from([s.scheme()]),
             GenericSignature::ZkLoginAuthenticator(z) => BTreeSet::from([

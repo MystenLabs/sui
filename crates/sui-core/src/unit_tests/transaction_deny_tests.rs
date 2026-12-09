@@ -264,7 +264,8 @@ async fn test_signature_scheme_denied() {
     assert_denied(&process_zklogin_tx(zklogin_tx.clone(), &state));
 
     // A 2-of-3 multisig of ed25519, secp256k1 and secp256r1 keys is signed by its ed25519 and
-    // secp256k1 members. It is denied only if both members use denied schemes.
+    // secp256k1 members. It is denied if the MultiSig scheme is denied, or if both members use
+    // denied schemes.
     let keys = keys();
     let pk =
         MultiSigPublicKey::new(keys.iter().map(|k| k.public()).collect(), vec![1; 3], 2).unwrap();
@@ -329,6 +330,48 @@ async fn test_signature_scheme_denied() {
 }
 
 #[sim_test]
+async fn test_signature_scheme_denied_for_sponsor() {
+    let (network_config, mut state) = setup_test(TransactionDenyConfigBuilder::new().build()).await;
+    let sponsor = &get_accounts_and_coins(&network_config)[0];
+    let sender_key = SuiKeyPair::Secp256k1(get_key_pair().1);
+    let sender = SuiAddress::from(&sender_key.public());
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let data = TransactionData::new_transfer_sui_allow_sponsor(
+        sender,
+        sender,
+        None,
+        sponsor.2[0],
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER * rgp,
+        rgp,
+        sponsor.0,
+    );
+    let tx = to_sender_signed_transaction_with_multi_signers(data, vec![&sender_key, &sponsor.1]);
+
+    // The sender signs with secp256k1 and the sponsor signs with ed25519.
+    for (scheme, denied) in [
+        (SignatureScheme::ED25519, true),
+        (SignatureScheme::Secp256k1, true),
+        (SignatureScheme::Secp256r1, false),
+    ] {
+        let config = TransactionDenyConfigBuilder::new()
+            .add_denied_signature_scheme(scheme)
+            .build();
+        state = reload_state_with_new_deny_config(&network_config, state, config).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let verified_tx = epoch_store
+            .verify_transaction_require_no_aliases(tx.clone())
+            .unwrap()
+            .into_tx();
+        let result = state.handle_vote_transaction(&epoch_store, verified_tx);
+        if denied {
+            assert_denied(&result);
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[sim_test]
 async fn test_multisig_with_post_quantum_member_not_denied() {
     let (_, state) = setup_test(
         TransactionDenyConfigBuilder::new()
@@ -371,10 +414,9 @@ async fn test_multisig_with_post_quantum_member_not_denied() {
         state.handle_vote_transaction(&epoch_store, tx)
     };
 
-    // A 2-of-2 of an ed25519 key and an ML-DSA-65 key.
     vote(&[&ed25519_a, &mldsa65], 2, &[&ed25519_a, &mldsa65]).unwrap();
 
-    // A 2-of-3 of two ed25519 keys and an ML-DSA-65 key.
+    // A 2-of-3 multisig is denied only when both ed25519 members sign without the ML-DSA-65 member.
     let members = [&ed25519_a, &ed25519_b, &mldsa65];
     vote(&members, 2, &[&ed25519_a, &mldsa65]).unwrap();
     assert_denied(&vote(&members, 2, &[&ed25519_a, &ed25519_b]));
