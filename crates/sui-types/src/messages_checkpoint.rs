@@ -17,7 +17,7 @@ use crate::full_checkpoint_content::{Checkpoint, CheckpointData};
 use crate::gas::GasCostSummary;
 use crate::global_state_hash::GlobalStateHash;
 use crate::message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope};
-use crate::pq_sign_info::{PqCommittee, PqQuorumSignInfo, PqSignInfo};
+use crate::pq_sign_info::{PqCommittee, PqQuorumSignInfo, PqSignInfo, Subcommittee};
 use crate::signature::GenericSignature;
 use crate::sui_serde::AsProtocolVersion;
 use crate::sui_serde::BigInt;
@@ -421,6 +421,22 @@ impl CheckpointSummary {
         Ok(())
     }
 
+    /// The subcommittee of a checkpoint is drawn with its sequence number as the seed. A mismatch is
+    /// reported as an error of the caller and not of the signers, so a caller that requested a
+    /// sequence number must check that the served checkpoint has it before this check.
+    pub fn verify_subcommittee_seed(&self, subcommittee: &Subcommittee) -> SuiResult {
+        fp_ensure!(
+            subcommittee.seed() == self.sequence_number,
+            SuiErrorKind::InvalidCommittee(format!(
+                "the subcommittee was drawn with seed {}, not sequence number {}",
+                subcommittee.seed(),
+                self.sequence_number
+            ))
+            .into()
+        );
+        Ok(())
+    }
+
     pub fn sequence_number(&self) -> &CheckpointSequenceNumber {
         &self.sequence_number
     }
@@ -577,12 +593,56 @@ impl SignedCheckpointSummary {
 pub type PqCertifiedCheckpointSummary = CheckpointSummaryEnvelope<PqQuorumSignInfo>;
 pub type PqSignedCheckpointSummary = CheckpointSummaryEnvelope<PqSignInfo>;
 impl PqCertifiedCheckpointSummary {
+    /// This builds a certificate under the sampled rule, which `verify_authority_signatures_sampled`
+    /// checks. `subcommittee` must be drawn with the sequence number of the checkpoint as the seed.
+    /// The last checkpoint of an epoch needs the quorum threshold of stake. The caller must verify
+    /// each signature first.
+    pub fn new_sampled(
+        summary: CheckpointSummary,
+        sign_infos: Vec<PqSignInfo>,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult<Self> {
+        summary.verify_epoch(committee.committee().epoch())?;
+        summary.verify_subcommittee_seed(subcommittee)?;
+        committee.check_subcommittee(subcommittee)?;
+        let sig = if summary.end_of_epoch_data.is_some() {
+            PqQuorumSignInfo::new_from_sign_infos(sign_infos, committee)?
+        } else {
+            PqQuorumSignInfo::new_from_sign_infos_sampled(sign_infos, committee, subcommittee)?
+        };
+        Ok(Self::new_from_data_and_sig(summary, sig))
+    }
+
     pub fn verify_authority_signatures(&self, committee: &PqCommittee) -> SuiResult {
         self.data().verify_epoch(self.auth_sig().epoch)?;
         self.auth_sig().verify_secure(
             self.data(),
             Intent::sui_app(IntentScope::CheckpointSummary),
             committee,
+        )
+    }
+
+    /// `subcommittee` must be drawn with the sequence number of the checkpoint as the seed. The last
+    /// checkpoint of an epoch needs the quorum threshold of stake, because it names the next
+    /// committee. A forged next committee could certify every later checkpoint, so waiting for
+    /// later checkpoints would not detect the forgery.
+    pub fn verify_authority_signatures_sampled(
+        &self,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult {
+        self.data().verify_epoch(self.auth_sig().epoch)?;
+        self.data().verify_subcommittee_seed(subcommittee)?;
+        committee.check_subcommittee(subcommittee)?;
+        if self.data().end_of_epoch_data.is_some() {
+            return self.verify_authority_signatures(committee);
+        }
+        self.auth_sig().verify_secure_sampled(
+            self.data(),
+            Intent::sui_app(IntentScope::CheckpointSummary),
+            committee,
+            subcommittee,
         )
     }
 }
@@ -594,6 +654,28 @@ impl PqSignedCheckpointSummary {
             self.data(),
             Intent::sui_app(IntentScope::CheckpointSummary),
             committee,
+        )
+    }
+
+    /// This also checks that the signer holds a seat in `subcommittee`, which must be drawn with
+    /// the sequence number of the checkpoint as the seed. The last checkpoint of an epoch needs a
+    /// certificate by stake, so any member's signature counts for it.
+    pub fn verify_authority_signatures_sampled(
+        &self,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult {
+        self.data().verify_epoch(self.auth_sig().epoch)?;
+        self.data().verify_subcommittee_seed(subcommittee)?;
+        committee.check_subcommittee(subcommittee)?;
+        if self.data().end_of_epoch_data.is_some() {
+            return self.verify_authority_signatures(committee);
+        }
+        self.auth_sig().verify_secure_sampled(
+            self.data(),
+            Intent::sui_app(IntentScope::CheckpointSummary),
+            committee,
+            subcommittee,
         )
     }
 }

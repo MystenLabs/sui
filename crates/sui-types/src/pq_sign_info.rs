@@ -108,23 +108,211 @@ impl PqCommittee {
     }
 
     fn key(&self, index: u32) -> SuiResult<&MLDSA65PublicKey> {
-        self.keys[index as usize]
-            .as_ref()
+        self.keys
+            .get(index as usize)
+            .and_then(Option::as_ref)
             .ok_or_else(|| invalid_signature("the authority has no ML-DSA-65 key"))
     }
 
-    /// Also checks that every signer is a member of the committee with stake.
-    fn check_quorum(&self, signers_map: &RoaringBitmap) -> SuiResult {
-        let mut stake = 0;
-        for index in signers_map {
-            stake += self.stake(index)?;
+    /// Also checks that every signer is a member of the committee with stake. Under a sampled quorum,
+    /// signers below the quorum threshold of stake must also all hold seats.
+    fn check_quorum(&self, signers_map: &RoaringBitmap, quorum: Quorum<'_>) -> SuiResult {
+        match quorum {
+            Quorum::Stake => {
+                let mut stake = 0;
+                for index in signers_map {
+                    // A deserialized committee skips the check that stakes sum to 10000.
+                    stake = StakeUnit::saturating_add(stake, self.stake(index)?);
+                }
+                fp_ensure!(
+                    stake >= self.committee.quorum_threshold(),
+                    SuiErrorKind::CertificateRequiresQuorum.into()
+                );
+            }
+            Quorum::Sampled(subcommittee) => {
+                self.check_subcommittee(subcommittee)?;
+                let mut stake = 0;
+                for index in signers_map {
+                    // A deserialized committee skips the check that stakes sum to 10000.
+                    stake = StakeUnit::saturating_add(stake, self.stake(index)?);
+                }
+                // When the subcommittee cannot reach its threshold, signers fall back to the
+                // quorum threshold of stake, which is the stronger rule.
+                if stake >= self.committee.quorum_threshold() {
+                    return Ok(());
+                }
+                let mut seats = 0u64;
+                for index in signers_map {
+                    seats += u64::from(subcommittee.seats_by_index(self, index)?);
+                }
+                fp_ensure!(
+                    seats >= u64::from(subcommittee.threshold),
+                    SuiErrorKind::CertificateRequiresQuorum.into()
+                );
+            }
         }
+        Ok(())
+    }
+
+    /// A mismatch is an error of the caller and not of the signers, so it is not reported as
+    /// `WrongEpoch`.
+    pub(crate) fn check_subcommittee(&self, subcommittee: &Subcommittee) -> SuiResult {
         fp_ensure!(
-            stake >= self.committee.quorum_threshold(),
-            SuiErrorKind::CertificateRequiresQuorum.into()
+            subcommittee.epoch == self.committee.epoch(),
+            SuiErrorKind::InvalidCommittee(format!(
+                "the subcommittee is for epoch {}, but the committee is for epoch {}",
+                subcommittee.epoch,
+                self.committee.epoch()
+            ))
+            .into()
         );
         Ok(())
     }
+
+    /// Draws `quorum.size` seats from the members in proportion to stake, with replacement, so one
+    /// member can hold several seats. A member without an ML-DSA-65 key can be drawn, and its seats
+    /// can never sign. The draw depends only on the committee's stakes, `quorum.size` and `seed`.
+    /// Checkpoints use their sequence number as the seed.
+    pub fn subcommittee(&self, quorum: SampledQuorum, seed: u64) -> SuiResult<Subcommittee> {
+        quorum.check()?;
+        // A deserialized committee skips the check that stakes sum to 10000.
+        let cumulative: Vec<StakeUnit> = self
+            .committee
+            .stakes()
+            .scan(Some(0u64), |sum, stake| {
+                *sum = sum.and_then(|sum| sum.checked_add(stake));
+                Some(*sum)
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| {
+                SuiError::from(SuiErrorKind::InvalidCommittee(
+                    "the committee's stake overflows".to_string(),
+                ))
+            })?;
+        let total = cumulative.last().copied().unwrap_or(0);
+        fp_ensure!(
+            total > 0,
+            SuiErrorKind::InvalidCommittee("the committee has no stake".to_string()).into()
+        );
+        let mut seats = BTreeMap::new();
+        for draw in 0..quorum.size {
+            let mut hasher = Blake2b256::default();
+            hasher.update(SUBCOMMITTEE_DOMAIN);
+            hasher.update(seed.to_le_bytes());
+            hasher.update(draw.to_le_bytes());
+            let digest = hasher.finalize().digest;
+            // The modulo bias is at most total / 2^64. It is negligible for a committee whose stakes
+            // sum to 10000.
+            let point = u64::from_le_bytes(digest[..8].try_into().unwrap()) % total;
+            *seats.entry(seat_owner(&cumulative, point)).or_insert(0) += 1;
+        }
+        Ok(Subcommittee {
+            epoch: self.committee.epoch(),
+            seed,
+            seats,
+            threshold: quorum.threshold,
+        })
+    }
+}
+
+/// Returns the index of the member whose stake range holds `point`. Member `i` holds the points
+/// from `cumulative[i - 1]` up to but not including `cumulative[i]`. A member with zero stake has an
+/// empty range, so it is never drawn.
+fn seat_owner(cumulative: &[StakeUnit], point: u64) -> u32 {
+    cumulative.partition_point(|&sum| sum <= point) as u32
+}
+
+/// This is the domain separator for the hash that draws subcommittee seats.
+const SUBCOMMITTEE_DOMAIN: &[u8] = b"sui-pq-subcommittee";
+
+/// A subcommittee larger than this is rejected, which bounds the work of a draw.
+pub const MAX_SUBCOMMITTEE_SIZE: u32 = 4096;
+
+/// This is a probabilistic quorum rule. For each message, `PqCommittee::subcommittee` draws `size`
+/// seats from the committee by stake, and a certificate needs the signatures of members that hold
+/// `threshold` of those seats, or the quorum threshold of stake. Below the quorum threshold of
+/// stake, every signer must hold a seat. The rule is not part of any serialized type, because it
+/// will be set by the protocol and may change between epochs.
+///
+/// The seed is predictable, so a minority of stake can hold `threshold` seats for some messages.
+/// One certificate therefore gives only a probabilistic guarantee. A checkpoint commits to every
+/// checkpoint before it, so a reader that needs a stronger guarantee waits for more certified
+/// checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampledQuorum {
+    pub size: u32,
+    pub threshold: u32,
+}
+
+impl SampledQuorum {
+    fn check(&self) -> SuiResult {
+        fp_ensure!(
+            0 < self.threshold && self.threshold <= self.size && self.size <= MAX_SUBCOMMITTEE_SIZE,
+            SuiErrorKind::InvalidCommittee(format!(
+                "a sampled quorum needs 0 < threshold <= size <= {MAX_SUBCOMMITTEE_SIZE}, got \
+                 threshold {} and size {}",
+                self.threshold, self.size
+            ))
+            .into()
+        );
+        Ok(())
+    }
+}
+
+/// This holds the seats that `PqCommittee::subcommittee` drew for one message. It records the epoch
+/// of the committee but not its members, so it must only be used with the committee that drew it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subcommittee {
+    epoch: EpochId,
+    seed: u64,
+    /// This maps committee index to the number of seats. Every count is at least 1, and the counts
+    /// sum to the size of the `SampledQuorum`.
+    seats: BTreeMap<u32, u32>,
+    threshold: u32,
+}
+
+impl Subcommittee {
+    pub fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    pub fn threshold(&self) -> u32 {
+        self.threshold
+    }
+
+    /// Returns the committee index and seat count of each member that holds a seat, in order of
+    /// committee index.
+    pub fn seats(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.seats.iter().map(|(index, seats)| (*index, *seats))
+    }
+
+    fn seats_by_index(&self, committee: &PqCommittee, index: u32) -> SuiResult<u32> {
+        self.seats.get(&index).copied().ok_or_else(|| {
+            let authority = committee
+                .committee
+                .authority_by_index(index)
+                .map(|name| name.concise().to_string())
+                .unwrap_or_else(|| format!("#{index}"));
+            invalid_signature(format!(
+                "the authority is not in the subcommittee epoch: {} author: {authority}",
+                self.epoch
+            ))
+        })
+    }
+}
+
+/// This selects the rule that a certificate must meet.
+#[derive(Clone, Copy)]
+enum Quorum<'a> {
+    /// The signers hold the quorum threshold of stake.
+    Stake,
+    /// The signers hold the quorum threshold of stake, or they all hold seats and together hold the
+    /// threshold of the subcommittee's seats.
+    Sampled(&'a Subcommittee),
 }
 
 /// Proofs longer than this are rejected. A tree of this depth holds far more leaves than a signer
@@ -234,6 +422,25 @@ impl PqSignInfo {
             .map_err(signer_error)?;
         verify_mldsa65(key, &root, &self.signature, self.epoch, &self.authority)
     }
+
+    /// This also checks that the signer holds a seat in `subcommittee`. The caller must draw
+    /// `subcommittee` with the seed of the signed message. A valid signature by a member without a
+    /// seat fails here, but it is not misbehavior, because the stake fallback needs it.
+    pub fn verify_secure_sampled<T: Serialize>(
+        &self,
+        data: &T,
+        intent: Intent,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult {
+        // The seat check is cheap, so it runs before the signature is verified.
+        committee.check_epoch_and_scheme(self.epoch, self.scheme)?;
+        committee.check_subcommittee(subcommittee)?;
+        let index = committee.index(&self.authority)?;
+        committee.stake(index)?;
+        subcommittee.seats_by_index(committee, index)?;
+        self.verify_secure(data, intent, committee)
+    }
 }
 
 /// This holds the signatures of a quorum of authorities.
@@ -265,6 +472,28 @@ impl PqQuorumSignInfo {
         sign_infos: Vec<PqSignInfo>,
         committee: &PqCommittee,
     ) -> SuiResult<Self> {
+        Self::new(sign_infos, committee, Quorum::Stake)
+    }
+
+    /// This is `new_from_sign_infos` for a sampled quorum. The signers must hold the quorum
+    /// threshold of stake, or they must all hold seats in `subcommittee` and together hold its
+    /// threshold of seats. The caller must draw `subcommittee` with the seed of the signed message,
+    /// because this cannot check the seed. For checkpoints, use
+    /// `PqCertifiedCheckpointSummary::new_sampled`, which also checks the seed and the rule for the
+    /// last checkpoint of an epoch.
+    pub fn new_from_sign_infos_sampled(
+        sign_infos: Vec<PqSignInfo>,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult<Self> {
+        Self::new(sign_infos, committee, Quorum::Sampled(subcommittee))
+    }
+
+    fn new(
+        sign_infos: Vec<PqSignInfo>,
+        committee: &PqCommittee,
+        quorum: Quorum<'_>,
+    ) -> SuiResult<Self> {
         let mut signatures = BTreeMap::new();
         for info in sign_infos {
             committee.check_epoch_and_scheme(info.epoch, info.scheme)?;
@@ -275,7 +504,7 @@ impl PqQuorumSignInfo {
             signatures.insert(index, (info.merkle_proof, info.signature));
         }
         let signers_map: RoaringBitmap = signatures.keys().copied().collect();
-        committee.check_quorum(&signers_map)?;
+        committee.check_quorum(&signers_map, quorum)?;
         let (merkle_proofs, signatures) = signatures.into_values().unzip();
         Ok(Self {
             epoch: committee.committee().epoch(),
@@ -292,6 +521,29 @@ impl PqQuorumSignInfo {
         intent: Intent,
         committee: &PqCommittee,
     ) -> SuiResult {
+        self.verify(data, intent, committee, Quorum::Stake)
+    }
+
+    /// This is `verify_secure` for a sampled quorum. The signers must hold the quorum threshold of
+    /// stake, or they must all hold seats in `subcommittee` and together hold its threshold of
+    /// seats. The caller must draw `subcommittee` with the seed of the signed message.
+    pub fn verify_secure_sampled<T: Serialize>(
+        &self,
+        data: &T,
+        intent: Intent,
+        committee: &PqCommittee,
+        subcommittee: &Subcommittee,
+    ) -> SuiResult {
+        self.verify(data, intent, committee, Quorum::Sampled(subcommittee))
+    }
+
+    fn verify<T: Serialize>(
+        &self,
+        data: &T,
+        intent: Intent,
+        committee: &PqCommittee,
+        quorum: Quorum<'_>,
+    ) -> SuiResult {
         committee.check_epoch_and_scheme(self.epoch, self.scheme)?;
         let signers = self.signers_map.len();
         fp_ensure!(
@@ -302,7 +554,7 @@ impl PqQuorumSignInfo {
                 self.signatures.len()
             ))
         );
-        committee.check_quorum(&self.signers_map)?;
+        committee.check_quorum(&self.signers_map, quorum)?;
 
         // These checks are cheap, so they run before the message is hashed.
         let signer_keys = self
