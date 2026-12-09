@@ -11,13 +11,14 @@
 //!   the column filters this crate builds (`None`, `CellsPerColumnLimitFilter(1)`,
 //!   `ColumnQualifierRegexFilter`, `TimestampRangeFilter`, and `Chain`s of those plus an optional
 //!   `FamilyNameRegexFilter`). A `Chain` may also hold one `Condition` filter,
-//!   placed before any column qualifier filter, whose predicate is the CAS
-//!   helper shape (`Chain` of family regex, column qualifier regex, optional
-//!   cells-per-column limit, and optional value range) with a
-//!   `PassAllFilter(true)` true branch and no false branch. Rows failing a
-//!   `Condition` predicate, and rows the column qualifier filter leaves with no
-//!   cells, are dropped before `rows_limit` is applied, mirroring BigTable where
-//!   the limit counts emitted rows. Records each call for
+//!   placed before any column qualifier or timestamp range filter, whose
+//!   predicate is the CAS helper shape (`Chain` of family regex, column
+//!   qualifier regex, optional cells-per-column limit, and optional value
+//!   range) with a `PassAllFilter(true)` true branch and no false branch. Rows
+//!   failing a `Condition` predicate, and rows the column qualifier or
+//!   timestamp range filter leaves with no cells, are dropped before
+//!   `rows_limit` is applied, mirroring BigTable where the limit counts emitted
+//!   rows. Records each call for
 //!   assertions, can emit rows in reverse request order, can stream a response
 //!   one row per message with a fixed delay before each row, and serves
 //!   row-range scans in either direction (reversed scans are range-only).
@@ -116,7 +117,8 @@ pub struct ReadRowsCall {
     /// The column qualifiers (sorted) whose values an `Interleave` branch emptied, leaving the
     /// other columns' values in place.
     pub values_stripped_in: Vec<Bytes>,
-    /// The `[start, end)` cell timestamps, in microseconds, a `TimestampRangeFilter` kept.
+    /// The `[start, end)` cell timestamps, in microseconds, a `TimestampRangeFilter` kept; an end
+    /// of 0 leaves the range unbounded above.
     pub timestamp_range_micros: Option<(i64, i64)>,
 }
 
