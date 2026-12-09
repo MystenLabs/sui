@@ -63,6 +63,7 @@ pub enum IntentScope {
     BridgeEventUnused = 7, // for bridge purposes but it's currently not included in messages.
     ConsensusBlock = 8,    // Used for consensus authority signature on block's digest.
     DiscoveryPeers = 9,    // Used for reporting peer addresses in discovery.
+    SignedInfos = 10,      // A validator signs several classes of data at once with this scope.
 }
 
 impl TryFrom<u8> for IntentScope {
