@@ -722,15 +722,26 @@ impl KvRpcServer {
 mod tests {
     use bytes::Bytes;
     use sui_kvstore::BitmapSchema;
+    use sui_kvstore::EVENT_BITMAP_INDEX_V2_PIPELINE;
     use sui_kvstore::OBJECTS_PIPELINE;
     use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
     use sui_kvstore::SYSTEM_PACKAGES_PIPELINE;
     use sui_kvstore::WatermarkV1;
     use sui_kvstore::tables::watermarks;
     use sui_kvstore::testing::MockBigtableServer;
+    use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+    use sui_rpc::headers::X_SUI_EPOCH;
+    use sui_rpc::headers::X_SUI_TIMESTAMP;
+    use sui_rpc::headers::X_SUI_TIMESTAMP_MS;
+    use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+    use sui_rpc::proto::sui::rpc::v2::ListCheckpointsRequest;
+    use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
+    use sui_rpc_api::proto::timestamp_ms_to_proto;
+    use sui_types::base_types::ObjectID;
     use tokio::time::timeout;
+    use tonic::metadata::MetadataMap;
 
     use super::*;
 
@@ -747,6 +758,14 @@ mod tests {
             .iter()
             .filter(|call| call.table == watermarks::NAME)
             .count()
+    }
+
+    /// A free local address.
+    pub(crate) fn local_address() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
     }
 
     /// List-API configuration that reads the v2 bitmap tables.
@@ -957,5 +976,101 @@ mod tests {
                 "{alpha_features:?}"
             );
         }
+    }
+
+    /// The checkpoint, epoch and timestamps a response's `metadata` reports it was served at.
+    fn served_at(metadata: &MetadataMap) -> Option<(u64, u64, u64, String)> {
+        let header = |name| Some(metadata.get(name)?.to_str().unwrap().to_owned());
+        Some((
+            header(X_SUI_CHECKPOINT_HEIGHT)?.parse().unwrap(),
+            header(X_SUI_EPOCH)?.parse().unwrap(),
+            header(X_SUI_TIMESTAMP_MS)?.parse().unwrap(),
+            header(X_SUI_TIMESTAMP)?,
+        ))
+    }
+
+    /// Every response to an admitted request reports the checkpoint its method was served at,
+    /// over gRPC, unary and streamed, answer or handler error, with the floor header or without.
+    /// A refusal for the floor reports no height in its headers.
+    #[tokio::test]
+    async fn responses_carry_the_height_their_method_was_served_at() {
+        let mock = MockBigtableServer::new();
+        let (bigtable, _mock_server) = mock.start().await.expect("start mock BigTable");
+        let mut client = BigTableClient::new_local(bigtable.to_string(), "test".to_string())
+            .await
+            .expect("connect to mock BigTable");
+        // The event bitmap lags, so `GetServiceInfo`, which reads every pipeline, is served at 20,
+        // and `GetObject` and `ListCheckpoints`, which do not read it, at 25.
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        seed_watermarks(&mut client, &served, |pipeline| {
+            if pipeline == EVENT_BITMAP_INDEX_V2_PIPELINE {
+                20
+            } else {
+                25
+            }
+        })
+        .await;
+        let server = start_v2_server(bigtable, AlphaFeatures::default()).await;
+        timeout(WAIT, server.cache.subscribe().wait_for(Option::is_some))
+            .await
+            .expect("service info never refreshed")
+            .expect("service info sender dropped");
+        let address = local_address();
+        let _service = server
+            .start_service(address, ServerConfig::default())
+            .await
+            .expect("start kv-rpc server");
+        let mut ledger = LedgerServiceClient::connect(format!("http://{address}"))
+            .await
+            .expect("connect to kv-rpc");
+
+        let at = |checkpoint: u64| {
+            Some((
+                checkpoint,
+                0,
+                checkpoint * 1_000,
+                timestamp_ms_to_proto(checkpoint * 1_000).to_string(),
+            ))
+        };
+        fn with_floor<T>(message: T, floor: Option<u64>) -> tonic::Request<T> {
+            let mut request = tonic::Request::new(message);
+            if let Some(floor) = floor {
+                request
+                    .metadata_mut()
+                    .insert(X_SUI_MIN_CHECKPOINT, floor.into());
+            }
+            request
+        }
+
+        for floor in [None, Some(20)] {
+            let info = ledger
+                .get_service_info(with_floor(GetServiceInfoRequest::default(), floor))
+                .await
+                .unwrap();
+            assert_eq!(served_at(info.metadata()), at(20), "floor {floor:?}");
+            assert_eq!(info.get_ref().checkpoint_height, Some(20));
+
+            let mut request = GetObjectRequest::default();
+            request.object_id = Some(ObjectID::random().to_canonical_string(true));
+            let not_found = ledger
+                .get_object(with_floor(request, floor))
+                .await
+                .unwrap_err();
+            assert_eq!(not_found.code(), tonic::Code::NotFound);
+            assert_eq!(served_at(not_found.metadata()), at(25), "floor {floor:?}");
+
+            let checkpoints = ledger
+                .list_checkpoints(with_floor(ListCheckpointsRequest::default(), floor))
+                .await
+                .unwrap();
+            assert_eq!(served_at(checkpoints.metadata()), at(25), "floor {floor:?}");
+        }
+
+        let refused = ledger
+            .get_service_info(with_floor(GetServiceInfoRequest::default(), Some(21)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert!(refused.metadata().get(X_SUI_CHECKPOINT_HEIGHT).is_none());
     }
 }
