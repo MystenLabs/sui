@@ -125,7 +125,10 @@ mod tests {
 
     use super::*;
     use crate::kv_loader::KvLoader;
+    use crate::ledger_grpc_reader::test_support::CheckpointRequest;
     use crate::ledger_grpc_reader::test_support::mock_reader;
+    use crate::ledger_grpc_reader::test_support::mock_reader_with_floor;
+    use crate::monotonic_read::CheckpointFloor;
 
     fn summary(sequence_number: u64) -> CheckpointSummary {
         CheckpointSummary {
@@ -222,6 +225,28 @@ mod tests {
                 .is_some()
         );
         assert!(loader.load_one_checkpoint_contents_bcs(7).await.is_err());
+        server.abort();
+    }
+
+    /// The checkpoint watermark is the checkpoint `GetServiceInfo` reports, fetched with that
+    /// checkpoint as its floor even when the reader's own floor is lower, so a replica that has
+    /// not reached it answers retryably rather than `NotFound`.
+    #[tokio::test]
+    async fn checkpoint_watermark_asks_for_the_service_info_height_as_its_floor() {
+        let floor = CheckpointFloor::default();
+        floor.raise(3);
+        let (reader, mock, server) = mock_reader_with_floor(Some(floor)).await;
+        mock.set_checkpoint(summary(7));
+
+        let watermark = reader.checkpoint_watermark().await.unwrap();
+        assert_eq!(watermark.sequence_number, 7);
+        assert_eq!(
+            mock.checkpoint_requests(),
+            [CheckpointRequest {
+                sequence_number: Some(7),
+                floor: Some(7),
+            }]
+        );
         server.abort();
     }
 }

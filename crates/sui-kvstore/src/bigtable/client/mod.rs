@@ -2224,9 +2224,8 @@ impl KeyValueStoreReader for BigTableClient {
 
         // A pipeline whose row is missing or lacks the v1 schema is absent from `watermarks`. A
         // row is hidden if `checkpoint_hi_inclusive == None` or
-        // `checkpoint_hi_inclusive < reader_lo`. If any pipeline is absent or hidden, every
-        // consumer of this method (RPC/graphql) treats the whole result as missing, resulting
-        // in `Ok(None)`.
+        // `checkpoint_hi_inclusive < reader_lo`. If any pipeline is absent or hidden, the whole
+        // result is missing: `Ok(None)`.
         if watermarks.len() != pipelines.len() {
             return Ok(None);
         }

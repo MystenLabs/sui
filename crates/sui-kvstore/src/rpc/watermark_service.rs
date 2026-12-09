@@ -50,7 +50,7 @@ impl WatermarkService {
     ) -> (Self, Service) {
         let mut served: HashMap<String, CommitterWatermark> = stored
             .iter()
-            .filter_map(|(pipeline, row)| Some((pipeline.clone(), readable_watermark(row)?)))
+            .filter_map(|(pipeline, row)| Some((pipeline.clone(), row.readable()?)))
             .collect();
         copy_advanced(&progress.borrow_and_update(), &mut served);
 
@@ -62,20 +62,6 @@ impl WatermarkService {
         };
         (service, relay)
     }
-}
-
-/// The committer watermark that a stored watermark row records, or `None` if readers treat the
-/// row as missing: it has no checkpoint, or its checkpoint is below `reader_lo`.
-fn readable_watermark(row: &WatermarkV1) -> Option<CommitterWatermark> {
-    let checkpoint_hi_inclusive = row
-        .checkpoint_hi_inclusive
-        .filter(|checkpoint| *checkpoint >= row.reader_lo)?;
-    Some(CommitterWatermark {
-        epoch_hi_inclusive: row.epoch_hi_inclusive,
-        checkpoint_hi_inclusive,
-        tx_hi: row.tx_hi,
-        timestamp_ms_hi_inclusive: row.timestamp_ms_hi_inclusive,
-    })
 }
 
 /// Copies every update of `progress` into `relayed` until the sender behind `progress` is

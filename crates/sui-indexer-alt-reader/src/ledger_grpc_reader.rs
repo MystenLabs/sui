@@ -38,6 +38,7 @@ use tracing::warn;
 use crate::metrics::GrpcMetricsLayer;
 use crate::monotonic_read::CheckpointFloor;
 use crate::monotonic_read::MonotonicReadLayer;
+use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
 
 /// Default limit on the size of a decoded Ledger service response. It matches the indexing
 /// framework's gRPC limit, because one `GetCheckpoint` or `ListCheckpoints` response carries a whole
@@ -281,15 +282,39 @@ impl LedgerGrpcReader {
         self.max_batch_get_objects
     }
 
+    /// The summary of the highest checkpoint every ledger method can serve: the checkpoint
+    /// `GetServiceInfo` reports. kv-rpc serves each method at the watermarks of the pipelines it
+    /// reads, so latest `GetCheckpoint` can be ahead of the List methods, and a floor taken from it
+    /// would make them refuse every request until their pipelines catch up.
     pub async fn checkpoint_watermark(&self) -> anyhow::Result<CheckpointSummary> {
-        use grpc::GetCheckpointRequest;
-        use prost_types::FieldMask;
-        use sui_rpc::field::FieldMaskUtil;
+        let checkpoint_height = self
+            .client
+            .clone()
+            .ledger_client()
+            .get_service_info(self.request(grpc::GetServiceInfoRequest::default()))
+            .await?
+            .into_inner()
+            .checkpoint_height
+            .context("No checkpoint height returned")?;
 
-        let request =
-            GetCheckpointRequest::default().with_read_mask(FieldMask::from_paths(["summary.bcs"]));
+        // The two calls can reach different replicas. Asking for `checkpoint_height` as a floor
+        // makes a replica that has not reached it hold the request and answer the retryable
+        // `Unavailable`, rather than `NotFound`.
+        let mut request = self.request(
+            grpc::GetCheckpointRequest::by_sequence_number(checkpoint_height)
+                .with_read_mask(FieldMask::from_paths(["summary.bcs"])),
+        );
+        request
+            .metadata_mut()
+            .insert(X_SUI_MIN_CHECKPOINT, checkpoint_height.into());
 
-        let response = self.get_checkpoint(request).await?;
+        let response = self
+            .client
+            .clone()
+            .ledger_client()
+            .get_checkpoint(request)
+            .await?
+            .into_inner();
 
         let checkpoint = response.checkpoint.context("No checkpoint returned")?;
 
@@ -791,6 +816,9 @@ pub(crate) mod test_support {
     use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
     use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
     use sui_rpc::proto::sui::rpc::v2::GetObjectResult;
+    use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+    use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+    use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
     use sui_types::crypto::AggregateAuthoritySignature;
@@ -803,14 +831,23 @@ pub(crate) mod test_support {
     use tonic::Response;
     use tonic::Status;
 
+    use super::CheckpointFloor;
     use super::LedgerGrpcArgs;
     use super::LedgerGrpcReader;
     use super::MAX_BATCH_GET_OBJECTS;
     use super::MAX_BATCH_GET_TRANSACTIONS;
+    use super::X_SUI_MIN_CHECKPOINT;
 
     /// Starts a [`MockLedgerServer`] and constructs a [`LedgerGrpcReader`]
     /// pointed at it. Shared by every loader's chunking test.
     pub(crate) async fn mock_reader() -> (LedgerGrpcReader, MockLedgerServer, JoinHandle<()>) {
+        mock_reader_with_floor(None).await
+    }
+
+    /// [`mock_reader`], with the reader stamping `floor` on its requests when there is one.
+    pub(crate) async fn mock_reader_with_floor(
+        floor: Option<CheckpointFloor>,
+    ) -> (LedgerGrpcReader, MockLedgerServer, JoinHandle<()>) {
         let mock = MockLedgerServer::new();
         let (addr, server) = mock.start().await.expect("start mock ledger service");
         let reader = LedgerGrpcReader::new(
@@ -820,7 +857,7 @@ pub(crate) mod test_support {
             &Registry::new(),
             MAX_BATCH_GET_TRANSACTIONS,
             MAX_BATCH_GET_OBJECTS,
-            None,
+            floor,
         )
         .await
         .expect("construct LedgerGrpcReader");
@@ -842,13 +879,22 @@ pub(crate) mod test_support {
         assert_eq!(requested, expected);
     }
 
+    /// What a `GetCheckpoint` call asked for: the sequence number, `None` for any other selector,
+    /// and its `x-sui-min-checkpoint` floor, if it carried one.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct CheckpointRequest {
+        pub(crate) sequence_number: Option<u64>,
+        pub(crate) floor: Option<u64>,
+    }
+
     /// A minimal in-process `LedgerService` that records the shape of every
     /// `BatchGetTransactions`/`BatchGetObjects`/`GetCheckpoint` call it receives.
     /// `BatchGetTransactions` responds with an empty result set, `BatchGetObjects` with the
-    /// results set by [`Self::set_object_results`], and `GetCheckpoint` with the fields its read
-    /// mask requests out of the summary set by [`Self::set_checkpoint`], the contents set by
-    /// [`Self::set_checkpoint_contents`], and a placeholder validator signature. Every other RPC
-    /// falls back to the generated trait's default `unimplemented` behavior.
+    /// results set by [`Self::set_object_results`], `GetServiceInfo` with the height of the
+    /// summary set by [`Self::set_checkpoint`], and `GetCheckpoint` with the fields its read
+    /// mask requests out of that summary, the contents set by [`Self::set_checkpoint_contents`],
+    /// and a placeholder validator signature. Every other RPC falls back to the generated trait's
+    /// default `unimplemented` behavior.
     #[derive(Clone, Default)]
     pub(crate) struct MockLedgerServer {
         transaction_batches: Arc<Mutex<Vec<Vec<String>>>>,
@@ -857,6 +903,7 @@ pub(crate) mod test_support {
         checkpoint: Arc<Mutex<Option<CheckpointSummary>>>,
         checkpoint_contents: Arc<Mutex<Option<NativeCheckpointContents>>>,
         checkpoint_read_masks: Arc<Mutex<Vec<Vec<String>>>>,
+        checkpoint_requests: Arc<Mutex<Vec<CheckpointRequest>>>,
     }
 
     impl MockLedgerServer {
@@ -870,8 +917,8 @@ pub(crate) mod test_support {
             *self.object_results.lock().unwrap() = results;
         }
 
-        /// The checkpoint summary `GetCheckpoint` responds with. Until set, calls fail with
-        /// `NOT_FOUND`.
+        /// The checkpoint summary `GetCheckpoint` responds with, and whose sequence number
+        /// `GetServiceInfo` reports. Until set, both fail with `NOT_FOUND`.
         pub(crate) fn set_checkpoint(&self, summary: CheckpointSummary) {
             *self.checkpoint.lock().unwrap() = Some(summary);
         }
@@ -910,6 +957,11 @@ pub(crate) mod test_support {
         pub(crate) fn checkpoint_read_masks(&self) -> Vec<Vec<String>> {
             self.checkpoint_read_masks.lock().unwrap().clone()
         }
+
+        /// Every `GetCheckpoint` call received so far.
+        pub(crate) fn checkpoint_requests(&self) -> Vec<CheckpointRequest> {
+            self.checkpoint_requests.lock().unwrap().clone()
+        }
     }
 
     #[tonic::async_trait]
@@ -938,15 +990,42 @@ pub(crate) mod test_support {
             Ok(Response::new(response))
         }
 
+        async fn get_service_info(
+            &self,
+            _request: Request<GetServiceInfoRequest>,
+        ) -> Result<Response<GetServiceInfoResponse>, Status> {
+            let summary = self
+                .checkpoint
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Status::not_found("no checkpoint set"))?;
+            let mut response = GetServiceInfoResponse::default();
+            response.checkpoint_height = Some(summary.sequence_number);
+            Ok(Response::new(response))
+        }
+
         async fn get_checkpoint(
             &self,
             request: Request<GetCheckpointRequest>,
         ) -> Result<Response<GetCheckpointResponse>, Status> {
-            let paths = request
-                .into_inner()
-                .read_mask
-                .map(|mask| mask.paths)
-                .unwrap_or_default();
+            let floor = request
+                .metadata()
+                .get(X_SUI_MIN_CHECKPOINT)
+                .and_then(|floor| floor.to_str().ok()?.parse().ok());
+            let request = request.into_inner();
+            let sequence_number = match request.checkpoint_id {
+                Some(CheckpointId::SequenceNumber(sequence_number)) => Some(sequence_number),
+                _ => None,
+            };
+            self.checkpoint_requests
+                .lock()
+                .unwrap()
+                .push(CheckpointRequest {
+                    sequence_number,
+                    floor,
+                });
+            let paths = request.read_mask.map(|mask| mask.paths).unwrap_or_default();
             self.checkpoint_read_masks
                 .lock()
                 .unwrap()
