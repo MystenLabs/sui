@@ -570,3 +570,62 @@ async fn test_signature_schemes_include_nested_schemes() {
         BTreeSet::from([SignatureScheme::MultiSig, SignatureScheme::Secp256k1])
     );
 }
+
+#[tokio::test]
+async fn test_multisig_denied_schemes_with_nested_members() {
+    let origin = Url::parse("https://www.sui.io").unwrap();
+    let request = make_credential_creation_option(&origin);
+    let response = create_credential_and_sign_test_tx(&origin, request).await;
+    let passkey = GenericSignature::PasskeyAuthenticator(
+        PasskeyAuthenticator::new_for_testing(
+            response.authenticator_data,
+            response.client_data_json,
+            Signature::from_bytes(&response.user_sig_bytes).unwrap(),
+        )
+        .unwrap(),
+    );
+    // The ephemeral key is ed25519.
+    let (_, _, zklogin) = make_zklogin_tx(get_zklogin_user_address(), false);
+    let secp256k1: GenericSignature =
+        Signature::new_secure(&response.intent_msg, &keys()[1]).into();
+
+    // Each nested member is paired with a secp256k1 member in a 1-of-2 multisig.
+    for (member, member_denied) in [
+        (
+            passkey,
+            [
+                SignatureScheme::Secp256r1,
+                SignatureScheme::PasskeyAuthenticator,
+            ],
+        ),
+        (
+            zklogin,
+            [
+                SignatureScheme::ED25519,
+                SignatureScheme::ZkLoginAuthenticator,
+            ],
+        ),
+    ] {
+        let pk = MultiSigPublicKey::new(
+            vec![
+                member.to_public_key().unwrap(),
+                secp256k1.to_public_key().unwrap(),
+            ],
+            vec![1, 1],
+            1,
+        )
+        .unwrap();
+        let both = GenericSignature::MultiSig(
+            MultiSig::combine(vec![member.clone(), secp256k1.clone()], pk.clone()).unwrap(),
+        );
+        let alone = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
+        for scheme in member_denied {
+            let is_denied = |s| s == scheme;
+            assert!(both.denied_schemes(is_denied).unwrap().is_empty());
+            assert_eq!(
+                alone.denied_schemes(is_denied).unwrap(),
+                BTreeSet::from([scheme])
+            );
+        }
+    }
+}

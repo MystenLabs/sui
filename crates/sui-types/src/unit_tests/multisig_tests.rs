@@ -990,3 +990,101 @@ fn test_compact_encoding_check_skips_other_schemes_and_non_signers() {
         &strict
     ));
 }
+
+#[test]
+fn test_multisig_denied_unless_a_member_uses_an_enabled_scheme() {
+    use crate::crypto::SignatureScheme;
+    use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+    use std::collections::BTreeSet;
+
+    let mut keys = keys();
+    keys.push(SuiKeyPair::MLDSA65(MLDSA65KeyPair::generate(
+        &mut StdRng::from_seed([0; 32]),
+    )));
+    keys.push(SuiKeyPair::Ed25519(
+        get_key_pair_from_rng(&mut StdRng::from_seed([1; 32])).1,
+    ));
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let sign = |i: usize| -> GenericSignature { Signature::new_secure(&msg, &keys[i]).into() };
+    let ed25519 = SignatureScheme::ED25519;
+    let secp256k1 = SignatureScheme::Secp256k1;
+    let secp256r1 = SignatureScheme::Secp256r1;
+    let mldsa65 = SignatureScheme::MLDSA65;
+    let multisig = SignatureScheme::MultiSig;
+
+    // Key indices: 0 ed25519, 1 secp256k1, 2 secp256r1, 3 ML-DSA-65, 4 ed25519. Each case
+    // lists the members, the threshold, the signing members, the denied schemes, and the
+    // expected denied schemes.
+    let cases = [
+        (vec![0, 1, 2], 2, vec![0, 1], vec![ed25519], vec![]),
+        (
+            vec![0, 1, 2],
+            2,
+            vec![0, 1],
+            vec![ed25519, secp256k1],
+            vec![ed25519, secp256k1],
+        ),
+        (vec![0, 1, 2], 2, vec![0, 1], vec![secp256r1], vec![]),
+        (vec![0, 1, 2], 2, vec![0, 1], vec![multisig], vec![multisig]),
+        (
+            vec![0, 1, 2],
+            2,
+            vec![0, 1, 2],
+            vec![ed25519, secp256k1],
+            vec![],
+        ),
+        // A 2-of-2 wallet with a classical key and a post-quantum key.
+        (vec![0, 3], 2, vec![0, 3], vec![ed25519], vec![]),
+        (
+            vec![0, 3],
+            2,
+            vec![0, 3],
+            vec![ed25519, mldsa65],
+            vec![ed25519, mldsa65],
+        ),
+        // A 2-of-3 wallet with two ed25519 keys and one post-quantum key.
+        (vec![0, 4, 3], 2, vec![0, 3], vec![ed25519], vec![]),
+        (vec![0, 4, 3], 2, vec![0, 4], vec![ed25519], vec![ed25519]),
+    ];
+    for (members, threshold, signers, denied, expected) in cases {
+        let denied: BTreeSet<_> = denied.into_iter().collect();
+        let expected: BTreeSet<_> = expected.into_iter().collect();
+        let is_denied = |s| denied.contains(&s);
+        let pks: Vec<_> = members.iter().map(|i| keys[*i].public()).collect();
+        let weights = vec![1; members.len()];
+        let sigs: Vec<_> = signers.iter().map(|i| sign(*i)).collect();
+
+        let pk = MultiSigPublicKey::new(pks.clone(), weights.clone(), threshold).unwrap();
+        let sig = GenericSignature::MultiSig(MultiSig::combine(sigs.clone(), pk).unwrap());
+        assert_eq!(
+            sig.denied_schemes(is_denied).unwrap(),
+            expected,
+            "{signers:?}"
+        );
+
+        let pk = MultiSigPublicKeyLegacy::new(pks, weights, threshold).unwrap();
+        let sig = GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(sigs, pk).unwrap());
+        assert_eq!(
+            sig.denied_schemes(is_denied).unwrap(),
+            expected,
+            "{signers:?}"
+        );
+    }
+
+    let single = sign(0);
+    assert_eq!(
+        single.denied_schemes(|s| s == ed25519).unwrap(),
+        BTreeSet::from([ed25519])
+    );
+    assert!(
+        single
+            .denied_schemes(|s| s == secp256k1)
+            .unwrap()
+            .is_empty()
+    );
+}

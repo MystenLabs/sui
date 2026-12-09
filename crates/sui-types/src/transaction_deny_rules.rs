@@ -72,8 +72,9 @@ pub struct TransactionDenyRules {
     #[serde(default)]
     pub zklogin_disabled_providers: BTreeSet<String>,
 
-    /// Signature schemes that may not authorize transactions. A scheme is also denied when
-    /// it is used inside a multisig, zkLogin or passkey signature.
+    /// Signature schemes that may not authorize transactions. A zkLogin or passkey signature
+    /// is denied if its inner key uses a denied scheme. A multisig is denied only if every
+    /// member signature uses a denied scheme, or if the multisig scheme itself is denied.
     #[serde(default)]
     pub denied_signature_schemes: BTreeSet<DeniedSignatureScheme>,
 }

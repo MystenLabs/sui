@@ -261,30 +261,43 @@ async fn test_signature_scheme_denied() {
     let (_, zklogin_tx, _) = make_zklogin_tx(get_zklogin_user_address(), false);
     assert_denied(&process_zklogin_tx(zklogin_tx.clone(), &state));
 
-    // The multisig is signed by its ed25519 and secp256k1 members.
+    // The multisig is signed by its ed25519 and secp256k1 members. It is denied only if both
+    // members use denied schemes. The multisig has no coins, so a transaction that is not
+    // denied fails a later check.
     let multisig_tx = make_upgraded_multisig_tx();
-    for scheme in [
-        SignatureScheme::ED25519,
-        SignatureScheme::Secp256k1,
-        SignatureScheme::MultiSig,
+    for (schemes, denied) in [
+        (vec![SignatureScheme::MultiSig], true),
+        (
+            vec![SignatureScheme::ED25519, SignatureScheme::Secp256k1],
+            true,
+        ),
+        (vec![SignatureScheme::ED25519], false),
+        (vec![SignatureScheme::Secp256k1], false),
+        (vec![SignatureScheme::Secp256r1], false),
     ] {
-        state = reload_state_with_new_deny_config(&network_config, state, deny(scheme)).await;
+        let mut config = TransactionDenyConfigBuilder::new();
+        for scheme in &schemes {
+            config = config.add_denied_signature_scheme(*scheme);
+        }
+        state = reload_state_with_new_deny_config(&network_config, state, config.build()).await;
         let verified_tx = VerifiedTransaction::new_from_verified(multisig_tx.clone());
-        assert_denied(
-            &state.handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx),
+        let err = state
+            .handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string().contains("temporarily disabled"),
+            denied,
+            "{schemes:?}: {err}"
+        );
+        assert_eq!(
+            err.to_string().contains("Every multisig member signature"),
+            denied && schemes != [SignatureScheme::MultiSig],
+            "{schemes:?}: {err}"
         );
     }
-
-    // The secp256r1 member of the multisig did not sign. The multisig has no coins, so the
-    // transaction fails a later check.
     state =
         reload_state_with_new_deny_config(&network_config, state, deny(SignatureScheme::Secp256r1))
             .await;
-    let verified_tx = VerifiedTransaction::new_from_verified(multisig_tx);
-    let err = state
-        .handle_vote_transaction(&state.epoch_store_for_testing(), verified_tx)
-        .unwrap_err();
-    assert!(!err.to_string().contains("temporarily disabled"), "{err}");
     transfer_with_account(&accounts[0], &accounts[0], &state).unwrap();
 }
 
