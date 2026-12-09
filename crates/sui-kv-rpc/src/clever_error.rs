@@ -506,28 +506,6 @@ mod tests {
         );
     }
 
-    /// Transactions in the upgrade's checkpoint and before it ran against the replaced version.
-    #[tokio::test]
-    async fn system_package_upgraded_at_or_after_checkpoint_renders_previous_version() {
-        let fixture = Fixture::new().await;
-        for checkpoint in [5, UPGRADE_CHECKPOINT] {
-            assert_eq!(
-                fixture.clever_error_in(checkpoint).await,
-                expected("EVersionOne", 1),
-                "checkpoint {checkpoint}",
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn system_package_upgraded_before_checkpoint_renders_upgraded_version() {
-        let fixture = Fixture::new().await;
-        assert_eq!(
-            fixture.clever_error_in(UPGRADE_CHECKPOINT + 1).await,
-            expected("EVersionTwo", 2),
-        );
-    }
-
     /// A system package version that cannot be loaded, because its object is not stored or no
     /// version is published, leaves the clever error unset and the read succeeds with the raw
     /// abort code.
@@ -574,6 +552,7 @@ mod tests {
     #[tokio::test]
     async fn every_ledger_read_renders_against_the_transaction_checkpoint() {
         let fixture = Fixture::new().await;
+        // Transactions in the upgrade's checkpoint and before it ran against the replaced version.
         let expected_in = |checkpoint: u64| {
             if checkpoint > UPGRADE_CHECKPOINT {
                 expected("EVersionTwo", 2)
