@@ -749,9 +749,10 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark_pipeline: Option<Vec<String>>,
 
-    /// Deprecated: `enable-objects-v2` serves the reads this setting once enabled. Still parsed
-    /// so existing config files keep loading. Setting it to `true` without `enable-objects-v2`
-    /// fails validation, because those reads take their rows from `objects_v2`.
+    /// Deprecated: `enable-objects-v2` serves the reads this setting once enabled. Setting it to
+    /// `true` without `enable-objects-v2` fails validation, because those reads take their rows
+    /// from `objects_v2`. Without this field, serde would ignore the key and such a config would
+    /// start with the reads turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_object_at_checkpoint: Option<bool>,
 
@@ -783,7 +784,8 @@ pub struct KvRpcConfig {
     /// Serve object reads from the alpha `kvstore_objects_v2` pipeline's table, whose cells are
     /// timestamped with the checkpoint that wrote them, and the reads by checkpoint from the alpha
     /// `kvstore_object_versions_by_checkpoint` index. Folds both pipelines into the
-    /// `GetServiceInfo` checkpoint height, which bounds every read by a checkpoint or a version.
+    /// `GetServiceInfo` checkpoint height, which bounds every request except latest and
+    /// exact-version object reads, so a lagging pipeline holds back every other method too.
     /// Defaults to `false`, which serves only latest and exact-version `GetObject` and
     /// `BatchGetObjects` reads, from the `objects` table, and rejects the rest of the requests
     /// listed here with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).

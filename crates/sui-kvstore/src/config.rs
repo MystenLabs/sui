@@ -416,6 +416,7 @@ pub struct PipelineLayer {
     /// Configures `kvstore_event_dimensions` and `kvstore_event_dimensions_v2`.
     pub event_bitmap_index: SequentialLayer,
     pub object_versions_by_checkpoint: ConcurrentLayer,
+    pub object_tombstones: ConcurrentLayer,
     pub objects_v2: ConcurrentLayer,
 }
 
