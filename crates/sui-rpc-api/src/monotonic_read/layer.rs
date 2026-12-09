@@ -41,8 +41,8 @@ use crate::reader::not_ready;
 /// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
 /// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
 /// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). An opted-in request it admits reaches the
-/// handler with its floor and the History height in `AdmittedFloor`. The response to a request it held carries how
-/// long in [`MonotonicReadWait`].
+/// handler with its floor and the History height in `AdmittedFloor`. The response to a request
+/// it held carries how long in [`MonotonicReadWait`].
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.

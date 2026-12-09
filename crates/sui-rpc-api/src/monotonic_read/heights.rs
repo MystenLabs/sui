@@ -238,6 +238,7 @@ pub(crate) fn spawn_fullnode_heights_task(
     let mut executed_checkpoint = Some(executed_checkpoint);
     let mut index_progress = index_progress;
     tokio::spawn(async move {
+        let mut refreshed_once = false;
         let mut last_read_failed = false;
         loop {
             match FullnodeSources::read(reader.as_ref()) {
@@ -260,11 +261,13 @@ pub(crate) fn spawn_fullnode_heights_task(
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
                     }
+                    refreshed_once = true;
                     last_read_failed = false;
                 }
                 // Until the first checkpoint executes, the executed checkpoint is missing and every
-                // group stays not ready (`starting`), which is expected on a new network.
-                Err(e) if e.kind() == StorageErrorKind::Missing => {
+                // group stays not ready (`starting`), which is expected on a new network. A missing
+                // entry after the first refresh is a real failure.
+                Err(e) if !refreshed_once && e.kind() == StorageErrorKind::Missing => {
                     tracing::debug!("monotonic-read heights wait for the first checkpoint: {e}");
                 }
                 // Only the first failure in a row is worth a warning; the refresh metric shows
