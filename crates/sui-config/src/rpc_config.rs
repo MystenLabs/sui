@@ -177,6 +177,27 @@ pub struct RpcConfig {
     /// Valid only on validators. Defaults to `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_validator_rpc: Option<bool>,
+
+    /// How long, in milliseconds, a request carrying `x-sui-min-checkpoint`
+    /// waits for this node to reach that checkpoint before it is refused with
+    /// `UNAVAILABLE`. On a fullnode that waits (`monotonic-read-max-lag-checkpoints`
+    /// above 0), it must be shorter than `grpc-timeout-ms`, so the server's own
+    /// timeout never ends a wait. A request whose `grpc-timeout` ends during the
+    /// wait gets `DEADLINE_EXCEEDED` instead.
+    ///
+    /// Defaults to 500.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_wait_timeout_ms: Option<u64>,
+
+    /// How many checkpoints below a request's `x-sui-min-checkpoint` this
+    /// node may be and still wait for it. A node further behind refuses the
+    /// request at once with `UNAVAILABLE`, since it cannot catch up within the
+    /// wait. 0 refuses every request the node has not reached, without waiting.
+    ///
+    /// Defaults to 3. Checkpoints often arrive in bursts, so a node a few
+    /// checkpoints behind usually catches up within the default wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_max_lag_checkpoints: Option<u64>,
 }
 
 const DEFAULT_MAX_CONNECTION_AGE: Duration = Duration::from_secs(4 * 60 * 60);
@@ -262,6 +283,21 @@ impl RpcConfig {
                 "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
             );
         }
+        // The server's timeout starts before the wait, so a wait as long as it would end with
+        // `DEADLINE_EXCEEDED`, which clients do not retry on another replica. Validators ignore
+        // `x-sui-min-checkpoint`, and a maximum lag of 0 refuses instead of waiting.
+        if !self.enable_validator_rpc()
+            && self.monotonic_read_max_lag_checkpoints() > 0
+            && let Some(grpc_timeout) = self.grpc_timeout()
+        {
+            let wait = self.monotonic_read_wait_timeout();
+            anyhow::ensure!(
+                wait < grpc_timeout,
+                "rpc.monotonic-read-wait-timeout-ms ({wait:?}) must be shorter than \
+                 rpc.grpc-timeout-ms ({grpc_timeout:?}); lower it, or set \
+                 rpc.monotonic-read-max-lag-checkpoints to 0 to refuse requests instead of waiting"
+            );
+        }
         self.ledger_history().validate()
     }
 
@@ -280,6 +316,16 @@ impl RpcConfig {
     pub fn subscription_shards(&self) -> u32 {
         self.subscription_shards
             .unwrap_or_else(|| u32::try_from(self.worker_threads()).unwrap_or(u32::MAX))
+    }
+
+    /// See [`Self::monotonic_read_wait_timeout_ms`].
+    pub fn monotonic_read_wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.monotonic_read_wait_timeout_ms.unwrap_or(500))
+    }
+
+    /// See [`Self::monotonic_read_max_lag_checkpoints`].
+    pub fn monotonic_read_max_lag_checkpoints(&self) -> u64 {
+        self.monotonic_read_max_lag_checkpoints.unwrap_or(3)
     }
 
     pub fn display(&self) -> &DisplayConfig {
@@ -486,6 +532,40 @@ mod validator_rpc_tests {
         assert!(config(Some(true), Some(address), None).validate().is_ok());
         assert!(config(Some(true), None, Some(tls)).validate().is_ok());
         assert!(config(None, Some(address), None).validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod monotonic_read_tests {
+    use super::*;
+
+    #[test]
+    fn wait_must_be_shorter_than_the_server_timeout() {
+        let fullnode = |wait_ms, grpc_timeout_ms| RpcConfig {
+            monotonic_read_wait_timeout_ms: wait_ms,
+            grpc_timeout_ms,
+            ..Default::default()
+        };
+        assert!(fullnode(None, None).validate().is_ok());
+        assert!(fullnode(Some(500), Some(501)).validate().is_ok());
+        assert!(fullnode(Some(500), Some(500)).validate().is_err());
+        assert!(fullnode(None, Some(400)).validate().is_err());
+        // 0 disables the server timeout.
+        assert!(fullnode(Some(500), Some(0)).validate().is_ok());
+
+        let validator = RpcConfig {
+            enable_validator_rpc: Some(true),
+            http_address: Some(SocketAddr::from(([127, 0, 0, 1], 9000))),
+            ..fullnode(None, Some(400))
+        };
+        assert!(validator.validate().is_ok());
+
+        // A node that never waits takes any server timeout.
+        let never_waits = RpcConfig {
+            monotonic_read_max_lag_checkpoints: Some(0),
+            ..fullnode(None, Some(400))
+        };
+        assert!(never_waits.validate().is_ok());
     }
 }
 

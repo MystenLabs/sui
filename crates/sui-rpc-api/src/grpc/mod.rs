@@ -18,6 +18,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub struct Services {
     router: axum::Router,
     timeout: Option<Duration>,
+    monotonic_reads: Option<crate::monotonic_read::MonotonicReadLayer>,
 }
 
 impl Services {
@@ -32,6 +33,16 @@ impl Services {
     /// the lifetime of an established stream.
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Wait layer for requests carrying `x-sui-min-checkpoint`, mounted under the timeout layer,
+    /// so the request's deadline cuts its wait off. `None` ignores the header.
+    pub fn monotonic_reads(
+        mut self,
+        layer: Option<crate::monotonic_read::MonotonicReadLayer>,
+    ) -> Self {
+        self.monotonic_reads = layer;
         self
     }
 
@@ -67,7 +78,11 @@ impl Services {
         client_id_source: sui_types::traffic_control::ClientIdSource,
     ) -> axum::Router {
         let timeout = self.timeout;
-        self.router
+        let router = match self.monotonic_reads {
+            Some(layer) => self.router.layer(layer),
+            None => self.router,
+        };
+        router
             // The capture layer sits under `GrpcWebLayer` (the last layer added is outermost) so
             // it always sees standard gRPC frames, including for grpc-web(-text) requests.
             .layer(request_log)
@@ -199,6 +214,114 @@ mod tests {
         )
         .await;
         assert!(response.is_err(), "request completed without a deadline");
+    }
+
+    /// A `LedgerService` whose every method answers `OK` at once.
+    #[derive(Clone)]
+    struct ImmediateLedgerService;
+
+    impl Service<axum::extract::Request> for ImmediateLedgerService {
+        type Response = axum::response::Response;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: axum::extract::Request) -> Self::Future {
+            std::future::ready(Ok(tonic::Status::new(tonic::Code::Ok, "").into_http()))
+        }
+    }
+
+    impl NamedService for ImmediateLedgerService {
+        const NAME: &'static str = "sui.rpc.v2.LedgerService";
+    }
+
+    /// The wait the layer records reaches the response the router returns, through the timeout,
+    /// request-log and grpc-web layers. The metrics callback mounted outside `Services` reads it
+    /// there, so it splits the wait out of native gRPC and grpc-web requests alike.
+    #[tokio::test(start_paused = true)]
+    async fn monotonic_read_wait_reaches_the_router_response_for_grpc_and_grpc_web() {
+        use crate::monotonic_read::GroupHeight;
+        use crate::monotonic_read::GroupHeights;
+        use crate::monotonic_read::MonotonicReadLayer;
+        use crate::monotonic_read::MonotonicReadWait;
+        use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
+
+        const HELD_FOR: Duration = Duration::from_millis(100);
+
+        for content_type in ["application/grpc", "application/grpc-web+proto"] {
+            let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
+            let router = Services::new()
+                .monotonic_reads(Some(MonotonicReadLayer::new(
+                    GroupHeights::from(&heights),
+                    true,
+                    Duration::from_secs(5),
+                    1,
+                    None,
+                )))
+                .add_service(ImmediateLedgerService)
+                .into_router(empty_request_log(), Default::default());
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
+                .version(http::Version::HTTP_2)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .header(X_SUI_MIN_CHECKPOINT, "1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let publish = async {
+                tokio::time::sleep(HELD_FOR).await;
+                heights.send_replace(GroupHeight::Ready(1));
+            };
+
+            let (response, ()) = tokio::join!(router.oneshot(request), publish);
+            let response = response.unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK, "{content_type}");
+            assert_eq!(
+                response.extensions().get::<MonotonicReadWait>(),
+                Some(&MonotonicReadWait(HELD_FOR)),
+                "{content_type}"
+            );
+        }
+    }
+
+    /// A client `grpc-timeout` shorter than the wait ends a held request with `DEADLINE_EXCEEDED`
+    /// when it passes, because the wait layer sits under the timeout layer.
+    #[tokio::test(start_paused = true)]
+    async fn client_deadline_ends_a_held_request() {
+        use crate::monotonic_read::GroupHeight;
+        use crate::monotonic_read::GroupHeights;
+        use crate::monotonic_read::MonotonicReadLayer;
+        use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
+
+        let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
+        let router = Services::new()
+            .timeout(None)
+            .monotonic_reads(Some(MonotonicReadLayer::new(
+                GroupHeights::from(&heights),
+                true,
+                Duration::from_secs(5),
+                1,
+                None,
+            )))
+            .add_service(ImmediateLedgerService)
+            .into_router(empty_request_log(), Default::default());
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
+            .version(http::Version::HTTP_2)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(X_SUI_MIN_CHECKPOINT, "1")
+            .header("grpc-timeout", "50m")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        let start = tokio::time::Instant::now();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(grpc_status(&response), Some("4"));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
     }
 
     /// Records the `payload` field of every `grpc_request` event.
