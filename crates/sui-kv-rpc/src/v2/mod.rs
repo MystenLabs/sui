@@ -11,6 +11,7 @@ use sui_rpc::proto::sui::rpc::v2::{
     ListEventsRequest, ListEventsResponse, ListObjectVersionsRequest, ListObjectVersionsResponse,
     ListTransactionsRequest, ListTransactionsResponse, ledger_service_server::LedgerService,
 };
+use sui_rpc_api::RequestSummary;
 use sui_rpc_api::proto::timestamp_ms_to_proto;
 use sui_rpc_api::{
     CheckpointNotFoundError, NotServedHereCause, RpcError, ServerVersion, not_served_here,
@@ -63,9 +64,10 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<BatchGetObjectsRequest>,
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
+        let summary = RequestSummary::batch(request.get_ref().requests.len());
         get_object::batch_get_objects(self, request)
             .await
-            .map(tonic::Response::new)
+            .map(|response| summary.attach(tonic::Response::new(response)))
             .map_err(Into::into)
     }
 
@@ -73,6 +75,10 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListObjectVersionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListObjectVersionsResponse>>, tonic::Status> {
+        let summary = RequestSummary::list(
+            request.get_ref().start_checkpoint,
+            request.get_ref().end_checkpoint,
+        );
         self.serve_stream(
             OperationSpec::new(
                 list_object_versions::OPERATION,
@@ -81,6 +87,7 @@ impl LedgerService for KvRpcServer {
             list_object_versions::list_object_versions(self, request),
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn get_transaction(
@@ -103,6 +110,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<BatchGetTransactionsRequest>,
     ) -> Result<tonic::Response<BatchGetTransactionsResponse>, tonic::Status> {
+        let summary = RequestSummary::batch(request.get_ref().digests.len());
         get_transaction::batch_get_transactions(
             self.limited_client("BatchGetTransactions"),
             &self.stages,
@@ -111,7 +119,7 @@ impl LedgerService for KvRpcServer {
             &self.package_resolver,
         )
         .await
-        .map(tonic::Response::new)
+        .map(|response| summary.attach(tonic::Response::new(response)))
         .map_err(Into::into)
     }
 
@@ -119,6 +127,7 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
+        let summary = RequestSummary::get_checkpoint(request.get_ref());
         get_checkpoint::get_checkpoint(
             self.limited_client("GetCheckpoint"),
             &self.stages,
@@ -126,7 +135,7 @@ impl LedgerService for KvRpcServer {
             request.into_inner(),
         )
         .await
-        .map(tonic::Response::new)
+        .map(|response| summary.attach(tonic::Response::new(response)))
         .map_err(Into::into)
     }
 
@@ -175,6 +184,10 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<ListCheckpointsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListCheckpointsResponse>>, tonic::Status> {
+        let summary = RequestSummary::list(
+            request.get_ref().start_checkpoint,
+            request.get_ref().end_checkpoint,
+        );
         self.serve_query_stream(
             OperationSpec::new(
                 "list_checkpoints",
@@ -184,12 +197,17 @@ impl LedgerService for KvRpcServer {
             list_checkpoints::list_checkpoints,
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn list_transactions(
         &self,
         request: tonic::Request<ListTransactionsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListTransactionsResponse>>, tonic::Status> {
+        let summary = RequestSummary::list(
+            request.get_ref().start_checkpoint,
+            request.get_ref().end_checkpoint,
+        );
         self.serve_query_stream(
             OperationSpec::new(
                 "list_transactions",
@@ -199,18 +217,24 @@ impl LedgerService for KvRpcServer {
             list_transactions::list_transactions,
         )
         .await
+        .map(|response| summary.attach(response))
     }
 
     async fn list_events(
         &self,
         request: tonic::Request<ListEventsRequest>,
     ) -> Result<tonic::Response<BoxStream<ListEventsResponse>>, tonic::Status> {
+        let summary = RequestSummary::list(
+            request.get_ref().start_checkpoint,
+            request.get_ref().end_checkpoint,
+        );
         self.serve_query_stream(
             OperationSpec::new("list_events", self.ledger_history.list_events().timeout),
             request,
             list_events::list_events,
         )
         .await
+        .map(|response| summary.attach(response))
     }
 }
 

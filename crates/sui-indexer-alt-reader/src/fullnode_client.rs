@@ -15,8 +15,6 @@ use sui_sdk_types::Address;
 use sui_types::signature::GenericSignature;
 use sui_types::transaction::Transaction;
 use sui_types::transaction::TransactionData;
-use tonic::metadata::Ascii;
-use tonic::metadata::MetadataValue;
 use tracing::instrument;
 use url::Url;
 
@@ -79,12 +77,9 @@ impl FullnodeClient {
         Ok(Some(Self { client }))
     }
 
-    /// Forward the caller's protocol version on requests made by this client clone.
-    pub fn with_client_protocol_version(mut self, version: MetadataValue<Ascii>) -> Self {
-        let mut headers = HeadersInterceptor::new();
-        headers
-            .headers_mut()
-            .insert(X_SUI_CLIENT_PROTOCOL_VERSION, version);
+    /// Send `headers` with every request made by this client clone. The headers replace any that
+    /// were set on this clone before.
+    pub fn with_headers(mut self, headers: HeadersInterceptor) -> Self {
         self.client = self.client.with_headers(headers);
         self
     }

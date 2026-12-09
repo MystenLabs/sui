@@ -14,7 +14,9 @@ use tap::Pipe;
 use tonic::server::NamedService;
 use tower::Service;
 
+mod access_log;
 pub mod client;
+mod client_identity;
 mod client_protocol_version;
 mod config;
 mod error;
@@ -30,7 +32,9 @@ mod service;
 mod stub_store;
 pub mod subscription;
 
+pub use access_log::{ACCESS_LOG_TARGET, MakeAccessLog, RequestSummary};
 pub use client::Client;
+pub use client_identity::X_SUI_RPC_REQUEST_ID;
 pub use client_protocol_version::{X_SUI_CLIENT_PROTOCOL_VERSION, client_protocol_version};
 pub use config::Config;
 pub use error::{
@@ -93,6 +97,7 @@ pub struct RpcService {
     extra_file_descriptor_sets: Vec<&'static [u8]>,
     /// Set by [`RpcService::with_validator_role`].
     validator_role: bool,
+    client_id_source: sui_types::traffic_control::ClientIdSource,
 }
 
 impl RpcService {
@@ -112,6 +117,7 @@ impl RpcService {
             extra_service_names: Vec::new(),
             extra_file_descriptor_sets: Vec::new(),
             validator_role: false,
+            client_id_source: Default::default(),
         }
     }
 
@@ -157,6 +163,16 @@ impl RpcService {
         self.list_metrics = Some(Arc::new(metrics::ListApiMetrics::new(registry)));
     }
 
+    /// Selects how the access log resolves each request's client IP; see [`ClientIdSource`].
+    ///
+    /// [`ClientIdSource`]: sui_types::traffic_control::ClientIdSource
+    pub fn with_client_id_source(
+        &mut self,
+        client_id_source: sui_types::traffic_control::ClientIdSource,
+    ) {
+        self.client_id_source = client_id_source;
+    }
+
     pub fn with_custom_service<S>(&mut self, svc: S)
     where
         S: Service<
@@ -190,6 +206,7 @@ impl RpcService {
 
     pub async fn into_router(mut self) -> axum::Router {
         let metrics = self.metrics.clone();
+        let client_id_source = self.client_id_source.clone();
         let extra_routes = std::mem::take(&mut self.extra_routes);
         let extra_service_names = std::mem::take(&mut self.extra_service_names);
 
@@ -361,7 +378,7 @@ impl RpcService {
             services
                 .merge_router(extra_routes)
                 .add_service(health_service)
-                .into_router(request_log)
+                .into_router(request_log, client_id_source)
         };
 
         let health_endpoint = axum::Router::new()

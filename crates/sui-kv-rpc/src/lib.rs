@@ -39,6 +39,7 @@ use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServic
 use sui_rpc_api::ServerVersion;
 use sui_types::digests::ChainIdentifier;
 use sui_types::message_envelope::Message;
+use sui_types::traffic_control::ClientIdSource;
 use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::sleep;
@@ -335,6 +336,9 @@ pub struct ServerConfig {
     /// same `LedgerService` as the primary listener without TLS. See
     /// [`KvRpcConfig::plaintext_address`] for the rationale.
     pub plaintext_address: Option<SocketAddr>,
+    /// How the primary listener resolves each request's client IP for its access log. The
+    /// plaintext listener, reached without a proxy, uses `socket-addr`.
+    pub client_id_source: ClientIdSource,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -367,6 +371,7 @@ fn spawn_listener(
     rpc_metrics: Arc<sui_rpc_api::RpcMetrics>,
     grpc_method_allowlist: sui_rpc_api::GrpcMethodAllowlist,
     request_log_layer: mysten_network::request_log::GrpcRequestLogLayer,
+    client_id_source: ClientIdSource,
     enable_reflection: bool,
     file_descriptor_sets: &[&'static [u8]],
 ) -> anyhow::Result<sui_futures::service::Service> {
@@ -374,6 +379,9 @@ fn spawn_listener(
     use sui_rpc_api::RpcMetricsMakeCallbackHandler;
 
     let mut router = builder
+        .layer(CallbackLayer::new(sui_rpc_api::MakeAccessLog::new(
+            client_id_source,
+        )))
         .layer(CallbackLayer::new(
             RpcMetricsMakeCallbackHandler::with_grpc_method_allowlist(
                 rpc_metrics,
@@ -658,6 +666,7 @@ impl KvRpcServer {
             rpc_metrics.clone(),
             grpc_method_allowlist.clone(),
             request_log_layer.clone(),
+            config.client_id_source,
             config.enable_reflection,
             &file_descriptor_sets,
         )?;
@@ -675,6 +684,7 @@ impl KvRpcServer {
                 rpc_metrics,
                 grpc_method_allowlist,
                 request_log_layer,
+                ClientIdSource::SocketAddr,
                 config.enable_reflection,
                 &file_descriptor_sets,
             )?;
