@@ -268,7 +268,8 @@ impl MonotonicReadMetrics {
                 "Requests carrying x-sui-min-checkpoint by method group and outcome: \
                  served_without_wait, served_after_wait, timed_out, behind_max_lag (refused at \
                  once, too far below the floor to wait), not_ready and not_served_here (with \
-                 their cause), and invalid_header.",
+                 their cause), and invalid_header. A request whose deadline ends it while it is \
+                 held is not counted.",
                 &["group", "outcome", "cause"],
                 registry,
             )

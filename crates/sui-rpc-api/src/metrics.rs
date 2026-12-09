@@ -99,7 +99,7 @@ impl RpcMetrics {
                  those whose deadline ended them while held or while being served. Cut off at \
                  the wait timeout.",
                 &["path"],
-                prometheus::exponential_buckets(0.0005, 2.0, 12).unwrap(),
+                prometheus::exponential_buckets(0.0005, 2.0, 18).unwrap(),
                 registry,
             )
             .unwrap(),

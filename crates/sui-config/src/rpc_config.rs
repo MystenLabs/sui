@@ -294,7 +294,8 @@ impl RpcConfig {
             anyhow::ensure!(
                 wait < grpc_timeout,
                 "rpc.monotonic-read-wait-timeout-ms ({wait:?}) must be shorter than \
-                 rpc.grpc-timeout-ms ({grpc_timeout:?})"
+                 rpc.grpc-timeout-ms ({grpc_timeout:?}); lower it, or set \
+                 rpc.monotonic-read-max-lag-checkpoints to 0 to refuse requests instead of waiting"
             );
         }
         self.ledger_history().validate()
