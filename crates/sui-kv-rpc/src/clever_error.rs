@@ -13,7 +13,6 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use move_command_line_common::error_bitset::ErrorBitset;
-use sui_package_resolver::ErrorConstants;
 use sui_package_resolver::Package;
 use sui_package_resolver::PackageStore;
 use sui_rpc::field::FieldMaskTree;
@@ -22,9 +21,8 @@ use sui_rpc::proto::sui::rpc::v2::CleverError;
 use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
 use sui_rpc::proto::sui::rpc::v2::MoveAbort;
 use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
-use sui_rpc::proto::sui::rpc::v2::clever_error;
 use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
-use sui_rpc_api::grpc::v2::abort_locations_name_storage_id;
+use sui_rpc_api::grpc::v2::{abort_locations_name_storage_id, clever_error_to_proto};
 use sui_types::base_types::EpochId;
 use sui_types::base_types::ObjectID;
 use sui_types::is_system_package;
@@ -177,24 +175,7 @@ impl CleverErrorResolver {
             return None;
         }
 
-        let mut message = CleverError::default();
-        match clever_error.error_info {
-            ErrorConstants::None => {}
-            ErrorConstants::Rendered {
-                identifier,
-                constant,
-            } => {
-                message.constant_name = Some(identifier);
-                message.value = Some(clever_error::Value::Rendered(constant));
-            }
-            ErrorConstants::Raw { identifier, bytes } => {
-                message.constant_name = Some(identifier);
-                message.value = Some(clever_error::Value::Raw(bytes.into()));
-            }
-        }
-        message.error_code = clever_error.error_code.map(Into::into);
-        message.line_number = Some(clever_error.source_line_number.into());
-        Some(message)
+        Some(clever_error_to_proto(clever_error))
     }
 
     /// The package `package_id` at the version a transaction executed at `executed_at` ran
@@ -323,7 +304,7 @@ mod tests {
     use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::{
         BatchGetTransactionsRequest, GetCheckpointRequest, GetTransactionRequest,
-        ListCheckpointsRequest, ListTransactionsRequest,
+        ListCheckpointsRequest, ListTransactionsRequest, clever_error,
     };
     use sui_types::base_types::SequenceNumber;
     use sui_types::digests::TransactionDigest;

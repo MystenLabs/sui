@@ -428,7 +428,6 @@ impl RpcService {
     ) {
         use sui_rpc::proto::sui::rpc::v2::CleverError;
         use sui_rpc::proto::sui::rpc::v2::MoveAbort;
-        use sui_rpc::proto::sui::rpc::v2::clever_error;
         use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
 
         let Some(move_abort) = effects
@@ -462,27 +461,7 @@ impl RpcService {
                 return None;
             }
 
-            let mut clever_error_message = CleverError::default();
-
-            match clever_error.error_info {
-                sui_package_resolver::ErrorConstants::None => {}
-                sui_package_resolver::ErrorConstants::Rendered {
-                    identifier,
-                    constant,
-                } => {
-                    clever_error_message.constant_name = Some(identifier);
-                    clever_error_message.value = Some(clever_error::Value::Rendered(constant));
-                }
-                sui_package_resolver::ErrorConstants::Raw { identifier, bytes } => {
-                    clever_error_message.constant_name = Some(identifier);
-                    clever_error_message.value = Some(clever_error::Value::Raw(bytes.into()));
-                }
-            }
-
-            clever_error_message.error_code = clever_error.error_code.map(Into::into);
-            clever_error_message.line_number = Some(clever_error.source_line_number.into());
-
-            Some(clever_error_message)
+            Some(clever_error_to_proto(clever_error))
         }
 
         move_abort.clever_error = render(self, move_abort, executed_at);
@@ -720,6 +699,35 @@ pub fn abort_locations_name_storage_id(protocol_version: u64) -> bool {
         })
     });
     FIRST_VERSION.is_some_and(|first| protocol_version >= first)
+}
+
+/// `clever_error` as the `CleverError` proto message.
+pub fn clever_error_to_proto(
+    clever_error: sui_package_resolver::CleverError,
+) -> sui_rpc::proto::sui::rpc::v2::CleverError {
+    use sui_rpc::proto::sui::rpc::v2::clever_error;
+
+    let mut clever_error_message = sui_rpc::proto::sui::rpc::v2::CleverError::default();
+
+    match clever_error.error_info {
+        sui_package_resolver::ErrorConstants::None => {}
+        sui_package_resolver::ErrorConstants::Rendered {
+            identifier,
+            constant,
+        } => {
+            clever_error_message.constant_name = Some(identifier);
+            clever_error_message.value = Some(clever_error::Value::Rendered(constant));
+        }
+        sui_package_resolver::ErrorConstants::Raw { identifier, bytes } => {
+            clever_error_message.constant_name = Some(identifier);
+            clever_error_message.value = Some(clever_error::Value::Raw(bytes.into()));
+        }
+    }
+
+    clever_error_message.error_code = clever_error.error_code.map(Into::into);
+    clever_error_message.line_number = Some(clever_error.source_line_number.into());
+
+    clever_error_message
 }
 
 /// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects

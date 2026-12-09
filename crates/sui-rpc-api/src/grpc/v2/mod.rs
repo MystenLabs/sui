@@ -13,4 +13,4 @@ pub(crate) mod subscription_service;
 mod transaction_execution_service;
 
 pub(crate) mod render;
-pub use render::abort_locations_name_storage_id;
+pub use render::{abort_locations_name_storage_id, clever_error_to_proto};
