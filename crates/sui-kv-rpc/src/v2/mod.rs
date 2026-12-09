@@ -33,6 +33,7 @@ pub(crate) mod list_transactions;
 pub(crate) mod move_package_service;
 #[cfg(test)]
 mod resume_tests;
+mod transaction_execution_service;
 
 #[tonic::async_trait]
 impl LedgerService for KvRpcServer {
