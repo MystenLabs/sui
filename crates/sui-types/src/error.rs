@@ -739,7 +739,7 @@ pub enum SuiErrorKind {
     #[error("Error executing {0}")]
     ExecutionError(String),
 
-    #[error("Invalid committee composition")]
+    #[error("Invalid committee composition: {0}")]
     InvalidCommittee(String),
 
     #[error("Missing committee information for epoch {0}")]
