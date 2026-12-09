@@ -25,6 +25,8 @@ use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
 use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageService;
 use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServiceServer;
+use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
+use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
 use sui_rpc_api::ServerVersion;
 use sui_types::digests::ChainIdentifier;
 use sui_types::message_envelope::Message;
@@ -339,7 +341,7 @@ pub struct ServerConfig {
     pub metrics_registry: Option<Registry>,
     pub enable_reflection: bool,
     /// Address a second, unencrypted gRPC listener binds to, serving the
-    /// same `LedgerService` as the primary listener without TLS. See
+    /// same services as the primary listener without TLS. See
     /// [`KvRpcConfig::plaintext_address`] for the rationale.
     pub plaintext_address: Option<SocketAddr>,
     /// How the primary listener resolves each request's client IP for its access log. The
@@ -361,10 +363,20 @@ where
     MovePackageServiceServer::new(service).send_compressed(tonic::codec::CompressionEncoding::Zstd)
 }
 
-/// Build and start one gRPC listener serving `ledger`'s `LedgerService` and `MovePackageService`,
-/// wired with the given (shared, already-constructed) metrics/logging layers and optional reflection.
-/// `builder` carries whatever TLS config the caller wants for this listener (or none, for a plaintext
-/// listener).
+fn transaction_execution_service_with_response_compression<T>(
+    service: T,
+) -> TransactionExecutionServiceServer<T>
+where
+    T: TransactionExecutionService,
+{
+    TransactionExecutionServiceServer::new(service)
+        .send_compressed(tonic::codec::CompressionEncoding::Zstd)
+}
+
+/// Build and start one gRPC listener serving `ledger`'s `LedgerService`, `MovePackageService`, and
+/// `TransactionExecutionService`, wired with the given (shared, already-constructed)
+/// metrics/logging layers and optional reflection. `builder` carries whatever TLS config the caller
+/// wants for this listener (or none, for a plaintext listener).
 ///
 /// Used once per listener -- the primary listener, and the optional second plaintext one -- so
 /// that expensive shared pieces (metrics, allowlist, request-log layer) are constructed once by
@@ -407,6 +419,9 @@ fn spawn_listener(
             ledger.monotonic_read_wait_timeout,
         ))
         .add_service(move_package_service_with_response_compression(
+            ledger.clone(),
+        ))
+        .add_service(transaction_execution_service_with_response_compression(
             ledger.clone(),
         ))
         .add_service(ledger_service_with_response_compression(ledger));
@@ -691,7 +706,7 @@ impl KvRpcServer {
 
         // Second, unencrypted listener for trusted internal callers (e.g.
         // other in-cluster services) that should not need to negotiate TLS
-        // to reach this server. Serves the same `LedgerService` and `MovePackageService`.
+        // to reach this server. Serves the same services.
         if let Some(plaintext_address) = config.plaintext_address {
             let ledger =
                 ledger_for_plaintext.expect("cloned above whenever plaintext_address is set");
@@ -746,6 +761,14 @@ mod tests {
             .iter()
             .filter(|call| call.table == watermarks::NAME)
             .count()
+    }
+
+    /// A free local address.
+    pub(crate) fn local_address() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
     }
 
     /// List-API configuration that reads the v2 bitmap tables.

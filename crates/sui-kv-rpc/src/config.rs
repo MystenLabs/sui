@@ -650,7 +650,7 @@ pub struct KvRpcConfig {
     pub tls_key: Option<String>,
 
     /// Address a second, unencrypted gRPC listener binds to. Serves the same
-    /// LedgerService as `address`, without TLS — for trusted internal callers
+    /// services as `address`, without TLS — for trusted internal callers
     /// (e.g. other in-cluster services) that should not need to negotiate
     /// TLS. A full socket address, so it can be bound to a narrower, private
     /// network interface than `address`. Unset disables this listener.
