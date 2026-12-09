@@ -9,15 +9,16 @@
 //!   semantics.
 //! - `ReadRows`: explicit row-key lookups with an optional row limit. Supports
 //!   the column filters this crate builds (`None`, `CellsPerColumnLimitFilter(1)`,
-//!   `ColumnQualifierRegexFilter`, and `Chain`s of those plus an optional
+//!   `ColumnQualifierRegexFilter`, `TimestampRangeFilter`, and `Chain`s of those plus an optional
 //!   `FamilyNameRegexFilter`). A `Chain` may also hold one `Condition` filter,
-//!   placed before any column qualifier filter, whose predicate is the CAS
-//!   helper shape (`Chain` of family regex, column qualifier regex, optional
-//!   cells-per-column limit, and optional value range) with a
-//!   `PassAllFilter(true)` true branch and no false branch. Rows failing a
-//!   `Condition` predicate, and rows the column qualifier filter leaves with no
-//!   cells, are dropped before `rows_limit` is applied, mirroring BigTable where
-//!   the limit counts emitted rows. Records each call for
+//!   placed before any column qualifier or timestamp range filter, whose
+//!   predicate is the CAS helper shape (`Chain` of family regex, column
+//!   qualifier regex, optional cells-per-column limit, and optional value
+//!   range) with a `PassAllFilter(true)` true branch and no false branch. Rows
+//!   failing a `Condition` predicate, and rows the column qualifier or
+//!   timestamp range filter leaves with no cells, are dropped before
+//!   `rows_limit` is applied, mirroring BigTable where the limit counts emitted
+//!   rows. Records each call for
 //!   assertions, can emit rows in reverse request order, can stream a response
 //!   one row per message with a fixed delay before each row, and serves
 //!   row-range scans in either direction (reversed scans are range-only).
@@ -75,6 +76,7 @@ use crate::bigtable::proto::bigtable::v2::ReadRowsRequest;
 use crate::bigtable::proto::bigtable::v2::ReadRowsResponse;
 use crate::bigtable::proto::bigtable::v2::SampleRowKeysRequest;
 use crate::bigtable::proto::bigtable::v2::SampleRowKeysResponse;
+use crate::bigtable::proto::bigtable::v2::TimestampRange;
 use crate::bigtable::proto::bigtable::v2::bigtable_server::Bigtable;
 use crate::bigtable::proto::bigtable::v2::bigtable_server::BigtableServer;
 use crate::bigtable::proto::bigtable::v2::mutate_rows_response::Entry;
@@ -115,6 +117,9 @@ pub struct ReadRowsCall {
     /// The column qualifiers (sorted) whose values an `Interleave` branch emptied, leaving the
     /// other columns' values in place.
     pub values_stripped_in: Vec<Bytes>,
+    /// The `[start, end)` cell timestamps, in microseconds, a `TimestampRangeFilter` kept; an end
+    /// of 0 leaves the range unbounded above.
+    pub timestamp_range_micros: Option<(i64, i64)>,
 }
 
 /// Order in which `ReadRows` emits matching rows relative to the request's
@@ -382,6 +387,17 @@ impl MockBigtableServer {
         row_key: impl Into<Bytes>,
         cells: impl IntoIterator<Item = (&'static str, Bytes)>,
     ) {
+        self.insert_row_at(table, row_key, cells, 0).await
+    }
+
+    /// [`Self::insert_row`], with every cell timestamped `timestamp_micros`.
+    pub async fn insert_row_at(
+        &self,
+        table: &str,
+        row_key: impl Into<Bytes>,
+        cells: impl IntoIterator<Item = (&'static str, Bytes)>,
+        timestamp_micros: i64,
+    ) {
         let mut state = self.state.lock().await;
         let row = state
             .rows
@@ -395,7 +411,7 @@ impl MockBigtableServer {
                 ),
                 Cell {
                     value,
-                    timestamp_micros: 0,
+                    timestamp_micros,
                 },
             );
         }
@@ -541,26 +557,58 @@ fn extract_qualifier_alternation(pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// The parsed form of a `ReadRows` row filter: an optional restriction on
 /// emitted column qualifiers (`None` means every qualifier passes), an
 /// optional row-selecting `Condition` predicate, whether emitted cell
-/// values are emptied, and the qualifiers whose values alone are emptied.
+/// values are emptied, the qualifiers whose values alone are emptied, and the
+/// cell timestamps kept.
+#[derive(Default)]
 struct ReadFilter {
     allowed_qualifiers: Option<HashSet<Vec<u8>>>,
     condition: Option<RowPredicate>,
     strip_values: bool,
     stripped_qualifiers: HashSet<Vec<u8>>,
+    timestamp_range: Option<TimestampRange>,
+}
+
+impl ReadFilter {
+    /// Whether the read emits `cell` of the column `qualifier`.
+    fn keeps(&self, qualifier: &[u8], cell: &Cell) -> bool {
+        self.allowed_qualifiers
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(qualifier))
+            && self.timestamp_range.as_ref().is_none_or(|range| {
+                // A zero end leaves the range unbounded above, as in BigTable.
+                cell.timestamp_micros >= range.start_timestamp_micros
+                    && (range.end_timestamp_micros == 0
+                        || cell.timestamp_micros < range.end_timestamp_micros)
+            })
+    }
 }
 
 /// Parse a `ReadRows` row filter. Only the filter shapes this crate builds are
 /// supported: `None`, `CellsPerColumnLimitFilter(1)`,
-/// `ColumnQualifierRegexFilter`, `StripValueTransformer(true)`, an
-/// `Interleave` of those (see [`parse_interleave`]), and a `Chain` of those
-/// plus an optional `FamilyNameRegexFilter` matching [`crate::tables::FAMILY`]
-/// and at most one `Condition` (see [`parse_read_condition`]).
+/// `ColumnQualifierRegexFilter`, `StripValueTransformer(true)`,
+/// `TimestampRangeFilter`, an `Interleave` of those (see [`parse_interleave`]),
+/// and a `Chain`, possibly nested, of those plus an optional
+/// `FamilyNameRegexFilter` matching [`crate::tables::FAMILY`] and at most one
+/// `Condition` (see [`parse_read_condition`]).
 ///
 /// The mock evaluates a `Condition` predicate against the full stored row.
 /// BigTable feeds each `Chain` element the output of the previous one, so a
-/// `Condition` after a column qualifier filter would only see the surviving
-/// cells; that ordering is rejected rather than modeled.
+/// `Condition` after a column qualifier or timestamp range filter would only
+/// see the surviving cells; that ordering is rejected rather than modeled.
+/// The mock stores one cell per column, so a timestamp range keeps or drops
+/// that cell.
 fn parse_read_filter(filter: Option<Filter>) -> Result<ReadFilter, Status> {
+    let mut parsed = ReadFilter::default();
+    if let Some(filter) = filter {
+        parse_chain_element(filter, &mut parsed)?;
+    }
+    Ok(parsed)
+}
+
+/// Parse `filter`, applied to the cells the filters before it in a `Chain` kept, into `parsed`. A
+/// filter outside a `Chain` is a `Chain` of one, and a nested `Chain` is parsed element by
+/// element.
+fn parse_chain_element(filter: Filter, parsed: &mut ReadFilter) -> Result<(), Status> {
     fn qualifiers_from_regex(pattern: &Bytes) -> Result<HashSet<Vec<u8>>, Status> {
         extract_qualifier_alternation(pattern.as_ref())
             .map(|quals| quals.into_iter().collect())
@@ -570,72 +618,63 @@ fn parse_read_filter(filter: Option<Filter>) -> Result<ReadFilter, Status> {
                 )
             })
     }
-    let mut parsed = ReadFilter {
-        allowed_qualifiers: None,
-        condition: None,
-        strip_values: false,
-        stripped_qualifiers: HashSet::new(),
-    };
     match filter {
-        None | Some(Filter::CellsPerColumnLimitFilter(1)) => {}
-        Some(Filter::StripValueTransformer(true)) => parsed.strip_values = true,
-        Some(Filter::ColumnQualifierRegexFilter(pattern)) => {
-            parsed.allowed_qualifiers = Some(qualifiers_from_regex(&pattern)?);
-        }
-        Some(Filter::Interleave(interleave)) => parse_interleave(interleave, &mut parsed)?,
-        Some(Filter::Chain(chain)) => {
-            for f in chain.filters {
-                match f.filter {
-                    Some(Filter::CellsPerColumnLimitFilter(1)) | None => {}
-                    Some(Filter::StripValueTransformer(true)) => parsed.strip_values = true,
-                    Some(Filter::Interleave(interleave)) => {
-                        parse_interleave(interleave, &mut parsed)?
-                    }
-                    Some(Filter::ColumnQualifierRegexFilter(pattern)) => {
-                        // A Chain element filters the cells the elements before it kept.
-                        let qualifiers = qualifiers_from_regex(&pattern)?;
-                        parsed.allowed_qualifiers = Some(match parsed.allowed_qualifiers.take() {
-                            Some(allowed) => &allowed & &qualifiers,
-                            None => qualifiers,
-                        });
-                    }
-                    Some(Filter::FamilyNameRegexFilter(family)) => {
-                        let family = Bytes::from(family.into_bytes());
-                        if strip_regex_anchors(&family) != crate::tables::FAMILY.as_bytes() {
-                            return Err(Status::unimplemented(
-                                "mock ReadRows only supports the `sui` column family",
-                            ));
-                        }
-                    }
-                    Some(Filter::Condition(condition)) => {
-                        if parsed.condition.is_some() {
-                            return Err(Status::unimplemented(
-                                "mock ReadRows supports at most one Condition per Chain",
-                            ));
-                        }
-                        if parsed.allowed_qualifiers.is_some() {
-                            return Err(Status::unimplemented(
-                                "mock ReadRows does not support a Condition after a column qualifier filter",
-                            ));
-                        }
-                        parsed.condition = Some(parse_read_condition(*condition)?);
-                    }
-                    _ => {
-                        return Err(Status::unimplemented(
-                            "mock ReadRows Chain filter contains an unsupported sub-filter",
-                        ));
-                    }
+        Filter::CellsPerColumnLimitFilter(1) => {}
+        Filter::StripValueTransformer(true) => parsed.strip_values = true,
+        Filter::Interleave(interleave) => parse_interleave(interleave, parsed)?,
+        Filter::Chain(chain) => {
+            for element in chain.filters {
+                if let Some(element) = element.filter {
+                    parse_chain_element(element, parsed)?;
                 }
             }
         }
-        Some(_) => {
+        Filter::ColumnQualifierRegexFilter(pattern) => {
+            // A Chain element filters the cells the elements before it kept.
+            let qualifiers = qualifiers_from_regex(&pattern)?;
+            parsed.allowed_qualifiers = Some(match parsed.allowed_qualifiers.take() {
+                Some(allowed) => &allowed & &qualifiers,
+                None => qualifiers,
+            });
+        }
+        Filter::TimestampRangeFilter(range) => {
+            if parsed.timestamp_range.is_some() {
+                return Err(Status::unimplemented(
+                    "mock ReadRows supports at most one TimestampRangeFilter",
+                ));
+            }
+            parsed.timestamp_range = Some(range);
+        }
+        Filter::FamilyNameRegexFilter(family) => {
+            let family = Bytes::from(family.into_bytes());
+            if strip_regex_anchors(&family) != crate::tables::FAMILY.as_bytes() {
+                return Err(Status::unimplemented(
+                    "mock ReadRows only supports the `sui` column family",
+                ));
+            }
+        }
+        Filter::Condition(condition) => {
+            if parsed.condition.is_some() {
+                return Err(Status::unimplemented(
+                    "mock ReadRows supports at most one Condition per Chain",
+                ));
+            }
+            if parsed.allowed_qualifiers.is_some() || parsed.timestamp_range.is_some() {
+                return Err(Status::unimplemented(
+                    "mock ReadRows does not support a Condition after a column qualifier or \
+                     timestamp range filter",
+                ));
+            }
+            parsed.condition = Some(parse_read_condition(*condition)?);
+        }
+        _ => {
             return Err(Status::unimplemented(
                 "mock ReadRows only supports column-qualifier / cells-per-column / strip-value / \
-                 interleave / chain filters",
+                 timestamp-range / interleave / chain filters",
             ));
         }
     }
-    Ok(parsed)
+    Ok(())
 }
 
 /// Parse an `Interleave` whose branches each select columns, optionally emptying their values,
@@ -654,13 +693,15 @@ fn parse_interleave(
     let mut allowed = HashSet::new();
     for branch in interleave.filters {
         let branch = parse_read_filter(branch.filter)?;
-        let (Some(qualifiers), None, true) = (
+        let (Some(qualifiers), None, true, None) = (
             branch.allowed_qualifiers,
             branch.condition,
             branch.stripped_qualifiers.is_empty(),
+            branch.timestamp_range,
         ) else {
             return Err(Status::unimplemented(
-                "mock ReadRows Interleave branches must each select columns, with no Condition",
+                "mock ReadRows Interleave branches must each select columns, with no Condition \
+                 or timestamp range",
             ));
         };
         if !allowed.is_disjoint(&qualifiers) {
@@ -983,12 +1024,7 @@ impl Bigtable for MockBigtableServer {
         // the filter shapes this crate builds are supported (see
         // `BigTableClient::column_filter` / `keys_only_filter` /
         // `build_multi_get_request` / `range_scan_internal`).
-        let ReadFilter {
-            allowed_qualifiers,
-            condition,
-            strip_values,
-            stripped_qualifiers,
-        } = parse_read_filter(req.filter.and_then(|f| f.filter))?;
+        let read_filter = parse_read_filter(req.filter.and_then(|f| f.filter))?;
         let Some(row_set) = req.rows else {
             return Err(Status::unimplemented(
                 "mock ReadRows requires row_keys or row_ranges",
@@ -1029,19 +1065,20 @@ impl Bigtable for MockBigtableServer {
 
         // Rows are selected server-side before `rows_limit` is applied, mirroring BigTable where
         // the limit counts rows actually emitted after filtering: a row is dropped if it fails
-        // the `Condition` predicate or if the column qualifier filter leaves it with no cells.
-        // Missing rows stay in the recorded request unless a `Condition` is present.
+        // the `Condition` predicate or if the column qualifier and timestamp range filters leave
+        // it with no cells. Missing rows stay in the recorded request unless a `Condition` is
+        // present.
         requested_keys.retain(|key| {
             let Some(row) = state.rows.get(&(table.clone(), key.clone())) else {
-                return condition.is_none();
+                return read_filter.condition.is_none();
             };
-            condition
+            read_filter
+                .condition
                 .as_ref()
                 .is_none_or(|predicate| row_satisfies(row, predicate))
-                && allowed_qualifiers.as_ref().is_none_or(|allowed| {
-                    row.keys()
-                        .any(|(_, qualifier)| allowed.contains(qualifier.as_ref()))
-                })
+                && row
+                    .iter()
+                    .any(|((_, qualifier), cell)| read_filter.keeps(qualifier, cell))
         });
         if req.rows_limit != 0 {
             requested_keys.truncate(req.rows_limit as usize);
@@ -1049,7 +1086,7 @@ impl Bigtable for MockBigtableServer {
         state.read_rows_calls.push(ReadRowsCall {
             table: table.clone(),
             row_keys: requested_keys.clone(),
-            column_qualifiers: allowed_qualifiers.as_ref().map(|allowed| {
+            column_qualifiers: read_filter.allowed_qualifiers.as_ref().map(|allowed| {
                 let mut qualifiers: Vec<Bytes> = allowed
                     .iter()
                     .map(|qualifier| Bytes::copy_from_slice(qualifier))
@@ -1060,15 +1097,20 @@ impl Bigtable for MockBigtableServer {
             row_ranges: ranges.clone(),
             rows_limit: req.rows_limit,
             reversed: req.reversed,
-            values_stripped: strip_values,
+            values_stripped: read_filter.strip_values,
             values_stripped_in: {
-                let mut qualifiers: Vec<Bytes> = stripped_qualifiers
+                let mut qualifiers: Vec<Bytes> = read_filter
+                    .stripped_qualifiers
                     .iter()
                     .map(|qualifier| Bytes::copy_from_slice(qualifier))
                     .collect();
                 qualifiers.sort_unstable();
                 qualifiers
             },
+            timestamp_range_micros: read_filter
+                .timestamp_range
+                .as_ref()
+                .map(|range| (range.start_timestamp_micros, range.end_timestamp_micros)),
         });
         if ranges.is_empty()
             && state.read_rows_response_order == ReadRowsResponseOrder::ReverseRequestOrder
@@ -1085,10 +1127,7 @@ impl Bigtable for MockBigtableServer {
             };
             let mut row_chunks = Vec::new();
             for ((family, qualifier), cell) in row {
-                if allowed_qualifiers
-                    .as_ref()
-                    .is_some_and(|set| !set.contains(qualifier.as_ref()))
-                {
+                if !read_filter.keeps(qualifier, cell) {
                     continue;
                 }
                 row_chunks.push(CellChunk {
@@ -1097,7 +1136,9 @@ impl Bigtable for MockBigtableServer {
                     qualifier: Some(qualifier.to_vec()),
                     timestamp_micros: cell.timestamp_micros,
                     labels: vec![],
-                    value: if strip_values || stripped_qualifiers.contains(qualifier.as_ref()) {
+                    value: if read_filter.strip_values
+                        || read_filter.stripped_qualifiers.contains(qualifier.as_ref())
+                    {
                         Bytes::new()
                     } else {
                         cell.value.clone()

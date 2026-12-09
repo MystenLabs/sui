@@ -238,7 +238,7 @@ async fn persisted_bitmap(mock: &MockBigtableServer, row_key: &[u8]) -> Option<R
 
 /// Cell timestamp, in microseconds, of a bitmap whose last bit came from `checkpoint`.
 fn cell_timestamp_micros(checkpoint: u64) -> i64 {
-    (tables::checkpoint_cell_timestamp_ms(checkpoint) * 1000) as i64
+    tables::checkpoint_cell_timestamp_micros(checkpoint).unwrap()
 }
 
 /// Write `bits` to `row_key` as the snapshot through `checkpoint`.
