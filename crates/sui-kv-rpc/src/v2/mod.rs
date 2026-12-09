@@ -27,7 +27,7 @@ use crate::served_height::ServedHeight;
 pub(crate) mod get_checkpoint;
 mod get_epoch;
 mod get_object;
-mod get_protocol_config;
+pub(crate) mod get_protocol_config;
 pub(crate) mod get_transaction;
 pub(crate) mod list_checkpoints;
 mod list_events;

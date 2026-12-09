@@ -91,17 +91,25 @@ async fn protocol_version_in_force(
     served_height: ServedHeight,
 ) -> Result<u64, RpcError> {
     let epoch = served_height.epoch;
-    client
+    epoch_protocol_version(client, epoch).await?.ok_or_else(|| {
+        RpcError::new(
+            tonic::Code::Internal,
+            format!("served epoch {epoch} has no protocol version in the epochs table"),
+        )
+    })
+}
+
+/// The protocol version `epoch` ran, from its `epochs` row, or `None` if the row or its version
+/// is missing.
+pub(crate) async fn epoch_protocol_version(
+    client: &BigTableClient,
+    epoch: u64,
+) -> Result<Option<u64>, RpcError> {
+    Ok(client
         .get_epochs_filtered(&[epoch], Some(&[col::EPOCH, col::PROTOCOL_VERSION]))
         .await?
         .pop()
-        .and_then(|epoch_info| epoch_info.protocol_version)
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("served epoch {epoch} has no protocol version in the epochs table"),
-            )
-        })
+        .and_then(|epoch_info| epoch_info.protocol_version))
 }
 
 fn protocol_version_not_found(version: u64) -> RpcError {

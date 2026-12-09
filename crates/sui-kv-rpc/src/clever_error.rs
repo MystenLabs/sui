@@ -13,7 +13,6 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use move_command_line_common::error_bitset::ErrorBitset;
-use sui_kvstore::tables::epochs;
 use sui_package_resolver::ErrorConstants;
 use sui_package_resolver::Package;
 use sui_package_resolver::PackageStore;
@@ -33,6 +32,7 @@ use tokio::sync::OnceCell;
 
 use crate::PackageResolver;
 use crate::bigtable_client::BigTableClient;
+use crate::v2::get_protocol_config::epoch_protocol_version;
 use crate::v2::move_package_service::load_package_version;
 
 /// The path of `MoveAbort.clever_error` within `TransactionEffects`.
@@ -169,6 +169,13 @@ impl CleverErrorResolver {
         let package_id = location.package().parse::<ObjectID>().ok()?;
         let package = self.aborting_package(package_id, executed_at).await?;
         let clever_error = package.resolve_clever_error(location.module(), abort_code)?;
+        if !is_system_package(package_id)
+            && !self
+                .ordinary_abort_location_names_its_version(&package, location.module(), executed_at)
+                .await
+        {
+            return None;
+        }
 
         let mut message = CleverError::default();
         match clever_error.error_info {
@@ -194,22 +201,18 @@ impl CleverErrorResolver {
     /// against.
     ///
     /// The package at an ID never changes, except for system packages, which an upgrade replaces
-    /// in place. An ordinary package is the one the abort ran in only if the abort names packages
-    /// by storage ID (see [`abort_locations_name_storage_id`]).
+    /// in place.
     async fn aborting_package(
         &self,
         package_id: ObjectID,
-        ExecutedAt { checkpoint, epoch }: ExecutedAt,
+        executed_at: ExecutedAt,
     ) -> Option<Arc<Package>> {
         if is_system_package(package_id) {
             // Only genesis, which cannot abort, is in checkpoint 0.
-            let previous_checkpoint = checkpoint.checked_sub(1)?;
+            let previous_checkpoint = executed_at.checkpoint.checked_sub(1)?;
             self.system_package_at_end_of(package_id, previous_checkpoint)
                 .await
         } else {
-            if !self.abort_locations_name_storage_id_in(epoch).await {
-                return None;
-            }
             self.shared_load(PackageLoad::Ordinary(package_id))
                 .get_or_init(|| async {
                     self.resolver
@@ -223,34 +226,43 @@ impl CleverErrorResolver {
         }
     }
 
-    /// Whether the Move aborts of transactions in `epoch` name the aborting package by its
-    /// storage ID, from the protocol version in the epoch's `epochs` row. `false` when that
-    /// version cannot be read. The transaction's epoch has started at or below the served height,
-    /// which bounds the epoch-start pipeline, so its row is written.
-    async fn abort_locations_name_storage_id_in(&self, epoch: EpochId) -> bool {
+    /// Whether a Move abort in `module`, whose location names the ordinary package `package`,
+    /// from a transaction executed at `executed_at`, ran in `package`'s code. `false` when that
+    /// cannot be told.
+    ///
+    /// A location naming a later version of an upgraded package, whose ID only a storage ID
+    /// location can name, names it exactly. A location naming the package's first version, whose
+    /// storage ID is its modules' runtime ID, may instead name a later version's code (see
+    /// [`abort_locations_name_storage_id`]), so it needs the protocol version of the
+    /// transaction's epoch.
+    async fn ordinary_abort_location_names_its_version(
+        &self,
+        package: &Package,
+        module: &str,
+        executed_at: ExecutedAt,
+    ) -> bool {
+        let Ok(module) = package.module(module) else {
+            return false;
+        };
+        if *module.bytecode().address() != package.storage_id() {
+            return true;
+        }
         let answer = self
             .abort_locations
             .lock()
             .expect("CleverErrorResolver abort_locations mutex poisoned")
-            .entry(epoch)
+            .entry(executed_at.epoch)
             .or_default()
             .clone();
         *answer
             .get_or_init(|| async {
-                let Ok(mut rows) = self
-                    .client
-                    .get_epochs_filtered(
-                        &[epoch],
-                        Some(&[epochs::col::EPOCH, epochs::col::PROTOCOL_VERSION]),
-                    )
+                // The transaction's epoch started at or below the served height, which bounds the
+                // epoch-start pipeline, so its row is written.
+                epoch_protocol_version(&self.client, executed_at.epoch)
                     .await
-                else {
-                    return false;
-                };
-                rows.pop()
-                    .and_then(|row| row.protocol_version)
-                    .and_then(abort_locations_name_storage_id)
-                    .unwrap_or(false)
+                    .ok()
+                    .flatten()
+                    .is_some_and(abort_locations_name_storage_id)
             })
             .await
     }
@@ -306,6 +318,7 @@ mod tests {
     use mysten_common::ZipDebugEqIteratorExt;
     use sui_kvstore::tables;
     use sui_kvstore::testing::{MockBigtableServer, insert_checkpoint_rows};
+    use sui_protocol_config::ProtocolConfig;
     use sui_rpc::field::{FieldMask, FieldMaskUtil};
     use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::{
@@ -320,7 +333,7 @@ mod tests {
     };
     use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
     use sui_types::move_package::MovePackage;
-    use sui_types::object::Object;
+    use sui_types::object::{Data, Object};
     use sui_types::storage::ObjectKey;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::{MOVE_STDLIB_PACKAGE_ID, SUI_FRAMEWORK_PACKAGE_ID, SUI_SYSTEM_PACKAGE_ID};
@@ -357,6 +370,9 @@ mod tests {
     /// The checkpoint whose two transactions both abort in an ordinary package with a clever
     /// error.
     const TWO_ORDINARY_ABORTS: u64 = 4;
+    /// The checkpoint whose transaction aborts with a clever error in version 2 of the ordinary
+    /// package, at its own storage ID.
+    const UPGRADED_ORDINARY_ABORT: u64 = 3;
 
     /// The source line, error code, and constant pool indexes [`clever_abort_code`] packs.
     const LINE: u16 = 7;
@@ -366,6 +382,11 @@ mod tests {
 
     fn ordinary_package_id() -> ObjectID {
         ObjectID::from_single_byte(0xAA)
+    }
+
+    /// The storage ID of version 2 of the ordinary package.
+    fn upgraded_package_id() -> ObjectID {
+        ObjectID::from_single_byte(0xBB)
     }
 
     /// Module `a` at `address`, whose constant pool holds the name `name` at index 0 and the
@@ -426,6 +447,7 @@ mod tests {
                 move_abort(MOVE_STDLIB_PACKAGE_ID, clever)
             }
             ORDINARY_ABORT | TWO_ORDINARY_ABORTS => move_abort(ordinary_package_id(), clever),
+            UPGRADED_ORDINARY_ABORT => move_abort(upgraded_package_id(), clever),
             UNSTORED_VERSION_ABORT => move_abort(SUI_FRAMEWORK_PACKAGE_ID, clever),
             UNPUBLISHED_ABORT => move_abort(SUI_SYSTEM_PACKAGE_ID, clever),
             PLAIN_ABORT => move_abort(MOVE_STDLIB_PACKAGE_ID, 3),
@@ -512,6 +534,23 @@ mod tests {
             )
             .unwrap();
             insert_object(&mock, &ordinary).await;
+            let Data::Package(ordinary_package) = &ordinary.data else {
+                unreachable!("new_package_for_testing builds a package");
+            };
+            let upgraded = Object::new_package_from_data(
+                Data::Package(
+                    ordinary_package
+                        .new_upgraded(
+                            upgraded_package_id(),
+                            &[module(ordinary_package_id(), "EUpgraded", 2)],
+                            &ProtocolConfig::get_for_max_version_UNSAFE(),
+                            [],
+                        )
+                        .unwrap(),
+                ),
+                TransactionDigest::genesis_marker(),
+            );
+            insert_object(&mock, &upgraded).await;
             // Every transaction is in epoch 0, whose aborts name packages by storage ID.
             insert_epoch_protocol_version(&mock, 0, PROTOCOL_VERSION).await;
 
@@ -603,9 +642,10 @@ mod tests {
     }
 
     /// Before `resolve_abort_locations_to_package_id`, an abort named an upgraded package's
-    /// first version even when a later version aborted, so an ordinary package abort of such an
-    /// epoch omits its clever error. System packages, which keep one ID across upgrades, still
-    /// render.
+    /// first version even when a later version aborted, so an abort located at an ordinary
+    /// package's first version omits its clever error in such an epoch. An abort located at a
+    /// later version, which only a storage ID location can name, and an abort in a system
+    /// package, which keeps one ID across upgrades, still render.
     #[tokio::test]
     async fn ordinary_package_abort_before_storage_id_locations_omits_clever_error() {
         let fixture = Fixture::new().await;
@@ -620,6 +660,10 @@ mod tests {
         );
         assert_eq!(clever_error_of(&transaction), None);
         assert_eq!(fixture.clever_error_in(5).await, expected("EVersionOne", 1));
+        assert_eq!(
+            fixture.clever_error_in(UPGRADED_ORDINARY_ABORT).await,
+            expected("EUpgraded", 2),
+        );
     }
 
     /// Aborts in one response that need the same ordinary package share one load of it, even
