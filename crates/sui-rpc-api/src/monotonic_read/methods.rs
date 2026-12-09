@@ -8,7 +8,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodGroup {
     /// Point reads of checkpoints, transactions and current state: objects, packages, name
-    /// records, coin info and the protocol config.
+    /// records, coin info and the protocol config. `GetObject` and `BatchGetObjects` reads at a
+    /// checkpoint need the history indexes, so their handlers check those reads against the
+    /// admitted floor (`AdmittedFloor`).
     Tip,
     /// Reads of the ledger-history indexes, and reads through them.
     History,

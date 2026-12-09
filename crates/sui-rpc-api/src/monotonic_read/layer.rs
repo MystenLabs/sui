@@ -21,6 +21,7 @@ use prometheus::register_int_gauge_with_registry;
 use tower::Layer;
 use tower::Service;
 
+use super::AdmittedFloor;
 use super::GroupHeight;
 use super::GroupHeights;
 use super::MethodGroup;
@@ -39,8 +40,9 @@ use crate::reader::not_ready;
 /// the floor, or the height does not reach the floor within the wait. Requests without the
 /// header and methods outside the table, `ExecuteTransaction` included, pass straight through.
 /// On a server without the rpc indexes (`has_rpc_indexes` false), methods that need them are
-/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). The response to a request it held carries
-/// how long in [`MonotonicReadWait`].
+/// refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). An opted-in request it admits reaches the
+/// handler with its floor in `AdmittedFloor`. The response to a request it held carries how
+/// long in [`MonotonicReadWait`].
 ///
 /// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
 /// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
@@ -111,7 +113,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<ReqBody>) -> Self::Future {
         // Only the service `poll_ready` readied may be called, so move that one into the future
         // and leave a fresh clone behind to be readied for the next request. See
         // https://docs.rs/tower/latest/tower/trait.Service.html#be-careful-when-cloning-inner-services
@@ -125,7 +127,12 @@ where
                 .admit(request.uri().path(), request.headers(), &mut waited)
                 .await;
             let mut response = match admitted {
-                Ok(()) => ready_inner.call(request).await?,
+                Ok(floor) => {
+                    if let Some(floor) = floor {
+                        request.extensions_mut().insert(AdmittedFloor(floor));
+                    }
+                    ready_inner.call(request).await?
+                }
                 Err(error) => tonic::Status::from(error).into_http(),
             };
             if let Some(waited) = waited {
@@ -137,20 +144,21 @@ where
 }
 
 impl Admission {
-    /// Admits the request for `path` with `headers`, or refuses it. Sets `waited` to how long it
+    /// Admits the request for `path` with `headers`, or refuses it. Returns the floor it admitted
+    /// the request at, `None` for a request that ignores the floor. Sets `waited` to how long it
     /// held the request, if it did.
     async fn admit(
         &self,
         path: &str,
         headers: &HeaderMap,
         waited: &mut Option<Duration>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<Option<u64>, RpcError> {
         let Some(entry) = method_entry(path) else {
-            return Ok(());
+            return Ok(None);
         };
         let group = entry.group;
         let floor = match min_checkpoint_from_headers(headers) {
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(None),
             Ok(Some(floor)) => floor,
             Err(error) => {
                 self.count(group, "invalid_header", "");
@@ -174,7 +182,7 @@ impl Admission {
         };
         if current >= floor {
             self.count(group, "served_without_wait", "");
-            return Ok(());
+            return Ok(Some(floor));
         }
         if floor - current > self.max_lag {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
@@ -194,7 +202,7 @@ impl Admission {
         match after {
             GroupHeight::Ready(height) if height >= floor => {
                 self.count(group, "served_after_wait", "");
-                Ok(())
+                Ok(Some(floor))
             }
             GroupHeight::Ready(height) => Err(self.refuse_floor(group, "timed_out", floor, height)),
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
@@ -322,8 +330,13 @@ mod tests {
         headers: &[(&str, &str)],
     ) -> http::Response<()> {
         let layer = MonotonicReadLayer::new(heights.into(), has_rpc_indexes, WAIT, 1, None);
-        let service = layer.layer(service_fn(|_request: http::Request<()>| async {
-            Ok::<_, Infallible>(http::Response::new(()))
+        // The service answers `OK`, echoing the floor the layer admitted the request at.
+        let service = layer.layer(service_fn(|request: http::Request<()>| async move {
+            let mut response = http::Response::new(());
+            if let Some(floor) = request.extensions().get::<AdmittedFloor>() {
+                response.extensions_mut().insert(*floor);
+            }
+            Ok::<_, Infallible>(response)
         }));
         let mut request = http::Request::builder().uri(path);
         for (name, value) in headers {
@@ -380,6 +393,10 @@ mod tests {
         let response = response.await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(
+            response.extensions().get::<AdmittedFloor>(),
+            Some(&AdmittedFloor(5))
+        );
+        assert_eq!(
             waited(response),
             Some(MonotonicReadWait(Duration::from_millis(50)))
         );
@@ -420,16 +437,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn floor_at_or_below_the_height_is_served_without_waiting() {
         let heights = heights(Some(4));
-        for floor in ["0", "4"] {
-            call(
+        for floor in [0, 4] {
+            let response = respond(
                 &heights,
                 true,
                 GET_CHECKPOINT,
-                &[(X_SUI_MIN_CHECKPOINT, floor)],
+                &[(X_SUI_MIN_CHECKPOINT, &floor.to_string())],
             )
-            .await
-            .unwrap();
+            .await;
+            assert!(tonic::Status::from_header_map(response.headers()).is_none());
+            assert_eq!(
+                response.extensions().get::<AdmittedFloor>(),
+                Some(&AdmittedFloor(floor))
+            );
         }
+        // A request without a floor reaches the service with none.
+        let response = respond(&heights, true, GET_CHECKPOINT, &[]).await;
+        assert_eq!(response.extensions().get::<AdmittedFloor>(), None);
     }
 
     #[tokio::test(start_paused = true)]

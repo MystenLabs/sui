@@ -3,6 +3,7 @@
 
 use crate::RequestSummary;
 use crate::RpcService;
+use crate::monotonic_read::AdmittedFloor;
 
 use sui_rpc::proto::sui::rpc::v2::BatchGetObjectsRequest;
 use sui_rpc::proto::sui::rpc::v2::BatchGetObjectsResponse;
@@ -54,6 +55,14 @@ pub use get_object::validate_get_object_requests;
 
 pub(crate) use stream::serve_list_stream;
 
+/// The floor the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
+fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<u64> {
+    request
+        .extensions()
+        .get::<AdmittedFloor>()
+        .map(|floor| floor.0)
+}
+
 #[tonic::async_trait]
 impl LedgerService for RpcService {
     async fn get_service_info(
@@ -69,7 +78,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetObjectRequest>,
     ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
-        get_object::get_object(self, request.into_inner())
+        let admitted_floor = admitted_floor(&request);
+        get_object::get_object(self, request.into_inner(), admitted_floor)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -80,8 +90,9 @@ impl LedgerService for RpcService {
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
         let summary = RequestSummary::batch(request.get_ref().requests.len());
         let service = self.clone();
+        let admitted_floor = admitted_floor(&request);
         tokio::task::spawn_blocking(move || {
-            get_object::batch_get_objects(&service, request.into_inner())
+            get_object::batch_get_objects(&service, request.into_inner(), admitted_floor)
         })
         .await
         .map_err(|e| tonic::Status::internal(format!("batch_get_objects task failed: {e}")))?

@@ -15,7 +15,9 @@
 //!   executed checkpoint or the rpc indexes advance ([`HeightChanges`]), and at no other time.
 //!   The subscription service publishes Streams' as it delivers each checkpoint.
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
-//!   only the method path and the headers, never read masks or selectors.
+//!   only the method path and the headers, never read masks or selectors. It hands the floor it
+//!   admitted a request at to the handler as `AdmittedFloor`, for selectors that read data the
+//!   method's group height does not cover.
 
 mod heights;
 mod layer;
@@ -46,6 +48,13 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 /// this wait and the time spent serving the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonotonicReadWait(pub Duration);
+
+/// The floor the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
+/// extensions. The layer admits a request once its method group's height reaches the floor; a
+/// handler whose request can read data that trails that height checks those reads against it.
+/// Servers without the layer (validators, sui-fork, Simulacrum) never set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittedFloor(pub u64);
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`
 /// for a value that is not a checkpoint number, or for a header sent more than once.
