@@ -9,10 +9,6 @@ use std::time::Duration;
 use sui_macros::sim_test;
 use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskUtil;
-use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
-use sui_rpc::headers::X_SUI_EPOCH;
-use sui_rpc::headers::X_SUI_TIMESTAMP;
-use sui_rpc::headers::X_SUI_TIMESTAMP_MS;
 use sui_rpc::proto::sui::rpc::v2::ErrorReason;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
@@ -91,26 +87,14 @@ async fn indexed_fullnode_honors_the_floor() {
     })
     .await;
 
-    // A floor the node has reached is served. Opted-in responses carry no checkpoint height,
-    // epoch or timestamp: they are the live tip's, which can be above what History methods wait
-    // on, so a client must not raise its floor from them.
-    let response = client
-        .get_checkpoint(at_floor(latest_checkpoint(), "0"))
-        .await
-        .unwrap();
-    for header in [
-        X_SUI_CHECKPOINT_HEIGHT,
-        X_SUI_EPOCH,
-        X_SUI_TIMESTAMP,
-        X_SUI_TIMESTAMP_MS,
-    ] {
-        assert!(!response.metadata().contains_key(header), "{header}");
-    }
-    let latest = sequence_number(response.into_inner());
-
-    // Requests without the header still carry them.
-    let response = client.get_checkpoint(latest_checkpoint()).await.unwrap();
-    assert!(response.metadata().contains_key(X_SUI_CHECKPOINT_HEIGHT));
+    // A floor the node has reached is served.
+    let latest = sequence_number(
+        client
+            .get_checkpoint(at_floor(latest_checkpoint(), "0"))
+            .await
+            .unwrap()
+            .into_inner(),
+    );
 
     // GraphQL raises its floor from the checkpoint `GetCheckpoint` returns. The same replica
     // serves its List calls at that floor.

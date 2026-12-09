@@ -101,8 +101,6 @@ pub struct RpcService {
     client_id_source: sui_types::traffic_control::ClientIdSource,
     /// Set by [`RpcService::with_monotonic_reads`].
     height_changes: Option<monotonic_read::HeightChanges>,
-    /// Whether the router built by [`RpcService::into_router`] honors `x-sui-min-checkpoint`.
-    honors_min_checkpoint: bool,
     monotonic_read_metrics: Option<Arc<monotonic_read::MonotonicReadMetrics>>,
 }
 
@@ -125,7 +123,6 @@ impl RpcService {
             validator_role: false,
             client_id_source: Default::default(),
             height_changes: None,
-            honors_min_checkpoint: false,
             monotonic_read_metrics: None,
         }
     }
@@ -240,7 +237,6 @@ impl RpcService {
                 self.monotonic_read_metrics.clone(),
             )
         });
-        self.honors_min_checkpoint = published_heights.is_some();
 
         // Single source of truth for every encoded FileDescriptorSet that
         // backs a gRPC service mounted below. Consumed by the reflection
@@ -551,35 +547,5 @@ mod tests {
             health_status(&router, "sui.rpc.v2.LedgerService").await,
             ServingStatus::Serving
         );
-    }
-
-    /// Only a server that honors `x-sui-min-checkpoint` leaves the height headers off requests
-    /// that carry it; one that ignores the header keeps sending them.
-    #[tokio::test]
-    async fn height_headers_are_left_off_only_where_the_floor_is_honored() {
-        use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
-        use tower::ServiceExt;
-
-        use crate::stub_store::StubStore;
-
-        async fn height_header_sent(service: crate::RpcService) -> bool {
-            let request = http::Request::builder()
-                .uri("/health")
-                .header(crate::monotonic_read::X_SUI_MIN_CHECKPOINT, "0")
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let response = service.into_router().await.oneshot(request).await.unwrap();
-            response.headers().contains_key(X_SUI_CHECKPOINT_HEIGHT)
-        }
-        let service = || StubStore::with_checkpoints(StubStore::two_checkpoints()).into_service();
-
-        assert!(height_header_sent(service()).await);
-
-        let mut honoring = service();
-        honoring.with_monotonic_reads(crate::monotonic_read::HeightChanges {
-            executed_checkpoint: tokio::sync::watch::channel(1).1,
-            index_progress: None,
-        });
-        assert!(!height_header_sent(honoring).await);
     }
 }
