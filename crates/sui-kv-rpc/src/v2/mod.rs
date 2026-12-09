@@ -252,6 +252,8 @@ pub(crate) mod test_utils {
     use std::time::Duration;
 
     use move_core_types::account_address::AccountAddress;
+    use move_core_types::identifier::Identifier;
+    use move_core_types::language_storage::StructTag;
     use prometheus::Registry;
     use prometheus::proto::{Counter, Histogram, MetricFamily};
     use sui_kvstore::BigTableClient as InnerBigTableClient;
@@ -273,10 +275,16 @@ pub(crate) mod test_utils {
     use sui_rpc::proto::sui::rpc::v2::TransactionTerm;
     use sui_rpc::proto::sui::rpc::v2::event_literal;
     use sui_rpc::proto::sui::rpc::v2::transaction_literal;
+    use sui_types::SUI_FRAMEWORK_ADDRESS;
+    use sui_types::address_alias::AddressAliases;
+    use sui_types::address_alias::address_aliases_object_id;
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
+    use sui_types::collection_types::VecSet;
+    use sui_types::digests::TransactionDigest;
     use sui_types::full_checkpoint_content::Checkpoint;
-    use sui_types::object::{Object, Owner};
+    use sui_types::id::UID;
+    use sui_types::object::{MoveObject, Object, Owner};
     use sui_types::storage::{ObjectKey, get_transaction_object_set};
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
@@ -795,6 +803,81 @@ pub(crate) mod test_utils {
                     bytes::Bytes::copy_from_slice(&protocol_version.to_be_bytes()),
                 ),
             ],
+        )
+        .await;
+    }
+
+    /// A shared Move object of type `type_` at `version`, holding `contents`, whose leading UID
+    /// is `id`.
+    pub(crate) fn move_object(
+        id: ObjectID,
+        version: u64,
+        type_: StructTag,
+        contents: Vec<u8>,
+    ) -> Object {
+        assert!(contents.starts_with(id.as_ref()));
+        // SAFETY: the contents are a BCS value of `type_`, which tests build from the Rust mirror
+        // of the Move type, and the size limit only guards execution.
+        let object = unsafe {
+            MoveObject::new_from_execution_with_limit(
+                type_.into(),
+                false,
+                SequenceNumber::from_u64(version),
+                contents,
+                u64::MAX,
+            )
+        }
+        .expect("build the Move object");
+        Object::new_move(
+            object,
+            Owner::Shared {
+                initial_shared_version: SequenceNumber::from_u64(1),
+            },
+            TransactionDigest::genesis_marker(),
+        )
+    }
+
+    /// The type `0x2::module::name`.
+    pub(crate) fn framework_type(module: &str, name: &str) -> StructTag {
+        StructTag {
+            address: SUI_FRAMEWORK_ADDRESS,
+            module: Identifier::new(module).unwrap(),
+            name: Identifier::new(name).unwrap(),
+            type_params: vec![],
+        }
+    }
+
+    /// Write `object` to the mock's `objects` table.
+    pub(crate) async fn insert_object(mock: &MockBigtableServer, object: &Object) {
+        mock.insert_row(
+            objects::NAME,
+            objects::encode_key(&ObjectKey(object.id(), object.version())),
+            objects::encode(object).unwrap(),
+        )
+        .await;
+    }
+
+    /// Write `address`'s `AddressAliases` object, listing `aliases`, the addresses that may sign
+    /// for it.
+    pub(crate) async fn insert_address_aliases(
+        mock: &MockBigtableServer,
+        address: SuiAddress,
+        aliases: Vec<SuiAddress>,
+    ) {
+        let id = address_aliases_object_id(address).unwrap();
+        let contents = bcs::to_bytes(&AddressAliases {
+            id: UID::new(id),
+            aliases: VecSet { contents: aliases },
+        })
+        .unwrap();
+        insert_object(
+            mock,
+            &move_object(
+                id,
+                2,
+                framework_type("address_alias", "AddressAliases"),
+                contents,
+            ),
         )
         .await;
     }

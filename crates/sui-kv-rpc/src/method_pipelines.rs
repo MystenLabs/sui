@@ -65,9 +65,11 @@ const PACKAGE_VERSIONS: &[Pipeline] = &[Objects, Packages, PackagesById, Package
 /// `ListSystemPackages`: the system package IDs and each one's version at the checkpoint.
 const SYSTEM_PACKAGES: &[Pipeline] = &[SystemPackages, Packages];
 
-/// `ExecuteTransaction`: the read-only consensus inputs that type the effects' unchanged
-/// consensus entries, and the packages that render events. Both are read from the `objects` table.
-const EXECUTE_TRANSACTION: &[Pipeline] = &[Objects];
+/// `ExecuteTransaction`: the served epoch's protocol version, which sets the signature rules, and,
+/// from the `objects` table, the signers' aliases, the authenticator state's JWKs, the read-only
+/// consensus inputs that type the effects' unchanged consensus entries, and the packages that
+/// render events.
+const EXECUTE_TRANSACTION: &[Pipeline] = &[EpochStart, Objects];
 
 /// Every method of the services kv-rpc mounts, with the pipelines it reads.
 const METHODS: &[(&str, &[Pipeline])] = &[
