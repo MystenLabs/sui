@@ -28,12 +28,11 @@
 //! it was served at in `x-sui-checkpoint-height`, with its epoch and timestamp, whether the
 //! request asked for a floor or not; a streamed response carries them in its initial metadata. A
 //! client raises its floor to it. The answer to a request that sent the header holds no data
-//! above that checkpoint, on an instance with object version history
-//! (`enable-object-at-checkpoint` or `enable-objects-v2`). Latest and exact-version object reads
-//! of a request without the header, and of every request on an instance without object version
-//! history, read the newest rows unbounded, so they can return a version written above it.
-//! Refusals by this layer carry no height header: the floor refusal reports the replica's height
-//! in its error details.
+//! above that checkpoint, on an instance with `enable-objects-v2`. Latest and exact-version
+//! object reads of a request without the header, and of every request on an instance without
+//! `enable-objects-v2`, read the newest rows unbounded, so they can return a version written
+//! above it. Refusals by this layer carry no height header: the floor refusal reports the
+//! replica's height in its error details.
 //!
 //! The header is a floor on the view, not a request to read *as of* that checkpoint: an answer may
 //! be newer, never older. A path outside the method table waits for every served pipeline, so the
