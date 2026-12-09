@@ -956,7 +956,7 @@ mod tests {
             let mut batch = db.batch();
             let writes = [
                 (1, TransactionDigest::new([1; 32]), 0, 0),
-                (2, TransactionDigest::new([2; 32]), 1, UPGRADE_CHECKPOINT),
+                (2, upgrade_transaction(), 1, UPGRADE_CHECKPOINT),
             ];
             for (version, digest, tx_seq, checkpoint) in writes {
                 let package = StoredObject::new_system_package(
@@ -1052,6 +1052,39 @@ mod tests {
                 .unwrap();
             batch.commit().unwrap();
         }
+
+        /// Remove the record of the checkpoint the upgrade transaction is in, as after pruning
+        /// it, or before its checkpoint has finished executing.
+        fn forget_upgrade_checkpoint(&self) {
+            let mut batch = self.db.batch();
+            batch
+                .delete(
+                    &self.schema.tx_seq_by_digest,
+                    &sui_rpc_store::schema::tx_seq_by_digest::Key(upgrade_transaction()),
+                )
+                .unwrap();
+            batch.commit().unwrap();
+        }
+    }
+
+    /// The end-of-epoch transaction of `UPGRADE_CHECKPOINT`, which upgrades `0x1`.
+    fn upgrade_transaction() -> TransactionDigest {
+        TransactionDigest::new([2; 32])
+    }
+
+    /// When the checkpoint that wrote the latest version is unknown, it may be the transaction's
+    /// own or a later one, so even a transaction after the upgrade needs the package-version
+    /// index.
+    #[test]
+    fn latest_system_package_from_unknown_checkpoint_needs_index() {
+        let fixture = UpgradedStdlib::new(true);
+        fixture.forget_upgrade_checkpoint();
+
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), None);
+
+        commit_every_pipeline(&fixture.db, UPGRADE_CHECKPOINT);
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT + 1), Some(2));
+        assert_eq!(fixture.stdlib_version_in(UPGRADE_CHECKPOINT), Some(1));
     }
 
     /// A transaction after the upgrade checkpoint ran against the latest version, which is
