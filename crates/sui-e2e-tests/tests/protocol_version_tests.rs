@@ -71,9 +71,11 @@ mod sim_only_tests {
     use sui_macros::*;
     use sui_move_build::{BuildConfig, CompiledPackage};
     use sui_protocol_config::Chain;
+    use sui_rpc::field::{FieldMask, FieldMaskUtil};
     use sui_rpc::proto::sui::rpc::v2::{
-        GetPackageRequest, ListSystemPackagesRequest, PackageVersion,
-        get_package_request::Selector, move_package_service_client::MovePackageServiceClient,
+        GetCheckpointRequest, GetPackageRequest, GetTransactionRequest, ListSystemPackagesRequest,
+        PackageVersion, get_package_request::Selector,
+        move_package_service_client::MovePackageServiceClient,
     };
     use sui_types::base_types::ConciseableName;
     use sui_types::base_types::{FullObjectID, FullObjectRef, ObjectID, ObjectRef};
@@ -494,6 +496,154 @@ mod sim_only_tests {
                 .any(|module| module.name() == "msim_extra_2");
             assert_eq!(has_new_module, version == 2, "{request:?}");
         }
+    }
+
+    /// A Move abort in a system package renders its clever error against the version the
+    /// transaction ran against, also after an in-place upgrade at the end of epoch 0 has replaced
+    /// that version. An abort in an ordinary package renders against the package at its ID.
+    #[sim_test]
+    async fn test_clever_error_renders_against_system_package_version_run_against() {
+        let cluster =
+            framework_upgrade_cluster("extend/clever_error_base", "extend/clever_error_upgrade")
+                .await
+                // Keep epoch 0's object history, which holds the replaced version.
+                .disable_fullnode_pruning()
+                .build()
+                .await;
+
+        let mut ordinary_package_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        ordinary_package_path.extend(["tests", "data", "clever_error"]);
+        let ordinary_package =
+            sui_test_transaction_builder::publish_package(&cluster.wallet, ordinary_package_path)
+                .await
+                .0;
+
+        let before_upgrade =
+            execute_clever_abort(&cluster, SUI_SYSTEM_PACKAGE_ID, "msim_extra_1").await;
+        let ordinary = execute_clever_abort(&cluster, ordinary_package, "clever_error").await;
+        for abort in [&before_upgrade, &ordinary] {
+            assert_eq!(abort.epoch, 0, "{abort:?}");
+        }
+        assert_eq!(before_upgrade.rendered_at_execution, "EBeforeUpgrade");
+        assert_eq!(ordinary.rendered_at_execution, "EOrdinaryPackage");
+
+        expect_upgrade_succeeded(&cluster).await;
+        cluster.wait_for_rpc_index_ready().await;
+        let after_upgrade =
+            execute_clever_abort(&cluster, SUI_SYSTEM_PACKAGE_ID, "msim_extra_1").await;
+        assert_eq!(after_upgrade.rendered_at_execution, "EAfterUpgrade");
+
+        let mut client = sui_rpc::Client::new(cluster.rpc_url()).unwrap();
+        for (abort, constant) in [
+            (&before_upgrade, "EBeforeUpgrade"),
+            (&ordinary, "EOrdinaryPackage"),
+            (&after_upgrade, "EAfterUpgrade"),
+        ] {
+            let transaction = client
+                .ledger_client()
+                .get_transaction(
+                    GetTransactionRequest::new(&abort.digest.into())
+                        .with_read_mask(FieldMask::from_paths(["checkpoint", "effects.status"])),
+                )
+                .await
+                .unwrap()
+                .into_inner()
+                .transaction
+                .unwrap();
+            assert_eq!(
+                clever_error_constant(transaction.effects()).as_deref(),
+                Some(constant),
+                "GetTransaction {abort:?}",
+            );
+
+            let checkpoint = client
+                .ledger_client()
+                .get_checkpoint(
+                    GetCheckpointRequest::by_sequence_number(transaction.checkpoint())
+                        .with_read_mask(FieldMask::from_paths([
+                            "transactions.digest",
+                            "transactions.effects.status",
+                        ])),
+                )
+                .await
+                .unwrap()
+                .into_inner()
+                .checkpoint
+                .unwrap();
+            let in_checkpoint = checkpoint
+                .transactions()
+                .iter()
+                .find(|t| t.digest() == abort.digest.to_string())
+                .unwrap();
+            assert_eq!(
+                clever_error_constant(in_checkpoint.effects()).as_deref(),
+                Some(constant),
+                "GetCheckpoint {abort:?}",
+            );
+        }
+    }
+
+    /// A transaction that called a `clever_abort` function, which aborts with a clever error.
+    #[derive(Debug)]
+    struct CleverAbort {
+        digest: TransactionDigest,
+        epoch: u64,
+        /// The constant name of the clever error in the execution response.
+        rendered_at_execution: String,
+    }
+
+    /// Execute a call to `package::module::clever_abort`.
+    async fn execute_clever_abort(
+        cluster: &TestCluster,
+        package: ObjectID,
+        module: &str,
+    ) -> CleverAbort {
+        let context = &cluster.wallet;
+        let (sender, gas_object) = context.get_one_gas_object().await.unwrap().unwrap();
+        let rgp = context.get_reference_gas_price().await.unwrap();
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder
+            .move_call(
+                package,
+                move_core_types::identifier::Identifier::new(module).unwrap(),
+                ident_str!("clever_abort").to_owned(),
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let txn = context
+            .sign_transaction(&TransactionData::new_programmable(
+                sender,
+                vec![gas_object],
+                builder.finish(),
+                rgp * TEST_ONLY_GAS_UNIT_FOR_GENERIC,
+                rgp,
+            ))
+            .await;
+
+        let executed = context.execute_transaction_may_fail(txn).await.unwrap();
+        assert!(executed.effects.status().is_err(), "{executed:?}");
+        CleverAbort {
+            digest: *executed.effects.transaction_digest(),
+            epoch: executed.effects.executed_epoch(),
+            rendered_at_execution: executed
+                .clever_error
+                .as_ref()
+                .map(|error| error.constant_name().to_owned())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The constant name of the clever error in `effects`, if it has one.
+    fn clever_error_constant(
+        effects: &sui_rpc::proto::sui::rpc::v2::TransactionEffects,
+    ) -> Option<String> {
+        effects
+            .status()
+            .error()
+            .abort()
+            .clever_error_opt()
+            .map(|error| error.constant_name().to_owned())
     }
 
     #[sim_test]
