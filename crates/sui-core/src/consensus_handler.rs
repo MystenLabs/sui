@@ -1574,7 +1574,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let mut deferred_txns = BTreeMap::new();
         let mut cancelled_txns = BTreeMap::new();
 
-        self.record_duplication_signal(state, commit_info);
+        self.record_duplication_signal(state, commit_info.timestamp);
 
         for transaction in ordered_txns {
             self.handle_deferral_and_cancellation(
@@ -1976,11 +1976,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
     ///
     /// The signal always runs. It changes staggering only when both the protocol flag
     /// and the node config enable it. Otherwise the metrics still show what it would do.
-    fn record_duplication_signal(
-        &self,
-        state: &CommitHandlerState,
-        commit_info: &ConsensusCommitInfo,
-    ) {
+    fn record_duplication_signal(&self, state: &CommitHandlerState, commit_timestamp_ms: u64) {
         self.metrics
             .staggered_submission_excess_copies
             .observe(state.staggering_counts.excess_copies as f64);
@@ -1993,7 +1989,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         }
         let staggered = self.epoch_store.staggered_submission();
         let outcome = staggered.record_commit(
-            commit_info.timestamp,
+            commit_timestamp_ms,
             state.staggering_counts.excess_copies,
             state.staggering_counts.unique_user_txns,
             state.staggering_counts.consensus_user_txns(),

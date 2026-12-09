@@ -458,9 +458,8 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
-//              Measure the staggered-submission signal's window and exit dwell in
-//              consensus commit time, set its volume floor per second instead of per
-//              commit, and drop its excess-copy floor.
+//              Measure the staggered-submission signal in consensus commit time, set its
+//              volume floor per second, and drop its excess-copy floor.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -2439,27 +2438,19 @@ pub struct ProtocolConfig {
     /// below `staggered_submission_signal_min_consensus_user_transactions_per_commit` times
     /// `staggered_submission_signal_window_commits`. The two conditions can alternate.
     staggered_submission_signal_exit_dwell_commits: Option<u64>,
-    /// Duration of the staggered-submission signal's window, in milliseconds of consensus
-    /// commit time. A version that sets it measures the window and the exit dwell with
-    /// commit timestamps, and the commit-based window, dwell and floors above must be
-    /// unset. The time clock has no excess-copy floor: the volume floor alone decides
-    /// whether the network is busy enough for the signal to escalate.
+    /// The signal's window in milliseconds of consensus commit time. A version that sets
+    /// it measures the window and exit dwell with commit timestamps and must unset the
+    /// commit-based window, dwell and floors above.
     staggered_submission_signal_window_ms: Option<u64>,
-    /// User transactions per second of commit time, duplicates included, that the
-    /// signal requires. The signal compares the window's total with
-    /// `rate * staggered_submission_signal_window_ms / 1000`, rounded down. Below that
-    /// total the signal does not escalate, and a commit counts towards the exit dwell.
+    /// Volume floor in user transactions per second, duplicates included. The window's
+    /// total must reach `rate * staggered_submission_signal_window_ms / 1000`.
     staggered_submission_signal_min_consensus_user_transactions_per_second: Option<u64>,
     /// Milliseconds of commit time before the signal drops to a lower band. Every commit
-    /// in that time must have a ratio below the band's exit ratio or a window total
-    /// below the volume floor.
+    /// in that time must be below the band's exit ratio or below the volume floor.
     staggered_submission_signal_exit_dwell_ms: Option<u64>,
-    /// The most commit time, in milliseconds, that one commit adds to the signal's
-    /// clock, and so to its window and exit dwell. After a consensus stall the first
-    /// commit's timestamp jumps forward, and the cap limits how far that commit moves the
-    /// window and the dwell. A cap below the gap between commits slows the clock, so the
-    /// cap must exceed the gap at the slowest commit rate the signal must measure
-    /// correctly. The cap must also be below the window and the exit dwell.
+    /// The most commit time one commit adds to the signal's clock, which limits the jump
+    /// after a consensus stall. It must exceed the commit gap at the slowest commit rate
+    /// the signal must measure, and be below the window and the exit dwell.
     staggered_submission_signal_max_commit_gap_ms: Option<u64>,
     /// Ratios to enter and exit each band, in basis points (bps) of the window's unique
     /// user transactions. Band 1 delays submissions up to 1.6s and band 2 up to 4.8s.
@@ -5266,17 +5257,12 @@ impl ProtocolConfig {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                     }
 
-                    // The staggering signal measures its window and dwell in consensus
-                    // commit time instead of commits. Under load mainnet commits 10 to 13
-                    // times per second instead of about 15, and a per-commit floor then
-                    // admits a lower rate per second. The window and dwell keep v144's
-                    // behaviour at 15 commits per second: a 40 s window (600 commits)
-                    // and a dwell of about 6.7 minutes (6000 commits). The volume floor
-                    // is 12,000 user transactions per second, the rate at which v144's
-                    // floor turned on under load in the 2026-11-04 to 2026-11-19 mainnet
-                    // replay. The time clock has no excess-copy floor. On a network this
-                    // busy a band 1 ratio already means hundreds of excess copies per
-                    // second, so the volume floor alone gates escalation.
+                    // Under load mainnet commits 10 to 13 times per second, so a
+                    // per-commit floor admits a lower rate per second. The 40 s window and
+                    // ~6.7 min dwell match v144 at 15 commits per second. 12,000/s is where
+                    // v144's floor turned on in the 2026-11-04 to 11-19 mainnet replay. At
+                    // that volume a band 1 ratio means hundreds of excess copies per
+                    // second, so the signal needs no excess-copy floor.
                     cfg.staggered_submission_signal_window_commits = None;
                     cfg.staggered_submission_signal_min_excess_copies_per_commit = None;
                     cfg.staggered_submission_signal_min_consensus_user_transactions_per_commit =
@@ -5286,16 +5272,12 @@ impl ProtocolConfig {
                     cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
                         Some(12_000);
                     cfg.staggered_submission_signal_exit_dwell_ms = Some(400_000);
-                    // Mainnet commits are about 65 ms apart. In private-testnet runs with
-                    // validators down they were at most about 500 ms apart. Gaps below
-                    // the cap count in full, so a cap well above the gap at the slowest
-                    // commit rate keeps the clock at consensus time. A gap at the cap removes an
-                    // eighth of the window.
+                    // Commits are ~65 ms apart, and at most ~500 ms with validators down in
+                    // private testnet. A 5 s gap removes an eighth of the window.
                     cfg.staggered_submission_signal_max_commit_gap_ms = Some(5_000);
                     if chain == Chain::Testnet {
-                        // Testnet carries about 12 user transactions per second and at
-                        // most 22 over 2026-10-31 to 2026-11-30. A floor of 1,000 keeps
-                        // the signal off outside load tests that exercise staggering.
+                        // Testnet carries at most 22 user transactions per second, so
+                        // the signal stays off outside load tests.
                         cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
                             Some(1_000);
                     }
