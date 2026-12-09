@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future;
+use itertools::Itertools;
 use move_core_types::annotated_value::MoveStructLayout;
 use move_core_types::ident_str;
 use rand::rngs::OsRng;
@@ -927,4 +928,66 @@ async fn publish_init_events_without_local_execution() {
         .await
         .unwrap();
     assert_eq!(response.events.unwrap().data.len(), 1);
+}
+
+/// Transactions sent through the full node must reach validators with the full node's client
+/// identity, so validators count them under `client_type="fullnode"`. The transaction runs after
+/// an epoch change. `trigger_reconfiguration` waits until the full node's transaction driver uses
+/// the re-created aggregator, so the transaction goes through clients built during re-config.
+#[sim_test]
+async fn test_validators_count_full_node_requests_by_client_type() {
+    let test_cluster = TestClusterBuilder::new().build().await;
+    test_cluster.trigger_reconfiguration().await;
+
+    let major_minor = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    let paths = [
+        "/sui.validator.Validator/SubmitTransaction",
+        "/sui.validator.Validator/WaitForEffects",
+    ];
+    let count_fullnode_requests = |path: &str| -> f64 {
+        test_cluster
+            .swarm
+            .validator_node_handles()
+            .iter()
+            .map(|handle| {
+                handle.with(|node| {
+                    node.prometheus_metrics_for_testing()
+                        .iter()
+                        .filter(|family| family.name() == "grpc_requests_by_client")
+                        .flat_map(|family| family.get_metric())
+                        .filter(|metric| {
+                            let labels: Vec<_> = metric
+                                .get_label()
+                                .iter()
+                                .map(|pair| (pair.name(), pair.value()))
+                                .collect();
+                            labels.contains(&("path", path))
+                                && labels.contains(&("client_type", "fullnode"))
+                                && labels.contains(&("client_version", major_minor))
+                        })
+                        .map(|metric| metric.get_counter().value())
+                        .sum::<f64>()
+                })
+            })
+            .sum()
+    };
+    let before = paths.map(count_fullnode_requests);
+
+    let tx_data = test_cluster
+        .test_transaction_builder()
+        .await
+        .transfer_sui(Some(1), test_cluster.get_address_0())
+        .build();
+    test_cluster.sign_and_execute_transaction(&tx_data).await;
+
+    for (path, before) in paths.iter().zip_eq(before) {
+        assert!(
+            count_fullnode_requests(path) > before,
+            "no validator counted a {path} request from the full node after the epoch change"
+        );
+    }
 }

@@ -9,7 +9,9 @@ mod metrics;
 
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
 use crate::authority::AuthorityState;
-use crate::authority_client::{AuthorityAPI, make_network_authority_clients_with_network_config};
+use crate::authority_client::{
+    AuthorityAPI, make_network_authority_clients_with_network_config, with_client_identity,
+};
 use crate::checkpoints::causal_order::CausalOrder;
 use crate::checkpoints::checkpoint_output::CertifiedCheckpointOutput;
 pub use crate::checkpoints::checkpoint_output::{
@@ -36,6 +38,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use serde::{Deserialize, Serialize};
 use sui_macros::fail_point_arg;
+use sui_network::client_identity::{ClientIdentity, ClientType};
 use sui_network::default_mysten_network_config;
 use sui_types::accumulator_metadata;
 use sui_types::base_types::{ConciseableName, SequenceNumber};
@@ -2742,8 +2745,17 @@ async fn diagnose_split_brain(
         .epoch_start_state()
         .get_sui_committee_with_network_metadata();
     let network_config = default_mysten_network_config();
-    let network_clients =
-        make_network_authority_clients_with_network_config(&committee, &network_config);
+    // Validators and consensus observer full nodes run this query. The version is not available
+    // in this crate.
+    let client_type = if epoch_store.is_validator() {
+        ClientType::Validator
+    } else {
+        ClientType::Fullnode
+    };
+    let network_clients = with_client_identity(
+        make_network_authority_clients_with_network_config(&committee, &network_config),
+        &ClientIdentity::new(client_type, None),
+    );
 
     // Query all disagreeing validators
     let response_futures = digest_to_validator

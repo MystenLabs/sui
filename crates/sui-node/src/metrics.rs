@@ -1,8 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use http::HeaderMap;
 use mysten_network::metrics::MetricsCallbackProvider;
 use prometheus::{
     HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry,
@@ -10,6 +12,7 @@ use prometheus::{
     register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
 use sui_network::api::KNOWN_VALIDATOR_GRPC_PATHS;
+use sui_network::client_identity::{ClientVersionLabeler, client_type_label};
 use sui_network::tonic::Code;
 
 pub struct SuiNodeMetrics {
@@ -90,6 +93,8 @@ pub struct GrpcMetrics {
     inflight_grpc: IntGaugeVec,
     grpc_requests: IntCounterVec,
     grpc_request_latency: HistogramVec,
+    grpc_requests_by_client: IntCounterVec,
+    client_version_labeler: Arc<ClientVersionLabeler>,
 }
 
 const LATENCY_SEC_BUCKETS: &[f64] = &[
@@ -121,6 +126,18 @@ impl GrpcMetrics {
                 registry,
             )
             .unwrap(),
+            // All three labels take values from bounded sets (see `sanitize_path` and
+            // `sui_network::client_identity`), which caps this metric at about 800 series.
+            // Requests rejected by the server's load shedding or concurrency limit are not
+            // counted, because those layers run before the metrics layer.
+            grpc_requests_by_client: register_int_counter_vec_with_registry!(
+                "grpc_requests_by_client",
+                "Total GRPC requests per route, client type and client major.minor version, from the client-sdk-type and client-sdk-version headers",
+                &["path", "client_type", "client_version"],
+                registry,
+            )
+            .unwrap(),
+            client_version_labeler: Arc::new(ClientVersionLabeler::new(env!("CARGO_PKG_VERSION"))),
         }
     }
 }
@@ -137,6 +154,15 @@ fn sanitize_path(path: &str) -> &str {
 
 impl MetricsCallbackProvider for GrpcMetrics {
     fn on_request(&self, _path: String) {}
+
+    fn on_request_headers(&self, path: &str, headers: &HeaderMap) {
+        let path = sanitize_path(path);
+        let client_type = client_type_label(headers);
+        let client_version = self.client_version_labeler.label(headers);
+        self.grpc_requests_by_client
+            .with_label_values(&[path, client_type, client_version])
+            .inc();
+    }
 
     fn on_response(&self, path: String, latency: Duration, _status: u16, grpc_status_code: Code) {
         let path = sanitize_path(&path);
@@ -259,5 +285,43 @@ sui_counter_2 1"
             1,
             "all unknown paths should collapse into a single time series"
         );
+    }
+
+    #[tokio::test]
+    async fn test_grpc_requests_by_client_labels() {
+        use sui_network::client_identity::{ClientIdentity, ClientType, LABEL_NONE, LABEL_OTHER};
+        use sui_network::tonic::metadata::MetadataMap;
+
+        let registry = Registry::new();
+        let metrics = GrpcMetrics::new(&registry);
+        let path = "/sui.validator.Validator/SubmitTransaction";
+
+        let mut metadata = MetadataMap::new();
+        ClientIdentity::new(ClientType::Fullnode, Some(env!("CARGO_PKG_VERSION")))
+            .insert_into(&mut metadata);
+        let headers = metadata.into_headers();
+        metrics.on_request_headers(path, &headers);
+        metrics.on_request_headers(path, &headers);
+
+        let mut bogus = HeaderMap::new();
+        bogus.insert("client-sdk-type", "attacker-chosen".parse().unwrap());
+        bogus.insert("client-sdk-version", "99.99.99".parse().unwrap());
+        metrics.on_request_headers("/not/a/real/path", &bogus);
+        metrics.on_request_headers(path, &HeaderMap::new());
+
+        let count = |path: &str, client_type: &str, version: &str| {
+            metrics
+                .grpc_requests_by_client
+                .with_label_values(&[path, client_type, version])
+                .get()
+        };
+        let major_minor = concat!(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            ".",
+            env!("CARGO_PKG_VERSION_MINOR")
+        );
+        assert_eq!(count(path, "fullnode", major_minor), 2);
+        assert_eq!(count(UNKNOWN_PATH, LABEL_OTHER, LABEL_OTHER), 1);
+        assert_eq!(count(path, LABEL_NONE, LABEL_NONE), 1);
     }
 }

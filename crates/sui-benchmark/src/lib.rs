@@ -1043,6 +1043,7 @@ impl FullNodeProxy {
             sui_system_state.reference_gas_price,
             &committee_store,
             metrics.safe_client_metrics_base.clone(),
+            Default::default(),
         );
 
         let reconfig_observer = Arc::new(
