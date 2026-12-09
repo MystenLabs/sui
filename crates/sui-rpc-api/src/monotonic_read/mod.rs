@@ -54,16 +54,15 @@ pub struct MonotonicReadWait(pub Duration);
 /// What the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
 /// extensions. The layer admits a request once its method group's height reaches the floor; a
 /// handler whose answers can depend on data that trails that height checks them against
-/// `history_height`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
+/// `history`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedFloor {
     pub floor: u64,
-    /// The History height when the layer admitted the request, `None` if History was not ready:
-    /// the highest checkpoint every rpc index had committed, capped at the executed checkpoint,
-    /// or the executed checkpoint on a server without rpc indexes. Published heights never run
-    /// ahead of the stores, so every rpc index has committed at least this checkpoint while the
-    /// handler runs.
-    pub history_height: Option<u64>,
+    /// The History height when the layer admitted the request: the highest checkpoint every rpc
+    /// index had committed, capped at the executed checkpoint, or the executed checkpoint on a
+    /// server without rpc indexes. Published heights never run ahead of the stores, so every rpc
+    /// index has committed at least this checkpoint while the handler runs.
+    pub history: GroupHeight,
 }
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`

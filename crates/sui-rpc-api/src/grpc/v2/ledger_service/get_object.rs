@@ -12,9 +12,12 @@ use crate::error::ObjectNotFoundError;
 use crate::grpc::v2::render::RenderContext;
 use crate::ledger_history::query_options::below_serving_floor;
 use crate::monotonic_read::AdmittedFloor;
+use crate::monotonic_read::GroupHeight;
+use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
 use crate::monotonic_read::floor_not_reached;
 use crate::reader::AtCheckpointUpperBound;
 use crate::reader::StateReader;
+use crate::reader::not_ready;
 use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -289,8 +292,9 @@ fn load_at_checkpoint_upper_bound(
     Ok(None)
 }
 
-/// [`floor_not_reached`] if one of `results` is `OUT_OF_RANGE` and the History height was below
-/// the floor, or not ready, when the wait layer admitted the request.
+/// Refuses the request if one of `results` is `OUT_OF_RANGE`, other than `VERSION_NOT_RETAINED`,
+/// and the History height was below the floor when the wait layer admitted the request:
+/// [`floor_not_reached`], or [`not_ready`] with History's cause if History was not ready.
 ///
 /// The wait layer admits `GetObject` and `BatchGetObjects` at the Tip height, min(executed
 /// checkpoint, live indexes), but some of their answers depend on every rpc index: a read at a
@@ -299,26 +303,36 @@ fn load_at_checkpoint_upper_bound(
 /// which clients do not retry. Once the History height reached the floor, every rpc index had
 /// committed it before these reads, so such an answer stands. Before that, it may come from the
 /// indexes' lag; the client has seen the floor, so a replica whose indexes have reached it
-/// answers the retry, with the same `OUT_OF_RANGE` if that answer was right. History is not ready
-/// during a restore backfill, so then every `OUT_OF_RANGE` answer to an opted-in request is
-/// refused this way.
+/// answers the retry, with the same `OUT_OF_RANGE` if that answer was right.
+/// `VERSION_NOT_RETAINED` depends only on the node's configuration and its newest entry for the
+/// object, never on the indexes, so it always stands.
 fn refuse_out_of_range_below_floor<T>(
     results: &[Result<T, RpcError>],
-    AdmittedFloor {
-        floor,
-        history_height,
-    }: AdmittedFloor,
+    AdmittedFloor { floor, history }: AdmittedFloor,
 ) -> Result<(), RpcError> {
-    if history_height.is_none_or(|height| height < floor)
-        && results.iter().any(|result| {
-            result
-                .as_ref()
-                .is_err_and(|error| error.code() == tonic::Code::OutOfRange)
-        })
+    let may_depend_on_index_lag = |error: &RpcError| {
+        error.code() == tonic::Code::OutOfRange
+            && !error.has_reason(ErrorReason::VersionNotRetained)
+    };
+    if matches!(history, GroupHeight::Ready(height) if height >= floor)
+        || !results
+            .iter()
+            .any(|result| result.as_ref().is_err_and(may_depend_on_index_lag))
     {
-        return Err(floor_not_reached(floor, history_height));
+        return Ok(());
     }
-    Ok(())
+    Err(match history {
+        GroupHeight::Ready(height) => floor_not_reached(floor, Some(height)),
+        GroupHeight::NotReady(cause) => not_ready(
+            cause,
+            format!(
+                "this replica's rpc indexes are not ready ({}), so it cannot confirm an \
+                 out-of-range answer for {X_SUI_MIN_CHECKPOINT} {floor}; retry, preferably on \
+                 another replica",
+                cause.as_str(),
+            ),
+        ),
+    })
 }
 
 /// After the reads: answer every item whose read found a version missing (`Ok(None)` from
@@ -2338,37 +2352,45 @@ mod version_without_history_tests {
 mod admitted_floor_tests {
     use super::*;
     use crate::monotonic_read::assert_floor_not_reached;
+    use crate::reader::NotReadyCause;
+    use crate::reader::assert_refusal;
+    use crate::reader::version_not_retained;
 
     /// With the request admitted at floor 7, an `OUT_OF_RANGE` answer refuses the request as the
-    /// floor not reached while the History height was below 7 or not ready at admission, and
-    /// stands once it had reached 7. Other answers stand however far History trailed.
+    /// floor not reached while the History height was below 7 at admission, as not ready while
+    /// History was not ready, and stands once it had reached 7. `VERSION_NOT_RETAINED` and other
+    /// answers stand however far History trailed.
     #[test]
     fn out_of_range_before_the_indexes_reach_the_floor_is_refused_as_retryable() {
-        let admitted = |history_height| AdmittedFloor {
-            floor: 7,
-            history_height,
-        };
-        let answers = |error_code| -> [Result<(), RpcError>; 2] {
-            [Ok(()), Err(RpcError::new(error_code, "answer"))]
-        };
+        let admitted = |history| AdmittedFloor { floor: 7, history };
+        let answers = |error| -> [Result<(), RpcError>; 2] { [Ok(()), Err(error)] };
+        let out_of_range = || answers(RpcError::new(tonic::Code::OutOfRange, "answer"));
+        let restoring = admitted(GroupHeight::NotReady(NotReadyCause::RestoreBackfill));
 
-        for history_height in [Some(5), Some(6), None] {
+        for height in [5, 6] {
             let status = refuse_out_of_range_below_floor(
-                &answers(tonic::Code::OutOfRange),
-                admitted(history_height),
+                &out_of_range(),
+                admitted(GroupHeight::Ready(height)),
             )
             .unwrap_err()
             .into_status_proto();
-            let first_unavailable = history_height.map_or(0, |height| height + 1);
-            assert_floor_not_reached(&status, 7, first_unavailable);
+            assert_floor_not_reached(&status, 7, height + 1);
         }
-        for history_height in [Some(7), Some(8)] {
-            refuse_out_of_range_below_floor(
-                &answers(tonic::Code::OutOfRange),
-                admitted(history_height),
-            )
-            .unwrap();
+        assert_refusal(
+            refuse_out_of_range_below_floor(&out_of_range(), restoring).unwrap_err(),
+            tonic::Code::Unavailable,
+            ErrorReason::NotReady,
+            "restore_backfill",
+        );
+        for height in [7, 8] {
+            refuse_out_of_range_below_floor(&out_of_range(), admitted(GroupHeight::Ready(height)))
+                .unwrap();
         }
-        refuse_out_of_range_below_floor(&answers(tonic::Code::NotFound), admitted(None)).unwrap();
+        refuse_out_of_range_below_floor(&answers(version_not_retained()), restoring).unwrap();
+        refuse_out_of_range_below_floor(
+            &answers(RpcError::new(tonic::Code::NotFound, "answer")),
+            restoring,
+        )
+        .unwrap();
     }
 }

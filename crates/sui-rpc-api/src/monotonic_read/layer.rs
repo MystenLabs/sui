@@ -211,13 +211,9 @@ impl Admission {
 
     /// A request admitted at `floor`, with the History height now.
     fn admitted(&self, floor: u64) -> AdmittedFloor {
-        let history_height = match *self.heights.get(MethodGroup::History).borrow() {
-            GroupHeight::Ready(height) => Some(height),
-            GroupHeight::NotReady(_) => None,
-        };
         AdmittedFloor {
             floor,
-            history_height,
+            history: *self.heights.get(MethodGroup::History).borrow(),
         }
     }
 
@@ -408,7 +404,7 @@ mod tests {
             response.extensions().get::<AdmittedFloor>(),
             Some(&AdmittedFloor {
                 floor: 5,
-                history_height: Some(5)
+                history: GroupHeight::Ready(5)
             })
         );
         assert_eq!(
@@ -465,18 +461,18 @@ mod tests {
                 response.extensions().get::<AdmittedFloor>(),
                 Some(&AdmittedFloor {
                     floor,
-                    history_height: Some(4)
+                    history: GroupHeight::Ready(4)
                 })
             );
         }
         // The handler gets the History height, not the height the request was admitted at.
-        for (history, history_height) in [
-            (GroupHeight::Ready(2), Some(2)),
-            (GroupHeight::NotReady(NotReadyCause::RestoreBackfill), None),
+        for history in [
+            GroupHeight::Ready(2),
+            GroupHeight::NotReady(NotReadyCause::RestoreBackfill),
         ] {
-            let history = watch::Sender::new(history);
+            let publisher = watch::Sender::new(history);
             let history_behind = GroupHeights {
-                history: history.subscribe(),
+                history: publisher.subscribe(),
                 ..GroupHeights::from(&heights)
             };
             let response = respond(
@@ -488,10 +484,7 @@ mod tests {
             .await;
             assert_eq!(
                 response.extensions().get::<AdmittedFloor>(),
-                Some(&AdmittedFloor {
-                    floor: 4,
-                    history_height
-                })
+                Some(&AdmittedFloor { floor: 4, history })
             );
         }
         // A request without a floor reaches the service with none.
