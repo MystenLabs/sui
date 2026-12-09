@@ -287,6 +287,43 @@ mod tests {
         }
     }
 
+    /// A client `grpc-timeout` shorter than the wait ends a held request with `DEADLINE_EXCEEDED`
+    /// when it passes, because the wait layer sits under the timeout layer.
+    #[tokio::test(start_paused = true)]
+    async fn client_deadline_ends_a_held_request() {
+        use crate::monotonic_read::GroupHeight;
+        use crate::monotonic_read::GroupHeights;
+        use crate::monotonic_read::MonotonicReadLayer;
+        use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
+
+        let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
+        let router = Services::new()
+            .timeout(None)
+            .monotonic_reads(Some(MonotonicReadLayer::new(
+                GroupHeights::from(&heights),
+                true,
+                Duration::from_secs(5),
+                1,
+                None,
+            )))
+            .add_service(ImmediateLedgerService)
+            .into_router(empty_request_log());
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/sui.rpc.v2.LedgerService/GetCheckpoint")
+            .version(http::Version::HTTP_2)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(X_SUI_MIN_CHECKPOINT, "1")
+            .header("grpc-timeout", "50m")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        let start = tokio::time::Instant::now();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(grpc_status(&response), Some("4"));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
     /// Records the `payload` field of every `grpc_request` event.
     #[derive(Clone, Default)]
     struct CaptureLayer {
