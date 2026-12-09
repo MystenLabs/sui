@@ -24,6 +24,7 @@ pub mod epochs;
 pub mod event_bitmap_index;
 pub mod object_versions_by_checkpoint;
 pub mod objects;
+pub mod objects_v2;
 pub mod packages;
 pub mod packages_by_checkpoint;
 pub mod packages_by_id;
@@ -149,8 +150,43 @@ const CHECKPOINT_CELL_TIMESTAMP_BASE_MS: u64 = 1 << 42;
 /// therefore order its versions by the checkpoint each reflects. Checkpoint timestamps cannot:
 /// checkpoints split from one consensus commit share a timestamp, and of two writes at one
 /// timestamp the later one wins, whichever checkpoint it reflects.
-pub(crate) fn checkpoint_cell_timestamp_ms(checkpoint: u64) -> u64 {
+pub fn checkpoint_cell_timestamp_ms(checkpoint: u64) -> u64 {
     CHECKPOINT_CELL_TIMESTAMP_BASE_MS + checkpoint
+}
+
+/// [`checkpoint_cell_timestamp_ms`] in microseconds, the unit of BigTable cell timestamps, or
+/// `None` if it does not fit in an `i64`.
+pub fn checkpoint_cell_timestamp_micros(checkpoint: u64) -> Option<i64> {
+    CHECKPOINT_CELL_TIMESTAMP_BASE_MS
+        .checked_add(checkpoint)
+        .and_then(|ms| i64::try_from(ms).ok())
+        .and_then(|ms| ms.checked_mul(1000))
+}
+
+/// End, exclusive and in microseconds, of the cell timestamps [`checkpoint_cell_timestamp_ms`]
+/// gives the checkpoints up to and including `checkpoint`: the end of a timestamp-range filter
+/// that keeps only cells those checkpoints wrote. When that end does not fit in an `i64`, every
+/// cell timestamp is below it, and this returns 0, which BigTable reads as no end.
+pub(crate) fn checkpoint_cell_timestamps_end_micros(checkpoint: u64) -> i64 {
+    checkpoint
+        .checked_add(1)
+        .and_then(checkpoint_cell_timestamp_micros)
+        .unwrap_or(0)
+}
+
+/// The checkpoint whose [`checkpoint_cell_timestamp_ms`] a cell timestamp, in microseconds, is.
+pub(crate) fn checkpoint_of_cell_timestamp_micros(timestamp_micros: i64) -> anyhow::Result<u64> {
+    let timestamp_ms = u64::try_from(timestamp_micros)
+        .ok()
+        .filter(|micros| micros % 1000 == 0)
+        .map(|micros| micros / 1000);
+    timestamp_ms
+        .and_then(|ms| ms.checked_sub(CHECKPOINT_CELL_TIMESTAMP_BASE_MS))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cell timestamp {timestamp_micros}us is not a checkpoint cell timestamp"
+            )
+        })
 }
 
 /// Build an Entry from cells. Accepts any iterator to avoid intermediate allocations.

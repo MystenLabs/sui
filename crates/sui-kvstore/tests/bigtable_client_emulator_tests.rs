@@ -142,3 +142,120 @@ async fn object_version_at_checkpoint_stays_within_its_object() -> Result<()> {
 
     Ok(())
 }
+
+/// Against BigTable's own filter semantics, `objects_v2` reads see only the rows written by
+/// their checkpoint: the timestamp-range filter drops the rows written later before `rows_limit`
+/// counts, so a single-row scan from a version down lands on the newest version written by then,
+/// and a multi-get leaves out a version written later. The scans stay within the object, whose
+/// neighbours on both sides have rows at the first and last versions.
+#[tokio::test]
+async fn objects_v2_reads_are_bounded_by_the_writing_checkpoint() -> Result<()> {
+    require_bigtable_emulator();
+    let emulator = tokio::task::spawn_blocking(BigTableEmulator::start)
+        .await
+        .context("spawn_blocking panicked")??;
+    create_tables(emulator.host(), INSTANCE_ID).await?;
+    let mut client =
+        BigTableClient::new_local(emulator.host().to_string(), INSTANCE_ID.to_string())
+            .await
+            .context("Failed to create BigTable client")?;
+
+    let id = ObjectID::from_single_byte(0x42);
+    let neighbours = [
+        ObjectID::from_single_byte(0x41),
+        ObjectID::from_single_byte(0x43),
+    ];
+    // (version, checkpoint, live): a version per checkpoint, the last a deletion.
+    let history = [
+        (2, 1, true),
+        (4, 3, true),
+        (5, 3, true),
+        (7, 6, true),
+        (9, 8, false),
+    ];
+    let entry = |id: ObjectID, version: u64, checkpoint: u64, live: bool| -> Result<_> {
+        let key = ObjectKey(id, SequenceNumber::from_u64(version));
+        let cells = if live {
+            tables::objects::encode(&Object::with_id_owner_version_for_testing(
+                id,
+                key.1,
+                sui_types::object::Owner::AddressOwner(sui_types::base_types::SuiAddress::ZERO),
+            ))?
+            .to_vec()
+        } else {
+            tables::objects::encode_tombstone(
+                ObjectStatus::Deleted,
+                &sui_types::digests::TransactionDigest::random(),
+            )?
+            .to_vec()
+        };
+        Ok(tables::make_entry(
+            tables::objects_v2::encode_key(&key),
+            cells,
+            Some(tables::checkpoint_cell_timestamp_ms(checkpoint)),
+        ))
+    };
+    let mut entries = vec![];
+    for (version, checkpoint, live) in history {
+        entries.push(entry(id, version, checkpoint, live)?);
+    }
+    for neighbour in neighbours {
+        for version in [0, u64::MAX] {
+            entries.push(entry(neighbour, version, 0, true)?);
+        }
+    }
+    // Written twice: a rewrite of a row carries the same cells at the same timestamp.
+    for _ in 0..2 {
+        client
+            .write_entries(
+                tables::objects_v2::NAME,
+                entries.clone(),
+                CheckpointSpan::single(0),
+            )
+            .await?;
+    }
+
+    for written_by in std::iter::once(None).chain((0..=9).map(Some)) {
+        let visible = |checkpoint: u64| written_by.is_none_or(|bound| checkpoint <= bound);
+        for version in 0..=10 {
+            let expected_newest = history
+                .iter()
+                .rev()
+                .find(|(changed, checkpoint, _)| *changed <= version && visible(*checkpoint))
+                .map(|(changed, checkpoint, live)| (*changed, *checkpoint, *live));
+            let newest = client
+                .get_newest_object_v2(id, SequenceNumber::from_u64(version), written_by, true)
+                .await?
+                .map(|(found, row)| {
+                    let live = matches!(row.row, tables::objects::ObjectVersionRow::Live(Some(_)));
+                    (found.value(), row.checkpoint, live)
+                });
+            assert_eq!(
+                newest, expected_newest,
+                "newest at or below {version}, written by {written_by:?}"
+            );
+
+            let expected_exact = history
+                .iter()
+                .find(|(changed, checkpoint, _)| *changed == version && visible(*checkpoint))
+                .map(|(_, checkpoint, _)| *checkpoint);
+            let exact: Vec<_> = futures::TryStreamExt::try_collect(
+                client
+                    .get_objects_v2_rows_stream(
+                        vec![ObjectKey(id, SequenceNumber::from_u64(version))],
+                        written_by,
+                        false,
+                    )
+                    .await?,
+            )
+            .await?;
+            assert_eq!(
+                exact.first().map(|(_, row)| row.checkpoint),
+                expected_exact,
+                "exactly {version}, written by {written_by:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
