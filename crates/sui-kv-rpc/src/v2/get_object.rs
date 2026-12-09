@@ -428,7 +428,7 @@ async fn respond(
 type LookupWithRows = KeyedBatchOutput<(usize, ObjectsStageInput), ObjectKey, FoundRow>;
 
 /// How a lookup is answered before any row multi-get: resolved up to one object row (or already
-/// failed), possibly with a version index read already running, or only after a scan.
+/// failed), or only after a scan.
 enum LookupPlan {
     Resolved(ObjectsStageInput),
     NeedsScan(Scan),
@@ -685,6 +685,8 @@ impl CacheFetcher<ObjectKey, FoundRow> for ObjectReads {
     ) -> Result<BoxStream<'static, Result<(ObjectKey, FoundRow), RpcError>>, RpcError> {
         let with_contents = !self.version_only;
         let rows = if self.objects_v2 {
+            // Unfiltered, so one row serves every lookup of the request that names it, whatever
+            // checkpoint bounds that lookup (see `ObjectsStageInput::WrittenByCheckpoint`).
             self.client
                 .get_objects_v2_rows_stream(keys, None, with_contents)
                 .await?

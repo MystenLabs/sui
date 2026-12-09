@@ -1873,18 +1873,65 @@ async fn test_get_object_at_checkpoint() {
     );
 }
 
-/// `at_checkpoint` reads need `objects_v2`, which is off by default: kv-rpc refuses them as
-/// `Unimplemented` / `NOT_SERVED_HERE` with cause `disabled_by_config`, failing a whole batch that
-/// contains one.
+/// Without `objects_v2`, which is off by default, kv-rpc serves latest and exact-version reads
+/// from the `objects` table, with a version-only read mask or one that needs the object, through
+/// `GetObject` and `BatchGetObjects`. It refuses `at_checkpoint` reads as `Unimplemented` /
+/// `NOT_SERVED_HERE` with cause `disabled_by_config`, failing a whole batch that contains one.
 #[tokio::test]
-async fn test_get_object_at_checkpoint_disabled_by_default() {
+async fn test_object_reads_without_objects_v2() {
     let mut cluster = FullCluster::new().await.unwrap();
     let (_, _, gas) = cluster.funded_account(DEFAULT_GAS_BUDGET).unwrap();
     let checkpoint = cluster.create_checkpoint().await.sequence_number;
+    wait_for_kv_checkpoint(&cluster, checkpoint).await;
 
     let mut client = LedgerServiceClient::connect(cluster.kv_rpc_url().to_string())
         .await
         .unwrap();
+
+    for paths in [
+        &["object_id", "version"][..],
+        &["object_id", "version", "digest"],
+    ] {
+        let expected_digest = (paths.len() == 3).then(|| gas.2.to_string());
+        let requests = [None, Some(gas.1.value())].map(|version| {
+            let mut req = object_request(gas.0, version, None);
+            req.read_mask = Some(FieldMask::from_paths(paths));
+            req
+        });
+        for req in &requests {
+            let object = client
+                .get_object(req.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .object
+                .unwrap();
+            assert_eq!(object.version, Some(gas.1.value()), "{req:?}");
+            assert_eq!(object.digest, expected_digest, "{req:?}");
+        }
+        let mut batch = batch_request(
+            requests
+                .iter()
+                .map(|req| {
+                    let mut req = req.clone();
+                    req.read_mask = None;
+                    req
+                })
+                .collect(),
+        );
+        batch.read_mask = Some(FieldMask::from_paths(paths));
+        let objects = client
+            .batch_get_objects(batch)
+            .await
+            .unwrap()
+            .into_inner()
+            .objects;
+        assert_eq!(objects.len(), 2);
+        for item in &objects {
+            assert_eq!(item.object().version, Some(gas.1.value()), "{item:?}");
+            assert_eq!(item.object().digest, expected_digest, "{item:?}");
+        }
+    }
 
     let err = client
         .get_object(object_request(gas.0, None, Some(checkpoint)))
