@@ -218,10 +218,11 @@ pub(crate) fn spawn_fullnode_heights_task(
     streams: watch::Receiver<GroupHeight>,
     metrics: Option<Arc<MonotonicReadMetrics>>,
 ) -> GroupHeights {
-    // In the order of `StoreHeights`' fields.
+    // History before Tip: a request the Tip send wakes reads the History height when it is
+    // admitted (`AdmittedFloor`), so it sees History from the same refresh.
     let publishers: [watch::Sender<GroupHeight>; 5] =
         std::array::from_fn(|_| watch::Sender::new(GroupHeight::NotReady(NotReadyCause::Starting)));
-    let [tip, history, live, simulation, non_ledger] =
+    let [history, tip, live, simulation, non_ledger] =
         publishers.each_ref().map(|publisher| publisher.subscribe());
     let heights = GroupHeights {
         tip,
@@ -250,7 +251,7 @@ pub(crate) fn spawn_fullnode_heights_task(
                         simulation,
                         non_ledger,
                     } = sources.group_heights();
-                    let refreshed = [tip, history, live, simulation, non_ledger];
+                    let refreshed = [history, tip, live, simulation, non_ledger];
                     for (publisher, refreshed) in publishers.iter().zip_debug_eq(refreshed) {
                         publisher.send_if_modified(|height| {
                             let modified = *height != refreshed;
