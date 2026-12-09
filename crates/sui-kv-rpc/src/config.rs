@@ -743,9 +743,10 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark_pipeline: Option<Vec<String>>,
 
-    /// Deprecated: `enable-objects-v2` serves the reads this setting once enabled. Still parsed
-    /// so existing config files keep loading. Setting it to `true` without `enable-objects-v2`
-    /// fails validation, because those reads take their rows from `objects_v2`.
+    /// Deprecated: `enable-objects-v2` serves the reads this setting once enabled. Setting it to
+    /// `true` without `enable-objects-v2` fails validation, because those reads take their rows
+    /// from `objects_v2`. Without this field, serde would ignore the key and such a config would
+    /// start with the reads turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_object_at_checkpoint: Option<bool>,
 

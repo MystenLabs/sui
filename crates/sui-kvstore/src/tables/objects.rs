@@ -14,9 +14,8 @@
 //!     before this column existed lack it.
 //!
 //! The newest row at or below version `V` is the object's state at `V`: a live row is the
-//! object's contents, a tombstone means the object did not exist at `V`. This table holds
-//! tombstones only where an earlier indexer wrote them. [`super::objects_v2`] holds a tombstone,
-//! in the same encoding, for every deletion and wrap.
+//! object's contents, a tombstone means the object did not exist at `V`. Tombstones are written
+//! by a separate pipeline from live rows, so they are only present where that pipeline has run.
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
