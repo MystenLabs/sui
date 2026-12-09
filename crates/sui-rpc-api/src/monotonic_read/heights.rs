@@ -8,6 +8,7 @@ use std::sync::Arc;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_types::storage::CheckpointIndexes;
 use sui_types::storage::RpcStateReader;
+use sui_types::storage::error::Kind as StorageErrorKind;
 use sui_types::storage::error::Result as StorageResult;
 use tokio::sync::watch;
 
@@ -260,6 +261,11 @@ pub(crate) fn spawn_fullnode_heights_task(
                         metrics.observe_refresh();
                     }
                     last_read_failed = false;
+                }
+                // Until the first checkpoint executes, the executed checkpoint is missing and every
+                // group stays not ready (`starting`), which is expected on a new network.
+                Err(e) if e.kind() == StorageErrorKind::Missing => {
+                    tracing::debug!("monotonic-read heights wait for the first checkpoint: {e}");
                 }
                 // Only the first failure in a row is worth a warning; the refresh metric shows
                 // how long it lasts.
