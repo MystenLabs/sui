@@ -815,10 +815,11 @@ impl KvRpcServer {
         if !bounded {
             return Ok(None);
         }
-        let reads = self.at_checkpoint_reads(client, served_height)?;
+        let served_height = self.objects_v2_served_height(served_height)?;
         Ok(Some(BoundedReads {
-            served_height: reads.served_height,
-            version_index: reads_version_index.then(|| Arc::new(reads)),
+            served_height,
+            version_index: reads_version_index
+                .then(|| Arc::new(AtCheckpointReads::new(client, served_height))),
             bounds_every_read,
         }))
     }
@@ -833,6 +834,16 @@ impl KvRpcServer {
         client: BigTableClient,
         served_height: Result<ServedHeight, RpcError>,
     ) -> Result<AtCheckpointReads, RpcError> {
+        let served_height = self.objects_v2_served_height(served_height)?;
+        Ok(AtCheckpointReads::new(client, served_height))
+    }
+
+    /// `served_height`, the height a read bounded by a checkpoint or a version runs at, or the
+    /// refusal of [`Self::at_checkpoint_reads`] without `objects_v2`.
+    fn objects_v2_served_height(
+        &self,
+        served_height: Result<ServedHeight, RpcError>,
+    ) -> Result<ServedHeight, RpcError> {
         if !self.alpha_features.objects_v2 {
             return Err(not_served_here(
                 NotServedHereCause::DisabledByConfig,
@@ -840,14 +851,18 @@ impl KvRpcServer {
                  objects_v2, which is not enabled on this instance",
             ));
         }
-        Ok(AtCheckpointReads {
-            served_height: served_height?,
-            versions: RequestCache::new(Arc::new(VersionIndexReads { client })),
-        })
+        served_height
     }
 }
 
 impl AtCheckpointReads {
+    fn new(client: BigTableClient, served_height: ServedHeight) -> Self {
+        Self {
+            served_height,
+            versions: RequestCache::new(Arc::new(VersionIndexReads { client })),
+        }
+    }
+
     /// The version and status `object_id` had at the end of `checkpoint`. The first call for an
     /// `(object_id, checkpoint)` starts reading it at once, in a task the cache owns, so the read
     /// runs and returns its permit whether or not the returned future is polled; later calls share
@@ -1789,7 +1804,7 @@ mod tests {
 
                     let reached = !bounded || served >= 20;
                     let not_found = Err(tonic::Code::NotFound);
-                    let cases = [
+                    let mut cases = vec![
                         (
                             selector_request(mutated, None, None, None),
                             if reached { Ok(8) } else { Ok(5) },
@@ -1814,6 +1829,14 @@ mod tests {
                             if reached { Ok(2) } else { not_found },
                         ),
                     ];
+                    // An exact read bounded by an `at_checkpoint` of its own keeps that bound,
+                    // below the served height too: the served height never loosens it.
+                    if alpha_features.objects_v2 {
+                        cases.push((
+                            selector_request(mutated, Some(8), None, Some(15)),
+                            not_found,
+                        ));
+                    }
 
                     for paths in [
                         &["object_id", "version"][..],

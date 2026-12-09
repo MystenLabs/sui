@@ -24,10 +24,11 @@
 //! RPC metrics split the wait out of the request's latency. Requests without the header are
 //! admitted at whatever view the replica holds.
 //!
-//! Every response to an admitted request, answers and handler errors alike, carries the checkpoint
-//! it was served at in `x-sui-checkpoint-height`, with its epoch and timestamp, whether the
+//! Every response to a request admitted at a height, answers and handler errors alike, carries
+//! that checkpoint in `x-sui-checkpoint-height`, with its epoch and timestamp, whether the
 //! request asked for a floor or not; a streamed response carries them in its initial metadata. A
-//! client raises its floor to it. The answer to a request that sent the header holds no data
+//! client raises its floor to it. A request without the header admitted before the replica has a
+//! height gets no height header. The answer to a request that sent the header holds no data
 //! above that checkpoint, on an instance with `enable-objects-v2`. Latest and exact-version
 //! object reads of a request without the header, and of every request on an instance without
 //! `enable-objects-v2`, read the newest rows unbounded, so they can return a version written
