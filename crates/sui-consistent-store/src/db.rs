@@ -201,6 +201,10 @@ struct DbInner {
     db_options: rocksdb::Options,
     /// See [`Db::subscribe_cohort_committed`].
     cohort_committed: tokio::sync::watch::Sender<Option<u64>>,
+    /// See [`Db::subscribe_pipeline_committed`].
+    pipeline_committed: std::sync::Mutex<
+        std::collections::HashMap<&'static str, tokio::sync::watch::Sender<Option<u64>>>,
+    >,
 }
 
 /// Storage for a single snapshot. The contained [`rocksdb::Snapshot`]
@@ -352,6 +356,7 @@ impl Db {
                 db,
                 db_options,
                 cohort_committed: tokio::sync::watch::Sender::new(None),
+                pipeline_committed: Default::default(),
             }),
         })
     }
@@ -452,6 +457,43 @@ impl Db {
     /// committed `checkpoint`. See [`Self::subscribe_cohort_committed`].
     pub(crate) fn set_cohort_committed(&self, checkpoint: u64) {
         self.inner.cohort_committed.send_replace(Some(checkpoint));
+    }
+
+    /// A receiver of the highest checkpoint `pipeline` has committed through the
+    /// [`Synchronizer`](crate::Synchronizer) since the database was opened, `None` until its
+    /// first commit. It changes after each of the pipeline's commits, below the snapshot frontier
+    /// or at it, so a reader that follows a few pipelines wakes as soon as each of them commits,
+    /// without waiting for the rest of the snapshot cohort. Like
+    /// [`Self::subscribe_cohort_committed`] it is a wake-up signal: read the pipeline's watermark
+    /// when it changes.
+    pub fn subscribe_pipeline_committed(
+        &self,
+        pipeline: &'static str,
+    ) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.pipeline_committed_sender(pipeline, |sender| sender.subscribe())
+    }
+
+    /// Publish that `pipeline` has committed `checkpoint`. See
+    /// [`Self::subscribe_pipeline_committed`].
+    pub(crate) fn set_pipeline_committed(&self, pipeline: &'static str, checkpoint: u64) {
+        self.pipeline_committed_sender(pipeline, |sender| {
+            sender.send_replace(Some(checkpoint));
+        })
+    }
+
+    fn pipeline_committed_sender<T>(
+        &self,
+        pipeline: &'static str,
+        f: impl FnOnce(&tokio::sync::watch::Sender<Option<u64>>) -> T,
+    ) -> T {
+        let mut senders = self
+            .inner
+            .pipeline_committed
+            .lock()
+            .expect("pipeline commit senders mutex poisoned");
+        f(senders
+            .entry(pipeline)
+            .or_insert_with(|| tokio::sync::watch::Sender::new(None)))
     }
 
     /// Take a snapshot of the database state and store it under

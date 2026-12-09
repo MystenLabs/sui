@@ -53,7 +53,7 @@ pub use get_epoch::{protocol_config_from_parts, protocol_config_to_proto, set_ep
 pub use get_object::ObjectSelector;
 pub use get_object::validate_get_object_requests;
 
-pub(crate) use stream::serve_list_stream;
+pub(crate) use stream::{ListingStream, serve_list_stream};
 
 /// What the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
 fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<AdmittedFloor> {

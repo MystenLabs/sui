@@ -373,6 +373,9 @@ async fn synchronizer_task(
         batch
             .commit()
             .with_context(|| format!("committing batch for {pipeline_task} at {watermark:?}"))?;
+        coordinator
+            .db
+            .set_pipeline_committed(pipeline_task, watermark.checkpoint_hi_inclusive);
         current_watermark = Some(watermark);
     }
 
@@ -878,12 +881,14 @@ mod tests {
 
     /// Readers learn of index progress without polling: the cohort's
     /// committed checkpoint advances only once every member has
-    /// committed it, not when the first one does.
+    /// committed it, not when the first one does, while each pipeline's
+    /// own signal advances as soon as that pipeline commits.
     #[tokio::test]
     async fn cohort_committed_advances_when_every_member_commits() {
         let (_dir, db) = open();
         seed_watermarks(&db, &[("a", 4), ("b", 4)]);
         let mut committed = db.subscribe_cohort_committed();
+        let mut a_committed = db.subscribe_pipeline_committed("a");
         let mut sync = Synchronizer::new(db.clone(), 8, None);
         sync.register_pipeline("a").unwrap();
         sync.register_pipeline("b").unwrap();
@@ -912,6 +917,16 @@ mod tests {
         )
         .await
         .expect_err("one member's commit does not finish the checkpoint");
+        assert_eq!(
+            *tokio::time::timeout(
+                Duration::from_secs(10),
+                a_committed.wait_for(|c| reached(*c, 5)),
+            )
+            .await
+            .expect("the pipeline's own signal follows its commit")
+            .unwrap(),
+            Some(5),
+        );
 
         queue
             .get("b")

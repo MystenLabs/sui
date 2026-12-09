@@ -537,6 +537,17 @@ impl EmbeddedRpcStore {
         self.store.db().subscribe_cohort_committed()
     }
 
+    /// A receiver per live-object pipeline ([`LIVE_COHORT`]) that changes after each of its
+    /// commits. The live indexes' committed checkpoint is the lowest of theirs, and it can move
+    /// before [`Self::index_progress`] does, which waits for every pipeline in the snapshot
+    /// cohort, history pipelines included.
+    pub fn live_index_commits(&self) -> Vec<tokio::sync::watch::Receiver<Option<u64>>> {
+        LIVE_COHORT
+            .iter()
+            .map(|&pipeline| self.store.db().subscribe_pipeline_committed(pipeline))
+            .collect()
+    }
+
     /// Spawn a background task that builds and runs the tip-following
     /// indexer over the embedded store.
     ///

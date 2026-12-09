@@ -653,10 +653,15 @@ impl CheckpointExecutor {
         checkpoint: VerifiedCheckpoint,
         pipeline_handle: &mut PipelineHandle,
     ) -> CheckpointExecutionState {
+        fail_point_async!("checkpoint-executor-before-raise-execution-watermark");
         let (ckpt_state, tx_data, unexecuted_tx_digests) = {
             let _scope =
                 mysten_metrics::monitored_scope("CheckpointExecutor::execute_transactions");
             let (ckpt_state, tx_data) = self.load_checkpoint_transactions(checkpoint, None);
+            // Before any of the checkpoint's transactions can write live state, so a reader that
+            // reads the watermark after live state never sees data from a later checkpoint.
+            self.checkpoint_store
+                .raise_execution_watermark(ckpt_state.data.checkpoint.sequence_number);
             let unexecuted_tx_digests = self.schedule_transaction_execution(&ckpt_state, &tx_data);
             (ckpt_state, tx_data, unexecuted_tx_digests)
         };
@@ -673,6 +678,7 @@ impl CheckpointExecutor {
         }
 
         finish_stage!(pipeline_handle, WaitForTransactions);
+        fail_point_async!("checkpoint-executor-after-transactions-executed");
 
         if ckpt_state.data.checkpoint.is_last_checkpoint_of_epoch() {
             self.execute_change_epoch_tx(&tx_data, ckpt_state.data.checkpoint.sequence_number)

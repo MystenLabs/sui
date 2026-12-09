@@ -238,9 +238,10 @@ mod tests {
         const NAME: &'static str = "sui.rpc.v2.LedgerService";
     }
 
-    /// The wait the layer records reaches the response the router returns, through the timeout,
-    /// request-log and grpc-web layers. The metrics callback mounted outside `Services` reads it
-    /// there, so it splits the wait out of native gRPC and grpc-web requests alike.
+    /// The wait the layer records, and the stamp it writes, reach the response the router returns,
+    /// through the timeout, request-log and grpc-web layers. The metrics callback mounted outside
+    /// `Services` reads the wait there, so it splits the wait out of native gRPC and grpc-web
+    /// requests alike.
     #[tokio::test(start_paused = true)]
     async fn monotonic_read_wait_reaches_the_router_response_for_grpc_and_grpc_web() {
         use crate::monotonic_read::GroupHeight;
@@ -253,9 +254,12 @@ mod tests {
 
         for content_type in ["application/grpc", "application/grpc-web+proto"] {
             let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
+            let store = crate::monotonic_read::TestStore::default();
+            *store.execution_watermark.lock().unwrap() = Some(1);
             let router = Services::new()
                 .monotonic_reads(Some(MonotonicReadLayer::new(
                     GroupHeights::from(&heights),
+                    Arc::new(store),
                     true,
                     Duration::from_secs(5),
                     1,
@@ -284,6 +288,14 @@ mod tests {
                 Some(&MonotonicReadWait(HELD_FOR)),
                 "{content_type}"
             );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT)
+                    .unwrap(),
+                "1",
+                "{content_type}"
+            );
         }
     }
 
@@ -297,10 +309,13 @@ mod tests {
         use crate::monotonic_read::X_SUI_MIN_CHECKPOINT;
 
         let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
+        let store = crate::monotonic_read::TestStore::default();
+        *store.execution_watermark.lock().unwrap() = Some(1);
         let router = Services::new()
             .timeout(None)
             .monotonic_reads(Some(MonotonicReadLayer::new(
                 GroupHeights::from(&heights),
+                Arc::new(store),
                 true,
                 Duration::from_secs(5),
                 1,

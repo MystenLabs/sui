@@ -105,6 +105,11 @@ impl RocksDbStore {
             .get_highest_executed_checkpoint()
             .expect("db error")
     }
+
+    /// See [`CheckpointStore::get_execution_watermark`].
+    pub fn get_execution_watermark(&self) -> CheckpointSequenceNumber {
+        self.checkpoint_store.get_execution_watermark()
+    }
 }
 
 impl ReadStore for RocksDbStore {
@@ -533,6 +538,22 @@ fn executed_in_current_epoch(
     Some((epoch_store.epoch(), executed[0]))
 }
 
+/// [`RpcStateReader::get_execution_watermark`] for the node `state` runs on. A node whose role in
+/// the current epoch runs consensus (a validator or a consensus observer) executes transactions
+/// from consensus before any checkpoint holds them, so no checkpoint bounds its live state. The
+/// last checkpoint of an epoch is executed from the synced checkpoint on every node, so live
+/// state read in an earlier epoch is bounded by the watermark once the role changes.
+fn execution_watermark(
+    state: &AuthorityState,
+    rocks: &RocksDbStore,
+) -> Option<CheckpointSequenceNumber> {
+    let runs_consensus = state
+        .load_epoch_store_one_call_per_task()
+        .node_role()
+        .runs_consensus();
+    (!runs_consensus).then(|| rocks.get_execution_watermark())
+}
+
 /// [`RpcStateReader::get_latest_object_or_tombstone`] through the execution cache, which also
 /// holds a removal not yet committed to the store.
 fn latest_object_or_tombstone(
@@ -745,6 +766,10 @@ impl RpcStateReader for RestReadStore {
 
     fn get_chain_identifier(&self) -> Result<sui_types::digests::ChainIdentifier> {
         Ok(self.state.get_chain_identifier())
+    }
+
+    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
+        Ok(execution_watermark(&self.state, &self.rocks))
     }
 
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
@@ -1263,6 +1288,10 @@ impl RpcStateReader for RpcStoreReadStore {
         // frontier -- the health check measures how far that frontier trails
         // the executed tip, so it must see the unbounded value.
         Ok(*self.rocks.get_latest_checkpoint()?.sequence_number())
+    }
+
+    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
+        Ok(execution_watermark(&self.state, &self.rocks))
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {

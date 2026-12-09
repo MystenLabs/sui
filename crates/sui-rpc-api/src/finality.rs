@@ -89,6 +89,15 @@ impl FinalityLevel {
     }
 }
 
+/// Whether a request with `headers` accepts executed data that is not certified yet: its
+/// `x-sui-finality-level` is `executed`. A missing or unknown level accepts only certified data.
+pub(crate) fn asks_for_executed(headers: &HeaderMap) -> bool {
+    matches!(
+        FinalityLevel::from_headers(headers),
+        Ok(FinalityLevel::Executed)
+    )
+}
+
 /// Every `sui.rpc` method a validator serves, with the most settled level it
 /// serves the method at.
 const VALIDATOR_METHODS: &[(&str, FinalityLevel)] = &[

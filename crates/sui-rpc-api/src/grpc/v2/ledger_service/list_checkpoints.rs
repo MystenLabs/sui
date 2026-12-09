@@ -6,7 +6,6 @@ use std::ops::Range;
 use std::time::Instant;
 
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
 use sui_rpc::field::FieldMaskTree;
@@ -41,6 +40,7 @@ use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
 
+use super::ListingStream;
 use super::bitmap_scan::DrainedBitmapHits;
 use super::bitmap_scan::LedgerBitmapKind;
 use super::bitmap_scan::PendingBitmapBucket;
@@ -81,13 +81,12 @@ fn resolution(read_mask: &FieldMaskTree) -> &'static str {
     }
 }
 
-pub(crate) type ListCheckpointsStream =
-    BoxStream<'static, Result<ListCheckpointsResponse, RpcError>>;
-
+/// Lists checkpoints up to the highest one the rpc indexes had committed when the listing was
+/// constructed, which is the listing's height.
 pub(crate) async fn list_checkpoints(
     service: RpcService,
     request: ListCheckpointsRequest,
-) -> Result<ListCheckpointsStream, RpcError> {
+) -> Result<ListingStream<ListCheckpointsResponse>, RpcError> {
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
     let end_checkpoint = request.end_checkpoint;
@@ -123,13 +122,15 @@ pub(crate) async fn list_checkpoints(
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let hi_exclusive = checkpoint_hi_exclusive(&service)?;
     let initial_state = CheckpointScanState::Init {
         start_checkpoint,
         end_checkpoint,
         filter_query,
+        hi_exclusive,
     };
 
-    Ok(async_stream::try_stream! {
+    let items = async_stream::try_stream! {
         let chunk_metrics = request_metrics.chunk_metrics();
         let mut scan = ChunkedScan::new(
             initial_state,
@@ -220,7 +221,11 @@ pub(crate) async fn list_checkpoints(
             "list_checkpoints: done"
         );
     }
-    .boxed())
+    .boxed();
+    Ok(ListingStream {
+        items,
+        height: hi_exclusive - 1,
+    })
 }
 
 fn spawn_checkpoint_chunk(
@@ -257,6 +262,8 @@ enum CheckpointScanState {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
         filter_query: Option<BitmapQuery>,
+        /// One past the listing's height: the scan reads no checkpoint at or above it.
+        hi_exclusive: u64,
     },
     Unfiltered {
         range: Range<u64>,
@@ -294,11 +301,12 @@ fn next_checkpoint_chunk(
             start_checkpoint,
             end_checkpoint,
             filter_query,
+            hi_exclusive,
         } => {
             let checkpoint_range = ResolvedCheckpointRange::from_request(
                 start_checkpoint,
                 end_checkpoint,
-                checkpoint_hi_exclusive(&service)?,
+                hi_exclusive,
                 &options,
             )?;
             reject_window_below_serving_floor(

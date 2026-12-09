@@ -190,7 +190,8 @@ pub struct RpcConfig {
     pub monotonic_read_wait_timeout_ms: Option<u64>,
 
     /// How many checkpoints below a request's `x-sui-min-checkpoint` this
-    /// node may be and still wait for it. A node further behind refuses the
+    /// node may be and still wait for it, not counting the checkpoints it has
+    /// started executing and not finished. A node further behind refuses the
     /// request at once with `UNAVAILABLE`, since it cannot catch up within the
     /// wait. 0 refuses every request the node has not reached, without waiting.
     ///

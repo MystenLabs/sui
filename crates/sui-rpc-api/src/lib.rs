@@ -101,6 +101,9 @@ pub struct RpcService {
     client_id_source: sui_types::traffic_control::ClientIdSource,
     /// Set by [`RpcService::with_monotonic_reads`].
     height_changes: Option<monotonic_read::HeightChanges>,
+    /// Set by [`RpcService::with_monotonic_reads`]: the router honors `x-sui-min-checkpoint`,
+    /// and its wait layer stamps the answers to requests that carry it.
+    honors_min_checkpoint: bool,
     /// Set by [`RpcService::with_metrics`]. The monotonic-read metrics are registered in it only
     /// when the router honors `x-sui-min-checkpoint`, so a server that ignores the header does not
     /// export a heights gauge that never updates.
@@ -126,6 +129,7 @@ impl RpcService {
             validator_role: false,
             client_id_source: Default::default(),
             height_changes: None,
+            honors_min_checkpoint: false,
             metrics_registry: None,
         }
     }
@@ -174,6 +178,7 @@ impl RpcService {
     /// Without this, the header is ignored.
     pub fn with_monotonic_reads(&mut self, changes: monotonic_read::HeightChanges) {
         self.height_changes = Some(changes);
+        self.honors_min_checkpoint = true;
     }
 
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
@@ -249,6 +254,7 @@ impl RpcService {
             );
             monotonic_read::MonotonicReadLayer::new(
                 heights,
+                Arc::new(monotonic_read::FullnodeStore(self.reader.inner().clone())),
                 self.reader.inner().indexes().is_some(),
                 self.config.monotonic_read_wait_timeout(),
                 self.config.monotonic_read_max_lag_checkpoints(),
