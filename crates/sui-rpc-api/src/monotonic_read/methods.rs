@@ -7,7 +7,8 @@
 /// [`super::GroupHeights`] for each group's height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodGroup {
-    /// Point reads of checkpoints, transactions and objects.
+    /// Point reads of checkpoints, transactions and current state: objects, packages, name
+    /// records, coin info and the protocol config.
     Tip,
     /// Reads of the ledger-history indexes, and reads through them.
     History,
@@ -79,6 +80,25 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
         "/sui.rpc.v2.LedgerService/BatchGetObjects",
         entry(Tip, false),
     ),
+    (
+        "/sui.rpc.v2.LedgerService/GetProtocolConfig",
+        entry(Tip, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetDatatype",
+        entry(Tip, false),
+    ),
+    (
+        "/sui.rpc.v2.MovePackageService/GetFunction",
+        entry(Tip, false),
+    ),
+    ("/sui.rpc.v2.NameService/LookupName", entry(Tip, false)),
+    (
+        "/sui.rpc.v2.NameService/ReverseLookupName",
+        entry(Tip, false),
+    ),
+    // The coin registry, then the live `object_by_type` index.
+    ("/sui.rpc.v2.StateService/GetCoinInfo", entry(Tip, true)),
     // History
     (
         "/sui.rpc.v2.LedgerService/ListCheckpoints",
@@ -93,21 +113,10 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
         "/sui.rpc.v2.LedgerService/ListObjectVersions",
         entry(History, true),
     ),
+    // They read the `epochs` and `package_versions` history indexes.
     ("/sui.rpc.v2.LedgerService/GetEpoch", entry(History, false)),
     (
-        "/sui.rpc.v2.LedgerService/GetProtocolConfig",
-        entry(History, false),
-    ),
-    (
         "/sui.rpc.v2.MovePackageService/GetPackage",
-        entry(History, false),
-    ),
-    (
-        "/sui.rpc.v2.MovePackageService/GetDatatype",
-        entry(History, false),
-    ),
-    (
-        "/sui.rpc.v2.MovePackageService/GetFunction",
         entry(History, false),
     ),
     (
@@ -118,12 +127,6 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
         "/sui.rpc.v2.MovePackageService/ListSystemPackages",
         entry(History, true),
     ),
-    ("/sui.rpc.v2.NameService/LookupName", entry(History, false)),
-    (
-        "/sui.rpc.v2.NameService/ReverseLookupName",
-        entry(History, false),
-    ),
-    ("/sui.rpc.v2.StateService/GetCoinInfo", entry(History, true)),
     (
         "/sui.rpc.v2alpha.ProofService/GetCheckpointObjectProof",
         entry(History, true),
