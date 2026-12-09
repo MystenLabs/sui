@@ -259,8 +259,13 @@ async fn fullnode_without_indexes_honors_the_floor() {
         .unwrap_err();
     assert_floor_not_reached(&status, unreachable);
 
+    // A floor the node cannot reach is refused as not served here, not as a floor not reached:
+    // the wait layer refuses the method before it looks at a height.
     let status = client
-        .list_transactions(at_floor(ListTransactionsRequest::default(), "0"))
+        .list_transactions(at_floor(
+            ListTransactionsRequest::default(),
+            &unreachable.to_string(),
+        ))
         .await
         .unwrap_err();
     let status = status.rpc_status();
