@@ -148,40 +148,19 @@ const DEFAULT_SIGNAL_BANDS: [SignalBand; NUM_SIGNAL_BANDS] = [
 /// How the signal measures the length of its window and of its exit dwell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SignalClock {
-    /// Each commit advances the clock by one, so lengths are counts of commits. Protocol
-    /// versions up to 144 use this clock.
+    /// Lengths are counts of commits. Protocol versions up to 144 use this clock.
     Commits,
-    /// Each commit advances the clock by the milliseconds from the previous commit's
-    /// consensus timestamp to its own, so lengths are durations of consensus time.
-    /// Commit timestamps are the same on every validator, so validators agree on the
-    /// distance between any two commits' positions. The clock itself starts at zero when
-    /// a validator starts, so its value is not comparable across validators. Commit
-    /// timestamps do not decrease, and `record_commit` measures each gap from the largest
-    /// timestamp so far in case one does. A gap longer than `max_commit_gap_ms` advances
-    /// the clock by `max_commit_gap_ms` only. After a consensus stall the first commit
-    /// therefore adds at most `max_commit_gap_ms` to the window's span and to the exit
-    /// dwell. `assert_valid` requires the cap to be below the window and the dwell, so
-    /// that this commit cannot empty the window or run a whole dwell on its own.
+    /// Lengths are milliseconds of consensus commit time. A commit advances the clock by
+    /// its gap from the previous commit, capped at `max_commit_gap_ms` so that the first
+    /// commit after a stall cannot empty the window or end the dwell on its own.
     CommitTimeMs { max_commit_gap_ms: u64 },
-}
-
-impl SignalClock {
-    /// How far a commit advances the clock, given the milliseconds from the previous
-    /// commit's timestamp to its own.
-    fn advance(&self, gap_ms: u64) -> u64 {
-        match self {
-            Self::Commits => 1,
-            Self::CommitTimeMs { max_commit_gap_ms } => gap_ms.min(*max_commit_gap_ms),
-        }
-    }
 }
 
 /// Thresholds of the duplication signal, which turns staggering on and off.
 ///
-/// The signal looks at the commits of the last `window` units of `clock`. Its ratio is
-/// the number of excess duplicate copies divided by the number of unique user
-/// transactions in that window. The ratio exceeds 1.0 when copies outnumber unique
-/// transactions.
+/// The signal looks at the last `window` units of `clock`. Its ratio is the number of
+/// excess duplicate copies divided by the number of unique user transactions in that
+/// window. The ratio exceeds 1.0 when copies outnumber unique transactions.
 ///
 /// The signal has a level: 0 is off, and level `b > 0` is `bands[b - 1]`. It escalates
 /// to the highest band whose enter ratio the window meets. Leaving level 0 also
@@ -190,20 +169,19 @@ impl SignalClock {
 /// The time clock sets it to zero and relies on the volume floor instead.
 ///
 /// A window whose consensus commits hold fewer than `min_consensus_user_txns` user
-/// transactions, duplicates included, is a low-volume window. The signal does not
-/// escalate on a low-volume window, whatever its ratio, and it counts the window towards
-/// the exit dwell. This limits staggering to periods of high consensus load. Both floors
-/// are sums over the window, so one large commit passes them only if it carries a full
-/// window's worth of transactions. With the time clock the window has a fixed duration,
-/// so the volume floor is a fixed rate per second whatever the commit rate is.
+/// transactions, duplicates included, is a low-volume window. The signal does not escalate on a low-volume
+/// window, whatever its ratio, and it counts the window towards the exit dwell. This
+/// limits staggering to periods of high consensus load. Both floors are sums over the
+/// window, so one large commit passes them only if it carries a full window's worth of
+/// transactions. With the time clock the volume floor is a fixed rate per second.
 ///
 /// Staggering suppresses the duplication that the window measures. The ratio therefore
 /// drops soon after activation even when the attack continues, and an exit ratio alone
-/// cannot keep the band active. The signal de-escalates only after `exit_dwell` units of
-/// `clock` in which every commit has a ratio below the active band's exit ratio or a
-/// low-volume window. This wait is the exit dwell. The signal then drops to the highest
-/// band whose exit ratio the ratio still meets, or to off. A dwell that ends on a
-/// low-volume window drops it to off.
+/// cannot keep the band active. The signal de-escalates only after
+/// `exit_dwell` units of `clock` in which every commit has a ratio below the active band's
+/// exit ratio or a low-volume window. This wait is the exit dwell. The signal
+/// then drops to the highest band whose exit ratio the ratio still meets, or to off. A
+/// dwell that ends on a low-volume window drops it to off.
 ///
 /// The inputs come from the commit history and the protocol config, so all validators
 /// compute the same level. A restarted validator starts at level 0. It catches up
@@ -212,13 +190,11 @@ impl SignalClock {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignalConfig {
     pub clock: SignalClock,
-    /// The window length, in units of `clock`.
     pub window: u64,
     pub min_excess_copies: u64,
     /// The window must hold this many user transactions, duplicates included. Like
     /// `min_excess_copies`, it is a total over the window. Zero disables the check.
     pub min_consensus_user_txns: u64,
-    /// The exit dwell, in units of `clock`.
     pub exit_dwell: u64,
     /// The bands, weakest first. `assert_valid` checks the order.
     pub bands: [SignalBand; NUM_SIGNAL_BANDS],
@@ -240,10 +216,7 @@ impl Default for SignalConfig {
 
 impl SignalConfig {
     /// Reads the thresholds from the protocol config. A version that sets
-    /// `staggered_submission_signal_window_ms` uses the time clock and must set the other
-    /// time thresholds. Otherwise the signal uses the commit clock. With
-    /// `staggered_submission_signal` on, a commit-clock version must set the window, the
-    /// excess-copy floor and the exit dwell. Any other missing value uses the default.
+    /// `staggered_submission_signal_window_ms` uses the time clock, any other the commit clock.
     pub fn from_protocol_config(config: &ProtocolConfig) -> Self {
         let defaults = Self::default();
         let ratio =
@@ -272,46 +245,60 @@ impl SignalConfig {
                 max_delay: defaults.bands[1].max_delay,
             },
         ];
-        // A version that mixes the two sets would have one set ignored without notice.
-        let [
-            window_commits,
-            min_excess_per_commit,
-            min_consensus_per_commit,
-            dwell_commits,
-        ] = [
+        let commit_fields = [
             config.staggered_submission_signal_window_commits_as_option(),
             config.staggered_submission_signal_min_excess_copies_per_commit_as_option(),
             config
                 .staggered_submission_signal_min_consensus_user_transactions_per_commit_as_option(),
             config.staggered_submission_signal_exit_dwell_commits_as_option(),
         ];
-        let commit_fields_set = [
+        let [
             window_commits,
             min_excess_per_commit,
             min_consensus_per_commit,
             dwell_commits,
-        ]
-        .iter()
-        .any(Option::is_some);
-        let time_fields_set = [
-            config
-                .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option(),
-            config.staggered_submission_signal_exit_dwell_ms_as_option(),
-            config.staggered_submission_signal_max_commit_gap_ms_as_option(),
-        ]
-        .iter()
-        .any(Option::is_some);
+        ] = commit_fields;
+        // A version that mixes the two sets would have one set ignored without notice.
         let signal_config = match config.staggered_submission_signal_window_ms_as_option() {
             Some(window_ms) => {
                 assert!(
-                    !commit_fields_set,
+                    commit_fields.iter().all(Option::is_none),
                     "the time clock needs the commit-based signal fields unset"
                 );
-                Self::with_time_clock(config, window_ms, bands)
+                Self {
+                    clock: SignalClock::CommitTimeMs {
+                        max_commit_gap_ms: config
+                            .staggered_submission_signal_max_commit_gap_ms_as_option()
+                            .expect(
+                                "the time clock needs staggered_submission_signal_max_commit_gap_ms",
+                            ),
+                    },
+                    window: window_ms,
+                    // The volume floor alone gates escalation.
+                    min_excess_copies: 0,
+                    min_consensus_user_txns: config
+                        .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option()
+                        .expect(
+                            "the time clock needs \
+                             staggered_submission_signal_min_consensus_user_transactions_per_second",
+                        )
+                        .saturating_mul(window_ms)
+                        / 1_000,
+                    exit_dwell: config
+                        .staggered_submission_signal_exit_dwell_ms_as_option()
+                        .expect("the time clock needs staggered_submission_signal_exit_dwell_ms"),
+                    bands,
+                }
             }
             None => {
                 assert!(
-                    !time_fields_set,
+                    config
+                        .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option()
+                        .is_none()
+                        && config.staggered_submission_signal_exit_dwell_ms_as_option().is_none()
+                        && config
+                            .staggered_submission_signal_max_commit_gap_ms_as_option()
+                            .is_none(),
                     "the time-based signal fields need staggered_submission_signal_window_ms"
                 );
                 // A version with the signal on must state its thresholds instead of
@@ -325,74 +312,23 @@ impl SignalConfig {
                      staggered_submission_signal_window_ms or the commit-based window, \
                      excess-copy floor and exit dwell"
                 );
-                Self::with_commit_clock(config, bands)
+                let window = window_commits.unwrap_or(defaults.window);
+                Self {
+                    clock: SignalClock::Commits,
+                    window,
+                    min_excess_copies: min_excess_per_commit
+                        .map_or(defaults.min_excess_copies, |n| n.saturating_mul(window)),
+                    min_consensus_user_txns: min_consensus_per_commit
+                        .map_or(defaults.min_consensus_user_txns, |n| {
+                            n.saturating_mul(window)
+                        }),
+                    exit_dwell: dwell_commits.unwrap_or(defaults.exit_dwell),
+                    bands,
+                }
             }
         };
         signal_config.assert_valid();
         signal_config
-    }
-
-    /// Uses the commit clock. The protocol config gives the floors per commit, and the
-    /// signal compares the window's totals with these values times the window.
-    fn with_commit_clock(config: &ProtocolConfig, bands: [SignalBand; NUM_SIGNAL_BANDS]) -> Self {
-        let defaults = Self::default();
-        let window = config
-            .staggered_submission_signal_window_commits_as_option()
-            .unwrap_or(defaults.window);
-        let min_excess_copies = config
-            .staggered_submission_signal_min_excess_copies_per_commit_as_option()
-            .map_or(defaults.min_excess_copies, |per_commit| {
-                per_commit.saturating_mul(window)
-            });
-        let min_consensus_user_txns = config
-            .staggered_submission_signal_min_consensus_user_transactions_per_commit_as_option()
-            .map_or(defaults.min_consensus_user_txns, |per_commit| {
-                per_commit.saturating_mul(window)
-            });
-        let exit_dwell = config
-            .staggered_submission_signal_exit_dwell_commits_as_option()
-            .unwrap_or(defaults.exit_dwell);
-        Self {
-            clock: SignalClock::Commits,
-            window,
-            min_excess_copies,
-            min_consensus_user_txns,
-            exit_dwell,
-            bands,
-        }
-    }
-
-    /// Uses the time clock. The protocol config gives the volume floor per second, and
-    /// the signal compares the window's total with it times the window duration.
-    fn with_time_clock(
-        config: &ProtocolConfig,
-        window_ms: u64,
-        bands: [SignalBand; NUM_SIGNAL_BANDS],
-    ) -> Self {
-        let per_window = |per_second: u64| per_second.saturating_mul(window_ms) / 1_000;
-        let max_commit_gap_ms = config
-            .staggered_submission_signal_max_commit_gap_ms_as_option()
-            .expect("the time clock needs staggered_submission_signal_max_commit_gap_ms");
-        let min_consensus_user_txns = per_window(
-            config
-                .staggered_submission_signal_min_consensus_user_transactions_per_second_as_option()
-                .expect(
-                    "the time clock needs \
-                     staggered_submission_signal_min_consensus_user_transactions_per_second",
-                ),
-        );
-        let exit_dwell = config
-            .staggered_submission_signal_exit_dwell_ms_as_option()
-            .expect("the time clock needs staggered_submission_signal_exit_dwell_ms");
-        Self {
-            clock: SignalClock::CommitTimeMs { max_commit_gap_ms },
-            window: window_ms,
-            // The volume floor alone gates escalation.
-            min_excess_copies: 0,
-            min_consensus_user_txns,
-            exit_dwell,
-            bands,
-        }
     }
 
     /// Panics unless the bands are ordered weakest first. `record_commit` relies on this
@@ -406,17 +342,9 @@ impl SignalConfig {
         );
         assert!(self.window > 0, "signal window must be positive: {self:?}");
         if let SignalClock::CommitTimeMs { max_commit_gap_ms } = self.clock {
-            // With a zero cap the clock never advances, so commits leave the window only
-            // through its count limit and the dwell never ends.
             assert!(
-                max_commit_gap_ms > 0,
-                "signal max commit gap must be positive: {self:?}"
-            );
-            // The cap exists so that one commit cannot empty the window or end the
-            // dwell.
-            assert!(
-                max_commit_gap_ms < self.window && max_commit_gap_ms < self.exit_dwell,
-                "signal max commit gap must be below the window and the exit dwell: {self:?}"
+                (1..self.window.min(self.exit_dwell)).contains(&max_commit_gap_ms),
+                "signal max commit gap must be positive and below the window and the exit dwell: {self:?}"
             );
         }
         for (i, band) in self.bands.iter().enumerate() {
@@ -458,9 +386,7 @@ pub struct CommitSignal {
     pub previous_band: usize,
     /// Commits spent at `previous_band`, including this one.
     pub commits_in_previous_band: u64,
-    /// Milliseconds of consensus time spent at `previous_band`, up to this commit. The
-    /// gap cap does not apply, so this measures time even when the signal counts
-    /// commits.
+    /// Milliseconds of consensus time spent at `previous_band`, without the gap cap.
     pub ms_in_previous_band: u64,
     pub duplication_ratio: f64,
     /// User transactions in the window, duplicates included, compared against
@@ -553,7 +479,7 @@ struct SignalState {
     window_sum: WindowCounts,
     /// The signal level: 0 is off, and `b > 0` is `SignalConfig::bands[b - 1]`.
     band: usize,
-    /// The position of the signal clock, which the newest commit set.
+    /// The signal clock position.
     clock: u64,
     /// The largest consensus timestamp of the commits recorded so far.
     last_commit_timestamp_ms: Option<u64>,
@@ -607,13 +533,12 @@ impl StaggeredSubmission {
     }
 
     /// Adds one commit to the signal window and updates the signal level.
-    /// `commit_timestamp_ms` is the commit's consensus timestamp, which the time clock
-    /// and the band duration read. `excess_copies` counts the copies of unrestricted
-    /// transactions beyond their paid allowance, `unique_user_txns` counts the unique
-    /// user transactions in the commit, and `consensus_user_txns` counts every user
-    /// transaction in the commit, unique transactions and duplicates of any kind. When
-    /// the signal is enabled, a transition also sets staggering on or off and sets the
-    /// hold cap to the new band's.
+    /// `commit_timestamp_ms` is the commit's consensus timestamp.
+    /// `excess_copies` counts the copies of unrestricted transactions beyond their paid
+    /// allowance, `unique_user_txns` counts the unique user transactions in the commit,
+    /// and `consensus_user_txns` counts every user transaction in the commit, unique
+    /// transactions and duplicates of any kind. When the signal is enabled, a transition also sets
+    /// staggering on or off and sets the hold cap to the new band's.
     ///
     /// Under a sustained attack the signal still cycles, because staggering suppresses
     /// the duplication it measures. The ratio falls, the dwell runs out, and the signal
@@ -622,10 +547,10 @@ impl StaggeredSubmission {
     /// staggering keeps duplicates out of commits, so a peak made of duplicates turns
     /// into a low-volume window once staggering is on.
     ///
-    /// Without `min_consensus_user_txns` the signal escalates again within a few
-    /// commits. With it, the window total must first climb back over
-    /// `min_consensus_user_txns`, which takes a share of a window that depends on how
-    /// far the attack exceeds the floor. The copies in those commits are not staggered.
+    /// Without `min_consensus_user_txns` the signal escalates again within a few commits. With it,
+    /// the window total must first climb back over `min_consensus_user_txns`, which takes a share of
+    /// a window that depends on how far the attack exceeds the floor. The copies in
+    /// those commits are not staggered.
     pub fn record_commit(
         &self,
         commit_timestamp_ms: u64,
@@ -637,15 +562,16 @@ impl StaggeredSubmission {
         let mut guard = self.signal.lock();
         let signal = &mut *guard;
         signal.commits_in_band += 1;
-        // The first commit of a signal has no gap.
         let gap_ms = signal
             .last_commit_timestamp_ms
             .map_or(0, |previous| commit_timestamp_ms.saturating_sub(previous));
-        let advance = config.clock.advance(gap_ms);
+        let advance = match config.clock {
+            SignalClock::Commits => 1,
+            SignalClock::CommitTimeMs { max_commit_gap_ms } => gap_ms.min(max_commit_gap_ms),
+        };
         signal.clock += advance;
         signal.ms_in_band += gap_ms;
-        // Commit timestamps do not decrease. Keeping the maximum means that a timestamp
-        // that did decrease could not count the same time twice.
+        // The maximum keeps a decreasing timestamp from counting time twice.
         signal.last_commit_timestamp_ms = signal
             .last_commit_timestamp_ms
             .max(Some(commit_timestamp_ms));
@@ -656,13 +582,9 @@ impl StaggeredSubmission {
         };
         signal.window.push_back((signal.clock, commit));
         signal.window_sum.add(&commit);
-        // `window > 0`, so the newest commit always stays. Commits with equal timestamps
-        // do not advance the time clock, so the window also keeps at most `window`
-        // commits. With the commit clock the two limits are the same. With the time
-        // clock the count limit is not a tuned threshold: it only bounds the window's
-        // memory while commit timestamps do not change, and it binds only at more than
-        // one commit per millisecond. `position` is
-        // at most `clock`, so the subtraction cannot underflow.
+        // `window > 0`, so the newest commit always stays. With the time clock the count
+        // limit only bounds memory while timestamps do not advance. It binds only above
+        // one commit per millisecond.
         while let Some(&(position, oldest)) = signal.window.front()
             && (signal.clock - position >= config.window
                 || signal.window.len() as u64 > config.window)
@@ -747,13 +669,10 @@ impl StaggeredSubmission {
                 "Duplication signal moved to {} (from {}): window duplication ratio \
                  {duplication_ratio:.4} ({excess} excess copies over {total} unique user \
                  transactions), {window_consensus_user_txns} user transactions in the window \
-                 against a floor of {}, clock {:?}, window {}, exit dwell {}{}",
+                 against a floor of {}{}",
                 signal_band_label(band),
                 signal_band_label(current_band),
                 config.min_consensus_user_txns,
-                config.clock,
-                config.window,
-                config.exit_dwell,
                 if self.enabled {
                     ""
                 } else {
@@ -774,6 +693,18 @@ impl StaggeredSubmission {
     #[cfg(test)]
     pub fn set_params_for_testing(&self, params: StaggerParams) {
         *self.params.write() = params;
+    }
+
+    /// Calls `record_commit` for a commit whose only transactions are its unique
+    /// transactions and its excess copies.
+    #[cfg(test)]
+    fn record(&self, excess_copies: u64, unique_user_txns: u64) -> CommitSignal {
+        self.record_txns_after(
+            tests::TEST_COMMIT_INTERVAL_MS,
+            excess_copies,
+            unique_user_txns,
+            excess_copies + unique_user_txns,
+        )
     }
 
     /// What this validator does with a group of user transactions — a single transaction
@@ -1235,20 +1166,10 @@ mod tests {
     ];
 
     /// Milliseconds between the consensus timestamps of consecutive test commits.
-    const TEST_COMMIT_INTERVAL_MS: u64 = 100;
+    pub(super) const TEST_COMMIT_INTERVAL_MS: u64 = 100;
     const TEST_MAX_COMMIT_GAP_MS: u64 = 10 * TEST_COMMIT_INTERVAL_MS;
 
     impl StaggeredSubmission {
-        /// Calls `record_commit` for a commit whose only transactions are its unique
-        /// transactions and its excess copies.
-        fn record(&self, excess_copies: u64, unique_user_txns: u64) -> CommitSignal {
-            self.record_txns(
-                excess_copies,
-                unique_user_txns,
-                excess_copies + unique_user_txns,
-            )
-        }
-
         /// Calls `record_commit` for a commit `TEST_COMMIT_INTERVAL_MS` after the
         /// previous one.
         fn record_txns(
@@ -1267,7 +1188,7 @@ mod tests {
 
         /// Calls `record_commit` for a commit `interval_ms` after the largest timestamp
         /// recorded so far. The first commit is at timestamp 0.
-        fn record_txns_after(
+        pub(super) fn record_txns_after(
             &self,
             interval_ms: u64,
             excess_copies: u64,
@@ -1288,9 +1209,8 @@ mod tests {
         }
     }
 
-    /// The signal clock of a test config. The time clock's window and dwell span the
-    /// same number of test commits as the commit clock's, so a test that records
-    /// commits `TEST_COMMIT_INTERVAL_MS` apart sees the same transitions on both.
+    /// With either clock the window and dwell span the same number of commits
+    /// `TEST_COMMIT_INTERVAL_MS` apart.
     #[derive(Debug, Clone, Copy)]
     enum TestClock {
         Commits,
@@ -1375,16 +1295,6 @@ mod tests {
         config.assert_valid();
     }
 
-    #[test]
-    #[should_panic(expected = "max commit gap must be positive")]
-    fn signal_config_rejects_zero_max_commit_gap() {
-        let mut config = test_signal_config(TestClock::Time);
-        config.clock = SignalClock::CommitTimeMs {
-            max_commit_gap_ms: 0,
-        };
-        config.assert_valid();
-    }
-
     /// Runs `from_protocol_config` and returns its panic message, if it panicked.
     fn from_protocol_config_panic(config: &sui_protocol_config::ProtocolConfig) -> Option<String> {
         let panic =
@@ -1399,181 +1309,142 @@ mod tests {
     }
 
     #[test]
-    fn signal_config_rejects_mixed_clock_fields() {
+    fn signal_config_rejects_invalid_protocol_configs() {
         use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 
-        type Set = fn(&mut ProtocolConfig);
-        let commit_fields: [(&str, Set); 4] = [
-            ("window_commits", |config| {
-                config.set_staggered_submission_signal_window_commits_for_testing(600)
-            }),
-            ("min_excess_copies_per_commit", |config| {
-                config.set_staggered_submission_signal_min_excess_copies_per_commit_for_testing(2)
-            }),
-            ("min_consensus_user_transactions_per_commit", |config| {
-                config
-                    .set_staggered_submission_signal_min_consensus_user_transactions_per_commit_for_testing(
-                        1_000,
-                    )
-            }),
-            ("exit_dwell_commits", |config| {
-                config.set_staggered_submission_signal_exit_dwell_commits_for_testing(6_000)
-            }),
+        const MAX: u64 = ProtocolVersion::MAX.as_u64();
+        const MIXED: &str = "needs the commit-based signal fields unset";
+        const NO_WINDOW_MS: &str = "need staggered_submission_signal_window_ms";
+        const NO_THRESHOLDS: &str =
+            "needs staggered_submission_signal_window_ms or the commit-based";
+        const CAP: &str = "below the window and the exit dwell";
+        type Row = (u64, fn(&mut ProtocolConfig), &'static str);
+        let no_time_thresholds: fn(&mut ProtocolConfig) = |c| {
+            c.disable_staggered_submission_signal_window_ms_for_testing();
+            c.disable_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing();
+            c.disable_staggered_submission_signal_exit_dwell_ms_for_testing();
+            c.disable_staggered_submission_signal_max_commit_gap_ms_for_testing();
+        };
+        let rows: [Row; 19] = [
+            (MAX, |c| c.set_staggered_submission_signal_window_commits_for_testing(600), MIXED),
+            (
+                MAX,
+                |c| c.set_staggered_submission_signal_min_excess_copies_per_commit_for_testing(2),
+                MIXED,
+            ),
+            (
+                MAX,
+                |c| {
+                    c.set_staggered_submission_signal_min_consensus_user_transactions_per_commit_for_testing(1_000)
+                },
+                MIXED,
+            ),
+            (
+                MAX,
+                |c| c.set_staggered_submission_signal_exit_dwell_commits_for_testing(6_000),
+                MIXED,
+            ),
+            (
+                144,
+                |c| {
+                    c.set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(12_000)
+                },
+                NO_WINDOW_MS,
+            ),
+            (
+                144,
+                |c| c.set_staggered_submission_signal_exit_dwell_ms_for_testing(400_000),
+                NO_WINDOW_MS,
+            ),
+            (
+                144,
+                |c| c.set_staggered_submission_signal_max_commit_gap_ms_for_testing(5_000),
+                NO_WINDOW_MS,
+            ),
+            (MAX, no_time_thresholds, NO_THRESHOLDS),
+            (
+                144,
+                ProtocolConfig::disable_staggered_submission_signal_window_commits_for_testing,
+                NO_THRESHOLDS,
+            ),
+            (
+                144,
+                ProtocolConfig::disable_staggered_submission_signal_min_excess_copies_per_commit_for_testing,
+                NO_THRESHOLDS,
+            ),
+            (
+                144,
+                ProtocolConfig::disable_staggered_submission_signal_exit_dwell_commits_for_testing,
+                NO_THRESHOLDS,
+            ),
+            // A cap equal to the window.
+            (
+                MAX,
+                |c| {
+                    c.set_staggered_submission_signal_window_ms_for_testing(40_000);
+                    c.set_staggered_submission_signal_exit_dwell_ms_for_testing(400_000);
+                    c.set_staggered_submission_signal_max_commit_gap_ms_for_testing(40_000);
+                },
+                CAP,
+            ),
+            // A cap below the window but equal to a shorter dwell.
+            (
+                MAX,
+                |c| {
+                    c.set_staggered_submission_signal_window_ms_for_testing(40_000);
+                    c.set_staggered_submission_signal_exit_dwell_ms_for_testing(10_000);
+                    c.set_staggered_submission_signal_max_commit_gap_ms_for_testing(10_000);
+                },
+                CAP,
+            ),
+            (
+                MAX,
+                ProtocolConfig::disable_staggered_submission_signal_max_commit_gap_ms_for_testing,
+                "the time clock needs staggered_submission_signal_max_commit_gap_ms",
+            ),
+            (
+                MAX,
+                ProtocolConfig::disable_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing,
+                "the time clock needs staggered_submission_signal_min_consensus_user_transactions_per_second",
+            ),
+            (
+                MAX,
+                ProtocolConfig::disable_staggered_submission_signal_exit_dwell_ms_for_testing,
+                "the time clock needs staggered_submission_signal_exit_dwell_ms",
+            ),
+            (
+                144,
+                |c| c.set_staggered_submission_signal_window_commits_for_testing(0),
+                "signal window must be positive",
+            ),
+            (
+                MAX,
+                |c| c.set_staggered_submission_signal_window_ms_for_testing(0),
+                "signal window must be positive",
+            ),
+            (
+                MAX,
+                |c| c.set_staggered_submission_signal_max_commit_gap_ms_for_testing(0),
+                "max commit gap must be positive",
+            ),
         ];
-        let time_fields: [(&str, Set); 3] = [
-            ("min_consensus_user_transactions_per_second", |config| {
-                config
-                    .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
-                        12_000,
-                    )
-            }),
-            ("exit_dwell_ms", |config| {
-                config.set_staggered_submission_signal_exit_dwell_ms_for_testing(400_000)
-            }),
-            ("max_commit_gap_ms", |config| {
-                config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(5_000)
-            }),
-        ];
-        for (field, set) in commit_fields {
-            let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-            set(&mut config);
-            let message = from_protocol_config_panic(&config).expect(field);
-            assert!(
-                message.contains("needs the commit-based signal fields unset"),
-                "{field}: {message}"
-            );
-        }
-        for (field, set) in time_fields {
+        for (row, (version, set, expected)) in rows.into_iter().enumerate() {
             let mut config =
-                ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Mainnet);
+                ProtocolConfig::get_for_version(ProtocolVersion::new(version), Chain::Mainnet);
             set(&mut config);
-            let message = from_protocol_config_panic(&config).expect(field);
-            assert!(
-                message.contains("need staggered_submission_signal_window_ms"),
-                "{field}: {message}"
-            );
+            let message =
+                from_protocol_config_panic(&config).unwrap_or_else(|| panic!("row {row} accepted"));
+            assert!(message.contains(expected), "row {row}: {message}");
         }
-    }
 
-    #[test]
-    fn signal_config_requires_thresholds_when_the_signal_is_on() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
+        // With the signal off and no thresholds the defaults stay acceptable.
         let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-        config.disable_staggered_submission_signal_window_ms_for_testing();
-        config
-            .disable_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing();
-        config.disable_staggered_submission_signal_exit_dwell_ms_for_testing();
-        config.disable_staggered_submission_signal_max_commit_gap_ms_for_testing();
-        let message = from_protocol_config_panic(&config).expect("no thresholds accepted");
-        assert!(
-            message.contains("needs staggered_submission_signal_window_ms or the commit-based"),
-            "{message}"
-        );
-        // With the signal off the defaults stay acceptable.
+        no_time_thresholds(&mut config);
         config.set_staggered_submission_signal_for_testing(false);
         assert_eq!(
             SignalConfig::from_protocol_config(&config),
             SignalConfig::default()
         );
-
-        // Each of the commit-based window, excess-copy floor and dwell is required.
-        type Disable = fn(&mut ProtocolConfig);
-        let disables: [(&str, Disable); 3] = [
-            (
-                "window_commits",
-                ProtocolConfig::disable_staggered_submission_signal_window_commits_for_testing,
-            ),
-            (
-                "min_excess_copies_per_commit",
-                ProtocolConfig::disable_staggered_submission_signal_min_excess_copies_per_commit_for_testing,
-            ),
-            (
-                "exit_dwell_commits",
-                ProtocolConfig::disable_staggered_submission_signal_exit_dwell_commits_for_testing,
-            ),
-        ];
-        for (field, disable) in disables {
-            let mut config =
-                ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Mainnet);
-            disable(&mut config);
-            let message = from_protocol_config_panic(&config).expect(field);
-            assert!(
-                message.contains("needs staggered_submission_signal_window_ms or the commit-based"),
-                "{field}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn signal_config_rejects_a_gap_cap_not_below_the_window_or_dwell() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-        let latest = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-        // (window, dwell, cap): a cap equal to the window, and a cap below the window
-        // but equal to a dwell shorter than the window.
-        for (window_ms, exit_dwell_ms, cap) in [(40_000, 400_000, 40_000), (40_000, 10_000, 10_000)]
-        {
-            let mut config = latest.clone();
-            config.set_staggered_submission_signal_window_ms_for_testing(window_ms);
-            config.set_staggered_submission_signal_exit_dwell_ms_for_testing(exit_dwell_ms);
-            config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(cap);
-            let message = from_protocol_config_panic(&config).expect("cap accepted");
-            assert!(
-                message.contains("must be below the window and the exit dwell"),
-                "{cap}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "signal window must be positive")]
-    fn signal_config_rejects_zero_window_commits() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Mainnet);
-        config.set_staggered_submission_signal_window_commits_for_testing(0);
-        SignalConfig::from_protocol_config(&config);
-    }
-
-    #[test]
-    fn signal_config_requires_every_time_field() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-        type Disable = fn(&mut ProtocolConfig);
-        let disables: [(&str, Disable); 3] = [
-            (
-                "staggered_submission_signal_max_commit_gap_ms",
-                ProtocolConfig::disable_staggered_submission_signal_max_commit_gap_ms_for_testing,
-            ),
-            (
-                "staggered_submission_signal_min_consensus_user_transactions_per_second",
-                ProtocolConfig::disable_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing,
-            ),
-            (
-                "staggered_submission_signal_exit_dwell_ms",
-                ProtocolConfig::disable_staggered_submission_signal_exit_dwell_ms_for_testing,
-            ),
-        ];
-        for (field, disable) in disables {
-            let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-            disable(&mut config);
-            let message = from_protocol_config_panic(&config).expect(field);
-            assert!(
-                message.contains(&format!("the time clock needs {field}")),
-                "{field}: {message}"
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "signal window must be positive")]
-    fn signal_config_rejects_zero_window_ms() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-        config.set_staggered_submission_signal_window_ms_for_testing(0);
-        SignalConfig::from_protocol_config(&config);
     }
 
     #[test]
@@ -1605,9 +1476,13 @@ mod tests {
         // Mainnet commits are about 65 ms apart, and about 500 ms apart with validators
         // down. The cap must stay above that.
         let SignalClock::CommitTimeMs { max_commit_gap_ms } = v147.clock else {
-            panic!("v147 uses the commit clock");
+            panic!("v147 uses the time clock");
         };
         assert!(max_commit_gap_ms >= 500, "{max_commit_gap_ms}");
+        assert_eq!(
+            (v147.window, v147.exit_dwell, max_commit_gap_ms),
+            (40_000, 400_000, 5_000)
+        );
 
         // Testnet's volume floor is 1,000 user transactions per second, well above its
         // normal traffic, and the rest matches mainnet.
@@ -1631,16 +1506,6 @@ mod tests {
             )),
             v147
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "max commit gap must be positive")]
-    fn signal_config_rejects_zero_max_commit_gap_ms() {
-        use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
-
-        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-        config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(0);
-        SignalConfig::from_protocol_config(&config);
     }
 
     #[test]
@@ -1671,69 +1536,6 @@ mod tests {
     fn signal_config_reads_protocol_config_with_defaults_for_older_versions() {
         use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 
-        // Version 147 moves the signal to the time clock.
-        let latest = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Mainnet);
-        let config = SignalConfig::from_protocol_config(&latest);
-        let window_ms = latest.staggered_submission_signal_window_ms();
-        assert_eq!(
-            config.clock,
-            SignalClock::CommitTimeMs {
-                max_commit_gap_ms: latest.staggered_submission_signal_max_commit_gap_ms()
-            }
-        );
-        assert_eq!(config.window, window_ms);
-        assert_eq!(config.min_excess_copies, 0);
-        assert_eq!(
-            config.min_consensus_user_txns,
-            latest.staggered_submission_signal_min_consensus_user_transactions_per_second()
-                * window_ms
-                / 1_000
-        );
-        assert_eq!(
-            config.exit_dwell,
-            latest.staggered_submission_signal_exit_dwell_ms()
-        );
-        assert!(
-            latest
-                .staggered_submission_signal_window_commits_as_option()
-                .is_none()
-        );
-        use itertools::Itertools as _;
-        for (band, (enter, exit)) in config.bands.iter().zip_eq([
-            (
-                latest.staggered_submission_signal_band1_enter_ratio_bps(),
-                latest.staggered_submission_signal_band1_exit_ratio_bps(),
-            ),
-            (
-                latest.staggered_submission_signal_band2_enter_ratio_bps(),
-                latest.staggered_submission_signal_band2_exit_ratio_bps(),
-            ),
-        ]) {
-            assert_eq!(band.enter_ratio, enter as f64 / 10_000.0);
-            assert_eq!(band.exit_ratio, exit as f64 / 10_000.0);
-            assert!(band.exit_ratio < band.enter_ratio);
-        }
-        // The hold caps do not come from the protocol config.
-        assert_eq!(config.bands[0].max_delay, DEFAULT_SIGNAL_BANDS[0].max_delay);
-        assert_eq!(config.bands[1].max_delay, DEFAULT_SIGNAL_BANDS[1].max_delay);
-
-        // Testnet has its own volume floor and the mainnet values otherwise.
-        let testnet = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Testnet);
-        let testnet_rate =
-            testnet.staggered_submission_signal_min_consensus_user_transactions_per_second();
-        assert!(
-            testnet_rate
-                < latest.staggered_submission_signal_min_consensus_user_transactions_per_second()
-        );
-        assert_eq!(
-            SignalConfig::from_protocol_config(&testnet),
-            SignalConfig {
-                min_consensus_user_txns: testnet_rate * window_ms / 1_000,
-                ..config.clone()
-            }
-        );
-
-        // Version 144 uses the commit clock with per-commit floors.
         let v144 = ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Mainnet);
         let config = SignalConfig::from_protocol_config(&v144);
         let window = v144.staggered_submission_signal_window_commits();
@@ -1751,6 +1553,24 @@ mod tests {
             config.exit_dwell,
             v144.staggered_submission_signal_exit_dwell_commits()
         );
+        use itertools::Itertools as _;
+        for (band, (enter, exit)) in config.bands.iter().zip_eq([
+            (
+                v144.staggered_submission_signal_band1_enter_ratio_bps(),
+                v144.staggered_submission_signal_band1_exit_ratio_bps(),
+            ),
+            (
+                v144.staggered_submission_signal_band2_enter_ratio_bps(),
+                v144.staggered_submission_signal_band2_exit_ratio_bps(),
+            ),
+        ]) {
+            assert_eq!(band.enter_ratio, enter as f64 / 10_000.0);
+            assert_eq!(band.exit_ratio, exit as f64 / 10_000.0);
+            assert!(band.exit_ratio < band.enter_ratio);
+        }
+        // The hold caps do not come from the protocol config.
+        assert_eq!(config.bands[0].max_delay, DEFAULT_SIGNAL_BANDS[0].max_delay);
+        assert_eq!(config.bands[1].max_delay, DEFAULT_SIGNAL_BANDS[1].max_delay);
 
         // Version 143 has the thresholds of version 140, which equal the defaults, and
         // no volume floor.
@@ -1807,12 +1627,6 @@ mod tests {
         // de-escalated.
         assert_eq!(left.commits_in_previous_band, recorded_in_band2);
         assert!(left.commits_in_previous_band > TEST_SIGNAL_EXIT_DWELL_COMMITS as u64);
-        // Each commit after the activation is `TEST_COMMIT_INTERVAL_MS` after the one
-        // before, whichever clock the signal uses.
-        assert_eq!(
-            left.ms_in_previous_band,
-            recorded_in_band2 * TEST_COMMIT_INTERVAL_MS
-        );
     }
 
     fn test_seed(byte: u8) -> [u8; 32] {
@@ -2636,9 +2450,15 @@ mod tests {
             assert_eq!(transitions.iter().flatten().count(), 1);
         }
 
-        #[test]
-        fn time_clock_caps_the_gap_after_a_stall() {
-            let stall = |max_commit_gap_ms| {
+        #[rstest]
+        #[case::capped(TEST_MAX_COMMIT_GAP_MS, (3100, 2), None)]
+        #[case::uncapped(u64::MAX, (100, 1), Some(0))]
+        fn time_clock_caps_the_gap_after_a_stall(
+            #[case] max_commit_gap_ms: u64,
+            #[case] window_after_stall: (u64, usize),
+            #[case] transition_after_stall: Option<usize>,
+        ) {
+            let staggered_after_burst = || {
                 let staggered = StaggeredSubmission::new(
                     SignalConfig {
                         clock: SignalClock::CommitTimeMs { max_commit_gap_ms },
@@ -2647,49 +2467,35 @@ mod tests {
                     true,
                 );
                 assert_eq!(staggered.record(1000, 2000).transition, Some(2));
-                // The burst leaves the window on the last of these commits, which starts
-                // the dwell.
-                // The commits are empty, so the ratio stays at 50% until then.
-                let transitions = record_spaced(
-                    &staggered,
-                    TEST_COMMIT_INTERVAL_MS,
-                    TEST_SIGNAL_WINDOW_COMMITS,
-                    0,
-                    0,
-                );
-                assert!(transitions.iter().all(Option::is_none));
-                // Consensus stalls for ten minutes, longer than the window and the dwell.
-                record_spaced(&staggered, 600_000, 1, 0, 0)[0]
+                staggered
             };
-            // The dwell holds 100 ms before the stall, and the capped gap adds one
-            // second.
-            assert_eq!(stall(TEST_MAX_COMMIT_GAP_MS), None);
-            // Without the cap the stall would end the dwell at once.
-            assert_eq!(stall(u64::MAX), Some(0));
-        }
-
-        #[test]
-        fn time_clock_keeps_the_window_across_a_stall() {
-            let after_stall = |max_commit_gap_ms| {
-                let staggered = StaggeredSubmission::new(
-                    SignalConfig {
-                        clock: SignalClock::CommitTimeMs { max_commit_gap_ms },
-                        ..test_signal_config(TestClock::Time)
-                    },
-                    true,
-                );
-                assert_eq!(staggered.record(1000, 2000).transition, Some(2));
-                // Consensus stalls for ten minutes, longer than the window.
-                let signal = staggered.record_commit(600_000, 0, 100, 100);
+            // Consensus stalls for ten minutes, longer than the window and the dwell. The
+            // capped gap keeps the burst in the window.
+            let staggered = staggered_after_burst();
+            let signal = staggered.record_commit(600_000, 0, 100, 100);
+            assert_eq!(
                 (
                     signal.window_consensus_user_txns,
-                    staggered.signal.lock().window.len(),
-                )
-            };
-            // The capped gap keeps the burst in the window.
-            assert_eq!(after_stall(TEST_MAX_COMMIT_GAP_MS), (3100, 2));
-            // Without the cap the stall would empty the window.
-            assert_eq!(after_stall(u64::MAX), (100, 1));
+                    staggered.signal.lock().window.len()
+                ),
+                window_after_stall
+            );
+            // The burst leaves the window on the last of these empty commits, which
+            // starts the dwell. The capped gap adds one second to the dwell and does not
+            // end it.
+            let staggered = staggered_after_burst();
+            let transitions = record_spaced(
+                &staggered,
+                TEST_COMMIT_INTERVAL_MS,
+                TEST_SIGNAL_WINDOW_COMMITS,
+                0,
+                0,
+            );
+            assert!(transitions.iter().all(Option::is_none));
+            assert_eq!(
+                record_spaced(&staggered, 600_000, 1, 0, 0)[0],
+                transition_after_stall
+            );
         }
 
         #[test]
@@ -2698,42 +2504,32 @@ mod tests {
             for timestamp_ms in [1_000, 1_800, 1_100, 1_900] {
                 staggered.record_commit(timestamp_ms, 0, 100, 100);
             }
+            // The first commit advances the clock by zero.
             assert_eq!(staggered.signal.lock().clock, 900);
         }
 
         #[test]
         fn commit_clock_ignores_commit_timestamps() {
-            // Equal, decreasing and very large gaps between timestamps.
-            let irregular = |i: usize| match i % 3 {
-                0 | 1 => 5_000,
-                _ => 1_000_000 * i as u64,
-            };
-            let even = |i: usize| i as u64 * TEST_COMMIT_INTERVAL_MS;
-            let run = |timestamp_ms: &dyn Fn(usize) -> u64| {
-                let staggered =
-                    StaggeredSubmission::new(test_signal_config(TestClock::Commits), true);
-                let mut signals = vec![staggered.record_commit(timestamp_ms(0), 1000, 2000, 3000)];
-                for i in 1..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS + 10 {
-                    signals.push(staggered.record_commit(timestamp_ms(i), 0, 100, 100));
-                }
-                signals
-                    .into_iter()
-                    .map(|signal| {
-                        (
-                            signal.transition,
-                            signal.commits_in_previous_band,
-                            signal.duplication_ratio,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let evenly_spaced = run(&even);
-            assert!(
-                evenly_spaced
-                    .iter()
-                    .any(|(transition, ..)| *transition == Some(0))
-            );
-            assert_eq!(run(&irregular), evenly_spaced);
+            let staggered = StaggeredSubmission::new(test_signal_config(TestClock::Commits), true);
+            let first = staggered.record_commit(5_000, 1000, 2000, 3000);
+            assert_eq!(first.transition, Some(2));
+            for i in 1..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
+                // Equal, decreasing and very large gaps between timestamps.
+                let timestamp_ms = if i % 3 == 2 {
+                    1_000_000 * i as u64
+                } else {
+                    5_000
+                };
+                // The ratio falls below band 2's exit ratio on commit 47, and the dwell of
+                // 600 commits ends on commit 646.
+                assert_eq!(
+                    staggered
+                        .record_commit(timestamp_ms, 0, 100, 100)
+                        .transition,
+                    (i == 646).then_some(0),
+                    "commit {i}"
+                );
+            }
         }
 
         #[rstest]
@@ -2794,15 +2590,6 @@ mod tests {
             let (off_ms, band_ms, expected_band_ms) = cycle(7_000, TEST_COMMIT_INTERVAL_MS);
             assert_eq!(off_ms, 7_000);
             assert_eq!(band_ms, expected_band_ms);
-        }
-
-        #[test]
-        fn time_clock_first_commit_advances_by_zero() {
-            let staggered = StaggeredSubmission::new(test_signal_config(TestClock::Time), true);
-            staggered.record_commit(1_000_000, 0, 100, 100);
-            assert_eq!(staggered.signal.lock().clock, 0);
-            staggered.record_commit(1_000_250, 0, 100, 100);
-            assert_eq!(staggered.signal.lock().clock, 250);
         }
 
         #[test]

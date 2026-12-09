@@ -21,7 +21,23 @@ use crate::{
     },
 };
 
-/// Sets up a handler without the volume floor, so that a few copies can move the signal.
+/// The latest protocol config without the volume floor, so that a few copies can move
+/// the signal.
+fn time_config() -> ProtocolConfig {
+    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+    config
+        .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(0);
+    config
+}
+
+/// Version 144, whose signal counts commits, without the volume floor.
+fn commit_clock_config() -> ProtocolConfig {
+    let mut config = ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Unknown);
+    config
+        .set_staggered_submission_signal_min_consensus_user_transactions_per_commit_for_testing(0);
+    config
+}
+
 async fn setup(
     gas_price: u64,
     proposer_epoch: Option<u64>,
@@ -31,101 +47,11 @@ async fn setup(
     TestConsensusHandlerSetup<CheckpointServiceNoop>,
     ConsensusTransaction,
 ) {
-    setup_with_config(
-        gas_price,
-        proposer_epoch,
-        defer_unpaid_amplification,
-        |_| {},
-    )
-    .await
-}
-
-async fn setup_with_min_consensus_user_transactions_per_second(
-    gas_price: u64,
-    proposer_epoch: Option<u64>,
-    defer_unpaid_amplification: bool,
-    min_consensus_user_transactions_per_second: u64,
-) -> (
-    Arc<AuthorityState>,
-    TestConsensusHandlerSetup<CheckpointServiceNoop>,
-    ConsensusTransaction,
-) {
-    setup_with_config(
-        gas_price,
-        proposer_epoch,
-        defer_unpaid_amplification,
-        |config| {
-            config.set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
-                min_consensus_user_transactions_per_second,
-            )
-        },
-    )
-    .await
-}
-
-/// Sets up a handler without the volume floor. `configure` then adjusts the protocol
-/// config.
-async fn setup_with_config(
-    gas_price: u64,
-    proposer_epoch: Option<u64>,
-    defer_unpaid_amplification: bool,
-    configure: impl FnOnce(&mut ProtocolConfig),
-) -> (
-    Arc<AuthorityState>,
-    TestConsensusHandlerSetup<CheckpointServiceNoop>,
-    ConsensusTransaction,
-) {
-    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
-    config
-        .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(0);
-    configure(&mut config);
-    setup_with_protocol_config(
-        gas_price,
-        proposer_epoch,
-        defer_unpaid_amplification,
-        config,
-    )
-    .await
-}
-
-/// Sets up a handler at protocol version 144, whose signal counts commits, without the
-/// volume floor.
-async fn setup_with_commit_clock(
-    gas_price: u64,
-    proposer_epoch: Option<u64>,
-    defer_unpaid_amplification: bool,
-) -> (
-    Arc<AuthorityState>,
-    TestConsensusHandlerSetup<CheckpointServiceNoop>,
-    ConsensusTransaction,
-) {
-    let mut config = ProtocolConfig::get_for_version(ProtocolVersion::new(144), Chain::Unknown);
-    config
-        .set_staggered_submission_signal_min_consensus_user_transactions_per_commit_for_testing(0);
-    setup_with_protocol_config(
-        gas_price,
-        proposer_epoch,
-        defer_unpaid_amplification,
-        config,
-    )
-    .await
-}
-
-async fn setup_with_protocol_config(
-    gas_price: u64,
-    proposer_epoch: Option<u64>,
-    defer_unpaid_amplification: bool,
-    config: ProtocolConfig,
-) -> (
-    Arc<AuthorityState>,
-    TestConsensusHandlerSetup<CheckpointServiceNoop>,
-    ConsensusTransaction,
-) {
     setup_with_options(
         gas_price,
         proposer_epoch,
         defer_unpaid_amplification,
-        config,
+        time_config(),
         true,
     )
     .await
@@ -197,7 +123,6 @@ async fn commit_copies(
     round: u64,
     copies: usize,
 ) {
-    // The handler raises commit timestamps below the epoch start to the epoch start.
     let timestamp_ms = epoch_start_ms(setup) + round * 1_000;
     commit_copies_at(setup, transaction, round, timestamp_ms, copies).await;
 }
@@ -220,42 +145,21 @@ async fn commit_copies_at(
         .await;
 }
 
-/// The signal clock of a handler test: the time clock of the latest version, or the
-/// commit clock of version 144.
-#[derive(Debug, Clone, Copy)]
-enum HandlerClock {
-    Time,
-    Commits,
-}
-
-async fn setup_for_clock(
-    clock: HandlerClock,
-    gas_price: u64,
-) -> (
-    Arc<AuthorityState>,
-    TestConsensusHandlerSetup<CheckpointServiceNoop>,
-    ConsensusTransaction,
-) {
-    match clock {
-        HandlerClock::Time => setup(gas_price, None, false).await,
-        HandlerClock::Commits => setup_with_commit_clock(gas_price, None, false).await,
-    }
-}
-
 #[rstest::rstest]
-#[case::time_clock(HandlerClock::Time, 1, [1, 2, 1, 2])]
-#[case::commit_clock(HandlerClock::Commits, 1, [1, 2, 1, 2])]
+#[case::time_clock(time_config(), 1, [1, 2, 1, 2])]
+#[case::commit_clock(commit_clock_config(), 1, [1, 2, 1, 2])]
 // At 5x the reference gas price, five copies are paid for. The sixth copy is the first
 // excess one.
-#[case::paid_copies(HandlerClock::Time, 5, [1, 4, 1, 2])]
+#[case::paid_copies(time_config(), 5, [1, 4, 1, 2])]
 #[tokio::test]
 async fn cross_commit_copies_share_one_free_or_paid_allowance(
-    #[case] clock: HandlerClock,
+    #[case] config: ProtocolConfig,
     #[case] gas_price: u64,
     #[case] copies: [usize; 4],
 ) {
     let excess = [0, 0, 1, 2];
-    let (_state, mut setup, transaction) = setup_for_clock(clock, gas_price).await;
+    let (_state, mut setup, transaction) =
+        setup_with_options(gas_price, None, false, config, true).await;
     let mut total_excess = 0;
     for (index, (copies, excess)) in copies.into_iter().zip_eq(excess).enumerate() {
         commit_copies(&mut setup, &transaction, index as u64 + 1, copies).await;
@@ -277,13 +181,13 @@ async fn cross_commit_copies_share_one_free_or_paid_allowance(
 }
 
 #[rstest::rstest]
+#[case::time_clock(time_config())]
+#[case::commit_clock(commit_clock_config())]
 #[tokio::test]
-async fn late_copies_activate_band_two(
-    #[values(HandlerClock::Time, HandlerClock::Commits)] clock: HandlerClock,
-) {
-    let (state, mut setup, transaction) = setup_for_clock(clock, 1).await;
+async fn late_copies_activate_band_two(#[case] config: ProtocolConfig) {
+    let (state, mut setup, transaction) = setup_with_options(1, None, false, config, true).await;
     let epoch_store = state.epoch_store_for_testing();
-    // The time clock has no excess floor, so one excess copy is enough there.
+    // The time clock has no excess floor, so it needs one excess copy.
     let min_excess_copies = epoch_store
         .staggered_submission()
         .config()
@@ -323,13 +227,11 @@ async fn late_copies_activate_band_two(
 #[tokio::test]
 async fn volume_floor_delays_activation_until_the_window_has_enough_transactions() {
     let min_consensus_user_transactions_per_second = 50;
-    let (state, mut setup, transaction) = setup_with_min_consensus_user_transactions_per_second(
-        1,
-        None,
-        false,
+    let mut config = time_config();
+    config.set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
         min_consensus_user_transactions_per_second,
-    )
-    .await;
+    );
+    let (state, mut setup, transaction) = setup_with_options(1, None, false, config, true).await;
     let epoch_store = state.epoch_store_for_testing();
     let config = epoch_store.staggered_submission().config().clone();
     assert_eq!(config.min_excess_copies, 0);
@@ -391,8 +293,11 @@ async fn volume_floor_delays_activation_until_the_window_has_enough_transactions
 
 #[tokio::test]
 async fn restricted_duplicates_count_towards_the_volume_floor() {
+    let mut config = time_config();
+    config
+        .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(1);
     let (_state, mut setup, transaction) =
-        setup_with_min_consensus_user_transactions_per_second(1, Some(0), false, 1).await;
+        setup_with_options(1, Some(0), false, config, true).await;
     commit_copies(&mut setup, &transaction, 1, 4).await;
     commit_copies(&mut setup, &transaction, 2, 2).await;
     // The ratio ignores restricted duplicates, but the window total counts all six
@@ -553,24 +458,15 @@ async fn within_commit_eviction_preserves_known_counts_and_ignores_system_messag
 #[tokio::test]
 async fn node_config_gates_staggering() {
     for enabled in [true, false] {
-        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
-        config
-            .set_staggered_submission_signal_min_consensus_user_transactions_per_second_for_testing(
-                0,
-            );
         let (state, mut setup, transaction) =
-            setup_with_options(1, None, false, config, enabled).await;
+            setup_with_options(1, None, false, time_config(), enabled).await;
         assert_eq!(
             state.metrics.staggered_submission_node_config_enabled.get(),
             enabled as i64,
         );
         let epoch_store = state.epoch_store_for_testing();
-        let min_excess_copies = epoch_store
-            .staggered_submission()
-            .config()
-            .min_excess_copies;
         commit_copies(&mut setup, &transaction, 1, 1).await;
-        commit_copies(&mut setup, &transaction, 2, min_excess_copies as usize + 2).await;
+        commit_copies(&mut setup, &transaction, 2, 3).await;
         // The signal escalates as in `late_copies_activate_band_two`. Staggering follows
         // it only when the node config enables it.
         assert_eq!(setup.metrics.staggered_submission_signal_band.get(), 2);
@@ -612,13 +508,10 @@ async fn deduplication_leaves_shared_copies_with_one_owner() {
 
 #[tokio::test]
 async fn window_follows_commit_timestamps() {
-    // The window lasts 2 s, and the gap cap is below it. `commit_copies` stamps round
-    // `r` at `r` seconds after the epoch start.
-    let (_state, mut setup, transaction) = setup_with_config(1, None, false, |config| {
-        config.set_staggered_submission_signal_window_ms_for_testing(2_000);
-        config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_500);
-    })
-    .await;
+    let mut config = time_config();
+    config.set_staggered_submission_signal_window_ms_for_testing(2_000);
+    config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_500);
+    let (_state, mut setup, transaction) = setup_with_options(1, None, false, config, true).await;
     let window_user_txns = setup
         .metrics
         .staggered_submission_window_consensus_user_transactions
@@ -633,11 +526,10 @@ async fn window_follows_commit_timestamps() {
 
 #[tokio::test]
 async fn window_reads_commit_timestamps_raised_to_the_epoch_start() {
-    let (_state, mut setup, transaction) = setup_with_config(1, None, false, |config| {
-        config.set_staggered_submission_signal_window_ms_for_testing(3_000);
-        config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(2_000);
-    })
-    .await;
+    let mut config = time_config();
+    config.set_staggered_submission_signal_window_ms_for_testing(3_000);
+    config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(2_000);
+    let (_state, mut setup, transaction) = setup_with_options(1, None, false, config, true).await;
     let window_user_txns = setup
         .metrics
         .staggered_submission_window_consensus_user_transactions
@@ -658,32 +550,16 @@ async fn window_reads_commit_timestamps_raised_to_the_epoch_start() {
 
 #[tokio::test]
 async fn dwell_follows_commit_time_and_caps_a_stall() {
-    // The window lasts 3 s, the dwell 5 s, and one commit adds at most 1 s.
-    let (state, mut setup, transaction) = setup_with_config(1, None, false, |config| {
-        config.set_staggered_submission_signal_window_ms_for_testing(3_000);
-        config.set_staggered_submission_signal_exit_dwell_ms_for_testing(5_000);
-        config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_000);
-    })
-    .await;
-    // The time clock has no excess floor, so one excess copy is enough.
-    let min_excess_copies = state
-        .epoch_store_for_testing()
-        .staggered_submission()
-        .config()
-        .min_excess_copies
-        .max(1);
+    let mut config = time_config();
+    config.set_staggered_submission_signal_window_ms_for_testing(3_000);
+    config.set_staggered_submission_signal_exit_dwell_ms_for_testing(5_000);
+    config.set_staggered_submission_signal_max_commit_gap_ms_for_testing(1_000);
+    let (_state, mut setup, transaction) = setup_with_options(1, None, false, config, true).await;
     let band = setup.metrics.staggered_submission_signal_band.clone();
     let epoch_start_ms = epoch_start_ms(&setup);
     let at = |seconds: u64| epoch_start_ms + seconds * 1_000;
     commit_copies_at(&mut setup, &transaction, 1, at(1), 1).await;
-    commit_copies_at(
-        &mut setup,
-        &transaction,
-        2,
-        at(2),
-        min_excess_copies as usize + 2,
-    )
-    .await;
+    commit_copies_at(&mut setup, &transaction, 2, at(2), 3).await;
     assert_eq!(band.get(), 2);
     // The burst leaves the window at 5 s, which starts the dwell with 1 s.
     for second in 3..=5 {
