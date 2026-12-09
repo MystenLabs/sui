@@ -81,6 +81,7 @@ use crate::bigtable::proto::bigtable::v2::RequestStats;
 use crate::bigtable::proto::bigtable::v2::RowFilter;
 use crate::bigtable::proto::bigtable::v2::RowRange;
 use crate::bigtable::proto::bigtable::v2::RowSet;
+use crate::bigtable::proto::bigtable::v2::TimestampRange;
 use crate::bigtable::proto::bigtable::v2::ValueRange;
 use crate::bigtable::proto::bigtable::v2::bigtable_client::BigtableClient as BigtableInternalClient;
 use crate::bigtable::proto::bigtable::v2::mutate_rows_request::Entry;
@@ -99,6 +100,7 @@ use crate::object_status::ObjectStatus;
 use crate::tables;
 use crate::tables::objects::ObjectRow;
 use crate::tables::objects::ObjectVersionRow;
+use crate::tables::objects_v2::ObjectsV2Row;
 use crate::tables::tx_seq_digest;
 
 const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
@@ -115,6 +117,9 @@ const DEFAULT_CHANNEL_TIMEOUT: Duration = Duration::from_secs(60);
 /// keeps comfortable headroom. This is a backend-owned invariant, not a
 /// user-tunable knob.
 pub(crate) const MAX_TX_DIGESTS_PER_REQUEST: usize = 10_000;
+
+/// A row read with the timestamp, in microseconds, of its newest cell.
+type TimestampedRow = (Bytes, Vec<(Bytes, Bytes)>, i64);
 
 /// Inclusive checkpoints that produced the records in an emitted batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -935,9 +940,21 @@ impl BigTableClient {
     /// another channel, resuming after the last row this stream yielded.
     pub async fn read_rows_stream(
         &mut self,
-        mut request: ReadRowsRequest,
+        request: ReadRowsRequest,
         table_name: &str,
     ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
+        Ok(self
+            .timestamped_read_rows_stream(request, table_name)
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells)))
+    }
+
+    /// [`Self::read_rows_stream`], with each row's newest cell timestamp.
+    async fn timestamped_read_rows_stream(
+        &mut self,
+        mut request: ReadRowsRequest,
+        table_name: &str,
+    ) -> Result<impl futures::Stream<Item = Result<TimestampedRow>> + use<>> {
         if let Some(ref app_profile_id) = self.app_profile_id {
             request.app_profile_id = app_profile_id.clone();
         }
@@ -1010,6 +1027,7 @@ impl BigTableClient {
                 let mut cell_value = CellValue::Empty;
                 let mut cell_name: Option<Bytes> = None;
                 let mut timestamp = 0i64;
+                let mut row_timestamp = 0i64;
 
                 let failure = loop {
                     let message = match read.next_message(&mut attempt).await {
@@ -1026,6 +1044,7 @@ impl BigTableClient {
                             Some(qualifier) => {
                                 if let Some(name) = cell_name.take() {
                                     row.push((name, cell_value.into_bytes()));
+                                    row_timestamp = row_timestamp.max(timestamp);
                                     cell_value = CellValue::Empty;
                                 }
                                 cell_name = Some(Bytes::from(qualifier));
@@ -1045,16 +1064,18 @@ impl BigTableClient {
                             if let Some(RowStatus::CommitRow(_)) = chunk.row_status {
                                 if let Some(name) = cell_name.take() {
                                     row.push((name, cell_value.into_bytes()));
+                                    row_timestamp = row_timestamp.max(timestamp);
                                 }
                                 if let Some(key) = row_key.take() {
                                     read.record_delivered(&key);
-                                    yield (key, std::mem::take(&mut row));
+                                    yield (key, std::mem::take(&mut row), row_timestamp);
                                 }
                             }
                             row_key = None;
                             row = vec![];
                             cell_value = CellValue::Empty;
                             cell_name = None;
+                            row_timestamp = 0;
                         }
                     }
                 };
@@ -1278,10 +1299,12 @@ impl ActivePollWait {
     }
 }
 
+#[cfg(test)]
 type MultiGetRowStream = futures::stream::BoxStream<'static, Result<(Bytes, Vec<(Bytes, Bytes)>)>>;
 
-struct MultiGetStreamPollWait {
-    inner: MultiGetRowStream,
+/// A multi-get's rows, each recording into `metrics` how long its consumer waited on the backend.
+struct MultiGetStreamPollWait<Row = (Bytes, Vec<(Bytes, Bytes)>)> {
+    inner: futures::stream::BoxStream<'static, Result<Row>>,
     active_poll_wait: ActivePollWait,
     metrics: Arc<KvMetrics>,
     client_name: String,
@@ -1291,9 +1314,9 @@ struct MultiGetStreamPollWait {
     finished: bool,
 }
 
-impl MultiGetStreamPollWait {
+impl<Row> MultiGetStreamPollWait<Row> {
     fn new(
-        inner: MultiGetRowStream,
+        inner: futures::stream::BoxStream<'static, Result<Row>>,
         open_wait: Duration,
         metrics: Arc<KvMetrics>,
         client_name: String,
@@ -1313,8 +1336,8 @@ impl MultiGetStreamPollWait {
     }
 }
 
-impl futures::Stream for MultiGetStreamPollWait {
-    type Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>;
+impl<Row> futures::Stream for MultiGetStreamPollWait<Row> {
+    type Item = Result<Row>;
 
     fn poll_next(
         self: Pin<&mut Self>,
@@ -1371,6 +1394,20 @@ impl BigTableClient {
         keys: Vec<Vec<u8>>,
         filter: Option<RowFilter>,
     ) -> Result<futures::stream::BoxStream<'static, Result<(Bytes, Vec<(Bytes, Bytes)>)>>> {
+        Ok(self
+            .timestamped_multi_get_stream(table_name, keys, filter)
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells))
+            .boxed())
+    }
+
+    /// [`Self::multi_get_stream`], with each row's newest cell timestamp.
+    async fn timestamped_multi_get_stream(
+        &mut self,
+        table_name: &str,
+        keys: Vec<Vec<u8>>,
+        filter: Option<RowFilter>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<TimestampedRow>>> {
         // See `multi_get_internal`: an empty key set would be read as a
         // full-table scan, so emit an empty stream instead of building a
         // request.
@@ -1381,7 +1418,9 @@ impl BigTableClient {
         let request = self.build_multi_get_request(table_name, keys, filter);
         if let Some(metrics) = self.metrics.clone() {
             let open_started_at = Instant::now();
-            let stream = self.read_rows_stream(request, table_name).await?;
+            let stream = self
+                .timestamped_read_rows_stream(request, table_name)
+                .await?;
             let open_wait = open_started_at.elapsed();
             return Ok(MultiGetStreamPollWait::new(
                 stream.boxed(),
@@ -1394,7 +1433,9 @@ impl BigTableClient {
             .boxed());
         }
 
-        let stream = self.read_rows_stream(request, table_name).await?;
+        let stream = self
+            .timestamped_read_rows_stream(request, table_name)
+            .await?;
         Ok(stream.boxed())
     }
 
@@ -1464,6 +1505,21 @@ impl BigTableClient {
         reversed: bool,
         filter: Option<RowFilter>,
     ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
+        let request =
+            self.range_scan_request(table_name, start_key, end_key, limit, reversed, filter);
+        self.read_rows_stream(request, table_name).await
+    }
+
+    /// The request of a [`Self::range_scan_stream`].
+    fn range_scan_request(
+        &self,
+        table_name: &str,
+        start_key: Bound<Bytes>,
+        end_key: Bound<Bytes>,
+        limit: i64,
+        reversed: bool,
+        filter: Option<RowFilter>,
+    ) -> ReadRowsRequest {
         let range = row_range(start_key, end_key);
         let version_filter = RowFilter {
             filter: Some(Filter::CellsPerColumnLimitFilter(1)),
@@ -1476,7 +1532,7 @@ impl BigTableClient {
             },
             None => version_filter,
         });
-        let request = ReadRowsRequest {
+        ReadRowsRequest {
             table_name: format!("{}{}", self.table_prefix, table_name),
             rows_limit: limit,
             rows: Some(RowSet {
@@ -1487,8 +1543,7 @@ impl BigTableClient {
             reversed,
             request_stats_view: 2,
             ..ReadRowsRequest::default()
-        };
-        self.read_rows_stream(request, table_name).await
+        }
     }
 
     /// Resolve tx_sequence_numbers to tx digest mapping rows
@@ -1772,6 +1827,95 @@ impl BigTableClient {
                 tables::objects::decode_version_row(&row, with_contents)?,
             ))
         }))
+    }
+
+    /// Multi-get `object_keys` from the `objects_v2` table, live or removed, each with its row and
+    /// the checkpoint that wrote it. With `written_by`, BigTable leaves out every row written above
+    /// that checkpoint, as if it did not exist. Without `with_contents`, live rows are read as
+    /// keys alone and list no object. Keys with no row yield nothing. One `ReadRows`.
+    pub async fn get_objects_v2_rows_stream(
+        &mut self,
+        object_keys: Vec<ObjectKey>,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<impl futures::Stream<Item = Result<(ObjectKey, ObjectsV2Row)>> + use<>> {
+        let keys = object_keys
+            .iter()
+            .map(tables::objects_v2::encode_key)
+            .collect();
+        let filter = Self::objects_v2_filter(written_by, with_contents);
+        let rows = self
+            .timestamped_multi_get_stream(tables::objects_v2::NAME, keys, filter)
+            .await?;
+        Ok(rows.map(move |row| {
+            let (row_key, cells, timestamp_micros) = row?;
+            Ok((
+                tables::objects_v2::decode_key(&row_key)?,
+                tables::objects_v2::decode(&cells, timestamp_micros, with_contents)?,
+            ))
+        }))
+    }
+
+    /// The newest row of `object_id` in the `objects_v2` table at or below `max_version`, live or
+    /// removed, with its version and the checkpoint that wrote it. With `written_by`, only rows
+    /// written at or below that checkpoint count, so the row is the object's newest version at or
+    /// below `max_version` as of the end of that checkpoint. Without `with_contents`, a live row
+    /// is read as its key alone and lists no object.
+    ///
+    /// One forward scan from `(object_id, max_version)` down to the object's first version,
+    /// limited to one row. BigTable reads and drops the rows it skips, the versions at or below
+    /// `max_version` written above `written_by`, so the read costs one row only when few such
+    /// versions exist, as for a `written_by` near the indexer's progress.
+    pub async fn get_newest_object_v2(
+        &mut self,
+        object_id: ObjectID,
+        max_version: SequenceNumber,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>> {
+        let start_key = tables::objects_v2::encode_key(&ObjectKey(object_id, max_version));
+        let end_key = tables::objects_v2::encode_key(&ObjectKey::min_for_id(&object_id));
+        let request = self.range_scan_request(
+            tables::objects_v2::NAME,
+            Bound::Included(start_key.into()),
+            Bound::Included(end_key.into()),
+            1,
+            false,
+            Self::objects_v2_filter(written_by, with_contents),
+        );
+        // The scan runs to its end, so it finishes as completed rather than cut off.
+        let rows: Vec<TimestampedRow> = self
+            .timestamped_read_rows_stream(request, tables::objects_v2::NAME)
+            .await?
+            .try_collect()
+            .await?;
+        let Some((row_key, cells, timestamp_micros)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            tables::objects_v2::decode_key(&row_key)?.1,
+            tables::objects_v2::decode(&cells, timestamp_micros, with_contents)?,
+        )))
+    }
+
+    /// The filter of an `objects_v2` read: only the rows written at or below `written_by`, if set,
+    /// with live objects' contents emptied unless `with_contents`.
+    fn objects_v2_filter(written_by: Option<u64>, with_contents: bool) -> Option<RowFilter> {
+        let written_by = written_by.map(|checkpoint| RowFilter {
+            filter: Some(Filter::TimestampRangeFilter(TimestampRange {
+                start_timestamp_micros: 0,
+                end_timestamp_micros: tables::checkpoint_cell_timestamps_end_micros(checkpoint),
+            })),
+        });
+        let contents_stripped = (!with_contents).then(Self::object_contents_stripped_filter);
+        match (written_by, contents_stripped) {
+            (Some(written_by), Some(contents_stripped)) => Some(RowFilter {
+                filter: Some(Filter::Chain(Chain {
+                    filters: vec![written_by, contents_stripped],
+                })),
+            }),
+            (written_by, contents_stripped) => written_by.or(contents_stripped),
+        }
     }
 
     /// Resolve a half-open checkpoint range to the tx_sequence_number range it spans. Checkpoint 0
