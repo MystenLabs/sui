@@ -17,7 +17,6 @@ use sui_protocol_config::{OverrideGuard, ProtocolConfig, ProtocolVersion};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::base_types::SuiAddress;
-use sui_types::checkpoint_pq_certificate::PQ_CHECKPOINT_CERTIFICATE_INTERVAL;
 use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffectsAPI as _;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait as _;
@@ -234,57 +233,81 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("Timed out waiting until {what}"));
 }
 
+/// Builds the post-quantum certificate of checkpoint `sequence_number` on `node`, and verifies it
+/// with the committees that `node` holds.
+fn verify_certificate(node: &SuiNode, sequence_number: u64) {
+    let store = checkpoint_store(node);
+    let certificate = store
+        .get_pq_checkpoint_certificate(sequence_number)
+        .unwrap()
+        .unwrap_or_else(|| panic!("No post-quantum certificate of checkpoint {sequence_number}"));
+    assert_eq!(certificate.sequence_number(), sequence_number);
+    let checkpoint = store
+        .get_checkpoint_by_sequence_number(sequence_number)
+        .unwrap()
+        .unwrap();
+    let committee = node
+        .state()
+        .committee_store()
+        .get_committee(&checkpoint.epoch())
+        .unwrap()
+        .unwrap();
+    let pq_committee = store.get_pq_committee(checkpoint.epoch()).unwrap().unwrap();
+    certificate
+        .verify(checkpoint.data(), &committee, &pq_committee)
+        .unwrap();
+}
+
 /// Checkpoints of epochs with block witnesses get post-quantum certificates, and nodes that sync
 /// checkpoints insert them only under a valid certificate:
 ///
-/// - The fullnode of the cluster syncs epoch 1 and stores the certificates that it verified.
+/// - The fullnode of the cluster syncs epoch 1. It builds certificates of the epoch's checkpoints
+///   from the witnesses of the certificates that it verified.
 /// - A validator restarts in the middle of epoch 1, rebuilds its checkpoint tree from the stored
-///   leaves, and stores certificates again.
-/// - The certificate of the last checkpoint of epoch 1 carries the committee of epoch 2. Every
-///   validator stores it before it stops consensus, and the fullnode syncs epoch 2 with it.
+///   leaves, and certifies checkpoints again.
+/// - Every node keeps one certificate of epoch 1, the certificate of its last checkpoint, which
+///   carries the committee of epoch 2. After the epoch ends, nodes build the certificate of any
+///   checkpoint of epoch 1 from it.
 /// - A new fullnode syncs from genesis. It verifies epoch 1 with the keys of its own epoch start
 ///   state, and epoch 2 with the keys in the certificate.
 #[sim_test]
 async fn test_state_sync_requires_pq_checkpoint_certificates() {
     let (mut test_cluster, _guard) = cluster_with_witnesses_from_epoch_1().await;
-    let interval = PQ_CHECKPOINT_CERTIFICATE_INTERVAL;
-    let fullnode_store = test_cluster.fullnode_handle.sui_node.with(checkpoint_store);
+    let fullnode = &test_cluster.fullnode_handle.sui_node;
+    let fullnode_store = fullnode.with(checkpoint_store);
     let first_of_epoch_1 = fullnode_store
         .get_epoch_last_checkpoint_seq_number(0)
         .unwrap()
         .unwrap()
         + 1;
-    let first_point = (first_of_epoch_1 / interval + 1) * interval - 1;
-    wait_for_executed_checkpoints(&test_cluster, 2 * interval).await;
-    assert!(highest_executed_checkpoint(&test_cluster) > first_point);
+    wait_for_executed_checkpoints(&test_cluster, 20).await;
     assert!(fullnode_store.get_pq_committee(1).unwrap().is_some());
-    let certificate = fullnode_store
-        .get_pq_checkpoint_certificate(first_point)
-        .unwrap()
-        .expect("The fullnode stores the certificates that it verified");
-    assert_eq!(certificate.sequence_number(), first_point);
+    fullnode.with(|node| verify_certificate(node, first_of_epoch_1 + 5));
 
     // A validator restarts in the middle of the epoch.
     let name = test_cluster.get_validator_pubkeys()[0];
-    let stored_metric = |test_cluster: &TestCluster| {
+    let certified_metric = |test_cluster: &TestCluster| {
         test_cluster
             .swarm
             .node(&name)
             .unwrap()
             .get_node_handle()
             .unwrap()
-            .with(|node| metric_values(node, "pq_stored_checkpoint_certificate", None))
+            .with(|node| metric_values(node, "pq_certified_checkpoint", None))
             .into_iter()
             .fold(0.0, f64::max)
     };
-    let stored_before = stored_metric(&test_cluster);
-    assert!(stored_before >= first_point as f64, "{stored_before}");
+    let certified_before = certified_metric(&test_cluster);
+    assert!(
+        certified_before >= first_of_epoch_1 as f64,
+        "{certified_before}"
+    );
     test_cluster.stop_node(&name);
     // The simulator releases the RocksDB lock of a stopped node after `stop_node` returns.
     tokio::time::sleep(Duration::from_secs(5)).await;
     test_cluster.start_node(&name).await;
-    wait_until("the restarted validator stores a new certificate", || {
-        stored_metric(&test_cluster) > stored_before
+    wait_until("the restarted validator certifies new checkpoints", || {
+        certified_metric(&test_cluster) > certified_before
     })
     .await;
 
@@ -301,21 +324,26 @@ async fn test_state_sync_requires_pq_checkpoint_certificates() {
             .pq_committee()
             .expect("Epoch 2 has post-quantum keys")
     });
+    let kept_certificate_of_epoch_1 = |node: &SuiNode| {
+        let certificate = checkpoint_store(node)
+            .get_pq_epoch_certificate(1)
+            .unwrap()
+            .expect("A node keeps the certificate of the last checkpoint of epoch 1");
+        assert_eq!(certificate.sequence_number(), last_of_epoch_1);
+        assert_eq!(certificate.next_epoch_pq_committee(), Some(&pq_committee_2));
+    };
     for handle in test_cluster.swarm.validator_node_handles() {
         handle.with(|node| {
-            let certificate = checkpoint_store(node)
-                .get_pq_checkpoint_certificate(last_of_epoch_1)
-                .unwrap()
-                .expect("Validators store the certificate of the last checkpoint of the epoch");
-            assert_eq!(certificate.next_epoch_pq_committee(), Some(&pq_committee_2));
+            kept_certificate_of_epoch_1(node);
+            verify_certificate(node, first_of_epoch_1 + 7);
         });
     }
-    wait_for_executed_checkpoints(&test_cluster, interval).await;
-    let certificate = fullnode_store
-        .get_pq_checkpoint_certificate(last_of_epoch_1)
-        .unwrap()
-        .unwrap();
-    assert_eq!(certificate.next_epoch_pq_committee(), Some(&pq_committee_2));
+    wait_for_executed_checkpoints(&test_cluster, 20).await;
+    fullnode.with(|node| {
+        kept_certificate_of_epoch_1(node);
+        verify_certificate(node, first_of_epoch_1 + 7);
+        verify_certificate(node, last_of_epoch_1);
+    });
     assert_eq!(
         fullnode_store.get_pq_committee(2).unwrap(),
         Some(pq_committee_2.clone())
@@ -324,7 +352,7 @@ async fn test_state_sync_requires_pq_checkpoint_certificates() {
     // A new fullnode syncs every checkpoint from genesis.
     let new_fullnode = test_cluster.spawn_new_fullnode().await;
     let new_store = new_fullnode.sui_node.with(checkpoint_store);
-    let target = last_of_epoch_1 + interval;
+    let target = last_of_epoch_1 + 20;
     wait_until("the new fullnode executes checkpoints of epoch 2", || {
         new_store
             .get_highest_executed_checkpoint_seq_number()
@@ -332,12 +360,10 @@ async fn test_state_sync_requires_pq_checkpoint_certificates() {
             .is_some_and(|executed| executed >= target)
     })
     .await;
-    assert!(
-        new_store
-            .get_pq_checkpoint_certificate(last_of_epoch_1)
-            .unwrap()
-            .is_some()
-    );
+    new_fullnode.sui_node.with(|node| {
+        kept_certificate_of_epoch_1(node);
+        verify_certificate(node, first_of_epoch_1 + 3);
+    });
     assert!(new_store.get_pq_committee(1).unwrap().is_some());
     assert_eq!(new_store.get_pq_committee(2).unwrap(), Some(pq_committee_2));
 }
