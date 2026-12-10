@@ -1,0 +1,29 @@
+---
+source: crates/move-transactional-test-runner/src/framework.rs
+assertion_line: 960
+---
+processed 7 tasks
+
+task 1, lines 3-13:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration
+
+task 2, lines 15-25:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration
+
+task 3, lines 27-37:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration
+
+task 4, lines 39-49:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration
+
+task 5, lines 51-61:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration
+
+task 6, lines 63-72:
+//# publish
+Error: ParserError: Invalid Token: expected 'const', 'struct', 'enum', or 'fun' declaration

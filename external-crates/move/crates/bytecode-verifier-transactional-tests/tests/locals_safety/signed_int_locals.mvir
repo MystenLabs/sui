@@ -3,7 +3,7 @@
 // i8: assign and copy
 //# publish
 mvir 0x6::I8AssignCopy {
-    test() {
+    fun test() {
         let x: i8;
         let y: i8;
     label l0:
@@ -17,7 +17,7 @@ mvir 0x6::I8AssignCopy {
 // i8: assign and move
 //# publish
 mvir 0x7::I8AssignMove {
-    test() {
+    fun test() {
         let x: i8;
         let y: i8;
     label l0:
@@ -31,7 +31,7 @@ mvir 0x7::I8AssignMove {
 // i16: assign and copy
 //# publish
 mvir 0x8::I16AssignCopy {
-    test() {
+    fun test() {
         let x: i16;
         let y: i16;
     label l0:
@@ -45,7 +45,7 @@ mvir 0x8::I16AssignCopy {
 // i16: assign and move
 //# publish
 mvir 0x9::I16AssignMove {
-    test() {
+    fun test() {
         let x: i16;
         let y: i16;
     label l0:
@@ -59,7 +59,7 @@ mvir 0x9::I16AssignMove {
 // i32: assign and copy
 //# publish
 mvir 0xa::I32AssignCopy {
-    test() {
+    fun test() {
         let x: i32;
         let y: i32;
     label l0:
@@ -73,7 +73,7 @@ mvir 0xa::I32AssignCopy {
 // i32: assign and move
 //# publish
 mvir 0xb::I32AssignMove {
-    test() {
+    fun test() {
         let x: i32;
         let y: i32;
     label l0:
@@ -87,7 +87,7 @@ mvir 0xb::I32AssignMove {
 // i64: assign and copy
 //# publish
 mvir 0xc::I64AssignCopy {
-    test() {
+    fun test() {
         let x: i64;
         let y: i64;
     label l0:
@@ -101,7 +101,7 @@ mvir 0xc::I64AssignCopy {
 // i64: assign and move
 //# publish
 mvir 0xd::I64AssignMove {
-    test() {
+    fun test() {
         let x: i64;
         let y: i64;
     label l0:
@@ -115,7 +115,7 @@ mvir 0xd::I64AssignMove {
 // i128: assign and copy
 //# publish
 mvir 0xe::I128AssignCopy {
-    test() {
+    fun test() {
         let x: i128;
         let y: i128;
     label l0:
@@ -129,7 +129,7 @@ mvir 0xe::I128AssignCopy {
 // i128: assign and move
 //# publish
 mvir 0xf::I128AssignMove {
-    test() {
+    fun test() {
         let x: i128;
         let y: i128;
     label l0:
@@ -143,7 +143,7 @@ mvir 0xf::I128AssignMove {
 // i256: assign and copy
 //# publish
 mvir 0x10::I256AssignCopy {
-    test() {
+    fun test() {
         let x: i256;
         let y: i256;
     label l0:
@@ -157,7 +157,7 @@ mvir 0x10::I256AssignCopy {
 // i256: assign and move
 //# publish
 mvir 0x11::I256AssignMove {
-    test() {
+    fun test() {
         let x: i256;
         let y: i256;
     label l0:

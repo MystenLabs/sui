@@ -1432,6 +1432,19 @@ fn compute_renumbered_bytecode(
             | input::Bytecode::CastU16
             | input::Bytecode::CastU32
             | input::Bytecode::CastU256
+            | input::Bytecode::LdI8(_)
+            | input::Bytecode::LdI16(_)
+            | input::Bytecode::LdI32(_)
+            | input::Bytecode::LdI64(_)
+            | input::Bytecode::LdI128(_)
+            | input::Bytecode::LdI256(_)
+            | input::Bytecode::CastI8
+            | input::Bytecode::CastI16
+            | input::Bytecode::CastI32
+            | input::Bytecode::CastI64
+            | input::Bytecode::CastI128
+            | input::Bytecode::CastI256
+            | input::Bytecode::Neg
             | input::Bytecode::PackVariant(..)
             | input::Bytecode::PackVariantGeneric(..)
             | input::Bytecode::UnpackVariant(..)
@@ -1483,6 +1496,12 @@ fn bytecode(
 
         input::Bytecode::LdU256(n) => Bytecode::LdU256(context.package_context.arena_box(*n)?),
         input::Bytecode::LdU128(n) => Bytecode::LdU128(context.package_context.arena_box(*n)?),
+        input::Bytecode::LdI8(n) => Bytecode::LdI8(n),
+        input::Bytecode::LdI16(n) => Bytecode::LdI16(n),
+        input::Bytecode::LdI32(n) => Bytecode::LdI32(n),
+        input::Bytecode::LdI64(n) => Bytecode::LdI64(n),
+        input::Bytecode::LdI128(n) => Bytecode::LdI128(context.package_context.arena_box(*n)?),
+        input::Bytecode::LdI256(n) => Bytecode::LdI256(context.package_context.arena_box(*n)?),
         input::Bytecode::LdU16(n) => Bytecode::LdU16(n),
         input::Bytecode::LdU32(n) => Bytecode::LdU32(n),
         input::Bytecode::LdU64(n) => Bytecode::LdU64(n),
@@ -1579,6 +1598,13 @@ fn bytecode(
 
         input::Bytecode::CastU256 => Bytecode::CastU256,
         input::Bytecode::CastU128 => Bytecode::CastU128,
+        input::Bytecode::CastI8 => Bytecode::CastI8,
+        input::Bytecode::CastI16 => Bytecode::CastI16,
+        input::Bytecode::CastI32 => Bytecode::CastI32,
+        input::Bytecode::CastI64 => Bytecode::CastI64,
+        input::Bytecode::CastI128 => Bytecode::CastI128,
+        input::Bytecode::CastI256 => Bytecode::CastI256,
+        input::Bytecode::Neg => Bytecode::Neg,
         input::Bytecode::CastU16 => Bytecode::CastU16,
         input::Bytecode::CastU32 => Bytecode::CastU32,
         input::Bytecode::CastU64 => Bytecode::CastU64,
@@ -1773,14 +1799,12 @@ fn make_arena_type_impl(
                     VirtualTableKey::from_parts(*original_address, module_name, datatype_name);
                 ArenaType::DatatypeInstantiation(context.arena_box((cache_idx, type_parameters))?)
             }
-            SignatureToken::I8
-            | SignatureToken::I16
-            | SignatureToken::I32
-            | SignatureToken::I64
-            | SignatureToken::I128
-            | SignatureToken::I256 => {
-                todo!("[signed-ints] signed integer types in the VM runtime")
-            }
+            SignatureToken::I8 => ArenaType::I8,
+            SignatureToken::I16 => ArenaType::I16,
+            SignatureToken::I32 => ArenaType::I32,
+            SignatureToken::I64 => ArenaType::I64,
+            SignatureToken::I128 => ArenaType::I128,
+            SignatureToken::I256 => ArenaType::I256,
         };
         Ok(res)
     })

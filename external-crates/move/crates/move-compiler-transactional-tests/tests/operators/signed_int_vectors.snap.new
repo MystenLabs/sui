@@ -1,0 +1,68 @@
+---
+source: crates/move-transactional-test-runner/src/framework.rs
+assertion_line: 960
+---
+processed 9 tasks
+
+task 7, lines 127-144:
+// Empty vectors of signed types
+//# run
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:131:13
+    │
+131 │     let mut v1: vector<i8> = vector[];
+    │         --- ^^ The variable 'v1' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:133:13
+    │
+133 │     let mut v2: vector<i16> = vector[];
+    │         --- ^^ The variable 'v2' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:135:13
+    │
+135 │     let mut v3: vector<i32> = vector[];
+    │         --- ^^ The variable 'v3' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:137:13
+    │
+137 │     let mut v4: vector<i64> = vector[];
+    │         --- ^^ The variable 'v4' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:139:13
+    │
+139 │     let mut v5: vector<i128> = vector[];
+    │         --- ^^ The variable 'v5' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+    ┌─ /var/folders/wq/yn9hqn9s71s8ktjc6z89b8wr0000gn/T/.tmpDE2OT4:141:13
+    │
+141 │     let mut v6: vector<i256> = vector[];
+    │         --- ^^ The variable 'v6' is never used mutably
+    │         │    
+    │         Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')

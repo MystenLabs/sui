@@ -1,0 +1,11 @@
+---
+source: crates/move-transactional-test-runner/src/framework.rs
+assertion_line: 954
+---
+processed 5 tasks
+
+// Test function signatures with signed integer types
+
+task 4, lines 32-55:
+//# publish
+Error: ParserError: Invalid Token: struct declarations require an explicit 'public' visibility

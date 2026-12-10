@@ -1,0 +1,16 @@
+---
+source: crates/move-transactional-test-runner/src/framework.rs
+assertion_line: 960
+---
+processed 3 tasks
+
+// Test generic functions/structs instantiated with signed integer types
+// No instantiation loops here, so these should all pass verification.
+
+task 1, lines 6-21:
+//# publish
+Error: ParserError: Invalid Token: struct declarations require an explicit 'public' visibility
+
+task 2, lines 23-47:
+//# publish
+Error: ParserError: Invalid Token: struct declarations require an explicit 'public' visibility

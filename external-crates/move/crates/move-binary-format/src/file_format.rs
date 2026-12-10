@@ -1275,12 +1275,8 @@ impl SignatureToken {
         use SignatureToken::*;
 
         match self {
-            Bool | U8 | U16 | U32 | U64 | U128 | U256 | Address => true,
-            // Signed integer constants are not yet supported: this must agree with
-            // `constant::sig_to_ty` (and the VM's constant deserialization), which currently
-            // reject signed types. #26274 flips these sites together when signed constants
-            // become real.
-            I8 | I16 | I32 | I64 | I128 | I256 => false,
+            Bool | U8 | U16 | U32 | U64 | U128 | U256 | Address | I8 | I16 | I32 | I64 | I128
+            | I256 => true,
             Vector(inner) => inner.is_valid_for_constant(),
             Signer
             | Datatype(_)

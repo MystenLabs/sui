@@ -201,21 +201,19 @@ fn bytecode(code: &FF::Bytecode) -> PartialVMResult<ast::Bytecode> {
         FF::Bytecode::UnpackVariantGenericMutRef(ndx) => Bytecode::UnpackVariantGenericMutRef(*ndx),
         FF::Bytecode::VariantSwitch(ndx) => Bytecode::VariantSwitch(*ndx),
 
-        FF::Bytecode::LdI8(_)
-        | FF::Bytecode::LdI16(_)
-        | FF::Bytecode::LdI32(_)
-        | FF::Bytecode::LdI64(_)
-        | FF::Bytecode::LdI128(_)
-        | FF::Bytecode::LdI256(_)
-        | FF::Bytecode::CastI8
-        | FF::Bytecode::CastI16
-        | FF::Bytecode::CastI32
-        | FF::Bytecode::CastI64
-        | FF::Bytecode::CastI128
-        | FF::Bytecode::CastI256
-        | FF::Bytecode::Neg => {
-            todo!("[signed-ints] signed integer bytecodes in the VM runtime")
-        }
+        FF::Bytecode::LdI8(v) => Bytecode::LdI8(*v),
+        FF::Bytecode::LdI16(v) => Bytecode::LdI16(*v),
+        FF::Bytecode::LdI32(v) => Bytecode::LdI32(*v),
+        FF::Bytecode::LdI64(v) => Bytecode::LdI64(*v),
+        FF::Bytecode::LdI128(v) => Bytecode::LdI128(v.clone()),
+        FF::Bytecode::LdI256(v) => Bytecode::LdI256(v.clone()),
+        FF::Bytecode::CastI8 => Bytecode::CastI8,
+        FF::Bytecode::CastI16 => Bytecode::CastI16,
+        FF::Bytecode::CastI32 => Bytecode::CastI32,
+        FF::Bytecode::CastI64 => Bytecode::CastI64,
+        FF::Bytecode::CastI128 => Bytecode::CastI128,
+        FF::Bytecode::CastI256 => Bytecode::CastI256,
+        FF::Bytecode::Neg => Bytecode::Neg,
 
         // Deprecated bytecodes -- bail
         FF::Bytecode::ExistsDeprecated(_)

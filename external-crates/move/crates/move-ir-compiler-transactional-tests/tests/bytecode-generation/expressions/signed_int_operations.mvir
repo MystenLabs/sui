@@ -2,7 +2,7 @@
 
 //# print-bytecode
 mvir 0x42::SignedI8Ops {
-    ops() {
+    fun ops() {
         let x: i8;
         let y: i8;
         let z: i8;
@@ -37,7 +37,7 @@ mvir 0x42::SignedI8Ops {
 
 //# print-bytecode
 mvir 0x42::SignedI64Ops {
-    ops() {
+    fun ops() {
         let x: i64;
         let y: i64;
         let z: i64;
