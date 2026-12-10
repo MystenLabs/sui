@@ -57,6 +57,7 @@ mod request_cache;
 mod resolve;
 mod served_height;
 mod served_watermarks;
+mod simulate;
 mod transaction_checks;
 mod transaction_driver;
 mod v2;
