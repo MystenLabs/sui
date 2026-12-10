@@ -59,6 +59,7 @@ use sui_kvstore::KeyValueStoreReader;
 use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
 use sui_kvstore::OBJECTS_PIPELINE;
 use sui_kvstore::PipelineLayer;
+use sui_kvstore::tables::epochs;
 use sui_kvstore::testing::BigTableEmulator;
 use sui_kvstore::testing::INSTANCE_ID;
 use sui_kvstore::testing::create_tables;
@@ -91,8 +92,9 @@ pub mod graphql;
 pub mod move_helpers;
 pub mod transaction;
 
-/// How long [`OffchainCluster::new`] waits for kv-rpc to serve a checkpoint before it starts
-/// kv-rpc's transaction driver.
+/// How long [`OffchainCluster::new`] waits, when kv-rpc serves `ExecuteTransaction`, for the
+/// indexer to write the genesis `epochs` row that kv-rpc's transaction driver starts from, and then
+/// for kv-rpc to serve a checkpoint.
 const KV_RPC_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A simulation of the network, accompanied by off-chain services (database, indexer, RPC),
@@ -916,7 +918,8 @@ pub async fn write_checkpoint(path: &Path, checkpoint: Checkpoint) -> anyhow::Re
 
 /// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc. Returns the
 /// pipelines the BigTable indexer runs. If `kv_rpc_config` enables `ExecuteTransaction`, kv-rpc
-/// starts once it serves a checkpoint.
+/// starts once the indexer has written the genesis epoch, and this returns once kv-rpc serves a
+/// checkpoint.
 ///
 /// With `enable-objects-v2`, kv-rpc reads no object from the `objects` table, so the indexer
 /// leaves out the pipelines that write that table, as a deployment that has dropped it does. A
@@ -1004,19 +1007,18 @@ async fn start_archival(
     .await
     .context("Failed to create KvRpcServer")?;
 
-    // The transaction driver reads its validators from the `epochs` table when it starts. kv-rpc is
-    // ready once every pipeline it serves has indexed a checkpoint, so by then the indexer has
-    // written the genesis epoch.
+    // The transaction driver reads its validators from the `epochs` table when it starts. A kv-rpc
+    // that follows indexer watermark streams has no served height until it starts, so this waits
+    // for the genesis row itself rather than for kv-rpc to be ready.
     let execute_transaction = if kv_rpc_config.enable_execute_transaction() {
-        let health = kv_rpc_server.health();
-        tokio::time::timeout(KV_RPC_READY_TIMEOUT, async {
-            let mut interval = interval(Duration::from_millis(100));
-            while !health.is_ready() {
-                interval.tick().await;
-            }
-        })
+        tokio::time::timeout(
+            KV_RPC_READY_TIMEOUT,
+            wait_for_genesis_epoch(bigtable_client.clone()),
+        )
         .await
-        .context("kv-rpc did not serve a checkpoint, so its transaction driver cannot start")?;
+        .context(
+            "the indexer did not write the genesis epoch, so kv-rpc's driver cannot start",
+        )??;
         Some(ExecuteTransactionConfig {
             finality_timeout: kv_rpc_config.execute_transaction_finality_timeout(),
         })
@@ -1024,6 +1026,7 @@ async fn start_archival(
         None
     };
 
+    let health = kv_rpc_server.health();
     let kv_rpc_service = kv_rpc_server
         .start_service(
             kv_rpc_address,
@@ -1036,6 +1039,34 @@ async fn start_archival(
         .await
         .context("Failed to start kv-rpc server")?;
 
+    // `ExecuteTransaction` is refused until kv-rpc has a served height, so tests can execute as
+    // soon as the cluster is returned.
+    if kv_rpc_config.enable_execute_transaction() {
+        tokio::time::timeout(KV_RPC_READY_TIMEOUT, async {
+            let mut interval = interval(Duration::from_millis(100));
+            while !health.is_ready() {
+                interval.tick().await;
+            }
+        })
+        .await
+        .context("kv-rpc did not serve a checkpoint")?;
+    }
+
     let service = bt_indexer_service.merge(kv_rpc_service);
     Ok((bigtable_client, emulator, service, pipelines))
+}
+
+/// Waits until `client`'s `epochs` table has a genesis row with its system state.
+async fn wait_for_genesis_epoch(mut client: BigTableClient) -> anyhow::Result<()> {
+    let mut interval = interval(Duration::from_millis(100));
+    loop {
+        let rows = client
+            .get_epochs_filtered(&[0], Some(&[epochs::col::SYSTEM_STATE]))
+            .await
+            .context("failed to read the genesis epochs row")?;
+        if rows.iter().any(|row| row.system_state.is_some()) {
+            return Ok(());
+        }
+        interval.tick().await;
+    }
 }
