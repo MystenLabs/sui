@@ -1833,6 +1833,94 @@ mod tests {
         }
     }
 
+    /// On an instance with `objects_v2`, a latest or exact-version read admitted before the
+    /// replica has a served height is `Unavailable` / `NOT_READY` (`starting`), single or
+    /// batched, because its bound is unknown. Without `objects_v2`, the same reads need no height
+    /// and answer the newest rows of `objects`.
+    #[tokio::test]
+    async fn test_reads_without_a_served_height() {
+        use sui_rpc::proto::google::rpc::ErrorInfo;
+
+        /// The code of a failed request, and the reason and `cause` of its one `ErrorInfo`.
+        fn refusal(error: RpcError) -> (tonic::Code, String, Option<String>) {
+            let status = error.into_status_proto();
+            let error_infos: Vec<ErrorInfo> = status
+                .details
+                .iter()
+                .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
+                .collect();
+            let [info] = error_infos.as_slice() else {
+                panic!("expected exactly one ErrorInfo in {status:?}");
+            };
+            (
+                tonic::Code::from(status.code),
+                info.reason.clone(),
+                info.metadata.get("cause").cloned(),
+            )
+        }
+
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let id = ObjectID::random();
+        insert_history(&mock, id, &[(2, 2, ObjectStatus::Live)]).await;
+        let starting = (
+            tonic::Code::Unavailable,
+            "NOT_READY".to_owned(),
+            Some("starting".to_owned()),
+        );
+
+        for alpha_features in [OBJECTS_V2, AlphaFeatures::default()] {
+            let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), alpha_features).await;
+            let cases = [
+                selector_request(id, None, None, None),
+                selector_request(id, Some(2), None, None),
+            ];
+            let mut batch = BatchGetObjectsRequest::default();
+            batch.requests = cases.to_vec();
+            // Every request is built between clearing the watermarks and the first await, so a
+            // refresh cannot republish them first: each is admitted without a served height.
+            kv_rpc.cache.send_replace(None);
+            let singles: Vec<_> = cases
+                .iter()
+                .map(|req| kv_rpc.admitted_request(req.clone()))
+                .collect();
+            let batch = kv_rpc.admitted_request(batch);
+
+            for request in singles {
+                let context = format!("{alpha_features:?}: {:?}", request.get_ref());
+                let outcome = get_object(&kv_rpc, request).await;
+                if alpha_features.objects_v2 {
+                    assert_eq!(
+                        refusal(outcome.unwrap_err()),
+                        starting,
+                        "GetObject {context}"
+                    );
+                } else {
+                    assert_eq!(single_outcome(outcome), Ok(2), "GetObject {context}");
+                }
+            }
+
+            let outcome = batch_get_objects(&kv_rpc, batch).await;
+            if alpha_features.objects_v2 {
+                assert_eq!(
+                    refusal(outcome.unwrap_err()),
+                    starting,
+                    "BatchGetObjects {alpha_features:?}"
+                );
+            } else {
+                let items = outcome.unwrap().objects;
+                let versions: Vec<_> = items.iter().map(batch_outcome).collect();
+                assert_eq!(
+                    versions,
+                    [Ok(2), Ok(2)],
+                    "BatchGetObjects {alpha_features:?}"
+                );
+            }
+        }
+
+        mock_server.abort();
+    }
+
     /// The BigTable reads, by table, of every lookup kind, for one `GetObject` and for a
     /// `BatchGetObjects` of the same lookup over three objects. Each object changed at checkpoints
     /// 1, 3, 5, 7 and 10, the served height. Reads for one lookup, then three:
