@@ -7,7 +7,7 @@ use shared_crypto::intent::{Intent, IntentMessage};
 use std::net::SocketAddr;
 use sui_core::authority_client::AuthorityAPI;
 use sui_macros::sim_test;
-use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{Signature, SignatureScheme, SuiKeyPair, get_key_pair};
@@ -122,12 +122,10 @@ async fn test_secp384r1_transfer_executes() {
 }
 
 #[sim_test]
-async fn test_secp384r1_enabled_by_default_except_mainnet() {
+async fn test_secp384r1_enabled_by_default() {
     // The flag is not overridden, so the protocol config for the chain decides. The
-    // cluster runs at the highest protocol version on Chain::Unknown, as devnet does,
-    // where version 147 turns the flag on. Version 148 turns it on for testnet. CI also
-    // runs simtests with SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet. That makes the chain
-    // Mainnet, which cannot be overridden back to Unknown, and there the flag must be off.
+    // cluster runs at the highest protocol version, which turns the flag on for every
+    // chain, including Mainnet under SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet in CI.
     let test_cluster = TestClusterBuilder::new().build().await;
     let (chain, version, enabled) = test_cluster.fullnode_handle.sui_node.with(|node| {
         let epoch_store = node.state().epoch_store_for_testing();
@@ -139,7 +137,7 @@ async fn test_secp384r1_enabled_by_default_except_mainnet() {
         )
     });
     assert_eq!(version, ProtocolVersion::MAX);
-    assert_eq!(enabled, chain != Chain::Mainnet, "chain {chain:?}");
+    assert!(enabled, "chain {chain:?}");
 
     let scalar = Hex::decode(VECTOR_PRIVATE_KEY).unwrap();
     let kp = SuiKeyPair::from_bytes(&[&[SignatureScheme::Secp384r1.flag()][..], &scalar].concat())
@@ -150,24 +148,11 @@ async fn test_secp384r1_enabled_by_default_except_mainnet() {
     );
 
     let tx_data = funded_transfer(&test_cluster, &kp).await;
-    if enabled {
-        let (effects, _) = test_cluster
-            .execute_transaction_return_raw_effects(sign(tx_data, &kp))
-            .await
-            .unwrap();
-        assert!(effects.status().is_ok(), "{:?}", effects.status());
-    } else {
-        let err = execute_tx(sign(tx_data, &kp), &test_cluster)
-            .await
-            .unwrap_err();
-        assert!(
-            is_unsupported(
-                err.as_inner(),
-                "secp384r1 signatures are not enabled on this network"
-            ),
-            "{err:?}"
-        );
-    }
+    let (effects, _) = test_cluster
+        .execute_transaction_return_raw_effects(sign(tx_data, &kp))
+        .await
+        .unwrap();
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
 }
 
 #[sim_test]
