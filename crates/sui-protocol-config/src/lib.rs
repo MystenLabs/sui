@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 147;
+const MAX_PROTOCOL_VERSION: u64 = 148;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -459,6 +459,7 @@ const MAINNET_USDB: &str =
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable secp384r1 account signatures on devnet.
+// Version 148: Enable secp384r1 account signatures on testnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5243,6 +5244,11 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.secp384r1_auth = true;
+                    }
+                }
+                148 => {
+                    if chain != Chain::Mainnet {
                         cfg.feature_flags.secp384r1_auth = true;
                     }
                 }

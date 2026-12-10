@@ -122,12 +122,12 @@ async fn test_secp384r1_transfer_executes() {
 }
 
 #[sim_test]
-async fn test_secp384r1_enabled_on_devnet_by_default() {
+async fn test_secp384r1_enabled_by_default_except_mainnet() {
     // The flag is not overridden, so the protocol config for the chain decides. The
     // cluster runs at the highest protocol version on Chain::Unknown, as devnet does,
-    // where version 147 turns the flag on. CI also runs simtests with
-    // SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet. That makes the chain Mainnet, which
-    // cannot be overridden back to Unknown, and there the flag must be off.
+    // where version 147 turns the flag on. Version 148 turns it on for testnet. CI also
+    // runs simtests with SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet. That makes the chain
+    // Mainnet, which cannot be overridden back to Unknown, and there the flag must be off.
     let test_cluster = TestClusterBuilder::new().build().await;
     let (chain, version, enabled) = test_cluster.fullnode_handle.sui_node.with(|node| {
         let epoch_store = node.state().epoch_store_for_testing();
@@ -139,7 +139,7 @@ async fn test_secp384r1_enabled_on_devnet_by_default() {
         )
     });
     assert_eq!(version, ProtocolVersion::MAX);
-    assert_eq!(enabled, chain == Chain::Unknown, "chain {chain:?}");
+    assert_eq!(enabled, chain != Chain::Mainnet, "chain {chain:?}");
 
     let scalar = Hex::decode(VECTOR_PRIVATE_KEY).unwrap();
     let kp = SuiKeyPair::from_bytes(&[&[SignatureScheme::Secp384r1.flag()][..], &scalar].concat())
