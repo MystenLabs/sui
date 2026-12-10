@@ -458,6 +458,8 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
+//              Measure the staggered-submission signal in consensus commit time, set its
+//              volume floor per second, and drop its excess-copy floor.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -2436,6 +2438,20 @@ pub struct ProtocolConfig {
     /// below `staggered_submission_signal_min_consensus_user_transactions_per_commit` times
     /// `staggered_submission_signal_window_commits`. The two conditions can alternate.
     staggered_submission_signal_exit_dwell_commits: Option<u64>,
+    /// The signal's window in milliseconds of consensus commit time. A version that sets
+    /// it measures the window and exit dwell with commit timestamps and must unset the
+    /// commit-based window, dwell and floors above.
+    staggered_submission_signal_window_ms: Option<u64>,
+    /// Volume floor in user transactions per second, duplicates included. The window's
+    /// total must reach `rate * staggered_submission_signal_window_ms / 1000`.
+    staggered_submission_signal_min_consensus_user_transactions_per_second: Option<u64>,
+    /// Milliseconds of commit time before the signal drops to a lower band. Every commit
+    /// in that time must be below the band's exit ratio or below the volume floor.
+    staggered_submission_signal_exit_dwell_ms: Option<u64>,
+    /// The most commit time one commit adds to the signal's clock, which limits the jump
+    /// after a consensus stall. It must exceed the commit gap at the slowest commit rate
+    /// the signal must measure, and be below the window and the exit dwell.
+    staggered_submission_signal_max_commit_gap_ms: Option<u64>,
     /// Ratios to enter and exit each band, in basis points (bps) of the window's unique
     /// user transactions. Band 1 delays submissions up to 1.6s and band 2 up to 4.8s.
     staggered_submission_signal_band1_enter_ratio_bps: Option<u64>,
@@ -3395,6 +3411,10 @@ impl ProtocolConfig {
             staggered_submission_signal_min_excess_copies_per_commit: None,
             staggered_submission_signal_min_consensus_user_transactions_per_commit: None,
             staggered_submission_signal_exit_dwell_commits: None,
+            staggered_submission_signal_window_ms: None,
+            staggered_submission_signal_min_consensus_user_transactions_per_second: None,
+            staggered_submission_signal_exit_dwell_ms: None,
+            staggered_submission_signal_max_commit_gap_ms: None,
             staggered_submission_signal_band1_enter_ratio_bps: None,
             staggered_submission_signal_band1_exit_ratio_bps: None,
             staggered_submission_signal_band2_enter_ratio_bps: None,
@@ -5235,6 +5255,31 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                    }
+
+                    // Under load mainnet commits 10 to 13 times per second, so a
+                    // per-commit floor admits a lower rate per second. The 40 s window and
+                    // ~6.7 min dwell match v144 at 15 commits per second. 12,000/s is where
+                    // v144's floor turned on in the 2026-11-04 to 11-19 mainnet replay. At
+                    // that volume a band 1 ratio means hundreds of excess copies per
+                    // second, so the signal needs no excess-copy floor.
+                    cfg.staggered_submission_signal_window_commits = None;
+                    cfg.staggered_submission_signal_min_excess_copies_per_commit = None;
+                    cfg.staggered_submission_signal_min_consensus_user_transactions_per_commit =
+                        None;
+                    cfg.staggered_submission_signal_exit_dwell_commits = None;
+                    cfg.staggered_submission_signal_window_ms = Some(40_000);
+                    cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
+                        Some(12_000);
+                    cfg.staggered_submission_signal_exit_dwell_ms = Some(400_000);
+                    // Commits are ~65 ms apart, and at most ~500 ms with validators down in
+                    // private testnet. A 5 s gap removes an eighth of the window.
+                    cfg.staggered_submission_signal_max_commit_gap_ms = Some(5_000);
+                    if chain == Chain::Testnet {
+                        // Testnet carries at most 22 user transactions per second, so
+                        // the signal stays off outside load tests.
+                        cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
+                            Some(1_000);
                     }
                 }
                 // Use this template when making changes:
