@@ -800,6 +800,13 @@ pub struct KvRpcConfig {
     /// `objects_v2` each, so no answer holds a version written above its
     /// `x-sui-checkpoint-height`. Without this flag, they read the newest rows of `objects`.
     ///
+    /// A latest or `max_version` read scans, on the BigTable server, every version of its object
+    /// written above the served height before the row that answers it. `GetObject`'s served
+    /// height is the lowest watermark of `objects`, `kvstore_object_versions_by_checkpoint` and
+    /// `kvstore_objects_v2`, so while one of them lags the others, each such read of an object
+    /// that changes every checkpoint, like the Clock, scans one row per checkpoint of lag. Alert
+    /// on lag between the three pipelines.
+    ///
     /// Enable this only after both pipelines have been backfilled from genesis. A version missing
     /// from `objects_v2` reads as one that does not exist (`NotFound`), and a missing tombstone
     /// makes a read resolve to the version before the removal. An `at_checkpoint` read whose
