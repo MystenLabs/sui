@@ -89,6 +89,7 @@ vdf.yaml
 vec_map.yaml
 vec_set.yaml
 versioned.yaml
+zklogin_guardian.yaml
 zklogin_verified_id.yaml
 zklogin_verified_issuer.yaml
 address.yaml
@@ -237,11 +238,17 @@ type_origins:
     - module_name: address_alias
       datatype_name: AliasKey
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
-    - module_name: funds_accumulator
-      datatype_name: Withdrawal
-      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
     - module_name: clock
       datatype_name: Clock
+      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+    - module_name: nitro_attestation
+      datatype_name: PCREntry
+      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+    - module_name: nitro_attestation
+      datatype_name: NitroAttestationDocument
+      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+    - module_name: funds_accumulator
+      datatype_name: Withdrawal
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
     - module_name: balance
       datatype_name: Supply
@@ -585,12 +592,6 @@ type_origins:
     - module_name: linked_table
       datatype_name: Node
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
-    - module_name: nitro_attestation
-      datatype_name: PCREntry
-      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
-    - module_name: nitro_attestation
-      datatype_name: NitroAttestationDocument
-      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
     - module_name: object_bag
       datatype_name: ObjectBag
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
@@ -644,6 +645,12 @@ type_origins:
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
     - module_name: token
       datatype_name: TokenPolicyCreated
+      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+    - module_name: zklogin_guardian
+      datatype_name: ZkLoginGuardianState
+      package: "0x0000000000000000000000000000000000000000000000000000000000000002"
+    - module_name: zklogin_guardian
+      datatype_name: GuardianStateKey
       package: "0x0000000000000000000000000000000000000000000000000000000000000002"
     - module_name: zklogin_verified_id
       datatype_name: VerifiedID

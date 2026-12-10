@@ -1,10 +1,12 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::crypto::nitro_attestation::pack_pcr_entries;
 use crate::get_extension;
 use crate::object_runtime::ObjectRuntime;
 use move_binary_format::errors::PartialVMResult;
 use move_binary_format::{safe_assert, safe_assert_eq};
+use move_core_types::account_address::AccountAddress;
 use move_vm_runtime::natives::functions::NativeContext;
 use move_vm_runtime::{
     execution::{
@@ -64,5 +66,26 @@ pub fn is_feature_enabled(
     Ok(NativeResult::ok(
         context.gas_used(),
         smallvec![Value::bool(is_enabled)],
+    ))
+}
+
+/// Returns the sender's operator status and the network's approved PCRs.
+pub fn zklogin_guardian_policy(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    safe_assert!(ty_args.is_empty());
+    safe_assert_eq!(args.len(), 1);
+
+    let operator = pop_arg!(args, AccountAddress);
+    let protocol_config = &get_extension!(context, ObjectRuntime)?.protocol_config;
+    let (is_authorized_operator, approved_pcrs) =
+        protocol_config.zklogin_guardian_policy(&operator);
+    let approved_pcrs = pack_pcr_entries(approved_pcrs.iter().cloned())?;
+
+    Ok(NativeResult::ok(
+        context.gas_used(),
+        smallvec![Value::bool(is_authorized_operator), approved_pcrs],
     ))
 }

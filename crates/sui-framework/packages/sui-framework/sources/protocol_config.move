@@ -7,6 +7,8 @@
 
 module sui::protocol_config;
 
+use sui::nitro_attestation::PCREntry;
+
 /// Checks if a specific protocol feature flag is enabled.
 ///
 /// Restricted to internal use within the sui-framework package only.
@@ -31,3 +33,6 @@ module sui::protocol_config;
 /// };
 /// ```
 public(package) native fun is_feature_enabled(feature_flag_name: vector<u8>): bool;
+
+/// Returns whether the sender is a guardian operator and the network's approved PCRs.
+public(package) native fun zklogin_guardian_policy(sender: address): (bool, vector<PCREntry>);

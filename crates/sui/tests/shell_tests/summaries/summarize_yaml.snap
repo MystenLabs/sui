@@ -99,6 +99,7 @@ vdf.yaml
 vec_map.yaml
 vec_set.yaml
 versioned.yaml
+zklogin_guardian.yaml
 zklogin_verified_id.yaml
 zklogin_verified_issuer.yaml
 address.yaml

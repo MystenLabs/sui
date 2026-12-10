@@ -984,6 +984,9 @@ impl Simulacrum {
 }
 
 #[cfg(test)]
+mod zklogin_guardian_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

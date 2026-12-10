@@ -202,6 +202,9 @@ AccumulatorStorageCostKey
 create
 	public(package) fun
 	0x3::sui_system
+create_zklogin_guardian_state
+	entry fun
+	0x3::sui_system
 request_add_validator_candidate
 	public entry fun
 	0x3::sui_system
@@ -3229,6 +3232,9 @@ NitroAttestationDocument
 load_nitro_attestation
 	entry fun
 	0x2::nitro_attestation
+load_verified
+	public(package) fun
+	0x2::nitro_attestation
 module_id
 	public fun
 	0x2::nitro_attestation
@@ -3611,6 +3617,9 @@ priorities
 	public fun
 	0x2::priority_queue
 is_feature_enabled
+	public(package) fun
+	0x2::protocol_config
+zklogin_guardian_policy
 	public(package) fun
 	0x2::protocol_config
 Random
@@ -4390,6 +4399,24 @@ upgrade
 destroy
 	public fun
 	0x2::versioned
+ZkLoginGuardianState
+	public struct
+	0x2::zklogin_guardian
+GuardianStateKey
+	public struct
+	0x2::zklogin_guardian
+create
+	public fun
+	0x2::zklogin_guardian
+register
+	entry fun
+	0x2::zklogin_guardian
+remove
+	entry fun
+	0x2::zklogin_guardian
+matches_pcrs
+	fun
+	0x2::zklogin_guardian
 VerifiedID
 	public struct
 	0x2::zklogin_verified_id

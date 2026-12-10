@@ -50,6 +50,13 @@ public struct NitroAttestationDocument has drop {
 /// Returns the parsed NitroAttestationDocument after verifying the attestation,
 /// may abort with errors described above.
 entry fun load_nitro_attestation(attestation: vector<u8>, clock: &Clock): NitroAttestationDocument {
+    load_verified(attestation, clock)
+}
+
+public(package) fun load_verified(
+    attestation: vector<u8>,
+    clock: &Clock,
+): NitroAttestationDocument {
     load_nitro_attestation_internal(&attestation, clock::timestamp_ms(clock))
 }
 
@@ -90,6 +97,11 @@ public fun index(entry: &PCREntry): u8 {
 
 public fun value(entry: &PCREntry): &vector<u8> {
     &entry.value
+}
+
+#[test_only]
+public(package) fun pcr_for_testing(index: u8, value: vector<u8>): PCREntry {
+    PCREntry { index, value }
 }
 
 /// Internal native function
