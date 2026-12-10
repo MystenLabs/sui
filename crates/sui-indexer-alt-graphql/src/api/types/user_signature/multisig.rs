@@ -9,7 +9,8 @@ use crate::api::scalars::base64::Base64;
 use crate::api::types::user_signature::passkey::PasskeySignature;
 use crate::api::types::user_signature::zklogin::ZkLoginSignature;
 use crate::api::types::user_signature::{
-    Ed25519Signature, MlDsa65Signature, Secp256k1Signature, Secp256r1Signature, SignatureScheme,
+    Ed25519Signature, MlDsa65Signature, Secp256k1Signature, Secp256r1Signature, Secp384r1Signature,
+    SignatureScheme,
 };
 
 /// An aggregated multisig signature.
@@ -17,7 +18,8 @@ use crate::api::types::user_signature::{
 pub(crate) struct MultisigSignature {
     /// The individual member signatures, one per signer who participated.
     /// Compressed signatures within a multisig do not include the signer's public key,
-    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65).
+    /// so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65,
+    /// Secp384r1).
     signatures: Option<Vec<SignatureScheme>>,
     /// A bitmap indicating which members of the committee signed.
     bitmap: Option<u16>,
@@ -52,6 +54,7 @@ pub(crate) enum MultisigMemberPublicKey {
     Passkey(PasskeyPublicKey),
     ZkLogin(ZkLoginPublicIdentifier),
     MlDsa65(MlDsa65PublicKey),
+    Secp384r1(Secp384r1PublicKey),
 }
 
 /// An Ed25519 public key.
@@ -78,6 +81,13 @@ pub(crate) struct Secp256k1PublicKey {
 /// A Secp256r1 public key.
 #[derive(SimpleObject, Clone)]
 pub(crate) struct Secp256r1PublicKey {
+    /// The raw public key bytes.
+    bytes: Option<Base64>,
+}
+
+/// A Secp384r1 (NIST P-384) public key.
+#[derive(SimpleObject, Clone)]
+pub(crate) struct Secp384r1PublicKey {
     /// The raw public key bytes.
     bytes: Option<Base64>,
 }
@@ -144,8 +154,10 @@ fn compressed_signature_to_scheme(sig: &CompressedSignature) -> Option<Signature
             signature: Some(Base64(b.0.to_vec())),
             public_key: None,
         })),
-        // The schema has no secp384r1 type yet.
-        CompressedSignature::Secp384r1(_) => None,
+        CompressedSignature::Secp384r1(b) => Some(SignatureScheme::Secp384r1(Secp384r1Signature {
+            signature: Some(Base64(b.0.to_vec())),
+            public_key: None,
+        })),
     }
 }
 
@@ -156,7 +168,7 @@ impl From<&sui_types::multisig::MultiSigPublicKey> for MultisigCommittee {
                 pk.pubkeys()
                     .iter()
                     .map(|(public_key, weight)| MultisigMember {
-                        public_key: MultisigMemberPublicKey::try_from(public_key).ok(),
+                        public_key: Some(MultisigMemberPublicKey::from(public_key)),
                         weight: Some(*weight),
                     })
                     .collect(),
@@ -166,11 +178,9 @@ impl From<&sui_types::multisig::MultiSigPublicKey> for MultisigCommittee {
     }
 }
 
-impl TryFrom<&PublicKey> for MultisigMemberPublicKey {
-    type Error = anyhow::Error;
-
-    fn try_from(pk: &PublicKey) -> Result<Self, Self::Error> {
-        Ok(match pk {
+impl From<&PublicKey> for MultisigMemberPublicKey {
+    fn from(pk: &PublicKey) -> Self {
+        match pk {
             PublicKey::Ed25519(_) => MultisigMemberPublicKey::Ed25519(Ed25519PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),
@@ -197,9 +207,104 @@ impl TryFrom<&PublicKey> for MultisigMemberPublicKey {
             PublicKey::MLDSA65(_) => MultisigMemberPublicKey::MlDsa65(MlDsa65PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),
-            PublicKey::Secp384r1(_) => {
-                anyhow::bail!("secp384r1 multisig members have no GraphQL type yet")
-            }
-        })
+            PublicKey::Secp384r1(_) => MultisigMemberPublicKey::Secp384r1(Secp384r1PublicKey {
+                bytes: Some(Base64(pk.as_ref().to_vec())),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shared_crypto::intent::Intent;
+    use shared_crypto::intent::IntentMessage;
+    use shared_crypto::intent::PersonalMessage;
+    use sui_types::crypto::Signature;
+    use sui_types::crypto::SignatureScheme as NativeSignatureScheme;
+    use sui_types::crypto::SuiKeyPair;
+    use sui_types::crypto::SuiSignature;
+    use sui_types::multisig::MultiSigPublicKey;
+    use sui_types::signature::GenericSignature;
+
+    use crate::api::types::user_signature::simple_signature_to_scheme;
+
+    use super::*;
+
+    fn keypair(scheme: NativeSignatureScheme, secret: &[u8]) -> SuiKeyPair {
+        let mut bytes = vec![scheme.flag()];
+        bytes.extend_from_slice(secret);
+        SuiKeyPair::from_bytes(&bytes).unwrap()
+    }
+
+    fn personal_message() -> IntentMessage<PersonalMessage> {
+        IntentMessage::new(
+            Intent::personal_message(),
+            PersonalMessage {
+                message: b"hello".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn secp384r1_signature_renders() {
+        let kp = keypair(NativeSignatureScheme::Secp384r1, &[7; 48]);
+        let signature = Signature::new_secure(&personal_message(), &kp);
+
+        let Some(SignatureScheme::Secp384r1(rendered)) = simple_signature_to_scheme(&signature)
+        else {
+            panic!("expected a Secp384r1 signature");
+        };
+        assert_eq!(
+            rendered.signature,
+            Some(Base64(signature.signature_bytes().to_vec()))
+        );
+        assert_eq!(
+            rendered.public_key,
+            Some(Base64(signature.public_key_bytes().to_vec()))
+        );
+    }
+
+    /// Member signatures render in bitmap order, so a secp384r1 member keeps its position.
+    #[test]
+    fn secp384r1_multisig_member_renders() {
+        let secp384r1 = keypair(NativeSignatureScheme::Secp384r1, &[7; 48]);
+        let ed25519 = keypair(NativeSignatureScheme::ED25519, &[8; 32]);
+        let committee = MultiSigPublicKey::new(
+            vec![secp384r1.public(), ed25519.public()],
+            vec![1, 1],
+            /* threshold = */ 2,
+        )
+        .unwrap();
+        let message = personal_message();
+        let sign =
+            |kp: &SuiKeyPair| GenericSignature::Signature(Signature::new_secure(&message, kp));
+        let multisig =
+            MultiSig::combine(vec![sign(&secp384r1), sign(&ed25519)], committee).unwrap();
+
+        let rendered = MultisigSignature::from(&multisig);
+        assert_eq!(rendered.bitmap, Some(0b11));
+
+        let signatures = rendered.signatures.unwrap();
+        let [
+            SignatureScheme::Secp384r1(member),
+            SignatureScheme::Ed25519(_),
+        ] = signatures.as_slice()
+        else {
+            panic!("expected a Secp384r1 then an Ed25519 member signature");
+        };
+        let CompressedSignature::Secp384r1(compressed) = &multisig.get_sigs()[0] else {
+            panic!("expected a compressed Secp384r1 signature");
+        };
+        assert_eq!(member.signature, Some(Base64(compressed.0.to_vec())));
+        assert_eq!(member.public_key, None);
+
+        let members = rendered.committee.unwrap().members.unwrap();
+        let Some(MultisigMemberPublicKey::Secp384r1(public_key)) = &members[0].public_key else {
+            panic!("expected a Secp384r1 committee member");
+        };
+        assert_eq!(
+            public_key.bytes,
+            Some(Base64(secp384r1.public().as_ref().to_vec()))
+        );
     }
 }
