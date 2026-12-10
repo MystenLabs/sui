@@ -8,11 +8,15 @@
     not(test),
     expect(
         dead_code,
-        reason = "the SimulateTransaction handler is not wired to the snapshot store yet"
+        reason = "the SimulateTransaction handler does not call the simulator yet"
     )
 )]
 
+mod epoch;
 mod package_cache;
+mod simulator;
+#[cfg(test)]
+mod simulator_tests;
 mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;

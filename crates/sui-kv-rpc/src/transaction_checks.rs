@@ -36,7 +36,6 @@ use futures::future::try_join_all;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_core::signature_verifier::SignatureVerificationParams;
 use sui_core::signature_verifier::signer_alias_set;
-use sui_kvstore::tables::epochs;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc_api::RpcError;
 use sui_types::SUI_AUTHENTICATOR_STATE_OBJECT_ID;
@@ -58,7 +57,6 @@ use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::signature_verification::verify_sender_signed_data_message_signatures;
-use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::transaction::Transaction;
 use sui_types::transaction::TransactionDataAPI;
@@ -66,6 +64,7 @@ use sui_types::transaction::TxValidityCheckContext;
 use sui_types::transaction_driver_types::TransactionSubmissionError;
 
 use crate::bigtable_client::BigTableClient;
+use crate::epoch_start::epoch_start_state;
 
 /// Checks transactions as validators do in the epoch a request is served at.
 pub(crate) struct TransactionChecker {
@@ -188,28 +187,7 @@ impl TransactionChecker {
             return Ok(rules);
         }
 
-        let Some(system_state) = client
-            .get_epochs_filtered(&[epoch], Some(&[epochs::col::SYSTEM_STATE]))
-            .await?
-            .pop()
-            .and_then(|row| row.system_state)
-        else {
-            return Err(RpcError::new(
-                tonic::Code::Internal,
-                format!("epoch {epoch} has no system state"),
-            ));
-        };
-        if system_state.epoch() != epoch {
-            return Err(RpcError::new(
-                tonic::Code::Internal,
-                format!(
-                    "the epochs row of epoch {epoch} holds the system state of epoch {}",
-                    system_state.epoch()
-                ),
-            ));
-        }
-        let start_state = system_state.into_epoch_start_state();
-
+        let start_state = epoch_start_state(client, epoch).await?;
         let chain = self.chain_identifier.chain();
         let version = start_state.protocol_version();
         let protocol_config = ProtocolConfig::get_for_version_if_supported(version, chain)
@@ -347,6 +325,7 @@ fn move_contents<T: serde::de::DeserializeOwned>(
 mod tests {
     use bytes::Bytes;
     use nonempty::NonEmpty;
+    use sui_kvstore::tables::epochs;
     use sui_kvstore::tables::objects;
     use sui_kvstore::testing::MockBigtableServer;
     use sui_protocol_config::Chain;
@@ -360,6 +339,7 @@ mod tests {
     use sui_types::id::UID;
     use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
     use sui_types::storage::ObjectKey;
+    use sui_types::sui_system_state::SuiSystemStateTrait;
     use sui_types::transaction::AllowedProposers;
     use sui_types::transaction::TransactionData;
     use sui_types::transaction::TransactionExpiration;
@@ -373,6 +353,7 @@ mod tests {
     use crate::bigtable_client::Metrics;
     use crate::transaction_driver::tests::genesis_system_state;
     use crate::transaction_driver::tests::insert_epoch;
+    use crate::transaction_driver::tests::insert_epochs;
     use crate::transaction_driver::tests::system_state_running;
     use crate::v2::test_utils::framework_type;
     use crate::v2::test_utils::insert_address_aliases;
@@ -380,6 +361,10 @@ mod tests {
     use crate::v2::test_utils::move_object;
 
     const MAX: u64 = ProtocolVersion::MAX.as_u64();
+
+    /// A protocol version this binary does not support, in simtests too, which allow one version
+    /// above [`MAX`].
+    const UNSUPPORTED: u64 = ProtocolVersion::MAX_ALLOWED.as_u64() + 1;
 
     /// A client of `mock`, limited as a request's client is.
     async fn client(mock: &MockBigtableServer) -> (BigTableClient, tokio::task::JoinHandle<()>) {
@@ -394,16 +379,6 @@ mod tests {
     /// A checker for a chain whose identifier is the default, as a test chain's is.
     fn checker() -> TransactionChecker {
         TransactionChecker::new(ChainIdentifier::default())
-    }
-
-    /// Write the `epochs` row of each `(epoch, protocol_version)` of `rows`, whose system state
-    /// has the reference gas price and the two-validator committee of [`genesis_system_state`].
-    async fn insert_epochs(mock: &MockBigtableServer, rows: &[(EpochId, u64)]) {
-        let genesis = genesis_system_state();
-        for (epoch, protocol_version) in rows {
-            let state = system_state_running(&genesis, *epoch, *protocol_version);
-            insert_epoch(mock, *epoch, &state).await;
-        }
     }
 
     /// The newest protocol version for `Chain::Unknown` in which `enabled` is false.
@@ -762,7 +737,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_an_epoch_without_a_system_state_this_binary_supports() {
         let mock = MockBigtableServer::new();
-        insert_epochs(&mock, &[(2, MAX + 1)]).await;
+        insert_epochs(&mock, &[(2, UNSUPPORTED)]).await;
         insert_epoch(
             &mock,
             3,
@@ -776,7 +751,10 @@ mod tests {
 
         for (epoch, message) in [
             (1, "epoch 1 has no system state".to_owned()),
-            (2, format!("protocol version {} is not supported", MAX + 1)),
+            (
+                2,
+                format!("protocol version {UNSUPPORTED} is not supported"),
+            ),
             (
                 3,
                 "the epochs row of epoch 3 holds the system state of epoch 4".to_owned(),

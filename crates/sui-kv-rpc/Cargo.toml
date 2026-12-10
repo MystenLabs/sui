@@ -37,8 +37,12 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 strum.workspace = true
+# Defines the transaction deny and verifier configs that simulations run under.
+sui-config.workspace = true
 # Submits transactions to validators with the TransactionDriver.
 sui-core.workspace = true
+# Builds the executor that simulates transactions in each epoch.
+sui-execution.workspace = true
 sui-futures.workspace = true
 sui-indexer-alt-framework-store-traits.workspace = true
 sui-inverted-index.workspace = true
