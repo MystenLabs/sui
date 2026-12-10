@@ -3416,6 +3416,8 @@ mod tests {
     use std::collections::BTreeMap;
     use sui_config::node::{ForkCrashBehavior, ForkRecoveryConfig};
     use sui_core::checkpoints::{CheckpointMetrics, CheckpointStore};
+    use sui_types::base_types::SuiAddress;
+    use sui_types::crypto::SignatureScheme;
     use sui_types::digests::{CheckpointDigest, TransactionDigest, TransactionEffectsDigest};
 
     #[test]
@@ -3467,6 +3469,46 @@ mod tests {
         assert_eq!(
             deny_config_broadcast_payload(&oversized, true, true, false, true),
             DenyConfigBroadcastAction::Skip,
+        );
+    }
+
+    #[test]
+    fn deny_config_broadcast_payload_checks_the_v1_encoding_when_v2_is_off() {
+        let populated = TransactionDenyRules {
+            package_publish_disabled: true,
+            ..Default::default()
+        };
+        let oversized = TransactionDenyRules {
+            zklogin_disabled_providers: std::iter::once(
+                "x".repeat(TransactionDenyRules::MAX_ZKLOGIN_PROVIDER_LENGTH + 1),
+            )
+            .collect(),
+            ..Default::default()
+        };
+        // The denied scheme puts V2 one entry over the limit, and V1 drops it.
+        let over_v2_entry_limit = TransactionDenyRules {
+            address_deny_list: (0..TransactionDenyRules::MAX_SHARE_ENTRIES)
+                .map(|_| SuiAddress::random_for_testing_only())
+                .collect(),
+            denied_signature_schemes: [SignatureScheme::ED25519.into()].into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            deny_config_broadcast_payload(&populated, true, true, false, false),
+            DenyConfigBroadcastAction::Broadcast(populated.clone()),
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&oversized, true, true, true, false),
+            DenyConfigBroadcastAction::Withdraw,
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&over_v2_entry_limit, true, true, false, false),
+            DenyConfigBroadcastAction::Broadcast(over_v2_entry_limit.clone()),
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&over_v2_entry_limit, true, true, true, true),
+            DenyConfigBroadcastAction::Withdraw,
         );
     }
 
