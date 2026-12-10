@@ -31,7 +31,6 @@ use sui_types::storage::ObjectKey;
 
 use crate::KvRpcServer;
 use crate::PackageResolver;
-use crate::admission::AdmittedView;
 use crate::bigtable_client::BigTableClient;
 use crate::config::{DEFAULT_RENDER_AHEAD, PipelineStage};
 use crate::pipeline::{
@@ -48,20 +47,15 @@ pub const MAX_BATCH_REQUESTS: usize = 1000;
 
 /// Serve `GetObject`. Without `objects_v2`, only latest and exact-version reads are served, from
 /// the `objects` table, whatever checkpoint wrote them. With it, every row comes from
-/// `objects_v2`, and a read bounded by a checkpoint or a version is planned as [`BoundedReads`]
-/// says. For a request that sent `x-sui-min-checkpoint`, with `objects_v2`, latest and
-/// exact-version reads are bounded by the served height too (see
-/// [`KvRpcServer::bounds_every_object_read`]); otherwise they read the newest rows. A
-/// `max_version` read counts versions up to the served height, with or without `at_checkpoint`,
-/// so a version written above the served height never answers it. A read that resolves to a
-/// deletion or wrap answers `NOT_FOUND`, with an `OBJECT_REMOVED` detail with `objects_v2` (see
+/// `objects_v2`, and every read is bounded by the served height and planned as [`BoundedReads`]
+/// says, so a version written above the served height never answers it. A read that resolves to
+/// a deletion or wrap answers `NOT_FOUND`, with an `OBJECT_REMOVED` detail with `objects_v2` (see
 /// [`respond`]). Every BigTable read goes through the request's limiter.
 pub(crate) async fn get_object(
     server: &KvRpcServer,
     request: tonic::Request<GetObjectRequest>,
 ) -> Result<GetObjectResponse, RpcError> {
     let served_height = ServedHeight::of(&request);
-    let bounds_every_read = server.bounds_every_object_read(&request);
     let mut request = request.into_inner();
     let read_mask = request.read_mask.take();
     let (requests, read_mask) =
@@ -70,8 +64,7 @@ pub(crate) async fn get_object(
     let object_id: ObjectID = address.into();
     let client = server.limited_client("GetObject");
     // Both checks fail the request whatever the object's state, so they come before the reads.
-    let bounded_reads =
-        server.bounded_reads(client.clone(), served_height, bounds_every_read, [selector])?;
+    let bounded_reads = server.bounded_reads(client.clone(), served_height, [selector])?;
     let objects = ObjectReads {
         client,
         version_only: needs_only_object_id_and_version(&read_mask),
@@ -100,15 +93,13 @@ pub(crate) async fn get_object(
 
 /// Serve a batch as its distinct lookups, read and rendered as they become ready:
 ///
-/// 1. Each lookup first learns which object row answers it, if any. Unless the request is bounded
-///    by its served height (see [`KvRpcServer::bounds_every_object_read`]), an exact version names
-///    its row, and a latest lookup reads its object with one reverse scan of `objects`, or one
-///    forward scan of `objects_v2` with `objects_v2`. A lookup bounded by a checkpoint or a
-///    version needs `objects_v2` and is planned as [`BoundedReads`] says: a `version` lookup
-///    bounded by `at_checkpoint` names its row, which counts only if it was written by then; a
-///    `max_version` lookup is answered by one scan of `objects_v2`; and an `at_checkpoint` lookup
-///    alone reads `object_versions_by_checkpoint` (see [`AtCheckpointReads`]) for the row that
-///    answers it.
+/// 1. Each lookup first learns which object row answers it, if any. Without `objects_v2`, an
+///    exact version names its row, and a latest lookup reads its object with one reverse scan of
+///    `objects`. With `objects_v2`, every lookup is bounded by the served height and planned as
+///    [`BoundedReads`] says: a `version` lookup names its row, which counts only if it was
+///    written by its `at_checkpoint`, or by the served height; a latest or `max_version` lookup
+///    is answered by one scan of `objects_v2`; and an `at_checkpoint` lookup alone reads
+///    `object_versions_by_checkpoint` (see [`AtCheckpointReads`]) for the row that answers it.
 ///    The scans run in groups of at most the `objects` stage's `max-seeks-per-read`, each group
 ///    one read of a [`pipelined_chunks`] stage, at most the stage's `concurrency` groups at a
 ///    time. Groups are taken in order; within the group being taken, each lookup's answer moves
@@ -139,7 +130,6 @@ pub(crate) async fn batch_get_objects(
     request: tonic::Request<BatchGetObjectsRequest>,
 ) -> Result<BatchGetObjectsResponse, RpcError> {
     let served_height = ServedHeight::of(&request);
-    let bounds_every_read = server.bounds_every_object_read(&request);
     let BatchGetObjectsRequest {
         requests,
         read_mask,
@@ -174,7 +164,6 @@ pub(crate) async fn batch_get_objects(
     let bounded_reads = server.bounded_reads(
         limited_client.clone(),
         served_height,
-        bounds_every_read,
         lookups.iter().map(|&(_, selector)| selector),
     )?;
     let objects = ObjectReads {
@@ -455,11 +444,11 @@ fn plan_lookup(
         .unwrap_or_else(|err| LookupPlan::Resolved(ObjectsStageInput::Failed(err)))
 }
 
-/// [`plan_lookup`]'s plan, or the error the lookup fails with. A selector that picks its version
-/// by a bound reads as `bounded_reads` says, and so does every selector of a request bounded by
-/// its served height: its latest read is planned as a `max_version` read with no bound on the
-/// version, and its exact-version read as that version with `at_checkpoint` at the served
-/// height. The caller's `NOT_FOUND` names the request's own selector.
+/// [`plan_lookup`]'s plan, or the error the lookup fails with. With `bounded_reads`, which
+/// `objects_v2` instances have for every request, a lookup reads as it says: a latest read is
+/// planned as a `max_version` read with no bound on the version, and an exact-version read as
+/// that version with `at_checkpoint` at the served height. The caller's `NOT_FOUND` names the
+/// request's own selector.
 ///
 /// A `version` bounded by `at_checkpoint` names its row at once. A `max_version` read counts
 /// versions up to the served height, and its `at_checkpoint` defaults to it. An `at_checkpoint`
@@ -470,19 +459,17 @@ fn plan_selector(
     bounded_reads: Option<&BoundedReads>,
 ) -> Result<LookupPlan, RpcError> {
     let selector = match (selector, bounded_reads) {
-        (ObjectSelector::Latest, Some(reads)) if reads.bounds_every_read => {
-            ObjectSelector::MaxVersion {
-                max_version: u64::MAX,
-                at_checkpoint: None,
-            }
-        }
+        (ObjectSelector::Latest, Some(_)) => ObjectSelector::MaxVersion {
+            max_version: u64::MAX,
+            at_checkpoint: None,
+        },
         (
             ObjectSelector::Version {
                 version,
                 at_checkpoint: None,
             },
             Some(reads),
-        ) if reads.bounds_every_read => ObjectSelector::Version {
+        ) => ObjectSelector::Version {
             version,
             at_checkpoint: Some(reads.served_height.checkpoint),
         },
@@ -758,9 +745,6 @@ pub(super) struct BoundedReads {
     /// The version index, for the lookups that read it; `None` when no lookup of the request
     /// does.
     version_index: Option<Arc<AtCheckpointReads>>,
-    /// Whether every lookup of the request is bounded by the served height, latest and
-    /// exact-version reads included (see [`KvRpcServer::bounds_every_object_read`]).
-    bounds_every_read: bool,
 }
 
 impl BoundedReads {
@@ -784,29 +768,21 @@ pub(super) struct AtCheckpointReads {
 }
 
 impl KvRpcServer {
-    /// Whether every object read of `request` is bounded by its served height, latest and
-    /// exact-version reads included: the request sent `x-sui-min-checkpoint`, and the instance
-    /// serves `objects_v2`, whose rows carry the checkpoint that wrote them. A client that has
-    /// not asked for monotonic reads, or an instance without `objects_v2`, gets latest and
-    /// exact-version reads of the newest rows, so a client finds a version it learned of
-    /// elsewhere as soon as its row is written.
-    fn bounds_every_object_read<T>(&self, request: &tonic::Request<T>) -> bool {
-        self.alpha_features.objects_v2 && AdmittedView::is_monotonic_read(request)
-    }
-
-    /// How the lookups of a request that pick their versions by `selectors` read when bounded by
-    /// a checkpoint or a version, or `None` if no lookup is. With `bounds_every_read`, every
-    /// lookup is (see [`Self::bounds_every_object_read`]). `Unimplemented` / `NOT_SERVED_HERE`
-    /// (cause `disabled_by_config`) without `objects_v2`, as [`Self::at_checkpoint_reads`] says,
-    /// and `Unavailable` if the request was admitted without a served height.
+    /// How the lookups of a request that pick their versions by `selectors` read at the served
+    /// height. With `objects_v2`, every request's lookups are bounded by it, latest and
+    /// exact-version reads included: `objects_v2` rows carry the checkpoint that wrote them, so
+    /// the bound costs no read. Without it, `None` for a request whose lookups are all latest or
+    /// exact-version reads, which read the newest rows of `objects`, and `Unimplemented` /
+    /// `NOT_SERVED_HERE` (cause `disabled_by_config`) for any other, as
+    /// [`Self::at_checkpoint_reads`] says. `Unavailable` if the request was admitted without a
+    /// served height.
     fn bounded_reads(
         &self,
         client: BigTableClient,
         served_height: Result<ServedHeight, RpcError>,
-        bounds_every_read: bool,
         selectors: impl IntoIterator<Item = ObjectSelector>,
     ) -> Result<Option<BoundedReads>, RpcError> {
-        let mut bounded = bounds_every_read;
+        let mut bounded = self.alpha_features.objects_v2;
         let mut reads_version_index = false;
         for selector in selectors {
             bounded |= selector.selects_version_by_bound();
@@ -820,7 +796,6 @@ impl KvRpcServer {
             served_height,
             version_index: reads_version_index
                 .then(|| Arc::new(AtCheckpointReads::new(client, served_height))),
-            bounds_every_read,
         }))
     }
 
@@ -1758,122 +1733,110 @@ mod tests {
         mock_server.abort();
     }
 
-    /// For a request that sent `x-sui-min-checkpoint` to an instance with `objects_v2`, latest and
-    /// exact-version reads are bounded by the served height, with and without object contents,
-    /// single and batched: a version written above it does not answer a latest read, which
-    /// answers the version before it, and an exact read of it is `NOT_FOUND`, until the served
-    /// height reaches it. A deletion at or below the served height answers a latest read
-    /// `NOT_FOUND`. A request without the header, and every request to an instance without
-    /// `objects_v2`, gets the newest rows in the tables, whatever the served height: a client that
-    /// has not asked for monotonic reads finds a version as soon as its row is written.
+    /// On an instance with `objects_v2`, latest and exact-version reads are bounded by the served
+    /// height, with and without object contents, single and batched: a version written above it
+    /// does not answer a latest read, which answers the version before it, and an exact read of
+    /// it is `NOT_FOUND`, until the served height reaches it. A deletion at or below the served
+    /// height answers a latest read `NOT_FOUND`. Without `objects_v2`, they read the newest rows
+    /// of `objects`, whatever the served height.
     #[tokio::test]
     async fn test_latest_and_exact_reads_are_bounded_by_the_served_height() {
         for alpha_features in [OBJECTS_V2, AlphaFeatures::default()] {
-            for monotonic_read in [true, false] {
-                let bounded = alpha_features.objects_v2 && monotonic_read;
-                for served in [15, 19, 20, 25] {
-                    let mock = MockBigtableServer::new();
-                    let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
-                    let kv_rpc = start_kv_rpc_at_heights(
-                        addr,
-                        StagesConfig::default(),
-                        alpha_features,
-                        |_| served,
-                    )
+            let bounded = alpha_features.objects_v2;
+            for served in [15, 19, 20, 25] {
+                let mock = MockBigtableServer::new();
+                let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+                let kv_rpc =
+                    start_kv_rpc_at_heights(addr, StagesConfig::default(), alpha_features, |_| {
+                        served
+                    })
                     .await;
-                    // `mutated` is live at version 5 from checkpoint 10 and at version 8 from
-                    // checkpoint 20; `deleted` is live at version 5 from checkpoint 10 and deleted
-                    // at version 6 in checkpoint 20; `created` is created at version 2 in
-                    // checkpoint 20.
-                    let mutated = ObjectID::random();
-                    insert_history(
-                        &mock,
-                        mutated,
-                        &[(10, 5, ObjectStatus::Live), (20, 8, ObjectStatus::Live)],
-                    )
-                    .await;
-                    let deleted = ObjectID::random();
-                    insert_history(
-                        &mock,
-                        deleted,
-                        &[(10, 5, ObjectStatus::Live), (20, 6, ObjectStatus::Deleted)],
-                    )
-                    .await;
-                    let created = ObjectID::random();
-                    insert_history(&mock, created, &[(20, 2, ObjectStatus::Live)]).await;
+                // `mutated` is live at version 5 from checkpoint 10 and at version 8 from
+                // checkpoint 20; `deleted` is live at version 5 from checkpoint 10 and deleted
+                // at version 6 in checkpoint 20; `created` is created at version 2 in
+                // checkpoint 20.
+                let mutated = ObjectID::random();
+                insert_history(
+                    &mock,
+                    mutated,
+                    &[(10, 5, ObjectStatus::Live), (20, 8, ObjectStatus::Live)],
+                )
+                .await;
+                let deleted = ObjectID::random();
+                insert_history(
+                    &mock,
+                    deleted,
+                    &[(10, 5, ObjectStatus::Live), (20, 6, ObjectStatus::Deleted)],
+                )
+                .await;
+                let created = ObjectID::random();
+                insert_history(&mock, created, &[(20, 2, ObjectStatus::Live)]).await;
 
-                    let reached = !bounded || served >= 20;
-                    let not_found = Err(tonic::Code::NotFound);
-                    let mut cases = vec![
-                        (
-                            selector_request(mutated, None, None, None),
-                            if reached { Ok(8) } else { Ok(5) },
-                        ),
-                        (
-                            selector_request(mutated, Some(8), None, None),
-                            if reached { Ok(8) } else { not_found },
-                        ),
-                        (selector_request(mutated, Some(5), None, None), Ok(5)),
-                        (
-                            selector_request(deleted, None, None, None),
-                            if reached { not_found } else { Ok(5) },
-                        ),
-                        (selector_request(deleted, Some(6), None, None), not_found),
-                        (selector_request(deleted, Some(5), None, None), Ok(5)),
-                        (
-                            selector_request(created, None, None, None),
-                            if reached { Ok(2) } else { not_found },
-                        ),
-                        (
-                            selector_request(created, Some(2), None, None),
-                            if reached { Ok(2) } else { not_found },
-                        ),
-                    ];
-                    // An exact read bounded by an `at_checkpoint` of its own keeps that bound,
-                    // below the served height too: the served height never loosens it.
-                    if alpha_features.objects_v2 {
-                        cases.push((
-                            selector_request(mutated, Some(8), None, Some(15)),
-                            not_found,
-                        ));
+                let reached = !bounded || served >= 20;
+                let not_found = Err(tonic::Code::NotFound);
+                let mut cases = vec![
+                    (
+                        selector_request(mutated, None, None, None),
+                        if reached { Ok(8) } else { Ok(5) },
+                    ),
+                    (
+                        selector_request(mutated, Some(8), None, None),
+                        if reached { Ok(8) } else { not_found },
+                    ),
+                    (selector_request(mutated, Some(5), None, None), Ok(5)),
+                    (
+                        selector_request(deleted, None, None, None),
+                        if reached { not_found } else { Ok(5) },
+                    ),
+                    (selector_request(deleted, Some(6), None, None), not_found),
+                    (selector_request(deleted, Some(5), None, None), Ok(5)),
+                    (
+                        selector_request(created, None, None, None),
+                        if reached { Ok(2) } else { not_found },
+                    ),
+                    (
+                        selector_request(created, Some(2), None, None),
+                        if reached { Ok(2) } else { not_found },
+                    ),
+                ];
+                // An exact read bounded by an `at_checkpoint` of its own keeps that bound,
+                // below the served height too: the served height never loosens it.
+                if alpha_features.objects_v2 {
+                    cases.push((
+                        selector_request(mutated, Some(8), None, Some(15)),
+                        not_found,
+                    ));
+                }
+
+                for paths in [
+                    &["object_id", "version"][..],
+                    &["object_id", "version", "digest"],
+                ] {
+                    let context = format!("{alpha_features:?}, served {served}, {paths:?}");
+                    for (req, expected) in &cases {
+                        let mut req = req.clone();
+                        req.read_mask = Some(mask(paths));
+                        let request = kv_rpc.admitted_request(req.clone());
+                        let outcome = single_outcome(get_object(&kv_rpc, request).await);
+                        assert_eq!(&outcome, expected, "GetObject {context}: {req:?}");
                     }
 
-                    for paths in [
-                        &["object_id", "version"][..],
-                        &["object_id", "version", "digest"],
-                    ] {
-                        let context = format!(
-                            "{alpha_features:?}, monotonic read {monotonic_read}, served \
-                             {served}, {paths:?}"
-                        );
-                        for (req, expected) in &cases {
-                            let mut req = req.clone();
-                            req.read_mask = Some(mask(paths));
-                            let request = kv_rpc.admitted_request_with(req.clone(), monotonic_read);
-                            let outcome = single_outcome(get_object(&kv_rpc, request).await);
-                            assert_eq!(&outcome, expected, "GetObject {context}: {req:?}");
-                        }
-
-                        let mut batch = BatchGetObjectsRequest::default();
-                        batch.requests = cases.iter().map(|(req, _)| req.clone()).collect();
-                        batch.read_mask = Some(mask(paths));
-                        let items = batch_get_objects(
-                            &kv_rpc,
-                            kv_rpc.admitted_request_with(batch, monotonic_read),
-                        )
+                    let mut batch = BatchGetObjectsRequest::default();
+                    batch.requests = cases.iter().map(|(req, _)| req.clone()).collect();
+                    batch.read_mask = Some(mask(paths));
+                    let items = batch_get_objects(&kv_rpc, kv_rpc.admitted_request(batch))
                         .await
                         .unwrap()
                         .objects;
-                        for (item, (req, expected)) in items.iter().zip_debug_eq(&cases) {
-                            assert_eq!(
-                                &batch_outcome(item),
-                                expected,
-                                "BatchGetObjects {context}: {req:?}"
-                            );
-                        }
+                    for (item, (req, expected)) in items.iter().zip_debug_eq(&cases) {
+                        assert_eq!(
+                            &batch_outcome(item),
+                            expected,
+                            "BatchGetObjects {context}: {req:?}"
+                        );
                     }
-                    mock_server.abort();
                 }
+                mock_server.abort();
             }
         }
     }
@@ -1888,8 +1851,8 @@ mod tests {
     /// - `max_version` with `at_checkpoint`: 1 `objects_v2` scan; 3.
     /// - `at_checkpoint`: 1 version index scan, then 1 `objects_v2` multi-get; 3 index scans and
     ///   1 multi-get.
-    /// - latest and `version` of a request that sent `x-sui-min-checkpoint`, bounded by the served
-    ///   height: the same reads as without the header.
+    ///
+    /// Latest and `version` reads are bounded by the served height at no extra read.
     ///
     /// No lookup reads the `objects` table.
     #[tokio::test]
@@ -1914,44 +1877,21 @@ mod tests {
         }
         let index = object_versions_by_checkpoint::NAME;
         let rows = objects_v2::NAME;
-        // (version, max_version, at_checkpoint), whether the request sent `x-sui-min-checkpoint`,
-        // the version it answers, and the reads of one lookup and of three, by table.
+        // (version, max_version, at_checkpoint), the version it answers, and the reads of one
+        // lookup and of three, by table.
         type Reads<'a> = &'a [(&'static str, usize)];
         type Selector = (Option<u64>, Option<u64>, Option<u64>);
-        let cases: [(Selector, bool, u64, [Reads<'_>; 2]); 8] = [
-            ((None, None, None), false, 9, [&[(rows, 1)], &[(rows, 3)]]),
-            (
-                (Some(4), None, None),
-                false,
-                4,
-                [&[(rows, 1)], &[(rows, 1)]],
-            ),
-            (
-                (Some(4), None, Some(5)),
-                false,
-                4,
-                [&[(rows, 1)], &[(rows, 1)]],
-            ),
-            (
-                (None, Some(6), None),
-                false,
-                6,
-                [&[(rows, 1)], &[(rows, 3)]],
-            ),
-            (
-                (None, Some(5), Some(5)),
-                false,
-                4,
-                [&[(rows, 1)], &[(rows, 3)]],
-            ),
+        let cases: [(Selector, u64, [Reads<'_>; 2]); 6] = [
+            ((None, None, None), 9, [&[(rows, 1)], &[(rows, 3)]]),
+            ((Some(4), None, None), 4, [&[(rows, 1)], &[(rows, 1)]]),
+            ((Some(4), None, Some(5)), 4, [&[(rows, 1)], &[(rows, 1)]]),
+            ((None, Some(6), None), 6, [&[(rows, 1)], &[(rows, 3)]]),
+            ((None, Some(5), Some(5)), 4, [&[(rows, 1)], &[(rows, 3)]]),
             (
                 (None, None, Some(5)),
-                false,
                 6,
                 [&[(index, 1), (rows, 1)], &[(index, 3), (rows, 1)]],
             ),
-            ((None, None, None), true, 9, [&[(rows, 1)], &[(rows, 3)]]),
-            ((Some(4), None, None), true, 4, [&[(rows, 1)], &[(rows, 1)]]),
         ];
         // The reads of the object tables since the last clear, by table.
         let reads = async || {
@@ -1971,31 +1911,21 @@ mod tests {
                 .collect()
         };
 
-        for ((version, max_version, at_checkpoint), monotonic_read, answer, [single, batched]) in
-            &cases
-        {
-            let context = format!("{version:?} {max_version:?} {at_checkpoint:?} {monotonic_read}");
+        for ((version, max_version, at_checkpoint), answer, [single, batched]) in &cases {
+            let context = format!("{version:?} {max_version:?} {at_checkpoint:?}");
             let request = |id| selector_request(id, *version, *max_version, *at_checkpoint);
             reads().await;
-            let outcome = single_outcome(
-                get_object(
-                    &kv_rpc,
-                    kv_rpc.admitted_request_with(request(ids[0]), *monotonic_read),
-                )
-                .await,
-            );
+            let outcome =
+                single_outcome(get_object(&kv_rpc, kv_rpc.admitted_request(request(ids[0]))).await);
             assert_eq!(outcome, Ok(*answer), "GetObject {context}");
             assert_eq!(reads().await, expected_reads(single), "GetObject {context}");
 
             let mut batch = BatchGetObjectsRequest::default();
             batch.requests = ids.map(request).to_vec();
-            let items = batch_get_objects(
-                &kv_rpc,
-                kv_rpc.admitted_request_with(batch, *monotonic_read),
-            )
-            .await
-            .unwrap()
-            .objects;
+            let items = batch_get_objects(&kv_rpc, kv_rpc.admitted_request(batch))
+                .await
+                .unwrap()
+                .objects;
             for item in &items {
                 assert_eq!(
                     batch_outcome(item),

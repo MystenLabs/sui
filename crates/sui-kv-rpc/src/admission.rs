@@ -28,10 +28,9 @@
 //! that checkpoint in `x-sui-checkpoint-height`, with its epoch and timestamp, whether the
 //! request asked for a floor or not; a streamed response carries them in its initial metadata. A
 //! client raises its floor to it. A request without the header admitted before the replica has a
-//! height gets no height header. The answer to a request that sent the header holds no data
-//! above that checkpoint, on an instance with `enable-objects-v2`. Latest and exact-version
-//! object reads of a request without the header, and of every request on an instance without
-//! `enable-objects-v2`, read the newest rows unbounded, so they can return a version written
+//! height gets no height header. On an instance with `enable-objects-v2`, an answer holds no
+//! data above that checkpoint. Without it, latest and exact-version object reads return the
+//! newest rows of `objects`, which carry no checkpoint, so they can return a version written
 //! above it. Refusals by this layer carry no height header: the floor refusal reports the
 //! replica's height in its error details.
 //!
@@ -71,13 +70,9 @@ use crate::served_watermarks::Watermark;
 pub use sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
 
 /// The watermark a request is served at: the lowest watermark of the pipelines its method reads,
-/// `None` if the replica had no served watermarks when [`AdmissionLayer`] admitted the request;
-/// and whether the request asked for a monotonic read by sending [`X_SUI_MIN_CHECKPOINT`].
+/// `None` if the replica had no served watermarks when [`AdmissionLayer`] admitted the request.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AdmittedView {
-    watermark: Option<Watermark>,
-    monotonic_read: bool,
-}
+pub(crate) struct AdmittedView(Option<Watermark>);
 
 impl AdmittedView {
     /// The watermark `request` is served at. `Unavailable` / `NOT_READY` (`starting`) if the
@@ -90,16 +85,7 @@ impl AdmittedView {
                 "request reached its handler without being admitted",
             )
         })?;
-        admitted.watermark.ok_or_else(no_served_height_yet)
-    }
-
-    /// Whether `request` asked for a monotonic read: it sent [`X_SUI_MIN_CHECKPOINT`], so it was
-    /// admitted at a watermark at or above its floor.
-    pub(crate) fn is_monotonic_read<T>(request: &tonic::Request<T>) -> bool {
-        request
-            .extensions()
-            .get::<Self>()
-            .is_some_and(|admitted| admitted.monotonic_read)
+        admitted.0.ok_or_else(no_served_height_yet)
     }
 }
 
@@ -194,7 +180,7 @@ where
                 Ok(admitted) => {
                     request.extensions_mut().insert(admitted);
                     let mut response = ready_inner.call(request).await?;
-                    if let Some(watermark) = admitted.watermark {
+                    if let Some(watermark) = admitted.0 {
                         stamp_served_height(response.headers_mut(), watermark);
                     }
                     response
@@ -240,21 +226,14 @@ async fn admit(
         served.as_ref().map(|served| served.watermark(pipelines))
     };
     let Some(floor) = min_checkpoint_from_headers(headers)? else {
-        return Ok(AdmittedView {
-            watermark: watermark_of(&watermarks.borrow()),
-            monotonic_read: false,
-        });
-    };
-    let admitted_at = |watermark| AdmittedView {
-        watermark: Some(watermark),
-        monotonic_read: true,
+        return Ok(AdmittedView(watermark_of(&watermarks.borrow())));
     };
 
     let Some(current) = watermark_of(&watermarks.borrow_and_update()) else {
         return Err(no_served_height_yet().into());
     };
     if current.checkpoint >= floor {
-        return Ok(admitted_at(current));
+        return Ok(AdmittedView(Some(current)));
     }
 
     let catch_up = async {
@@ -275,7 +254,7 @@ async fn admit(
         Ok(Err(_)) | Err(_) => watermark_of(&watermarks.borrow()),
     };
     match reached {
-        Some(watermark) if watermark.checkpoint >= floor => Ok(admitted_at(watermark)),
+        Some(watermark) if watermark.checkpoint >= floor => Ok(AdmittedView(Some(watermark))),
         watermark => {
             Err(floor_not_reached(floor, watermark.map(|watermark| watermark.checkpoint)).into())
         }
@@ -288,21 +267,10 @@ impl crate::KvRpcServer {
     /// [`AdmissionLayer`] admits a request without [`X_SUI_MIN_CHECKPOINT`] to a method that
     /// reads every pipeline.
     pub(crate) fn admitted_request<T>(&self, message: T) -> tonic::Request<T> {
-        self.admitted_request_with(message, false)
-    }
-
-    /// [`Self::admitted_request`], for a request that sent [`X_SUI_MIN_CHECKPOINT`], with a floor
-    /// the replica's current watermarks already reach, if `monotonic_read`.
-    pub(crate) fn admitted_request_with<T>(
-        &self,
-        message: T,
-        monotonic_read: bool,
-    ) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        request.extensions_mut().insert(AdmittedView {
-            watermark: self.cache.borrow().as_ref().map(ServedWatermarks::lowest),
-            monotonic_read,
-        });
+        request.extensions_mut().insert(AdmittedView(
+            self.cache.borrow().as_ref().map(ServedWatermarks::lowest),
+        ));
         request
     }
 }
@@ -363,7 +331,7 @@ mod tests {
                 let admitted = request
                     .extensions()
                     .get::<AdmittedView>()
-                    .and_then(|admitted| admitted.watermark)
+                    .and_then(|admitted| admitted.0)
                     .map(|watermark| watermark.checkpoint);
                 Ok::<_, Infallible>(http::Response::new(admitted))
             },
@@ -415,30 +383,6 @@ mod tests {
             response.extensions().get::<MonotonicReadWait>(),
             Some(&MonotonicReadWait(Duration::from_millis(100)))
         );
-    }
-
-    /// A request is admitted as a monotonic read exactly when it sends [`X_SUI_MIN_CHECKPOINT`],
-    /// a floor of 0 included, so its handler bounds every read by its served height.
-    #[tokio::test(start_paused = true)]
-    async fn only_requests_with_a_floor_are_monotonic_reads() {
-        let (_publish, served) = watch::channel(event_bitmap_lagging(9, 4));
-        let admission = AdmissionLayer::new(served, Duration::from_secs(5)).layer(service_fn(
-            |request: http::Request<()>| async move {
-                let monotonic_read = request
-                    .extensions()
-                    .get::<AdmittedView>()
-                    .map(|admitted| admitted.monotonic_read);
-                Ok::<_, Infallible>(http::Response::new(monotonic_read))
-            },
-        ));
-        for (floor, expected) in [(None, false), (Some(0), true), (Some(9), true)] {
-            let response = admission
-                .clone()
-                .oneshot(request(GET_OBJECT, floor))
-                .await
-                .unwrap();
-            assert_eq!(*response.body(), Some(expected), "floor {floor:?}");
-        }
     }
 
     /// The refusal of a request to `path` with floor `floor` by a replica whose served watermarks
