@@ -3,13 +3,14 @@
 
 //! `TransactionExecutionService` on kv-rpc.
 //!
-//! `ExecuteTransaction` verifies each transaction's user signatures under the served epoch's rules
-//! (see [`crate::transaction_checks`]), submits it to validators through the transaction driver
-//! that [`crate::KvRpcServer::start_service`] starts when `enable-execute-transaction` is on, and
-//! answers as soon as the driver has certified effects. It renders the response from what
-//! validators return, as a fullnode does, because no indexed checkpoint holds the transaction
-//! yet: `checkpoint` and `timestamp` stay unset. Without a driver it refuses with `Unimplemented`
-//! (`NOT_SERVED_HERE`, cause `disabled_by_config`), as kv-rpc refuses its disabled alpha features.
+//! `ExecuteTransaction` verifies each transaction's user signatures and runs its validity checks
+//! under the served epoch's rules (see [`crate::transaction_checks`]), submits it to validators
+//! through the transaction driver that [`crate::KvRpcServer::start_service`] starts when
+//! `enable-execute-transaction` is on, and answers as soon as the driver has certified effects. It
+//! renders the response from what validators return, as a fullnode does, because no indexed
+//! checkpoint holds the transaction yet: `checkpoint` and `timestamp` stay unset. Without a driver
+//! it refuses with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`), as kv-rpc
+//! refuses its disabled alpha features.
 //!
 //! A fullnode resolves the clever error of a Move abort against its latest state. kv-rpc resolves
 //! it as of the transaction's epoch instead, as it does for an indexed transaction. An abort in a
@@ -96,12 +97,12 @@ impl TransactionExecutionService for KvRpcServer {
     }
 }
 
-/// Validate `request`, verify its user signatures with `checks` as validators running the
-/// served epoch do, submit its transaction through `submitter`, and render what validators return
-/// under the request's read mask. An invalid request is refused before `served`, which a replica
-/// without a served height does not have, is needed. Packages resolve from the transaction's own
-/// objects first, and then from `package_store`. A signature error or a submission error maps to
-/// its status as on a fullnode, and a transaction whose signatures fail is never submitted.
+/// Validate `request`, check its transaction with `checks` as validators running the served epoch
+/// check it, submit the transaction through `submitter`, and render what validators return under
+/// the request's read mask. An invalid request is refused before `served`, which a replica without
+/// a served height does not have, is needed. Packages resolve from the transaction's own objects
+/// first, and then from `package_store`. A check error or a submission error maps to its status as
+/// on a fullnode, and a transaction that fails a check is never submitted.
 ///
 /// Read-only consensus inputs are read through `client` only to set the `object_type` of their
 /// unchanged consensus entries in the effects, as a fullnode reads them from its store. An input
@@ -263,6 +264,8 @@ mod tests {
     use sui_types::move_package::MovePackage;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::transaction::Transaction;
+    use sui_types::transaction::TransactionDataAPI;
+    use sui_types::transaction::TransactionKind;
     use sui_types::transaction_driver_types::EffectsFinalityInfo;
     use sui_types::transaction_driver_types::TransactionSubmissionError;
 
@@ -278,8 +281,10 @@ mod tests {
     use crate::clever_error::testing::move_abort;
     use crate::render::transaction_to_response;
     use crate::tests::local_address;
+    use crate::transaction_driver::tests::genesis_system_state;
+    use crate::transaction_driver::tests::insert_epoch;
+    use crate::transaction_driver::tests::system_state_running;
     use crate::v2::test_utils::insert_address_aliases;
-    use crate::v2::test_utils::insert_epoch_protocol_version;
     use crate::v2::test_utils::insert_object;
     use crate::v2::test_utils::response_object_keys;
     use crate::v2::test_utils::start_kv_rpc;
@@ -441,6 +446,9 @@ mod tests {
     /// The index of the executed transaction in [`executed_checkpoint`].
     const EXECUTED: usize = 1;
 
+    /// A gas budget that the newest protocol accepts at the checkpoint builder's gas price of 1.
+    const GAS_BUDGET: u64 = 1_000_000;
+
     /// Object 1 is owned, object 2 is shared, and object 3 is a coin the executed transaction
     /// creates.
     const OWNED: u64 = 1;
@@ -490,8 +498,12 @@ mod tests {
     /// A checkpoint whose first transaction creates the owned and the shared object, and whose
     /// second (executed) transaction mutates the owned object, reads the shared object, creates a
     /// coin, and emits a `Bar` event of `package`.
+    ///
+    /// The executed transaction has a gas budget of [`GAS_BUDGET`], and its effects name its
+    /// digest. The builder gives each transaction a gas budget of 1, which fails the validity
+    /// checks `ExecuteTransaction` runs before it submits a transaction.
     fn executed_checkpoint(package: &Object) -> Checkpoint {
-        TestCheckpointBuilder::new(0)
+        let mut checkpoint = TestCheckpointBuilder::new(0)
             .start_transaction(0)
             .create_owned_object(OWNED)
             .create_shared_object(SHARED)
@@ -502,7 +514,11 @@ mod tests {
             .create_sui_object(3, 1_000)
             .with_events(vec![bar_event(package, 42)])
             .finish_transaction()
-            .build_checkpoint()
+            .build_checkpoint();
+        let executed = &mut checkpoint.transactions[EXECUTED];
+        executed.transaction.gas_data_mut().budget = GAS_BUDGET;
+        *executed.effects.transaction_digest_mut_for_testing() = executed.transaction.digest();
+        checkpoint
     }
 
     /// The key that signs for the checkpoint builder's sender, which has no key of its own, and
@@ -623,7 +639,9 @@ mod tests {
         mock: &MockBigtableServer,
         result: Result<QuorumTransactionResponse, TransactionSubmissionError>,
     ) -> (KvRpcServer, Arc<FakeSubmitter>, tokio::task::JoinHandle<()>) {
-        insert_epoch_protocol_version(mock, 0, ProtocolVersion::MAX.as_u64()).await;
+        let epoch_0 =
+            system_state_running(&genesis_system_state(), 0, ProtocolVersion::MAX.as_u64());
+        insert_epoch(mock, 0, &epoch_0).await;
         insert_address_aliases(
             mock,
             TestCheckpointBuilder::derive_address(0),
@@ -1037,6 +1055,34 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
         assert!(
             status.message().starts_with("Invalid user signature: "),
+            "{status:?}"
+        );
+        assert!(submitter.submitted.lock().unwrap().is_empty());
+    }
+
+    /// A transaction whose signature verifies but that fails its validity checks, as a system
+    /// transaction does, is refused before it is submitted, with the status a fullnode refuses it
+    /// with.
+    #[tokio::test]
+    async fn refuses_an_invalid_transaction_without_submitting() {
+        let package = unindexed_package();
+        let checkpoint = executed_checkpoint(&package);
+        let mut data = checkpoint.transactions[EXECUTED].transaction.clone();
+        *data.kind_mut() = TransactionKind::EndOfEpochTransaction(vec![]);
+        let transaction = Transaction::from_data_and_signer(data, vec![&sender_key().1]);
+        let mock = MockBigtableServer::new();
+        let (server, submitter, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let status = execute(&server, request(&transaction, None))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(
+            status
+                .message()
+                .contains("SenderSignedData must not contain system transaction"),
             "{status:?}"
         );
         assert!(submitter.submitted.lock().unwrap().is_empty());
