@@ -24,6 +24,16 @@
 //! RPC metrics split the wait out of the request's latency. Requests without the header are
 //! admitted at whatever view the replica holds.
 //!
+//! Every response to a request admitted at a height, answers and handler errors alike, carries
+//! that checkpoint in `x-sui-checkpoint-height`, with its epoch and timestamp, whether the
+//! request asked for a floor or not; a streamed response carries them in its initial metadata. A
+//! client raises its floor to it. A request without the header admitted before the replica has a
+//! height gets no height header. On an instance with `enable-objects-v2`, an answer holds no
+//! data above that checkpoint. Without it, latest and exact-version object reads return the
+//! newest rows of `objects`, which carry no checkpoint, so they can return a version written
+//! above it. Refusals by this layer carry no height header: the floor refusal reports the
+//! replica's height in its error details.
+//!
 //! The header is a floor on the view, not a request to read *as of* that checkpoint: an answer may
 //! be newer, never older. A path outside the method table waits for every served pipeline, so the
 //! guarantee a caller gets does not depend on which method they called.
@@ -35,12 +45,18 @@ use std::task::Poll;
 use std::time::Duration;
 
 use http::HeaderMap;
+use http::HeaderValue;
+use sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+use sui_rpc::headers::X_SUI_EPOCH;
+use sui_rpc::headers::X_SUI_TIMESTAMP;
+use sui_rpc::headers::X_SUI_TIMESTAMP_MS;
 use sui_rpc_api::NotReadyCause;
 use sui_rpc_api::RpcError;
 use sui_rpc_api::monotonic_read::MonotonicReadWait;
 use sui_rpc_api::monotonic_read::floor_not_reached;
 use sui_rpc_api::monotonic_read::min_checkpoint_from_headers;
 use sui_rpc_api::not_ready;
+use sui_rpc_api::proto::timestamp_ms_to_proto;
 use tokio::sync::watch;
 use tonic::Status;
 use tower::Layer;
@@ -163,7 +179,11 @@ where
             let mut response = match admitted {
                 Ok(admitted) => {
                     request.extensions_mut().insert(admitted);
-                    ready_inner.call(request).await?
+                    let mut response = ready_inner.call(request).await?;
+                    if let Some(watermark) = admitted.0 {
+                        stamp_served_height(response.headers_mut(), watermark);
+                    }
+                    response
                 }
                 Err(status) => status.into_http(),
             };
@@ -173,6 +193,19 @@ where
             Ok(response)
         })
     }
+}
+
+/// Writes `watermark`, the view a request was served at, into its response's `headers`: the
+/// checkpoint, its epoch, and its timestamp in milliseconds and in RFC 3339.
+fn stamp_served_height(headers: &mut HeaderMap, watermark: Watermark) {
+    headers.insert(X_SUI_CHECKPOINT_HEIGHT, watermark.checkpoint.into());
+    headers.insert(X_SUI_EPOCH, watermark.epoch.into());
+    headers.insert(X_SUI_TIMESTAMP_MS, watermark.timestamp_ms.into());
+    headers.insert(
+        X_SUI_TIMESTAMP,
+        HeaderValue::try_from(timestamp_ms_to_proto(watermark.timestamp_ms).to_string())
+            .expect("an RFC 3339 timestamp is a valid header value"),
+    );
 }
 
 /// The watermark a request with `headers`, whose method reads `pipelines`, is served at. Without
@@ -306,7 +339,8 @@ mod tests {
     }
 
     /// A lagging pipeline holds back only the methods that read it, and every request, with the
-    /// header or without, is served at the height of its own method.
+    /// header or without, is served at the height of its own method, which its response carries
+    /// in `x-sui-checkpoint-height`. A held request carries the height that reached its floor.
     #[tokio::test(start_paused = true)]
     async fn lagging_pipeline_holds_back_only_the_methods_that_read_it() {
         let (publish, served) = watch::channel(event_bitmap_lagging(9, 4));
@@ -316,6 +350,10 @@ mod tests {
             async move {
                 let response = admission.oneshot(request(path, floor)).await.unwrap();
                 assert_eq!(response.extensions().get::<MonotonicReadWait>(), None);
+                assert_eq!(
+                    response.headers()[X_SUI_CHECKPOINT_HEIGHT],
+                    HeaderValue::from(response.body().unwrap())
+                );
                 *response.body()
             }
         };
@@ -337,6 +375,10 @@ mod tests {
         publish.send_replace(event_bitmap_lagging(12, 9));
         let response = response.await.unwrap();
         assert_eq!(*response.body(), Some(9));
+        assert_eq!(
+            response.headers()[X_SUI_CHECKPOINT_HEIGHT],
+            HeaderValue::from(9u64)
+        );
         assert_eq!(
             response.extensions().get::<MonotonicReadWait>(),
             Some(&MonotonicReadWait(Duration::from_millis(100)))
