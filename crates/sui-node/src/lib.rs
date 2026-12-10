@@ -712,6 +712,11 @@ impl SuiNode {
 
         info!("created epoch store");
         checkpoint_store.record_epoch_pq_committee(epoch_store.epoch_start_state())?;
+        // Every node keeps the post-quantum checkpoint tree of its epoch, so that it can build
+        // certificates of the epoch's checkpoints for state sync.
+        if let Some(checkpoint_witnesses) = epoch_store.checkpoint_witnesses() {
+            checkpoint_witnesses.start(checkpoint_store.clone());
+        }
 
         replay_log!(
             "Beginning replay run. Epoch: {:?}, Protocol config: {:?}",
@@ -2239,6 +2244,9 @@ impl SuiNode {
             self.checkpoint_store
                 .record_epoch_pq_committee(new_epoch_store.epoch_start_state())
                 .expect("Storing the post-quantum committee should not fail");
+            if let Some(checkpoint_witnesses) = new_epoch_store.checkpoint_witnesses() {
+                checkpoint_witnesses.start(self.checkpoint_store.clone());
+            }
 
             let new_role = new_epoch_store.node_role();
             if !new_role.is_validator()

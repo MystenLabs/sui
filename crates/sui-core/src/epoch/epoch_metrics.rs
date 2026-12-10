@@ -156,8 +156,6 @@ pub struct EpochMetrics {
     pub pq_certified_checkpoint: IntGauge,
     /// Results of checking the checkpoint trees in block witnesses against the local tree.
     pub pq_checkpoint_tree_observations: IntCounterVec,
-    /// The highest checkpoint whose post-quantum certificate this validator stored.
-    pub pq_stored_checkpoint_certificate: IntGauge,
 }
 
 impl EpochMetrics {
@@ -324,12 +322,6 @@ impl EpochMetrics {
                 "pq_checkpoint_tree_observations",
                 "Results of checking the checkpoint trees in block witnesses against the local tree, per author and result",
                 &["authority", "result"],
-                registry
-            )
-            .unwrap(),
-            pq_stored_checkpoint_certificate: register_int_gauge_with_registry!(
-                "pq_stored_checkpoint_certificate",
-                "Highest checkpoint whose post-quantum certificate this validator stored",
                 registry
             )
             .unwrap(),

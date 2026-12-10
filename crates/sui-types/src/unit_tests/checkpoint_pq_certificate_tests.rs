@@ -267,12 +267,3 @@ fn the_last_checkpoint_of_an_epoch_binds_the_next_committee() {
         Err(PqCertificateError::UnexpectedNextCommittee)
     );
 }
-
-#[test]
-fn certificates_are_stored_at_intervals_and_at_the_end_of_epochs() {
-    let interval = PQ_CHECKPOINT_CERTIFICATE_INTERVAL;
-    assert!(stores_pq_certificate(&summary(interval - 1, false)));
-    assert!(stores_pq_certificate(&summary(3 * interval - 1, false)));
-    assert!(!stores_pq_certificate(&summary(interval, false)));
-    assert!(stores_pq_certificate(&summary(interval + 5, true)));
-}

@@ -15,7 +15,7 @@ use crate::messages_checkpoint::{
 };
 use crate::storage::{ReadStore, WriteStore};
 use crate::transaction::VerifiedTransaction;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tap::Pipe;
 use tracing::error;
@@ -94,8 +94,9 @@ impl ReadStore for SharedInMemoryStore {
         Ok(self
             .inner()
             .pq_checkpoint_certificates
-            .get(&sequence_number)
-            .cloned())
+            .range(..=sequence_number)
+            .next_back()
+            .map(|(_, certificate)| certificate.clone()))
     }
 
     fn get_transaction(&self, digest: &TransactionDigest) -> Option<Arc<VerifiedTransaction>> {
@@ -214,8 +215,10 @@ impl WriteStore for SharedInMemoryStore {
         Ok(())
     }
 
+    /// Keeps every certificate, by checkpoint. Tests insert the certificates that the store serves.
     fn insert_pq_checkpoint_certificate(
         &self,
+        _checkpoint: &VerifiedCheckpoint,
         certificate: &PqCheckpointCertificate,
     ) -> Result<()> {
         self.inner_mut()
@@ -253,7 +256,7 @@ pub struct InMemoryStore {
 
     epoch_to_committee: Vec<Committee>,
     pq_committees: HashMap<EpochId, PqCommittee>,
-    pq_checkpoint_certificates: HashMap<CheckpointSequenceNumber, PqCheckpointCertificate>,
+    pq_checkpoint_certificates: BTreeMap<CheckpointSequenceNumber, PqCheckpointCertificate>,
 
     lowest_checkpoint_number: CheckpointSequenceNumber,
 }

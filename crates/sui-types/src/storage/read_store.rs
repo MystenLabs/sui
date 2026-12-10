@@ -94,7 +94,8 @@ pub trait ReadStore: ObjectStore {
     // Checkpoint Getters
     //
 
-    /// The post-quantum certificate of checkpoint `sequence_number`, if this store has one.
+    /// A post-quantum certificate of the highest checkpoint at or below `sequence_number`, in the
+    /// epoch of `sequence_number`, that this store can certify.
     fn get_pq_checkpoint_certificate(
         &self,
         _sequence_number: CheckpointSequenceNumber,

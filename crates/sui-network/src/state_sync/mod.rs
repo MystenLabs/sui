@@ -67,7 +67,6 @@ use sui_types::{
     base_types::VerifiedExecutionData,
     checkpoint_pq_certificate::{
         PqCheckpointCertificate, PqCommittee, REQUIRE_PQ_CHECKPOINT_CERTIFICATES,
-        stores_pq_certificate,
     },
     committee::Committee,
     digests::{ChainIdentifier, CheckpointDigest},
@@ -1757,7 +1756,8 @@ where
     // Checkpoints of an epoch with post-quantum keys that passed the BLS and chain checks, and
     // wait for a post-quantum certificate. They are not inserted before one covers them.
     let mut pending: Vec<VerifiedCheckpoint> = Vec::new();
-    let mut last_inserted = *current.sequence_number();
+    let started_after = *current.sequence_number();
+    let mut last_inserted = started_after;
 
     while let Some((maybe_checkpoint, next, maybe_peer_id)) = request_stream.next().await {
         assert_eq!(
@@ -1804,6 +1804,8 @@ where
 
         // A pinned checkpoint certifies the checkpoints that it links back to, as a post-quantum
         // certificate does. Pinned checkpoints skip the chain check, so the link is checked here.
+        // The checkpoints that it releases get no leaves, so this node cannot build certificates
+        // of their epoch.
         let pq_committee = if pinned {
             if !pending.is_empty() && checkpoint.previous_digest != Some(*current.digest()) {
                 return Err(anyhow::anyhow!(
@@ -1824,38 +1826,69 @@ where
             }
         };
         pending.push(checkpoint.clone());
-        if let Some(pq_committee) = pq_committee {
-            if !stores_pq_certificate(checkpoint.data()) {
-                current = checkpoint;
-                continue;
-            }
-            let certificate = match fetch_pq_certificate(
-                &network,
-                &store,
-                &peer_heights,
-                &checkpoint,
-                &pq_committee,
-                timeout,
-            )
-            .await
-            {
-                Ok(certificate) => certificate,
-                Err(e) => {
-                    tokio::time::sleep(PQ_SYNC_RETRY_DELAY).await;
-                    return Err(e);
+        let insert_through = match pq_committee {
+            None => *checkpoint.sequence_number(),
+            Some(pq_committee) => {
+                // The job asks for one certificate, of the last checkpoint that it syncs. The
+                // certificate of the last checkpoint of an epoch carries the next epoch's
+                // committee, so the job also asks for it.
+                if checkpoint.end_of_epoch_data.is_none()
+                    && *checkpoint.sequence_number() < target_sequence_number
+                {
+                    current = checkpoint;
+                    continue;
                 }
-            };
-            store
-                .insert_pq_checkpoint_certificate(&certificate)
-                .expect("store operation should not fail");
-            if let Some(next_epoch_pq_committee) = certificate.next_epoch_pq_committee() {
+                // TODO: a node that follows the newest checkpoints fetches a certificate in every
+                // sync job, about 280 KB on mainnet. A minimum time between fetches would lower
+                // the traffic and delay post-quantum finality.
+                let certificate = match fetch_pq_certificate(
+                    &network,
+                    &store,
+                    &peer_heights,
+                    &pending,
+                    &pq_committee,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(certificate) => certificate,
+                    Err(e) => {
+                        tokio::time::sleep(PQ_SYNC_RETRY_DELAY).await;
+                        return Err(e);
+                    }
+                };
+                let certified_through = certificate.sequence_number();
+                let next_epoch_pq_committee = certificate.next_epoch_pq_committee();
+                let certified = pending
+                    .iter()
+                    .find(|held| *held.sequence_number() == certified_through)
+                    .expect("fetch_pq_certificate certifies a held checkpoint");
                 store
-                    .insert_pq_committee(next_epoch_pq_committee)
+                    .insert_pq_checkpoint_certificate(certified, &certificate)
                     .expect("store operation should not fail");
+                if let Some(next_epoch_pq_committee) = next_epoch_pq_committee {
+                    store
+                        .insert_pq_committee(next_epoch_pq_committee)
+                        .expect("store operation should not fail");
+                }
+                // The leaves go to the tree after the witnesses, which are verified when the tree
+                // reaches their size.
+                for held in pending
+                    .iter()
+                    .take_while(|held| *held.sequence_number() <= certified_through)
+                {
+                    let next = next_epoch_pq_committee
+                        .filter(|_| *held.sequence_number() == certified_through);
+                    store
+                        .insert_pq_checkpoint_leaf(held, next)
+                        .expect("store operation should not fail");
+                }
+                certified_through
             }
-        }
+        };
 
-        for checkpoint in pending.drain(..) {
+        let certified = pending.partition_point(|held| *held.sequence_number() <= insert_through);
+        for checkpoint in pending.drain(..certified) {
             debug!(checkpoint_seq = ?checkpoint.sequence_number(), "verified checkpoint summary");
             if let Some((checkpoint_summary_age_metric, checkpoint_summary_age_metric_deprecated)) =
                 metrics.checkpoint_summary_age_metrics()
@@ -1883,7 +1916,7 @@ where
         .write()
         .unwrap()
         .cleanup_old_checkpoints(last_inserted);
-    if !pending.is_empty() {
+    if last_inserted == started_after && !pending.is_empty() {
         tokio::time::sleep(PQ_SYNC_RETRY_DELAY).await;
     }
 
@@ -1927,29 +1960,26 @@ fn pq_committee_for<S: ReadStore>(
     Ok(None)
 }
 
-/// Gets a post-quantum certificate of `checkpoint` from the store or from peers, and verifies it.
+/// Gets a post-quantum certificate of one of the `held` checkpoints from peers, and verifies it.
+/// `held` are consecutive checkpoints of one epoch. The job asks for the certificate of the last of
+/// them, and a peer answers with the certificate of the highest checkpoint at or below it that the
+/// peer can certify.
 async fn fetch_pq_certificate<S: ReadStore>(
     network: &anemo::Network,
     store: &S,
     peer_heights: &Arc<RwLock<PeerHeights>>,
-    checkpoint: &VerifiedCheckpoint,
+    held: &[VerifiedCheckpoint],
     pq_committee: &PqCommittee,
     timeout: Duration,
 ) -> Result<PqCheckpointCertificate> {
-    let sequence_number = *checkpoint.sequence_number();
+    let last = held
+        .last()
+        .expect("A sync job asks for a certificate of held checkpoints");
+    let first_held = *held[0].sequence_number();
+    let sequence_number = *last.sequence_number();
     let committee = store
-        .get_committee(checkpoint.epoch())
-        .ok_or_else(|| anyhow::anyhow!("no committee of epoch {}", checkpoint.epoch()))?;
-    let verify = |certificate: &PqCheckpointCertificate| {
-        certificate
-            .verify(checkpoint.data(), &committee, pq_committee)
-            .map_err(|e| e.to_string())
-    };
-    if let Some(certificate) = store.get_pq_checkpoint_certificate(sequence_number)?
-        && verify(&certificate).is_ok()
-    {
-        return Ok(certificate);
-    }
+        .get_committee(last.epoch())
+        .ok_or_else(|| anyhow::anyhow!("no committee of epoch {}", last.epoch()))?;
     let peers = PeerBalancer::new(
         network,
         peer_heights.clone(),
@@ -1959,8 +1989,8 @@ async fn fetch_pq_certificate<S: ReadStore>(
     for mut peer in peers {
         let peer_id = peer.inner().peer_id();
         let request = Request::new(sequence_number).with_timeout(timeout);
-        // A peer that has not stored the certificate yet answers None. A peer with an older
-        // binary does not know the method.
+        // A peer that cannot certify a checkpoint yet answers None. A peer with an older binary
+        // does not know the method.
         let certificate = match peer.get_checkpoint_pq_certificate(request).await {
             Ok(response) => response.into_inner(),
             Err(e) => {
@@ -1971,11 +2001,24 @@ async fn fetch_pq_certificate<S: ReadStore>(
         let Some(certificate) = certificate else {
             continue;
         };
-        match verify(&certificate) {
+        // A certificate of a checkpoint that this node inserted already does not help.
+        let Some(index) = certificate.sequence_number().checked_sub(first_held) else {
+            continue;
+        };
+        let verified = match held.get(index as usize) {
+            Some(checkpoint) => certificate
+                .verify(checkpoint.data(), &committee, pq_committee)
+                .map_err(|e| e.to_string()),
+            None => Err(format!(
+                "certifies checkpoint {}, after the requested one",
+                certificate.sequence_number()
+            )),
+        };
+        match verified {
             Ok(()) => return Ok(certificate),
             Err(e) => {
                 debug!(
-                    "peer {peer_id} returned an invalid post-quantum certificate of checkpoint \
+                    "peer {peer_id} returned an invalid post-quantum certificate for checkpoint \
                      {sequence_number}: {e}"
                 );
                 peer_heights
@@ -1986,7 +2029,7 @@ async fn fetch_pq_certificate<S: ReadStore>(
         }
     }
     Err(anyhow::anyhow!(
-        "no peer has a post-quantum certificate of checkpoint {sequence_number}"
+        "no peer has a post-quantum certificate of checkpoints {first_held} to {sequence_number}"
     ))
 }
 

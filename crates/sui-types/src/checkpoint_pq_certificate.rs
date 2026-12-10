@@ -12,15 +12,16 @@
 //! A [`PqCheckpointCertificate`] of a checkpoint holds the witnesses of validators with a quorum of
 //! stake whose trees hold the checkpoint's leaf, and the path of the leaf in each tree. A reader
 //! that holds the post-quantum keys of the epoch's committee ([`PqCommittee`]) verifies it without
-//! BLS or Ed25519. A certified checkpoint also certifies every earlier checkpoint of the epoch
-//! through the chain of `previous_digest`.
+//! BLS or Ed25519.
+//!
+//! The tree covers one epoch. A node keeps the newest witness of each validator, and builds the
+//! certificate of any checkpoint of the epoch from those witnesses and the paths in its own tree.
+//! The witnesses that cover the last checkpoint of an epoch sign the whole tree of the epoch, so
+//! the certificate of that checkpoint is the one certificate that a node keeps for a past epoch.
 //!
 //! The leaf of the last checkpoint of an epoch also binds the post-quantum committee of the next
 //! epoch, and the certificate of that checkpoint carries the committee. A reader that trusts the
 //! keys of one epoch therefore learns the keys of the next epoch from a certificate.
-//!
-//! Nodes store and serve the certificates of the checkpoints for which [`stores_pq_certificate`]
-//! holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,21 +45,6 @@ mod checkpoint_pq_certificate_tests;
 /// certificate covers it. The BLS certificate is still verified. When it is false, nodes store and
 /// serve post-quantum certificates, and the BLS certificate alone authenticates checkpoints.
 pub const REQUIRE_PQ_CHECKPOINT_CERTIFICATES: bool = true;
-
-/// Nodes store a certificate of every checkpoint whose sequence number is one less than a multiple
-/// of this interval. A node that syncs checkpoints accepts a checkpoint once it holds the
-/// certificate of the next such checkpoint, so the interval delays post-quantum finality. On
-/// mainnet, at about four checkpoints per second, it is 8 seconds and about 35 KB/s of
-/// certificates.
-pub const PQ_CHECKPOINT_CERTIFICATE_INTERVAL: u64 = 32;
-
-/// Whether nodes store and serve the certificate of `summary`: the last checkpoint of each epoch,
-/// and one checkpoint per [`PQ_CHECKPOINT_CERTIFICATE_INTERVAL`].
-pub fn stores_pq_certificate(summary: &CheckpointSummary) -> bool {
-    summary.end_of_epoch_data.is_some()
-        || summary.sequence_number % PQ_CHECKPOINT_CERTIFICATE_INTERVAL
-            == PQ_CHECKPOINT_CERTIFICATE_INTERVAL - 1
-}
 
 /// The post-quantum keys of the committee of one epoch. Members without a key never count toward
 /// a quorum.

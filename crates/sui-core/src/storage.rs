@@ -271,7 +271,7 @@ impl ReadStore for RocksDbStore {
     ) -> Result<Option<PqCheckpointCertificate>, sui_types::storage::error::Error> {
         self.checkpoint_store
             .get_pq_checkpoint_certificate(sequence_number)
-            .map_err(Into::into)
+            .map_err(sui_types::storage::error::Error::custom)
     }
 
     fn get_transaction(&self, digest: &TransactionDigest) -> Option<Arc<VerifiedTransaction>> {
@@ -508,10 +508,21 @@ impl WriteStore for RocksDbStore {
 
     fn insert_pq_checkpoint_certificate(
         &self,
+        checkpoint: &VerifiedCheckpoint,
         certificate: &PqCheckpointCertificate,
     ) -> Result<(), sui_types::storage::error::Error> {
         self.checkpoint_store
-            .insert_pq_checkpoint_certificate(certificate)
+            .keep_pq_checkpoint_certificate(checkpoint, certificate)
+            .map_err(Into::into)
+    }
+
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        next_epoch_pq_committee: Option<&PqCommittee>,
+    ) -> Result<(), sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .insert_synced_pq_checkpoint_leaf(checkpoint, next_epoch_pq_committee)
             .map_err(Into::into)
     }
 

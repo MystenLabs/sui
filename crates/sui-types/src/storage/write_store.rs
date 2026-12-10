@@ -37,10 +37,25 @@ pub trait WriteStore: ReadStore {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()>;
 
-    /// Stores a post-quantum certificate of a checkpoint that the caller verified.
+    /// Keeps a post-quantum certificate of `checkpoint` that the caller verified. A store keeps one
+    /// certificate per epoch: the newest one of the current epoch, and the one of the last
+    /// checkpoint of a past epoch.
     fn insert_pq_checkpoint_certificate(
         &self,
+        _checkpoint: &VerifiedCheckpoint,
         _certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Adds `checkpoint`, which a verified post-quantum certificate covers, to the post-quantum
+    /// checkpoint tree of its epoch, so that the store can build certificates of it.
+    /// `next_epoch_pq_committee` is the committee that the leaf of the last checkpoint of an epoch
+    /// binds.
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        _checkpoint: &VerifiedCheckpoint,
+        _next_epoch_pq_committee: Option<&PqCommittee>,
     ) -> Result<()> {
         Ok(())
     }
@@ -91,9 +106,18 @@ impl<T: WriteStore + ?Sized> WriteStore for &T {
 
     fn insert_pq_checkpoint_certificate(
         &self,
+        checkpoint: &VerifiedCheckpoint,
         certificate: &PqCheckpointCertificate,
     ) -> Result<()> {
-        (*self).insert_pq_checkpoint_certificate(certificate)
+        (*self).insert_pq_checkpoint_certificate(checkpoint, certificate)
+    }
+
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        next_epoch_pq_committee: Option<&PqCommittee>,
+    ) -> Result<()> {
+        (*self).insert_pq_checkpoint_leaf(checkpoint, next_epoch_pq_committee)
     }
 
     fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
@@ -140,9 +164,18 @@ impl<T: WriteStore + ?Sized> WriteStore for Box<T> {
 
     fn insert_pq_checkpoint_certificate(
         &self,
+        checkpoint: &VerifiedCheckpoint,
         certificate: &PqCheckpointCertificate,
     ) -> Result<()> {
-        (**self).insert_pq_checkpoint_certificate(certificate)
+        (**self).insert_pq_checkpoint_certificate(checkpoint, certificate)
+    }
+
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        next_epoch_pq_committee: Option<&PqCommittee>,
+    ) -> Result<()> {
+        (**self).insert_pq_checkpoint_leaf(checkpoint, next_epoch_pq_committee)
     }
 
     fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
@@ -189,9 +222,18 @@ impl<T: WriteStore + ?Sized> WriteStore for Arc<T> {
 
     fn insert_pq_checkpoint_certificate(
         &self,
+        checkpoint: &VerifiedCheckpoint,
         certificate: &PqCheckpointCertificate,
     ) -> Result<()> {
-        (**self).insert_pq_checkpoint_certificate(certificate)
+        (**self).insert_pq_checkpoint_certificate(checkpoint, certificate)
+    }
+
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        next_epoch_pq_committee: Option<&PqCommittee>,
+    ) -> Result<()> {
+        (**self).insert_pq_checkpoint_leaf(checkpoint, next_epoch_pq_committee)
     }
 
     fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {

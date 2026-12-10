@@ -281,12 +281,12 @@ async fn isolated_sync_job() {
 
 /// In an epoch whose post-quantum committee the node knows, a checkpoint with a valid BLS
 /// certificate is inserted only when a valid post-quantum certificate covers it: its own, or the
-/// certificate of a later checkpoint of the epoch that it links to.
+/// certificate of a later checkpoint of the epoch that it links to. A sync job asks for the
+/// certificate of its last checkpoint, and a peer answers with the highest one that it has.
 #[tokio::test]
 async fn sync_job_requires_pq_certificates() {
     use sui_types::checkpoint_pq_certificate::{
-        PQ_CHECKPOINT_CERTIFICATE_INTERVAL, checkpoint_leaf, pq_committee_for_testing,
-        sign_pq_certificate_for_testing,
+        checkpoint_leaf, pq_committee_for_testing, sign_pq_certificate_for_testing,
     };
 
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -312,8 +312,16 @@ async fn sync_job_requires_pq_certificates() {
             None,
         )
     };
-    let first_point = PQ_CHECKPOINT_CERTIFICATE_INTERVAL - 1;
-    let second_point = 2 * PQ_CHECKPOINT_CERTIFICATE_INTERVAL - 1;
+    let middle = 40;
+    let last = *ordered_checkpoints.last().unwrap().sequence_number();
+    let keep = |store: &SharedInMemoryStore, sequence_number: u64, signers: usize| {
+        store
+            .insert_pq_checkpoint_certificate(
+                &ordered_checkpoints[sequence_number as usize],
+                &certificate(sequence_number, signers),
+            )
+            .unwrap();
+    };
 
     let (builder, state_sync_router) = Builder::new()
         .store(SharedInMemoryStore::default())
@@ -347,14 +355,7 @@ async fn sync_job_requires_pq_certificates() {
         }
     }
     // Two of four validators are below the quorum.
-    event_loop_2
-        .store
-        .insert_pq_checkpoint_certificate(&certificate(first_point, 2))
-        .unwrap();
-    event_loop_2
-        .store
-        .insert_pq_checkpoint_certificate(&certificate(second_point, 3))
-        .unwrap();
+    keep(&event_loop_2.store, middle, 2);
 
     let sync = async |event_loop: &mut super::StateSyncEventLoop<SharedInMemoryStore>| {
         event_loop.peer_heights.write().unwrap().peers.insert(
@@ -386,27 +387,24 @@ async fn sync_job_requires_pq_certificates() {
     assert!(
         event_loop_1
             .store
-            .get_pq_checkpoint_certificate(first_point)
+            .get_pq_checkpoint_certificate(last)
             .unwrap()
             .is_none()
     );
 
-    // With a valid certificate of the first point, the node inserts the checkpoints up to the
-    // second point. The checkpoints after it wait for the certificate of the third point.
-    event_loop_2
+    // The peer certifies a checkpoint before the last one. The node inserts the checkpoints up to
+    // it, and the checkpoints after it wait.
+    keep(&event_loop_2.store, middle, 3);
+    assert_eq!(sync(&mut event_loop_1).await, middle);
+    let kept = event_loop_1
         .store
-        .insert_pq_checkpoint_certificate(&certificate(first_point, 3))
+        .get_pq_checkpoint_certificate(last)
+        .unwrap()
         .unwrap();
-    assert_eq!(sync(&mut event_loop_1).await, second_point);
-    for point in [first_point, second_point] {
-        assert!(
-            event_loop_1
-                .store
-                .get_pq_checkpoint_certificate(point)
-                .unwrap()
-                .is_some()
-        );
-    }
+    assert_eq!(kept.sequence_number(), middle);
+
+    keep(&event_loop_2.store, last, 3);
+    assert_eq!(sync(&mut event_loop_1).await, last);
 }
 
 #[tokio::test]
