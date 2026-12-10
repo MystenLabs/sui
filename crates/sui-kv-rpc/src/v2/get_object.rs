@@ -532,8 +532,8 @@ fn plan_selector(
 
 /// A scan that a lookup starts with, before any row multi-get.
 enum Scan {
-    /// The newest version of the object, from one reverse scan of `objects` or one forward scan
-    /// of `objects_v2`.
+    /// The newest version of the object, from one reverse scan of `objects`. Only an instance
+    /// without `objects_v2` reads it: with it, a latest read is bounded by the served height.
     Latest(ObjectID),
     /// An `at_checkpoint` read alone: the object's version at the end of `checkpoint`, from the
     /// version index, names the `objects_v2` row that answers it (see [`indexed_entry`]).
@@ -654,17 +654,9 @@ struct ObjectReads {
 }
 
 impl ObjectReads {
-    /// The newest row of `object_id`, from one reverse scan of `objects` or one forward scan of
-    /// `objects_v2`.
+    /// The newest row of `object_id`, from one reverse scan of `objects`.
     async fn latest(&self, object_id: ObjectID) -> Result<Option<Found>, RpcError> {
         let with_contents = !self.version_only;
-        if self.objects_v2 {
-            return Ok(self
-                .client
-                .get_newest_object_v2(object_id, SequenceNumber::MAX, None, with_contents)
-                .await?
-                .map(|(version, row)| Found::from_row(version, row.row)));
-        }
         // The scan runs to its end, so it finishes as completed rather than cut off.
         let rows: Vec<_> = self
             .client
