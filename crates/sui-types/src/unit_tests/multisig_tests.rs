@@ -5,8 +5,8 @@ use super::{MultiSigPublicKey, ThresholdUnit, WeightUnit};
 use crate::{
     base_types::SuiAddress,
     crypto::{
-        Ed25519SuiSignature, PublicKey, Signature, SuiKeyPair, SuiSignatureInner,
-        ZkLoginPublicIdentifier, get_key_pair, get_key_pair_from_rng,
+        CompressedSignature, Ed25519SuiSignature, PublicKey, Signature, SuiKeyPair,
+        SuiSignatureInner, ZkLoginPublicIdentifier, get_key_pair, get_key_pair_from_rng,
     },
     multisig::{MAX_SIGNER_IN_MULTISIG, MultiSig, as_indices},
     multisig_legacy::bitmap_to_u16,
@@ -1123,8 +1123,15 @@ fn test_multisig_denied_schemes_rejects_signatures_beyond_bitmap() {
     );
 }
 
-#[test]
-fn test_multisig_signature_count_must_match_bitmap() {
+struct CountTestMultiSig {
+    multisig_pk: MultiSigPublicKey,
+    address: SuiAddress,
+    msg: IntentMessage<PersonalMessage>,
+    sigs: Vec<CompressedSignature>,
+}
+
+/// A 1-of-3 multisig over `keys()` with a signature from each member.
+fn count_test_multisig() -> CountTestMultiSig {
     let keys = keys();
     let multisig_pk = MultiSigPublicKey::new(
         keys.iter().map(|kp| kp.public()).collect(),
@@ -1132,7 +1139,84 @@ fn test_multisig_signature_count_must_match_bitmap() {
         1,
     )
     .unwrap();
-    let address = SuiAddress::from(&multisig_pk);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let sigs = keys
+        .iter()
+        .map(|kp| {
+            GenericSignature::from(Signature::new_secure(&msg, kp))
+                .to_compressed()
+                .unwrap()
+        })
+        .collect();
+    CountTestMultiSig {
+        address: SuiAddress::from(&multisig_pk),
+        multisig_pk,
+        msg,
+        sigs,
+    }
+}
+
+fn is_count_mismatch(res: Result<(), crate::error::SuiErrorKind>) -> bool {
+    matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
+        if error.contains("signatures but its bitmap marks"))
+}
+
+#[test]
+fn test_multisig_signature_count_must_match_bitmap() {
+    let CountTestMultiSig {
+        multisig_pk,
+        address,
+        msg,
+        sigs,
+    } = count_test_multisig();
+    let strict = VerifyParams::default().with_strict_multisig_signature_count(true);
+    let verify = |sigs: Vec<_>, bitmap| {
+        MultiSig::insecure_new(sigs, bitmap, multisig_pk.clone())
+            .verify_claims(
+                &msg,
+                address,
+                &strict,
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .map_err(|e| e.into_inner())
+    };
+
+    assert!(verify(vec![sigs[0].clone()], 0b001).is_ok());
+    assert!(verify(vec![sigs[0].clone(), sigs[1].clone()], 0b011).is_ok());
+    // An extra signature that the bitmap does not mark.
+    assert!(is_count_mismatch(verify(
+        vec![sigs[0].clone(), sigs[1].clone()],
+        0b001
+    )));
+    // A member that the bitmap marks but that has no signature.
+    assert!(is_count_mismatch(verify(vec![sigs[0].clone()], 0b011)));
+}
+
+#[test]
+fn test_legacy_multisig_signature_count_must_match_bitmap() {
+    use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+    use crate::sui_serde::SuiBitmap;
+    use serde_with::serde_as;
+
+    // Mirrors the wire layout of `MultiSigLegacy`, whose fields are private.
+    #[serde_as]
+    #[derive(serde::Serialize)]
+    struct LegacyLayout {
+        sigs: Vec<CompressedSignature>,
+        #[serde_as(as = "SuiBitmap")]
+        bitmap: RoaringBitmap,
+        multisig_pk: MultiSigPublicKeyLegacy,
+    }
+
+    let keys = keys();
+    let multisig_pk =
+        MultiSigPublicKeyLegacy::new(keys.iter().map(|kp| kp.public()).collect(), vec![1; 3], 1)
+            .unwrap();
     let msg = IntentMessage::new(
         Intent::sui_transaction(),
         PersonalMessage {
@@ -1147,28 +1231,68 @@ fn test_multisig_signature_count_must_match_bitmap() {
                 .unwrap()
         })
         .collect();
-    let verify = |sigs: Vec<_>, bitmap| {
-        MultiSig::insecure_new(sigs, bitmap, multisig_pk.clone())
+    let address = SuiAddress::from(&MultiSigPublicKey::try_from(multisig_pk.clone()).unwrap());
+    let strict = VerifyParams::default().with_strict_multisig_signature_count(true);
+    let verify = |sigs: Vec<CompressedSignature>, members: &[u32]| {
+        let bytes = bcs::to_bytes(&LegacyLayout {
+            sigs,
+            bitmap: members.iter().copied().collect(),
+            multisig_pk: multisig_pk.clone(),
+        })
+        .unwrap();
+        bcs::from_bytes::<MultiSigLegacy>(&bytes)
+            .unwrap()
             .verify_claims(
                 &msg,
                 address,
-                &VerifyParams::default().with_strict_multisig_signature_count(true),
+                &strict,
                 Arc::new(VerifiedDigestCache::new_empty()),
             )
             .map_err(|e| e.into_inner())
     };
-    let count_mismatch = |res: Result<(), crate::error::SuiErrorKind>| {
-        matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
-            if error.contains("signatures but its bitmap marks"))
-    };
 
-    assert!(verify(vec![sigs[0].clone()], 0b001).is_ok());
-    assert!(verify(vec![sigs[0].clone(), sigs[1].clone()], 0b011).is_ok());
-    // An extra signature that the bitmap does not mark.
-    assert!(count_mismatch(verify(
+    assert!(verify(vec![sigs[0].clone(), sigs[1].clone()], &[0, 1]).is_ok());
+    assert!(is_count_mismatch(verify(
         vec![sigs[0].clone(), sigs[1].clone()],
-        0b001
+        &[0]
     )));
-    // A member that the bitmap marks but that has no signature.
-    assert!(count_mismatch(verify(vec![sigs[0].clone()], 0b011)));
+    assert!(is_count_mismatch(verify(vec![sigs[0].clone()], &[0, 1])));
+}
+
+#[test]
+fn test_multisig_signature_count_check_is_off_by_default() {
+    assert!(!VerifyParams::default().strict_multisig_signature_count);
+    let params = VerifyParams::new(
+        Default::default(),
+        vec![],
+        ZkLoginEnv::Test,
+        0,
+        true,
+        true,
+        true,
+        None,
+        true,
+        true,
+    );
+    assert!(!params.strict_multisig_signature_count);
+}
+
+/// With the flag off, verification pairs signatures with bitmap members as it did before the
+/// flag, and reports the mismatch through `debug_fatal`.
+#[test]
+#[should_panic(expected = "zip_debug_eq")]
+fn test_multisig_signature_count_unchecked_with_flag_off() {
+    let CountTestMultiSig {
+        multisig_pk,
+        address,
+        msg,
+        sigs,
+    } = count_test_multisig();
+    let _ = MultiSig::insecure_new(vec![sigs[0].clone(), sigs[1].clone()], 0b001, multisig_pk)
+        .verify_claims(
+            &msg,
+            address,
+            &VerifyParams::default(),
+            Arc::new(VerifiedDigestCache::new_empty()),
+        );
 }

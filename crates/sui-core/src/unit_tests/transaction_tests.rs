@@ -1349,8 +1349,11 @@ async fn zk_multisig_test() {
     execute_transaction_assert_err(authority_state, transfer_transaction, vec![object_id]).await;
 }
 
-#[sim_test]
-async fn test_multisig_signature_count_must_match_bitmap() {
+/// A validator and a function that builds a transfer from a 2-of-3 multisig over `keys()`,
+/// given the member signatures, by member index, and the bitmap.
+async fn multisig_count_test_setup(
+    protocol_config: ProtocolConfig,
+) -> (Arc<AuthorityState>, impl Fn(&[usize], u16) -> Transaction) {
     let keys = sui_types::utils::keys();
     let multisig_pk = MultiSigPublicKey::new(
         keys.iter().map(|kp| kp.public()).collect(),
@@ -1361,8 +1364,13 @@ async fn test_multisig_signature_count_must_match_bitmap() {
     let sender = SuiAddress::from(&multisig_pk);
     let object_id = ObjectID::random();
     let gas_object_id = ObjectID::random();
-    let authority_state =
-        init_state_with_ids(vec![(sender, object_id), (sender, gas_object_id)]).await;
+    let authority_state = TestAuthorityBuilder::new()
+        .with_protocol_config(protocol_config)
+        .build()
+        .await;
+    for id in [object_id, gas_object_id] {
+        authority_state.insert_genesis_object(Object::with_id_owner_for_testing(id, sender));
+    }
     let rgp = authority_state.reference_gas_price_for_testing().unwrap();
     let object = authority_state.get_object(&object_id).unwrap();
     let gas_object = authority_state.get_object(&gas_object_id).unwrap();
@@ -1383,28 +1391,60 @@ async fn test_multisig_signature_count_must_match_bitmap() {
                 .unwrap()
         })
         .collect();
-    let transaction = |sigs, bitmap| {
+    let transaction = move |members: &[usize], bitmap| {
         Transaction::from_generic_sig_data(
             data.clone(),
             vec![GenericSignature::MultiSig(MultiSig::insecure_new(
-                sigs,
+                members.iter().map(|i| sigs[*i].clone()).collect(),
                 bitmap,
                 multisig_pk.clone(),
             ))],
         )
     };
+    (authority_state, transaction)
+}
+
+#[sim_test]
+async fn test_multisig_signature_count_must_match_bitmap() {
+    let (authority_state, transaction) =
+        multisig_count_test_setup(ProtocolConfig::get_for_max_version_UNSAFE()).await;
 
     // The bitmap marks two members, and a third signature follows their two.
-    let padded = transaction(sigs.clone(), 0b011);
-    let err = handle_transaction_for_test(&authority_state, padded).unwrap_err();
+    let err =
+        handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap_err();
     assert!(
         err.to_string()
             .contains("Multisig has 3 signatures but its bitmap marks 2 members"),
         "{err}"
     );
+    // The bitmap marks two members, and only one of them has a signature.
+    let err = handle_transaction_for_test(&authority_state, transaction(&[0], 0b011)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multisig has 1 signatures but its bitmap marks 2 members"),
+        "{err}"
+    );
 
-    let well_formed = transaction(sigs[..2].to_vec(), 0b011);
-    handle_transaction_for_test(&authority_state, well_formed).unwrap();
+    handle_transaction_for_test(&authority_state, transaction(&[0, 1], 0b011)).unwrap();
+}
+
+// The `debug_fatal` handler only exists in the simulator.
+#[cfg(msim)]
+#[sim_test]
+async fn test_multisig_signature_count_unchecked_before_protocol_version_147() {
+    let (authority_state, transaction) = multisig_count_test_setup(
+        ProtocolConfig::get_for_version(ProtocolVersion::new(146), Chain::Unknown),
+    )
+    .await;
+    let mismatch_reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reported = mismatch_reported.clone();
+    mysten_common::register_debug_fatal_handler!("zip_debug_eq", move || {
+        reported.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // Verification checks only the two signatures that the bitmap marks.
+    handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap();
+    assert!(mismatch_reported.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 async fn execute_transaction_assert_err(
