@@ -1602,6 +1602,15 @@ Secp256R1Signature.signature
 Secp256R1Signature.publicKey
   => {}
 
+Secp384R1PublicKey.bytes
+  => {}
+
+Secp384R1Signature.signature
+  => {}
+
+Secp384R1Signature.publicKey
+  => {}
+
 ServiceConfig.mutationTimeoutMs
   => {}
 
