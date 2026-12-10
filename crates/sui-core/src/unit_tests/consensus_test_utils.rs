@@ -47,6 +47,7 @@ pub struct TestConsensusCommit {
     /// Indices into `transactions` reported as rejected by consensus voting.
     rejected_indices: HashSet<usize>,
     transaction_authors: Option<Vec<consensus_config::AuthorityIndex>>,
+    block_timestamps_ms: Option<Vec<u64>>,
 }
 
 impl TestConsensusCommit {
@@ -63,6 +64,7 @@ impl TestConsensusCommit {
             sub_dag_index,
             rejected_indices: HashSet::new(),
             transaction_authors: None,
+            block_timestamps_ms: None,
         }
     }
 
@@ -82,6 +84,23 @@ impl TestConsensusCommit {
                 .map(consensus_config::AuthorityIndex::new_for_test)
                 .collect(),
         );
+        self
+    }
+
+    /// Sets the timestamp of the block that carries each transaction. Call it after
+    /// `with_transaction_authors`, which puts each transaction in its own block.
+    pub fn with_block_timestamps(mut self, timestamps_ms: impl IntoIterator<Item = u64>) -> Self {
+        let timestamps_ms: Vec<u64> = timestamps_ms.into_iter().collect();
+        let authors = self
+            .transaction_authors
+            .as_ref()
+            .expect("with_block_timestamps requires with_transaction_authors");
+        assert_eq!(
+            timestamps_ms.len(),
+            authors.len(),
+            "one block timestamp is required per transaction"
+        );
+        self.block_timestamps_ms = Some(timestamps_ms);
         self
     }
 }
@@ -134,6 +153,10 @@ impl ConsensusCommitAPI for TestConsensusCommit {
                         transaction: Arc::new(tx.clone()),
                         rejected: self.rejected_indices.contains(&i),
                         serialized_len: 0,
+                        block_timestamp_ms: self
+                            .block_timestamps_ms
+                            .as_ref()
+                            .map_or(self.timestamp_ms, |timestamps| timestamps[i]),
                     };
                     (block_ref, vec![parsed_tx])
                 })
@@ -154,6 +177,7 @@ impl ConsensusCommitAPI for TestConsensusCommit {
                 transaction: Arc::new(tx.clone()),
                 rejected: self.rejected_indices.contains(&i),
                 serialized_len: 0,
+                block_timestamp_ms: self.timestamp_ms,
             })
             .collect();
 

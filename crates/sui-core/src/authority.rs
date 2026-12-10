@@ -163,7 +163,9 @@ use sui_types::{
 use sui_types::{TypeTag, is_system_package};
 use typed_store::TypedStoreError;
 
-use crate::authority::authority_per_epoch_store::{AuthorityPerEpochStore, CertTxGuard};
+use crate::authority::authority_per_epoch_store::{
+    AuthorityPerEpochStore, CertTxGuard, ConsensusInclusion,
+};
 use crate::authority::authority_per_epoch_store_pruner::AuthorityPerEpochStorePruner;
 use crate::authority::authority_store::ExecutionLockReadGuard;
 use crate::authority::authority_store_pruner::{
@@ -280,6 +282,10 @@ pub struct AuthorityMetrics {
     authority_state_handle_vote_transaction_latency: Histogram,
 
     internal_execution_latency: Histogram,
+    pub(crate) consensus_inclusion_to_execution_latency: HistogramVec,
+    pub(crate) consensus_inclusion_to_commit_latency: HistogramVec,
+    pub(crate) consensus_inclusions_expired: IntCounter,
+    pub(crate) consensus_inclusions_out_of_range: IntCounterVec,
     /// Number of times the validator refused to report effects (signed or unsigned, labeled by
     /// RPC surface) because it had previously signed different effects for the same transaction.
     signed_effects_equivocation_prevented: IntCounterVec,
@@ -408,6 +414,11 @@ const TIMESTAMP_BIAS_SEC_BUCKETS: &[f64] = &[
     2.0, 10.0, 30.0,
 ];
 
+const CONSENSUS_INCLUSION_LATENCY_SEC_BUCKETS: &[f64] = &[
+    0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1., 1.25, 1.5, 2., 2.5,
+    3., 4., 5., 7.5, 10., 20., 30., 60.,
+];
+
 const GAS_LATENCY_RATIO_BUCKETS: &[f64] = &[
     10.0, 50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 2000.0,
     3000.0, 4000.0, 5000.0, 6000.0, 7000.0, 8000.0, 9000.0, 10000.0, 50000.0, 100000.0, 1000000.0,
@@ -496,6 +507,35 @@ impl AuthorityMetrics {
                 "authority_state_signed_effects_equivocation_prevented",
                 "Number of times the validator refused to report effects that differ from previously signed effects for the same transaction, by RPC surface",
                 &["surface"],
+                registry,
+            )
+            .unwrap(),
+            consensus_inclusion_to_execution_latency: register_histogram_vec_with_registry!(
+                "consensus_inclusion_to_execution_latency",
+                "The metric measures the time from the timestamp of the block that carried a user transaction to the end of its execution on this validator. The start is the first block in commit order that this validator authored. Otherwise it is the first peer block in commit order whose timestamp is at most 60 s behind and 1 s ahead of the commit timestamp. The time includes commit, handler lag, deferral, scheduling and execution, and excludes waiting in the consensus transaction pool. block=own means this host produced both timestamps, but a wall-clock step after consensus starts shifts own samples until the next epoch. block=peer includes clock skew between validators. The handler skips commits whose timestamp is more than 60 s behind local time, so a restart shorter than 60 s records replayed commits and a stall longer than 60 s drops samples. A transaction that executes from a checkpoint before the handler processes its commit has a commit sample and no execution sample.",
+                &["gas_band", "block"],
+                CONSENSUS_INCLUSION_LATENCY_SEC_BUCKETS.to_vec(),
+                registry,
+            )
+            .unwrap(),
+            consensus_inclusion_to_commit_latency: register_histogram_vec_with_registry!(
+                "consensus_inclusion_to_commit_latency",
+                "The metric measures the time from the timestamp of the block that carried a user transaction to when the consensus handler processes the commit that sequences it. It uses the same start, labels and exclusions as consensus_inclusion_to_execution_latency. The handler observes it before it finishes processing the commit, so for transactions that have samples in both, the difference is the rest of the handler's work on the commit, deferral, scheduling and execution.",
+                &["gas_band", "block"],
+                CONSENSUS_INCLUSION_LATENCY_SEC_BUCKETS.to_vec(),
+                registry,
+            )
+            .unwrap(),
+            consensus_inclusions_expired: register_int_counter_with_registry!(
+                "consensus_inclusions_expired",
+                "Number of recorded consensus inclusions that execution did not consume within the expiry window. These transactions have a consensus_inclusion_to_commit_latency sample and no consensus_inclusion_to_execution_latency sample.",
+                registry,
+            )
+            .unwrap(),
+            consensus_inclusions_out_of_range: register_int_counter_vec_with_registry!(
+                "consensus_inclusions_out_of_range",
+                "Number of user transactions in peer blocks whose timestamp is too far behind or ahead of the commit timestamp. The consensus inclusion latency histograms do not record these blocks.",
+                &["direction"],
                 registry,
             )
             .unwrap(),
@@ -1892,6 +1932,7 @@ impl AuthorityState {
                 );
             }
             tx_guard.release();
+            epoch_store.take_consensus_inclusion(tx_digest);
             return ExecutionOutput::Success((effects, None));
         }
 
@@ -1946,6 +1987,7 @@ impl AuthorityState {
             (execution_start_time.elapsed().as_micros() as f64) / 1000.0
         );
 
+        let inclusion = epoch_store.take_consensus_inclusion(tx_digest);
         self.commit_certificate(
             certificate,
             transaction_outputs,
@@ -1953,6 +1995,9 @@ impl AuthorityState {
             executed_tx_object_set,
             epoch_store,
         );
+        if let Some(inclusion) = inclusion {
+            self.observe_consensus_inclusion_latency(inclusion);
+        }
 
         if let TransactionKind::AuthenticatorStateUpdate(auth_state) =
             certificate.data().transaction_data().kind()
@@ -2016,6 +2061,20 @@ impl AuthorityState {
                 .observe(effects.gas_cost_summary().computation_cost as f64 / elapsed_us);
         };
         ExecutionOutput::Success((effects, execution_error_opt))
+    }
+
+    fn observe_consensus_inclusion_latency(&self, inclusion: ConsensusInclusion) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        let Some(latency_ms) = now_ms.checked_sub(inclusion.block_timestamp_ms) else {
+            return;
+        };
+        self.metrics
+            .consensus_inclusion_to_execution_latency
+            .with_label_values(&[inclusion.gas_band, inclusion.block_label()])
+            .observe(latency_ms as f64 / 1000.0);
     }
 
     pub fn read_objects_for_execution(
