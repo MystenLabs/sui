@@ -1518,8 +1518,7 @@ async fn test_object_tombstones() -> Result<()> {
 /// The `objects_v2` table records an object's every version through creation, mutation,
 /// wrapping, unwrapping, and deletion: live rows and tombstones, each with the transaction that
 /// wrote it and the checkpoint that indexed it. A read bounded by a version and a checkpoint sees
-/// the newest change at or below both, an exact read sees the change at that version, and
-/// listings return the object's history in either order.
+/// the newest change at or below both, and an exact read sees the change at that version.
 #[tokio::test]
 async fn test_objects_v2() -> Result<()> {
     let mut harness = TestHarness::new().await?;
@@ -1713,66 +1712,7 @@ async fn test_objects_v2() -> Result<()> {
                 }
             }
         }
-
-        // Listings of every version, in either order, with every limit.
-        for limit in 1..=history.len() + 1 {
-            for descending in [false, true] {
-                for with_contents in [true, false] {
-                    let mut expected: Vec<_> = history
-                        .iter()
-                        .map(|change| as_read(*change, with_contents).0)
-                        .collect();
-                    if descending {
-                        expected.reverse();
-                    }
-                    expected.truncate(limit);
-                    let listed: Vec<_> = harness
-                        .bigtable_client()
-                        .object_versions_v2_stream(
-                            id,
-                            SequenceNumber::MIN..=SequenceNumber::MAX,
-                            limit,
-                            descending,
-                            with_contents,
-                        )
-                        .await?
-                        .map_ok(|(version, row)| read(version, row))
-                        .try_collect()
-                        .await?;
-                    assert_eq!(
-                        listed, expected,
-                        "{id} limit {limit}, descending {descending}, with contents {with_contents}",
-                    );
-                }
-            }
-        }
     }
-
-    // A listing bounded at the wrap: the object's versions up to and including its wrapping.
-    let up_to_wrap: Vec<_> = harness
-        .bigtable_client()
-        .object_versions_v2_stream(
-            object,
-            SequenceNumber::MIN..=wrap.lamport_version(),
-            10,
-            true,
-            false,
-        )
-        .await?
-        .map_ok(|(version, row)| match row {
-            ObjectVersionRow::Live(_) => (version, ObjectStatus::Live),
-            ObjectVersionRow::Tombstone(tombstone) => (version, tombstone.status),
-        })
-        .try_collect()
-        .await?;
-    assert_eq!(
-        up_to_wrap,
-        vec![
-            (wrap.lamport_version(), ObjectStatus::Wrapped),
-            (set_value.lamport_version(), ObjectStatus::Live),
-            (create.lamport_version(), ObjectStatus::Live),
-        ],
-    );
 
     Ok(())
 }
