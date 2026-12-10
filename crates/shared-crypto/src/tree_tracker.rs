@@ -7,14 +7,16 @@
 //! signatures. Honest signers have the same leaves in the same order, so a signed tree is correct
 //! when its root equals the root of the local tree at the same number of leaves.
 //!
-//! [`TreeTracker`] keeps two entries per signer:
+//! [`TreeTracker`] keeps up to three entries per signer:
 //!
 //! - The verified entry with the most leaves, and the witness that carried it. Sizes can go down,
 //!   for example when a signer lost its database and signs a smaller tree until it catches up, so
 //!   a smaller verified entry never replaces a larger one.
-//! - One pending entry, when the signer's tree is larger than the local tree. The tracker keeps
-//!   the smallest such entry and does not replace it with a larger one. A tracker that is always
-//!   behind the signer would otherwise never verify an entry of that signer.
+//! - The smallest and the largest pending entry, when the signer's tree is larger than the local
+//!   tree. A tracker that is always behind the signer would never verify an entry of that signer
+//!   if newer entries replaced the smallest one. The largest one is the newest tree of the
+//!   signer. A signer stops signing at the end of an epoch, so its largest entry may be the only
+//!   one that covers the last leaves of the epoch.
 //!
 //! The verified entries of signers with a quorum of stake certify every leaf below the smallest
 //! of their sizes.
@@ -36,8 +38,8 @@ pub enum Observation {
     /// The entry equals the local tree, but the signer already has a verified entry at least as
     /// large.
     Stale,
-    /// The entry is larger than the local tree. It is kept if it is the signer's smallest such
-    /// entry.
+    /// The entry is larger than the local tree. It is kept if it is the signer's smallest or
+    /// largest such entry.
     Pending,
     /// The entry differs from the local tree at its size.
     Mismatch {
@@ -59,6 +61,7 @@ impl Observation {
     }
 }
 
+#[derive(Clone)]
 struct Entry<W> {
     tree: SignedTree,
     witness: W,
@@ -66,7 +69,10 @@ struct Entry<W> {
 
 struct SignerState<W> {
     verified: Option<Entry<W>>,
+    /// The pending entry with the fewest leaves.
     pending: Option<Entry<W>>,
+    /// The pending entry with the most leaves. It can be a copy of `pending`.
+    latest: Option<Entry<W>>,
 }
 
 impl<W> Default for SignerState<W> {
@@ -74,6 +80,7 @@ impl<W> Default for SignerState<W> {
         Self {
             verified: None,
             pending: None,
+            latest: None,
         }
     }
 }
@@ -126,12 +133,20 @@ impl<W: Clone> TreeTracker<W> {
             witness,
         };
         if entry.tree.num_leaves() > local.num_leaves() {
+            let size = entry.tree.num_leaves();
             let state = &mut self.signers[signer];
-            let replace = state
+            if state
+                .latest
+                .as_ref()
+                .is_none_or(|latest| size > latest.tree.num_leaves())
+            {
+                state.latest = Some(entry.clone());
+            }
+            if state
                 .pending
                 .as_ref()
-                .is_none_or(|pending| entry.tree.num_leaves() < pending.tree.num_leaves());
-            if replace {
+                .is_none_or(|pending| size < pending.tree.num_leaves())
+            {
                 state.pending = Some(entry);
             }
             return Observation::Pending;
@@ -140,20 +155,29 @@ impl<W: Clone> TreeTracker<W> {
     }
 
     /// Checks the pending entries that the local tree has reached. Call it after the local tree
-    /// grows. Returns the signer and the result of each entry that it checked.
+    /// grows. Returns the signer and the result of each entry that it checked. When the local tree
+    /// reached both pending entries of a signer, only the largest one is checked.
     pub fn on_local_growth(&mut self, local: &MerkleAccumulator) -> Vec<(usize, Observation)> {
+        let reached = |entry: &Option<Entry<W>>| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.tree.num_leaves() <= local.num_leaves())
+        };
         let mut results = Vec::new();
         for signer in 0..self.signers.len() {
-            let reached = self.signers[signer]
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.tree.num_leaves() <= local.num_leaves());
-            if !reached {
-                continue;
+            let state = &mut self.signers[signer];
+            let entry = if reached(&state.latest) {
+                state.pending = None;
+                state.latest.take()
+            } else if reached(&state.pending) {
+                state.pending.take()
+            } else {
+                None
+            };
+            if let Some(entry) = entry {
+                let observation = self.check(signer, entry, local);
+                results.push((signer, observation));
             }
-            let entry = self.signers[signer].pending.take().expect("checked above");
-            let observation = self.check(signer, entry, local);
-            results.push((signer, observation));
         }
         results
     }
@@ -188,12 +212,20 @@ impl<W: Clone> TreeTracker<W> {
             .map_or(0, |verified| verified.tree.num_leaves())
     }
 
-    /// The pending entry of `signer`, if it has one.
+    /// The number of leaves of the smallest pending entry of `signer`, if it has one.
     pub fn pending_size(&self, signer: usize) -> Option<u64> {
         self.signers[signer]
             .pending
             .as_ref()
             .map(|pending| pending.tree.num_leaves())
+    }
+
+    /// The number of leaves of the largest pending entry of `signer`, if it has one.
+    pub fn latest_pending_size(&self, signer: usize) -> Option<u64> {
+        self.signers[signer]
+            .latest
+            .as_ref()
+            .map(|latest| latest.tree.num_leaves())
     }
 
     /// The largest number of leaves that verified entries of a quorum of stake cover, or 0.

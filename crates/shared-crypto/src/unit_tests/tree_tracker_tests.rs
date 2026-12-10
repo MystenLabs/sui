@@ -93,12 +93,17 @@ fn entries_above_the_local_size_wait_until_the_local_tree_reaches_them() {
         tracker.observe(0, &signed(7), 7, &local),
         Observation::Pending
     );
-    // The smallest pending entry stays. A larger one does not replace it.
+    // The smallest and the largest pending entries stay. An entry between them is dropped.
     assert_eq!(
         tracker.observe(0, &signed(9), 9, &local),
         Observation::Pending
     );
+    assert_eq!(
+        tracker.observe(0, &signed(8), 8, &local),
+        Observation::Pending
+    );
     assert_eq!(tracker.pending_size(0), Some(7));
+    assert_eq!(tracker.latest_pending_size(0), Some(9));
     assert_eq!(
         tracker.observe(0, &signed(6), 6, &local),
         Observation::Pending
@@ -113,9 +118,58 @@ fn entries_above_the_local_size_wait_until_the_local_tree_reaches_them() {
     );
     assert_eq!(tracker.verified_size(0), 6);
     assert_eq!(tracker.pending_size(0), None);
-    // Nothing is pending any more.
+    // The largest entry waits until the local tree reaches it.
     local.append(&leaf(6));
+    local.append(&leaf(7));
     assert_eq!(tracker.on_local_growth(&local), vec![]);
+    local.append(&leaf(8));
+    assert_eq!(
+        tracker.on_local_growth(&local),
+        vec![(0, Observation::Verified)]
+    );
+    assert_eq!(tracker.verified_size(0), 9);
+    assert_eq!(tracker.latest_pending_size(0), None);
+}
+
+/// A signer stops signing at the end of an epoch. Its newest tree is then the only one that covers
+/// the last leaves, even when the local tree is behind and holds an older pending entry.
+#[test]
+fn the_newest_pending_entry_is_verified_after_an_older_one() {
+    let mut local = tree_of(2);
+    let mut tracker = tracker();
+    tracker.observe(0, &signed(4), 4, &local);
+    tracker.observe(0, &signed(6), 6, &local);
+    tracker.observe(0, &signed(10), 10, &local);
+    for index in 2..4 {
+        local.append(&leaf(index));
+    }
+    assert_eq!(
+        tracker.on_local_growth(&local),
+        vec![(0, Observation::Verified)]
+    );
+    assert_eq!(tracker.verified_size(0), 4);
+    for index in 4..10 {
+        local.append(&leaf(index));
+    }
+    assert_eq!(
+        tracker.on_local_growth(&local),
+        vec![(0, Observation::Verified)]
+    );
+    assert_eq!(tracker.verified_size(0), 10);
+
+    // When the local tree reaches both pending entries at once, only the larger one is checked.
+    let mut local = tree_of(2);
+    tracker.observe(1, &signed(4), 4, &local);
+    tracker.observe(1, &signed(8), 8, &local);
+    for index in 2..9 {
+        local.append(&leaf(index));
+    }
+    assert_eq!(
+        tracker.on_local_growth(&local),
+        vec![(1, Observation::Verified)]
+    );
+    assert_eq!(tracker.verified_size(1), 8);
+    assert_eq!(tracker.pending_size(1), None);
 }
 
 #[test]
