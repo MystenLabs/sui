@@ -21,6 +21,8 @@ clap.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 http.workspace = true
+# Bounds the process-wide cache of the packages that simulations load.
+moka.workspace = true
 move-command-line-common.workspace = true
 move-core-types.workspace = true
 mysten-common.workspace = true
