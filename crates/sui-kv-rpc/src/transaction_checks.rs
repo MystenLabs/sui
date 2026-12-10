@@ -53,7 +53,7 @@ use crate::bigtable_client::BigTableClient;
 use crate::v2::get_protocol_config::epoch_protocol_version;
 
 /// Verifies user signatures as validators do in the epoch a request is served at.
-pub(crate) struct SignatureChecker {
+pub(crate) struct TransactionChecker {
     chain: Chain,
     /// The rules of the newest epoch a check has run in. A request served at an older epoch
     /// builds its rules again rather than replace these.
@@ -73,7 +73,7 @@ struct EpochRules {
     zklogin_inputs: Arc<VerifiedDigestCache<ZKLoginInputsDigest>>,
 }
 
-impl SignatureChecker {
+impl TransactionChecker {
     pub(crate) fn new(chain: Chain) -> Self {
         Self {
             chain,
@@ -427,7 +427,7 @@ mod tests {
         let mock = MockBigtableServer::new();
         insert_epoch_protocol_version(&mock, 1, MAX).await;
         let (client, _server) = client(&mock).await;
-        let checker = SignatureChecker::new(Chain::Unknown);
+        let checker = TransactionChecker::new(Chain::Unknown);
         let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
         let (sponsor, sponsor_key): (_, AccountKeyPair) = get_key_pair();
         let (_, other_key): (_, AccountKeyPair) = get_key_pair();
@@ -486,7 +486,7 @@ mod tests {
         let (alias, alias_key): (_, AccountKeyPair) = get_key_pair();
         insert_address_aliases(&mock, sender, vec![alias]).await;
         let (client, _server) = client(&mock).await;
-        let checker = SignatureChecker::new(Chain::Unknown);
+        let checker = TransactionChecker::new(Chain::Unknown);
         let data = make_transaction_data(sender);
         let by_sender = signed(&data, &[&sender_key]);
         let by_alias = signed(&data, &[&alias_key]);
@@ -523,7 +523,7 @@ mod tests {
         insert_epoch_protocol_version(&mock, 2, MAX).await;
         insert_epoch_protocol_version(&mock, 3, MAX).await;
         let (client, _server) = client(&mock).await;
-        let checker = SignatureChecker::new(Chain::Unknown);
+        let checker = TransactionChecker::new(Chain::Unknown);
         let (_, transaction, _) = sign_zklogin_tx_with_default_proof(
             make_transaction_data(get_zklogin_user_address()),
             false,
@@ -561,7 +561,7 @@ mod tests {
         let mock = MockBigtableServer::new();
         insert_epoch_protocol_version(&mock, 2, MAX + 1).await;
         let (client, _server) = client(&mock).await;
-        let checker = SignatureChecker::new(Chain::Unknown);
+        let checker = TransactionChecker::new(Chain::Unknown);
         let (sender, key): (_, AccountKeyPair) = get_key_pair();
         let transaction = signed(&make_transaction_data(sender), &[&key]);
 
@@ -604,7 +604,7 @@ mod tests {
             let (client, _server) = client(&mock).await;
 
             let status = tonic::Status::from(
-                SignatureChecker::new(Chain::Unknown)
+                TransactionChecker::new(Chain::Unknown)
                     .check_transaction(&client, 1, &transaction)
                     .await
                     .unwrap_err(),
@@ -625,7 +625,7 @@ mod tests {
         insert_epoch_protocol_version(&mock, 1, MAX).await;
         insert_epoch_protocol_version(&mock, 2, MAX).await;
         let (client, _server) = client(&mock).await;
-        let checker = SignatureChecker::new(Chain::Unknown);
+        let checker = TransactionChecker::new(Chain::Unknown);
         let (sender, key): (_, AccountKeyPair) = get_key_pair();
         let transaction = signed(&make_transaction_data(sender), &[&key]);
         let epoch_reads = || async {

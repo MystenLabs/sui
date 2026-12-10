@@ -57,7 +57,7 @@ mod request_cache;
 mod resolve;
 mod served_height;
 mod served_watermarks;
-mod signatures;
+mod transaction_checks;
 mod transaction_driver;
 mod v2;
 
@@ -323,7 +323,7 @@ pub struct KvRpcServer {
     /// `ExecuteTransaction` refuses as `disabled_by_config`.
     transaction_submitter: Option<Arc<dyn transaction_driver::SubmitTransaction>>,
     /// Verifies the user signatures of the transactions `ExecuteTransaction` submits.
-    signatures: Arc<signatures::SignatureChecker>,
+    transaction_checks: Arc<transaction_checks::TransactionChecker>,
 }
 
 /// Answers whether a replica is ready for traffic, for its `/health` endpoint.
@@ -613,7 +613,9 @@ impl KvRpcServer {
             stages,
             alpha_features,
             transaction_submitter: None,
-            signatures: Arc::new(signatures::SignatureChecker::new(chain_id.chain())),
+            transaction_checks: Arc::new(transaction_checks::TransactionChecker::new(
+                chain_id.chain(),
+            )),
         };
 
         if server.watermark_source == WatermarkSource::Bigtable {

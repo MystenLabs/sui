@@ -4,8 +4,8 @@
 //! `TransactionExecutionService` on kv-rpc.
 //!
 //! `ExecuteTransaction` verifies each transaction's user signatures under the served epoch's rules
-//! (see [`crate::signatures`]), submits it to validators through the transaction driver that
-//! [`crate::KvRpcServer::start_service`] starts when `enable-execute-transaction` is on, and
+//! (see [`crate::transaction_checks`]), submits it to validators through the transaction driver
+//! that [`crate::KvRpcServer::start_service`] starts when `enable-execute-transaction` is on, and
 //! answers as soon as the driver has certified effects. It renders the response from what
 //! validators return, as a fullnode does, because no indexed checkpoint holds the transaction
 //! yet: `checkpoint` and `timestamp` stay unset. Without a driver it refuses with `Unimplemented`
@@ -54,7 +54,7 @@ use crate::package_store::overlay_resolver;
 use crate::render::UnindexedTransaction;
 use crate::render::unindexed_transaction_to_response;
 use crate::served_height::ServedHeight;
-use crate::signatures::SignatureChecker;
+use crate::transaction_checks::TransactionChecker;
 use crate::transaction_driver::SubmitTransaction;
 
 #[tonic::async_trait]
@@ -73,7 +73,7 @@ impl TransactionExecutionService for KvRpcServer {
         let served = ServedHeight::of(&request);
         execute_transaction(
             submitter.as_ref(),
-            &self.signatures,
+            &self.transaction_checks,
             served,
             self.limited_client("ExecuteTransaction"),
             self.package_resolver.package_store().clone(),
@@ -96,7 +96,7 @@ impl TransactionExecutionService for KvRpcServer {
     }
 }
 
-/// Validate `request`, verify its user signatures with `signatures` as validators running the
+/// Validate `request`, verify its user signatures with `checks` as validators running the
 /// served epoch do, submit its transaction through `submitter`, and render what validators return
 /// under the request's read mask. An invalid request is refused before `served`, which a replica
 /// without a served height does not have, is needed. Packages resolve from the transaction's own
@@ -109,7 +109,7 @@ impl TransactionExecutionService for KvRpcServer {
 /// entry untyped, because the transaction has executed by then and its effects are the answer.
 async fn execute_transaction(
     submitter: &dyn SubmitTransaction,
-    signatures: &SignatureChecker,
+    checks: &TransactionChecker,
     served: Result<ServedHeight, RpcError>,
     client: BigTableClient,
     package_store: Arc<dyn PackageStore>,
@@ -122,7 +122,7 @@ async fn execute_transaction(
     } = validate_execute_request(request)?;
 
     let served = served?;
-    signatures
+    checks
         .check_transaction(&client, served.epoch, &signed_transaction)
         .await?;
 
