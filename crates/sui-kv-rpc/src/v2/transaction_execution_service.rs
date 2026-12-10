@@ -370,22 +370,30 @@ mod tests {
                 .unwrap_err();
             assert_disabled_by_config(&status);
 
-            // The replica serves checkpoint 10, so admission holds a request for checkpoint 11
-            // until its timeout and then answers `Unavailable`, which the handler never does.
+            // The replica serves checkpoint 10. `ExecuteTransaction` ignores a floor above it, as
+            // on a fullnode, so the request reaches the handler. `SimulateTransaction` honors the
+            // floor, so admission holds the request until its timeout and answers `Unavailable`.
             let mut request = tonic::Request::new(ExecuteTransactionRequest::default());
             request
                 .metadata_mut()
                 .insert(X_SUI_MIN_CHECKPOINT, "11".parse().unwrap());
             let status = client.execute_transaction(request).await.unwrap_err();
+            assert_disabled_by_config(&status);
+
+            let mut request = tonic::Request::new(SimulateTransactionRequest::default());
+            request
+                .metadata_mut()
+                .insert(X_SUI_MIN_CHECKPOINT, "11".parse().unwrap());
+            let status = client.simulate_transaction(request).await.unwrap_err();
             assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         }
 
         assert_eq!(
             rpc_requests(&registry),
             BTreeMap::from([
-                (series(EXECUTE_PATH, "unimplemented"), 2),
-                (series(EXECUTE_PATH, "unavailable"), 2),
+                (series(EXECUTE_PATH, "unimplemented"), 4),
                 (series(SIMULATE_PATH, "unimplemented"), 2),
+                (series(SIMULATE_PATH, "unavailable"), 2),
             ])
         );
     }
