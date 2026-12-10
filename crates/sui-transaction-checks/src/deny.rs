@@ -9,9 +9,11 @@ use sui_config::{
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
     error::{SuiError, SuiErrorKind, SuiResult, UserInputError},
+    multisig::MultiSig,
     signature::GenericSignature,
     storage::BackingPackageStore,
     transaction::{Command, InputObjectKind, TransactionData, TransactionDataAPI},
+    zk_login_authenticator::ZkLoginAuthenticator,
 };
 use tracing::{error, warn};
 macro_rules! deny_if_true {
@@ -139,23 +141,7 @@ fn check_disabled_features(
         "Gasless transactions are temporarily disabled"
     );
 
-    tx_signatures.iter().try_for_each(|s| {
-        if let GenericSignature::ZkLoginAuthenticator(z) = s {
-            deny_if_true!(
-                filter_config.zklogin_sig_disabled(),
-                "zkLogin authenticator is temporarily disabled"
-            );
-            deny_if_true!(
-                filter_config.zklogin_disabled_providers().contains(
-                    &OIDCProvider::from_iss(z.get_iss())
-                        .map_err(|_| SuiErrorKind::UnexpectedMessage(z.get_iss().to_string()))?
-                        .to_string()
-                ),
-                "zkLogin OAuth provider is temporarily disabled"
-            )
-        }
-        Ok(())
-    })?;
+    check_zklogin_rules(filter_config, tx_signatures)?;
 
     if !filter_config.package_publish_disabled() && !filter_config.package_upgrade_disabled() {
         return Ok(());
@@ -171,6 +157,58 @@ fn check_disabled_features(
             "Package upgrade is temporarily disabled"
         );
     }
+    Ok(())
+}
+
+/// Applies the zkLogin rules to every zkLogin signature, including zkLogin members of a
+/// multisig.
+fn check_zklogin_rules(
+    filter_config: &TransactionDenyConfig,
+    tx_signatures: &[GenericSignature],
+) -> SuiResult {
+    // Return early so that an issuer unknown to `OIDCProvider` is not an error when no
+    // zkLogin rule is set.
+    if !filter_config.zklogin_sig_disabled()
+        && filter_config.zklogin_disabled_providers().is_empty()
+    {
+        return Ok(());
+    }
+    for sig in tx_signatures {
+        match sig {
+            GenericSignature::ZkLoginAuthenticator(z) => check_zklogin(filter_config, z)?,
+            GenericSignature::MultiSig(m) => {
+                for z in m.get_zklogin_sigs()? {
+                    check_zklogin(filter_config, &z)?;
+                }
+            }
+            GenericSignature::MultiSigLegacy(m) => {
+                let m =
+                    MultiSig::try_from(m.clone()).map_err(|_| SuiErrorKind::InvalidSignature {
+                        error: "Invalid legacy multisig".to_string(),
+                    })?;
+                for z in m.get_zklogin_sigs()? {
+                    check_zklogin(filter_config, &z)?;
+                }
+            }
+            GenericSignature::Signature(_) | GenericSignature::PasskeyAuthenticator(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_zklogin(filter_config: &TransactionDenyConfig, z: &ZkLoginAuthenticator) -> SuiResult {
+    deny_if_true!(
+        filter_config.zklogin_sig_disabled(),
+        "zkLogin authenticator is temporarily disabled"
+    );
+    deny_if_true!(
+        filter_config.zklogin_disabled_providers().contains(
+            &OIDCProvider::from_iss(z.get_iss())
+                .map_err(|_| SuiErrorKind::UnexpectedMessage(z.get_iss().to_string()))?
+                .to_string()
+        ),
+        "zkLogin OAuth provider is temporarily disabled"
+    );
     Ok(())
 }
 

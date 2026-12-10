@@ -24,8 +24,11 @@ use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::execution_status::{ExecutionErrorKind, ExecutionFailure, ExecutionStatus};
+use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+use sui_types::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
 use sui_types::object::Owner;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
+use sui_types::signature::GenericSignature;
 use sui_types::transaction::{
     CallArg, GasData, ProgrammableTransaction, TEST_ONLY_GAS_UNIT_FOR_TRANSFER, Transaction,
     TransactionData, TransactionDataAPI, TransactionDataV1, TransactionExpiration, TransactionKind,
@@ -242,6 +245,69 @@ async fn test_zklogin_transaction_disabled() {
     .await;
     let (_, tx1, _) = make_zklogin_tx(get_zklogin_user_address(), false);
     assert_denied(&process_zklogin_tx(tx1, &state1));
+}
+
+/// A transaction whose only signature is a multisig with one zkLogin member. The zkLogin
+/// member's issuer is Twitch.
+fn make_zklogin_inside_multisig_tx(legacy: bool) -> Transaction {
+    let (_, mut tx, sig) = make_zklogin_tx(get_zklogin_user_address(), false);
+    let GenericSignature::ZkLoginAuthenticator(z) = &sig else {
+        panic!("expected a zkLogin signature");
+    };
+    let pk = z.get_pk().unwrap();
+    let multisig = if legacy {
+        let multisig_pk = MultiSigPublicKeyLegacy::new(vec![pk], vec![1], 1).unwrap();
+        GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(vec![sig], multisig_pk).unwrap())
+    } else {
+        let multisig_pk = MultiSigPublicKey::new(vec![pk], vec![1], 1).unwrap();
+        GenericSignature::MultiSig(MultiSig::combine(vec![sig], multisig_pk).unwrap())
+    };
+    tx.data_mut_for_testing().tx_signatures_mut_for_testing()[0] = multisig;
+    tx
+}
+
+#[sim_test]
+async fn test_zklogin_inside_multisig_disabled() {
+    for legacy in [false, true] {
+        let (_, state) = setup_test(
+            TransactionDenyConfigBuilder::new()
+                .disable_zklogin_sig()
+                .build(),
+        )
+        .await;
+        assert_denied(&process_zklogin_tx(
+            make_zklogin_inside_multisig_tx(legacy),
+            &state,
+        ));
+
+        let (_, state) = setup_test(
+            TransactionDenyConfigBuilder::new()
+                .add_zklogin_disabled_provider("Twitch".to_string())
+                .build(),
+        )
+        .await;
+        assert_denied(&process_zklogin_tx(
+            make_zklogin_inside_multisig_tx(legacy),
+            &state,
+        ));
+
+        // A provider rule for another provider does not deny the transaction.
+        let (_, state) = setup_test(
+            TransactionDenyConfigBuilder::new()
+                .add_zklogin_disabled_provider("Google".to_string())
+                .build(),
+        )
+        .await;
+        // The transaction then fails on its missing gas object, which happens after the
+        // deny check.
+        let result = process_zklogin_tx(make_zklogin_inside_multisig_tx(legacy), &state);
+        assert!(!matches!(
+            result.unwrap_err().as_inner(),
+            SuiErrorKind::UserInputError {
+                error: UserInputError::TransactionDenied { .. }
+            }
+        ));
+    }
 }
 
 #[sim_test]
