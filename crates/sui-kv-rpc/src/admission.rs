@@ -26,7 +26,8 @@
 //!
 //! The header is a floor on the view, not a request to read *as of* that checkpoint: an answer may
 //! be newer, never older. A path outside the method table waits for every served pipeline, so the
-//! guarantee a caller gets does not depend on which method they called.
+//! guarantee a caller gets does not depend on which method they called. `ExecuteTransaction`
+//! ignores the header, as on a fullnode (see [`crate::method_pipelines::ignores_min_checkpoint`]).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -46,6 +47,7 @@ use tonic::Status;
 use tower::Layer;
 use tower::Service;
 
+use crate::method_pipelines::ignores_min_checkpoint;
 use crate::method_pipelines::pipelines_read_by;
 use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::ServedWatermarks;
@@ -149,17 +151,12 @@ where
         let mut watermarks = self.watermarks.clone();
         let timeout = self.timeout;
         let pipelines = pipelines_read_by(request.uri().path());
+        let ignores_floor = ignores_min_checkpoint(request.uri().path());
 
         Box::pin(async move {
             let mut waited = None;
-            let admitted = admit(
-                &mut watermarks,
-                timeout,
-                pipelines,
-                request.headers(),
-                &mut waited,
-            )
-            .await;
+            let headers = (!ignores_floor).then(|| request.headers());
+            let admitted = admit(&mut watermarks, timeout, pipelines, headers, &mut waited).await;
             let mut response = match admitted {
                 Ok(admitted) => {
                     request.extensions_mut().insert(admitted);
@@ -175,10 +172,11 @@ where
     }
 }
 
-/// The watermark a request with `headers`, whose method reads `pipelines`, is served at. Without
-/// a checkpoint to wait for, that is the replica's current watermark for `pipelines`. With one, it
-/// is the first published watermark for `pipelines` at or above that checkpoint, waiting up to
-/// `timeout` for the replica to reach it, and otherwise the floor refusal the fullnode also sends
+/// The watermark a request with `headers`, whose method reads `pipelines`, is served at. `headers`
+/// is `None` for a method that ignores the floor. Without a checkpoint to wait for, that is the
+/// replica's current watermark for `pipelines`. With one, it is the first published watermark for
+/// `pipelines` at or above that checkpoint, waiting up to `timeout` for the replica to reach it,
+/// and otherwise the floor refusal the fullnode also sends
 /// (`UNAVAILABLE` / `ABOVE_LATEST_AVAILABLE`, `bound` `min_checkpoint`). Before the replica has
 /// served watermarks, such a request is refused at once with `UNAVAILABLE` / `NOT_READY`
 /// (`starting`), as on the fullnode. Sets `waited` to how long it held the request, if it did.
@@ -186,13 +184,17 @@ async fn admit(
     watermarks: &mut watch::Receiver<Option<ServedWatermarks>>,
     timeout: Duration,
     pipelines: &'static [Pipeline],
-    headers: &HeaderMap,
+    headers: Option<&HeaderMap>,
     waited: &mut Option<Duration>,
 ) -> Result<AdmittedView, Status> {
     let watermark_of = |served: &Option<ServedWatermarks>| {
         served.as_ref().map(|served| served.watermark(pipelines))
     };
-    let Some(floor) = min_checkpoint_from_headers(headers)? else {
+    let floor = match headers {
+        Some(headers) => min_checkpoint_from_headers(headers)?,
+        None => None,
+    };
+    let Some(floor) = floor else {
         return Ok(AdmittedView(watermark_of(&watermarks.borrow())));
     };
 
@@ -258,6 +260,7 @@ mod tests {
     const GET_OBJECT: &str = "/sui.rpc.v2.LedgerService/GetObject";
     const LIST_EVENTS: &str = "/sui.rpc.v2.LedgerService/ListEvents";
     const GET_SERVICE_INFO: &str = "/sui.rpc.v2.LedgerService/GetServiceInfo";
+    const EXECUTE_TRANSACTION: &str = "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction";
 
     /// A replica's served watermarks, each pipeline at the checkpoint `checkpoint_of` names.
     fn watermarks(checkpoint_of: impl Fn(Pipeline) -> u64) -> Option<ServedWatermarks> {
@@ -341,6 +344,28 @@ mod tests {
             response.extensions().get::<MonotonicReadWait>(),
             Some(&MonotonicReadWait(Duration::from_millis(100)))
         );
+    }
+
+    /// `ExecuteTransaction` is admitted at once at its current height whatever floor it asks for,
+    /// even one it cannot parse or one before the first served watermarks, as on a fullnode.
+    #[tokio::test(start_paused = true)]
+    async fn execute_transaction_ignores_the_floor() {
+        for (served, admitted) in [(event_bitmap_lagging(9, 4), Some(9)), (None, None)] {
+            let (_publish, served) = watch::channel(served);
+            let admission = admission(served, Duration::from_secs(5));
+            let mut malformed = request(EXECUTE_TRANSACTION, None);
+            malformed
+                .headers_mut()
+                .insert(X_SUI_MIN_CHECKPOINT, "not a checkpoint".parse().unwrap());
+
+            for request in [request(EXECUTE_TRANSACTION, Some(1_000)), malformed] {
+                let start = tokio::time::Instant::now();
+                let response = admission.clone().oneshot(request).await.unwrap();
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                assert_eq!(response.extensions().get::<MonotonicReadWait>(), None);
+                assert_eq!(*response.body(), admitted);
+            }
+        }
     }
 
     /// The refusal of a request to `path` with floor `floor` by a replica whose served watermarks

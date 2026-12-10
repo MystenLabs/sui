@@ -8,6 +8,9 @@
 //! request's selectors, so each entry is the union of every table the method can read. A method
 //! reads the `objects` table whenever it renders JSON, because the package resolver loads
 //! packages from it.
+//!
+//! The table also names the methods that ignore `x-sui-min-checkpoint` (see
+//! [`ignores_min_checkpoint`]), as the fullnode's monotonic-read table does.
 
 use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::Pipeline::*;
@@ -120,6 +123,17 @@ const METHODS: &[(&str, &[Pipeline])] = &[
     ),
 ];
 
+/// The methods whose requests admission serves at the current watermark of their pipelines,
+/// without reading `x-sui-min-checkpoint`, as a fullnode does: the signed transaction and
+/// validators decide `ExecuteTransaction`'s outcome, not this replica's height.
+const IGNORE_MIN_CHECKPOINT: &[&str] =
+    &["/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction"];
+
+/// Whether admission ignores `x-sui-min-checkpoint` on a request to the gRPC method at `path`.
+pub(crate) fn ignores_min_checkpoint(path: &str) -> bool {
+    IGNORE_MIN_CHECKPOINT.contains(&path)
+}
+
 /// The pipelines the gRPC method at `path` (`/package.Service/Method`) reads. A path outside the
 /// table (reflection, or a method missing from it) waits for every served pipeline.
 pub(crate) fn pipelines_read_by(path: &str) -> &'static [Pipeline] {
@@ -181,6 +195,24 @@ mod tests {
         );
 
         assert_eq!(listed.len(), METHODS.len(), "duplicate entries");
+    }
+
+    /// A method ignores `x-sui-min-checkpoint` on kv-rpc exactly when it does on a fullnode.
+    #[test]
+    fn min_checkpoint_policy_matches_the_fullnode() {
+        for (path, _) in METHODS {
+            assert_eq!(
+                ignores_min_checkpoint(path),
+                sui_rpc_api::monotonic_read::method_entry(path).is_none(),
+                "{path}"
+            );
+        }
+        for path in IGNORE_MIN_CHECKPOINT {
+            assert!(
+                METHODS.iter().any(|(method, _)| method == path),
+                "{path} has no table entry"
+            );
+        }
     }
 
     /// A lagging alpha pipeline holds back the methods that read it only on a replica that serves
