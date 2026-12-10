@@ -14,7 +14,6 @@ use serde::Serialize;
 use sui_inverted_index::SkipPolicy;
 use sui_kvstore::BitmapSchema;
 use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
-use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
@@ -585,9 +584,9 @@ pub struct AlphaFeatures {
     pub protocol_configs_v2: bool,
     /// Serve object reads bounded by a checkpoint or a version, every `ListObjectVersions`
     /// request and the running epoch's `GetEpoch.system_state` from the
-    /// [`OBJECTS_V2_PIPELINE`] and [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] tables, and every
-    /// `GetObject` and `BatchGetObjects` row from `objects_v2` (see
-    /// [`KvRpcConfig::enable_objects_v2`]).
+    /// [`sui_kvstore::OBJECTS_V2_PIPELINE`] and [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`]
+    /// tables, and read every other object, packages included, from `objects_v2` rather than
+    /// `objects` (see [`KvRpcConfig::enable_objects_v2`]).
     pub objects_v2: bool,
 }
 
@@ -602,7 +601,8 @@ impl AlphaFeatures {
 
     /// The pipelines of the enabled features. Bounding the served checkpoint by them makes a row
     /// missing below it mean the chain has no such data, rather than that the pipeline has not
-    /// reached it yet.
+    /// reached it yet. `objects_v2` also swaps `kvstore_objects` for `kvstore_objects_v2` among
+    /// the pipelines every instance waits for (see [`crate::service_info_watermark_pipelines`]).
     pub fn watermark_pipelines(&self) -> impl Iterator<Item = &'static str> {
         let Self {
             protocol_configs_v2,
@@ -610,7 +610,6 @@ impl AlphaFeatures {
         } = *self;
         [
             (protocol_configs_v2, PROTOCOL_CONFIGS_V2_PIPELINE),
-            (objects_v2, OBJECTS_V2_PIPELINE),
             (objects_v2, OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
         ]
         .into_iter()
@@ -801,6 +800,9 @@ pub struct KvRpcConfig {
     /// `ListObjectVersions` (bounded by `end_checkpoint - 1`, or by the served height when it is
     /// unset) finds its window's edges in the versions index and lists the rows between them.
     /// The running epoch's `GetEpoch.system_state` is read from `objects_v2`, one read per object.
+    /// The objects of every other method, and the packages that `GetPackage` and the package
+    /// resolver load, come from `objects_v2` too. kv-rpc then neither reads the `objects` table
+    /// nor waits for `kvstore_objects`, so that pipeline can stop and its table can be dropped.
     ///
     /// Enable this only after both pipelines have been backfilled from genesis. A version missing
     /// from `objects_v2` reads as one that does not exist (`NotFound`), and a missing tombstone
@@ -1549,6 +1551,7 @@ render-ahead = 3
         let cfg = KvRpcConfig::default();
         assert!(!cfg.alpha_features().objects_v2);
         let pipelines = served_names(&cfg);
+        assert!(pipelines.contains(&sui_kvstore::OBJECTS_PIPELINE));
         for pipeline in object_pipelines {
             assert!(!pipelines.contains(&pipeline), "{pipeline}");
         }
@@ -1568,6 +1571,11 @@ render-ahead = 3
                 "{pipeline} must bound the height"
             );
         }
+        // Nothing reads the `objects` table, so it can stop and be dropped.
+        assert!(
+            !pipelines.contains(&sui_kvstore::OBJECTS_PIPELINE),
+            "the objects pipeline must not bound the height"
+        );
     }
 
     #[test]
