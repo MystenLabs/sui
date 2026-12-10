@@ -106,10 +106,22 @@ impl TransactionDenyConfigManager {
             &evaluation,
         );
 
+        // Named so that an operator can confirm the schemes that took effect: a misspelled
+        // config key is ignored without an error.
+        let scheme_names = |rules: &TransactionDenyRules| {
+            rules
+                .denied_signature_schemes
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         info!(
             rulesets = sync_config.rulesets.len(),
             default_buckets = sync_config.default_buckets.len(),
             seeded_proposals = peer_configs.len(),
+            local_denied_signature_schemes = %scheme_names(local_config.rules()),
+            effective_denied_signature_schemes = %scheme_names(&evaluation.effective_rules),
             "TransactionDenyConfigManager initialized",
         );
 

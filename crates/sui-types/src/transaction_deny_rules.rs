@@ -392,9 +392,9 @@ impl TransactionDenyRules {
             + self.denied_signature_schemes.len()
     }
 
-    /// Reject rules that are too large to share via consensus. Used by both the
-    /// admin endpoint (before submission) and the consensus validator (on receive)
-    /// so the limits can't drift between the two checks.
+    /// Reject rules whose V2 encoding is too large to share via consensus. The consensus
+    /// validator checks received V2 messages with it. Senders should call
+    /// `transaction_deny_config_manager::check_share_limits`, which checks the encoding they send.
     pub fn check_share_limits(&self) -> Result<(), String> {
         self.check_share_limits_with_size(bcs::serialized_size(self))
     }
