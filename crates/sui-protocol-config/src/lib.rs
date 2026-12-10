@@ -1456,6 +1456,12 @@ struct FeatureFlags {
     // shared input.
     #[serde(skip_serializing_if = "is_false")]
     enable_coin_regulation: bool,
+
+    // If true, a validator with a registered post-quantum key signs a witness for each block that
+    // it proposes. The witness covers the block digest, the tree of checkpoints that the validator
+    // built, and the tree of consensus commits. Receivers verify witnesses and track the trees.
+    #[serde(skip_serializing_if = "is_false")]
+    consensus_pq_block_witnesses: bool,
 }
 
 fn is_false(b: &bool) -> bool {

@@ -3652,6 +3652,7 @@ version = "0.1.0"
 dependencies = [
  "bcs",
  "fastcrypto",
+ "fastcrypto-pq",
  "insta",
  "mysten-network",
  "rand 0.8.5",

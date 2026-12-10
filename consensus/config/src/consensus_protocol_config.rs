@@ -37,6 +37,9 @@ pub struct ConsensusProtocolConfig {
     /// Whether the linearizer orders each committed sub-dag's blocks within a round by a hash
     /// seeded from the leader digest, instead of by authority index.
     shuffle_commit_blocks: bool,
+    /// Whether an authority with a post-quantum key signs a witness for each block that it
+    /// proposes, and whether receivers verify witnesses.
+    pq_block_witnesses: bool,
 }
 
 impl Default for ConsensusProtocolConfig {
@@ -57,6 +60,7 @@ impl Default for ConsensusProtocolConfig {
             leader_schedule_update_interval: 60,
 
             shuffle_commit_blocks: false,
+            pq_block_witnesses: false,
         }
     }
 }
@@ -77,6 +81,7 @@ impl ConsensusProtocolConfig {
         leader_schedule_window_size: u32,
         leader_schedule_update_interval: u32,
         shuffle_commit_blocks: bool,
+        pq_block_witnesses: bool,
     ) -> Self {
         Self {
             protocol_version,
@@ -93,6 +98,7 @@ impl ConsensusProtocolConfig {
             leader_schedule_window_size,
             leader_schedule_update_interval,
             shuffle_commit_blocks,
+            pq_block_witnesses,
         }
     }
 
@@ -115,6 +121,7 @@ impl ConsensusProtocolConfig {
             leader_schedule_update_interval: 60,
 
             shuffle_commit_blocks: true,
+            pq_block_witnesses: false,
         }
     }
 
@@ -179,6 +186,10 @@ impl ConsensusProtocolConfig {
         self.shuffle_commit_blocks
     }
 
+    pub fn pq_block_witnesses(&self) -> bool {
+        self.pq_block_witnesses
+    }
+
     // Test setter methods
 
     pub fn set_gc_depth_for_testing(&mut self, val: u32) {
@@ -227,5 +238,9 @@ impl ConsensusProtocolConfig {
 
     pub fn set_shuffle_commit_blocks_for_testing(&mut self, val: bool) {
         self.shuffle_commit_blocks = val;
+    }
+
+    pub fn set_pq_block_witnesses_for_testing(&mut self, val: bool) {
+        self.pq_block_witnesses = val;
     }
 }

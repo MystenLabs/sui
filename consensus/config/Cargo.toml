@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 fastcrypto.workspace = true
+fastcrypto-pq = { workspace = true, features = ["native"] }
 mysten-network.workspace = true
 rand.workspace = true
 serde.workspace = true

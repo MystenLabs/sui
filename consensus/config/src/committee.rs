@@ -9,7 +9,7 @@ use std::{
 use mysten_network::Multiaddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{AuthorityName, NetworkPublicKey, ProtocolPublicKey};
+use crate::{AuthorityName, NetworkPublicKey, PqPublicKey, ProtocolPublicKey};
 
 /// Committee of the consensus protocol is updated each epoch.
 pub type Epoch = u64;
@@ -247,6 +247,9 @@ pub struct Authority {
     pub protocol_key: ProtocolPublicKey,
     /// The authority's public key for TLS and as network identity.
     pub network_key: NetworkPublicKey,
+    /// The authority's post-quantum public key for verifying block signatures, if the authority
+    /// has registered one.
+    pub pq_key: Option<PqPublicKey>,
 }
 
 /// Each authority is uniquely identified by its AuthorityIndex in the Committee.

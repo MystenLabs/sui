@@ -196,6 +196,7 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
                 network_key: consensus_config::NetworkPublicKey::new(
                     validator.narwhal_network_pubkey.clone(),
                 ),
+                pq_key: None,
             });
         }
 
