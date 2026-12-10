@@ -286,28 +286,38 @@ mod tests {
     }
 
     /// A snapshot needs a watermark for every served pipeline, and ignores pipelines the replica
-    /// does not serve.
+    /// does not serve: the objects table it does not read, and the alpha pipelines it does not
+    /// serve.
     #[test]
     fn watermarks_need_every_served_pipeline() {
-        let served = ServedPipelines::new(BitmapSchema::V1, AlphaFeatures::default());
         let at = |checkpoint| Watermark {
             checkpoint,
             epoch: 0,
             timestamp_ms: 0,
         };
-
+        let served = ServedPipelines::new(BitmapSchema::V1, AlphaFeatures::default());
         assert_eq!(
             served.watermarks(|name| (name != EPOCH_END_PIPELINE).then_some(at(5))),
             Err(vec![EPOCH_END_PIPELINE])
         );
-        let watermarks = served
-            .watermarks(|name| match name {
-                OBJECTS_PIPELINE => Some(at(3)),
-                OBJECTS_V2_PIPELINE => panic!("unserved pipeline {name} was asked for"),
-                _ => Some(at(5)),
-            })
-            .expect("every served pipeline has a watermark");
-        assert_eq!(watermarks.len(), Pipeline::ALL.len() - 2);
+
+        for (alpha_features, unread, unserved) in [
+            (AlphaFeatures::default(), OBJECTS_V2_PIPELINE, 2),
+            (AlphaFeatures::all(), OBJECTS_PIPELINE, 0),
+        ] {
+            let served = ServedPipelines::new(BitmapSchema::V1, alpha_features);
+            let watermarks = served
+                .watermarks(|name| {
+                    assert_ne!(name, unread, "unserved pipeline {name} was asked for");
+                    Some(at(5))
+                })
+                .expect("every served pipeline has a watermark");
+            assert_eq!(
+                watermarks.len(),
+                Pipeline::ALL.len() - unserved,
+                "{alpha_features:?}"
+            );
+        }
     }
 
     /// A request is served at the lowest watermark of the pipelines it reads, counting only the
@@ -328,6 +338,13 @@ mod tests {
                 epoch: 5,
                 timestamp_ms: 52_000,
             }
+        );
+        // The version index is not served without `objects_v2`.
+        assert_eq!(
+            watermarks
+                .watermark(&[Pipeline::Objects, Pipeline::ObjectVersionsByCheckpoint])
+                .checkpoint,
+            60
         );
         assert_eq!(watermarks.lowest().checkpoint, 40);
         assert_eq!(watermarks.watermark(Pipeline::ALL), watermarks.lowest());

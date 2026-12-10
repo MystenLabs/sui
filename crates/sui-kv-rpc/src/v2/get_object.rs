@@ -79,7 +79,7 @@ pub(crate) async fn get_object(
         Some(key) => objects.rows(vec![key]).await?,
         None => HashMap::new(),
     };
-    let found = answer.complete(&rows)??;
+    let found = answer.complete(&rows)?;
     let message = respond(
         found.as_ref(),
         object_id,
@@ -257,9 +257,8 @@ pub(crate) async fn batch_get_objects(
             let read_mask = read_mask.clone();
             let resolver = resolver.clone();
             async move {
-                // A failed read fails the whole batch; the lookup's own answer, error or not,
-                // goes to its requests.
-                let result = match answer.complete(&rows)? {
+                // The lookup's own answer, error or not, goes to its requests.
+                let result = match answer.complete(&rows) {
                     Ok(found) => respond(
                         found.as_ref(),
                         address.into(),
@@ -605,15 +604,11 @@ impl ObjectsStageInput {
         self.row_key().into_iter().collect()
     }
 
-    /// The lookup's answer, given the rows the row reads returned for its keys: the outer error is
-    /// a failed read, which fails the request (a whole batch); the inner result is the lookup's
-    /// own answer, where `Ok(None)` means `NOT_FOUND`.
-    fn complete(
-        self,
-        rows: &HashMap<ObjectKey, FoundRow>,
-    ) -> Result<Result<Option<Found>, RpcError>, RpcError> {
+    /// The lookup's answer, given the rows the row reads returned for its keys, where `Ok(None)`
+    /// means `NOT_FOUND`.
+    fn complete(self, rows: &HashMap<ObjectKey, FoundRow>) -> Result<Option<Found>, RpcError> {
         let found = |key: &ObjectKey| rows.get(key).map(|row| &row.found);
-        Ok(match self {
+        match self {
             ObjectsStageInput::RequestedRow(key) => Ok(found(&key).cloned()),
             ObjectsStageInput::WrittenByCheckpoint { key, checkpoint } => Ok(rows
                 .get(&key)
@@ -624,7 +619,7 @@ impl ObjectsStageInput {
             }
             ObjectsStageInput::Scanned(found) => Ok(found),
             ObjectsStageInput::Failed(err) => Err(err),
-        })
+        }
     }
 }
 
@@ -1170,70 +1165,6 @@ mod tests {
         mock_server.abort();
     }
 
-    /// On an instance without `objects_v2`, an `at_checkpoint` request is refused as
-    /// `Unimplemented` with `NOT_SERVED_HERE` / `disabled_by_config`, and so is a whole batch
-    /// that contains one. The refusal depends only on the request's shape, so a checkpoint above
-    /// the served height gets it too, not `OUT_OF_RANGE`.
-    #[tokio::test]
-    async fn test_at_checkpoint_refused_as_disabled_by_config() {
-        use sui_rpc::proto::google::rpc::ErrorInfo;
-        use sui_rpc::proto::sui::rpc::v2::ErrorReason;
-
-        fn assert_disabled_by_config(error: RpcError) {
-            let status = error.into_status_proto();
-            assert_eq!(status.code, tonic::Code::Unimplemented as i32, "{status:?}");
-            let error_infos: Vec<ErrorInfo> = status
-                .details
-                .iter()
-                .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
-                .collect();
-            let [error_info] = error_infos.as_slice() else {
-                panic!("expected exactly one ErrorInfo in {status:?}");
-            };
-            assert_eq!(
-                error_info.reason,
-                ErrorReason::NotServedHere.as_str_name(),
-                "{status:?}"
-            );
-            assert_eq!(error_info.domain, ErrorReason::DOMAIN, "{status:?}");
-            assert_eq!(
-                error_info.metadata,
-                [("cause".to_owned(), "disabled_by_config".to_owned())].into(),
-                "{status:?}"
-            );
-        }
-
-        let mock = MockBigtableServer::new();
-        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
-        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
-
-        let request = |at_checkpoint: Option<u64>| {
-            let mut req = GetObjectRequest::default();
-            req.object_id = Some(ObjectID::random().to_canonical_string(true));
-            req.at_checkpoint = at_checkpoint;
-            req
-        };
-
-        // The served height is 10.
-        for checkpoint in [5, 11] {
-            assert_disabled_by_config(
-                get_object(&kv_rpc, kv_rpc.admitted_request(request(Some(checkpoint))))
-                    .await
-                    .unwrap_err(),
-            );
-        }
-
-        let mut batch = BatchGetObjectsRequest::default();
-        batch.requests = vec![request(None), request(Some(5)), request(Some(11))];
-        assert_disabled_by_config(
-            batch_get_objects(&kv_rpc, kv_rpc.admitted_request(batch))
-                .await
-                .unwrap_err(),
-        );
-
-        mock_server.abort();
-    }
-
     /// With `objects_v2`, a removal's tombstone row is required. A read that resolves to a
     /// removal fails if its `objects_v2` row cannot be read, alone and with its whole batch, as
     /// any failed read does. An `at_checkpoint` read is `INTERNAL`, alone and as a batch item, if
@@ -1455,102 +1386,6 @@ mod tests {
         }
     }
 
-    /// `max_version` reads the newest version at or below it, and is `NotFound` from a deletion
-    /// or wrap until the object is unwrapped or re-created. `at_checkpoint` bounds a `version`
-    /// read to a version written by the end of the checkpoint, and fails a `max_version` read
-    /// whose selected version was written after the checkpoint, as Postgres does. `GetObject` and
-    /// `BatchGetObjects` agree on every read, with and without object contents.
-    #[tokio::test]
-    async fn test_max_version_and_checkpoint_bounds_follow_the_history() {
-        let mock = MockBigtableServer::new();
-        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
-
-        // Created at version 2 in checkpoint 1, mutated at 4 in checkpoint 3, wrapped at 6 in
-        // checkpoint 5, unwrapped at 8 in checkpoint 7, and deleted at 9 in checkpoint 10.
-        let id = ObjectID::random();
-        let history = [
-            (1, 2, ObjectStatus::Live),
-            (3, 4, ObjectStatus::Live),
-            (5, 6, ObjectStatus::Wrapped),
-            (7, 8, ObjectStatus::Live),
-            (10, 9, ObjectStatus::Deleted),
-        ];
-        insert_history(&mock, id, &history).await;
-
-        let live = |version: u64| {
-            history
-                .iter()
-                .any(|&(_, changed, status)| changed == version && status == ObjectStatus::Live)
-        };
-        let written_by = |version: u64, checkpoint: u64| {
-            history
-                .iter()
-                .any(|&(changed_at, changed, _)| changed == version && changed_at <= checkpoint)
-        };
-        // The newest version at or below `version` written by the served height (10), if it was
-        // written by `at_checkpoint` when that is set and the object is live at it.
-        let newest_at_or_below = |version: u64, at_checkpoint: Option<u64>| {
-            history
-                .iter()
-                .rev()
-                .find(|&&(changed_at, changed, _)| changed <= version && changed_at <= 10)
-                .filter(|&&(changed_at, _, status)| {
-                    status == ObjectStatus::Live && at_checkpoint.is_none_or(|cp| changed_at <= cp)
-                })
-                .map(|&(_, changed, _)| changed)
-        };
-
-        // Every version the history spans and one past it, each read exactly and as a
-        // `max_version`, unbounded and bounded by every checkpoint up to the served height.
-        let mut cases = Vec::new();
-        for version in 0..=10 {
-            for at_checkpoint in std::iter::once(None).chain((0..=10).map(Some)) {
-                let exact = live(version)
-                    .then_some(version)
-                    .filter(|&found| at_checkpoint.is_none_or(|cp| written_by(found, cp)));
-                cases.push((
-                    selector_request(id, Some(version), None, at_checkpoint),
-                    exact.ok_or(tonic::Code::NotFound),
-                ));
-                cases.push((
-                    selector_request(id, None, Some(version), at_checkpoint),
-                    newest_at_or_below(version, at_checkpoint).ok_or(tonic::Code::NotFound),
-                ));
-            }
-        }
-
-        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), OBJECTS_V2).await;
-        for paths in [
-            &["object_id", "version"][..],
-            &["object_id", "version", "digest"],
-        ] {
-            for (req, expected) in &cases {
-                let mut req = req.clone();
-                req.read_mask = Some(mask(paths));
-                let request = kv_rpc.admitted_request(req.clone());
-                let outcome = single_outcome(get_object(&kv_rpc, request).await);
-                assert_eq!(&outcome, expected, "GetObject {req:?}");
-            }
-
-            let mut batch = BatchGetObjectsRequest::default();
-            batch.requests = cases.iter().map(|(req, _)| req.clone()).collect();
-            batch.read_mask = Some(mask(paths));
-            let items = batch_get_objects(&kv_rpc, kv_rpc.admitted_request(batch))
-                .await
-                .unwrap()
-                .objects;
-            for (item, (req, expected)) in items.iter().zip_debug_eq(&cases) {
-                assert_eq!(
-                    &batch_outcome(item),
-                    expected,
-                    "BatchGetObjects {req:?} {paths:?}"
-                );
-            }
-        }
-
-        mock_server.abort();
-    }
-
     /// How a read ended: the version it found, or `NOT_FOUND` with the removal its
     /// `OBJECT_REMOVED` detail describes, if it has one, as `(removedVersion, removalKind)`.
     type RemovalOutcome = Result<u64, Option<(u64, String)>>;
@@ -1596,9 +1431,10 @@ mod tests {
     /// A read that resolves to a deletion or wrap answers `NOT_FOUND` with an `OBJECT_REMOVED`
     /// detail naming the removal's version and kind, from tombstones that record no removing
     /// transaction; a read of a never-existed object, or one bounded by `at_checkpoint` whose
-    /// resolved version was written after the checkpoint, answers plain `NOT_FOUND`. Latest,
-    /// exact-version, `max_version` and `at_checkpoint` reads, alone and combined, single and in
-    /// one batch with live and never-existed items, with and without object contents.
+    /// resolved version was written after the checkpoint, answers plain `NOT_FOUND`, as Postgres
+    /// does. Latest, exact-version, `max_version` and `at_checkpoint` reads, alone and combined,
+    /// single and in one batch with live and never-existed items, with and without object
+    /// contents.
     #[tokio::test]
     async fn test_removed_objects_report_their_removal() {
         let mock = MockBigtableServer::new();
@@ -1960,27 +1796,39 @@ mod tests {
     }
 
     /// `max_version` reads, `version` reads bounded by `at_checkpoint`, and `at_checkpoint` reads
-    /// alone are `Unimplemented` with `NOT_SERVED_HERE` / `disabled_by_config` unless
-    /// `objects_v2` is enabled. Refusals come first, even when `at_checkpoint` is above the served
-    /// height. A batch with an item the instance cannot serve fails as a whole.
+    /// alone are `Unimplemented` with exactly one `ErrorInfo`, `NOT_SERVED_HERE` /
+    /// `disabled_by_config`, unless `objects_v2` is enabled. Refusals come first, even when
+    /// `at_checkpoint` is above the served height. A batch with an item the instance cannot serve
+    /// fails as a whole.
     #[tokio::test]
     async fn test_max_version_and_checkpoint_bounds_need_the_flag() {
         use sui_rpc::proto::google::rpc::ErrorInfo;
         use sui_rpc::proto::sui::rpc::v2::ErrorReason;
 
-        /// The code of a failed request, and the `cause` of its `NOT_SERVED_HERE` refusal.
+        /// The code of a failed request, and the `cause` of its `NOT_SERVED_HERE` refusal. A
+        /// refusal carries exactly one `ErrorInfo`, whose only metadata is its `cause`.
         fn refusal(error: RpcError) -> (tonic::Code, Option<String>) {
             let status = error.into_status_proto();
-            let cause = status
+            let error_infos: Vec<ErrorInfo> = status
                 .details
                 .iter()
                 .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
-                .find(|info| {
-                    info.domain == ErrorReason::DOMAIN
-                        && info.reason == ErrorReason::NotServedHere.as_str_name()
-                })
-                .and_then(|info| info.metadata.get("cause").cloned());
-            (tonic::Code::from(status.code), cause)
+                .collect();
+            let code = tonic::Code::from(status.code);
+            if code != tonic::Code::Unimplemented {
+                return (code, None);
+            }
+            let [info] = error_infos.as_slice() else {
+                panic!("expected exactly one ErrorInfo in {status:?}");
+            };
+            assert_eq!(info.domain, ErrorReason::DOMAIN, "{status:?}");
+            assert_eq!(
+                info.reason,
+                ErrorReason::NotServedHere.as_str_name(),
+                "{status:?}"
+            );
+            assert_eq!(info.metadata.len(), 1, "{status:?}");
+            (code, info.metadata.get("cause").cloned())
         }
 
         let mock = MockBigtableServer::new();

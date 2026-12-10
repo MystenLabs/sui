@@ -2197,6 +2197,12 @@ mod tests {
                     1 + usize::from(start_checkpoint.is_some()),
                     "{context}: {calls:?}"
                 );
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| call.table != sui_kvstore::tables::objects::NAME),
+                    "{context}: {calls:?}"
+                );
                 let reads = objects_v2_reads(&mock).await;
                 assert_eq!(reads.len(), 1, "{context}: {calls:?}");
                 assert_eq!(reads[0].reversed, ordering == Ascending, "{context}");

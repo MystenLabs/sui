@@ -735,12 +735,9 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_http2_max_local_error_reset_streams: Option<usize>,
 
-    /// Deprecated and ignored: the `GetServiceInfo` watermark set always
-    /// includes the List API pipelines, adds the protocol configs v2 pipeline
-    /// when `enable-protocol-configs-v2` is on and the objects v2 pipeline and
-    /// the object versions index when `enable-objects-v2` is on, and cannot be
-    /// chosen per pipeline.
-    /// Still parsed so existing config files keep loading.
+    /// Deprecated and ignored: the `GetServiceInfo` watermark set is the pipelines the served
+    /// methods read, as the `enable-*` alpha settings choose them. Still parsed so existing
+    /// config files keep loading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark_pipeline: Option<Vec<String>>,
 

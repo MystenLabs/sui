@@ -201,35 +201,26 @@ mod tests {
     }
 
     /// A lagging objects table holds back every method that reads objects, through its read
-    /// mask or the package resolver, but no method that does not.
+    /// mask or the package resolver, but neither `GetProtocolConfig` nor `ListSystemPackages`,
+    /// which read none.
     #[test]
     fn lagging_objects_table_holds_back_every_method_that_reads_objects() {
-        let height = |alpha_features, method: &str| {
+        let reads_no_objects = [
+            "/sui.rpc.v2.LedgerService/GetProtocolConfig",
+            "/sui.rpc.v2.MovePackageService/ListSystemPackages",
+        ];
+        for alpha_features in [AlphaFeatures::default(), OBJECTS_V2] {
             let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
-            served_watermarks(
+            let watermarks = served_watermarks(
                 &served,
                 |pipeline| {
                     if pipeline == Objects { 10 } else { 50 }
                 },
-            )
-            .watermark(pipelines_read_by(method))
-            .checkpoint
-        };
-        for (method, held_back) in [
-            ("/sui.rpc.v2.LedgerService/GetObject", true),
-            ("/sui.rpc.v2.LedgerService/BatchGetObjects", true),
-            ("/sui.rpc.v2.LedgerService/ListObjectVersions", true),
-            ("/sui.rpc.v2.LedgerService/GetEpoch", true),
-            ("/sui.rpc.v2.LedgerService/GetTransaction", true),
-            ("/sui.rpc.v2.LedgerService/GetCheckpoint", true),
-            ("/sui.rpc.v2.LedgerService/ListTransactions", true),
-            ("/sui.rpc.v2.MovePackageService/GetPackage", true),
-            ("/sui.rpc.v2.LedgerService/GetProtocolConfig", false),
-            ("/sui.rpc.v2.MovePackageService/ListSystemPackages", false),
-        ] {
-            for alpha_features in [AlphaFeatures::default(), OBJECTS_V2] {
+            );
+            for (method, pipelines) in METHODS {
+                let held_back = !reads_no_objects.contains(method);
                 assert_eq!(
-                    height(alpha_features, method),
+                    watermarks.watermark(pipelines).checkpoint,
                     if held_back { 10 } else { 50 },
                     "{method} {alpha_features:?}",
                 );

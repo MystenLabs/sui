@@ -1308,9 +1308,9 @@ impl BigTableClient {
     /// Stream up to `limit` versions of `object_id` whose version is in `versions`, live or
     /// removed, in ascending version order or descending if `descending`, each with its row: the
     /// object, or how it was removed. Without `with_contents`, live rows are read as keys alone
-    /// and list no object. The `objects` table holds deletions and wraps only where an earlier
-    /// indexer wrote them; [`Self::object_versions_v2_stream`] reads the `objects_v2` table, which
-    /// records every deletion and wrap.
+    /// and list no object. The `objects` table holds deletions and wraps only where the alpha
+    /// [`crate::OBJECT_TOMBSTONES_PIPELINE`] has run; [`Self::object_versions_v2_stream`] reads
+    /// the `objects_v2` table, which records every deletion and wrap.
     pub async fn object_versions_stream(
         &mut self,
         object_id: ObjectID,

@@ -588,7 +588,7 @@ mod tests {
             mock.read_rows_calls()
                 .await
                 .iter()
-                .all(|call| call.table != objects_v2::NAME),
+                .all(|call| call.table != objects_v2::NAME && call.table != objects::NAME),
             "a past epoch's system_state reads no object versions",
         );
         let past = get(&client, inside_epoch_1, Some(0), &["system_state"]).await;
