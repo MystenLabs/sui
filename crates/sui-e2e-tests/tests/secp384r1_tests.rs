@@ -23,8 +23,7 @@ use sui_types::transaction_driver_types::{
 };
 use test_cluster::{TestCluster, TestClusterBuilder};
 
-/// OpenSSL P-384 key with private scalar 0x0102...2f30 and its Sui address,
-/// blake2b256(0x09 || compressed public key), computed outside fastcrypto.
+/// An OpenSSL P-384 key (scalar 0x0102...2f30) and its Sui address, computed outside fastcrypto.
 const VECTOR_PRIVATE_KEY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
 const VECTOR_ADDRESS: &str = "0x1f96401f0b4d7129fba9e18567c228b098650f219383b2b07ca8c28b5cf6b21f";
 
@@ -68,9 +67,7 @@ fn sign(tx_data: TransactionData, kp: &SuiKeyPair) -> Transaction {
     Transaction::from_generic_sig_data(intent_msg.value, vec![GenericSignature::Signature(sig)])
 }
 
-/// Tests of the enabled path turn the flag on explicitly rather than depending
-/// on which protocol versions carry it, except
-/// `test_secp384r1_enabled_on_devnet_by_default`, which checks the version.
+/// Turns the flag on, so tests do not depend on which protocol version enables it.
 fn enable_secp384r1() -> sui_protocol_config::OverrideGuard {
     ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_secp384r1_auth_for_testing(true);
@@ -104,8 +101,7 @@ async fn test_secp384r1_transfer_executes() {
     let digest = *tx.digest();
     let sent_signatures = tx.data().tx_signatures().to_vec();
 
-    // This waits until the fullnode has executed the checkpoint holding the
-    // transaction and indexed it.
+    // This waits until the fullnode has executed and indexed the transaction.
     let (effects, _) = test_cluster
         .execute_transaction_return_raw_effects(tx)
         .await
@@ -123,11 +119,9 @@ async fn test_secp384r1_transfer_executes() {
 
 #[sim_test]
 async fn test_secp384r1_enabled_on_devnet_by_default() {
-    // The flag is not overridden, so the protocol config for the chain decides. The
-    // cluster runs at the highest protocol version on Chain::Unknown, as devnet does,
-    // where version 147 turns the flag on. CI also runs simtests with
-    // SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet. That makes the chain Mainnet, which
-    // cannot be overridden back to Unknown, and there the flag must be off.
+    // With no override, the chain's protocol config decides: the flag is on for
+    // Chain::Unknown (devnet). CI also runs simtests with
+    // SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet, where the flag must be off.
     let test_cluster = TestClusterBuilder::new().build().await;
     let (chain, version, enabled) = test_cluster.fullnode_handle.sui_node.with(|node| {
         let epoch_store = node.state().epoch_store_for_testing();
@@ -226,8 +220,8 @@ async fn test_secp384r1_wrong_signer_fails() {
     let kp = secp384r1_keypair();
     let other = secp384r1_keypair();
     let tx_data = funded_transfer(&test_cluster, &kp).await;
-    // A different secp384r1 key than the sender's signs. The transaction passes the feature
-    // gate and fails signature verification.
+    // Another secp384r1 key signs, so the transaction passes the feature gate and fails
+    // verification.
     let err = execute_tx(sign(tx_data, &other), &test_cluster)
         .await
         .unwrap_err();
@@ -246,8 +240,7 @@ async fn test_secp384r1_tampered_signature_fails() {
     let intent_msg = IntentMessage::new(Intent::sui_transaction(), tx_data);
     let sig = Signature::new_secure(&intent_msg, &kp);
 
-    // Flip the last byte of s. The envelope still parses (flag, length and pk
-    // intact, s nonzero and below n), so the failure is verification proper.
+    // Flipping the last byte of s keeps the signature parseable, so verification fails.
     let mut bytes = sig.as_ref().to_vec();
     bytes[96] ^= 0x01;
     let tampered = GenericSignature::from_bytes(&bytes).unwrap();

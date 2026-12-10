@@ -1035,8 +1035,8 @@ impl Signer<Signature> for Secp256r1KeyPair {
 //
 // Secp384r1 Sui Signature port
 //
-/// An ECDSA signature over NIST P-384, encoded as `flag || signature || public key`. It signs the
-/// Blake2b-256 digest of the intent message, which P-384 ECDSA then hashes with SHA-384.
+/// A P-384 ECDSA signature, encoded as `flag || signature || public key`. It signs the
+/// Blake2b-256 intent digest, which ECDSA hashes again with SHA-384.
 #[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, AsRef, AsMut)]
 #[as_ref(forward)]

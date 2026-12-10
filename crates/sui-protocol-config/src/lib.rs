@@ -880,10 +880,9 @@ struct FeatureFlags {
     #[serde(skip_serializing_if = "is_false")]
     reject_mldsa65_in_legacy_multisig: bool,
 
-    // Enable secp384r1 (NIST P-384) ECDSA account signatures, standalone and as members of the
-    // upgraded multisig format. The implementation is fastcrypto::secp384r1, which sits behind
-    // fastcrypto's unaudited `experimental` feature. It must be audited before testnet or mainnet
-    // enables this flag.
+    // Enable secp384r1 (P-384) account signatures, standalone and in the upgraded multisig format.
+    // fastcrypto::secp384r1 is behind fastcrypto's unaudited `experimental` feature and must be
+    // audited before testnet or mainnet enable this flag.
     #[serde(skip_serializing_if = "is_false")]
     secp384r1_auth: bool,
 

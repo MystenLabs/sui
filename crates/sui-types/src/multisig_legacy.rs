@@ -117,8 +117,8 @@ impl AuthenticatorTrait for MultiSigLegacy {
     where
         T: Serialize,
     {
-        // The validity check already refuses this shape on validators. Rejecting it here as well
-        // keeps paths that skip the validity check, such as Simulacrum, in agreement with them.
+        // Validators refuse this shape in the validity check. This covers paths that skip that
+        // check, such as Simulacrum.
         if self.uses_secp384r1() {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "secp384r1 multisig members are not supported in the legacy multisig format"

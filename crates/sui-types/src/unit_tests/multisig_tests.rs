@@ -932,8 +932,8 @@ fn test_multisig_secp384r1_hybrid() {
         "signature/pubkey type mismatch",
     );
 
-    // Replacing s with n - s gives the high-s form of the same signature. Multisig verification
-    // rejects it, as standalone verification does, so each member signature has one encoding.
+    // n - s is the high-s form of the same signature. Multisig verification rejects it, as
+    // standalone verification does.
     let p384_order = fastcrypto::encoding::Hex::decode(
         "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
     )
@@ -1027,9 +1027,8 @@ fn test_multisig_secp384r1_gated_by_verify_params() {
     verify_multisig(&ed_committee_multisig, &msg, ed_committee_address, &off).unwrap();
 }
 
-/// With `secp384r1_auth` off, the validity check rejects a standalone secp384r1 signature and an
-/// upgraded multisig with any secp384r1 part. With it on, it accepts both. The legacy multisig
-/// format rejects secp384r1 with the flag on and off.
+/// The validity check accepts secp384r1, standalone or in an upgraded multisig, only when
+/// `secp384r1_auth` is on. It always rejects secp384r1 in the legacy format.
 #[test]
 fn test_secp384r1_gated_by_protocol_config() {
     use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};

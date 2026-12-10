@@ -4386,9 +4386,8 @@ fn mldsa65_multisig_unsupported() -> SuiError {
     .into()
 }
 
-/// Any secp384r1 part of a multisig is a BCS variant older binaries cannot decode. This check
-/// keeps honest validators from proposing it until the flag is on, and consensus block
-/// validation rejects a block that carries it.
+/// Older binaries cannot decode a secp384r1 multisig member, so validators refuse one until the
+/// flag is on.
 fn secp384r1_multisig_unsupported() -> SuiError {
     SuiErrorKind::UserInputError {
         error: UserInputError::Unsupported(

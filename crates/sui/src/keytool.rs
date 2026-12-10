@@ -82,10 +82,9 @@ pub enum KeyToolCommand {
     /// encoded flag || private key starting with "suiprivkey").
     /// Hex private key format import and export are both deprecated in
     /// Sui Wallet and Sui CLI Keystore. Use `sui keytool import` if you
-    /// wish to import a key to Sui Keystore. A secp384r1 key can be given as
-    /// Base64 of `0x09 || 48-byte scalar` or as its "suiprivkey" string, but not
-    /// as hex. Its "suiprivkey" string is 96 characters long, which is more than
-    /// the 90 characters BIP-173 allows.
+    /// wish to import a key to Sui Keystore. A secp384r1 key must be Base64 of
+    /// `0x09 || 48-byte scalar` or a "suiprivkey" string, not hex. Its "suiprivkey"
+    /// string has 96 characters, over BIP-173's limit of 90.
     Convert { value: String },
     /// Given a Base64 encoded transaction bytes, decode its components. If a signature is provided,
     /// verify the signature against the transaction and output the result.

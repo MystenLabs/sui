@@ -154,8 +154,7 @@ impl AuthenticatorTrait for MultiSig {
             .into());
         }
 
-        // This check gates the signatures as well as the members, for the same reason as the
-        // ML-DSA-65 check above.
+        // This gates members and signatures, for the same reason as the ML-DSA-65 check above.
         if self.uses_secp384r1() && !verify_params.accept_secp384r1 {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "secp384r1 member not supported inside multisig".to_string(),

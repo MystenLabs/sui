@@ -225,9 +225,8 @@ impl GenericSignature {
         matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::Secp384r1)
     }
 
-    /// Returns whether a secp384r1 key or signature appears anywhere in the signature: standalone, in
-    /// either multisig format, or as a zkLogin ephemeral signature. Binaries that predate
-    /// secp384r1 cannot decode any of these.
+    /// Returns whether a secp384r1 key or signature appears anywhere, including multisig members
+    /// and zkLogin ephemeral signatures. Older binaries cannot decode any of these.
     pub fn uses_secp384r1(&self) -> bool {
         match self {
             GenericSignature::Signature(s) => s.scheme() == SignatureScheme::Secp384r1,

@@ -163,9 +163,8 @@ impl SuiTxValidator {
                         }
                     }
 
-                    // Binaries that predate secp384r1 cannot decode its keys and signatures, so
-                    // they reject the whole block. Until the flag is on, newer binaries reject
-                    // the block too, so that every validator reaches the same verdict on it.
+                    // Older binaries cannot decode secp384r1 and reject the whole block. Until the
+                    // flag is on, newer binaries reject it too, so all validators agree.
                     if !epoch_store.protocol_config().secp384r1_auth()
                         && tx
                             .tx()
@@ -1290,8 +1289,7 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
     }
 
-    /// Binaries that predate secp384r1 reject a block with a secp384r1 signature because they
-    /// cannot decode it. Until the flag is on, newer binaries reject the block as well.
+    /// Until `secp384r1_auth` is on, a block with any secp384r1 signature is invalid.
     #[sim_test]
     async fn test_reject_secp384r1_block_until_enabled() {
         use shared_crypto::intent::{Intent, IntentMessage};
@@ -1325,8 +1323,7 @@ mod tests {
             let aliases = transaction.aliases().clone();
             let inner_tx: Transaction = transaction.into_tx().into();
 
-            // validate_transactions does not verify signatures, so the signatures only need to
-            // decode.
+            // validate_transactions does not verify signatures, so they only need to decode.
             let intent_msg = IntentMessage::new(
                 Intent::sui_transaction(),
                 inner_tx.data().transaction_data().clone(),
@@ -1336,9 +1333,9 @@ mod tests {
             let ed25519_sig: GenericSignature = Signature::new_secure(&intent_msg, &ed25519).into();
             let secp384r1_sig = Signature::new_secure(&intent_msg, &secp384r1);
             let members = vec![ed25519.public(), secp384r1.public()];
-            // Each multisig carries only the Ed25519 signature, so the secp384r1 committee
-            // member alone has to trigger the check. The validity check does not look at a
-            // zkLogin ephemeral signature, so only this block check stops the zkLogin case.
+            // The multisigs carry only the Ed25519 signature, so the secp384r1 member alone
+            // triggers the check. The validity check ignores zkLogin ephemeral signatures, so
+            // only this check catches the zkLogin case.
             let signatures = [
                 secp384r1_sig.clone().into(),
                 GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
