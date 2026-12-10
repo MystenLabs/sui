@@ -1195,6 +1195,20 @@ fn test_multisig_signature_count_must_match_bitmap() {
     )));
     // The bitmap marks a second member, which has no signature.
     assert!(is_count_mismatch(verify(vec![sigs[0].clone()], 0b011)));
+    // An extra signature that would fail verification is rejected for its count.
+    let other_msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Goodbye".as_bytes().to_vec(),
+        },
+    );
+    let invalid = GenericSignature::from(Signature::new_secure(&other_msg, &keys()[1]))
+        .to_compressed()
+        .unwrap();
+    assert!(is_count_mismatch(verify(
+        vec![sigs[0].clone(), invalid],
+        0b001
+    )));
 }
 
 #[test]
