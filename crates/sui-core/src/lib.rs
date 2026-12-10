@@ -49,6 +49,8 @@ pub mod staggered_submission;
 mod stake_aggregator;
 mod status_aggregator;
 pub mod storage;
+#[cfg(msim)]
+pub mod temporary_mldsa_key;
 pub mod test_utils;
 pub mod traffic_controller;
 pub mod transaction_deny_config_manager;
