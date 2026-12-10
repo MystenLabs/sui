@@ -390,6 +390,7 @@ async-stream = "0.3.6"
 async-trait = "0.1.61"
 atomic_float = "0.1"
 aws-config = { version = "1.8", features = ["behavior-version-latest"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 aws-sdk-kms = { version = "1.97", default-features = false, features = ["rt-tokio"] }
 axum = { version = "0.8", default-features = false, features = [
   "macros",
@@ -555,7 +556,7 @@ quinn-proto = "0.11.7"
 quote = "1.0.23"
 rand = "0.8.5"
 rayon = "1.5.3"
-rcgen = "0.13"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.7.1"
 reqwest = { version = "0.12", default-features = false, features = [
   "http2",
