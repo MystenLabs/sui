@@ -68,6 +68,23 @@ pub(crate) trait Proposer: Send + Sync {
     fn round_tracker_for_tests(&self) -> Arc<RwLock<RoundTracker>>;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, the proposers that run on this thread leave the Ed25519 signature out of their
+    /// blocks. A test that runs every authority on one current-thread runtime sets it to check
+    /// that consensus runs on witnesses alone.
+    pub(crate) static OMIT_ED25519_SIGNATURE_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn omit_ed25519_signature_for_tests(mut block: SignedBlock) -> SignedBlock {
+    if OMIT_ED25519_SIGNATURE_FOR_TESTS.with(std::cell::Cell::get) {
+        block.clear_signature();
+    }
+    block
+}
+
 /// Validator proposal engine - full block proposal implementation
 pub(crate) struct ValidatorProposer {
     context: Arc<Context>,
@@ -649,6 +666,8 @@ impl Proposer for ValidatorProposer {
         };
         let signed_block =
             SignedBlock::new(block, &self.block_signer).expect("Block signing failed.");
+        #[cfg(test)]
+        let signed_block = omit_ed25519_signature_for_tests(signed_block);
         let serialized = signed_block
             .serialize()
             .expect("Block serialization failed.");

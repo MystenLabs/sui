@@ -508,6 +508,11 @@ impl SignedBlock {
     pub(crate) fn clear_signature(&mut self) {
         self.signature = Bytes::default();
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_signature_for_test(&mut self, signature: Bytes) {
+        self.signature = signature;
+    }
 }
 
 /// Digest of a block, covering all `Block` fields without its signature.

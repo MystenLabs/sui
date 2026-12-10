@@ -750,7 +750,8 @@ mod tests {
     use super::*;
     use crate::{
         BlockWitness, CommittedSubDag,
-        block::{BlockAPI as _, GENESIS_ROUND},
+        block::{BlockAPI as _, GENESIS_ROUND, SignedBlock},
+        proposer::OMIT_ED25519_SIGNATURE_FOR_TESTS,
         transaction::{NoopTransactionVerifier, Priority},
     };
 
@@ -977,39 +978,23 @@ mod tests {
         (authority, commit_receiver)
     }
 
-    /// Every authority has a post-quantum key, and no authority can verify a peer's Ed25519 block
-    /// signature: its committee lists random Ed25519 keys for its peers. Blocks are accepted on
-    /// their witnesses. An authority that restarts after the others moved on catches up by commit
-    /// sync, and accepts the fetched commits on post-quantum commit certificates.
+    /// Every authority has a post-quantum key and proposes blocks without Ed25519 signatures.
+    /// Blocks are accepted on their witnesses. An authority that restarts after the others moved
+    /// on catches up by commit sync, and accepts the fetched commits on post-quantum commit
+    /// certificates. The authorities run on this test's current-thread runtime, which is the
+    /// thread that `OMIT_ED25519_SIGNATURE_FOR_TESTS` applies to.
     #[tokio::test(flavor = "current_thread")]
     async fn test_consensus_runs_on_witnesses_without_ed25519() {
         telemetry_subscribers::init_for_testing();
         let db_registry = Registry::new();
         DBMetrics::init(RegistryService::new(db_registry));
+        OMIT_ED25519_SIGNATURE_FOR_TESTS.with(|omit| omit.set(true));
 
         let (committee, keypairs) =
             local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
         let mut protocol_config = ConsensusProtocolConfig::for_testing();
         protocol_config.set_pq_block_witnesses_for_testing(true);
         let temp_dirs = (0..4).map(|_| TempDir::new().unwrap()).collect::<Vec<_>>();
-        // The committee that authority `own` sees: the Ed25519 keys of its peers are random.
-        let mut rng = StdRng::from_seed([9; 32]);
-        let committees = committee
-            .authorities()
-            .map(|(own, _)| {
-                let authorities = committee
-                    .authorities()
-                    .map(|(index, authority)| {
-                        let mut authority = authority.clone();
-                        if index != own {
-                            authority.protocol_key = ProtocolKeyPair::generate(&mut rng).public();
-                        }
-                        authority
-                    })
-                    .collect();
-                Committee::new(committee.epoch(), authorities)
-            })
-            .collect::<Vec<_>>();
 
         let mut authorities = vec![];
         let mut receivers = vec![];
@@ -1017,7 +1002,7 @@ mod tests {
             let (authority, receiver) = start_pq_authority(
                 index,
                 &temp_dirs[index.value()],
-                committees[index.value()].clone(),
+                committee.clone(),
                 &keypairs,
                 protocol_config.clone(),
                 0,
@@ -1027,10 +1012,19 @@ mod tests {
             receivers.push(receiver);
         }
 
-        // Every authority commits.
+        // Every authority commits, and no committed block carries an Ed25519 signature.
         for receiver in &mut receivers {
             timeout(Duration::from_secs(30), async {
-                while receiver.recv().await.unwrap().commit_ref.index < 10 {}
+                loop {
+                    let subdag = receiver.recv().await.unwrap();
+                    for block in subdag.blocks.iter().filter(|b| b.round() > GENESIS_ROUND) {
+                        let signed: SignedBlock = bcs::from_bytes(block.serialized()).unwrap();
+                        assert!(signed.signature().is_empty(), "{block} has a signature");
+                    }
+                    if subdag.commit_ref.index >= 10 {
+                        break;
+                    }
+                }
             })
             .await
             .expect("Every authority should commit on blocks that only witnesses authenticate");
@@ -1044,7 +1038,7 @@ mod tests {
         let (authority, receiver) = start_pq_authority(
             index,
             &temp_dirs[index.value()],
-            committees[index.value()].clone(),
+            committee.clone(),
             &keypairs,
             protocol_config.clone(),
             1,

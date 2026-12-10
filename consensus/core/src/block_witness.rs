@@ -11,8 +11,8 @@
 //! The witness is not part of the block, so the block digest does not cover it. It travels next to
 //! the block on the network, is stored next to the block, and rides on [`VerifiedBlock`] in memory.
 //! A receiver accepts a witness when the signature verifies and entry 0 is the digest of the block.
-//! With [`REQUIRE_PQ_BLOCK_SIGNATURE`], the witness authenticates the block in place of its Ed25519
-//! signature. The tree entries never decide whether a block is accepted:
+//! With [`REQUIRE_PQ_BLOCK_SIGNATURE`], the witness authenticates the block, and the Ed25519
+//! signature is optional. The tree entries never decide whether a block is accepted:
 //! [`crate::dag_state::DagState`] and the [`BlockWitnessHandler`] compare them with local trees.
 
 use std::sync::Arc;
@@ -29,17 +29,17 @@ use crate::{
     error::{ConsensusError, ConsensusResult},
 };
 
-/// Whether the witness of a block replaces its Ed25519 signature. When it is true and witnesses
-/// are on, a validator authenticates every block by its witness alone: it does not verify the
-/// Ed25519 signature, and it rejects the block when the witness is missing or invalid. A block of
-/// an authority without a registered post-quantum key is always rejected, so every validator must
+/// Whether the witness of a block authenticates it. When it is true and witnesses are on, a
+/// validator rejects a block when the witness is missing or invalid, whatever its Ed25519
+/// signature. The block may omit the Ed25519 signature, but a signature that is present must
+/// verify, because observers receive no witnesses and authenticate blocks by it. A block of an
+/// authority without a registered post-quantum key is always rejected, so every validator must
 /// register a key before the flag turns on. How keys and the flag roll out is not designed yet.
-/// Observers receive no witnesses and still authenticate blocks by their Ed25519 signature. When
-/// it is false, the Ed25519 signature authenticates every block and a witness is optional.
+/// When it is false, the Ed25519 signature authenticates every block and a witness is optional.
 pub(crate) const REQUIRE_PQ_BLOCK_SIGNATURE: bool = true;
 
-/// Whether received blocks are authenticated by their witnesses instead of their Ed25519
-/// signatures. See [`REQUIRE_PQ_BLOCK_SIGNATURE`].
+/// Whether received blocks need valid witnesses and may omit their Ed25519 signatures. See
+/// [`REQUIRE_PQ_BLOCK_SIGNATURE`].
 pub(crate) fn requires_witness(context: &Context) -> bool {
     REQUIRE_PQ_BLOCK_SIGNATURE
         && context.protocol_config.pq_block_witnesses()

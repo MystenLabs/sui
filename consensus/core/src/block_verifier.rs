@@ -29,8 +29,9 @@ pub trait BlockVerifier: Send + Sync + 'static {
     /// The method takes both the SignedBlock and its serialized bytes, to avoid re-serializing the block.
     ///
     /// `witness` is the post-quantum witness that came with the block, if any. When witnesses
-    /// authenticate the author's blocks (`requires_witness`), the witness must verify, and the
-    /// Ed25519 signature is not checked. The returned block carries the witness if it verified.
+    /// authenticate blocks (`requires_witness`), the witness must verify, and the Ed25519
+    /// signature must verify only when the block has one. The returned block carries the witness
+    /// if it verified.
     #[allow(private_interfaces)]
     fn verify_and_vote(
         &self,
@@ -111,8 +112,10 @@ impl SignedBlockVerifier {
         }
 
         // Verify the block's signature. When blocks are authenticated by witnesses,
-        // `verify_and_vote` checks the witness instead.
-        if !requires_witness(&self.context) {
+        // `verify_and_vote` also requires a valid witness, and a block may omit the Ed25519
+        // signature. A signature that is present must still verify, because observers
+        // authenticate blocks by it.
+        if !(requires_witness(&self.context) && block.signature().is_empty()) {
             block.verify_signature(&self.context)?;
         }
 
@@ -776,14 +779,21 @@ mod test {
             other => panic!("Expected a witness error, got {other:?}"),
         };
 
-        // The witness authenticates a block of an authority with a key. The Ed25519 signature is
-        // not checked: it is another authority's, or empty.
-        for ed25519_signer in [Some(2), None] {
+        // The witness authenticates a block of an authority with a key, with or without an
+        // Ed25519 signature.
+        for ed25519_signer in [Some(1), None] {
             let serialized = signed_block(10, 1, ed25519_signer);
             let witness_1 = witness(&serialized, 1);
             let block = verify(&context, &serialized, witness_1.clone()).unwrap();
             assert_eq!(block.witness().map(|w| w.serialized().clone()), witness_1);
         }
+
+        // An Ed25519 signature that is present must verify, even with a valid witness.
+        let serialized = signed_block(10, 1, Some(2));
+        assert!(matches!(
+            verify(&context, &serialized, witness(&serialized, 1)),
+            Err(ConsensusError::SignatureVerificationFailure(_))
+        ));
 
         // Without a valid witness the block is rejected, even with a valid Ed25519 signature.
         let serialized = signed_block(10, 1, Some(1));
@@ -811,6 +821,17 @@ mod test {
         // The same block with a valid witness is accepted afterwards.
         verify(&context, &serialized, witness(&serialized, 1)).unwrap();
 
+        // The signature field holds an Ed25519 signature or nothing.
+        for length in [1, 65, 1 << 20] {
+            let mut signed = parse(&signed_block(10, 1, Some(1)));
+            signed.set_signature_for_test(Bytes::from(vec![7; length]));
+            let serialized = Bytes::from(bcs::to_bytes(&signed).unwrap());
+            assert!(matches!(
+                verify(&context, &serialized, witness(&serialized, 1)),
+                Err(ConsensusError::MalformedSignature(_))
+            ));
+        }
+
         // A block of an authority without a key is rejected, even with a valid Ed25519 signature
         // or with a witness signed by another key.
         let serialized = signed_block(10, 3, Some(3));
@@ -824,7 +845,8 @@ mod test {
         );
 
         // Observers receive no witnesses, and with witnesses off nothing replaces the Ed25519
-        // signature. Both accept blocks of authorities without keys.
+        // signature. Both reject a block without one, and accept blocks of authorities without
+        // keys.
         let observer = context.clone().with_authority_index(AuthorityIndex::MAX);
         let mut disabled = context.clone();
         disabled
@@ -835,6 +857,11 @@ mod test {
             assert!(matches!(
                 verify(&context, &serialized, witness(&serialized, 1)),
                 Err(ConsensusError::SignatureVerificationFailure(_))
+            ));
+            let serialized = signed_block(10, 1, None);
+            assert!(matches!(
+                verify(&context, &serialized, witness(&serialized, 1)),
+                Err(ConsensusError::MalformedSignature(_))
             ));
             verify(&context, &signed_block(10, 1, Some(1)), None).unwrap();
             verify(&context, &signed_block(10, 3, Some(3)), None).unwrap();
