@@ -15331,6 +15331,7 @@ dependencies = [
  "mysten-common",
  "mysten-metrics",
  "mysten-network",
+ "nonempty",
  "prometheus",
  "prost 0.14.1",
  "prost-types 0.14.1",

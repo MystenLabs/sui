@@ -322,7 +322,8 @@ pub struct KvRpcServer {
     /// [`KvRpcServer::start_service`] starts a transaction driver. Without one,
     /// `ExecuteTransaction` refuses as `disabled_by_config`.
     transaction_submitter: Option<Arc<dyn transaction_driver::SubmitTransaction>>,
-    /// Verifies the user signatures of the transactions `ExecuteTransaction` submits.
+    /// Checks the user signatures and the validity of the transactions `ExecuteTransaction`
+    /// submits.
     transaction_checks: Arc<transaction_checks::TransactionChecker>,
 }
 
@@ -613,9 +614,7 @@ impl KvRpcServer {
             stages,
             alpha_features,
             transaction_submitter: None,
-            transaction_checks: Arc::new(transaction_checks::TransactionChecker::new(
-                chain_id.chain(),
-            )),
+            transaction_checks: Arc::new(transaction_checks::TransactionChecker::new(chain_id)),
         };
 
         if server.watermark_source == WatermarkSource::Bigtable {

@@ -315,17 +315,33 @@ pub(crate) mod tests {
 
     /// `genesis` as the system state at the start of `epoch`.
     pub(crate) fn system_state_at(genesis: &SuiSystemState, epoch: EpochId) -> SuiSystemState {
+        system_state_running(genesis, epoch, genesis.protocol_version())
+    }
+
+    /// `genesis` as the system state at the start of `epoch`, which runs `protocol_version`.
+    pub(crate) fn system_state_running(
+        genesis: &SuiSystemState,
+        epoch: EpochId,
+        protocol_version: u64,
+    ) -> SuiSystemState {
         let mut state = genesis.clone();
         match &mut state {
-            SuiSystemState::V1(inner) => inner.epoch = epoch,
-            SuiSystemState::V2(inner) => inner.epoch = epoch,
+            SuiSystemState::V1(inner) => {
+                inner.epoch = epoch;
+                inner.protocol_version = protocol_version;
+            }
+            SuiSystemState::V2(inner) => {
+                inner.epoch = epoch;
+                inner.protocol_version = protocol_version;
+            }
             #[cfg(msim)]
             _ => unreachable!("genesis builds a V1 or V2 system state"),
         }
         state
     }
 
-    /// Write the `epochs` row of `epoch`, holding `state`.
+    /// Write the `epochs` row of `epoch`, holding `state` and the protocol version and reference
+    /// gas price that `state` records.
     pub(crate) async fn insert_epoch(
         mock: &MockBigtableServer,
         epoch: EpochId,
@@ -334,7 +350,15 @@ pub(crate) mod tests {
         mock.insert_row(
             epochs::NAME,
             epochs::encode_key(epoch),
-            epochs::encode_start(epoch, 1, 0, 0, 1_000, state).unwrap(),
+            epochs::encode_start(
+                epoch,
+                state.protocol_version(),
+                0,
+                0,
+                state.reference_gas_price(),
+                state,
+            )
+            .unwrap(),
         )
         .await;
     }

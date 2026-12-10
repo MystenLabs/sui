@@ -31,6 +31,8 @@ use sui_types::digests::TransactionDigest;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::transaction::Transaction;
 use sui_types::transaction::TransactionData;
+use sui_types::transaction::TransactionDataAPI;
+use sui_types::transaction::TransactionKind;
 use tempfile::TempDir;
 use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
@@ -328,8 +330,8 @@ async fn renders_a_clever_abort_as_the_fullnode_renders_it() {
 }
 
 /// kv-rpc refuses each transaction that validators reject with the status the fullnode refuses it
-/// with. Both verify signatures before they submit, under the same rules, so a signature refusal
-/// has the fullnode's message too.
+/// with. Both verify signatures and run the validity checks before they submit, under the same
+/// rules, so a refusal by those checks has the fullnode's message too.
 #[tokio::test]
 async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
     let cluster = ExecutingCluster::new().await;
@@ -356,17 +358,31 @@ async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
         .await;
     let stale_input = cluster.signed_transfer_to_self(spent, 2).await;
 
-    // Built after the transactions above execute, so its only fault is its signature.
+    // Built after the transactions above execute, so that their only faults are a signature and
+    // a kind that no user may send.
     let (_, other_key): (_, AccountKeyPair) = get_key_pair();
     let wrong_signer = Transaction::from_data_and_signer(
         cluster.transfer_to_self(cluster.gas_coin().await, 1).await,
         vec![&other_key],
     );
+    let mut tx_data = cluster.transfer_to_self(cluster.gas_coin().await, 1).await;
+    *tx_data.kind_mut() = TransactionKind::EndOfEpochTransaction(vec![]);
+    let system = cluster.onchain.sign_transaction(&tx_data).await;
 
-    for (case, transaction, same_message) in [
-        ("underfunded gas", &underfunded, false),
-        ("stale input", &stale_input, false),
-        ("wrong signer", &wrong_signer, true),
+    // Each fault that both find before they submit names the message both refuse with.
+    for (case, transaction, message) in [
+        ("underfunded gas", &underfunded, None),
+        ("stale input", &stale_input, None),
+        (
+            "wrong signer",
+            &wrong_signer,
+            Some("Invalid user signature"),
+        ),
+        (
+            "system transaction",
+            &system,
+            Some("SenderSignedData must not contain system transaction"),
+        ),
     ] {
         let on_kv_rpc = execute(&mut cluster.kv_rpc(), transaction, "effects")
             .await
@@ -384,8 +400,12 @@ async fn refuses_a_rejected_transaction_as_the_fullnode_refuses_it() {
             tonic::Code::InvalidArgument,
             "{case}: {on_kv_rpc:?}",
         );
-        if same_message {
+        if let Some(message) = message {
             assert_eq!(on_kv_rpc.message(), on_fullnode.message(), "{case}");
+            assert!(
+                on_kv_rpc.message().contains(message),
+                "{case}: {on_kv_rpc:?}"
+            );
         }
     }
 }

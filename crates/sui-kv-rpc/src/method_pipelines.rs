@@ -68,8 +68,9 @@ const PACKAGE_VERSIONS: &[Pipeline] = &[Objects, Packages, PackagesById, Package
 /// `ListSystemPackages`: the system package IDs and each one's version at the checkpoint.
 const SYSTEM_PACKAGES: &[Pipeline] = &[SystemPackages, Packages];
 
-/// `ExecuteTransaction`: the served epoch's protocol version, which sets the signature rules and
-/// decides how a clever error is resolved; from the `objects` table, the signers' aliases, the
+/// `ExecuteTransaction`: the served epoch's system state, whose protocol version, reference gas
+/// price, and committee set the signature and validity rules, and whose protocol version decides
+/// how a clever error is resolved; from the `objects` table, the signers' aliases, the
 /// authenticator state's JWKs, the read-only consensus inputs that type the effects' unchanged
 /// consensus entries, and the packages that render events and clever errors; and the `packages`
 /// rows that locate the system package versions a clever error resolves against.

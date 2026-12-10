@@ -69,4 +69,6 @@ tokio = { workspace = true, features = ["test-util"] }
 sui-kvstore = { workspace = true, features = ["testing"] }
 # Builds a genesis system state with validators for the transaction driver tests.
 sui-swarm-config.workspace = true
+# Builds the proposer sets of the transaction validity tests.
+nonempty.workspace = true
 tracing-subscriber.workspace = true
