@@ -33,12 +33,17 @@ use sui_core::global_state_hasher::WrappedObject;
 use sui_protocol_config::Chain;
 use sui_storage::object_store::util::path_to_filesystem;
 use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
+use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
+use sui_types::committee::EpochId;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
-use sui_types::sui_system_state::SuiSystemStateTrait;
+use sui_types::object::Object;
+use sui_types::storage::{BackingPackageStore, ObjectStore, PackageObject, RuntimeObjectResolver};
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use sui_types::sui_system_state::get_sui_system_state;
+use sui_types::sui_system_state::validator_pq_pubkey::epoch_start_state_with_pq_keys;
 use tokio::time::Instant;
 
 /// The following describes the format of an object file (*.obj) used for persisting live sui objects.
@@ -225,6 +230,45 @@ pub fn create_file_metadata(
     Ok(file_metadata)
 }
 
+/// Reads the restored live objects. It serves the dynamic field reads of the post-quantum keys in
+/// [`epoch_start_state_with_pq_keys`], and no received objects.
+struct RestoredObjects<'a>(&'a AuthorityPerpetualTables);
+
+impl BackingPackageStore for RestoredObjects<'_> {
+    fn get_package_object(
+        &self,
+        package_id: &ObjectID,
+    ) -> sui_types::error::SuiResult<Option<PackageObject>> {
+        Ok(self
+            .0
+            .get_object(package_id)
+            .filter(|object| object.is_package())
+            .map(PackageObject::new))
+    }
+}
+
+impl RuntimeObjectResolver for RestoredObjects<'_> {
+    fn read_child_object(
+        &self,
+        _parent: &ObjectID,
+        child: &ObjectID,
+        child_version_upper_bound: SequenceNumber,
+    ) -> sui_types::error::SuiResult<Option<Object>> {
+        self.0
+            .find_object_lt_or_eq_version(*child, child_version_upper_bound)
+    }
+
+    fn get_object_received_at_version(
+        &self,
+        _owner: &ObjectID,
+        _receiving_object_id: &ObjectID,
+        _receive_object_at_version: SequenceNumber,
+        _epoch_id: EpochId,
+    ) -> sui_types::error::SuiResult<Option<Object>> {
+        Ok(None)
+    }
+}
+
 pub async fn setup_db_state(
     epoch: u64,
     accumulator: GlobalStateHash,
@@ -239,7 +283,18 @@ pub async fn setup_db_state(
     // This function should be called once state accumulator based hash verification
     // is complete and live object set state is downloaded to local store
     let system_state_object = get_sui_system_state(&perpetual_db)?;
-    let new_epoch_start_state = system_state_object.into_epoch_start_state();
+    let system_state_object_version = perpetual_db
+        .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+        .expect("Sui System State object must exist")
+        .version();
+    // As at reconfiguration, the epoch start state holds the post-quantum keys of the validators
+    // when the epoch has post-quantum block witnesses.
+    let new_epoch_start_state = epoch_start_state_with_pq_keys(
+        system_state_object,
+        &RestoredObjects(&perpetual_db),
+        system_state_object_version,
+        chain,
+    );
     let next_epoch_committee = new_epoch_start_state.get_sui_committee();
     let root_digest: ECMHLiveObjectSetDigest = accumulator.digest().into();
     let last_checkpoint = checkpoint_store
