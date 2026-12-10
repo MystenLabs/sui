@@ -6,6 +6,7 @@ use std::{cmp::Reverse, collections::BTreeSet, iter, sync::Arc, time::Duration};
 use consensus_config::ProtocolKeyPair;
 use consensus_types::block::{BlockRef, BlockTimestampMs, Round};
 use parking_lot::RwLock;
+use shared_crypto::signed_info::SignedClass;
 use tokio::time::Instant;
 use tracing::{debug, info, trace};
 
@@ -660,7 +661,10 @@ impl Proposer for ValidatorProposer {
         let mut verified_block = VerifiedBlock::new_verified(signed_block, serialized);
 
         if let Some(witness_signer) = &self.witness_signer {
-            let infos = witness_infos(&self.context, &verified_block);
+            let mut infos = witness_infos(&self.context, &verified_block);
+            if let Some(commit_tree) = self.dag_state.read().signed_commit_tree() {
+                infos.set(SignedClass::ConsensusCommit, commit_tree);
+            }
             let witness = witness_signer.sign(&self.context, &verified_block, infos);
             verified_block = verified_block.with_witness(Arc::new(witness));
         }

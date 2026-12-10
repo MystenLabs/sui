@@ -208,6 +208,18 @@ impl Store for MemStore {
         Ok(commits)
     }
 
+    fn scan_commit_refs(&self, range: CommitRange) -> ConsensusResult<Vec<CommitRef>> {
+        let inner = self.inner.read();
+        Ok(inner
+            .commits
+            .range((
+                Included((range.start(), CommitDigest::MIN)),
+                Included((range.end(), CommitDigest::MAX)),
+            ))
+            .map(|((index, digest), _)| CommitRef::new(*index, *digest))
+            .collect())
+    }
+
     fn read_commit_votes(&self, commit_index: CommitIndex) -> ConsensusResult<Vec<BlockRef>> {
         let inner = self.inner.read();
         let votes = inner

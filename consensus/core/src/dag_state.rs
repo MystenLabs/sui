@@ -15,6 +15,7 @@ use consensus_config::AuthorityIndex;
 use consensus_types::block::{BlockDigest, BlockRef, BlockTimestampMs, Round, TransactionIndex};
 use itertools::Itertools as _;
 use mysten_common::ZipDebugEqIteratorExt;
+use shared_crypto::signed_info::SignedTree;
 use tokio::time::Instant;
 use tracing::{debug, error, info, trace};
 
@@ -25,6 +26,7 @@ use crate::{
         CommitAPI as _, CommitDigest, CommitIndex, CommitInfo, CommitRef, CommitVote,
         GENESIS_COMMIT_INDEX, TrustedCommit, load_committed_subdag_from_store,
     },
+    commit_tree::CommitTree,
     context::Context,
     leader_scoring::{ReputationScores, ScoringSubdag},
     stake_aggregator::{QuorumThreshold, StakeAggregator},
@@ -110,6 +112,10 @@ pub struct DagState {
 
     // The number of cached rounds
     cached_rounds: Round,
+
+    // The tree of the commits of the epoch, when block witnesses are enabled. The witnesses of own
+    // blocks sign it, and the witnesses of other blocks are checked against it.
+    commit_tree: Option<CommitTree>,
 }
 
 impl DagState {
@@ -176,6 +182,18 @@ impl DagState {
 
         scoring_subdag.add_subdags(std::mem::take(&mut unscored_committed_subdags));
 
+        // The tree must hold all recovered commits before the witnesses of recovered blocks are
+        // checked against it below.
+        let commit_tree = context.protocol_config.pq_block_witnesses().then(|| {
+            let commits = match last_commit.as_ref() {
+                Some(last_commit) => store
+                    .scan_commit_refs((GENESIS_COMMIT_INDEX + 1..=last_commit.index()).into())
+                    .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e)),
+                None => vec![],
+            };
+            CommitTree::new(&context, commits)
+        });
+
         let mut state = Self {
             context: context.clone(),
             genesis,
@@ -196,6 +214,7 @@ impl DagState {
             store: store.clone(),
             cached_rounds,
             evicted_rounds: vec![0; num_authorities],
+            commit_tree,
         };
 
         let mut recovered_blocks = Vec::new();
@@ -376,14 +395,33 @@ impl DagState {
             .inc();
     }
 
-    /// Passes the witness of an accepted block to the witness handler.
+    /// Checks the commit tree in the witness of an accepted block, and passes the witness to the
+    /// witness handler.
     fn observe_witness(&mut self, block: &VerifiedBlock) {
         let Some(witness) = block.witness() else {
             return;
         };
+        if let Some(commit_tree) = &mut self.commit_tree {
+            commit_tree.observe(&self.context, block.author(), witness);
+        }
         if let Some(handler) = &self.context.block_witness_handler {
             handler.on_witness(block.author(), witness);
         }
+    }
+
+    /// The commit tree that the witness of the next own block signs. None when block witnesses
+    /// are disabled or before the first commit.
+    pub(crate) fn signed_commit_tree(&self) -> Option<SignedTree> {
+        self.commit_tree.as_ref()?.signed_tree()
+    }
+
+    /// The highest commit index that the verified commit trees of a quorum of stake cover. 0 when
+    /// block witnesses are disabled.
+    #[cfg(test)]
+    pub(crate) fn pq_certified_commit_index(&self) -> CommitIndex {
+        self.commit_tree
+            .as_ref()
+            .map_or(0, |commit_tree| commit_tree.certified_index())
     }
 
     /// Updates internal metadata for a block.
@@ -1090,6 +1128,9 @@ impl DagState {
         };
 
         self.last_commit = Some(commit.clone());
+        if let Some(commit_tree) = &mut self.commit_tree {
+            commit_tree.append(&self.context, commit.reference());
+        }
 
         if commit_round_advanced {
             let now = std::time::Instant::now();
@@ -2702,6 +2743,68 @@ mod test {
         // Then all should be found apart from the last one
         expected.insert(3, None);
         assert_eq!(result, expected);
+    }
+
+    /// The commit tree is rebuilt from the stored commits, and the stored witnesses of the recovered
+    /// blocks restore the verified trees of their authors.
+    #[tokio::test]
+    async fn test_commit_tree_recovery() {
+        use consensus_config::local_committee_and_keys_with_pq_keys;
+        use shared_crypto::signed_info::{SignedClass, SignedInfos};
+
+        use crate::block_witness::{BlockWitness, block_hash};
+
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let (context, _) = Context::new_for_test(4);
+        let mut context = context.with_committee(committee);
+        context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+        assert_eq!(dag_state.signed_commit_tree(), None);
+
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=9).build();
+        let commits = dag_builder
+            .get_sub_dag_and_commits(1..=8)
+            .into_iter()
+            .map(|(_subdag, commit)| commit)
+            .collect::<Vec<_>>();
+        let num_commits = commits.len() as CommitIndex;
+        assert!(num_commits > 2);
+        dag_state.accept_blocks(dag_builder.blocks(1..=8));
+        for commit in commits {
+            dag_state.add_commit(commit);
+        }
+        let signed = dag_state.signed_commit_tree().unwrap();
+        assert_eq!(signed.num_leaves(), num_commits as u64);
+
+        // The blocks of round 9 of authorities 0, 1 and 2 carry witnesses that sign the tree.
+        let blocks = dag_builder
+            .blocks(9..=9)
+            .into_iter()
+            .map(|block| {
+                if block.author().value() == 3 {
+                    return block;
+                }
+                let infos = SignedInfos::new(0)
+                    .with(SignedClass::ConsensusBlock, block_hash(&block))
+                    .with(SignedClass::ConsensusCommit, signed.clone());
+                let keypair = keypairs[block.author()].2.as_ref().unwrap();
+                block.with_witness(Arc::new(BlockWitness::sign(infos, keypair)))
+            })
+            .collect::<Vec<_>>();
+        dag_state.accept_blocks(blocks);
+        assert_eq!(dag_state.pq_certified_commit_index(), num_commits);
+        dag_state.flush();
+        drop(dag_state);
+
+        let dag_state = DagState::new(context.clone(), store.clone());
+        assert_eq!(dag_state.signed_commit_tree(), Some(signed));
+        assert_eq!(dag_state.pq_certified_commit_index(), num_commits);
     }
 
     #[tokio::test]

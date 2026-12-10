@@ -212,8 +212,8 @@ impl WitnessSigner {
     }
 }
 
-/// The message that an own block's witness signs, before the entries of commits and of the
-/// [`BlockWitnessHandler`] are added.
+/// The message that an own block's witness signs: the block digest and the entries of the
+/// [`BlockWitnessHandler`]. The proposer adds the commit tree from `DagState`.
 pub(crate) fn witness_infos(context: &Context, block: &VerifiedBlock) -> SignedInfos {
     let mut infos = SignedInfos::new(context.committee.epoch())
         .with(SignedClass::ConsensusBlock, block_hash(block));

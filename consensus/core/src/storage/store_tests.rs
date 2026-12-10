@@ -358,6 +358,16 @@ async fn read_and_scan_commits(
             scanned_commits,
             vec![written_commits[2].clone(), written_commits[3].clone()]
         );
+        let scanned_refs = store
+            .scan_commit_refs((3..=4).into())
+            .expect("Scan commit refs should not fail");
+        assert_eq!(
+            scanned_refs,
+            vec![
+                written_commits[2].reference(),
+                written_commits[3].reference()
+            ]
+        );
     }
 
     {

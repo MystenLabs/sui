@@ -818,7 +818,8 @@ mod tests {
     }
 
     /// Authorities 0, 1 and 2 have post-quantum keys and sign a witness for every block. Every
-    /// authority verifies the witnesses, keeps them with the blocks, and passes them to its handler.
+    /// authority verifies the witnesses, keeps them with the blocks, passes them to its handler,
+    /// and certifies commits with the commit trees in them.
     #[tokio::test(flavor = "current_thread")]
     async fn test_committee_with_block_witnesses() {
         telemetry_subscribers::init_for_testing();
@@ -889,6 +890,23 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // Authorities 0, 1 and 2 hold a quorum of stake, so their commit trees certify commits on
+        // every authority.
+        for authority in &authorities {
+            let certified = &authority
+                .context()
+                .metrics
+                .node_metrics
+                .pq_certified_commit_index;
+            timeout(Duration::from_secs(10), async {
+                while certified.get() < 3 {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("Commits should be certified");
         }
 
         for handler in &handlers {

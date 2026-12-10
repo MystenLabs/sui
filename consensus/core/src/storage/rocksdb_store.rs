@@ -415,6 +415,18 @@ impl Store for RocksDBStore {
         Ok(commits)
     }
 
+    fn scan_commit_refs(&self, range: CommitRange) -> ConsensusResult<Vec<CommitRef>> {
+        let mut refs = vec![];
+        for result in self.tables.commits.safe_range_iter((
+            Included((range.start(), CommitDigest::MIN)),
+            Included((range.end(), CommitDigest::MAX)),
+        )) {
+            let ((index, digest), _) = result?;
+            refs.push(CommitRef::new(index, digest));
+        }
+        Ok(refs)
+    }
+
     fn read_commit_votes(&self, commit_index: CommitIndex) -> ConsensusResult<Vec<BlockRef>> {
         let mut votes = Vec::new();
         for vote in self.tables.commit_votes.safe_range_iter((

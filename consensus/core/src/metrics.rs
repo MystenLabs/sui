@@ -133,6 +133,9 @@ pub(crate) struct NodeMetrics {
     pub(crate) pq_block_witnesses_signed: IntCounter,
     pub(crate) pq_block_witnesses_verified: IntCounterVec,
     pub(crate) pq_block_witnesses_invalid: IntCounterVec,
+    pub(crate) pq_commit_tree_size: IntGauge,
+    pub(crate) pq_commit_tree_observations: IntCounterVec,
+    pub(crate) pq_certified_commit_index: IntGauge,
     pub(crate) proposed_block_commit_latency: Histogram,
     pub(crate) proposed_block_finalization_latency: Histogram,
     pub(crate) proposed_block_size: Histogram,
@@ -311,6 +314,22 @@ impl NodeMetrics {
                 "pq_block_witnesses_invalid",
                 "Number of received block witnesses that were dropped, per author, source and reason",
                 &["authority", "source", "reason"],
+                registry,
+            ).unwrap(),
+            pq_commit_tree_size: register_int_gauge_with_registry!(
+                "pq_commit_tree_size",
+                "Number of commits in the local commit tree",
+                registry,
+            ).unwrap(),
+            pq_commit_tree_observations: register_int_counter_vec_with_registry!(
+                "pq_commit_tree_observations",
+                "Results of checking the commit trees in block witnesses against the local tree, per author and result",
+                &["authority", "result"],
+                registry,
+            ).unwrap(),
+            pq_certified_commit_index: register_int_gauge_with_registry!(
+                "pq_certified_commit_index",
+                "Highest commit index that verified commit trees of a quorum of stake cover",
                 registry,
             ).unwrap(),
             proposed_blocks: register_int_counter_vec_with_registry!(

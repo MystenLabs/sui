@@ -16,6 +16,7 @@ mod commit_consumer;
 mod commit_finalizer;
 mod commit_observer;
 mod commit_syncer;
+mod commit_tree;
 mod commit_vote_monitor;
 mod context;
 mod core;
