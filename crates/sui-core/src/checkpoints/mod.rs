@@ -74,9 +74,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use sui_protocol_config::ProtocolVersion;
 use sui_types::base_types::{AuthorityName, EpochId, ObjectID, TransactionDigest};
-use sui_types::checkpoint_pq_certificate::{
-    PqCertificateEntry, PqCheckpointCertificate, PqCommittee, checkpoint_leaf,
-};
+use sui_types::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee, checkpoint_leaf};
 use sui_types::committee::StakeUnit;
 use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::digests::{
@@ -237,15 +235,15 @@ pub struct CheckpointStoreTables {
     /// Stores checkpoint fork detection information, including the binary version that forked.
     pub(crate) checkpoint_fork_detected: DBMap<u8, CheckpointForkInfo>,
 
-    /// The leaves of the post-quantum checkpoint tree of each epoch. A validator writes them in
-    /// the batch of each locally computed checkpoint, and state sync writes them for the
-    /// checkpoints that a verified certificate covers. See [`pq_witnesses`].
-    // TODO: prune the leaves with the checkpoints.
+    /// The leaves of the post-quantum checkpoint tree of the current epoch. A validator writes them
+    /// in the batch of each locally computed checkpoint, and state sync writes them for the
+    /// checkpoints that it inserts. Leaves of earlier epochs are deleted when the next epoch's
+    /// tree starts. See [`pq_witnesses`].
     pub(crate) pq_checkpoint_leaves: DBMap<CheckpointSequenceNumber, StoredCheckpointLeaf>,
 
     /// The one post-quantum certificate that a node keeps for each past epoch: the certificate of
     /// the last checkpoint of the epoch. Its witnesses sign the whole tree of the epoch, so with
-    /// the leaves it certifies every checkpoint of the epoch.
+    /// the checkpoint summaries it certifies every checkpoint of the epoch.
     pub(crate) pq_epoch_certificates: DBMap<EpochId, PqCheckpointCertificate>,
 
     /// The post-quantum keys of the committee of each epoch whose checkpoints have post-quantum
@@ -817,7 +815,7 @@ impl CheckpointStore {
     /// epoch of `sequence_number`, that this node can certify. In the current epoch it comes from
     /// the newest verified witnesses. In a past epoch it comes from the witnesses of the
     /// certificate of the last checkpoint, which all sign the whole tree of the epoch, and the path
-    /// of the checkpoint in that tree.
+    /// of the checkpoint in that tree, which is built from the checkpoint summaries.
     pub fn get_pq_checkpoint_certificate(
         &self,
         sequence_number: CheckpointSequenceNumber,
@@ -843,7 +841,7 @@ impl CheckpointStore {
                 None => return Ok(None),
             },
         };
-        let Some(tree) = self.pq_past_epoch_tree(epoch, first, last.sequence_number())? else {
+        let Some(tree) = self.pq_past_epoch_tree(epoch, first, &last)? else {
             return Ok(None);
         };
         let Some(proof) = sequence_number
@@ -852,45 +850,46 @@ impl CheckpointStore {
         else {
             return Ok(None);
         };
-        let entries = last
-            .entries()
-            .iter()
-            .map(|entry| PqCertificateEntry {
-                authority: entry.authority,
-                witness: entry.witness.clone(),
-                proof: proof.clone(),
-            })
-            .collect();
+        // Every witness that covers the last checkpoint signs the whole tree of the epoch.
         Ok(Some(PqCheckpointCertificate::new(
             sequence_number,
-            entries,
+            last.entries().to_vec(),
+            BTreeMap::from([(tree.num_leaves(), proof)]),
             None,
         )))
     }
 
-    /// The tree of the past epoch whose checkpoints are `first..=last`, from the stored leaves.
-    /// None if the store does not hold every leaf.
+    /// The tree of a past epoch whose checkpoints are `first` to the checkpoint of `last`, the
+    /// certificate of its last checkpoint. Its leaves come from the checkpoint summaries, and the
+    /// last leaf binds the next epoch's committee that `last` carries. None if the store does not
+    /// hold every summary.
     fn pq_past_epoch_tree(
         &self,
         epoch: EpochId,
         first: CheckpointSequenceNumber,
-        last: CheckpointSequenceNumber,
+        last: &PqCheckpointCertificate,
     ) -> Result<Option<Arc<MerkleAccumulator>>, TypedStoreError> {
         if let Some((cached, tree)) = &*self.pq_past_epoch_tree.lock()
             && *cached == epoch
         {
             return Ok(Some(tree.clone()));
         }
+        let last_sequence_number = last.sequence_number();
         let mut tree = MerkleAccumulator::new();
         for item in self
             .tables
-            .pq_checkpoint_leaves
-            .safe_iter_with_bounds(Some(first), Some(last + 1))
+            .certified_checkpoints
+            .safe_iter_with_bounds(Some(first), Some(last_sequence_number + 1))
         {
-            let (_, leaf) = item?;
-            tree.append(&leaf.leaf);
+            let (sequence_number, checkpoint) = item?;
+            let next = if sequence_number == last_sequence_number {
+                last.next_epoch_pq_committee()
+            } else {
+                None
+            };
+            tree.append(&checkpoint_leaf(checkpoint.inner().data(), next));
         }
-        if tree.num_leaves() != last - first + 1 {
+        if tree.num_leaves() != last_sequence_number - first + 1 {
             return Ok(None);
         }
         let tree = Arc::new(tree);

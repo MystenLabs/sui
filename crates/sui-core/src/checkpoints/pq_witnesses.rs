@@ -18,13 +18,15 @@
 //! builds the certificate of any of them from those witnesses and the path of the checkpoint in each
 //! tree.
 //!
-//! The checkpoint store keeps the leaves of the tree, and one certificate per past epoch: the
-//! certificate of its last checkpoint, whose witnesses sign the whole tree of the epoch. A restart
-//! rebuilds the tree from the leaves, and does not read checkpoints. The leaf of the last checkpoint
-//! of the epoch binds the next epoch's committee, which the store keeps in the same batch.
+//! The checkpoint store keeps the leaves of the current epoch's tree, and one certificate per past
+//! epoch: the certificate of its last checkpoint, whose witnesses sign the whole tree of the epoch.
+//! A restart rebuilds the tree from the leaves, and does not read checkpoints. The leaf of the last
+//! checkpoint of the epoch binds the next epoch's committee, which the store keeps in the same
+//! batch. The tree of a past epoch comes from the checkpoint summaries, which nodes keep.
 //!
 //! [`checkpoint_leaf`]: sui_types::checkpoint_pq_certificate::checkpoint_leaf
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -134,13 +136,32 @@ impl CheckpointWitnesses {
         self.epoch
     }
 
-    /// Rebuilds the tree from the leaves in `store`, and lets `store` build certificates of the
-    /// epoch from it. Call it before checkpoints of the epoch are appended. Later calls do nothing.
+    /// Rebuilds the tree from the leaves in `store`, deletes the leaves of earlier epochs, and lets
+    /// `store` build certificates of the epoch from the tree. Call it before checkpoints of the
+    /// epoch are appended. Later calls do nothing.
     pub fn start(self: &Arc<Self>, store: Arc<CheckpointStore>) {
         if self.store.get().is_some() {
             return;
         }
         let tables = &store.tables;
+        // The store builds the tree of a past epoch from the checkpoint summaries. Range deletes
+        // are not available on every storage backend, so the keys are deleted one by one. This
+        // runs once per epoch.
+        let earlier: Vec<_> = tables
+            .pq_checkpoint_leaves
+            .safe_iter_with_bounds(None, Some(self.first))
+            .map(|item| item.map(|(sequence_number, _)| sequence_number))
+            .collect::<Result<_, _>>()
+            .expect("Reading the post-quantum checkpoint leaves should not fail");
+        if !earlier.is_empty() {
+            let mut batch = tables.pq_checkpoint_leaves.batch();
+            batch
+                .delete_batch(&tables.pq_checkpoint_leaves, earlier.iter())
+                .expect("Deleting the leaves of earlier epochs should not fail");
+            batch
+                .write()
+                .expect("Deleting the leaves of earlier epochs should not fail");
+        }
         let next_epoch_pq_committee = store
             .get_pq_committee(self.epoch + 1)
             .expect("Reading the post-quantum committees should not fail");
@@ -297,19 +318,20 @@ impl CheckpointWitnesses {
         if index >= inner.tracker.certified_size() {
             return None;
         }
-        let entries = inner
-            .tracker
-            .witnesses_covering(index + 1)
-            .into_iter()
-            .map(|(signer, tree, witness)| PqCertificateEntry {
-                authority: self.names[signer],
-                witness: witness.to_vec(),
-                proof: inner
+        let mut entries = Vec::new();
+        let mut proofs = BTreeMap::new();
+        for (signer, tree, witness) in inner.tracker.witnesses_covering(index + 1) {
+            proofs.entry(tree.num_leaves()).or_insert_with(|| {
+                inner
                     .tree
                     .proof_at(index, tree.num_leaves())
-                    .expect("A verified tree is not larger than the local tree"),
-            })
-            .collect();
+                    .expect("A verified tree is not larger than the local tree")
+            });
+            entries.push(PqCertificateEntry {
+                authority: self.names[signer],
+                witness: witness.to_vec(),
+            });
+        }
         let next_epoch_pq_committee = match &inner.end_of_epoch {
             Some((last, committee)) if *last == sequence_number => committee.clone(),
             _ => None,
@@ -317,6 +339,7 @@ impl CheckpointWitnesses {
         Some(PqCheckpointCertificate::new(
             sequence_number,
             entries,
+            proofs,
             next_epoch_pq_committee,
         ))
     }
@@ -632,8 +655,8 @@ mod tests {
     }
 
     /// The store keeps one certificate for the epoch: the certificate of its last checkpoint.
-    /// With the stored leaves it certifies every checkpoint of the epoch after the epoch ends. A
-    /// restart rebuilds the tree from the leaves.
+    /// With the checkpoint summaries it certifies every checkpoint of the epoch after the epoch
+    /// ends, with one path. A restart rebuilds the tree from the leaves.
     #[tokio::test]
     async fn one_certificate_certifies_every_checkpoint_of_a_past_epoch() {
         let setup = setup();
@@ -704,8 +727,9 @@ mod tests {
         assert_eq!(kept.next_epoch_pq_committee(), Some(&next_committee));
         setup.verify(&kept, &all);
 
-        // The next epoch starts. The store builds the certificates of the past epoch from the one
-        // that it keeps, with a path in the tree of the stored leaves.
+        // The next epoch starts and deletes the leaves of this epoch. The store builds the
+        // certificates of the past epoch from the one that it keeps, with a path in a tree of the
+        // checkpoint summaries.
         let (next_epoch_committee, _) =
             local_committee_and_keys_with_pq_keys(2, vec![1; 4], &[true; 4]);
         let next_epoch = Arc::new(CheckpointWitnesses::new(
@@ -714,16 +738,14 @@ mod tests {
             setup.metrics.clone(),
         ));
         next_epoch.start(store.clone());
-        assert_eq!(
-            store.tables.pq_checkpoint_leaves.safe_iter().count(),
-            all.len()
-        );
+        assert_eq!(store.tables.pq_checkpoint_leaves.safe_iter().count(), 0);
         for summary in &all {
             let certificate = store
                 .get_pq_checkpoint_certificate(summary.sequence_number)
                 .unwrap()
                 .unwrap();
             assert_eq!(certificate.sequence_number(), summary.sequence_number);
+            assert_eq!(certificate.proofs().len(), 1);
             setup.verify(&certificate, &all);
         }
     }

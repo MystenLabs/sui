@@ -823,6 +823,14 @@ impl SuiNode {
             randomness_tx,
             &prometheus_registry,
         )?;
+        if let Some(previous_epoch) = epoch_store.epoch().checked_sub(1) {
+            Self::fetch_missing_pq_epoch_certificate(
+                &checkpoint_store,
+                &state_sync_handle,
+                previous_epoch,
+            )
+            .await;
+        }
 
         // Inject configured peer address overrides.
         for peer in &config.p2p_config.peer_address_overrides {
@@ -2247,6 +2255,12 @@ impl SuiNode {
             if let Some(checkpoint_witnesses) = new_epoch_store.checkpoint_witnesses() {
                 checkpoint_witnesses.start(self.checkpoint_store.clone());
             }
+            Self::fetch_missing_pq_epoch_certificate(
+                &self.checkpoint_store,
+                &self.state_sync_handle,
+                cur_epoch_store.epoch(),
+            )
+            .await;
 
             let new_role = new_epoch_store.node_role();
             if !new_role.is_validator()
@@ -2468,6 +2482,31 @@ impl SuiNode {
     /// carries the next epoch's post-quantum committee. Consensus keeps running while it waits,
     /// so the blocks of this validator keep carrying witnesses whose trees hold the last
     /// checkpoint to the other validators.
+    /// Asks state sync for the post-quantum certificate of the last checkpoint of `epoch` when the
+    /// node keeps none, so that the node can build certificates of the epoch's checkpoints for
+    /// other nodes. A validator ends an epoch without it when no quorum certified the last
+    /// checkpoint before the end-of-epoch timeout, or when it did not build that checkpoint.
+    async fn fetch_missing_pq_epoch_certificate(
+        checkpoint_store: &CheckpointStore,
+        state_sync_handle: &state_sync::Handle,
+        epoch: EpochId,
+    ) {
+        let missing = matches!(checkpoint_store.get_pq_committee(epoch), Ok(Some(_)))
+            && matches!(checkpoint_store.get_pq_epoch_certificate(epoch), Ok(None));
+        if !missing {
+            return;
+        }
+        let Ok(Some(last)) = checkpoint_store.get_epoch_last_checkpoint(epoch) else {
+            return;
+        };
+        info!(
+            "The node keeps no post-quantum certificate of epoch {epoch}, and fetches the \
+             certificate of its last checkpoint {} from peers",
+            last.sequence_number()
+        );
+        state_sync_handle.fetch_pq_epoch_certificate(last).await;
+    }
+
     async fn wait_for_end_of_epoch_pq_certificate(
         &self,
         cur_epoch_store: &AuthorityPerEpochStore,

@@ -140,6 +140,18 @@ impl Handle {
             .unwrap()
     }
 
+    /// Fetches the post-quantum certificate of `checkpoint`, the last checkpoint of an epoch, from
+    /// peers until one verifies, and keeps it. A node that ended the epoch without the certificate
+    /// needs it to build certificates of the epoch's checkpoints for other nodes.
+    pub async fn fetch_pq_epoch_certificate(&self, checkpoint: VerifiedCheckpoint) {
+        self.sender
+            .send(StateSyncMessage::FetchPqEpochCertificate(Box::new(
+                checkpoint,
+            )))
+            .await
+            .unwrap()
+    }
+
     /// Subscribe to the stream of checkpoints that have been fully synchronized and downloaded.
     pub fn subscribe_to_synced_checkpoints(&self) -> broadcast::Receiver<VerifiedCheckpoint> {
         self.checkpoint_event_sender.subscribe()
@@ -943,6 +955,8 @@ enum StateSyncMessage {
     // it was able to successfully sync a checkpoint's contents. If multiple checkpoints were
     // synced at the same time, only the highest checkpoint is sent.
     SyncedCheckpoint(Box<VerifiedCheckpoint>),
+    // The last checkpoint of an epoch whose post-quantum certificate the node does not keep.
+    FetchPqEpochCertificate(Box<VerifiedCheckpoint>),
 }
 
 struct StateSyncEventLoop<S> {
@@ -1102,6 +1116,16 @@ where
             // After we've successfully synced a checkpoint we can notify our peers
             StateSyncMessage::SyncedCheckpoint(checkpoint) => {
                 self.spawn_notify_peers_of_checkpoint(*checkpoint)
+            }
+            StateSyncMessage::FetchPqEpochCertificate(checkpoint) => {
+                let task = fetch_pq_epoch_certificate(
+                    self.network.clone(),
+                    self.store.clone(),
+                    self.peer_heights.clone(),
+                    *checkpoint,
+                    self.config.timeout(),
+                );
+                self.tasks.spawn(task);
             }
         }
     }
@@ -1804,8 +1828,6 @@ where
 
         // A pinned checkpoint certifies the checkpoints that it links back to, as a post-quantum
         // certificate does. Pinned checkpoints skip the chain check, so the link is checked here.
-        // The checkpoints that it releases get no leaves, so this node cannot build certificates
-        // of their epoch.
         let pq_committee = if pinned {
             if !pending.is_empty() && checkpoint.previous_digest != Some(*current.digest()) {
                 return Err(anyhow::anyhow!(
@@ -1827,7 +1849,12 @@ where
         };
         pending.push(checkpoint.clone());
         let insert_through = match pq_committee {
-            None => *checkpoint.sequence_number(),
+            None => {
+                if pinned {
+                    insert_released_pq_leaves(&store, &pending);
+                }
+                *checkpoint.sequence_number()
+            }
             Some(pq_committee) => {
                 // The job asks for one certificate, of the last checkpoint that it syncs. The
                 // certificate of the last checkpoint of an epoch carries the next epoch's
@@ -1921,6 +1948,82 @@ where
     }
 
     Ok(())
+}
+
+/// The time between attempts to fetch the post-quantum certificate of the last checkpoint of an
+/// epoch. Peers that are still in the epoch store it once a quorum certifies the checkpoint.
+const PQ_EPOCH_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Fetches the post-quantum certificate of `checkpoint`, the last checkpoint of an epoch, from
+/// peers until one verifies, and keeps it.
+async fn fetch_pq_epoch_certificate<S: WriteStore>(
+    network: anemo::Network,
+    store: S,
+    peer_heights: Arc<RwLock<PeerHeights>>,
+    checkpoint: VerifiedCheckpoint,
+    timeout: Duration,
+) {
+    let Some(pq_committee) = store
+        .get_pq_committee(checkpoint.epoch())
+        .expect("store operation should not fail")
+    else {
+        return;
+    };
+    loop {
+        match fetch_pq_certificate(
+            &network,
+            &store,
+            &peer_heights,
+            std::slice::from_ref(&checkpoint),
+            &pq_committee,
+            timeout,
+        )
+        .await
+        {
+            Ok(certificate) => {
+                store
+                    .insert_pq_checkpoint_certificate(&checkpoint, &certificate)
+                    .expect("store operation should not fail");
+                info!(
+                    "Fetched the post-quantum certificate of checkpoint {}",
+                    checkpoint.sequence_number()
+                );
+                return;
+            }
+            Err(e) => {
+                debug!("{e}");
+                tokio::time::sleep(PQ_EPOCH_CERTIFICATE_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+/// Writes the post-quantum checkpoint leaves of `released`, the checkpoints that a pinned
+/// checkpoint releases, in the epochs with post-quantum keys. The leaf of the last checkpoint of
+/// an epoch binds the next epoch's committee, so it is written only when the store knows that
+/// committee.
+fn insert_released_pq_leaves<S: WriteStore>(store: &S, released: &[VerifiedCheckpoint]) {
+    let committee = |epoch| {
+        store
+            .get_pq_committee(epoch)
+            .expect("store operation should not fail")
+    };
+    for checkpoint in released {
+        if committee(checkpoint.epoch()).is_none() {
+            continue;
+        }
+        let next = if checkpoint.end_of_epoch_data.is_some() {
+            match committee(checkpoint.epoch() + 1) {
+                Some(next) => Some(next),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        store
+            .insert_pq_checkpoint_leaf(checkpoint, next.as_ref())
+            .expect("store operation should not fail");
+    }
 }
 
 /// The post-quantum committee whose certificate `checkpoint` needs before it is inserted, or None

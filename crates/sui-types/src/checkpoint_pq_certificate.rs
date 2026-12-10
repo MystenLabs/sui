@@ -97,8 +97,6 @@ pub struct PqCertificateEntry {
     pub authority: AuthorityName,
     /// The encoded [`PqWitness`], as it travels next to a consensus block.
     pub witness: Vec<u8>,
-    /// The path of the checkpoint's leaf in the checkpoint tree that the witness signs.
-    pub proof: MerkleTreeProof,
 }
 
 /// The witnesses of validators with a quorum of stake whose checkpoint trees hold one checkpoint.
@@ -107,6 +105,11 @@ pub struct PqCertificateEntry {
 pub struct PqCheckpointCertificate {
     sequence_number: CheckpointSequenceNumber,
     entries: Vec<PqCertificateEntry>,
+    /// The path of the checkpoint's leaf in the checkpoint tree of each size that a witness
+    /// signs. Honest validators sign equal trees at equal sizes, so witnesses of one size share a
+    /// path. After the epoch ends, every witness of the certificate of its last checkpoint signs
+    /// the whole tree, and the certificate has one path.
+    proofs: BTreeMap<u64, MerkleTreeProof>,
     /// The post-quantum committee of the next epoch, which the leaf of the last checkpoint of an
     /// epoch binds. None for other checkpoints, and when the next epoch has no post-quantum keys.
     next_epoch_pq_committee: Option<PqCommittee>,
@@ -140,6 +143,8 @@ pub enum PqCertificateError {
     InvalidSignature(AuthorityName, FastCryptoError),
     #[error("the witness of {0} signs no checkpoint tree that holds the leaf: {1:?}")]
     NotCovered(AuthorityName, Option<SignedInfoError>),
+    #[error("the certificate has a path for a tree size that no witness signs")]
+    UnusedProof,
     #[error("the signers hold {stake} stake, below the quorum of {quorum}")]
     BelowQuorum { stake: StakeUnit, quorum: StakeUnit },
 }
@@ -148,11 +153,13 @@ impl PqCheckpointCertificate {
     pub fn new(
         sequence_number: CheckpointSequenceNumber,
         entries: Vec<PqCertificateEntry>,
+        proofs: BTreeMap<u64, MerkleTreeProof>,
         next_epoch_pq_committee: Option<PqCommittee>,
     ) -> Self {
         Self {
             sequence_number,
             entries,
+            proofs,
             next_epoch_pq_committee,
         }
     }
@@ -163,6 +170,11 @@ impl PqCheckpointCertificate {
 
     pub fn entries(&self) -> &[PqCertificateEntry] {
         &self.entries
+    }
+
+    /// The path of the checkpoint's leaf in each signed tree size.
+    pub fn proofs(&self) -> &BTreeMap<u64, MerkleTreeProof> {
+        &self.proofs
     }
 
     pub fn next_epoch_pq_committee(&self) -> Option<&PqCommittee> {
@@ -205,8 +217,12 @@ impl PqCheckpointCertificate {
         if self.entries.len() > committee.num_members() {
             return Err(PqCertificateError::TooManyEntries);
         }
+        if self.proofs.len() > self.entries.len() {
+            return Err(PqCertificateError::UnusedProof);
+        }
         let leaf = checkpoint_leaf(summary, self.next_epoch_pq_committee.as_ref());
         let mut signers = BTreeSet::new();
+        let mut used_sizes = BTreeSet::new();
         let mut stake: StakeUnit = 0;
         for entry in &self.entries {
             let authority = entry.authority;
@@ -233,12 +249,19 @@ impl PqCheckpointCertificate {
             let Some(tree) = witness.infos.tree(SignedClass::Checkpoint) else {
                 return Err(PqCertificateError::NotCovered(authority, None));
             };
-            if entry.proof.leaf_index() >= tree.num_leaves() {
+            let Some(proof) = self.proofs.get(&tree.num_leaves()) else {
+                return Err(PqCertificateError::NotCovered(authority, None));
+            };
+            if proof.leaf_index() >= tree.num_leaves() {
                 return Err(PqCertificateError::NotCovered(authority, None));
             }
-            tree.verify_inclusion(&leaf, &entry.proof)
+            tree.verify_inclusion(&leaf, proof)
                 .map_err(|e| PqCertificateError::NotCovered(authority, Some(e)))?;
+            used_sizes.insert(tree.num_leaves());
             stake += committee.weight(&authority);
+        }
+        if used_sizes.len() != self.proofs.len() {
+            return Err(PqCertificateError::UnusedProof);
         }
         let quorum = committee.quorum_threshold();
         if stake < quorum {
@@ -303,8 +326,11 @@ pub fn sign_pq_certificate_for_testing(
         .map(|(authority, keypair)| PqCertificateEntry {
             authority: *authority,
             witness: bcs::to_bytes(&PqWitness::sign(infos.clone(), keypair)).unwrap(),
-            proof: tree.proof(index).expect("index must be a leaf"),
         })
         .collect();
-    PqCheckpointCertificate::new(sequence_number, entries, next_epoch_pq_committee)
+    let proofs = BTreeMap::from([(
+        tree.num_leaves(),
+        tree.proof(index).expect("index must be a leaf"),
+    )]);
+    PqCheckpointCertificate::new(sequence_number, entries, proofs, next_epoch_pq_committee)
 }

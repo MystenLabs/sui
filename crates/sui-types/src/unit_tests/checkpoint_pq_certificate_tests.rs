@@ -267,3 +267,49 @@ fn the_last_checkpoint_of_an_epoch_binds_the_next_committee() {
         Err(PqCertificateError::UnexpectedNextCommittee)
     );
 }
+
+#[test]
+fn witnesses_of_equal_tree_sizes_share_a_path() {
+    let setup = setup();
+    let leaves = setup.leaves();
+    let signer = |index: usize| (setup.names[index], &setup.keys[index]);
+    let sequence_number = setup.summaries[4].sequence_number;
+    // Members 0 and 1 sign the tree of all checkpoints, and member 2 a smaller tree.
+    let large = sign_pq_certificate_for_testing(
+        EPOCH,
+        sequence_number,
+        &leaves,
+        4,
+        &[signer(0), signer(1)],
+        None,
+    );
+    let small = sign_pq_certificate_for_testing(
+        EPOCH,
+        sequence_number,
+        &leaves[..8],
+        4,
+        &[signer(2)],
+        None,
+    );
+    assert_eq!(large.proofs.len(), 1);
+    let mut certificate = large.clone();
+    certificate.entries.extend(small.entries.clone());
+    certificate.proofs.extend(small.proofs.clone());
+    setup.verify(&certificate, 4).unwrap();
+
+    // Each signed size needs its path.
+    let mut missing = certificate.clone();
+    missing.proofs.remove(&8);
+    assert!(matches!(
+        setup.verify(&missing, 4),
+        Err(PqCertificateError::NotCovered(_, None))
+    ));
+
+    // A path that no witness uses is rejected.
+    let mut unused = large.clone();
+    unused.proofs.extend(small.proofs);
+    assert_eq!(
+        setup.verify(&unused, 4),
+        Err(PqCertificateError::UnusedProof)
+    );
+}

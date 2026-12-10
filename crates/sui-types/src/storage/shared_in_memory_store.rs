@@ -4,7 +4,8 @@
 use super::ObjectStore;
 use super::error::Result;
 use crate::base_types::{EpochId, ExecutionData, TransactionDigest, VerifiedExecutionData};
-use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee};
+use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee, checkpoint_leaf};
+use shared_crypto::signed_info::SignedHash;
 use crate::committee::Committee;
 use crate::digests::{CheckpointContentsDigest, CheckpointDigest};
 use crate::effects::{TransactionEffects, TransactionEvents};
@@ -227,6 +228,18 @@ impl WriteStore for SharedInMemoryStore {
         Ok(())
     }
 
+    fn insert_pq_checkpoint_leaf(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        next_epoch_pq_committee: Option<&PqCommittee>,
+    ) -> Result<()> {
+        self.inner_mut().pq_checkpoint_leaves.insert(
+            *checkpoint.sequence_number(),
+            checkpoint_leaf(checkpoint.data(), next_epoch_pq_committee),
+        );
+        Ok(())
+    }
+
     fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
         self.inner_mut()
             .pq_committees
@@ -256,12 +269,18 @@ pub struct InMemoryStore {
 
     epoch_to_committee: Vec<Committee>,
     pq_committees: HashMap<EpochId, PqCommittee>,
+    pq_checkpoint_leaves: BTreeMap<CheckpointSequenceNumber, SignedHash>,
     pq_checkpoint_certificates: BTreeMap<CheckpointSequenceNumber, PqCheckpointCertificate>,
 
     lowest_checkpoint_number: CheckpointSequenceNumber,
 }
 
 impl InMemoryStore {
+    /// The leaves of the post-quantum checkpoint tree that state sync inserted, by checkpoint.
+    pub fn pq_checkpoint_leaves(&self) -> &BTreeMap<CheckpointSequenceNumber, SignedHash> {
+        &self.pq_checkpoint_leaves
+    }
+
     pub fn insert_genesis_state(
         &mut self,
         checkpoint: VerifiedCheckpoint,
