@@ -20,6 +20,7 @@ use test_cluster::TestClusterBuilder;
 
 mod mldsa65;
 mod resolve;
+mod secp384r1;
 
 #[sim_test]
 async fn execute_transaction_transfer() {

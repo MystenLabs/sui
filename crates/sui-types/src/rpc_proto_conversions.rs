@@ -1762,24 +1762,20 @@ impl From<&crate::crypto::ZkLoginPublicIdentifier> for ZkLoginPublicIdentifier {
 // SignatureScheme
 //
 
-impl TryFrom<crate::crypto::SignatureScheme> for SignatureScheme {
-    type Error = crate::crypto::SignatureScheme;
-
-    /// Fails for schemes the proto enum has no variant for yet. The caller leaves the scheme unset
-    /// for them.
-    fn try_from(value: crate::crypto::SignatureScheme) -> Result<Self, Self::Error> {
+impl From<crate::crypto::SignatureScheme> for SignatureScheme {
+    fn from(value: crate::crypto::SignatureScheme) -> Self {
         use crate::crypto::SignatureScheme as S;
 
         match value {
-            S::ED25519 => Ok(Self::Ed25519),
-            S::Secp256k1 => Ok(Self::Secp256k1),
-            S::Secp256r1 => Ok(Self::Secp256r1),
-            S::BLS12381 => Ok(Self::Bls12381),
-            S::MultiSig => Ok(Self::Multisig),
-            S::ZkLoginAuthenticator => Ok(Self::Zklogin),
-            S::PasskeyAuthenticator => Ok(Self::Passkey),
-            S::MLDSA65 => Ok(Self::Mldsa65),
-            S::Secp384r1 => Err(value),
+            S::ED25519 => Self::Ed25519,
+            S::Secp256k1 => Self::Secp256k1,
+            S::Secp256r1 => Self::Secp256r1,
+            S::BLS12381 => Self::Bls12381,
+            S::MultiSig => Self::Multisig,
+            S::ZkLoginAuthenticator => Self::Zklogin,
+            S::PasskeyAuthenticator => Self::Passkey,
+            S::MLDSA65 => Self::Mldsa65,
+            S::Secp384r1 => Self::Secp384r1,
         }
     }
 }
@@ -1802,10 +1798,8 @@ impl From<&crate::crypto::Signature> for SimpleSignature {
 
 impl Merge<&crate::crypto::Signature> for SimpleSignature {
     fn merge(&mut self, source: &crate::crypto::Signature, mask: &FieldMaskTree) {
-        if mask.contains(Self::SCHEME_FIELD)
-            && let Ok(scheme) = SignatureScheme::try_from(source.scheme())
-        {
-            self.set_scheme(scheme);
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(source.scheme().into());
         }
 
         if mask.contains(Self::SIGNATURE_FIELD) {
@@ -1878,10 +1872,8 @@ impl Merge<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
             }
         }
 
-        if mask.contains(Self::SCHEME_FIELD)
-            && let Ok(scheme) = SignatureScheme::try_from(source.scheme())
-        {
-            self.set_scheme(scheme);
+        if mask.contains(Self::SCHEME_FIELD) {
+            self.set_scheme(source.scheme().into());
         }
     }
 }
@@ -1966,15 +1958,14 @@ impl Merge<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
 
         // The `zklogin` and `passkey` fields are not rendered yet, so those members carry only
         // their scheme.
-        // The proto enum has no secp384r1 variant yet, so those members carry no scheme.
         let (scheme, signature) = match source {
-            C::Ed25519(b) => (Some(SignatureScheme::Ed25519), Some(&b.0[..])),
-            C::Secp256k1(b) => (Some(SignatureScheme::Secp256k1), Some(&b.0[..])),
-            C::Secp256r1(b) => (Some(SignatureScheme::Secp256r1), Some(&b.0[..])),
-            C::ZkLogin(_) => (Some(SignatureScheme::Zklogin), None),
-            C::Passkey(_) => (Some(SignatureScheme::Passkey), None),
-            C::MLDSA65(b) => (Some(SignatureScheme::Mldsa65), Some(&b.0[..])),
-            C::Secp384r1(b) => (None, Some(&b.0[..])),
+            C::Ed25519(b) => (SignatureScheme::Ed25519, Some(&b.0[..])),
+            C::Secp256k1(b) => (SignatureScheme::Secp256k1, Some(&b.0[..])),
+            C::Secp256r1(b) => (SignatureScheme::Secp256r1, Some(&b.0[..])),
+            C::ZkLogin(_) => (SignatureScheme::Zklogin, None),
+            C::Passkey(_) => (SignatureScheme::Passkey, None),
+            C::MLDSA65(b) => (SignatureScheme::Mldsa65, Some(&b.0[..])),
+            C::Secp384r1(b) => (SignatureScheme::Secp384r1, Some(&b.0[..])),
         };
 
         if mask.contains(Self::SIGNATURE_FIELD)
@@ -1983,9 +1974,7 @@ impl Merge<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
             self.signature = Some(signature.to_vec().into());
         }
 
-        if mask.contains(Self::SCHEME_FIELD)
-            && let Some(scheme) = scheme
-        {
+        if mask.contains(Self::SCHEME_FIELD) {
             self.set_scheme(scheme);
         }
     }
@@ -2074,15 +2063,12 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
         }
 
         if mask.contains(Self::SCHEME_FIELD) {
-            let scheme = match source {
-                G::MultiSig(_) | G::MultiSigLegacy(_) => Some(SignatureScheme::Multisig),
-                G::Signature(signature) => SignatureScheme::try_from(signature.scheme()).ok(),
-                G::ZkLoginAuthenticator(_) => Some(SignatureScheme::Zklogin),
-                G::PasskeyAuthenticator(_) => Some(SignatureScheme::Passkey),
-            };
-            if let Some(scheme) = scheme {
-                self.set_scheme(scheme);
-            }
+            self.set_scheme(match source {
+                G::MultiSig(_) | G::MultiSigLegacy(_) => SignatureScheme::Multisig,
+                G::Signature(signature) => signature.scheme().into(),
+                G::ZkLoginAuthenticator(_) => SignatureScheme::Zklogin,
+                G::PasskeyAuthenticator(_) => SignatureScheme::Passkey,
+            });
         }
 
         let signature = match source {
@@ -4267,6 +4253,7 @@ mod tests {
                 crate::crypto::SignatureScheme::Secp256k1 => proto::SignatureScheme::Secp256k1,
                 crate::crypto::SignatureScheme::Secp256r1 => proto::SignatureScheme::Secp256r1,
                 crate::crypto::SignatureScheme::MLDSA65 => proto::SignatureScheme::Mldsa65,
+                crate::crypto::SignatureScheme::Secp384r1 => proto::SignatureScheme::Secp384r1,
                 other => panic!("not a simple signature scheme: {other:?}"),
             });
             message.signature = Some(signature.signature_bytes().to_vec().into());
@@ -4613,10 +4600,10 @@ mod tests {
             assert!(signature.public_key.is_some());
         }
 
-        /// The proto enum has no secp384r1 variant yet, so a secp384r1 signature, committee member
-        /// and member signature render their bytes and leave `scheme` unset.
+        /// A secp384r1 signature, committee member and member signature render with their scheme,
+        /// and the rendered signature parses back into the same signature.
         #[test]
-        fn secp384r1_renders_bytes_without_scheme() {
+        fn secp384r1_renders_with_scheme() {
             use fastcrypto::secp384r1::Secp384r1KeyPair;
 
             let message = IntentMessage::new(
@@ -4630,19 +4617,16 @@ mod tests {
             let signature = Signature::new_secure(&message, &secp384r1_key);
             let public_key = secp384r1_key.public();
 
-            let mut expected_simple = proto::SimpleSignature::default();
-            expected_simple.signature = Some(signature.signature_bytes().to_vec().into());
-            expected_simple.public_key = Some(signature.public_key_bytes().to_vec().into());
-
             let generic = GenericSignature::Signature(signature.clone());
-            let mut bcs = proto::Bcs::from(generic.as_ref().to_vec());
-            bcs.name = Some("UserSignatureBytes".to_owned());
-            let mut expected = proto::UserSignature::default();
-            expected.bcs = Some(bcs);
-            expected.signature = Some(Arm::Simple(expected_simple));
+            let expected = expected_user_signature(
+                &generic,
+                proto::SignatureScheme::Secp384r1,
+                Arm::Simple(expected_simple(&signature)),
+            );
             assert_renders_every_field(&generic, "simple", &expected);
 
             let mut expected_member_key = proto::MultisigMemberPublicKey::default();
+            expected_member_key.set_scheme(proto::SignatureScheme::Secp384r1);
             expected_member_key.public_key = Some(public_key.as_ref().to_vec().into());
             assert_eq!(
                 proto::MultisigMemberPublicKey::from(&public_key),
@@ -4651,16 +4635,19 @@ mod tests {
 
             let compressed = generic.to_compressed().unwrap();
             let mut expected_member_signature = proto::MultisigMemberSignature::default();
+            expected_member_signature.set_scheme(proto::SignatureScheme::Secp384r1);
             expected_member_signature.signature = Some(signature.signature_bytes().to_vec().into());
             assert_eq!(
                 proto::MultisigMemberSignature::from(&compressed),
                 expected_member_signature
             );
 
-            // sui-sdk-types has no secp384r1 variant either, so those conversions fail.
-            assert!(sui_sdk_types::SimpleSignature::try_from(signature).is_err());
-            assert!(sui_sdk_types::MultisigMemberPublicKey::try_from(public_key).is_err());
-            assert!(sui_sdk_types::MultisigMemberSignature::try_from(compressed).is_err());
+            // The structured fields alone rebuild the signature, as the gRPC execution service
+            // does when a request carries no BCS.
+            let mut structured = expected.clone();
+            structured.bcs = None;
+            let parsed = sui_sdk_types::UserSignature::try_from(&structured).unwrap();
+            assert_eq!(GenericSignature::try_from(parsed).unwrap(), generic);
         }
     }
 }
