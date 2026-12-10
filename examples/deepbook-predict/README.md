@@ -46,8 +46,8 @@ Testnet needs `@mysten/deepbook-v3` 3.2.0 or later, the first release that
 calls Predict protocol version 6 and `deepbook_predict_orders` version 3
 there, because earlier releases call a Predict or order-desk version that the
 Testnet Version 6 cutover retired. Mainnet works from 2.13.0. The
-`package.json` floor is 3.2.0, with the `@mysten/sui` 3.1.2 peer dependency it
-names.
+`package.json` floor is 3.2.0, and it requires `@mysten/sui` 3.1.2 or later,
+the peer dependency of the current 3.2.1 release.
 
 The `sessions-*` files import from `@mysten/deepbook-v3/sessions`, a separate
 subpath from `/predict`. They build owner-signed grant transactions and
