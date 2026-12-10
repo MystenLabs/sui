@@ -159,7 +159,20 @@ impl AuthenticatorTrait for MultiSig {
         let digest = hasher.finalize().digest;
         // Verify each signature against its corresponding signature scheme and public key.
         // TODO: further optimization can be done because multiple Ed25519 signatures can be batch verified.
-        for (sig, i) in self.sigs.iter().zip_debug_eq(as_indices(self.bitmap)?) {
+        let indices = as_indices(self.bitmap)?;
+        // Without this check, signatures beyond the bitmap would go unverified, and a bitmap
+        // member without a signature would contribute no weight.
+        if verify_params.strict_multisig_signature_count && self.sigs.len() != indices.len() {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: format!(
+                    "Multisig has {} signatures but its bitmap marks {} members",
+                    self.sigs.len(),
+                    indices.len()
+                ),
+            }
+            .into());
+        }
+        for (sig, i) in self.sigs.iter().zip_debug_eq(indices) {
             let (subsig_pubkey, weight) =
                 self.multisig_pk
                     .pk_map

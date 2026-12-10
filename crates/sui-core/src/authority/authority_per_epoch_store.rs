@@ -1008,6 +1008,7 @@ impl AuthorityPerEpochStore {
             protocol_config.additional_multisig_checks(),
             protocol_config.validate_zklogin_public_identifier(),
             protocol_config.secp256r1_strict_public_keys(),
+            protocol_config.strict_multisig_signature_count(),
             protocol_config.address_aliases(),
         );
 

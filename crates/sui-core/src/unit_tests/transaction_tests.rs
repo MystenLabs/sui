@@ -1349,6 +1349,64 @@ async fn zk_multisig_test() {
     execute_transaction_assert_err(authority_state, transfer_transaction, vec![object_id]).await;
 }
 
+#[sim_test]
+async fn test_multisig_signature_count_must_match_bitmap() {
+    let keys = sui_types::utils::keys();
+    let multisig_pk = MultiSigPublicKey::new(
+        keys.iter().map(|kp| kp.public()).collect(),
+        vec![1, 1, 1],
+        2,
+    )
+    .unwrap();
+    let sender = SuiAddress::from(&multisig_pk);
+    let object_id = ObjectID::random();
+    let gas_object_id = ObjectID::random();
+    let authority_state =
+        init_state_with_ids(vec![(sender, object_id), (sender, gas_object_id)]).await;
+    let rgp = authority_state.reference_gas_price_for_testing().unwrap();
+    let object = authority_state.get_object(&object_id).unwrap();
+    let gas_object = authority_state.get_object(&gas_object_id).unwrap();
+    let data = TransactionData::new_transfer(
+        dbg_addr(2),
+        object.compute_full_object_reference(),
+        sender,
+        gas_object.compute_object_reference(),
+        rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        rgp,
+    );
+    let intent_message = IntentMessage::new(Intent::sui_transaction(), data.clone());
+    let sigs: Vec<_> = keys
+        .iter()
+        .map(|kp| {
+            GenericSignature::from(Signature::new_secure(&intent_message, kp))
+                .to_compressed()
+                .unwrap()
+        })
+        .collect();
+    let transaction = |sigs, bitmap| {
+        Transaction::from_generic_sig_data(
+            data.clone(),
+            vec![GenericSignature::MultiSig(MultiSig::insecure_new(
+                sigs,
+                bitmap,
+                multisig_pk.clone(),
+            ))],
+        )
+    };
+
+    // The bitmap marks two members, and a third signature follows their two.
+    let padded = transaction(sigs.clone(), 0b011);
+    let err = handle_transaction_for_test(&authority_state, padded).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multisig has 3 signatures but its bitmap marks 2 members"),
+        "{err}"
+    );
+
+    let well_formed = transaction(sigs[..2].to_vec(), 0b011);
+    handle_transaction_for_test(&authority_state, well_formed).unwrap();
+}
+
 async fn execute_transaction_assert_err(
     authority_state: Arc<AuthorityState>,
     txn: Transaction,

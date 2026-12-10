@@ -48,6 +48,7 @@ pub struct VerifyParams {
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
     pub secp256r1_strict_public_keys: bool,
+    pub strict_multisig_signature_count: bool,
 }
 
 /// For verifiers with no protocol config, like keytool. Every bool flag but
@@ -72,6 +73,7 @@ impl Default for VerifyParams {
             validate_zklogin_public_identifier: true,
             // Off: keys accepted before the flag must still verify.
             secp256r1_strict_public_keys: false,
+            strict_multisig_signature_count: true,
         }
     }
 }
@@ -102,6 +104,7 @@ impl VerifyParams {
             additional_multisig_checks,
             validate_zklogin_public_identifier,
             secp256r1_strict_public_keys: false,
+            strict_multisig_signature_count: false,
         }
     }
 
@@ -116,6 +119,13 @@ impl VerifyParams {
     /// `secp256r1_strict_public_keys` protocol flag.
     pub fn with_secp256r1_strict_public_keys(mut self, strict: bool) -> Self {
         self.secp256r1_strict_public_keys = strict;
+        self
+    }
+
+    /// Whether a multisig whose signature count differs from the number of members its bitmap
+    /// marks is rejected. Set from the `strict_multisig_signature_count` protocol flag.
+    pub fn with_strict_multisig_signature_count(mut self, strict: bool) -> Self {
+        self.strict_multisig_signature_count = strict;
         self
     }
 

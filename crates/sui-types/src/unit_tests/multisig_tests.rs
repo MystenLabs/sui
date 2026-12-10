@@ -1122,3 +1122,53 @@ fn test_multisig_denied_schemes_rejects_signatures_beyond_bitmap() {
             .is_err()
     );
 }
+
+#[test]
+fn test_multisig_signature_count_must_match_bitmap() {
+    let keys = keys();
+    let multisig_pk = MultiSigPublicKey::new(
+        keys.iter().map(|kp| kp.public()).collect(),
+        vec![1; keys.len()],
+        1,
+    )
+    .unwrap();
+    let address = SuiAddress::from(&multisig_pk);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let sigs: Vec<_> = keys
+        .iter()
+        .map(|kp| {
+            GenericSignature::from(Signature::new_secure(&msg, kp))
+                .to_compressed()
+                .unwrap()
+        })
+        .collect();
+    let verify = |sigs: Vec<_>, bitmap| {
+        MultiSig::insecure_new(sigs, bitmap, multisig_pk.clone())
+            .verify_claims(
+                &msg,
+                address,
+                &VerifyParams::default().with_strict_multisig_signature_count(true),
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .map_err(|e| e.into_inner())
+    };
+    let count_mismatch = |res: Result<(), crate::error::SuiErrorKind>| {
+        matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
+            if error.contains("signatures but its bitmap marks"))
+    };
+
+    assert!(verify(vec![sigs[0].clone()], 0b001).is_ok());
+    assert!(verify(vec![sigs[0].clone(), sigs[1].clone()], 0b011).is_ok());
+    // An extra signature that the bitmap does not mark.
+    assert!(count_mismatch(verify(
+        vec![sigs[0].clone(), sigs[1].clone()],
+        0b001
+    )));
+    // A member that the bitmap marks but that has no signature.
+    assert!(count_mismatch(verify(vec![sigs[0].clone()], 0b011)));
+}
