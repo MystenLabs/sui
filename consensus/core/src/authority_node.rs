@@ -966,11 +966,12 @@ mod tests {
         (authority, commit_receiver)
     }
 
-    /// Every authority has a post-quantum key. An authority that restarts after the others moved
-    /// on catches up by commit sync, and accepts the fetched commits on post-quantum commit
-    /// certificates.
+    /// Every authority has a post-quantum key, and no authority can verify a peer's Ed25519 block
+    /// signature: its committee lists random Ed25519 keys for its peers. Blocks are accepted on
+    /// their witnesses. An authority that restarts after the others moved on catches up by commit
+    /// sync, and accepts the fetched commits on post-quantum commit certificates.
     #[tokio::test(flavor = "current_thread")]
-    async fn test_commit_sync_with_pq_certificates() {
+    async fn test_consensus_runs_on_witnesses_without_ed25519() {
         telemetry_subscribers::init_for_testing();
         let db_registry = Registry::new();
         DBMetrics::init(RegistryService::new(db_registry));
@@ -980,6 +981,24 @@ mod tests {
         let mut protocol_config = ConsensusProtocolConfig::for_testing();
         protocol_config.set_pq_block_witnesses_for_testing(true);
         let temp_dirs = (0..4).map(|_| TempDir::new().unwrap()).collect::<Vec<_>>();
+        // The committee that authority `own` sees: the Ed25519 keys of its peers are random.
+        let mut rng = StdRng::from_seed([9; 32]);
+        let committees = committee
+            .authorities()
+            .map(|(own, _)| {
+                let authorities = committee
+                    .authorities()
+                    .map(|(index, authority)| {
+                        let mut authority = authority.clone();
+                        if index != own {
+                            authority.protocol_key = ProtocolKeyPair::generate(&mut rng).public();
+                        }
+                        authority
+                    })
+                    .collect();
+                Committee::new(committee.epoch(), authorities)
+            })
+            .collect::<Vec<_>>();
 
         let mut authorities = vec![];
         let mut receivers = vec![];
@@ -987,7 +1006,7 @@ mod tests {
             let (authority, receiver) = start_pq_authority(
                 index,
                 &temp_dirs[index.value()],
-                committee.clone(),
+                committees[index.value()].clone(),
                 &keypairs,
                 protocol_config.clone(),
                 0,
@@ -997,16 +1016,24 @@ mod tests {
             receivers.push(receiver);
         }
 
+        // Every authority commits.
+        for receiver in &mut receivers {
+            timeout(Duration::from_secs(30), async {
+                while receiver.recv().await.unwrap().commit_ref.index < 10 {}
+            })
+            .await
+            .expect("Every authority should commit on blocks that only witnesses authenticate");
+        }
+
         // Stop authority 3 while the others commit.
         let index = committee.to_authority_index(3).unwrap();
-        sleep(Duration::from_secs(2)).await;
         authorities.pop().unwrap().stop().await;
         sleep(Duration::from_secs(10)).await;
 
         let (authority, receiver) = start_pq_authority(
             index,
             &temp_dirs[index.value()],
-            committee.clone(),
+            committees[index.value()].clone(),
             &keypairs,
             protocol_config.clone(),
             1,
@@ -1021,6 +1048,14 @@ mod tests {
         })
         .await
         .expect("The restarted authority should accept commits on post-quantum certificates");
+        // It also takes part in consensus again: its commits pass those it fetched.
+        let fetched = metrics.node_metrics.commit_sync_pq_certified_commits.get();
+        let receiver = &mut receivers[index.value()];
+        timeout(Duration::from_secs(30), async {
+            while receiver.recv().await.unwrap().commit_ref.index as u64 <= fetched + 10 {}
+        })
+        .await
+        .expect("The restarted authority should commit again");
         authorities.push(authority);
 
         for authority in authorities {

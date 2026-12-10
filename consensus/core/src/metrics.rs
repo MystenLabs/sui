@@ -238,7 +238,6 @@ pub(crate) struct NodeMetrics {
     pub(crate) commit_sync_fetch_commits_handler_uncertified_skipped: IntCounter,
     pub(crate) commit_sync_fetched_commits: IntCounter,
     pub(crate) commit_sync_pq_certified_commits: IntCounter,
-    pub(crate) commit_sync_pq_certified_without_vote_quorum: IntCounter,
     pub(crate) commit_sync_fetched_blocks: IntCounter,
     pub(crate) commit_sync_total_fetched_blocks_size: IntCounter,
     pub(crate) commit_sync_quorum_index: IntGauge,
@@ -908,11 +907,6 @@ impl NodeMetrics {
             commit_sync_pq_certified_commits: register_int_counter_with_registry!(
                 "commit_sync_pq_certified_commits",
                 "Number of commits that commit sync accepted on a post-quantum commit certificate",
-                registry,
-            ).unwrap(),
-            commit_sync_pq_certified_without_vote_quorum: register_int_counter_with_registry!(
-                "commit_sync_pq_certified_without_vote_quorum",
-                "Number of commit sync responses that a post-quantum certificate certified, and whose certifier blocks held no quorum of votes",
                 registry,
             ).unwrap(),
             commit_sync_fetched_commits: register_int_counter_with_registry!(

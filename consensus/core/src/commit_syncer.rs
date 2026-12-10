@@ -908,53 +908,64 @@ impl<VC: ValidatorNetworkClient, OC: ObserverNetworkClient> Inner<VC, OC> {
             return Err(ConsensusError::NoCommitReceived { peer });
         };
 
-        // Parse and verify blocks. Then accumulate votes on the end commit.
         let end_commit_ref = CommitRef::new(end_commit.index(), *end_commit_digest);
-        let mut stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
         let mut commit_certifying_blocks = Vec::new();
-        for serialized in serialized_vote_blocks {
-            let block: SignedBlock =
-                bcs::from_bytes(&serialized).map_err(ConsensusError::MalformedBlock)?;
-            // Only block signatures need to be verified, to verify commit votes.
-            // But the blocks will be sent to Core, so they need to be fully verified.
-            let (block, reject_transaction_votes) =
-                block_verifier.verify_and_vote(block, serialized)?;
-            for vote in block.commit_votes() {
-                if *vote == end_commit_ref {
-                    stake_aggregator.add(block.author(), &context.committee);
-                }
-            }
-            commit_certifying_blocks.push((block, reject_transaction_votes));
-        }
-
-        let metrics = &context.metrics.node_metrics;
         if let Some(commit_certificate) = commit_certificate {
-            // The post-quantum certificate certifies the end commit, and the votes in the
-            // Ed25519-signed certifier blocks do not decide.
+            // The post-quantum certificate certifies the end commit. Certifier blocks are not
+            // used: the server sends none, and blocks that only an Ed25519 signature
+            // authenticates must not enter the DAG.
             verify_commit_certificate(context, end_commit_ref, &commit_certificate).map_err(
                 |reason| ConsensusError::InvalidCommitCertificate {
                     peer: peer.clone(),
                     reason,
                 },
             )?;
-            if !stake_aggregator.reached_threshold(&context.committee) {
-                debug!(
-                    "Commit {end_commit_ref} is certified by witnesses, and its votes from {peer} \
-                     hold stake {} only",
-                    stake_aggregator.stake()
-                );
-                metrics.commit_sync_pq_certified_without_vote_quorum.inc();
-            }
-            metrics
+            context
+                .metrics
+                .node_metrics
                 .commit_sync_pq_certified_commits
                 .inc_by(commits.len() as u64);
-        } else if !stake_aggregator.reached_threshold(&context.committee) {
+        } else {
+            // Parse and verify blocks. Then accumulate votes on the end commit.
+            let mut stake_aggregator = StakeAggregator::<QuorumThreshold>::new();
+            for serialized in serialized_vote_blocks {
+                let block: SignedBlock =
+                    bcs::from_bytes(&serialized).map_err(ConsensusError::MalformedBlock)?;
+                if context.protocol_config.pq_block_witnesses() {
+                    // Certifier blocks come without witnesses. Their Ed25519 signatures certify
+                    // the commit, but the blocks do not enter the DAG, where blocks of
+                    // authorities with post-quantum keys need witnesses.
+                    if block.epoch() != context.committee.epoch() {
+                        return Err(ConsensusError::WrongEpoch {
+                            expected: context.committee.epoch(),
+                            actual: block.epoch(),
+                        });
+                    }
+                    block.verify_signature(context)?;
+                    if block.commit_votes().contains(&end_commit_ref) {
+                        stake_aggregator.add(block.author(), &context.committee);
+                    }
+                    continue;
+                }
+                // Only block signatures need to be verified, to verify commit votes.
+                // But the blocks will be sent to Core, so they need to be fully verified.
+                let (block, reject_transaction_votes) =
+                    block_verifier.verify_and_vote(block, serialized, None)?;
+                for vote in block.commit_votes() {
+                    if *vote == end_commit_ref {
+                        stake_aggregator.add(block.author(), &context.committee);
+                    }
+                }
+                commit_certifying_blocks.push((block, reject_transaction_votes));
+            }
             // Check if the end commit has enough votes.
-            return Err(ConsensusError::NotEnoughCommitVotes {
-                stake: stake_aggregator.stake(),
-                peer,
-                commit: Box::new(end_commit.clone()),
-            });
+            if !stake_aggregator.reached_threshold(&context.committee) {
+                return Err(ConsensusError::NotEnoughCommitVotes {
+                    stake: stake_aggregator.stake(),
+                    peer,
+                    commit: Box::new(end_commit.clone()),
+                });
+            }
         }
 
         let trusted_commits = commits
@@ -1304,6 +1315,7 @@ mod tests {
 
         use super::Inner;
         use crate::{
+            block::SignedBlock,
             block_witness::BlockWitness,
             commit_tree::{CommitTree, commit_hash},
             error::ConsensusError,
@@ -1358,20 +1370,22 @@ mod tests {
         let certificate = tree.certificate(&context, last.index).unwrap();
 
         let peer = PeerId::Validator(AuthorityIndex::new_for_test(0));
-        let verify = |certificate: Option<Bytes>| {
+        let verify = |vote_blocks: Vec<Bytes>, certificate: Option<Bytes>| {
             Inner::<FakeNetworkClient, FakeNetworkClient>::verify_commits(
                 &context,
                 &NoopBlockVerifier {},
                 peer.clone(),
                 range.clone(),
                 serialized.clone(),
-                vec![],
+                vote_blocks,
                 certificate,
             )
         };
 
-        // The certificate certifies the commits without any block that votes for them.
-        let (verified, certifier_blocks) = verify(Some(certificate)).unwrap();
+        // The certificate certifies the commits without any block that votes for them. Certifier
+        // blocks are not even parsed.
+        let (verified, certifier_blocks) =
+            verify(vec![Bytes::from_static(b"not a block")], Some(certificate)).unwrap();
         assert_eq!(verified.len(), commits.len());
         assert!(certifier_blocks.is_empty());
         let metrics = &context.metrics.node_metrics;
@@ -1379,18 +1393,35 @@ mod tests {
             metrics.commit_sync_pq_certified_commits.get(),
             commits.len() as u64
         );
-        assert_eq!(
-            metrics.commit_sync_pq_certified_without_vote_quorum.get(),
-            1
-        );
         // Without commit sync by certificates, the missing votes fail the response.
         assert!(matches!(
-            verify(None),
+            verify(vec![], None),
             Err(ConsensusError::NotEnoughCommitVotes { .. })
+        ));
+        // Without a certificate, the Ed25519 signatures of certifier blocks certify the commits,
+        // but the blocks do not go to the DAG, where blocks of authorities with keys need
+        // witnesses.
+        let vote_block = |author: u32, keypair_of: u32| {
+            let block = TestBlock::new(11, author)
+                .set_commit_votes(vec![last])
+                .build();
+            let keypair = &keypairs[keypair_of as usize].1;
+            let signed = SignedBlock::new(block, keypair).unwrap();
+            Bytes::from(bcs::to_bytes(&signed).unwrap())
+        };
+        let votes = (0..3).map(|author| vote_block(author, author)).collect();
+        let (verified, certifier_blocks) = verify(votes, None).unwrap();
+        assert_eq!(verified.len(), commits.len());
+        assert!(certifier_blocks.is_empty());
+        // A certifier block with a wrong Ed25519 signature fails the response.
+        let votes = vec![vote_block(0, 0), vote_block(1, 1), vote_block(2, 3)];
+        assert!(matches!(
+            verify(votes, None),
+            Err(ConsensusError::SignatureVerificationFailure(_))
         ));
         // A certificate that does not verify fails the response.
         assert!(matches!(
-            verify(Some(Bytes::from_static(b"not a certificate"))),
+            verify(vec![], Some(Bytes::from_static(b"not a certificate"))),
             Err(ConsensusError::InvalidCommitCertificate { .. })
         ));
     }

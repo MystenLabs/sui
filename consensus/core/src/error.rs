@@ -186,6 +186,12 @@ pub enum ConsensusError {
     #[error("Invalid post-quantum commit certificate from peer {peer}: {reason}")]
     InvalidCommitCertificate { peer: PeerId, reason: String },
 
+    #[error("Block {block} has no valid post-quantum witness: {reason}")]
+    InvalidBlockWitness {
+        block: BlockRef,
+        reason: &'static str,
+    },
+
     #[error("Received unexpected block from peer {peer}: {requested:?} vs {received:?}")]
     UnexpectedBlockForCommit {
         peer: PeerId,

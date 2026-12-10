@@ -11,8 +11,9 @@
 //! The witness is not part of the block, so the block digest does not cover it. It travels next to
 //! the block on the network, is stored next to the block, and rides on [`VerifiedBlock`] in memory.
 //! A receiver accepts a witness when the signature verifies and entry 0 is the digest of the block.
-//! The tree entries never decide whether a block is accepted: [`crate::dag_state::DagState`] and
-//! the [`BlockWitnessHandler`] compare them with local trees.
+//! With [`REQUIRE_PQ_BLOCK_SIGNATURE`], the witness authenticates the block in place of its Ed25519
+//! signature. The tree entries never decide whether a block is accepted:
+//! [`crate::dag_state::DagState`] and the [`BlockWitnessHandler`] compare them with local trees.
 
 use std::sync::Arc;
 
@@ -25,7 +26,26 @@ use tracing::{debug, info, warn};
 use crate::{
     block::{BlockAPI as _, VerifiedBlock},
     context::Context,
+    error::{ConsensusError, ConsensusResult},
 };
+
+/// Whether the witness of a block replaces its Ed25519 signature. When it is true and witnesses
+/// are on, a validator authenticates each block of an authority with a registered post-quantum
+/// key by the block's witness alone: it does not verify the Ed25519 signature, and it rejects the
+/// block when the witness is missing or invalid. Blocks of authorities without a registered key,
+/// and all blocks on observers, which receive no witnesses, are still authenticated by their
+/// Ed25519 signature. When it is false, the Ed25519 signature authenticates every block and a
+/// witness is optional.
+pub(crate) const REQUIRE_PQ_BLOCK_SIGNATURE: bool = true;
+
+/// Whether a received block of `author` is authenticated by its witness instead of its Ed25519
+/// signature. See [`REQUIRE_PQ_BLOCK_SIGNATURE`].
+pub(crate) fn requires_witness(context: &Context, author: AuthorityIndex) -> bool {
+    REQUIRE_PQ_BLOCK_SIGNATURE
+        && context.protocol_config.pq_block_witnesses()
+        && context.is_validator()
+        && context.committee.authority(author).pq_key.is_some()
+}
 
 /// Connects block witnesses to data that consensus does not hold, such as checkpoints.
 pub trait BlockWitnessHandler: Send + Sync + 'static {
@@ -63,6 +83,7 @@ pub(crate) const MAX_WITNESS_BYTES: usize = 8 * 1024;
 /// Why a received witness was not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::IntoStaticStr)]
 pub(crate) enum WitnessError {
+    Missing,
     TooLarge,
     Malformed,
     WrongEpoch,
@@ -237,8 +258,37 @@ pub(crate) fn witness_infos(context: &Context, block: &VerifiedBlock) -> SignedI
     infos
 }
 
+/// Authenticates a received block by its witness when [`requires_witness`] holds for its author,
+/// and attaches the witness. A missing or invalid witness then rejects this copy of the block.
+/// Otherwise the caller has verified the block's Ed25519 signature, and the witness is optional,
+/// as in [`attach_received_witness`].
+pub(crate) fn authenticate_by_witness(
+    context: &Context,
+    block: VerifiedBlock,
+    witness: Option<Bytes>,
+) -> ConsensusResult<VerifiedBlock> {
+    const SOURCE: &str = "block_verifier";
+    if !requires_witness(context, block.author()) {
+        return Ok(attach_received_witness(context, block, witness, SOURCE));
+    }
+    match check_witness(context, &block, witness) {
+        Ok(witness) => {
+            count_verified(context, &block);
+            Ok(block.with_witness(Arc::new(witness)))
+        }
+        Err(error) => {
+            let reason = count_invalid(context, &block, SOURCE, error);
+            Err(ConsensusError::InvalidBlockWitness {
+                block: block.reference(),
+                reason,
+            })
+        }
+    }
+}
+
 /// Verifies the witness that came with a received block, and attaches it to the block. A witness
-/// that does not verify is dropped and counted: the block stays valid on its own signature.
+/// that does not verify is dropped and counted, and the block is kept. Use it where something
+/// other than the witness authenticates the block: the Ed25519 signature, or a certified commit.
 pub(crate) fn attach_received_witness(
     context: &Context,
     block: VerifiedBlock,
@@ -248,40 +298,61 @@ pub(crate) fn attach_received_witness(
     if !context.protocol_config.pq_block_witnesses() {
         return block;
     }
-    let Some(witness) = witness.filter(|bytes| !bytes.is_empty()) else {
-        return block;
-    };
-    let hostname = &context.committee.authority(block.author()).hostname;
-    let result = if witness.len() > MAX_WITNESS_BYTES {
-        Err(WitnessError::TooLarge)
-    } else {
-        BlockWitness::from_bytes(witness).and_then(|witness| {
-            witness.verify(context, &block)?;
-            Ok(witness)
-        })
-    };
-    match result {
+    match check_witness(context, &block, witness) {
         Ok(witness) => {
-            context
-                .metrics
-                .node_metrics
-                .pq_block_witnesses_verified
-                .with_label_values(&[hostname.as_str()])
-                .inc();
+            count_verified(context, &block);
             block.with_witness(Arc::new(witness))
         }
+        Err(WitnessError::Missing) => block,
         Err(error) => {
-            let reason: &'static str = error.into();
-            context
-                .metrics
-                .node_metrics
-                .pq_block_witnesses_invalid
-                .with_label_values(&[hostname.as_str(), source, reason])
-                .inc();
+            let reason = count_invalid(context, &block, source, error);
             debug!("Dropped the witness of block {block} from {source}: {reason}");
             block
         }
     }
+}
+
+fn check_witness(
+    context: &Context,
+    block: &VerifiedBlock,
+    witness: Option<Bytes>,
+) -> Result<BlockWitness, WitnessError> {
+    let witness = witness
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or(WitnessError::Missing)?;
+    if witness.len() > MAX_WITNESS_BYTES {
+        return Err(WitnessError::TooLarge);
+    }
+    let witness = BlockWitness::from_bytes(witness)?;
+    witness.verify(context, block)?;
+    Ok(witness)
+}
+
+fn count_verified(context: &Context, block: &VerifiedBlock) {
+    let hostname = &context.committee.authority(block.author()).hostname;
+    context
+        .metrics
+        .node_metrics
+        .pq_block_witnesses_verified
+        .with_label_values(&[hostname.as_str()])
+        .inc();
+}
+
+fn count_invalid(
+    context: &Context,
+    block: &VerifiedBlock,
+    source: &str,
+    error: WitnessError,
+) -> &'static str {
+    let reason: &'static str = error.into();
+    let hostname = &context.committee.authority(block.author()).hostname;
+    context
+        .metrics
+        .node_metrics
+        .pq_block_witnesses_invalid
+        .with_label_values(&[hostname.as_str(), source, reason])
+        .inc();
+    reason
 }
 
 #[cfg(test)]

@@ -287,8 +287,8 @@ impl BlockSyncService {
     /// Returns commits within the specified range along with the blocks that certify
     /// the last commit (if it has reached quorum).
     /// With `with_certificate`, the response ends at the last commit that the commit trees of
-    /// block witnesses certify, and it carries the certificate of that commit. The vote count does
-    /// not decide where it ends. See `pq_commit_certification`.
+    /// block witnesses certify, and it carries the certificate of that commit and no certifier
+    /// blocks. The vote count does not decide where it ends. See `pq_commit_certification`.
     pub async fn fetch_commits(
         &self,
         commit_range: CommitRange,
@@ -366,16 +366,9 @@ impl BlockSyncService {
         let Some(certificate) = self.dag_state.read().commit_certificate(last_index) else {
             return Ok((vec![], vec![], None));
         };
-        // The blocks that vote for the last commit do not certify it here. The fetcher still
-        // uses them for transaction votes and peer progress.
-        let vote_refs = self.store.read_commit_votes(last_index)?;
-        let certifier_blocks = self
-            .store
-            .read_blocks(&vote_refs)?
-            .into_iter()
-            .flatten()
-            .collect();
-        Ok((commits, certifier_blocks, Some(certificate)))
+        // No certifier blocks: the certificate certifies the commits, and the fetcher does not
+        // accept blocks that only an Ed25519 signature authenticates.
+        Ok((commits, vec![], Some(certificate)))
     }
 
     /// Fetches the latest blocks for the specified authorities.

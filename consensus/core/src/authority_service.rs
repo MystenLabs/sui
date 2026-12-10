@@ -20,7 +20,6 @@ use crate::{
     block::{BlockAPI as _, ExtendedBlock, GENESIS_ROUND, SignedBlock, VerifiedBlock},
     block_sync_service::BlockSyncService,
     block_verifier::BlockVerifier,
-    block_witness::attach_received_witness,
     commit::{CommitRange, TrustedCommit},
     commit_tree::pq_commit_certification,
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
@@ -189,12 +188,8 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         // Reject blocks failing parsing and validations.
         let block_verifier = self.block_verifier.clone();
         let serialized = serialized_bytes.clone();
-        let context = self.context.clone();
         let (verified_block, reject_txn_votes) = spawn_blocking(move || {
-            let (block, reject_txn_votes) =
-                block_verifier.verify_and_vote(signed_block, serialized)?;
-            let block = attach_received_witness(&context, block, witness, "handle_send_block");
-            Ok::<_, ConsensusError>((block, reject_txn_votes))
+            block_verifier.verify_and_vote(signed_block, serialized, witness)
         })
         .await?
         .tap_err(|e| {

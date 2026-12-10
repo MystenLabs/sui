@@ -32,7 +32,6 @@ use crate::{
     BlockAPI,
     block::{ExtendedBlock, SignedBlock, VerifiedBlock},
     block_verifier::BlockVerifier,
-    block_witness::attach_received_witness,
     commit::CommitIndex,
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
     context::Context,
@@ -700,7 +699,7 @@ where
 
             // TODO: cache received and verified block refs to avoid duplicated work.
             let (verified_block, reject_txn_votes) = block_verifier
-                .verify_and_vote(signed_block, serialized_block)
+                .verify_and_vote(signed_block, serialized_block, witness)
                 .tap_err(|e| {
                     let peer_label = peer.labelname(context);
                     context
@@ -711,8 +710,6 @@ where
                         .inc();
                     info!("Invalid block received from {}: {}", peer, e);
                 })?;
-            let verified_block =
-                attach_received_witness(context, verified_block, witness, "synchronizer");
 
             // TODO: improve efficiency, maybe suspend and continue processing the block asynchronously.
             let now = context.clock.timestamp_utc_ms();
@@ -830,7 +827,7 @@ where
                         // Only the validator service answers fetch_latest_blocks.
                         let (serialized_block, witness) = decode_fetched_block(&context, true, payload)?;
                         let signed_block = bcs::from_bytes(&serialized_block).map_err(ConsensusError::MalformedBlock)?;
-                        let (verified_block, _) = block_verifier.verify_and_vote(signed_block, serialized_block).tap_err(|err|{
+                        let (verified_block, _) = block_verifier.verify_and_vote(signed_block, serialized_block, witness).tap_err(|err|{
                             let hostname = context.committee.authority(authority_index).hostname.clone();
                             context
                                 .metrics
@@ -844,7 +841,6 @@ where
                         if verified_block.author() != context.own_index {
                             return Err(ConsensusError::UnexpectedLastOwnBlock { index: authority_index, block_ref: verified_block.reference()});
                         }
-                        let verified_block = attach_received_witness(&context, verified_block, witness, "synchronizer_own_block");
                         result.push(verified_block);
                     }
                     Ok(result)

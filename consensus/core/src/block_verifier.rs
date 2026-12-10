@@ -10,6 +10,7 @@ use crate::{
     block::{
         Block, BlockAPI, GENESIS_ROUND, SignedBlock, genesis_blocks, max_transaction_vote_targets,
     },
+    block_witness::{authenticate_by_witness, requires_witness},
     context::Context,
     error::{ConsensusError, ConsensusResult},
     transaction::TransactionVerifier,
@@ -26,11 +27,16 @@ pub trait BlockVerifier: Send + Sync + 'static {
     /// validators may vote differently on transactions.
     ///
     /// The method takes both the SignedBlock and its serialized bytes, to avoid re-serializing the block.
+    ///
+    /// `witness` is the post-quantum witness that came with the block, if any. When witnesses
+    /// authenticate the author's blocks (`requires_witness`), the witness must verify, and the
+    /// Ed25519 signature is not checked. The returned block carries the witness if it verified.
     #[allow(private_interfaces)]
     fn verify_and_vote(
         &self,
         block: SignedBlock,
         serialized_block: Bytes,
+        witness: Option<Bytes>,
     ) -> ConsensusResult<(VerifiedBlock, Vec<TransactionIndex>)>;
 
     /// Votes on the transactions in a verified block.
@@ -104,8 +110,11 @@ impl SignedBlockVerifier {
             });
         }
 
-        // Verify the block's signature.
-        block.verify_signature(&self.context)?;
+        // Verify the block's signature. For an author whose blocks are authenticated by
+        // witnesses, `verify_and_vote` checks the witness instead.
+        if !requires_witness(&self.context, block.author()) {
+            block.verify_signature(&self.context)?;
+        }
 
         // Verify the block's ancestor refs are consistent with the block's round,
         // and total parent stakes reach quorum.
@@ -318,11 +327,13 @@ impl BlockVerifier for SignedBlockVerifier {
         &self,
         block: SignedBlock,
         serialized_block: Bytes,
+        witness: Option<Bytes>,
     ) -> ConsensusResult<(VerifiedBlock, Vec<TransactionIndex>)> {
         self.verify_block(&block)?;
 
         // If the block verification passed then we can produce the verified block, but we should only return it if the transaction verification passed as well.
         let verified_block = VerifiedBlock::new_verified(block, serialized_block);
+        let verified_block = authenticate_by_witness(&self.context, verified_block, witness)?;
 
         let rejected_transactions = if self.context.protocol_config.transaction_voting_enabled() {
             self.vote(&verified_block)?
@@ -354,6 +365,7 @@ impl BlockVerifier for NoopBlockVerifier {
         &self,
         _block: SignedBlock,
         _serialized_block: Bytes,
+        _witness: Option<Bytes>,
     ) -> ConsensusResult<(VerifiedBlock, Vec<TransactionIndex>)> {
         Ok((
             VerifiedBlock::new_verified(_block, _serialized_block),
@@ -697,9 +709,130 @@ mod test {
                 .serialize()
                 .expect("Block serialization failed.");
             assert!(matches!(
-                verifier.verify_and_vote(signed_block, serialized_block),
+                verifier.verify_and_vote(signed_block, serialized_block, None),
                 Err(ConsensusError::InvalidTransaction(_))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_witness_replaces_ed25519_signature() {
+        use consensus_config::local_committee_and_keys_with_pq_keys;
+        use consensus_types::block::Round;
+        use shared_crypto::signed_info::{SignedClass, SignedInfos};
+
+        use crate::block_witness::{BlockWitness, block_hash};
+
+        // Authorities 0, 1 and 2 have post-quantum keys. Authority 3 has none.
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true, true, true, false]);
+        let (context, _) = Context::new_for_test(4);
+        let mut context = context.with_committee(committee);
+        context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        let parse = |serialized: &Bytes| -> SignedBlock { bcs::from_bytes(serialized).unwrap() };
+        let verify = |context: &Context, serialized: &Bytes, witness: Option<Bytes>| {
+            SignedBlockVerifier::new(Arc::new(context.clone()), Arc::new(TxnSizeVerifier {}))
+                .verify_and_vote(parse(serialized), serialized.clone(), witness)
+                .map(|(block, _)| block)
+        };
+
+        // A serialized block of `author` at `round`, signed with the Ed25519 key of
+        // `ed25519_signer`. Without a signer, the signature is empty.
+        let signed_block = |round: Round, author: u32, ed25519_signer: Option<usize>| {
+            let mut ancestors = vec![author];
+            ancestors.extend((0..4).filter(|a| *a != author).take(2));
+            let block = TestBlock::new(round, author)
+                .set_ancestors_raw(
+                    ancestors
+                        .into_iter()
+                        .map(|a| {
+                            BlockRef::new(
+                                round - 1,
+                                AuthorityIndex::new_for_test(a),
+                                BlockDigest::MIN,
+                            )
+                        })
+                        .collect(),
+                )
+                .build();
+            let mut signed =
+                SignedBlock::new(block, &keypairs[ed25519_signer.unwrap_or(0)].1).unwrap();
+            if ed25519_signer.is_none() {
+                signed.clear_signature();
+            }
+            Bytes::from(bcs::to_bytes(&signed).unwrap())
+        };
+        // A witness of the block in `serialized`, signed with the post-quantum key of `signer`.
+        let witness = |serialized: &Bytes, signer: usize| {
+            let block = VerifiedBlock::new_verified(parse(serialized), serialized.clone());
+            let infos = SignedInfos::new(0).with(SignedClass::ConsensusBlock, block_hash(&block));
+            let keypair = keypairs[signer].2.as_ref().unwrap();
+            Some(BlockWitness::sign(infos, keypair).serialized().clone())
+        };
+        let witness_error = |result: ConsensusResult<VerifiedBlock>| match result {
+            Err(ConsensusError::InvalidBlockWitness { reason, .. }) => reason,
+            other => panic!("Expected a witness error, got {other:?}"),
+        };
+
+        // The witness authenticates a block of an authority with a key. The Ed25519 signature is
+        // not checked: it is another authority's, or empty.
+        for ed25519_signer in [Some(2), None] {
+            let serialized = signed_block(10, 1, ed25519_signer);
+            let witness_1 = witness(&serialized, 1);
+            let block = verify(&context, &serialized, witness_1.clone()).unwrap();
+            assert_eq!(block.witness().map(|w| w.serialized().clone()), witness_1);
+        }
+
+        // Without a valid witness the block is rejected, even with a valid Ed25519 signature.
+        let serialized = signed_block(10, 1, Some(1));
+        assert_eq!(
+            witness_error(verify(&context, &serialized, None)),
+            "Missing"
+        );
+        assert_eq!(
+            witness_error(verify(
+                &context,
+                &serialized,
+                Some(Bytes::from_static(b"not a witness"))
+            )),
+            "Malformed"
+        );
+        let other = signed_block(11, 1, Some(1));
+        assert_eq!(
+            witness_error(verify(&context, &serialized, witness(&other, 1))),
+            "NotThisBlock"
+        );
+        assert_eq!(
+            witness_error(verify(&context, &serialized, witness(&serialized, 2))),
+            "InvalidSignature"
+        );
+        // The same block with a valid witness is accepted afterwards.
+        verify(&context, &serialized, witness(&serialized, 1)).unwrap();
+
+        // The Ed25519 signature authenticates a block of an authority without a key.
+        let block = verify(&context, &signed_block(10, 3, Some(3)), None).unwrap();
+        assert!(block.witness().is_none());
+        assert!(matches!(
+            verify(&context, &signed_block(10, 3, Some(1)), None),
+            Err(ConsensusError::SignatureVerificationFailure(_))
+        ));
+
+        // Observers receive no witnesses, and with witnesses off nothing replaces the Ed25519
+        // signature.
+        let observer = context.clone().with_authority_index(AuthorityIndex::MAX);
+        let mut disabled = context.clone();
+        disabled
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(false);
+        for context in [observer, disabled] {
+            let serialized = signed_block(10, 1, Some(2));
+            assert!(matches!(
+                verify(&context, &serialized, witness(&serialized, 1)),
+                Err(ConsensusError::SignatureVerificationFailure(_))
+            ));
+            verify(&context, &signed_block(10, 1, Some(1)), None).unwrap();
         }
     }
 
@@ -1103,7 +1236,7 @@ mod test {
                 .serialize()
                 .expect("Block serialization failed.");
             let (verified_block, rejected_transactions) = verifier
-                .verify_and_vote(signed_block, serialized_block.clone())
+                .verify_and_vote(signed_block, serialized_block.clone(), None)
                 .unwrap();
             assert_eq!(rejected_transactions, Vec::<TransactionIndex>::new());
             assert_eq!(verified_block.serialized().clone(), serialized_block);
@@ -1125,7 +1258,7 @@ mod test {
                 .serialize()
                 .expect("Block serialization failed.");
             let (_verified_block, rejected_transactions) = verifier
-                .verify_and_vote(signed_block, serialized_block)
+                .verify_and_vote(signed_block, serialized_block, None)
                 .unwrap();
             assert_eq!(
                 rejected_transactions,
@@ -1149,7 +1282,7 @@ mod test {
                 .serialize()
                 .expect("Block serialization failed.");
             assert!(matches!(
-                verifier.verify_and_vote(signed_block, serialized_block),
+                verifier.verify_and_vote(signed_block, serialized_block, None),
                 Err(ConsensusError::InvalidTransaction(_))
             ));
         }

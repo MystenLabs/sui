@@ -111,7 +111,7 @@ impl ObserverNetworkService for ObserverService {
         // Of Observer nodes we don't care about the transaction votes.
         let (verified_block, _reject_txn_votes) = self
             .block_verifier
-            .verify_and_vote(signed_block, block)
+            .verify_and_vote(signed_block, block, None)
             .tap_err(|e| {
                 self.context
                     .metrics
