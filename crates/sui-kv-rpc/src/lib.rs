@@ -311,8 +311,8 @@ pub struct KvRpcServer {
     /// running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
     /// `GetProtocolConfig` and computes `GetEpoch`'s `protocol_config` from the configs compiled
     /// into this binary. Each refusal is `Unimplemented` (`NOT_SERVED_HERE`, cause
-    /// `disabled_by_config`). With `objects_v2`, every row `GetObject`, `BatchGetObjects` and
-    /// `ListObjectVersions` read comes from the `objects_v2` table.
+    /// `disabled_by_config`). With `objects_v2`, every object any method reads, packages
+    /// included, comes from the `objects_v2` table, and the `objects` table is not read.
     alpha_features: AlphaFeatures,
 }
 
@@ -559,7 +559,7 @@ impl KvRpcServer {
         let cache = Arc::new(watch::Sender::new(None));
 
         let package_store: Arc<dyn PackageStore> = Arc::new(PackageStoreWithLruCache::new(
-            BigTablePackageStore::new(client.clone()),
+            BigTablePackageStore::new(client.clone(), alpha_features.objects_v2),
         ));
         let package_resolver = Arc::new(Resolver::new(package_store));
 
@@ -930,15 +930,17 @@ mod tests {
         let mut client = BigTableClient::new_local(addr.to_string(), "test".to_string())
             .await
             .expect("connect to mock BigTable");
-        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::all());
-        seed_watermarks(&mut client, &served, |pipeline| {
-            if pipeline == PROTOCOL_CONFIGS_V2_PIPELINE {
-                20
-            } else {
-                25
-            }
-        })
-        .await;
+        for alpha_features in [AlphaFeatures::default(), AlphaFeatures::all()] {
+            let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
+            seed_watermarks(&mut client, &served, |pipeline| {
+                if pipeline == PROTOCOL_CONFIGS_V2_PIPELINE {
+                    20
+                } else {
+                    25
+                }
+            })
+            .await;
+        }
 
         for (alpha_features, served_checkpoint) in
             [(AlphaFeatures::default(), 25), (AlphaFeatures::all(), 20)]

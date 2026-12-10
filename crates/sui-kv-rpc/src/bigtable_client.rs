@@ -19,7 +19,8 @@
 //! request budget.
 //!
 //! The wrapper is constructed per request (`BigTableClient::new(client, capacity, ...)`)
-//! and threaded down through the pipeline.
+//! and threaded down through the pipeline. [`BigTableClient::with_objects_v2`] chooses the table
+//! its object reads use.
 //!
 //! Each successful acquire wait is labeled with `stage` so the wait histogram
 //! can be sliced by call-site type. Per-request peak permits and successful
@@ -38,6 +39,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::Stream;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
@@ -193,6 +195,9 @@ pub(crate) struct BigTableClient {
     inner: sui_kvstore::BigTableClient,
     limiter: Arc<Semaphore>,
     context: Arc<BigTableClientContext>,
+    /// Whether [`Self::get_objects_stream`], [`Self::get_objects`] and
+    /// [`Self::get_latest_object`] read the `objects_v2` table rather than `objects`.
+    objects_v2: bool,
 }
 
 /// Per-request shared state. Cloned along with `BigTableClient` (each clone is
@@ -238,7 +243,16 @@ impl BigTableClient {
                 peak_used: AtomicUsize::new(0),
                 ops_count: AtomicUsize::new(0),
             }),
+            objects_v2: false,
         }
+    }
+
+    /// Read objects from the `objects_v2` table rather than `objects`, for a replica that
+    /// serves [`crate::AlphaFeatures::objects_v2`]. Both tables hold every live object version,
+    /// so the reads return the same objects.
+    pub(crate) fn with_objects_v2(mut self, objects_v2: bool) -> Self {
+        self.objects_v2 = objects_v2;
+        self
     }
 
     /// Pure builder, no RPC. Passthrough so callers don't need to reach for
@@ -276,11 +290,23 @@ impl BigTableClient {
         .await
     }
 
+    /// The live objects at `object_keys`, as they arrive, from the objects table this client
+    /// reads (see [`Self::with_objects_v2`]). Keys with no row or a tombstone yield nothing.
     pub(crate) async fn get_objects_stream(
         &self,
         object_keys: Vec<ObjectKey>,
     ) -> Result<BoxStream<'static, Result<Object, anyhow::Error>>, RpcError> {
         let mut inner = self.inner.clone();
+        if self.objects_v2 {
+            return self
+                .open_gated_stream(stage::OBJECTS_V2, async move {
+                    let rows = inner
+                        .get_objects_v2_rows_stream(object_keys, None, true)
+                        .await?;
+                    Ok(rows.try_filter_map(|(_, row)| std::future::ready(Ok(row.row.into_live()))))
+                })
+                .await;
+        }
         self.open_gated_stream(stage::OBJECTS, inner.get_objects_stream(object_keys))
             .await
     }
@@ -543,13 +569,24 @@ impl BigTableClient {
         .await
     }
 
-    /// The newest version of `object_id`, unless the object was deleted or wrapped at it. One
-    /// reverse range scan of the `objects` table, under one permit.
+    /// The newest version of `object_id`, unless the object was deleted or wrapped at it, from
+    /// the objects table this client reads (see [`Self::with_objects_v2`]). One range scan,
+    /// under one permit.
     pub(crate) async fn get_latest_object(
         &self,
         object_id: ObjectID,
     ) -> Result<Option<Object>, RpcError> {
         let mut inner = self.inner.clone();
+        if self.objects_v2 {
+            return self
+                .call_gated(stage::OBJECTS_V2, async move {
+                    let newest = inner
+                        .get_newest_object_v2(object_id, SequenceNumber::MAX, None, true)
+                        .await?;
+                    Ok(newest.and_then(|(_, row)| row.row.into_live()))
+                })
+                .await;
+        }
         self.call_gated(stage::OBJECTS, inner.get_latest_object(&object_id))
             .await
     }
@@ -596,13 +633,26 @@ impl BigTableClient {
         .await
     }
 
-    /// The objects at `object_keys` that exist, in one multi-get of the `objects` table, under
-    /// one permit.
+    /// The objects at `object_keys` that exist, in one multi-get of the objects table this client
+    /// reads (see [`Self::with_objects_v2`]), under one permit.
     pub(crate) async fn get_objects(
         &self,
         object_keys: &[ObjectKey],
     ) -> Result<Vec<Object>, RpcError> {
         let mut inner = self.inner.clone();
+        if self.objects_v2 {
+            let object_keys = object_keys.to_vec();
+            return self
+                .call_gated(stage::OBJECTS_V2, async move {
+                    inner
+                        .get_objects_v2_rows_stream(object_keys, None, true)
+                        .await?
+                        .try_filter_map(|(_, row)| std::future::ready(Ok(row.row.into_live())))
+                        .try_collect()
+                        .await
+                })
+                .await;
+        }
         self.call_gated(stage::OBJECTS, inner.get_objects(object_keys))
             .await
     }
@@ -1442,5 +1492,98 @@ mod tests {
             .collect();
         assert_eq!(by_stage.get("transactions"), Some(&1));
         assert_eq!(by_stage.get("objects"), Some(&1));
+    }
+
+    /// With `objects_v2`, the object reads find live objects in the `objects_v2` table, skip
+    /// removed ones, and read nothing from `objects`, so `objects` can be dropped. That covers
+    /// the reads of the transaction and checkpoint renderers, `GetPackage` and the package
+    /// resolver.
+    #[tokio::test]
+    async fn objects_v2_reads_never_touch_the_objects_table() {
+        use sui_kvstore::tables::objects;
+        use sui_kvstore::tables::objects_v2;
+        use sui_kvstore::testing::MockBigtableServer;
+        use sui_package_resolver::PackageStore;
+        use sui_types::base_types::SuiAddress;
+        use sui_types::digests::TransactionDigest;
+        use sui_types::object::Owner;
+
+        use crate::package_store::BigTablePackageStore;
+        use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
+        use sui_kvstore::ObjectStatus;
+
+        let live_id = ObjectID::random();
+        let removed_id = ObjectID::random();
+        let [v1, v2] = [1, 2].map(SequenceNumber::from_u64);
+        let live = Object::with_id_owner_version_for_testing(
+            live_id,
+            v1,
+            Owner::AddressOwner(SuiAddress::ZERO),
+        );
+        let removed = Object::with_id_owner_version_for_testing(
+            removed_id,
+            v1,
+            Owner::AddressOwner(SuiAddress::ZERO),
+        );
+        let mock = MockBigtableServer::new();
+        for (object_key, cells) in [
+            (
+                ObjectKey(live_id, v1),
+                objects::encode(&live).unwrap().to_vec(),
+            ),
+            (
+                ObjectKey(removed_id, v1),
+                objects::encode(&removed).unwrap().to_vec(),
+            ),
+            (
+                ObjectKey(removed_id, v2),
+                objects::encode_tombstone(ObjectStatus::Deleted, &TransactionDigest::random())
+                    .unwrap()
+                    .to_vec(),
+            ),
+        ] {
+            mock.insert_row_at(
+                objects_v2::NAME,
+                objects_v2::encode_key(&object_key),
+                cells,
+                checkpoint_cell_timestamp_micros(1),
+            )
+            .await;
+        }
+        let (addr, _server) = mock.start().await.unwrap();
+        let inner = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
+            .await
+            .unwrap();
+        let client = BigTableClient::new(inner.clone(), 2, Metrics::for_testing().0, "test")
+            .with_objects_v2(true);
+        let keys = [
+            ObjectKey(live_id, v1),
+            ObjectKey(removed_id, v2),
+            ObjectKey(ObjectID::random(), v1),
+        ];
+
+        assert_eq!(client.get_objects(&keys).await.unwrap(), vec![live.clone()]);
+        let streamed: Vec<Object> = client
+            .get_objects_stream(keys.to_vec())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed, vec![live.clone()]);
+        assert_eq!(client.get_latest_object(live_id).await.unwrap(), Some(live));
+        assert_eq!(client.get_latest_object(removed_id).await.unwrap(), None);
+
+        // The package resolver finds the object in `objects_v2`: it is not a package, where an
+        // `objects` read would have found nothing.
+        let package_store = BigTablePackageStore::new(inner, true);
+        assert!(matches!(
+            package_store.fetch(live_id.into()).await,
+            Err(sui_package_resolver::error::Error::NotAPackage(_)),
+        ));
+
+        let calls = mock.read_rows_calls().await;
+        assert!(calls.iter().all(|call| call.table == objects_v2::NAME));
+        assert!(!calls.is_empty());
     }
 }

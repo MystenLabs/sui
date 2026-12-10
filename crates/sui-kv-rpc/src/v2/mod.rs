@@ -711,7 +711,8 @@ pub(crate) mod test_utils {
         let metrics = KvRpcMetrics::new(&registry);
         let client =
             BigTableClient::new(inner.clone(), 2, metrics.bigtable_limiter.clone(), method);
-        let package_store: Arc<dyn PackageStore> = Arc::new(BigTablePackageStore::new(inner));
+        let package_store: Arc<dyn PackageStore> =
+            Arc::new(BigTablePackageStore::new(inner, false));
         let package_resolver = Arc::new(Resolver::new(package_store));
 
         let method_config = LedgerHistoryMethodConfig {

@@ -6,8 +6,9 @@
 //! A request is served at the lowest watermark of its method's pipelines (see
 //! [`crate::served_watermarks`]). Admission sees only the method path, never the read mask or the
 //! request's selectors, so each entry is the union of every table the method can read. A method
-//! reads the `objects` table whenever it renders JSON, because the package resolver loads
-//! packages from it.
+//! reads the objects table whenever it renders JSON, because the package resolver loads
+//! packages from it. `Objects` is the pipeline of the objects table the replica reads:
+//! `objects_v2` with that alpha feature, else `objects`.
 
 use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::Pipeline::*;
@@ -22,14 +23,14 @@ const CHECKPOINT: &[Pipeline] = &[Checkpoints, CheckpointsByDigest, Transactions
 /// Transaction lookups by digest: the transaction rows, and the objects their read mask asks for.
 const TRANSACTION: &[Pipeline] = &[Transactions, Objects];
 
-/// `GetObject`, `BatchGetObjects` and `ListObjectVersions`: the latest row or an exact version
-/// from `objects` without `objects_v2`, and with it every row, live or removed, from `objects_v2`,
-/// with the version index for reads at a checkpoint and for the edges of a listing's window.
-const OBJECT: &[Pipeline] = &[Objects, ObjectVersionsByCheckpoint, ObjectsV2];
+/// `GetObject`, `BatchGetObjects` and `ListObjectVersions`: every row from the objects table,
+/// and, with `objects_v2`, the version index for reads at a checkpoint and for the edges of a
+/// listing's window.
+const OBJECT: &[Pipeline] = &[Objects, ObjectVersionsByCheckpoint];
 
 /// `GetEpoch`: the epoch rows, the running epoch's system state at the served height from
 /// `objects_v2`, and its protocol config.
-const EPOCH: &[Pipeline] = &[EpochStart, EpochEnd, ObjectsV2, ProtocolConfigsV2];
+const EPOCH: &[Pipeline] = &[EpochStart, EpochEnd, Objects, ProtocolConfigsV2];
 
 /// `GetProtocolConfig`: the served epoch's protocol version and that version's row.
 const PROTOCOL_CONFIG: &[Pipeline] = &[EpochStart, ProtocolConfigsV2];
@@ -199,37 +200,40 @@ mod tests {
         );
     }
 
-    /// A lagging `objects_v2` pipeline holds back the object reads, object version listings and
-    /// `GetEpoch` on a replica that serves it, but no method that does not read it.
+    /// A lagging objects table holds back every method that reads objects, through its read
+    /// mask or the package resolver, but no method that does not.
     #[test]
-    fn lagging_objects_v2_holds_back_object_reads_and_epochs_only() {
+    fn lagging_objects_table_holds_back_every_method_that_reads_objects() {
         let height = |alpha_features, method: &str| {
             let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
             served_watermarks(
                 &served,
                 |pipeline| {
-                    if pipeline == ObjectsV2 { 10 } else { 50 }
+                    if pipeline == Objects { 10 } else { 50 }
                 },
             )
-            .watermark(pipelines_read_by(&format!(
-                "/sui.rpc.v2.LedgerService/{method}"
-            )))
+            .watermark(pipelines_read_by(method))
             .checkpoint
         };
         for (method, held_back) in [
-            ("GetObject", true),
-            ("BatchGetObjects", true),
-            ("ListObjectVersions", true),
-            ("GetEpoch", true),
-            ("GetTransaction", false),
-            ("GetCheckpoint", false),
+            ("/sui.rpc.v2.LedgerService/GetObject", true),
+            ("/sui.rpc.v2.LedgerService/BatchGetObjects", true),
+            ("/sui.rpc.v2.LedgerService/ListObjectVersions", true),
+            ("/sui.rpc.v2.LedgerService/GetEpoch", true),
+            ("/sui.rpc.v2.LedgerService/GetTransaction", true),
+            ("/sui.rpc.v2.LedgerService/GetCheckpoint", true),
+            ("/sui.rpc.v2.LedgerService/ListTransactions", true),
+            ("/sui.rpc.v2.MovePackageService/GetPackage", true),
+            ("/sui.rpc.v2.LedgerService/GetProtocolConfig", false),
+            ("/sui.rpc.v2.MovePackageService/ListSystemPackages", false),
         ] {
-            assert_eq!(
-                height(OBJECTS_V2, method),
-                if held_back { 10 } else { 50 },
-                "{method}",
-            );
-            assert_eq!(height(AlphaFeatures::default(), method), 50, "{method}");
+            for alpha_features in [AlphaFeatures::default(), OBJECTS_V2] {
+                assert_eq!(
+                    height(alpha_features, method),
+                    if held_back { 10 } else { 50 },
+                    "{method} {alpha_features:?}",
+                );
+            }
         }
     }
 }

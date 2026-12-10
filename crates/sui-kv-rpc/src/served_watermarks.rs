@@ -31,7 +31,9 @@ use sui_kvstore::TX_SEQ_DIGEST_PIPELINE;
 use crate::AlphaFeatures;
 
 /// A kvstore pipeline kv-rpc reads, named after the table it writes. `TransactionBitmap` and
-/// `EventBitmap` stand for the pipelines of the configured [`BitmapSchema`].
+/// `EventBitmap` stand for the pipelines of the configured [`BitmapSchema`], and `Objects` for the
+/// pipeline of the objects table the replica reads: `kvstore_objects_v2` with
+/// [`AlphaFeatures::objects_v2`], else `kvstore_objects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::VariantArray)]
 pub(crate) enum Pipeline {
     Checkpoints,
@@ -49,7 +51,6 @@ pub(crate) enum Pipeline {
     TransactionBitmap,
     EventBitmap,
     ProtocolConfigsV2,
-    ObjectsV2,
 }
 
 impl Pipeline {
@@ -73,7 +74,14 @@ impl Pipeline {
             Self::Checkpoints => (CHECKPOINTS_PIPELINE, true),
             Self::CheckpointsByDigest => (CHECKPOINTS_BY_DIGEST_PIPELINE, true),
             Self::Transactions => (TRANSACTIONS_PIPELINE, true),
-            Self::Objects => (OBJECTS_PIPELINE, true),
+            Self::Objects => {
+                let name = if objects_v2 {
+                    OBJECTS_V2_PIPELINE
+                } else {
+                    OBJECTS_PIPELINE
+                };
+                (name, true)
+            }
             Self::ObjectVersionsByCheckpoint => {
                 (OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, objects_v2)
             }
@@ -87,7 +95,6 @@ impl Pipeline {
             Self::TransactionBitmap => (transaction_bitmap, true),
             Self::EventBitmap => (event_bitmap, true),
             Self::ProtocolConfigsV2 => (PROTOCOL_CONFIGS_V2_PIPELINE, protocol_configs_v2),
-            Self::ObjectsV2 => (OBJECTS_V2_PIPELINE, objects_v2),
         };
         served.then_some(name)
     }
@@ -270,7 +277,6 @@ mod tests {
         let alpha = [
             Pipeline::ObjectVersionsByCheckpoint,
             Pipeline::ProtocolConfigsV2,
-            Pipeline::ObjectsV2,
         ];
 
         let default = served(AlphaFeatures::default());
@@ -301,7 +307,7 @@ mod tests {
                 _ => Some(at(5)),
             })
             .expect("every served pipeline has a watermark");
-        assert_eq!(watermarks.len(), Pipeline::ALL.len() - 3);
+        assert_eq!(watermarks.len(), Pipeline::ALL.len() - 2);
     }
 
     /// A request is served at the lowest watermark of the pipelines it reads, counting only the
@@ -322,13 +328,6 @@ mod tests {
                 epoch: 5,
                 timestamp_ms: 52_000,
             }
-        );
-        // The objects v2 pipeline is not served without `objects_v2`.
-        assert_eq!(
-            watermarks
-                .watermark(&[Pipeline::Objects, Pipeline::ObjectsV2])
-                .checkpoint,
-            60
         );
         assert_eq!(watermarks.lowest().checkpoint, 40);
         assert_eq!(watermarks.watermark(Pipeline::ALL), watermarks.lowest());

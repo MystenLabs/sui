@@ -74,6 +74,17 @@ impl ObjectRow {
     }
 }
 
+impl ObjectVersionRow {
+    /// The object of a live row read with its contents, or `None` for a tombstone or a live row
+    /// read without them.
+    pub fn into_live(self) -> Option<Object> {
+        match self {
+            ObjectVersionRow::Live(object) => object,
+            ObjectVersionRow::Tombstone(_) => None,
+        }
+    }
+}
+
 pub fn encode_key(object_key: &ObjectKey) -> Vec<u8> {
     let mut raw_key = object_key.0.to_vec();
     raw_key.extend(object_key.1.value().to_be_bytes());
