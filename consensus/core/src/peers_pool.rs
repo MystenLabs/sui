@@ -10,6 +10,7 @@ use consensus_config::AuthorityIndex;
 use parking_lot::RwLock;
 
 use crate::{
+    block_witness::requires_witness,
     context::Context,
     error::{ConsensusError, ConsensusResult},
     network::{NodeId, PeerId},
@@ -214,10 +215,14 @@ impl PeersPool {
     }
 
     /// Gets the compatible services based on the current node type
-    /// - If we're a Validator node: can talk to both Validator and Observer services
+    /// - If we're a Validator node: can talk to both Validator and Observer services, or only
+    ///   to the Validator service when blocks need witnesses. The Observer service sends neither
+    ///   block witnesses nor commit certificates.
     /// - If we're an Observer node: can only talk to Observer services
     fn get_compatible_services(&self) -> Vec<PeerService> {
-        if self.context.is_validator() {
+        if requires_witness(&self.context) {
+            vec![PeerService::Validator]
+        } else if self.context.is_validator() {
             vec![PeerService::Validator, PeerService::Observer]
         } else {
             vec![PeerService::Observer]
@@ -228,6 +233,7 @@ impl PeersPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_witness::REQUIRE_PQ_BLOCK_SIGNATURE;
     use consensus_config::{AuthorityIndex, NetworkKeyPair};
 
     #[tokio::test]
@@ -296,8 +302,20 @@ mod tests {
         assert_eq!(peers.len(), 3);
         assert!(peers.contains(&PeerId::Validator(AuthorityIndex::new_for_test(0))));
         assert!(peers.contains(&PeerId::Validator(AuthorityIndex::new_for_test(2))));
-        assert!(peers.contains(&PeerId::Observer(Box::new(observer))));
+        assert!(peers.contains(&PeerId::Observer(Box::new(observer.clone()))));
         assert!(!peers.contains(&PeerId::Validator(AuthorityIndex::new_for_test(1))));
+
+        // When blocks need witnesses, a validator syncs only from validators, because observer
+        // peers send no witnesses and no commit certificates.
+        let mut witness_context = (*context).clone();
+        witness_context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        let pool = PeersPool::new(Arc::new(witness_context));
+        pool.register_observer(observer);
+        let peers = pool.get_known_peers();
+        assert!(peers.contains(&PeerId::Validator(AuthorityIndex::new_for_test(0))));
+        assert_eq!(peers.len(), if REQUIRE_PQ_BLOCK_SIGNATURE { 2 } else { 3 });
     }
 
     #[tokio::test]
