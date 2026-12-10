@@ -5,7 +5,13 @@ use better_any::{Tid, TidAble};
 use move_binary_format::errors::PartialVMResult;
 use move_binary_format::partial_vm_error;
 use move_core_types::account_address::AccountAddress;
-use move_vm_runtime::natives::extensions::NativeExtensionMarker;
+use move_vm_runtime::{
+    execution::{
+        interpreter::locals::{BaseHeap, BaseHeapId},
+        values::Value,
+    },
+    natives::extensions::NativeExtensionMarker,
+};
 use std::{cell::RefCell, rc::Rc};
 use sui_types::{
     base_types::{ObjectID, SuiAddress, TxContext},
@@ -20,6 +26,10 @@ use sui_types::{
 pub struct TransactionContext {
     pub(crate) tx_context: Rc<RefCell<TxContext>>,
     test_only: bool,
+    // Holds the digest values that `borrow_digest` returns references to.
+    heap: BaseHeap,
+    // Location of the current digest in `heap`, set by the first call to `borrow_digest`.
+    digest: Option<BaseHeapId>,
 }
 
 impl NativeExtensionMarker<'_> for TransactionContext {}
@@ -29,6 +39,8 @@ impl TransactionContext {
         Self {
             tx_context,
             test_only: false,
+            heap: BaseHeap::new(),
+            digest: None,
         }
     }
 
@@ -36,6 +48,8 @@ impl TransactionContext {
         Self {
             tx_context,
             test_only: true,
+            heap: BaseHeap::new(),
+            digest: None,
         }
     }
 
@@ -53,6 +67,18 @@ impl TransactionContext {
 
     pub fn digest(&self) -> TransactionDigest {
         self.tx_context.borrow().digest()
+    }
+
+    /// Returns a Move reference, of type `&vector<u8>`, to the digest.
+    pub fn borrow_digest(&mut self) -> PartialVMResult<Value> {
+        if let Some(digest) = self.digest {
+            return self.heap.borrow_loc(digest);
+        }
+
+        let digest = Value::vector_u8(self.digest().into_inner());
+        let (id, digest_ref) = self.heap.allocate_and_borrow_loc(digest)?;
+        self.digest = Some(id);
+        Ok(digest_ref)
     }
 
     pub fn sponsor(&self) -> Option<SuiAddress> {
@@ -83,7 +109,7 @@ impl TransactionContext {
     // Test only function
     //
     pub fn replace(
-        &self,
+        &mut self,
         sender: AccountAddress,
         tx_hash: Vec<u8>,
         epoch: u64,
@@ -111,6 +137,9 @@ impl TransactionContext {
             gas_budget,
             sponsor,
         );
+        // We do not touch the BaseHeap, so references from earlier `borrow_digest` calls keep the
+        // previous digest.
+        self.digest = None;
         Ok(())
     }
 }

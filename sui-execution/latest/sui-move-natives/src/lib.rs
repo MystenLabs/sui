@@ -40,10 +40,11 @@ use self::{
         TransferFreezeObjectCostParams, TransferInternalCostParams, TransferShareObjectCostParams,
     },
     tx_context::{
-        TxContextDeriveIdCostParams, TxContextEpochCostParams, TxContextEpochTimestampMsCostParams,
-        TxContextFreshIdCostParams, TxContextGasBudgetCostParams, TxContextGasPriceCostParams,
-        TxContextIdsCreatedCostParams, TxContextRGPCostParams, TxContextReplaceCostParams,
-        TxContextSenderCostParams, TxContextSponsorCostParams,
+        TxContextDeriveIdCostParams, TxContextDigestCostParams, TxContextEpochCostParams,
+        TxContextEpochTimestampMsCostParams, TxContextFreshIdCostParams,
+        TxContextGasBudgetCostParams, TxContextGasPriceCostParams, TxContextIdsCreatedCostParams,
+        TxContextRGPCostParams, TxContextReplaceCostParams, TxContextSenderCostParams,
+        TxContextSponsorCostParams,
     },
     types::TypesIsOneTimeWitnessCostParams,
     validator::ValidatorValidateMetadataBcsCostParams,
@@ -165,6 +166,7 @@ pub struct NativesCostTable {
     pub tx_context_derive_id_cost_params: TxContextDeriveIdCostParams,
     pub tx_context_fresh_id_cost_params: TxContextFreshIdCostParams,
     pub tx_context_sender_cost_params: TxContextSenderCostParams,
+    pub tx_context_digest_cost_params: TxContextDigestCostParams,
     pub tx_context_epoch_cost_params: TxContextEpochCostParams,
     pub tx_context_epoch_timestamp_ms_cost_params: TxContextEpochTimestampMsCostParams,
     pub tx_context_sponsor_cost_params: TxContextSponsorCostParams,
@@ -489,6 +491,11 @@ impl NativesCostTable {
             },
             tx_context_sender_cost_params: TxContextSenderCostParams {
                 tx_context_sender_cost_base: protocol_config.tx_context_sender_cost_base().into(),
+            },
+            tx_context_digest_cost_params: TxContextDigestCostParams {
+                tx_context_digest_cost_base: protocol_config
+                    .tx_context_digest_cost_base_as_option()
+                    .map(Into::into),
             },
             tx_context_epoch_cost_params: TxContextEpochCostParams {
                 tx_context_epoch_cost_base: protocol_config.tx_context_epoch_cost_base().into(),
@@ -1393,6 +1400,11 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             "tx_context",
             "native_sender",
             make_native!(tx_context::sender),
+        ),
+        (
+            "tx_context",
+            "native_digest",
+            make_native!(tx_context::digest),
         ),
         (
             "tx_context",

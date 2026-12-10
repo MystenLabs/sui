@@ -4183,6 +4183,9 @@ native_sender
 digest
 	public fun
 	0x2::tx_context
+native_digest
+	fun
+	0x2::tx_context
 epoch
 	public fun
 	0x2::tx_context
