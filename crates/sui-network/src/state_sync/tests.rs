@@ -407,6 +407,115 @@ async fn sync_job_requires_pq_certificates() {
     assert_eq!(sync(&mut event_loop_1).await, last);
 }
 
+/// A peer answers the request for a certificate of the last checkpoint of an epoch with the
+/// certificate of an earlier checkpoint. The node inserts the checkpoints up to that one, and the
+/// sync job ends there: the checkpoints of the next epoch need the committee that the last
+/// checkpoint carries.
+#[tokio::test]
+async fn sync_job_ends_at_the_last_checkpoint_of_an_epoch_without_its_certificate() {
+    use sui_types::checkpoint_pq_certificate::{
+        checkpoint_leaf, pq_committee_for_testing, sign_pq_certificate_for_testing,
+    };
+    use sui_types::messages_checkpoint::EndOfEpochData;
+    use sui_types::supported_protocol_versions::ProtocolVersion;
+
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let next_committee = CommitteeFixture::generate(rand::rngs::OsRng, 1, 4);
+    let (mut checkpoints, _, _, _) = committee.make_empty_checkpoints(20, None);
+    let (_, _, last_of_epoch) = committee.make_end_of_epoch_checkpoint(
+        checkpoints.last().cloned().unwrap(),
+        Some(EndOfEpochData {
+            next_epoch_committee: next_committee.committee().voting_rights.clone(),
+            next_epoch_protocol_version: ProtocolVersion::MAX,
+            epoch_commitments: vec![],
+        }),
+    );
+    let (next_epoch, _, _, _) =
+        next_committee.make_empty_checkpoints(6, Some(last_of_epoch.clone()));
+    checkpoints.push(last_of_epoch.clone());
+    checkpoints.extend(next_epoch);
+    let last_of_epoch = *last_of_epoch.sequence_number();
+    let (pq_committee, pq_keys) = pq_committee_for_testing(committee.committee(), 1);
+
+    // The peer certifies the checkpoint before the last one of epoch 0.
+    let certified = last_of_epoch - 1;
+    let leaves: Vec<_> = checkpoints[1..=certified as usize]
+        .iter()
+        .map(|checkpoint| checkpoint_leaf(checkpoint.data(), None))
+        .collect();
+    let signers: Vec<_> = pq_keys
+        .iter()
+        .take(3)
+        .map(|(name, keypair)| (*name, keypair))
+        .collect();
+    let certificate =
+        sign_pq_certificate_for_testing(0, certified, &leaves, certified - 1, &signers, None);
+
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network_1 = build_network(|router| router.merge(state_sync_router));
+    let (mut event_loop_1, _handle_1) = builder.build(network_1.clone());
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network_2 = build_network(|router| router.merge(state_sync_router));
+    let (event_loop_2, _handle_2) = builder.build(network_2.clone());
+    network_1.connect(network_2.local_addr()).await.unwrap();
+
+    for store in [&event_loop_1.store, &event_loop_2.store] {
+        store.inner_mut().insert_genesis_state(
+            checkpoints.first().cloned().unwrap(),
+            empty_contents(),
+            committee.committee().to_owned(),
+        );
+    }
+    event_loop_1
+        .store
+        .insert_pq_committee(&pq_committee)
+        .unwrap();
+    {
+        let mut store = event_loop_2.store.inner_mut();
+        for checkpoint in &checkpoints {
+            store.insert_checkpoint(checkpoint);
+        }
+    }
+    event_loop_2
+        .store
+        .insert_pq_checkpoint_certificate(&checkpoints[certified as usize], &certificate)
+        .unwrap();
+
+    let target = checkpoints.last().cloned().unwrap();
+    event_loop_1.peer_heights.write().unwrap().peers.insert(
+        network_2.peer_id(),
+        PeerStateSyncInfo {
+            genesis_checkpoint_digest: *checkpoints[0].digest(),
+            on_same_chain_as_us: true,
+            height: *target.sequence_number(),
+            lowest: 0,
+        },
+    );
+    event_loop_1
+        .peer_heights
+        .write()
+        .unwrap()
+        .insert_checkpoint(target.into_inner());
+    event_loop_1.maybe_start_checkpoint_summary_sync_task();
+    event_loop_1.tasks.join_next().await.unwrap().unwrap();
+
+    assert_eq!(
+        *event_loop_1
+            .store
+            .get_highest_verified_checkpoint()
+            .unwrap()
+            .sequence_number(),
+        certified
+    );
+    assert!(event_loop_1.store.get_committee(1).is_none());
+}
+
 /// A pinned checkpoint releases the checkpoints of an epoch with post-quantum keys that it links
 /// back to, and they go into the checkpoint tree. The checkpoints after it wait for a certificate.
 #[tokio::test]
@@ -577,9 +686,13 @@ async fn a_node_fetches_a_missing_epoch_certificate() {
             .unwrap()
             .is_none()
     );
-    event_loop_1.handle_message(super::StateSyncMessage::FetchPqEpochCertificate(Box::new(
-        last.clone(),
-    )));
+    // A second request for the same epoch starts no second task.
+    for _ in 0..2 {
+        event_loop_1.handle_message(super::StateSyncMessage::FetchPqEpochCertificate(Box::new(
+            last.clone(),
+        )));
+    }
+    assert_eq!(event_loop_1.tasks.len(), 1);
     event_loop_1.tasks.join_next().await.unwrap().unwrap();
     assert_eq!(
         event_loop_1

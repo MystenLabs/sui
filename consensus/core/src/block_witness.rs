@@ -301,6 +301,13 @@ pub(crate) fn authenticate_by_witness(
     }
 }
 
+/// Whether `error` rejects a block that came without a witness. A validator that caught up by
+/// commit sync, or that pruned the witness, holds the block without it.
+pub(crate) fn is_missing_witness(error: &ConsensusError) -> bool {
+    let missing: &'static str = WitnessError::Missing.into();
+    matches!(error, ConsensusError::InvalidBlockWitness { reason, .. } if *reason == missing)
+}
+
 /// Verifies the witness that came with a received block, and attaches it to the block. A witness
 /// that does not verify is dropped and counted, and the block is kept. Use it where something
 /// other than the witness authenticates the block: the Ed25519 signature, or a certified commit.

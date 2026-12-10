@@ -266,6 +266,7 @@ where
                 archive_config,
                 discovery_sender,
                 chain_override,
+                pq_epoch_certificate_tasks: HashMap::new(),
             },
             handle,
         )

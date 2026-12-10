@@ -94,7 +94,12 @@ impl RocksDBStore {
                     // Using larger block is ok since there is not much point reads on the cf.
                     .set_block_options(512, 128 << 10),
             ),
-            (Self::BLOCK_WITNESSES_CF.to_string(), cf_options.clone()),
+            // Witnesses are deleted below the witness floor, and FIFO compaction would keep the
+            // deleted values and their tombstones until the epoch's store is dropped.
+            (
+                Self::BLOCK_WITNESSES_CF.to_string(),
+                default_db_options().optimize_for_write_throughput(),
+            ),
             (
                 Self::DIGESTS_BY_AUTHORITIES_CF.to_string(),
                 cf_options.clone(),

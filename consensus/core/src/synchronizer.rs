@@ -32,6 +32,7 @@ use crate::{
     BlockAPI,
     block::{ExtendedBlock, SignedBlock, VerifiedBlock},
     block_verifier::BlockVerifier,
+    block_witness::is_missing_witness,
     commit::CommitIndex,
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
     context::Context,
@@ -698,7 +699,7 @@ where
                 bcs::from_bytes(&serialized_block).map_err(ConsensusError::MalformedBlock)?;
 
             // TODO: cache received and verified block refs to avoid duplicated work.
-            let (verified_block, reject_txn_votes) = block_verifier
+            let verified = block_verifier
                 .verify_and_vote(signed_block, serialized_block, witness)
                 .tap_err(|e| {
                     let peer_label = peer.labelname(context);
@@ -709,7 +710,15 @@ where
                         .with_label_values(&[peer_label.as_str(), "synchronizer", e.name()])
                         .inc();
                     info!("Invalid block received from {}: {}", peer, e);
-                })?;
+                });
+            let (verified_block, reject_txn_votes) = match verified {
+                Ok(verified) => verified,
+                // An honest peer serves a block without its witness when it caught up by commit
+                // sync or pruned the witness. The other blocks of the response are kept, and the
+                // block comes from another peer or with its certified commit.
+                Err(e) if is_missing_witness(&e) => continue,
+                Err(e) => return Err(e),
+            };
 
             // TODO: improve efficiency, maybe suspend and continue processing the block asynchronously.
             let now = context.clock.timestamp_utc_ms();
@@ -2506,5 +2515,78 @@ mod tests {
 
         // Check blocks were unlocked
         assert_eq!(inflight_blocks_map.num_of_locked_blocks(), 0);
+    }
+
+    /// A validator that caught up by commit sync serves blocks without their witnesses. A
+    /// validator that requires witnesses skips those blocks and keeps the rest of the response.
+    #[tokio::test]
+    async fn verify_blocks_skips_blocks_without_witnesses() {
+        use consensus_config::local_committee_and_keys_with_pq_keys;
+        use shared_crypto::signed_info::{SignedClass, SignedInfos};
+
+        use crate::{
+            block::SignedBlock,
+            block_verifier::SignedBlockVerifier,
+            block_witness::{BlockWitness, block_hash},
+            network::encode_fetched_block,
+            transaction::NoopTransactionVerifier,
+        };
+
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let (context, _) = Context::new_for_test(4);
+        let mut context = context.with_committee(committee);
+        context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        let context = Arc::new(context);
+        let verifier = Arc::new(SignedBlockVerifier::new(
+            context.clone(),
+            Arc::new(NoopTransactionVerifier {}),
+        ));
+
+        // A block of `author` at round 10, with or without its witness, as a peer encodes it.
+        let payload = |author: u32, with_witness: bool| {
+            let ancestors = std::iter::once(author)
+                .chain((0..4).filter(|a| *a != author))
+                .map(|a| BlockRef::new(9, AuthorityIndex::new_for_test(a), BlockDigest::MIN))
+                .collect();
+            let block = TestBlock::new(10, author)
+                .set_ancestors_raw(ancestors)
+                .build();
+            let signed = SignedBlock::new(block, &keypairs[author as usize].1).unwrap();
+            let serialized = Bytes::from(bcs::to_bytes(&signed).unwrap());
+            let mut block = VerifiedBlock::new_verified(signed, serialized);
+            if with_witness {
+                let infos =
+                    SignedInfos::new(0).with(SignedClass::ConsensusBlock, block_hash(&block));
+                let keypair = keypairs[author as usize].2.as_ref().unwrap();
+                block = block.with_witness(Arc::new(BlockWitness::sign(infos, keypair)));
+            }
+            (block.reference(), encode_fetched_block(&context, &block))
+        };
+        let (_, without_witness) = payload(1, false);
+        let (with_witness_ref, with_witness) = payload(2, true);
+
+        let (verified, voted) = Synchronizer::<
+            SignedBlockVerifier,
+            MockCoreThreadDispatcher,
+            MockNetworkClient,
+            MockNetworkClient,
+        >::verify_blocks(
+            vec![without_witness, with_witness],
+            verifier,
+            &context,
+            PeerId::Validator(AuthorityIndex::new_for_test(3)),
+        )
+        .unwrap();
+        assert_eq!(
+            verified
+                .iter()
+                .map(|block| block.reference())
+                .collect::<Vec<_>>(),
+            vec![with_witness_ref]
+        );
+        assert_eq!(voted.len(), 1);
     }
 }

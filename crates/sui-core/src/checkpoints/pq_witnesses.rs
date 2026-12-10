@@ -140,7 +140,7 @@ impl CheckpointWitnesses {
     /// `store` build certificates of the epoch from the tree. Call it before checkpoints of the
     /// epoch are appended. Later calls do nothing.
     pub fn start(self: &Arc<Self>, store: Arc<CheckpointStore>) {
-        if self.store.get().is_some() {
+        if self.store.set(store.clone()).is_err() {
             return;
         }
         let tables = &store.tables;
@@ -169,6 +169,14 @@ impl CheckpointWitnesses {
             .pq_epoch_certificates
             .contains_key(&self.epoch)
             .expect("Reading the post-quantum certificates should not fail");
+        // State sync writes a leaf and then appends it to the tree that the store has. The tree
+        // goes to the store before the leaves are read, and the lock is held until they are
+        // appended. A leaf that the read misses was written after the tree went to the store, so
+        // state sync appends it after the rebuild.
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        store.set_pq_checkpoint_witnesses(self);
+        inner.final_certificate_stored = final_certificate_stored;
         let mut leaves = 0;
         for item in tables
             .pq_checkpoint_leaves
@@ -181,7 +189,7 @@ impl CheckpointWitnesses {
             } else {
                 None
             };
-            self.append(sequence_number, &leaf, next);
+            self.append_locked(inner, sequence_number, &leaf, next);
             leaves += 1;
             // State sync stores the leaves of the next epoch before the node reconfigures.
             if leaf.last_of_epoch {
@@ -192,13 +200,7 @@ impl CheckpointWitnesses {
             "Rebuilt the post-quantum checkpoint tree of epoch {} from {leaves} stored leaves",
             self.epoch
         );
-        if self.store.set(store.clone()).is_err() {
-            return;
-        }
-        store.set_pq_checkpoint_witnesses(self);
-        let mut inner = self.inner.lock();
-        inner.final_certificate_stored = final_certificate_stored;
-        self.on_certified(&mut inner);
+        self.on_certified(inner);
     }
 
     /// Appends the leaf of a checkpoint. `next_epoch_pq_committee` is the committee that the leaf
@@ -210,8 +212,21 @@ impl CheckpointWitnesses {
         leaf: &StoredCheckpointLeaf,
         next_epoch_pq_committee: Option<PqCommittee>,
     ) {
-        let mut guard = self.inner.lock();
-        let inner = &mut *guard;
+        self.append_locked(
+            &mut self.inner.lock(),
+            sequence_number,
+            leaf,
+            next_epoch_pq_committee,
+        );
+    }
+
+    fn append_locked(
+        &self,
+        inner: &mut Inner,
+        sequence_number: CheckpointSequenceNumber,
+        leaf: &StoredCheckpointLeaf,
+        next_epoch_pq_committee: Option<PqCommittee>,
+    ) {
         let next = self.first + inner.tree.num_leaves();
         if sequence_number < next {
             return;
@@ -748,6 +763,45 @@ mod tests {
             assert_eq!(certificate.proofs().len(), 1);
             setup.verify(&certificate, &all);
         }
+    }
+
+    /// State sync writes leaves while the tree of a new epoch starts. Each leaf reaches the tree,
+    /// either from the store or from state sync after the rebuild.
+    #[tokio::test]
+    async fn the_tree_keeps_leaves_that_state_sync_writes_while_it_starts() {
+        const STORED: usize = 10_000;
+        const SYNCED: usize = 10_000;
+        let setup = setup();
+        let all = summaries((STORED + SYNCED) as u64, false);
+        let store = CheckpointStore::new_for_tests();
+        for summary in &all[..STORED] {
+            store
+                .tables
+                .pq_checkpoint_leaves
+                .insert(&summary.sequence_number, &stored_leaf(summary, None))
+                .unwrap();
+        }
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let store = store.clone();
+            let written = written.clone();
+            let synced = all[STORED..].to_vec();
+            std::thread::spawn(move || {
+                for summary in &synced {
+                    store
+                        .insert_synced_pq_checkpoint_leaf(&certified(summary), None)
+                        .unwrap();
+                    written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        while written.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let witnesses = setup.witnesses();
+        witnesses.start(store.clone());
+        writer.join().unwrap();
+        assert!(witnesses.holds(all.last().unwrap().sequence_number));
     }
 
     /// A node that syncs checkpoints keeps the witnesses of the certificates that it verifies,

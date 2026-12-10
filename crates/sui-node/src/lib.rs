@@ -2478,11 +2478,6 @@ impl SuiNode {
         }
     }
 
-    /// Waits until this validator stores the post-quantum certificate of the last checkpoint of
-    /// the epoch, or until a timeout. The certificate certifies every checkpoint of the epoch and
-    /// carries the next epoch's post-quantum committee. Consensus keeps running while it waits,
-    /// so the blocks of this validator keep carrying witnesses whose trees hold the last
-    /// checkpoint to the other validators.
     /// Asks state sync for the post-quantum certificate of the last checkpoint of `epoch` when the
     /// node keeps none, so that the node can build certificates of the epoch's checkpoints for
     /// other nodes. A validator ends an epoch without it when no quorum certified the last
@@ -2508,6 +2503,11 @@ impl SuiNode {
         state_sync_handle.fetch_pq_epoch_certificate(last).await;
     }
 
+    /// Waits until this validator stores the post-quantum certificate of the last checkpoint of
+    /// the epoch, or until a timeout. The certificate certifies every checkpoint of the epoch and
+    /// carries the next epoch's post-quantum committee. Consensus keeps running while it waits,
+    /// so the blocks of this validator keep carrying witnesses whose trees hold the last
+    /// checkpoint to the other validators.
     async fn wait_for_end_of_epoch_pq_certificate(
         &self,
         cur_epoch_store: &AuthorityPerEpochStore,

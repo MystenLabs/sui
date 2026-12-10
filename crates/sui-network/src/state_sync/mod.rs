@@ -68,7 +68,7 @@ use sui_types::{
     checkpoint_pq_certificate::{
         PqCheckpointCertificate, PqCommittee, REQUIRE_PQ_CHECKPOINT_CERTIFICATES,
     },
-    committee::Committee,
+    committee::{Committee, EpochId},
     digests::{ChainIdentifier, CheckpointDigest},
     messages_checkpoint::{
         CertifiedCheckpointSummary as Checkpoint, CheckpointContents, CheckpointSequenceNumber,
@@ -981,6 +981,9 @@ struct StateSyncEventLoop<S> {
     archive_config: Option<ArchiveReaderConfig>,
     discovery_sender: Option<crate::discovery::Sender>,
     chain_override: Option<Chain>,
+    /// The tasks that fetch the post-quantum certificate of the last checkpoint of an epoch, by
+    /// epoch.
+    pq_epoch_certificate_tasks: HashMap<EpochId, AbortHandle>,
 }
 
 impl<S> StateSyncEventLoop<S>
@@ -1119,6 +1122,12 @@ where
                 self.spawn_notify_peers_of_checkpoint(*checkpoint)
             }
             StateSyncMessage::FetchPqEpochCertificate(checkpoint) => {
+                self.pq_epoch_certificate_tasks
+                    .retain(|_, task| !task.is_finished());
+                let epoch = checkpoint.epoch();
+                if self.pq_epoch_certificate_tasks.contains_key(&epoch) {
+                    return;
+                }
                 let task = fetch_pq_epoch_certificate(
                     self.network.clone(),
                     self.store.clone(),
@@ -1126,7 +1135,8 @@ where
                     *checkpoint,
                     self.config.timeout(),
                 );
-                self.tasks.spawn(task);
+                self.pq_epoch_certificate_tasks
+                    .insert(epoch, self.tasks.spawn(task));
             }
         }
     }
@@ -1939,7 +1949,16 @@ where
             last_inserted = *checkpoint.sequence_number();
         }
 
+        // The store gets the next epoch's committee when it inserts the last checkpoint of the
+        // epoch, and the checkpoints of the next epoch need that committee to verify. A peer may
+        // answer with a certificate of an earlier checkpoint, so the job ends and the next job
+        // asks again.
+        let end_of_epoch_pending =
+            checkpoint.end_of_epoch_data.is_some() && last_inserted < *checkpoint.sequence_number();
         current = checkpoint;
+        if end_of_epoch_pending {
+            break;
+        }
     }
 
     // Checkpoints that still wait for a certificate stay in the cache of `peer_heights` for the
@@ -1959,8 +1978,14 @@ where
 /// epoch. Peers that are still in the epoch store it once a quorum certifies the checkpoint.
 const PQ_EPOCH_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
+/// The number of attempts to fetch the post-quantum certificate of the last checkpoint of an
+/// epoch, one hour of attempts. No peer has the certificate when no quorum certified the
+/// checkpoint before the validators ended the epoch. A restart of the node tries again.
+const PQ_EPOCH_CERTIFICATE_ATTEMPTS: usize = 720;
+
 /// Fetches the post-quantum certificate of `checkpoint`, the last checkpoint of an epoch, from
-/// peers until one verifies, and keeps it.
+/// peers until one verifies, and keeps it. It stops after `PQ_EPOCH_CERTIFICATE_ATTEMPTS`
+/// attempts.
 async fn fetch_pq_epoch_certificate<S: WriteStore>(
     network: anemo::Network,
     store: S,
@@ -1974,7 +1999,7 @@ async fn fetch_pq_epoch_certificate<S: WriteStore>(
     else {
         return;
     };
-    loop {
+    for _ in 0..PQ_EPOCH_CERTIFICATE_ATTEMPTS {
         match fetch_pq_certificate(
             &network,
             &store,
@@ -2001,6 +2026,12 @@ async fn fetch_pq_epoch_certificate<S: WriteStore>(
             }
         }
     }
+    warn!(
+        "No peer has the post-quantum certificate of checkpoint {}, the last checkpoint of epoch \
+         {}",
+        checkpoint.sequence_number(),
+        checkpoint.epoch()
+    );
 }
 
 /// Writes the post-quantum checkpoint leaves of `released`, the checkpoints that a pinned
