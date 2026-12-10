@@ -22,6 +22,35 @@ use tokio_rustls::rustls::ServerConfig;
 
 pub const SUI_VALIDATOR_SERVER_NAME: &str = "sui";
 
+/// Forces new connections to verify certificates against the current admission policy.
+/// Existing connections are unaffected.
+pub fn disable_session_resumption(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+}
+
+#[derive(Debug)]
+struct NoTickets;
+
+impl rustls::server::ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    fn lifetime(&self) -> u32 {
+        0
+    }
+
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 pub fn create_rustls_server_config(
     private_key: Ed25519PrivateKey,
     server_name: String,
@@ -89,6 +118,119 @@ mod tests {
     use rustls::pki_types::ServerName;
     use rustls::pki_types::UnixTime;
     use rustls::server::danger::ClientCertVerifier as _;
+
+    fn handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        for _ in 0..16 {
+            let mut to_server = Vec::new();
+            client.write_tls(&mut to_server).unwrap();
+            server
+                .read_tls(&mut std::io::Cursor::new(to_server))
+                .unwrap();
+            server.process_new_packets()?;
+            let mut to_client = Vec::new();
+            server.write_tls(&mut to_client).unwrap();
+            client
+                .read_tls(&mut std::io::Cursor::new(to_client))
+                .unwrap();
+            client.process_new_packets()?;
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("TLS handshake did not finish");
+    }
+
+    #[tokio::test]
+    async fn live_admission_cannot_be_bypassed_by_resumption() {
+        use std::io::{Read, Write};
+
+        for stateless_tickets in [false, true] {
+            let mut rng = rand::thread_rng();
+            let server_key = Ed25519KeyPair::generate(&mut rng);
+            let client_key = Ed25519KeyPair::generate(&mut rng);
+            let other_key = Ed25519KeyPair::generate(&mut rng);
+            let allowed = AllowPublicKeys::new(BTreeSet::from([
+                client_key.public().clone(),
+                other_key.public().clone(),
+            ]));
+            let mut server_config = create_rustls_server_config_with_client_verifier(
+                server_key.copy().private(),
+                SUI_VALIDATOR_SERVER_NAME.into(),
+                allowed.clone(),
+            );
+            if stateless_tickets {
+                server_config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+            }
+            let client_config = Arc::new(create_rustls_client_config(
+                server_key.public().clone(),
+                SUI_VALIDATOR_SERVER_NAME.into(),
+                Some(client_key.private()),
+            ));
+            let connect = |server_config: Arc<ServerConfig>| {
+                let mut client = rustls::ClientConnection::new(
+                    client_config.clone(),
+                    ServerName::try_from(SUI_VALIDATOR_SERVER_NAME).unwrap(),
+                )
+                .unwrap();
+                let mut server = rustls::ServerConnection::new(server_config).unwrap();
+                handshake(&mut client, &mut server)?;
+                Ok::<_, rustls::Error>((client, server))
+            };
+
+            // Prove that this client and handshake harness actually support resumption.
+            let resumable = Arc::new(server_config.clone());
+            let _first = connect(resumable.clone()).unwrap();
+            let (resumed, _) = connect(resumable).unwrap();
+            assert_eq!(
+                resumed.handshake_kind(),
+                Some(rustls::HandshakeKind::Resumed)
+            );
+
+            let mut server_config = server_config;
+            disable_session_resumption(&mut server_config);
+            let server_config = Arc::new(server_config);
+            let (mut established_client, mut established_server) =
+                connect(server_config.clone()).unwrap();
+            let (fresh, _) = connect(server_config.clone()).unwrap();
+            assert_eq!(fresh.handshake_kind(), Some(rustls::HandshakeKind::Full));
+
+            allowed.update(BTreeSet::from([other_key.public().clone()]));
+            // The shared client cache can still contain tickets from the resumable config.
+            assert!(connect(server_config.clone()).is_err());
+            established_client
+                .writer()
+                .write_all(b"still connected")
+                .unwrap();
+            handshake(&mut established_client, &mut established_server).unwrap();
+            let mut received = [0; 15];
+            established_server
+                .reader()
+                .read_exact(&mut received)
+                .unwrap();
+            assert_eq!(&received, b"still connected");
+
+            let mut other_client = rustls::ClientConnection::new(
+                Arc::new(create_rustls_client_config(
+                    server_key.public().clone(),
+                    SUI_VALIDATOR_SERVER_NAME.into(),
+                    Some(other_key.private()),
+                )),
+                ServerName::try_from(SUI_VALIDATOR_SERVER_NAME).unwrap(),
+            )
+            .unwrap();
+            let mut other_server = rustls::ServerConnection::new(server_config).unwrap();
+            handshake(&mut other_client, &mut other_server).unwrap();
+            allowed.update(BTreeSet::new());
+            other_client.writer().write_all(b"other customer").unwrap();
+            handshake(&mut other_client, &mut other_server).unwrap();
+            let mut received = [0; 14];
+            other_server.reader().read_exact(&mut received).unwrap();
+            assert_eq!(&received, b"other customer");
+        }
+    }
 
     #[test]
     fn verify_allowall() {

@@ -766,6 +766,121 @@ mod tests {
         assert_eq!(filter, BlockStreamFilter::All);
     }
 
+    #[cfg(not(msim))]
+    #[tokio::test]
+    async fn live_observer_admission_and_server_rebuild() {
+        use super::TonicObserverClient;
+        use crate::network::{
+            NetworkManager, ObserverNetworkClient, PeerId, tonic_network::TonicManager,
+        };
+        use consensus_config::{Committee, PeerRecord};
+        use std::time::Duration;
+
+        let (context, keys) = Context::new_for_test(4);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut parameters = context.parameters.clone();
+        parameters.observer.server_port = Some(port);
+        parameters.observer.peers = vec![PeerRecord {
+            public_key: keys[0].0.public(),
+            address: format!("/ip4/127.0.0.1/udp/{port}").parse().unwrap(),
+        }];
+        let context = Arc::new(context.with_parameters(parameters));
+        let admission = context.parameters.observer.runtime_allowlist();
+        let mut manager = TonicManager::new(context.clone(), keys[0].0.clone());
+        let (sender, _) = tokio::sync::broadcast::channel(16);
+        let mut service = TestService::new();
+        service.observer_blocks = Some(sender.clone());
+        let service = Arc::new(Mutex::new(service));
+        manager.start_observer_server(service.clone()).await;
+        let peer = PeerId::Validator(context.committee.to_authority_index(0).unwrap());
+        let open = |client: Arc<TonicObserverClient>| {
+            let peer = peer.clone();
+            async move {
+                client
+                    .stream_blocks(
+                        peer,
+                        vec![0; 4],
+                        BlockStreamFilter::default(),
+                        Duration::from_millis(100),
+                    )
+                    .await
+            }
+        };
+        let client = Arc::new(TonicObserverClient::new(context.clone(), keys[1].0.clone()));
+        let other = Arc::new(TonicObserverClient::new(context.clone(), keys[2].0.clone()));
+        let mut established = open(client.clone()).await.unwrap();
+        admission.add(keys[1].0.public());
+        assert!(
+            open(Arc::new(TonicObserverClient::new(
+                context.clone(),
+                keys[2].0.clone()
+            )))
+            .await
+            .is_err()
+        );
+        admission.add(keys[2].0.public());
+        let mut other_stream = open(other.clone()).await.unwrap();
+        admission.remove(&keys[1].0.public());
+        assert!(
+            open(Arc::new(TonicObserverClient::new(
+                context.clone(),
+                keys[1].0.clone()
+            )))
+            .await
+            .is_err()
+        );
+        // Emit data only after removal, so buffered pre-removal data cannot satisfy this check.
+        sender.send(Bytes::from_static(b"after removal")).unwrap();
+        for stream in [&mut established, &mut other_stream] {
+            let item = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(item.blocks, vec![Bytes::from_static(b"after removal")]);
+        }
+        // Admission is connection-scoped, not checked again for RPCs on existing connections.
+        drop(open(client.clone()).await.unwrap());
+        drop(open(other.clone()).await.unwrap());
+        drop((established, other_stream, client, other));
+        manager.stop().await;
+
+        // Recreate the next epoch's server in observer mode to cover relay serving too.
+        let mut next = (*context).clone();
+        next.own_index = consensus_config::AuthorityIndex::MAX;
+        next.committee = Committee::new(
+            context.committee.epoch() + 1,
+            context.committee.authorities_slice().to_vec(),
+        );
+        let next = Arc::new(next);
+        let mut manager = TonicManager::new(next.clone(), keys[0].0.clone());
+        manager.start_observer_server(service.clone()).await;
+        assert!(
+            open(Arc::new(TonicObserverClient::new(
+                next.clone(),
+                keys[1].0.clone()
+            )))
+            .await
+            .is_err()
+        );
+        drop(
+            open(Arc::new(TonicObserverClient::new(
+                next.clone(),
+                keys[2].0.clone(),
+            )))
+            .await
+            .unwrap(),
+        );
+        admission.remove(&keys[2].0.public());
+        assert!(
+            open(Arc::new(TonicObserverClient::new(next, keys[2].0.clone())))
+                .await
+                .is_err()
+        );
+        manager.stop().await;
+    }
+
     /// End-to-end test using TonicManager to set up a proper observer server and client.
     #[cfg(not(msim))]
     #[tokio::test(flavor = "multi_thread")]

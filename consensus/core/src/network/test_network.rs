@@ -27,6 +27,7 @@ pub(crate) struct TestService {
     pub(crate) handle_fetch_commits: Vec<(AuthorityIndex, CommitRange)>,
     pub(crate) handle_stream_blocks: Vec<(NodeId, BlockStreamFilter)>,
     pub(crate) own_blocks: Vec<ExtendedSerializedBlock>,
+    pub(crate) observer_blocks: Option<tokio::sync::broadcast::Sender<Bytes>>,
 }
 
 impl TestService {
@@ -38,6 +39,7 @@ impl TestService {
             handle_fetch_commits: Vec::new(),
             handle_stream_blocks: Vec::new(),
             own_blocks: Vec::new(),
+            observer_blocks: None,
         }
     }
 
@@ -129,6 +131,23 @@ impl ObserverNetworkService for Mutex<TestService> {
         {
             let mut state = self.lock();
             state.handle_stream_blocks.push((peer, filter));
+            if let Some(sender) = &state.observer_blocks {
+                let receiver = sender.subscribe();
+                return Ok(Box::pin(stream::unfold(
+                    receiver,
+                    |mut receiver| async move {
+                        receiver.recv().await.ok().map(|block| {
+                            (
+                                ObserverStreamItem {
+                                    blocks: vec![block],
+                                    auxiliary_data: Default::default(),
+                                },
+                                receiver,
+                            )
+                        })
+                    },
+                )));
+            }
         }
 
         let blocks_to_send = {

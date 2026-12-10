@@ -11,9 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use consensus_config::{AuthorityIndex, NetworkKeyPair, NetworkPublicKey};
+use consensus_config::{AuthorityIndex, NetworkKeyPair, NetworkPublicKey, ObserverAllowlist};
 use consensus_types::block::{BlockRef, Round};
-use fastcrypto::{encoding::Encoding, traits::ToFromBytes};
 use futures::{Stream, StreamExt as _, stream};
 use mysten_network::{Multiaddr, multiaddr::Protocol};
 use parking_lot::RwLock;
@@ -848,6 +847,15 @@ pub(crate) struct TonicManager {
     observer_server: Option<ServerHandle>,
 }
 
+#[derive(Debug)]
+struct ObserverAllower(ObserverAllowlist);
+
+impl sui_tls::Allower for ObserverAllower {
+    fn allowed(&self, key: &fastcrypto::ed25519::Ed25519PublicKey) -> bool {
+        self.0.allowed(&NetworkPublicKey::new(key.clone()))
+    }
+}
+
 impl TonicManager {
     pub(crate) fn new(context: Arc<Context>, network_keypair: NetworkKeyPair) -> Self {
         let validator_client = Arc::new(TonicValidatorClient::new(
@@ -1072,30 +1080,13 @@ impl TonicManager {
             return;
         };
 
-        // Parse observer allowlist from configuration and create TLS verifier
-        let observer_allowlist = parse_observer_allowlist(&observer_params.allowlist);
-        let observer_tls_config = if observer_allowlist.is_empty() {
-            info!("Observer server allowlist disabled - all observers allowed");
-            sui_tls::create_rustls_server_config_with_client_verifier(
-                self.network_keypair.clone().private_key().into_inner(),
-                certificate_server_name(&self.context),
-                sui_tls::AllowAll,
-            )
-        } else {
-            info!(
-                "Observer server allowlist enabled with {} keys",
-                observer_allowlist.len()
-            );
-            let allowed_keys = observer_allowlist
-                .into_iter()
-                .map(|k| k.into_inner())
-                .collect();
-            sui_tls::create_rustls_server_config_with_client_verifier(
-                self.network_keypair.clone().private_key().into_inner(),
-                certificate_server_name(&self.context),
-                AllowPublicKeys::new(allowed_keys),
-            )
-        };
+        let mut observer_tls_config = sui_tls::create_rustls_server_config_with_client_verifier(
+            self.network_keypair.clone().private_key().into_inner(),
+            certificate_server_name(&self.context),
+            ObserverAllower(observer_params.runtime_allowlist().clone()),
+        );
+        // Resumed TLS sessions can skip certificate verification and therefore admission.
+        sui_tls::disable_session_resumption(&mut observer_tls_config);
 
         info!("Starting observer service on port {observer_port}");
 
@@ -1215,7 +1206,7 @@ fn peer_info_from_certs(
 
 /// Extracts observer peer information from TLS certificates.
 /// Unlike validator peers, observers are not required to be in the committee.
-/// The allowlist filtering is enforced at the TLS level via AllowPublicKeys or AllowAll.
+/// The live allowlist is enforced during the TLS handshake.
 fn observer_peer_info_from_certs(
     peer_certificates: &sui_http::PeerCertificates,
 ) -> Option<ObserverPeerInfo> {
@@ -1245,38 +1236,6 @@ fn observer_peer_info_from_certs(
     Some(ObserverPeerInfo {
         public_key: client_public_key,
     })
-}
-
-/// Parses the observer allowlist from hex-encoded strings to NetworkPublicKey objects.
-/// Returns an empty Vec if the allowlist is empty (meaning all observers are allowed).
-/// Logs errors for any invalid keys and skips them.
-fn parse_observer_allowlist(allowlist_strings: &[String]) -> Vec<NetworkPublicKey> {
-    if allowlist_strings.is_empty() {
-        return Vec::new();
-    }
-
-    allowlist_strings
-        .iter()
-        .filter_map(|key_str| match fastcrypto::encoding::Hex::decode(key_str) {
-            Ok(bytes) => match fastcrypto::ed25519::Ed25519PublicKey::from_bytes(bytes.as_ref()) {
-                Ok(inner_key) => Some(NetworkPublicKey::new(inner_key)),
-                Err(e) => {
-                    error!(
-                        "Failed to parse observer public key from bytes '{}': {e:?}",
-                        key_str
-                    );
-                    None
-                }
-            },
-            Err(e) => {
-                error!(
-                    "Failed to decode hex observer public key '{}': {e:?}",
-                    key_str
-                );
-                None
-            }
-        })
-        .collect()
 }
 
 /// Attempts to convert a multiaddr of the form `/[ip4,ip6]/{}/[udp,tcp]/{port}` into
