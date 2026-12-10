@@ -163,6 +163,23 @@ impl SuiTxValidator {
                         }
                     }
 
+                    // Binaries that predate secp384r1 cannot decode its keys and signatures, so
+                    // they reject the whole block. Until the flag is on, newer binaries reject
+                    // the block too, so that every validator reaches the same verdict on it.
+                    if !epoch_store.protocol_config().secp384r1_auth()
+                        && tx
+                            .tx()
+                            .tx_signatures()
+                            .iter()
+                            .any(|sig| sig.uses_secp384r1())
+                    {
+                        return Err(SuiErrorKind::UnexpectedMessage(
+                            "UserTransactionV2 uses secp384r1, which is not enabled on this network"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+
                     // Proposing a transaction that restricts its proposers from a validator not
                     // in that set is byzantine behavior, so it invalidates the whole block.
                     epoch_store
@@ -1271,6 +1288,99 @@ mod tests {
         }
         let res = validator.verify_batch(&block_from(2), &[&serialized_tx]);
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    /// Binaries that predate secp384r1 reject a block with a secp384r1 signature because they
+    /// cannot decode it. Until the flag is on, newer binaries reject the block as well.
+    #[sim_test]
+    async fn test_reject_secp384r1_block_until_enabled() {
+        use shared_crypto::intent::{Intent, IntentMessage};
+        use sui_types::crypto::{Signature, SuiKeyPair, get_key_pair};
+        use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+        use sui_types::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+        use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+        use sui_types::zk_login_util::get_zklogin_inputs;
+
+        for enabled in [false, true] {
+            let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut c| {
+                c.set_secp384r1_auth_for_testing(enabled);
+                c
+            });
+
+            let (sender, keypair) = deterministic_random_account_key();
+            let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+            let owned_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+            let network_config =
+                sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                    .committee_size(NonZeroUsize::new(1).unwrap())
+                    .with_objects(vec![gas_object.clone(), owned_object.clone()])
+                    .build();
+            let state = TestAuthorityBuilder::new()
+                .with_network_config(&network_config, 0)
+                .build()
+                .await;
+            let transaction =
+                test_user_transaction(&state, sender, &keypair, gas_object, vec![owned_object])
+                    .await;
+            let aliases = transaction.aliases().clone();
+            let inner_tx: Transaction = transaction.into_tx().into();
+
+            // validate_transactions does not verify signatures, so the signatures only need to
+            // decode.
+            let intent_msg = IntentMessage::new(
+                Intent::sui_transaction(),
+                inner_tx.data().transaction_data().clone(),
+            );
+            let ed25519 = SuiKeyPair::Ed25519(get_key_pair().1);
+            let secp384r1 = SuiKeyPair::Secp384r1(get_key_pair().1);
+            let ed25519_sig: GenericSignature = Signature::new_secure(&intent_msg, &ed25519).into();
+            let secp384r1_sig = Signature::new_secure(&intent_msg, &secp384r1);
+            let members = vec![ed25519.public(), secp384r1.public()];
+            // Each multisig carries only the Ed25519 signature, so the secp384r1 committee
+            // member alone has to trigger the check. The validity check does not look at a
+            // zkLogin ephemeral signature, so only this block check stops the zkLogin case.
+            let signatures = [
+                secp384r1_sig.clone().into(),
+                GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+                    get_zklogin_inputs(),
+                    10,
+                    secp384r1_sig,
+                )),
+                GenericSignature::MultiSig(
+                    MultiSig::combine(
+                        vec![ed25519_sig.clone()],
+                        MultiSigPublicKey::new(members.clone(), vec![1, 1], 1).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                GenericSignature::MultiSigLegacy(
+                    MultiSigLegacy::combine(
+                        vec![ed25519_sig],
+                        MultiSigPublicKeyLegacy::new(members, vec![1, 1], 1).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            ];
+
+            let validator = SuiTxValidator::new(
+                state.clone(),
+                state.epoch_store_for_testing().clone(),
+                Arc::new(CheckpointServiceNoop {}),
+                SuiTxValidatorMetrics::new(&Default::default()),
+            );
+            for signature in signatures {
+                let mut tx = inner_tx.clone();
+                *tx.data_mut_for_testing().tx_signatures_mut_for_testing() = vec![signature];
+                let serialized_tx =
+                    bcs::to_bytes(&ConsensusTransaction::new_user_transaction_v2_message(
+                        &state.name,
+                        PlainTransactionWithClaims::from_aliases(tx, aliases.clone()),
+                    ))
+                    .unwrap();
+                let res = validator.verify_batch(&BlockRef::MIN, &[&serialized_tx]);
+                assert_eq!(res.is_ok(), enabled, "enabled = {enabled}: {res:?}");
+            }
+        }
     }
 
     /// Validators vote against a transaction before its `min_timestamp`, so that it is not

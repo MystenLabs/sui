@@ -79,10 +79,13 @@ pub enum KeyToolCommand {
         new_alias: Option<String>,
     },
     /// Convert private key in Hex or Base64 to new format (Bech32
-    /// encoded 33 byte flag || private key starting with "suiprivkey").
+    /// encoded flag || private key starting with "suiprivkey").
     /// Hex private key format import and export are both deprecated in
     /// Sui Wallet and Sui CLI Keystore. Use `sui keytool import` if you
-    /// wish to import a key to Sui Keystore.
+    /// wish to import a key to Sui Keystore. A secp384r1 key can be given as
+    /// Base64 of `0x09 || 48-byte scalar` or as its "suiprivkey" string, but not
+    /// as hex. Its "suiprivkey" string is 96 characters long, which is more than
+    /// the 90 characters BIP-173 allows.
     Convert { value: String },
     /// Given a Base64 encoded transaction bytes, decode its components. If a signature is provided,
     /// verify the signature against the transaction and output the result.
@@ -120,11 +123,13 @@ pub enum KeyToolCommand {
         word_length: Option<String>,
     },
 
-    /// Add a new key to Sui CLI Keystore using either the input mnemonic phrase or a Bech32 encoded 33-byte
+    /// Add a new key to Sui CLI Keystore using either the input mnemonic phrase or a Bech32 encoded
     /// `flag || privkey` starting with "suiprivkey", the key scheme flag {ed25519 | secp256k1 | secp256r1 | mldsa65}
     /// and an optional derivation path, default to m/44'/784'/0'/0'/0' for ed25519 or m/54'/784'/0'/0/0
     /// for secp256k1 or m/74'/784'/0'/0/0 for secp256r1 or m/94'/784'/0'/0'/0' for mldsa65. Supports
-    /// mnemonic phrase of word length 12, 15, 18, 21, 24. Set an alias for the key with the --alias flag.
+    /// mnemonic phrase of word length 12, 15, 18, 21, 24. A secp384r1 key can only be imported as a
+    /// `suiprivkey` string, which `sui keytool convert` produces from Base64 of
+    /// `0x09 || 48-byte scalar`. Set an alias for the key with the --alias flag.
     /// If no alias is provided, the tool will automatically generate one.
     Import {
         /// Sets an alias for this address. The alias must start with a letter and can contain only letters, digits, hyphens (-), or underscores (_).
@@ -148,8 +153,8 @@ pub enum KeyToolCommand {
         sort_by_alias: bool,
     },
     /// This reads the content at the provided file path. The accepted format can be
-    /// [enum SuiKeyPair] (Base64 encoded of 33-byte `flag || privkey`) or `type AuthorityKeyPair`
-    /// (Base64 encoded `privkey`). This prints out the account keypair as Base64 encoded `flag || privkey`,
+    /// [enum SuiKeyPair] (Base64 encoded of `flag || privkey`, 33 bytes or 49 bytes for secp384r1)
+    /// or `type AuthorityKeyPair` (Base64 encoded `privkey`). This prints out the account keypair as Base64 encoded `flag || privkey`,
     /// the network keypair, worker keypair, protocol keypair as Base64 encoded `privkey`.
     LoadKeypair { file: PathBuf },
     /// To MultiSig Sui Address. Pass in a list of all public keys `flag || pk` in Base64.
@@ -191,8 +196,8 @@ pub enum KeyToolCommand {
     },
 
     /// Read the content at the provided file path. The accepted format can be
-    /// [enum SuiKeyPair] (Base64 encoded of 33-byte `flag || privkey`) or `type AuthorityKeyPair`
-    /// (Base64 encoded `privkey`). It prints its Base64 encoded public key and the key scheme flag.
+    /// [enum SuiKeyPair] (Base64 encoded of `flag || privkey`, 33 bytes or 49 bytes for secp384r1)
+    /// or `type AuthorityKeyPair` (Base64 encoded `privkey`). It prints its Base64 encoded public key and the key scheme flag.
     Show { file: PathBuf },
     /// Create signature using the private key for the given address (or its alias) in sui keystore.
     /// Any signature commits to a [struct IntentMessage] consisting of the Base64 encoded
@@ -222,7 +227,8 @@ pub enum KeyToolCommand {
         #[clap(long)]
         base64pk: String,
     },
-    /// This takes [enum SuiKeyPair] of Base64 encoded of 33-byte `flag || privkey`). It
+    /// This takes [enum SuiKeyPair] of Base64 encoded of `flag || privkey` (33 bytes, or 49 bytes
+    /// for secp384r1). It
     /// outputs the keypair into a file at the current directory where the address is the filename,
     /// and prints out its Sui address, Base64 encoded public key, the key scheme, and the key scheme flag.
     Unpack { keypair: String },
@@ -737,6 +743,7 @@ impl KeyToolCommand {
                             SuiKeyPair::Secp256k1(kp) => kp.encode_base64(),
                             SuiKeyPair::Secp256r1(kp) => kp.encode_base64(),
                             SuiKeyPair::MLDSA65(kp) => kp.encode_base64(),
+                            SuiKeyPair::Secp384r1(kp) => kp.encode_base64(),
                         };
                         KeypairData {
                             account_keypair: keypair.encode_base64(),
@@ -1556,12 +1563,12 @@ impl Debug for CommandOutput {
     }
 }
 
-/// Converts legacy formatted private key to 33 bytes bech32 encoded private key or vice versa.
-/// It can handle:
+/// Converts legacy formatted private key to bech32 encoded private key with flag or vice versa.
+/// A private key with flag is 33 bytes, or 49 bytes for secp384r1. It can handle:
 /// 1) Hex encoded 32 byte private key (assumes scheme is Ed25519), this is the legacy wallet format
 /// 2) Base64 encoded 32 bytes private key (assumes scheme is Ed25519)
-/// 3) Base64 encoded 33 bytes private key with flag.
-/// 4) Bech32 encoded 33 bytes private key with flag.
+/// 3) Base64 encoded private key with flag.
+/// 4) Bech32 encoded private key with flag.
 fn convert_private_key_to_bech32(value: String) -> Result<ConvertOutput, anyhow::Error> {
     let skp = match SuiKeyPair::decode(&value) {
         Ok(s) => s,

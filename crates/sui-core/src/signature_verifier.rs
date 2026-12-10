@@ -75,6 +75,8 @@ struct ZkLoginParams {
     /// Flag to determine whether ML-DSA-65 inside multisig is accepted; fed by
     /// the `mldsa65_auth` protocol flag, which covers standalone use as well.
     pub accept_mldsa65_in_multisig: bool,
+    /// Flag to determine whether secp384r1 signatures are accepted.
+    pub accept_secp384r1: bool,
     /// Value that sets the upper bound for max_epoch in zkLogin signature.
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
     /// Flag to determine whether additional multisig checks are performed.
@@ -97,6 +99,7 @@ impl SignatureVerifier {
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,
         accept_mldsa65_in_multisig: bool,
+        accept_secp384r1: bool,
         zklogin_max_epoch_upper_bound_delta: Option<u64>,
         additional_multisig_checks: bool,
         validate_zklogin_public_identifier: bool,
@@ -127,6 +130,7 @@ impl SignatureVerifier {
                 accept_zklogin_in_multisig,
                 accept_passkey_in_multisig,
                 accept_mldsa65_in_multisig,
+                accept_secp384r1,
                 zklogin_max_epoch_upper_bound_delta,
                 additional_multisig_checks,
                 validate_zklogin_public_identifier,
@@ -247,6 +251,7 @@ impl SignatureVerifier {
             self.zk_login_params.validate_zklogin_public_identifier,
         )
         .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
+        .with_secp384r1(self.zk_login_params.accept_secp384r1)
         .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys);
         let indices = verify_sender_signed_data_message_signatures(
             signed_tx,

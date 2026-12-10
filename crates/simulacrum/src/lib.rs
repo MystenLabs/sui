@@ -299,6 +299,7 @@ impl<R, S: store::SimulatorStore> Simulacrum<R, S> {
             accept_zklogin_in_multisig: config.accept_zklogin_in_multisig(),
             accept_passkey_in_multisig: config.accept_passkey_in_multisig(),
             accept_mldsa65_in_multisig: config.mldsa65_auth(),
+            accept_secp384r1: config.secp384r1_auth(),
             zklogin_max_epoch_upper_bound_delta: config.zklogin_max_epoch_upper_bound_delta(),
             additional_multisig_checks: config.additional_multisig_checks(),
             validate_zklogin_public_identifier: config.validate_zklogin_public_identifier(),
@@ -1190,9 +1191,16 @@ mod tests {
         };
     }
 
+    // The scheme tests below install the process-wide protocol config override, so they must not
+    // run at the same time under `cargo test`, which runs tests on parallel threads.
+    static CONFIG_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // Execution skips `validity_check`, so the verify params are the only ML-DSA-65 gate here.
     #[test]
     fn mldsa65_follows_the_protocol_config() {
+        let _lock = CONFIG_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut key = vec![SignatureScheme::MLDSA65.flag()];
         key.extend([7; 32]);
         let kp = SuiKeyPair::from_bytes(&key).unwrap();
@@ -1235,6 +1243,60 @@ mod tests {
                 assert!(
                     err.to_string()
                         .contains("ML-DSA-65 signatures not supported"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    // Execution skips `validity_check`, so the verify params are the only secp384r1 gate here.
+    #[test]
+    fn secp384r1_follows_the_protocol_config() {
+        let _lock = CONFIG_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut key = vec![SignatureScheme::Secp384r1.flag()];
+        key.extend([7; 48]);
+        let kp = SuiKeyPair::from_bytes(&key).unwrap();
+        let sender = SuiAddress::from(&kp.public());
+
+        for enabled in [true, false] {
+            let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+                config.set_secp384r1_auth_for_testing(enabled);
+                config
+            });
+            let mut sim = Simulacrum::new();
+            assert_eq!(sim.protocol_config().secp384r1_auth(), enabled);
+
+            let (fund, _) = sim.transfer_txn(sender);
+            sim.execute_transaction(fund).unwrap();
+            let gas = sim.store().owned_objects(sender).next().unwrap();
+
+            let pt = {
+                let mut builder = ProgrammableTransactionBuilder::new();
+                builder.transfer_sui(SuiAddress::ZERO, Some(1));
+                builder.finish()
+            };
+            let gas_data = GasData {
+                payment: vec![gas.compute_object_reference()],
+                owner: sender,
+                price: sim.reference_gas_price(),
+                budget: 1_000_000_000,
+            };
+            let tx_data = TransactionData::new_with_gas_data(
+                TransactionKind::ProgrammableTransaction(pt),
+                sender,
+                gas_data,
+            );
+            let res =
+                sim.execute_transaction(Transaction::from_data_and_signer(tx_data, vec![&kp]));
+            if enabled {
+                assert!(res.unwrap().0.status().is_ok());
+            } else {
+                let err = res.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("secp384r1 signatures not supported"),
                     "{err}"
                 );
             }

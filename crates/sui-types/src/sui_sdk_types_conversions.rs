@@ -1202,6 +1202,10 @@ impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommit
     }
 }
 
+fn secp384r1_unsupported() -> SdkTypeConversionError {
+    SdkTypeConversionError("secp384r1 has no sui-sdk-types representation yet".to_string())
+}
+
 impl TryFrom<crate::crypto::PublicKey> for MultisigMemberPublicKey {
     type Error = SdkTypeConversionError;
 
@@ -1223,6 +1227,7 @@ impl TryFrom<crate::crypto::PublicKey> for MultisigMemberPublicKey {
             crate::crypto::PublicKey::MLDSA65(pk) => {
                 Self::MlDsa65(Box::new(MlDsa65PublicKey::from_bytes(&pk.0)?))
             }
+            crate::crypto::PublicKey::Secp384r1(_) => return Err(secp384r1_unsupported()),
         }
         .pipe(Ok)
     }
@@ -1249,6 +1254,7 @@ impl TryFrom<crate::crypto::CompressedSignature> for MultisigMemberSignature {
             crate::crypto::CompressedSignature::MLDSA65(s) => {
                 Self::MlDsa65(Box::new(MlDsa65Signature::from_bytes(&s.0)?))
             }
+            crate::crypto::CompressedSignature::Secp384r1(_) => return Err(secp384r1_unsupported()),
         }
         .pipe(Ok)
     }
@@ -1288,6 +1294,9 @@ impl TryFrom<crate::crypto::Signature> for SimpleSignature {
                 signature: Box::new(MlDsa65Signature::from_bytes(s.signature_bytes())?),
                 public_key: Box::new(MlDsa65PublicKey::from_bytes(s.public_key_bytes())?),
             },
+            crate::crypto::Signature::Secp384r1SuiSignature(_) => {
+                return Err(secp384r1_unsupported());
+            }
         }
         .pipe(Ok)
     }
@@ -1306,6 +1315,7 @@ impl TryFrom<crate::crypto::SignatureScheme> for SignatureScheme {
             crate::crypto::SignatureScheme::ZkLoginAuthenticator => Ok(Self::ZkLogin),
             crate::crypto::SignatureScheme::PasskeyAuthenticator => Ok(Self::Passkey),
             crate::crypto::SignatureScheme::MLDSA65 => Ok(Self::MlDsa65),
+            crate::crypto::SignatureScheme::Secp384r1 => Err(secp384r1_unsupported()),
         }
     }
 }

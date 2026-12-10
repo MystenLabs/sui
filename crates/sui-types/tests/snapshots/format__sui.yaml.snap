@@ -357,6 +357,12 @@ CompressedSignature:
           TUPLEARRAY:
             CONTENT: U8
             SIZE: 3309
+    6:
+      Secp384r1:
+        NEWTYPE:
+          TUPLEARRAY:
+            CONTENT: U8
+            SIZE: 96
 CongestedObjects:
   NEWTYPESTRUCT:
     SEQ:
@@ -1080,6 +1086,12 @@ PublicKey:
           TUPLEARRAY:
             CONTENT: U8
             SIZE: 1952
+    6:
+      Secp384r1:
+        NEWTYPE:
+          TUPLEARRAY:
+            CONTENT: U8
+            SIZE: 49
 RandomnessRound:
   NEWTYPESTRUCT: U64
 RandomnessStateUpdate:

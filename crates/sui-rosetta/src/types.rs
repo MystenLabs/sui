@@ -411,6 +411,10 @@ impl From<SuiPublicKey> for PublicKey {
                 hex_bytes: Hex::from_bytes(&k.0),
                 curve_type: CurveType::MLDSA65, // not part of the Rosetta spec, added for completeness.
             },
+            SuiPublicKey::Secp384r1(k) => PublicKey {
+                hex_bytes: Hex::from_bytes(&k.0),
+                curve_type: CurveType::Secp384r1, // not part of the Rosetta spec, added for completeness.
+            },
         }
     }
 }
@@ -433,6 +437,7 @@ pub enum CurveType {
     Secp256r1,
     ZkLogin,
     MLDSA65,
+    Secp384r1,
 }
 
 impl From<CurveType> for SignatureScheme {
@@ -443,6 +448,7 @@ impl From<CurveType> for SignatureScheme {
             CurveType::Secp256r1 => SignatureScheme::Secp256r1,
             CurveType::ZkLogin => SignatureScheme::ZkLoginAuthenticator,
             CurveType::MLDSA65 => SignatureScheme::MLDSA65,
+            CurveType::Secp384r1 => SignatureScheme::Secp384r1,
         }
     }
 }

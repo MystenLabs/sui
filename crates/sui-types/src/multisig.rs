@@ -17,6 +17,7 @@ use fastcrypto::{
     error::FastCryptoError,
     hash::HashFunction,
     secp256k1::Secp256k1PublicKey,
+    secp384r1::Secp384r1PublicKey,
     traits::{EncodeDecodeBase64, ToFromBytes, VerifyingKey},
 };
 use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
@@ -153,6 +154,15 @@ impl AuthenticatorTrait for MultiSig {
             .into());
         }
 
+        // This check gates the signatures as well as the members, for the same reason as the
+        // ML-DSA-65 check above.
+        if self.uses_secp384r1() && !verify_params.accept_secp384r1 {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "secp384r1 member not supported inside multisig".to_string(),
+            }
+            .into());
+        }
+
         let mut weight_sum: u16 = 0;
         let mut hasher = DefaultHash::default();
         bcs::serialize_into(&mut hasher, &value).expect("Message serialization should not fail");
@@ -266,6 +276,31 @@ impl AuthenticatorTrait for MultiSig {
                             SuiErrorKind::InvalidSignature {
                                 error: "Invalid mldsa65 signature bytes".to_string(),
                             }
+                        })?,
+                    )
+                }
+                CompressedSignature::Secp384r1(s) => {
+                    if verify_params.additional_multisig_checks
+                        && !matches!(subsig_pubkey.scheme(), SignatureScheme::Secp384r1)
+                    {
+                        return Err(SuiErrorKind::InvalidSignature {
+                            error: format!(
+                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
+                                subsig_pubkey.encode_base64(),
+                                SuiAddress::from(subsig_pubkey)
+                            ),
+                        }.into());
+                    }
+                    let pk =
+                        Secp384r1PublicKey::from_bytes(subsig_pubkey.as_ref()).map_err(|_| {
+                            SuiErrorKind::InvalidSignature {
+                                error: "Invalid secp384r1 pk bytes".to_string(),
+                            }
+                        })?;
+                    pk.verify(
+                        &digest,
+                        &s.try_into().map_err(|_| SuiErrorKind::InvalidSignature {
+                            error: "Invalid secp384r1 signature bytes".to_string(),
                         })?,
                     )
                 }
@@ -493,6 +528,15 @@ impl MultiSig {
                 .iter()
                 .any(|s| matches!(s, CompressedSignature::MLDSA65(_)))
     }
+
+    /// Returns whether any committee key or signature is secp384r1.
+    pub fn uses_secp384r1(&self) -> bool {
+        self.multisig_pk.has_secp384r1_member()
+            || self
+                .sigs
+                .iter()
+                .any(|s| matches!(s, CompressedSignature::Secp384r1(_)))
+    }
 }
 
 impl ToFromBytes for MultiSig {
@@ -603,6 +647,12 @@ impl MultiSigPublicKey {
         self.pk_map
             .iter()
             .any(|(pk, _)| matches!(pk, PublicKey::MLDSA65(_)))
+    }
+
+    pub fn has_secp384r1_member(&self) -> bool {
+        self.pk_map
+            .iter()
+            .any(|(pk, _)| matches!(pk, PublicKey::Secp384r1(_)))
     }
 
     pub fn validate(&self) -> Result<MultiSigPublicKey, FastCryptoError> {

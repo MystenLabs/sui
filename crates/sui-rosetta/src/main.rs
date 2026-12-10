@@ -214,6 +214,9 @@ fn read_prefunded_account(path: &Path) -> Result<Vec<PrefundedAccount>, anyhow::
                 }
                 // The ML-DSA private key is the 32-byte seed, not the expanded key.
                 SuiKeyPair::MLDSA65(k) => (Hex::encode(k.private().as_bytes()), CurveType::MLDSA65),
+                SuiKeyPair::Secp384r1(k) => {
+                    (Hex::encode(k.private().as_bytes()), CurveType::Secp384r1)
+                }
             };
             PrefundedAccount {
                 privkey,
