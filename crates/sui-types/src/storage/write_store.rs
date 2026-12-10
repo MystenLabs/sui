@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::error::Result;
 use crate::base_types::VerifiedExecutionData;
+use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee};
 use crate::committee::Committee;
 use crate::messages_checkpoint::{
     CheckpointContents, VerifiedCheckpoint, VerifiedCheckpointContents,
@@ -35,6 +36,20 @@ pub trait WriteStore: ReadStore {
     ) -> Result<()>;
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()>;
+
+    /// Stores a post-quantum certificate of a checkpoint that the caller verified.
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        _certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stores the post-quantum keys of the committee of an epoch, which the caller learned from a
+    /// verified certificate of the last checkpoint of the previous epoch.
+    fn insert_pq_committee(&self, _committee: &PqCommittee) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<T: WriteStore + ?Sized> WriteStore for &T {
@@ -72,6 +87,17 @@ impl<T: WriteStore + ?Sized> WriteStore for &T {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (*self).insert_committee(new_committee)
+    }
+
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        (*self).insert_pq_checkpoint_certificate(certificate)
+    }
+
+    fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
+        (*self).insert_pq_committee(committee)
     }
 }
 
@@ -111,6 +137,17 @@ impl<T: WriteStore + ?Sized> WriteStore for Box<T> {
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (**self).insert_committee(new_committee)
     }
+
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        (**self).insert_pq_checkpoint_certificate(certificate)
+    }
+
+    fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
+        (**self).insert_pq_committee(committee)
+    }
 }
 
 impl<T: WriteStore + ?Sized> WriteStore for Arc<T> {
@@ -148,5 +185,16 @@ impl<T: WriteStore + ?Sized> WriteStore for Arc<T> {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (**self).insert_committee(new_committee)
+    }
+
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        (**self).insert_pq_checkpoint_certificate(certificate)
+    }
+
+    fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
+        (**self).insert_pq_committee(committee)
     }
 }

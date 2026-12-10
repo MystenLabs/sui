@@ -7,6 +7,7 @@ use crate::balance_change::{BalanceChange, derive_balance_changes};
 use crate::base_types::{
     EpochId, ExecutionData, ExecutionDigests, ObjectID, ObjectType, SequenceNumber, SuiAddress,
 };
+use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee};
 use crate::committee::Committee;
 use crate::digests::{
     ChainIdentifier, CheckpointContentsDigest, CheckpointDigest, TransactionDigest,
@@ -83,9 +84,23 @@ pub trait ReadStore: ObjectStore {
 
     fn get_committee(&self, epoch: EpochId) -> Option<Arc<Committee>>;
 
+    /// The post-quantum keys of the committee of `epoch`, if this store knows them. See
+    /// [`crate::checkpoint_pq_certificate`].
+    fn get_pq_committee(&self, _epoch: EpochId) -> Result<Option<PqCommittee>> {
+        Ok(None)
+    }
+
     //
     // Checkpoint Getters
     //
+
+    /// The post-quantum certificate of checkpoint `sequence_number`, if this store has one.
+    fn get_pq_checkpoint_certificate(
+        &self,
+        _sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>> {
+        Ok(None)
+    }
 
     /// Get the latest available checkpoint. This is the latest executed checkpoint.
     ///
@@ -343,6 +358,17 @@ pub trait ReadStore: ObjectStore {
 }
 
 impl<T: ReadStore + ?Sized> ReadStore for &T {
+    fn get_pq_committee(&self, epoch: EpochId) -> Result<Option<PqCommittee>> {
+        (*self).get_pq_committee(epoch)
+    }
+
+    fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>> {
+        (*self).get_pq_checkpoint_certificate(sequence_number)
+    }
+
     fn get_committee(&self, epoch: EpochId) -> Option<Arc<Committee>> {
         (*self).get_committee(epoch)
     }
@@ -479,6 +505,17 @@ impl<T: ReadStore + ?Sized> ReadStore for &T {
 }
 
 impl<T: ReadStore + ?Sized> ReadStore for Box<T> {
+    fn get_pq_committee(&self, epoch: EpochId) -> Result<Option<PqCommittee>> {
+        (**self).get_pq_committee(epoch)
+    }
+
+    fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>> {
+        (**self).get_pq_checkpoint_certificate(sequence_number)
+    }
+
     fn get_committee(&self, epoch: EpochId) -> Option<Arc<Committee>> {
         (**self).get_committee(epoch)
     }
@@ -615,6 +652,17 @@ impl<T: ReadStore + ?Sized> ReadStore for Box<T> {
 }
 
 impl<T: ReadStore + ?Sized> ReadStore for Arc<T> {
+    fn get_pq_committee(&self, epoch: EpochId) -> Result<Option<PqCommittee>> {
+        (**self).get_pq_committee(epoch)
+    }
+
+    fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>> {
+        (**self).get_pq_checkpoint_certificate(sequence_number)
+    }
+
     fn get_committee(&self, epoch: EpochId) -> Option<Arc<Committee>> {
         (**self).get_committee(epoch)
     }

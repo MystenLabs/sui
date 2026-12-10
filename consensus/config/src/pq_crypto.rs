@@ -20,6 +20,7 @@ use fastcrypto_pq::mldsa65::{
     MLDSA65PublicKey, MLDSA65Signature,
 };
 use serde::{Deserialize, Serialize};
+use shared_crypto::signed_info::SignedInfos;
 
 /// A post-quantum signature scheme that consensus accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -336,5 +337,38 @@ mod tests {
 
         let sig = restored.sign(b"m");
         kp.public().verify(b"m", &sig).unwrap();
+    }
+}
+
+/// The largest encoded [`PqWitness`] that a receiver decodes. A witness travels outside the data
+/// that it signs, so no other size limit covers it. A witness of this version is about 3.5 KB:
+/// 3.3 KB of ML-DSA-65 signature and at most 73 bytes per entry. The cap leaves room for the
+/// entries of classes that later versions add.
+pub const MAX_PQ_WITNESS_BYTES: usize = 8 * 1024;
+
+/// A [`SignedInfos`] and the post-quantum signature of its signer: the witness that a validator
+/// signs for each block it proposes. Consensus carries the encoded witness next to the block, and
+/// a checkpoint certificate carries the encoded witnesses of a quorum, so both use this encoding.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PqWitness {
+    pub infos: SignedInfos,
+    pub signature: PqSignature,
+}
+
+impl PqWitness {
+    pub fn sign(infos: SignedInfos, keypair: &PqKeyPair) -> Self {
+        let signature = keypair.sign(&infos.signing_bytes());
+        Self { infos, signature }
+    }
+
+    /// Checks that the holder of `key` signed `infos`.
+    pub fn verify(&self, key: &PqPublicKey) -> Result<(), FastCryptoError> {
+        key.verify(&self.infos.signing_bytes(), &self.signature)
+    }
+}
+
+impl fmt::Debug for PqWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PqWitness({:?})", self.infos)
     }
 }

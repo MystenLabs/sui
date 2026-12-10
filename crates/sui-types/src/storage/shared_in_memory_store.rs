@@ -4,6 +4,7 @@
 use super::ObjectStore;
 use super::error::Result;
 use crate::base_types::{EpochId, ExecutionData, TransactionDigest, VerifiedExecutionData};
+use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee};
 use crate::committee::Committee;
 use crate::digests::{CheckpointContentsDigest, CheckpointDigest};
 use crate::effects::{TransactionEffects, TransactionEvents};
@@ -80,6 +81,21 @@ impl ReadStore for SharedInMemoryStore {
             .get_committee_by_epoch(epoch)
             .cloned()
             .map(Arc::new)
+    }
+
+    fn get_pq_committee(&self, epoch: EpochId) -> Result<Option<PqCommittee>> {
+        Ok(self.inner().pq_committees.get(&epoch).cloned())
+    }
+
+    fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>> {
+        Ok(self
+            .inner()
+            .pq_checkpoint_certificates
+            .get(&sequence_number)
+            .cloned())
     }
 
     fn get_transaction(&self, digest: &TransactionDigest) -> Option<Arc<VerifiedTransaction>> {
@@ -197,6 +213,23 @@ impl WriteStore for SharedInMemoryStore {
         self.inner_mut().insert_committee(new_committee);
         Ok(())
     }
+
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<()> {
+        self.inner_mut()
+            .pq_checkpoint_certificates
+            .insert(certificate.sequence_number(), certificate.clone());
+        Ok(())
+    }
+
+    fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<()> {
+        self.inner_mut()
+            .pq_committees
+            .insert(committee.epoch(), committee.clone());
+        Ok(())
+    }
 }
 
 impl SharedInMemoryStore {
@@ -219,6 +252,8 @@ pub struct InMemoryStore {
     events: HashMap<TransactionDigest, TransactionEvents>,
 
     epoch_to_committee: Vec<Committee>,
+    pq_committees: HashMap<EpochId, PqCommittee>,
+    pq_checkpoint_certificates: HashMap<CheckpointSequenceNumber, PqCheckpointCertificate>,
 
     lowest_checkpoint_number: CheckpointSequenceNumber,
 }

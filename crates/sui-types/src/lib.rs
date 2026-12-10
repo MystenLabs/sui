@@ -35,6 +35,7 @@ pub mod balance;
 pub mod balance_change;
 pub mod base_types;
 pub mod bridge;
+pub mod checkpoint_pq_certificate;
 pub mod clock;
 pub mod coin;
 pub mod coin_registry;

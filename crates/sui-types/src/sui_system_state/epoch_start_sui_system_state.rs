@@ -5,6 +5,7 @@ use enum_dispatch::enum_dispatch;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::base_types::{AuthorityName, EpochId, SuiAddress};
+use crate::checkpoint_pq_certificate::PqCommittee;
 use crate::committee::{Committee, CommitteeWithNetworkMetadata, NetworkMetadata, StakeUnit};
 use crate::crypto::{AuthorityPublicKey, NetworkPublicKey};
 use crate::multiaddr::Multiaddr;
@@ -79,6 +80,24 @@ impl EpochStartSystemState {
             Self::V2(state) => state.base,
         };
         Self::V2(EpochStartSystemStateV2 { base, pq_keys })
+    }
+
+    /// The post-quantum keys of the committee. Only a V2 state has them: nodes write one in the
+    /// epochs whose protocol version enables post-quantum block witnesses.
+    pub fn pq_committee(&self) -> Option<PqCommittee> {
+        let Self::V2(state) = self else {
+            return None;
+        };
+        let keys = state
+            .base
+            .active_validators
+            .iter()
+            .filter_map(|validator| {
+                let key = state.pq_keys.get(&validator.sui_address)?;
+                Some((validator.authority_name(), key.clone()))
+            })
+            .collect();
+        Some(PqCommittee::new(state.base.epoch, keys))
     }
 
     pub fn new_at_next_epoch_for_testing(&self) -> Self {

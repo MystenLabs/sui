@@ -18,8 +18,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use consensus_config::{AuthorityIndex, PqKeyPair, PqSignature};
-use serde::{Deserialize, Serialize};
+use consensus_config::{AuthorityIndex, MAX_PQ_WITNESS_BYTES, PqKeyPair, PqSignature, PqWitness};
 use shared_crypto::signed_info::{SignedClass, SignedHash, SignedInfo, SignedInfos};
 use tracing::{debug, error, info, warn};
 
@@ -94,18 +93,9 @@ pub struct BlockWitness {
     serialized: Bytes,
 }
 
-/// The encoding of a witness on the network and in storage.
-#[derive(Serialize, Deserialize)]
-struct SerializedWitness {
-    infos: SignedInfos,
-    signature: PqSignature,
-}
-
 /// The largest serialized witness that a receiver decodes. The witness travels outside the block,
-/// so the limits of the block verifier do not cover it. A witness of this version is about 3.5 KB:
-/// 3.3 KB of ML-DSA-65 signature and at most 73 bytes per entry. The cap leaves room for the
-/// entries of classes that later versions add.
-pub(crate) const MAX_WITNESS_BYTES: usize = 8 * 1024;
+/// so the limits of the block verifier do not cover it.
+pub(crate) const MAX_WITNESS_BYTES: usize = MAX_PQ_WITNESS_BYTES;
 
 /// Why a received witness was not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::IntoStaticStr)]
@@ -121,13 +111,11 @@ pub(crate) enum WitnessError {
 
 impl BlockWitness {
     pub fn sign(infos: SignedInfos, keypair: &PqKeyPair) -> Self {
-        let signature = keypair.sign(&infos.signing_bytes());
-        let serialized = bcs::to_bytes(&SerializedWitness {
-            infos: infos.clone(),
-            signature: signature.clone(),
-        })
-        .expect("Witness serialization should not fail")
-        .into();
+        let witness = PqWitness::sign(infos, keypair);
+        let serialized = bcs::to_bytes(&witness)
+            .expect("Witness serialization should not fail")
+            .into();
+        let PqWitness { infos, signature } = witness;
         Self {
             infos,
             signature,
@@ -137,7 +125,7 @@ impl BlockWitness {
 
     /// Decodes a witness. It does not verify the signature.
     pub(crate) fn from_bytes(serialized: Bytes) -> Result<Self, WitnessError> {
-        let SerializedWitness { infos, signature } =
+        let PqWitness { infos, signature } =
             bcs::from_bytes(&serialized).map_err(|_| WitnessError::Malformed)?;
         Ok(Self {
             infos,
