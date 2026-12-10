@@ -1,3 +1,6 @@
 Command `build`:
-Error: invalid diagnostic filter names in Move.toml:
-  [warnings] "not_a_warning": unknown compiler warning filter
+Error: invalid diagnostic filter names in Move.toml
+  ┌─ Move.toml:9:1
+  │
+9 │ not_a_warning = "deny"
+  │ ^^^^^^^^^^^^^ [warnings] "not_a_warning": unknown compiler warning filter
