@@ -165,7 +165,7 @@ impl AuthenticatorTrait for MultiSig {
         if verify_params.strict_multisig_signature_count && self.sigs.len() != indices.len() {
             return Err(SuiErrorKind::InvalidSignature {
                 error: format!(
-                    "Multisig has {} signatures but its bitmap marks {} members",
+                    "Multisig signature count {} does not match bitmap member count {}",
                     self.sigs.len(),
                     indices.len()
                 ),

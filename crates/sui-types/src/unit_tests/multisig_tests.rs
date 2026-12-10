@@ -1163,7 +1163,7 @@ fn count_test_multisig() -> CountTestMultiSig {
 
 fn is_count_mismatch(res: Result<(), crate::error::SuiErrorKind>) -> bool {
     matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
-        if error.contains("signatures but its bitmap marks"))
+        if error.contains("does not match bitmap member count"))
 }
 
 #[test]

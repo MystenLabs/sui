@@ -1414,37 +1414,30 @@ async fn test_multisig_signature_count_must_match_bitmap() {
         handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap_err();
     assert!(
         err.to_string()
-            .contains("Multisig has 3 signatures but its bitmap marks 2 members"),
+            .contains("Multisig signature count 3 does not match bitmap member count 2"),
         "{err}"
     );
     // The bitmap marks two members, and only one of them has a signature.
     let err = handle_transaction_for_test(&authority_state, transaction(&[0], 0b011)).unwrap_err();
     assert!(
         err.to_string()
-            .contains("Multisig has 1 signatures but its bitmap marks 2 members"),
+            .contains("Multisig signature count 1 does not match bitmap member count 2"),
         "{err}"
     );
 
     handle_transaction_for_test(&authority_state, transaction(&[0, 1], 0b011)).unwrap();
 }
 
-// The `debug_fatal` handler only exists in the simulator.
-#[cfg(msim)]
-#[sim_test]
+/// Before the flag, verification pairs signatures with bitmap members as it always did, and
+/// reports the mismatch through `debug_fatal`, which panics in tests.
+#[tokio::test]
+#[should_panic(expected = "zip_debug_eq")]
 async fn test_multisig_signature_count_unchecked_before_protocol_version_147() {
     let (authority_state, transaction) = multisig_count_test_setup(
         ProtocolConfig::get_for_version(ProtocolVersion::new(146), Chain::Unknown),
     )
     .await;
-    let mismatch_reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reported = mismatch_reported.clone();
-    mysten_common::register_debug_fatal_handler!("zip_debug_eq", move || {
-        reported.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
-
-    // Verification checks only the two signatures that the bitmap marks.
-    handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap();
-    assert!(mismatch_reported.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011));
 }
 
 async fn execute_transaction_assert_err(
