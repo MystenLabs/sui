@@ -61,7 +61,7 @@ async fn execute_transaction_mldsa65() {
 }
 
 /// Fund `kp`'s address and sign a small transfer from it.
-async fn signed_transfer(
+pub(super) async fn signed_transfer(
     test_cluster: &TestCluster,
     kp: &SuiKeyPair,
 ) -> (TransactionData, Signature) {
@@ -78,7 +78,7 @@ async fn signed_transfer(
     (intent_msg.value, sig)
 }
 
-async fn execute(
+pub(super) async fn execute(
     test_cluster: &TestCluster,
     tx_data: &TransactionData,
     signature: UserSignature,

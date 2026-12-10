@@ -197,6 +197,81 @@ async fn test_verify_signature_mldsa65() {
     }
 }
 
+#[sim_test]
+async fn test_verify_signature_secp384r1() {
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(1)
+        .build()
+        .await;
+    let mut client = SignatureVerificationServiceClient::connect(test_cluster.rpc_url().to_owned())
+        .await
+        .unwrap();
+
+    let kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let address = SuiAddress::from(&kp.public());
+    let personal_message = PersonalMessage {
+        message: b"hello".to_vec(),
+    };
+    let intent_msg = IntentMessage::new(Intent::personal_message(), personal_message.clone());
+    let signature = GenericSignature::Signature(Signature::new_secure(&intent_msg, &kp));
+    let message = bcs::to_bytes(&personal_message).unwrap();
+
+    let other_message = PersonalMessage {
+        message: b"other".to_vec(),
+    };
+    let other_intent = IntentMessage::new(Intent::personal_message(), other_message.clone());
+
+    // A committee of a secp384r1 member and an ed25519 member, both of which must sign.
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let multisig_pk =
+        MultiSigPublicKey::new(vec![kp.public(), ed_kp.public()], vec![1, 1], 2).unwrap();
+    let multisig_address = SuiAddress::from(&multisig_pk);
+    let ed_signature: GenericSignature = Signature::new_secure(&intent_msg, &ed_kp).into();
+    let multisig = GenericSignature::MultiSig(
+        MultiSig::combine(
+            vec![signature.clone(), ed_signature.clone()],
+            multisig_pk.clone(),
+        )
+        .unwrap(),
+    );
+    let invalid_multisig = GenericSignature::MultiSig(
+        MultiSig::combine(
+            vec![
+                Signature::new_secure(&other_intent, &kp).into(),
+                ed_signature,
+            ],
+            multisig_pk,
+        )
+        .unwrap(),
+    );
+
+    let other_address = SuiAddress::from(&SuiKeyPair::Secp384r1(get_key_pair().1).public());
+    let other_message = bcs::to_bytes(&other_message).unwrap();
+    for (message, signature, address, expected_validity) in [
+        (&message, &signature, address, true),
+        (&other_message, &signature, address, false),
+        (&message, &signature, other_address, false),
+        (&message, &multisig, multisig_address, true),
+        (&message, &invalid_multisig, multisig_address, false),
+    ] {
+        let mut request = VerifySignatureRequest::default();
+        request.message = Some(Bcs::from(message.clone()));
+        request.signature = Some({
+            let mut proto = UserSignature::default();
+            proto.bcs = Some(Bcs::from(signature.as_ref().to_owned()));
+            proto
+        });
+        request.address = Some(address.to_string());
+        let response = client.verify_signature(request).await.unwrap().into_inner();
+        assert_eq!(
+            response.is_valid,
+            Some(expected_validity),
+            "{:?}",
+            response.reason
+        );
+    }
+}
+
 async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(1)
