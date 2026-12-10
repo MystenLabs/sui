@@ -796,9 +796,9 @@ pub struct KvRpcConfig {
     /// The objects of every other method, and the packages that `GetPackage` and the package
     /// resolver load, come from `objects_v2` too. kv-rpc then neither reads the `objects` table
     /// nor waits for `kvstore_objects`, so that pipeline can stop and its table can be dropped.
-    /// Latest and exact-version reads of a request that sends `x-sui-min-checkpoint` are bounded
-    /// by the served height, one read of `objects_v2` each; those of a request without the header
-    /// read the newest row.
+    /// Latest and exact-version reads are bounded by the served height too, one read of
+    /// `objects_v2` each, so no answer holds a version written above its
+    /// `x-sui-checkpoint-height`. Without this flag, they read the newest rows of `objects`.
     ///
     /// Enable this only after both pipelines have been backfilled from genesis. A version missing
     /// from `objects_v2` reads as one that does not exist (`NotFound`), and a missing tombstone
