@@ -45,6 +45,7 @@ mod admission;
 mod bigtable_client;
 mod clever_error;
 mod config;
+mod epoch_start;
 mod error_log;
 mod indexer_streams;
 mod method_pipelines;
