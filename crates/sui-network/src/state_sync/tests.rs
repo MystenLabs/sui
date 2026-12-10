@@ -279,6 +279,136 @@ async fn isolated_sync_job() {
     }
 }
 
+/// In an epoch whose post-quantum committee the node knows, a checkpoint with a valid BLS
+/// certificate is inserted only when a valid post-quantum certificate covers it: its own, or the
+/// certificate of a later checkpoint of the epoch that it links to.
+#[tokio::test]
+async fn sync_job_requires_pq_certificates() {
+    use sui_types::checkpoint_pq_certificate::{
+        PQ_CHECKPOINT_CERTIFICATE_INTERVAL, checkpoint_leaf, pq_committee_for_testing,
+        sign_pq_certificate_for_testing,
+    };
+
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (ordered_checkpoints, _, _, _) = committee.make_empty_checkpoints(100, None);
+    let (pq_committee, pq_keys) = pq_committee_for_testing(committee.committee(), 1);
+    // Leaf `i` of the checkpoint tree of epoch 0 is checkpoint `i + 1`.
+    let leaves: Vec<_> = ordered_checkpoints[1..]
+        .iter()
+        .map(|checkpoint| checkpoint_leaf(checkpoint.data(), None))
+        .collect();
+    let certificate = |sequence_number: u64, signers: usize| {
+        let signers: Vec<_> = pq_keys
+            .iter()
+            .take(signers)
+            .map(|(name, keypair)| (*name, keypair))
+            .collect();
+        sign_pq_certificate_for_testing(
+            0,
+            sequence_number,
+            &leaves,
+            sequence_number - 1,
+            &signers,
+            None,
+        )
+    };
+    let first_point = PQ_CHECKPOINT_CERTIFICATE_INTERVAL - 1;
+    let second_point = 2 * PQ_CHECKPOINT_CERTIFICATE_INTERVAL - 1;
+
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network_1 = build_network(|router| router.merge(state_sync_router));
+    let (mut event_loop_1, _handle_1) = builder.build(network_1.clone());
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network_2 = build_network(|router| router.merge(state_sync_router));
+    let (event_loop_2, _handle_2) = builder.build(network_2.clone());
+    network_1.connect(network_2.local_addr()).await.unwrap();
+
+    for store in [&event_loop_1.store, &event_loop_2.store] {
+        store.inner_mut().insert_genesis_state(
+            ordered_checkpoints.first().cloned().unwrap(),
+            empty_contents(),
+            committee.committee().to_owned(),
+        );
+    }
+    event_loop_1
+        .store
+        .insert_pq_committee(&pq_committee)
+        .unwrap();
+    {
+        let mut store = event_loop_2.store.inner_mut();
+        for checkpoint in ordered_checkpoints.clone() {
+            store.insert_checkpoint(&checkpoint);
+        }
+    }
+    // Two of four validators are below the quorum.
+    event_loop_2
+        .store
+        .insert_pq_checkpoint_certificate(&certificate(first_point, 2))
+        .unwrap();
+    event_loop_2
+        .store
+        .insert_pq_checkpoint_certificate(&certificate(second_point, 3))
+        .unwrap();
+
+    let sync = async |event_loop: &mut super::StateSyncEventLoop<SharedInMemoryStore>| {
+        event_loop.peer_heights.write().unwrap().peers.insert(
+            network_2.peer_id(),
+            PeerStateSyncInfo {
+                genesis_checkpoint_digest: *ordered_checkpoints[0].digest(),
+                on_same_chain_as_us: true,
+                height: *ordered_checkpoints.last().unwrap().sequence_number(),
+                lowest: 0,
+            },
+        );
+        event_loop
+            .peer_heights
+            .write()
+            .unwrap()
+            .insert_checkpoint(ordered_checkpoints.last().cloned().unwrap().into_inner());
+        event_loop.sync_checkpoint_summaries_task = None;
+        event_loop.maybe_start_checkpoint_summary_sync_task();
+        event_loop.tasks.join_next().await.unwrap().unwrap();
+        *event_loop
+            .store
+            .get_highest_verified_checkpoint()
+            .unwrap()
+            .sequence_number()
+    };
+
+    // The BLS certificates verify, but no valid post-quantum certificate covers a checkpoint.
+    assert_eq!(sync(&mut event_loop_1).await, 0);
+    assert!(
+        event_loop_1
+            .store
+            .get_pq_checkpoint_certificate(first_point)
+            .unwrap()
+            .is_none()
+    );
+
+    // With a valid certificate of the first point, the node inserts the checkpoints up to the
+    // second point. The checkpoints after it wait for the certificate of the third point.
+    event_loop_2
+        .store
+        .insert_pq_checkpoint_certificate(&certificate(first_point, 3))
+        .unwrap();
+    assert_eq!(sync(&mut event_loop_1).await, second_point);
+    for point in [first_point, second_point] {
+        assert!(
+            event_loop_1
+                .store
+                .get_pq_checkpoint_certificate(point)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_state_sync_using_archive() -> anyhow::Result<()> {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -1690,6 +1820,16 @@ where
         self.inner.get_checkpoint_availability(request).await
     }
 
+    async fn get_checkpoint_pq_certificate(
+        &self,
+        request: Request<sui_types::messages_checkpoint::CheckpointSequenceNumber>,
+    ) -> Result<
+        anemo::Response<Option<sui_types::checkpoint_pq_certificate::PqCheckpointCertificate>>,
+        anemo::rpc::Status,
+    > {
+        self.inner.get_checkpoint_pq_certificate(request).await
+    }
+
     async fn get_checkpoint_contents(
         &self,
         request: Request<sui_types::digests::CheckpointContentsDigest>,
@@ -3049,6 +3189,16 @@ where
         request: Request<()>,
     ) -> Result<anemo::Response<super::GetCheckpointAvailabilityResponse>, anemo::rpc::Status> {
         self.inner.get_checkpoint_availability(request).await
+    }
+
+    async fn get_checkpoint_pq_certificate(
+        &self,
+        request: Request<sui_types::messages_checkpoint::CheckpointSequenceNumber>,
+    ) -> Result<
+        anemo::Response<Option<sui_types::checkpoint_pq_certificate::PqCheckpointCertificate>>,
+        anemo::rpc::Status,
+    > {
+        self.inner.get_checkpoint_pq_certificate(request).await
     }
 
     async fn get_checkpoint_contents(

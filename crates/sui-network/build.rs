@@ -239,6 +239,17 @@ fn build_anemo_services(out_dir: &Path) {
                 .codec_path(codec_path)
                 .build(),
         )
+        .method(
+            anemo_build::manual::Method::builder()
+                .name("get_checkpoint_pq_certificate")
+                .route_name("GetCheckpointPqCertificate")
+                .request_type("sui_types::messages_checkpoint::CheckpointSequenceNumber")
+                .response_type(
+                    "Option<sui_types::checkpoint_pq_certificate::PqCheckpointCertificate>",
+                )
+                .codec_path(codec_path)
+                .build(),
+        )
         .build();
 
     let randomness = anemo_build::manual::Service::builder()

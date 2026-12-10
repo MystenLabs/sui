@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use sui_types::checkpoint_pq_certificate::PqCheckpointCertificate;
 use sui_types::messages_checkpoint::VersionedFullCheckpointContents;
 use sui_types::{
     base_types::ExecutionData,
@@ -142,6 +143,17 @@ where
         .map(VerifiedCheckpoint::into_inner);
 
         Ok(Response::new(checkpoint))
+    }
+
+    async fn get_checkpoint_pq_certificate(
+        &self,
+        request: Request<CheckpointSequenceNumber>,
+    ) -> Result<Response<Option<PqCheckpointCertificate>>, Status> {
+        let certificate = self
+            .store
+            .get_pq_checkpoint_certificate(*request.inner())
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(certificate))
     }
 
     async fn get_checkpoint_availability(

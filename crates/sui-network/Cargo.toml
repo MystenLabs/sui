@@ -70,6 +70,7 @@ tonic-build.workspace = true
 
 [dev-dependencies]
 sui-macros.workspace = true
+sui-types = { workspace = true, features = ["testing"] }
 telemetry-subscribers.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ed25519-consensus.workspace = true
