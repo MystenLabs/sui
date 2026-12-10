@@ -32,6 +32,7 @@ use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::Signature;
+use sui_types::crypto::SignatureScheme;
 use sui_types::crypto::SuiKeyPair;
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
@@ -285,6 +286,12 @@ fn mldsa65_keypair(seed: u8) -> SuiKeyPair {
     ))
 }
 
+fn secp384r1_keypair(seed: u8) -> SuiKeyPair {
+    let mut bytes = vec![SignatureScheme::Secp384r1.flag()];
+    bytes.extend([seed; 48]);
+    SuiKeyPair::from_bytes(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn test_ed25519_personal_message() {
     let cluster = FullCluster::new().await.unwrap();
@@ -420,6 +427,68 @@ async fn test_multisig_with_mldsa65_member_personal_message() {
     let addr = SuiAddress::from(&multisig_pk);
 
     let personal = b"Hello from a hybrid MultiSig!".to_vec();
+    let intent_msg = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage {
+            message: personal.clone(),
+        },
+    );
+    let sig1 = GenericSignature::Signature(Signature::new_secure(&intent_msg, &kp1));
+    let sig2 = GenericSignature::Signature(Signature::new_secure(&intent_msg, &kp2));
+    let signature =
+        GenericSignature::MultiSig(MultiSig::combine(vec![sig1, sig2], multisig_pk).unwrap());
+
+    let result = cluster
+        .verify(
+            personal,
+            signature.as_ref().to_owned(),
+            SCOPE_PERSONAL_MESSAGE,
+            addr,
+        )
+        .await
+        .unwrap();
+
+    insta::assert_json_snapshot!(result, @r###"
+    {
+      "success": true
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn test_secp384r1_personal_message() {
+    let cluster = FullCluster::new().await.unwrap();
+    let (message, signature, addr) =
+        sign_personal_message(&secp384r1_keypair(/* seed = */ 5), b"Hello from Secp384r1!");
+
+    let result = cluster
+        .verify(message, signature, SCOPE_PERSONAL_MESSAGE, addr)
+        .await
+        .unwrap();
+
+    insta::assert_json_snapshot!(result, @r###"
+    {
+      "success": true
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn test_multisig_with_secp384r1_member_personal_message() {
+    let cluster = FullCluster::new().await.unwrap();
+
+    // 2-of-2 multisig: Secp384r1 + Ed25519
+    let kp1 = secp384r1_keypair(/* seed = */ 15);
+    let kp2 = ed25519_keypair(/* seed = */ 16);
+    let multisig_pk = MultiSigPublicKey::new(
+        vec![kp1.public(), kp2.public()],
+        vec![1, 1],
+        /* threshold = */ 2,
+    )
+    .unwrap();
+    let addr = SuiAddress::from(&multisig_pk);
+
+    let personal = b"Hello from a Secp384r1 MultiSig!".to_vec();
     let intent_msg = IntentMessage::new(
         Intent::personal_message(),
         PersonalMessage {
