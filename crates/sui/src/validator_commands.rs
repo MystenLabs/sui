@@ -358,6 +358,9 @@ impl SuiValidatorCommand {
                         project_url,
                     },
                     proof_of_possession: pop,
+                    // TODO: Generate a post-quantum key, so that a genesis ceremony can start a
+                    // network whose protocol version has block witnesses.
+                    pq_key: None,
                 };
                 // TODO set key files permission
                 let validator_info_file_name = dir.join("validator.info");

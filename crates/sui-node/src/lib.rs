@@ -1322,6 +1322,7 @@ impl SuiNode {
             .store(state_sync_store)
             .archive_config(config.archive_reader_config())
             .discovery_sender(discovery_sender)
+            .chain_override(config.chain_override_for_testing)
             .with_metrics(prometheus_registry)
             .build();
 

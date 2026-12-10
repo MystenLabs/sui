@@ -15,6 +15,7 @@ anyhow.workspace = true
 bcs.workspace = true
 consensus-config.workspace = true
 fastcrypto.workspace = true
+fastcrypto-pq.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_with.workspace = true

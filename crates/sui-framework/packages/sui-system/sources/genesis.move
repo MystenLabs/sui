@@ -64,6 +64,12 @@ const ENotCalledAtGenesis: u64 = 0;
 const EDuplicateValidator: u64 = 1;
 /// The validator address is not in the validator set.
 const ENotAValidator: u64 = 2;
+/// The post-quantum keys or proofs do not match the validators one to one.
+const EPqPubkeyCountMismatch: u64 = 3;
+
+/// The role of the post-quantum key that a validator signs consensus blocks with. It equals
+/// `PQ_PUBKEY_ROLE_PROTOCOL` in `validator`.
+const PQ_PUBKEY_ROLE_PROTOCOL: u8 = 0;
 
 #[allow(unused_function)]
 /// This function will be explicitly called once at genesis.
@@ -71,9 +77,63 @@ const ENotAValidator: u64 = 2;
 /// all the information we need in the system.
 fun create(
     sui_system_state_id: UID,
+    sui_supply: Balance<SUI>,
+    genesis_chain_parameters: GenesisChainParameters,
+    genesis_validators: vector<GenesisValidatorMetadata>,
+    token_distribution_schedule: TokenDistributionSchedule,
+    ctx: &mut TxContext,
+) {
+    create_impl(
+        sui_system_state_id,
+        sui_supply,
+        genesis_chain_parameters,
+        genesis_validators,
+        vector[],
+        vector[],
+        token_distribution_schedule,
+        ctx,
+    );
+}
+
+#[allow(unused_function)]
+/// Like `create`, and gives each validator a post-quantum public key for signing consensus
+/// blocks, from the first epoch. `pq_pubkeys` and `pq_proofs_of_possession` follow the order of
+/// `genesis_validators`.
+fun create_with_pq_pubkeys(
+    sui_system_state_id: UID,
+    sui_supply: Balance<SUI>,
+    genesis_chain_parameters: GenesisChainParameters,
+    genesis_validators: vector<GenesisValidatorMetadata>,
+    pq_pubkeys: vector<vector<u8>>,
+    pq_proofs_of_possession: vector<vector<u8>>,
+    token_distribution_schedule: TokenDistributionSchedule,
+    ctx: &mut TxContext,
+) {
+    assert!(
+        pq_pubkeys.length() == genesis_validators.length()
+            && pq_proofs_of_possession.length() == genesis_validators.length(),
+        EPqPubkeyCountMismatch,
+    );
+    create_impl(
+        sui_system_state_id,
+        sui_supply,
+        genesis_chain_parameters,
+        genesis_validators,
+        pq_pubkeys,
+        pq_proofs_of_possession,
+        token_distribution_schedule,
+        ctx,
+    );
+}
+
+/// `pq_pubkeys` and `pq_proofs_of_possession` are empty, or hold one entry per validator.
+fun create_impl(
+    sui_system_state_id: UID,
     mut sui_supply: Balance<SUI>,
     genesis_chain_parameters: GenesisChainParameters,
     genesis_validators: vector<GenesisValidatorMetadata>,
+    pq_pubkeys: vector<vector<u8>>,
+    pq_proofs_of_possession: vector<vector<u8>>,
     token_distribution_schedule: TokenDistributionSchedule,
     ctx: &mut TxContext,
 ) {
@@ -82,7 +142,8 @@ fun create(
 
     // Create all the `Validator` structs
     let mut validators = vector<Validator>[];
-    genesis_validators.do!(|genesis_validator| {
+    genesis_validators.length().do!(|index| {
+        let genesis_validator = genesis_validators[index];
         let GenesisValidatorMetadata {
             name,
             description,
@@ -101,7 +162,7 @@ fun create(
             worker_address,
         } = genesis_validator;
 
-        let validator = validator::new(
+        let mut validator = validator::new(
             sui_address,
             protocol_public_key,
             network_public_key,
@@ -119,6 +180,14 @@ fun create(
             commission_rate,
             ctx,
         );
+        // The validator is a candidate until it is activated below.
+        if (!pq_pubkeys.is_empty()) {
+            validator.update_candidate_pq_pubkey(
+                PQ_PUBKEY_ROLE_PROTOCOL,
+                pq_pubkeys[index],
+                pq_proofs_of_possession[index],
+            );
+        };
 
         // Ensure that each validator is unique
         assert!(

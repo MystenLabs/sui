@@ -115,13 +115,12 @@ fn metric_values(node: &SuiNode, name: &str, label: Option<(&str, &str)>) -> Vec
 /// Starts a cluster whose validators register post-quantum keys in epoch 0, which runs without
 /// block witnesses, and reconfigures it into epoch 1, whose protocol version turns them on.
 async fn cluster_with_witnesses_from_epoch_1() -> (TestCluster, OverrideGuard) {
-    // Witnesses need a registered key for every validator, and keys are registered during an
-    // epoch, so only the next protocol version turns witnesses on.
+    // Witnesses need a registered key for every validator. The keys that a validator registers
+    // during an epoch take effect in the next epoch, so only the next protocol version turns
+    // witnesses on.
     let guard = ProtocolConfig::apply_overrides_for_testing(|version, mut config| {
         config.set_validator_pq_pubkeys_for_testing(true);
-        if version > ProtocolVersion::MAX {
-            config.set_consensus_pq_block_witnesses_for_testing(true);
-        }
+        config.set_consensus_pq_block_witnesses_for_testing(version > ProtocolVersion::MAX);
         config
     });
     let test_cluster = TestClusterBuilder::new()
@@ -170,6 +169,97 @@ async fn cluster_with_witnesses_from_epoch_1() -> (TestCluster, OverrideGuard) {
         });
     }
     (test_cluster, guard)
+}
+
+/// Genesis gives every validator a post-quantum key, and the genesis protocol version has block
+/// witnesses:
+///
+/// - Validators sign and verify witnesses from the first block, and certify the commits and
+///   checkpoints of epoch 0.
+/// - The fullnode syncs epoch 0 under post-quantum certificates, verified with the keys of the
+///   genesis epoch start state.
+/// - After the epoch ends, every node keeps the certificate of the last checkpoint of epoch 0,
+///   and a new fullnode syncs from genesis.
+#[sim_test]
+async fn test_block_witnesses_from_genesis() {
+    let mut test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .with_epoch_duration_ms(600_000)
+        .build()
+        .await;
+    for handle in test_cluster.swarm.validator_node_handles() {
+        handle.with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert_eq!(epoch_store.epoch(), 0);
+            assert!(epoch_store.protocol_config().consensus_pq_block_witnesses());
+            let committee = epoch_store.epoch_start_state().get_consensus_committee();
+            assert!(
+                committee
+                    .authorities()
+                    .all(|(_, authority)| authority.pq_key.is_some())
+            );
+        });
+    }
+    wait_for_executed_checkpoints(&test_cluster, 20).await;
+    for handle in test_cluster.swarm.validator_node_handles() {
+        handle.with(|node| {
+            let certified_checkpoint = node
+                .state()
+                .epoch_store_for_testing()
+                .checkpoint_witnesses()
+                .unwrap()
+                .certified_checkpoint()
+                .expect("Checkpoints of epoch 0 should be certified");
+            assert!(certified_checkpoint > 10, "{certified_checkpoint}");
+            // A validator counts the witnesses that it receives from each of the other three.
+            let verified = metric_values(node, "consensus_pq_block_witnesses_verified", None);
+            assert_eq!(verified.len(), 3, "{verified:?}");
+            assert!(verified.iter().all(|count| *count > 0.0), "{verified:?}");
+            let invalid = metric_values(node, "consensus_pq_block_witnesses_invalid", None);
+            assert!(invalid.iter().all(|count| *count == 0.0), "{invalid:?}");
+            let without_keys = metric_values(node, "consensus_pq_stake_without_keys", None);
+            assert_eq!(without_keys, vec![0.0]);
+        });
+    }
+    let fullnode = &test_cluster.fullnode_handle.sui_node;
+    let fullnode_store = fullnode.with(checkpoint_store);
+    assert!(fullnode_store.get_pq_committee(0).unwrap().is_some());
+    fullnode.with(|node| verify_certificate(node, 5));
+
+    test_cluster.trigger_reconfiguration().await;
+    let last_of_epoch_0 = fullnode_store
+        .get_epoch_last_checkpoint_seq_number(0)
+        .unwrap()
+        .unwrap();
+    let kept_certificate_of_epoch_0 = |node: &SuiNode| {
+        let certificate = checkpoint_store(node)
+            .get_pq_epoch_certificate(0)
+            .unwrap()
+            .expect("A node keeps the certificate of the last checkpoint of epoch 0");
+        assert_eq!(certificate.sequence_number(), last_of_epoch_0);
+        assert!(certificate.next_epoch_pq_committee().is_some());
+    };
+    for handle in test_cluster.swarm.validator_node_handles() {
+        handle.with(|node| {
+            kept_certificate_of_epoch_0(node);
+            verify_certificate(node, 7);
+        });
+    }
+
+    let new_fullnode = test_cluster.spawn_new_fullnode().await;
+    let new_store = new_fullnode.sui_node.with(checkpoint_store);
+    let target = last_of_epoch_0 + 10;
+    wait_until("the new fullnode executes checkpoints of epoch 1", || {
+        new_store
+            .get_highest_executed_checkpoint_seq_number()
+            .unwrap()
+            .is_some_and(|executed| executed >= target)
+    })
+    .await;
+    new_fullnode.sui_node.with(|node| {
+        kept_certificate_of_epoch_0(node);
+        verify_certificate(node, 3);
+    });
 }
 
 /// Every validator registers a post-quantum key in epoch 0, which runs without block witnesses.

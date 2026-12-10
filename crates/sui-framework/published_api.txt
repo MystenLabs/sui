@@ -13,6 +13,12 @@ TokenAllocation
 create
 	fun
 	0x3::genesis
+create_with_pq_pubkeys
+	fun
+	0x3::genesis
+create_impl
+	fun
+	0x3::genesis
 allocate_tokens
 	fun
 	0x3::genesis

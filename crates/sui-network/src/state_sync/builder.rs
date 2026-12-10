@@ -15,6 +15,7 @@ use std::{
 };
 use sui_config::node::ArchiveReaderConfig;
 use sui_config::p2p::StateSyncConfig;
+use sui_protocol_config::Chain;
 use sui_types::messages_checkpoint::VerifiedCheckpoint;
 use sui_types::storage::WriteStore;
 use tap::Pipe;
@@ -29,6 +30,7 @@ pub struct Builder<S> {
     metrics: Option<Metrics>,
     archive_config: Option<ArchiveReaderConfig>,
     discovery_sender: Option<discovery::Sender>,
+    chain_override: Option<Chain>,
 }
 
 impl Builder<()> {
@@ -40,6 +42,7 @@ impl Builder<()> {
             metrics: None,
             archive_config: None,
             discovery_sender: None,
+            chain_override: None,
         }
     }
 }
@@ -52,6 +55,7 @@ impl<S> Builder<S> {
             metrics: self.metrics,
             archive_config: self.archive_config,
             discovery_sender: self.discovery_sender,
+            chain_override: self.chain_override,
         }
     }
 
@@ -72,6 +76,13 @@ impl<S> Builder<S> {
 
     pub fn archive_config(mut self, archive_config: Option<ArchiveReaderConfig>) -> Self {
         self.archive_config = archive_config;
+        self
+    }
+
+    /// The chain whose protocol config the node follows, when a test sets one other than the
+    /// chain of the genesis checkpoint. It decides which epochs need post-quantum certificates.
+    pub fn chain_override(mut self, chain_override: Option<Chain>) -> Self {
+        self.chain_override = chain_override;
         self
     }
 }
@@ -144,6 +155,7 @@ where
             metrics,
             archive_config,
             discovery_sender,
+            chain_override,
         } = self;
         let store = store.unwrap();
         let config = config.unwrap_or_default();
@@ -196,6 +208,7 @@ where
                 metrics,
                 archive_config,
                 discovery_sender,
+                chain_override,
             },
             server,
         )
@@ -213,6 +226,7 @@ pub struct UnstartedStateSync<S> {
     pub(super) metrics: Metrics,
     pub(super) archive_config: Option<ArchiveReaderConfig>,
     pub(super) discovery_sender: Option<discovery::Sender>,
+    pub(super) chain_override: Option<Chain>,
 }
 
 impl<S> UnstartedStateSync<S>
@@ -231,6 +245,7 @@ where
             metrics,
             archive_config,
             discovery_sender,
+            chain_override,
         } = self;
 
         (
@@ -250,6 +265,7 @@ where
                 sync_checkpoint_from_archive_task: None,
                 archive_config,
                 discovery_sender,
+                chain_override,
             },
             handle,
         )

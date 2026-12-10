@@ -980,6 +980,7 @@ struct StateSyncEventLoop<S> {
     sync_checkpoint_from_archive_task: Option<AbortHandle>,
     archive_config: Option<ArchiveReaderConfig>,
     discovery_sender: Option<crate::discovery::Sender>,
+    chain_override: Option<Chain>,
 }
 
 impl<S> StateSyncEventLoop<S>
@@ -1352,6 +1353,7 @@ where
                 self.config.checkpoint_header_download_concurrency(),
                 self.config.timeout(),
                 limited_target,
+                self.chain_override,
             )
             .map(move |result| match result {
                 Ok(()) => {
@@ -1657,6 +1659,7 @@ async fn sync_to_checkpoint<S>(
     checkpoint_header_download_concurrency: usize,
     timeout: Duration,
     target_sequence_number: CheckpointSequenceNumber,
+    chain_override: Option<Chain>,
 ) -> Result<()>
 where
     S: WriteStore,
@@ -1774,9 +1777,11 @@ where
         .pipe(futures::stream::iter)
         .buffered(checkpoint_header_download_concurrency);
 
-    let chain = store
-        .get_checkpoint_by_sequence_number(0)
-        .map(|genesis| ChainIdentifier::from(*genesis.digest()).chain());
+    let chain = chain_override.or_else(|| {
+        store
+            .get_checkpoint_by_sequence_number(0)
+            .map(|genesis| ChainIdentifier::from(*genesis.digest()).chain())
+    });
     // Checkpoints of an epoch with post-quantum keys that passed the BLS and chain checks, and
     // wait for a post-quantum certificate. They are not inserted before one covers them.
     let mut pending: Vec<VerifiedCheckpoint> = Vec::new();

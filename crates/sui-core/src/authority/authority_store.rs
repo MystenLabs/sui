@@ -20,6 +20,7 @@ use move_core_types::resolver::{ModuleResolver, SerializedPackage};
 use sui_config::node::AuthorityStorePruningConfig;
 use sui_macros::fail_point_arg;
 use sui_package_resolver::{PackageStoreWithLruCache, SyncResolver};
+use sui_types::digests::ChainIdentifier;
 use sui_types::execution::TypeLayoutStore;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::message_envelope::Message;
@@ -137,8 +138,11 @@ impl AuthorityStore {
                 initial_epoch_flags = flags;
             });
 
+            let chain = config
+                .chain_override_for_testing
+                .unwrap_or_else(|| ChainIdentifier::from(*genesis.checkpoint().digest()).chain());
             let epoch_start_configuration = EpochStartConfiguration::new(
-                genesis.sui_system_object().into_epoch_start_state(),
+                genesis.epoch_start_state(chain),
                 *genesis.checkpoint().digest(),
                 &genesis.objects(),
                 initial_epoch_flags,

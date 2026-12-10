@@ -16612,6 +16612,7 @@ dependencies = [
  "bcs",
  "consensus-config",
  "fastcrypto",
+ "fastcrypto-pq",
  "insta",
  "mysten-common",
  "prometheus",

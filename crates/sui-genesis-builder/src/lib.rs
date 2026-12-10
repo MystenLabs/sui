@@ -7,6 +7,7 @@ use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::KeyPair;
 use move_core_types::ident_str;
 use mysten_common::ZipDebugEqIteratorExt;
+use serde::Serialize;
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,10 +46,16 @@ use sui_types::messages_checkpoint::{
 use sui_types::metrics::ExecutionMetrics;
 use sui_types::object::{Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, get_validator_pq_public_key,
+};
 use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait, get_sui_system_state};
 use sui_types::transaction::{CallArg, CheckedInputObjects, Transaction};
-use sui_types::{BRIDGE_ADDRESS, SUI_BRIDGE_OBJECT_ID, SUI_FRAMEWORK_ADDRESS, SUI_SYSTEM_ADDRESS};
-use tracing::trace;
+use sui_types::{
+    BRIDGE_ADDRESS, SUI_BRIDGE_OBJECT_ID, SUI_FRAMEWORK_ADDRESS, SUI_SYSTEM_ADDRESS,
+    SUI_SYSTEM_STATE_OBJECT_ID,
+};
+use tracing::{trace, warn};
 use validator_info::{GenesisValidatorInfo, GenesisValidatorMetadata, ValidatorInfo};
 
 pub mod validator_info;
@@ -118,17 +125,20 @@ impl Builder {
     }
 
     pub fn add_validator(
-        mut self,
+        self,
         validator: ValidatorInfo,
         proof_of_possession: AuthoritySignature,
     ) -> Self {
-        self.validators.insert(
-            validator.protocol_key(),
-            GenesisValidatorInfo {
-                info: validator,
-                proof_of_possession,
-            },
-        );
+        self.add_genesis_validator(GenesisValidatorInfo {
+            info: validator,
+            proof_of_possession,
+            pq_key: None,
+        })
+    }
+
+    pub fn add_genesis_validator(mut self, validator: GenesisValidatorInfo) -> Self {
+        self.validators
+            .insert(validator.info.protocol_key(), validator);
         self
     }
 
@@ -338,6 +348,11 @@ impl Builder {
             self.validators.len(),
             system_state.validators.active_validators.len()
         );
+        let objects = InMemoryStorage::new(unsigned_genesis.objects().to_vec());
+        let system_state_object_version = objects
+            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+            .unwrap()
+            .version();
         let mut address_to_pool_id = BTreeMap::new();
         for (validator, onchain_validator) in self
             .validators
@@ -380,6 +395,20 @@ impl Builder {
                 validator.info.commission_rate,
                 onchain_validator.commission_rate
             );
+
+            if let Some(pq_key) = &validator.pq_key
+                && protocol_config.validator_pq_pubkeys()
+            {
+                let onchain_key = get_validator_pq_public_key(
+                    &objects,
+                    &onchain_validator.metadata,
+                    system_state_object_version,
+                    ValidatorPqPubkeyRole::Protocol,
+                )
+                .unwrap()
+                .map(|key| key.to_bytes());
+                assert_eq!(onchain_key.as_ref(), Some(&pq_key.public_key));
+            }
         }
 
         assert_eq!(system_state.epoch, 0);
@@ -685,6 +714,7 @@ impl Builder {
 fn create_genesis_digest(
     genesis_chain_parameters: &GenesisChainParameters,
     genesis_validators: &[GenesisValidatorMetadata],
+    pq_keys: Option<&GenesisPqKeys>,
     token_distribution_schedule: &TokenDistributionSchedule,
     system_packages: &[SystemPackage],
 ) -> TransactionDigest {
@@ -692,6 +722,10 @@ fn create_genesis_digest(
     hasher.update(b"sui-genesis");
     bcs::serialize_into(&mut hasher, genesis_chain_parameters).unwrap();
     bcs::serialize_into(&mut hasher, genesis_validators).unwrap();
+    // Genesis without post-quantum keys keeps the digest that it had before the keys existed.
+    if let Some(pq_keys) = pq_keys {
+        bcs::serialize_into(&mut hasher, pq_keys).unwrap();
+    }
     bcs::serialize_into(&mut hasher, token_distribution_schedule).unwrap();
     for system_package in system_packages {
         bcs::serialize_into(&mut hasher, &system_package.bytes).unwrap();
@@ -699,6 +733,46 @@ fn create_genesis_digest(
 
     let hash = hasher.finalize();
     TransactionDigest::new(hash.into())
+}
+
+/// The post-quantum keys that genesis gives the validators, in the order of the validators.
+#[derive(Serialize)]
+struct GenesisPqKeys {
+    public_keys: Vec<Vec<u8>>,
+    proofs_of_possession: Vec<Vec<u8>>,
+}
+
+/// Returns the post-quantum keys of `validators`, or None if they have none or the genesis
+/// protocol version cannot store them.
+fn genesis_pq_keys(
+    validators: &[GenesisValidatorInfo],
+    protocol_config: &ProtocolConfig,
+) -> Option<GenesisPqKeys> {
+    let keys: Vec<_> = validators
+        .iter()
+        .filter_map(|validator| validator.pq_key.as_ref())
+        .collect();
+    if keys.is_empty() || !protocol_config.validator_pq_pubkeys() {
+        if protocol_config.consensus_pq_block_witnesses() {
+            // Consensus rejects every block of a validator without a key.
+            warn!(
+                "The genesis protocol version requires post-quantum keys, and genesis registers none"
+            );
+        }
+        return None;
+    }
+    assert_eq!(
+        keys.len(),
+        validators.len(),
+        "Either every genesis validator has a post-quantum key or none has one"
+    );
+    Some(GenesisPqKeys {
+        public_keys: keys.iter().map(|key| key.public_key.clone()).collect(),
+        proofs_of_possession: keys
+            .iter()
+            .map(|key| key.proof_of_possession.clone())
+            .collect(),
+    })
 }
 
 fn get_genesis_protocol_config(version: ProtocolVersion) -> ProtocolConfig {
@@ -729,6 +803,10 @@ fn build_unsigned_genesis_data(
         .cloned()
         .map(GenesisValidatorMetadata::from)
         .collect::<Vec<_>>();
+    let pq_keys = genesis_pq_keys(
+        validators,
+        &get_genesis_protocol_config(parameters.protocol_version),
+    );
 
     token_distribution_schedule.validate();
     token_distribution_schedule.check_all_stake_operations_are_for_valid_validators(
@@ -751,6 +829,7 @@ fn build_unsigned_genesis_data(
     let genesis_digest = create_genesis_digest(
         &genesis_chain_parameters,
         &genesis_validators,
+        pq_keys.as_ref(),
         token_distribution_schedule,
         &system_packages,
     );
@@ -764,6 +843,7 @@ fn build_unsigned_genesis_data(
         &genesis_digest,
         objects,
         &genesis_validators,
+        pq_keys.as_ref(),
         &genesis_chain_parameters,
         token_distribution_schedule,
         system_packages,
@@ -960,6 +1040,7 @@ fn create_genesis_objects(
     genesis_digest: &TransactionDigest,
     input_objects: &[Object],
     validators: &[GenesisValidatorMetadata],
+    pq_keys: Option<&GenesisPqKeys>,
     parameters: &GenesisChainParameters,
     token_distribution_schedule: &TokenDistributionSchedule,
     system_packages: Vec<SystemPackage>,
@@ -992,6 +1073,7 @@ fn create_genesis_objects(
         &mut store,
         executor.as_ref(),
         validators,
+        pq_keys,
         epoch_data,
         genesis_digest,
         parameters,
@@ -1032,10 +1114,11 @@ fn process_package(
     Ok(())
 }
 
-pub fn generate_genesis_system_object(
+fn generate_genesis_system_object(
     store: &mut InMemoryStorage,
     executor: &dyn Executor,
     genesis_validators: &[GenesisValidatorMetadata],
+    pq_keys: Option<&GenesisPqKeys>,
     epoch_data: &EpochData,
     genesis_digest: &TransactionDigest,
     genesis_chain_parameters: &GenesisChainParameters,
@@ -1187,19 +1270,33 @@ pub fn generate_genesis_system_object(
         // The first argument is the system state uid we got from step 1 and the second one is the SUI supply we
         // got from step 3.
         let mut arguments = vec![sui_system_state_uid, sui_supply];
-        let mut call_arg_arguments = vec![
+        let mut call_args = vec![
             CallArg::Pure(bcs::to_bytes(&genesis_chain_parameters).unwrap()),
             CallArg::Pure(bcs::to_bytes(&genesis_validators).unwrap()),
-            CallArg::Pure(bcs::to_bytes(&token_distribution_schedule).unwrap()),
-        ]
-        .into_iter()
-        .map(|a| builder.input(a))
-        .collect::<anyhow::Result<_, _>>()?;
+        ];
+        if let Some(pq_keys) = pq_keys {
+            call_args.push(CallArg::Pure(bcs::to_bytes(&pq_keys.public_keys).unwrap()));
+            call_args.push(CallArg::Pure(
+                bcs::to_bytes(&pq_keys.proofs_of_possession).unwrap(),
+            ));
+        }
+        call_args.push(CallArg::Pure(
+            bcs::to_bytes(&token_distribution_schedule).unwrap(),
+        ));
+        let mut call_arg_arguments = call_args
+            .into_iter()
+            .map(|a| builder.input(a))
+            .collect::<anyhow::Result<_, _>>()?;
         arguments.append(&mut call_arg_arguments);
+        let function = if pq_keys.is_some() {
+            ident_str!("create_with_pq_pubkeys")
+        } else {
+            ident_str!("create")
+        };
         builder.programmable_move_call(
             SUI_SYSTEM_ADDRESS.into(),
             ident_str!("genesis").to_owned(),
-            ident_str!("create").to_owned(),
+            function.to_owned(),
             vec![],
             arguments,
         );

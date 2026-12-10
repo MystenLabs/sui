@@ -244,7 +244,9 @@ impl ValidatorConfigBuilder {
             address_prober: None,
             protocol_key_pair: AuthorityKeyPairWithPath::new(validator.key_pair),
             network_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.network_key_pair)),
-            pq_key_pair: None,
+            pq_key_pair: Some(KeyPairWithPath::new(SuiKeyPair::MLDSA65(
+                validator.pq_key_pair,
+            ))),
             account_key_pair: KeyPairWithPath::new(validator.account_key_pair),
             worker_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.worker_key_pair)),
             db_path,

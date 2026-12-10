@@ -5,7 +5,6 @@ use super::ObjectStore;
 use super::error::Result;
 use crate::base_types::{EpochId, ExecutionData, TransactionDigest, VerifiedExecutionData};
 use crate::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee, checkpoint_leaf};
-use shared_crypto::signed_info::SignedHash;
 use crate::committee::Committee;
 use crate::digests::{CheckpointContentsDigest, CheckpointDigest};
 use crate::effects::{TransactionEffects, TransactionEvents};
@@ -16,6 +15,7 @@ use crate::messages_checkpoint::{
 };
 use crate::storage::{ReadStore, WriteStore};
 use crate::transaction::VerifiedTransaction;
+use shared_crypto::signed_info::SignedHash;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tap::Pipe;

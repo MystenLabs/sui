@@ -458,6 +458,7 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
+//              Validators sign and verify post-quantum block witnesses on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5241,6 +5242,7 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.consensus_pq_block_witnesses = true;
                     }
                 }
                 // Use this template when making changes:

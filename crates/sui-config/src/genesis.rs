@@ -14,16 +14,20 @@ use sui_types::crypto::DefaultHash;
 use sui_types::deny_list_v1::{PerTypeDenyList, get_coin_deny_list};
 use sui_types::effects::{TransactionEffects, TransactionEvents};
 use sui_types::gas_coin::TOTAL_SUPPLY_MIST;
+use sui_types::in_memory_storage::InMemoryStorage;
 use sui_types::messages_checkpoint::{
     CertifiedCheckpointSummary, CheckpointContents, CheckpointSummary, VerifiedCheckpoint,
 };
 use sui_types::storage::ObjectStore;
+use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
+use sui_types::sui_system_state::validator_pq_pubkey::epoch_start_state_with_pq_keys;
 use sui_types::sui_system_state::{
     SuiSystemState, SuiSystemStateTrait, SuiSystemStateWrapper, SuiValidatorGenesis,
     get_sui_system_state, get_sui_system_state_wrapper,
 };
+use sui_types::supported_protocol_versions::Chain;
 use sui_types::transaction::Transaction;
-use sui_types::{SUI_BRIDGE_OBJECT_ID, SUI_RANDOMNESS_STATE_OBJECT_ID};
+use sui_types::{SUI_BRIDGE_OBJECT_ID, SUI_RANDOMNESS_STATE_OBJECT_ID, SUI_SYSTEM_STATE_OBJECT_ID};
 use sui_types::{
     committee::{Committee, EpochId, ProtocolVersion},
     object::Object,
@@ -150,6 +154,23 @@ impl Genesis {
 
     pub fn sui_system_object(&self) -> SuiSystemState {
         get_sui_system_state(&self.objects()).expect("Sui System State object must always exist")
+    }
+
+    /// The start state of epoch 0 on `chain`. As at reconfiguration, it holds the post-quantum
+    /// keys of the validators when the genesis protocol version has post-quantum block witnesses
+    /// on `chain`.
+    pub fn epoch_start_state(&self, chain: Chain) -> EpochStartSystemState {
+        let objects = InMemoryStorage::new(self.objects().to_vec());
+        let system_state_object_version = objects
+            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+            .expect("Sui System State object must always exist")
+            .version();
+        epoch_start_state_with_pq_keys(
+            self.sui_system_object(),
+            &objects,
+            system_state_object_version,
+            chain,
+        )
     }
 
     pub fn clock(&self) -> Clock {

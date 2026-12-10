@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::bail;
+use fastcrypto::encoding::Base64;
 use fastcrypto::traits::ToFromBytes;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -11,6 +12,9 @@ use sui_types::crypto::{
     verify_proof_of_possession,
 };
 use sui_types::multiaddr::Multiaddr;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, verify_pq_pubkey_registration,
+};
 
 const MAX_VALIDATOR_METADATA_LENGTH: usize = 256;
 
@@ -86,6 +90,22 @@ impl ValidatorInfo {
 pub struct GenesisValidatorInfo {
     pub info: ValidatorInfo,
     pub proof_of_possession: AuthoritySignature,
+    /// The post-quantum key that the validator signs consensus blocks with from the first epoch.
+    /// Genesis configs written before post-quantum keys existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_key: Option<GenesisValidatorPqKey>,
+}
+
+/// A post-quantum public key of the Protocol role, and the proof that the validator holds it.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct GenesisValidatorPqKey {
+    /// The bytes of a `ValidatorPqPublicKey`.
+    #[serde_as(as = "Base64")]
+    pub public_key: Vec<u8>,
+    #[serde_as(as = "Base64")]
+    pub proof_of_possession: Vec<u8>,
 }
 
 impl GenesisValidatorInfo {
@@ -163,6 +183,17 @@ impl GenesisValidatorInfo {
             bail!("proof of possession is incorrect: {e}");
         }
 
+        if let Some(pq_key) = &self.pq_key
+            && let Err(e) = verify_pq_pubkey_registration(
+                ValidatorPqPubkeyRole::Protocol as u8,
+                &pq_key.public_key,
+                &pq_key.proof_of_possession,
+                self.info.account_address,
+            )
+        {
+            bail!("post-quantum key is invalid: {e:?}");
+        }
+
         Ok(())
     }
 }
@@ -172,6 +203,7 @@ impl From<GenesisValidatorInfo> for GenesisValidatorMetadata {
         GenesisValidatorInfo {
             info,
             proof_of_possession,
+            pq_key: _,
         }: GenesisValidatorInfo,
     ) -> Self {
         Self {

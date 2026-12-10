@@ -1134,6 +1134,9 @@ mod sim_only_tests {
     async fn test_safe_mode_recovery() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_bridge_for_testing(false);
+            // The mock sui system packages cannot store post-quantum keys.
+            config.set_validator_pq_pubkeys_for_testing(false);
+            config.set_consensus_pq_block_witnesses_for_testing(false);
             config
         });
 
@@ -1190,6 +1193,9 @@ mod sim_only_tests {
     async fn sui_system_mock_smoke_test() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_bridge_for_testing(false);
+            // The mock sui system packages cannot store post-quantum keys.
+            config.set_validator_pq_pubkeys_for_testing(false);
+            config.set_consensus_pq_block_witnesses_for_testing(false);
             config
         });
 
@@ -1208,6 +1214,9 @@ mod sim_only_tests {
     async fn sui_system_state_shallow_upgrade_test() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_bridge_for_testing(false);
+            // The mock sui system packages cannot store post-quantum keys.
+            config.set_validator_pq_pubkeys_for_testing(false);
+            config.set_consensus_pq_block_witnesses_for_testing(false);
             config
         });
 
@@ -1244,6 +1253,9 @@ mod sim_only_tests {
     async fn sui_system_state_deep_upgrade_test() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
             config.set_bridge_for_testing(false);
+            // The mock sui system packages cannot store post-quantum keys.
+            config.set_validator_pq_pubkeys_for_testing(false);
+            config.set_consensus_pq_block_witnesses_for_testing(false);
             config
         });
 

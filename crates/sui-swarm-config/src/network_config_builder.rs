@@ -578,9 +578,7 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
                     .name
                     .clone()
                     .unwrap_or(format!("validator-{i}").to_string());
-                let validator_info = validator.to_validator_info(name);
-                builder =
-                    builder.add_validator(validator_info.info, validator_info.proof_of_possession);
+                builder = builder.add_genesis_validator(validator.to_validator_info(name));
             }
 
             builder = builder.with_token_distribution_schedule(token_distribution_schedule);
@@ -754,6 +752,7 @@ mod test {
     use sui_types::in_memory_storage::InMemoryStorage;
     use sui_types::metrics::ExecutionMetrics;
     use sui_types::sui_system_state::SuiSystemStateTrait;
+    use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
     use sui_types::transaction::CheckedInputObjects;
 
     #[test]
@@ -819,5 +818,39 @@ mod test {
             );
 
         assert_eq!(&effects, genesis.effects());
+    }
+
+    /// Genesis of a committee as large as the one of private-testnet registers the post-quantum
+    /// key of every validator, and the start state of epoch 0 holds the keys of the node configs.
+    #[test]
+    fn genesis_registers_post_quantum_keys() {
+        let committee_size = 126;
+        let network_config = crate::network_config_builder::ConfigBuilder::new_with_temp_dir()
+            .committee_size(std::num::NonZeroUsize::new(committee_size).unwrap())
+            .build();
+        let genesis = network_config.genesis;
+        let protocol_version = ProtocolVersion::new(genesis.sui_system_object().protocol_version());
+        assert!(
+            ProtocolConfig::get_for_version(protocol_version, Chain::Unknown)
+                .consensus_pq_block_witnesses()
+        );
+
+        let committee = genesis
+            .epoch_start_state(Chain::Unknown)
+            .get_consensus_committee();
+        assert_eq!(committee.size(), committee_size);
+        for validator_config in &network_config.validator_configs {
+            let (_, authority) = committee
+                .authorities()
+                .find(|(_, authority)| {
+                    authority.authority_name.to_bytes()
+                        == validator_config.protocol_public_key().as_ref()
+                })
+                .unwrap();
+            assert_eq!(
+                authority.pq_key,
+                Some(validator_config.pq_key_pair().unwrap().public())
+            );
+        }
     }
 }

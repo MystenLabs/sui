@@ -1164,6 +1164,29 @@ async fn execute_add_validator_transactions(
 
     let address = (&new_validator.account_key_pair.public()).into();
 
+    // Consensus rejects the blocks of a validator without a key when blocks need witnesses.
+    let pq_pubkeys = test_cluster.fullnode_handle.sui_node.with(|node| {
+        node.state()
+            .epoch_store_for_testing()
+            .protocol_config()
+            .validator_pq_pubkeys()
+    });
+    if pq_pubkeys {
+        let protocol = ValidatorPqPubkeyRole::Protocol;
+        let (pubkey, pop) =
+            pq_pubkey_and_proof_of_possession(&new_validator.pq_key_pair, protocol, address);
+        let effects = execute_update_pq_pubkey(
+            test_cluster,
+            &new_validator.account_key_pair,
+            CANDIDATE_PQ_PUBKEY_FUNCTION,
+            protocol as u8,
+            &pubkey,
+            &pop,
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+
     execute_add_stake_transaction(
         test_cluster,
         vec![(address, stake_amount.unwrap_or(DEFAULT_GAS_AMOUNT))],
@@ -1507,6 +1530,10 @@ fn read_pq_pubkey_at(
 fn enable_validator_pq_pubkeys(enabled: bool) -> sui_protocol_config::OverrideGuard {
     ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
         config.set_validator_pq_pubkeys_for_testing(enabled);
+        // Block witnesses need a registered key for every validator.
+        if !enabled {
+            config.set_consensus_pq_block_witnesses_for_testing(false);
+        }
         config
     })
 }

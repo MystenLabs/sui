@@ -43,7 +43,6 @@ use sui_types::crypto::AuthorityKeyPair;
 use sui_types::digests::ChainIdentifier;
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::object::Object;
-use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use sui_types::transaction::VerifiedTransaction;
 
@@ -278,8 +277,13 @@ impl<'a> TestAuthorityBuilder<'a> {
         let cache_metrics = Arc::new(ResolverMetrics::new(&registry));
         let signature_verifier_metrics = SignatureVerifierMetrics::new(&registry);
         let epoch_flags = EpochFlag::default_flags_for_new_epoch(&config);
+        let chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
+        let chain = match self.chain_override {
+            Some(chain) => chain,
+            None => chain_id.chain(),
+        };
         let epoch_start_configuration = EpochStartConfiguration::new(
-            genesis.sui_system_object().into_epoch_start_state(),
+            genesis.epoch_start_state(chain),
             *genesis.checkpoint().digest(),
             &genesis.objects(),
             epoch_flags,
@@ -299,12 +303,6 @@ impl<'a> TestAuthorityBuilder<'a> {
             &authority_store,
             backpressure_manager.clone(),
         );
-
-        let chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
-        let chain = match self.chain_override {
-            Some(chain) => chain,
-            None => chain_id.chain(),
-        };
 
         let epoch_store = AuthorityPerEpochStore::new(
             name,

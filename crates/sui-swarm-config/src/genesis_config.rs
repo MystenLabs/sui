@@ -5,18 +5,24 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::Result;
 use fastcrypto::traits::KeyPair;
+use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use sui_config::genesis::{GenesisCeremonyParameters, TokenAllocation};
 use sui_config::node::{DEFAULT_COMMISSION_RATE, DEFAULT_VALIDATOR_GAS_PRICE};
 use sui_config::{Config, local_ip_utils};
-use sui_genesis_builder::validator_info::{GenesisValidatorInfo, ValidatorInfo};
+use sui_genesis_builder::validator_info::{
+    GenesisValidatorInfo, GenesisValidatorPqKey, ValidatorInfo,
+};
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{
     AccountKeyPair, AuthorityKeyPair, AuthorityPublicKeyBytes, NetworkKeyPair, NetworkPublicKey,
     PublicKey, SuiKeyPair, generate_proof_of_possession, get_key_pair_from_rng,
 };
 use sui_types::multiaddr::Multiaddr;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
+};
 use tracing::info;
 
 // All information needed to build a NodeConfig for a state sync fullnode.
@@ -37,6 +43,9 @@ pub struct ValidatorGenesisConfig {
     pub account_key_pair: SuiKeyPair,
     #[serde(default = "default_ed25519_key_pair")]
     pub network_key_pair: NetworkKeyPair,
+    /// The key that the validator signs consensus blocks with from the first epoch.
+    #[serde(default = "default_mldsa65_key_pair")]
+    pub pq_key_pair: MLDSA65KeyPair,
     pub network_address: Multiaddr,
     pub p2p_address: Multiaddr,
     pub p2p_listen_address: Option<SocketAddr>,
@@ -80,9 +89,20 @@ impl ValidatorGenesisConfig {
         };
         let proof_of_possession =
             generate_proof_of_possession(&self.key_pair, (&self.account_key_pair.public()).into());
+        let pq_key = GenesisValidatorPqKey {
+            public_key: ValidatorPqPublicKey::MLDSA65(self.pq_key_pair.public().clone()).to_bytes(),
+            proof_of_possession: generate_pq_proof_of_possession(
+                &self.pq_key_pair,
+                ValidatorPqPubkeyRole::Protocol,
+                info.account_address,
+            )
+            .as_ref()
+            .to_vec(),
+        };
         GenesisValidatorInfo {
             info,
             proof_of_possession,
+            pq_key: Some(pq_key),
         }
     }
 
@@ -161,6 +181,7 @@ impl ValidatorGenesisConfigBuilder {
 
         let (worker_key_pair, network_key_pair): (NetworkKeyPair, NetworkKeyPair) =
             (get_key_pair_from_rng(rng).1, get_key_pair_from_rng(rng).1);
+        let pq_key_pair = get_mldsa65_key_pair_from_rng(rng);
 
         let (
             network_address,
@@ -203,6 +224,7 @@ impl ValidatorGenesisConfigBuilder {
             worker_key_pair,
             account_key_pair: account_key_pair.into(),
             network_key_pair,
+            pq_key_pair,
             network_address,
             p2p_address,
             p2p_listen_address,
@@ -287,6 +309,16 @@ fn default_ed25519_key_pair() -> NetworkKeyPair {
 
 fn default_sui_key_pair() -> SuiKeyPair {
     SuiKeyPair::Ed25519(get_key_pair_from_rng(&mut rand::rngs::OsRng).1)
+}
+
+fn default_mldsa65_key_pair() -> MLDSA65KeyPair {
+    get_mldsa65_key_pair_from_rng(&mut rand::rngs::OsRng)
+}
+
+fn get_mldsa65_key_pair_from_rng<R: rand::RngCore + rand::CryptoRng>(
+    rng: &mut R,
+) -> MLDSA65KeyPair {
+    MLDSA65KeyPair::generate(&mut StdRng::from_rng(rng).unwrap())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

@@ -10,6 +10,8 @@ title: Module `sui_system::genesis`
 -  [Struct `TokenAllocation`](#sui_system_genesis_TokenAllocation)
 -  [Constants](#@Constants_0)
 -  [Function `create`](#sui_system_genesis_create)
+-  [Function `create_with_pq_pubkeys`](#sui_system_genesis_create_with_pq_pubkeys)
+-  [Function `create_impl`](#sui_system_genesis_create_impl)
 -  [Function `allocate_tokens`](#sui_system_genesis_allocate_tokens)
 
 
@@ -348,6 +350,27 @@ The validator address is not in the validator set.
 
 
 
+<a name="sui_system_genesis_EPqPubkeyCountMismatch"></a>
+
+The post-quantum keys or proofs do not match the validators one to one.
+
+
+<pre><code><b>const</b> <a href="../sui_system/genesis.md#sui_system_genesis_EPqPubkeyCountMismatch">EPqPubkeyCountMismatch</a>: u64 = 3;
+</code></pre>
+
+
+
+<a name="sui_system_genesis_PQ_PUBKEY_ROLE_PROTOCOL"></a>
+
+The role of the post-quantum key that a validator signs consensus blocks with. It equals
+<code><a href="../sui_system/genesis.md#sui_system_genesis_PQ_PUBKEY_ROLE_PROTOCOL">PQ_PUBKEY_ROLE_PROTOCOL</a></code> in <code><a href="../sui_system/validator.md#sui_system_validator">validator</a></code>.
+
+
+<pre><code><b>const</b> <a href="../sui_system/genesis.md#sui_system_genesis_PQ_PUBKEY_ROLE_PROTOCOL">PQ_PUBKEY_ROLE_PROTOCOL</a>: u8 = 0;
+</code></pre>
+
+
+
 <a name="sui_system_genesis_create"></a>
 
 ## Function `create`
@@ -368,9 +391,102 @@ all the information we need in the system.
 
 <pre><code><b>fun</b> <a href="../sui_system/genesis.md#sui_system_genesis_create">create</a>(
     sui_system_state_id: UID,
+    sui_supply: Balance&lt;SUI&gt;,
+    genesis_chain_parameters: <a href="../sui_system/genesis.md#sui_system_genesis_GenesisChainParameters">GenesisChainParameters</a>,
+    genesis_validators: vector&lt;<a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">GenesisValidatorMetadata</a>&gt;,
+    token_distribution_schedule: <a href="../sui_system/genesis.md#sui_system_genesis_TokenDistributionSchedule">TokenDistributionSchedule</a>,
+    ctx: &<b>mut</b> TxContext,
+) {
+    <a href="../sui_system/genesis.md#sui_system_genesis_create_impl">create_impl</a>(
+        sui_system_state_id,
+        sui_supply,
+        genesis_chain_parameters,
+        genesis_validators,
+        vector[],
+        vector[],
+        token_distribution_schedule,
+        ctx,
+    );
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_genesis_create_with_pq_pubkeys"></a>
+
+## Function `create_with_pq_pubkeys`
+
+Like <code><a href="../sui_system/genesis.md#sui_system_genesis_create">create</a></code>, and gives each validator a post-quantum public key for signing consensus
+blocks, from the first epoch. <code>pq_pubkeys</code> and <code>pq_proofs_of_possession</code> follow the order of
+<code>genesis_validators</code>.
+
+
+<pre><code><b>fun</b> <a href="../sui_system/genesis.md#sui_system_genesis_create_with_pq_pubkeys">create_with_pq_pubkeys</a>(sui_system_state_id: <a href="../sui/object.md#sui_object_UID">sui::object::UID</a>, sui_supply: <a href="../sui/balance.md#sui_balance_Balance">sui::balance::Balance</a>&lt;<a href="../sui/sui.md#sui_sui_SUI">sui::sui::SUI</a>&gt;, genesis_chain_parameters: <a href="../sui_system/genesis.md#sui_system_genesis_GenesisChainParameters">sui_system::genesis::GenesisChainParameters</a>, genesis_validators: vector&lt;<a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">sui_system::genesis::GenesisValidatorMetadata</a>&gt;, pq_pubkeys: vector&lt;vector&lt;u8&gt;&gt;, pq_proofs_of_possession: vector&lt;vector&lt;u8&gt;&gt;, token_distribution_schedule: <a href="../sui_system/genesis.md#sui_system_genesis_TokenDistributionSchedule">sui_system::genesis::TokenDistributionSchedule</a>, ctx: &<b>mut</b> <a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/genesis.md#sui_system_genesis_create_with_pq_pubkeys">create_with_pq_pubkeys</a>(
+    sui_system_state_id: UID,
+    sui_supply: Balance&lt;SUI&gt;,
+    genesis_chain_parameters: <a href="../sui_system/genesis.md#sui_system_genesis_GenesisChainParameters">GenesisChainParameters</a>,
+    genesis_validators: vector&lt;<a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">GenesisValidatorMetadata</a>&gt;,
+    pq_pubkeys: vector&lt;vector&lt;u8&gt;&gt;,
+    pq_proofs_of_possession: vector&lt;vector&lt;u8&gt;&gt;,
+    token_distribution_schedule: <a href="../sui_system/genesis.md#sui_system_genesis_TokenDistributionSchedule">TokenDistributionSchedule</a>,
+    ctx: &<b>mut</b> TxContext,
+) {
+    <b>assert</b>!(
+        pq_pubkeys.length() == genesis_validators.length()
+            && pq_proofs_of_possession.length() == genesis_validators.length(),
+        <a href="../sui_system/genesis.md#sui_system_genesis_EPqPubkeyCountMismatch">EPqPubkeyCountMismatch</a>,
+    );
+    <a href="../sui_system/genesis.md#sui_system_genesis_create_impl">create_impl</a>(
+        sui_system_state_id,
+        sui_supply,
+        genesis_chain_parameters,
+        genesis_validators,
+        pq_pubkeys,
+        pq_proofs_of_possession,
+        token_distribution_schedule,
+        ctx,
+    );
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_system_genesis_create_impl"></a>
+
+## Function `create_impl`
+
+<code>pq_pubkeys</code> and <code>pq_proofs_of_possession</code> are empty, or hold one entry per validator.
+
+
+<pre><code><b>fun</b> <a href="../sui_system/genesis.md#sui_system_genesis_create_impl">create_impl</a>(sui_system_state_id: <a href="../sui/object.md#sui_object_UID">sui::object::UID</a>, sui_supply: <a href="../sui/balance.md#sui_balance_Balance">sui::balance::Balance</a>&lt;<a href="../sui/sui.md#sui_sui_SUI">sui::sui::SUI</a>&gt;, genesis_chain_parameters: <a href="../sui_system/genesis.md#sui_system_genesis_GenesisChainParameters">sui_system::genesis::GenesisChainParameters</a>, genesis_validators: vector&lt;<a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">sui_system::genesis::GenesisValidatorMetadata</a>&gt;, pq_pubkeys: vector&lt;vector&lt;u8&gt;&gt;, pq_proofs_of_possession: vector&lt;vector&lt;u8&gt;&gt;, token_distribution_schedule: <a href="../sui_system/genesis.md#sui_system_genesis_TokenDistributionSchedule">sui_system::genesis::TokenDistributionSchedule</a>, ctx: &<b>mut</b> <a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>fun</b> <a href="../sui_system/genesis.md#sui_system_genesis_create_impl">create_impl</a>(
+    sui_system_state_id: UID,
     <b>mut</b> sui_supply: Balance&lt;SUI&gt;,
     genesis_chain_parameters: <a href="../sui_system/genesis.md#sui_system_genesis_GenesisChainParameters">GenesisChainParameters</a>,
     genesis_validators: vector&lt;<a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">GenesisValidatorMetadata</a>&gt;,
+    pq_pubkeys: vector&lt;vector&lt;u8&gt;&gt;,
+    pq_proofs_of_possession: vector&lt;vector&lt;u8&gt;&gt;,
     token_distribution_schedule: <a href="../sui_system/genesis.md#sui_system_genesis_TokenDistributionSchedule">TokenDistributionSchedule</a>,
     ctx: &<b>mut</b> TxContext,
 ) {
@@ -378,7 +494,8 @@ all the information we need in the system.
     <b>assert</b>!(ctx.epoch() == 0, <a href="../sui_system/genesis.md#sui_system_genesis_ENotCalledAtGenesis">ENotCalledAtGenesis</a>);
     // Create all the `Validator` structs
     <b>let</b> <b>mut</b> validators = vector&lt;Validator&gt;[];
-    genesis_validators.do!(|genesis_validator| {
+    genesis_validators.length().do!(|index| {
+        <b>let</b> genesis_validator = genesis_validators[index];
         <b>let</b> <a href="../sui_system/genesis.md#sui_system_genesis_GenesisValidatorMetadata">GenesisValidatorMetadata</a> {
             name,
             description,
@@ -396,7 +513,7 @@ all the information we need in the system.
             primary_address,
             worker_address,
         } = genesis_validator;
-        <b>let</b> <a href="../sui_system/validator.md#sui_system_validator">validator</a> = <a href="../sui_system/validator.md#sui_system_validator_new">validator::new</a>(
+        <b>let</b> <b>mut</b> <a href="../sui_system/validator.md#sui_system_validator">validator</a> = <a href="../sui_system/validator.md#sui_system_validator_new">validator::new</a>(
             sui_address,
             protocol_public_key,
             network_public_key,
@@ -414,6 +531,14 @@ all the information we need in the system.
             commission_rate,
             ctx,
         );
+        // The <a href="../sui_system/validator.md#sui_system_validator">validator</a> is a candidate until it is activated below.
+        <b>if</b> (!pq_pubkeys.is_empty()) {
+            <a href="../sui_system/validator.md#sui_system_validator">validator</a>.update_candidate_pq_pubkey(
+                <a href="../sui_system/genesis.md#sui_system_genesis_PQ_PUBKEY_ROLE_PROTOCOL">PQ_PUBKEY_ROLE_PROTOCOL</a>,
+                pq_pubkeys[index],
+                pq_proofs_of_possession[index],
+            );
+        };
         // Ensure that each <a href="../sui_system/validator.md#sui_system_validator">validator</a> is unique
         <b>assert</b>!(
             validators.all!(|v| v.sui_address() != sui_address && !v.is_duplicate(&<a href="../sui_system/validator.md#sui_system_validator">validator</a>)),
