@@ -466,6 +466,8 @@ const MAINNET_USDB: &str =
 //              and testnet.
 //              Exclude signatures from the gasless transaction size limit, limit their size
 //              separately, and lower the transaction data limit to 8 KiB.
+//              Read the digest in `sui::tx_context::digest` through a native function, and leave
+//              the digest field of the Move `TxContext` value empty.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1502,6 +1504,11 @@ struct FeatureFlags {
     // keys. Read every epoch. Not used without `tls_pq_auth`.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_auth_only: bool,
+
+    // If true, the digest field of the Move `TxContext` value is empty. The digest is only
+    // available through `sui::tx_context::digest`.
+    #[serde(skip_serializing_if = "is_false")]
+    zero_tx_context_digest: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2120,6 +2127,7 @@ pub struct ProtocolConfig {
     tx_context_derive_id_cost_base: Option<u64>,
     tx_context_fresh_id_cost_base: Option<u64>,
     tx_context_sender_cost_base: Option<u64>,
+    tx_context_digest_cost_base: Option<u64>,
     tx_context_epoch_cost_base: Option<u64>,
     tx_context_epoch_timestamp_ms_cost_base: Option<u64>,
     tx_context_sponsor_cost_base: Option<u64>,
@@ -3154,6 +3162,7 @@ impl ProtocolConfig {
             tx_context_derive_id_cost_base: Some(52),
             tx_context_fresh_id_cost_base: None,
             tx_context_sender_cost_base: None,
+            tx_context_digest_cost_base: None,
             tx_context_epoch_cost_base: None,
             tx_context_epoch_timestamp_ms_cost_base: None,
             tx_context_sponsor_cost_base: None,
@@ -5298,6 +5307,8 @@ impl ProtocolConfig {
                     cfg.feature_flags.charge_pre_execution_on_early_error = true;
                 }
                 148 => {
+                    cfg.tx_context_digest_cost_base = Some(30);
+                    cfg.feature_flags.zero_tx_context_digest = true;
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                     }

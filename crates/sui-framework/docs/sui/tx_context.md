@@ -8,6 +8,7 @@ title: Module `sui::tx_context`
 -  [Function `sender`](#sui_tx_context_sender)
 -  [Function `native_sender`](#sui_tx_context_native_sender)
 -  [Function `digest`](#sui_tx_context_digest)
+-  [Function `native_digest`](#sui_tx_context_native_digest)
 -  [Function `epoch`](#sui_tx_context_epoch)
 -  [Function `native_epoch`](#sui_tx_context_native_epoch)
 -  [Function `epoch_timestamp_ms`](#sui_tx_context_epoch_timestamp_ms)
@@ -143,7 +144,7 @@ Return the transaction digest (hash of transaction inputs).
 Please do not use as a source of randomness.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_digest">digest</a>(self: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>): &vector&lt;u8&gt;
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_digest">digest</a>(_self: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>): &vector&lt;u8&gt;
 </code></pre>
 
 
@@ -152,9 +153,31 @@ Please do not use as a source of randomness.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_digest">digest</a>(self: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">TxContext</a>): &vector&lt;u8&gt; {
-    &self.tx_hash
+<pre><code><b>public</b> <b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_digest">digest</a>(_self: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">TxContext</a>): &vector&lt;u8&gt; {
+    <a href="../sui/tx_context.md#sui_tx_context_native_digest">native_digest</a>()
 }
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_tx_context_native_digest"></a>
+
+## Function `native_digest`
+
+
+
+<pre><code><b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_native_digest">native_digest</a>(): &vector&lt;u8&gt;
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>native</b> <b>fun</b> <a href="../sui/tx_context.md#sui_tx_context_native_digest">native_digest</a>(): &vector&lt;u8&gt;;
 </code></pre>
 
 
