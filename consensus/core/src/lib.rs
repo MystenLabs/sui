@@ -10,6 +10,7 @@ mod block;
 mod block_manager;
 mod block_sync_service;
 mod block_verifier;
+mod block_witness;
 mod commit;
 mod commit_consumer;
 mod commit_finalizer;
@@ -62,6 +63,7 @@ mod randomized_tests;
 /// Exported Consensus API.
 pub use authority_node::{ConsensusAuthority, NetworkType};
 pub use block::BlockAPI;
+pub use block_witness::{BlockWitness, BlockWitnessHandler};
 
 /// Exported API for testing and tools.
 pub use block::{TestBlock, Transaction, VerifiedBlock};

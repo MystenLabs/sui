@@ -22,6 +22,7 @@ use crate::{
     context::Context,
     dag_state::DagState,
     error::{ConsensusError, ConsensusResult},
+    network::encode_fetched_block,
     stake_aggregator::{QuorumThreshold, StakeAggregator},
     storage::Store,
 };
@@ -65,10 +66,42 @@ impl BlockSyncService {
     //    - response returns max_blocks_per_fetch blocks.
     pub async fn fetch_blocks(
         &self,
-        mut block_refs: Vec<BlockRef>,
+        block_refs: Vec<BlockRef>,
         fetch_after_rounds: Vec<Round>,
         fetch_missing_ancestors: bool,
     ) -> ConsensusResult<Vec<Bytes>> {
+        let blocks = self
+            .fetch_verified_blocks(block_refs, fetch_after_rounds, fetch_missing_ancestors)
+            .await?;
+        Ok(blocks
+            .into_iter()
+            .map(|block| block.serialized().clone())
+            .collect())
+    }
+
+    /// Like `fetch_blocks`, for the validator service: each block is encoded with its witness by
+    /// [`encode_fetched_block`].
+    pub async fn fetch_blocks_with_witnesses(
+        &self,
+        block_refs: Vec<BlockRef>,
+        fetch_after_rounds: Vec<Round>,
+        fetch_missing_ancestors: bool,
+    ) -> ConsensusResult<Vec<Bytes>> {
+        let blocks = self
+            .fetch_verified_blocks(block_refs, fetch_after_rounds, fetch_missing_ancestors)
+            .await?;
+        Ok(blocks
+            .iter()
+            .map(|block| encode_fetched_block(&self.context, block))
+            .collect())
+    }
+
+    async fn fetch_verified_blocks(
+        &self,
+        mut block_refs: Vec<BlockRef>,
+        fetch_after_rounds: Vec<Round>,
+        fetch_missing_ancestors: bool,
+    ) -> ConsensusResult<Vec<VerifiedBlock>> {
         if block_refs.is_empty() && (fetch_missing_ancestors || fetch_after_rounds.is_empty()) {
             return Err(ConsensusError::InvalidFetchBlocksRequest("When no block refs are provided, fetch_after_rounds must be provided and fetch_missing_ancestors must be false".to_string()));
         }
@@ -214,12 +247,7 @@ impl BlockSyncService {
             }
         }
 
-        // Return the serialized blocks
-        let bytes = blocks
-            .into_iter()
-            .map(|block| block.serialized().clone())
-            .collect::<Vec<_>>();
-        Ok(bytes)
+        Ok(blocks)
     }
 
     /// Reads blocks by refs like `DagState::get_blocks`, but reads the store first so no
@@ -348,10 +376,10 @@ impl BlockSyncService {
             }
         }
 
-        // Return the serialised blocks
+        // Return the serialised blocks, with their witnesses.
         let result = blocks
-            .into_iter()
-            .map(|block| block.serialized().clone())
+            .iter()
+            .map(|block| encode_fetched_block(&self.context, block))
             .collect::<Vec<_>>();
 
         Ok(result)

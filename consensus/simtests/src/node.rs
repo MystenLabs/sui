@@ -424,6 +424,7 @@ pub(crate) async fn make_authority(
         parameters,
         protocol_config,
         protocol_keypair,
+        None,
         network_keypair,
         Arc::new(Clock::new_for_test(clock_drift)),
         transaction_verifier,
@@ -431,6 +432,7 @@ pub(crate) async fn make_authority(
         commit_consumer,
         registry,
         boot_counter,
+        None,
         None,
     )
     .await

@@ -4,6 +4,10 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Bound::{Excluded, Included},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,16 +27,27 @@ use typed_store::{
 use super::{CommitInfo, Store, WriteBatch};
 use crate::{
     block::{BlockAPI as _, SignedBlock, VerifiedBlock},
+    block_witness::BlockWitness,
     commit::{CommitAPI as _, CommitDigest, CommitIndex, CommitRange, CommitRef, TrustedCommit},
     error::{ConsensusError, ConsensusResult},
 };
 
 /// Persistent storage with RocksDB.
+pub struct RocksDBStore {
+    tables: ConsensusTables,
+    /// Whether `block_witnesses` may hold entries. It is false in epochs without block witnesses,
+    /// so reads skip the witness lookup.
+    has_witnesses: AtomicBool,
+}
+
 #[derive(DBMapUtils)]
 #[cfg_attr(tidehunter, tidehunter)]
-pub struct RocksDBStore {
+struct ConsensusTables {
     /// Stores SignedBlock by refs.
     blocks: DBMap<(Round, AuthorityIndex, BlockDigest), Bytes>,
+    /// Stores the verified post-quantum witnesses of blocks, by block refs. A block without a
+    /// witness has no entry.
+    block_witnesses: DBMap<(Round, AuthorityIndex, BlockDigest), Bytes>,
     /// A secondary index that orders refs first by authors.
     #[rename = "digests"]
     digests_by_authorities: DBMap<(AuthorityIndex, Round, BlockDigest), ()>,
@@ -50,6 +65,7 @@ pub struct RocksDBStore {
 
 impl RocksDBStore {
     const BLOCKS_CF: &'static str = "blocks";
+    const BLOCK_WITNESSES_CF: &'static str = "block_witnesses";
     const DIGESTS_BY_AUTHORITIES_CF: &'static str = "digests";
     const COMMITS_CF: &'static str = "commits";
     const COMMIT_VOTES_CF: &'static str = "commit_votes";
@@ -74,6 +90,7 @@ impl RocksDBStore {
                     // Using larger block is ok since there is not much point reads on the cf.
                     .set_block_options(512, 128 << 10),
             ),
+            (Self::BLOCK_WITNESSES_CF.to_string(), cf_options.clone()),
             (
                 Self::DIGESTS_BY_AUTHORITIES_CF.to_string(),
                 cf_options.clone(),
@@ -83,12 +100,12 @@ impl RocksDBStore {
             (Self::COMMIT_INFO_CF.to_string(), cf_options.clone()),
             (Self::FINALIZED_COMMITS_CF.to_string(), cf_options.clone()),
         ]));
-        Self::open_tables_read_write(
+        Self::with_tables(ConsensusTables::open_tables_read_write(
             path.into(),
             metrics_conf,
             Some(db_options.options),
             Some(column_family_options),
-        )
+        ))
     }
 
     #[cfg(tidehunter)]
@@ -106,6 +123,15 @@ impl RocksDBStore {
         let configs = vec![
             (
                 Self::BLOCKS_CF.to_string(),
+                ThConfig::new_with_config_indexing(
+                    index_index_digest_key.clone(),
+                    mutexes,
+                    u32_prefix,
+                    KeySpaceConfig::new(),
+                ),
+            ),
+            (
+                Self::BLOCK_WITNESSES_CF.to_string(),
                 ThConfig::new_with_config_indexing(
                     index_index_digest_key.clone(),
                     mutexes,
@@ -144,13 +170,21 @@ impl RocksDBStore {
                 ThConfig::new_with_indexing(index_digest_key.clone(), mutexes, u32_prefix),
             ),
         ];
-        Self::open_tables_read_write(
+        Self::with_tables(ConsensusTables::open_tables_read_write(
             path.into(),
             MetricConf::new("consensus")
                 .with_sampling(SamplingInterval::new(Duration::from_secs(60), 0))
                 .with_th_batch_compression(),
             configs.into_iter().collect(),
-        )
+        ))
+    }
+
+    fn with_tables(tables: ConsensusTables) -> Self {
+        let has_witnesses = !tables.block_witnesses.is_empty();
+        Self {
+            tables,
+            has_witnesses: AtomicBool::new(has_witnesses),
+        }
     }
 }
 
@@ -158,28 +192,40 @@ impl Store for RocksDBStore {
     fn write(&self, write_batch: WriteBatch) -> ConsensusResult<()> {
         fail_point!("consensus-store-before-write");
 
-        let mut batch = self.blocks.batch();
+        let mut batch = self.tables.blocks.batch();
         for block in write_batch.blocks {
             let block_ref = block.reference();
             batch
                 .insert_batch(
-                    &self.blocks,
+                    &self.tables.blocks,
                     [(
                         (block_ref.round, block_ref.author, block_ref.digest),
                         block.serialized(),
                     )],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
+            if let Some(witness) = block.witness() {
+                self.has_witnesses.store(true, Ordering::Relaxed);
+                batch
+                    .insert_batch(
+                        &self.tables.block_witnesses,
+                        [(
+                            (block_ref.round, block_ref.author, block_ref.digest),
+                            witness.serialized(),
+                        )],
+                    )
+                    .map_err(ConsensusError::RocksDBFailure)?;
+            }
             batch
                 .insert_batch(
-                    &self.digests_by_authorities,
+                    &self.tables.digests_by_authorities,
                     [((block_ref.author, block_ref.round, block_ref.digest), ())],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
             for vote in block.commit_votes() {
                 batch
                     .insert_batch(
-                        &self.commit_votes,
+                        &self.tables.commit_votes,
                         [((vote.index, vote.digest, block_ref), ())],
                     )
                     .map_err(ConsensusError::RocksDBFailure)?;
@@ -189,7 +235,7 @@ impl Store for RocksDBStore {
         for commit in write_batch.commits {
             batch
                 .insert_batch(
-                    &self.commits,
+                    &self.tables.commits,
                     [((commit.index(), commit.digest()), commit.serialized())],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
@@ -198,7 +244,7 @@ impl Store for RocksDBStore {
         for (commit_ref, commit_info) in write_batch.commit_info {
             batch
                 .insert_batch(
-                    &self.commit_info,
+                    &self.tables.commit_info,
                     [((commit_ref.index, commit_ref.digest), commit_info)],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
@@ -207,7 +253,7 @@ impl Store for RocksDBStore {
         for (commit_ref, rejected_transactions) in write_batch.finalized_commits {
             batch
                 .insert_batch(
-                    &self.finalized_commits,
+                    &self.tables.finalized_commits,
                     [((commit_ref.index, commit_ref.digest), rejected_transactions)],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
@@ -223,16 +269,30 @@ impl Store for RocksDBStore {
             .iter()
             .map(|r| (r.round, r.author, r.digest))
             .collect::<Vec<_>>();
-        let serialized = self.blocks.multi_get(keys)?;
+        let serialized = self.tables.blocks.multi_get(keys.iter())?;
+        let witnesses = if self.has_witnesses.load(Ordering::Relaxed) {
+            self.tables.block_witnesses.multi_get(keys.iter())?
+        } else {
+            vec![None; keys.len()]
+        };
         let mut blocks = vec![];
-        for (key, serialized) in refs.iter().zip_debug_eq(serialized) {
+        for ((key, serialized), witness) in
+            refs.iter().zip_debug_eq(serialized).zip_debug_eq(witnesses)
+        {
             if let Some(serialized) = serialized {
                 let signed_block: SignedBlock =
                     bcs::from_bytes(&serialized).map_err(ConsensusError::MalformedBlock)?;
                 // Only accepted blocks should have been written to storage.
-                let block = VerifiedBlock::new_verified(signed_block, serialized);
+                let mut block = VerifiedBlock::new_verified(signed_block, serialized);
                 // Makes sure block data is not corrupted, by comparing digests.
                 assert_eq!(*key, block.reference());
+                // Only verified witnesses are written to storage.
+                if let Some(witness) = witness {
+                    let witness = BlockWitness::from_bytes(witness).map_err(|e| {
+                        ConsensusError::MalformedBlockWitness(format!("{key}: {e:?}"))
+                    })?;
+                    block = block.with_witness(Arc::new(witness));
+                }
                 blocks.push(Some(block));
             } else {
                 blocks.push(None);
@@ -246,7 +306,7 @@ impl Store for RocksDBStore {
             .iter()
             .map(|r| (r.round, r.author, r.digest))
             .collect::<Vec<_>>();
-        let exist = self.blocks.multi_contains_keys(refs)?;
+        let exist = self.tables.blocks.multi_contains_keys(refs)?;
         Ok(exist)
     }
 
@@ -266,7 +326,7 @@ impl Store for RocksDBStore {
         limit: usize,
     ) -> ConsensusResult<Vec<VerifiedBlock>> {
         let mut refs = vec![];
-        for kv in self.digests_by_authorities.safe_range_iter((
+        for kv in self.tables.digests_by_authorities.safe_range_iter((
             Included((author, start_round, BlockDigest::MIN)),
             Excluded((author, end_round, BlockDigest::MIN)),
         )) {
@@ -298,6 +358,7 @@ impl Store for RocksDBStore {
         let before_round = before_round.unwrap_or(Round::MAX);
         let mut refs = VecDeque::new();
         for kv in self
+            .tables
             .digests_by_authorities
             .reversed_safe_iter_with_bounds(
                 Some((author, Round::MIN, BlockDigest::MIN)),
@@ -321,6 +382,7 @@ impl Store for RocksDBStore {
 
     fn read_last_commit(&self) -> ConsensusResult<Option<TrustedCommit>> {
         let Some(result) = self
+            .tables
             .commits
             .reversed_safe_iter_with_bounds(None, None)?
             .next()
@@ -338,7 +400,7 @@ impl Store for RocksDBStore {
 
     fn scan_commits(&self, range: CommitRange) -> ConsensusResult<Vec<TrustedCommit>> {
         let mut commits = vec![];
-        for result in self.commits.safe_range_iter((
+        for result in self.tables.commits.safe_range_iter((
             Included((range.start(), CommitDigest::MIN)),
             Included((range.end(), CommitDigest::MAX)),
         )) {
@@ -355,7 +417,7 @@ impl Store for RocksDBStore {
 
     fn read_commit_votes(&self, commit_index: CommitIndex) -> ConsensusResult<Vec<BlockRef>> {
         let mut votes = Vec::new();
-        for vote in self.commit_votes.safe_range_iter((
+        for vote in self.tables.commit_votes.safe_range_iter((
             Included((commit_index, CommitDigest::MIN, BlockRef::MIN)),
             Included((commit_index, CommitDigest::MAX, BlockRef::MAX)),
         )) {
@@ -367,6 +429,7 @@ impl Store for RocksDBStore {
 
     fn read_last_commit_info(&self) -> ConsensusResult<Option<(CommitRef, CommitInfo)>> {
         let Some(result) = self
+            .tables
             .commit_info
             .reversed_safe_iter_with_bounds(None, None)?
             .next()
@@ -379,6 +442,7 @@ impl Store for RocksDBStore {
 
     fn read_last_finalized_commit(&self) -> ConsensusResult<Option<CommitRef>> {
         let Some(result) = self
+            .tables
             .finalized_commits
             .reversed_safe_iter_with_bounds(None, None)?
             .next()
@@ -394,6 +458,7 @@ impl Store for RocksDBStore {
         commit_ref: CommitRef,
     ) -> ConsensusResult<Option<BTreeMap<BlockRef, Vec<TransactionIndex>>>> {
         let result = self
+            .tables
             .finalized_commits
             .get(&(commit_ref.index, commit_ref.digest))?;
         Ok(result)

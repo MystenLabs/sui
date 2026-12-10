@@ -36,6 +36,7 @@ fn block_for_round(round: Round) -> ExtendedSerializedBlock {
     ExtendedSerializedBlock {
         block: SerializedBlockForm::Full(Bytes::from(vec![round as u8; 16])),
         excluded_ancestors: vec![],
+        witness: None,
     }
 }
 
@@ -108,6 +109,7 @@ async fn send_and_receive_blocks_with_auth(
         ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(test_block_1.serialized().clone()),
             excluded_ancestors: vec![],
+            witness: None,
         },
     );
     assert_eq!(service_1.lock().handle_send_block.len(), 1);
@@ -117,6 +119,7 @@ async fn send_and_receive_blocks_with_auth(
         ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(test_block_0.serialized().clone()),
             excluded_ancestors: vec![],
+            witness: None,
         },
     );
 

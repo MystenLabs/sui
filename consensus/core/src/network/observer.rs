@@ -613,6 +613,7 @@ mod tests {
         ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(Bytes::from(vec![round as u8; 16])),
             excluded_ancestors: vec![],
+            witness: None,
         }
     }
 

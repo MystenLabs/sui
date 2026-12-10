@@ -130,6 +130,9 @@ pub(crate) struct NodeMetrics {
     pub(crate) proposed_blocks: IntCounterVec,
     pub(crate) subscribe_blocks_response_bytes: IntCounterVec,
     pub(crate) subscribe_stream_form_failures: IntCounterVec,
+    pub(crate) pq_block_witnesses_signed: IntCounter,
+    pub(crate) pq_block_witnesses_verified: IntCounterVec,
+    pub(crate) pq_block_witnesses_invalid: IntCounterVec,
     pub(crate) proposed_block_commit_latency: Histogram,
     pub(crate) proposed_block_finalization_latency: Histogram,
     pub(crate) proposed_block_size: Histogram,
@@ -291,6 +294,23 @@ impl NodeMetrics {
                 "subscribe_stream_form_failures",
                 "Subscription payloads whose wire form was unusable, per peer and reason",
                 &["authority", "reason"],
+                registry,
+            ).unwrap(),
+            pq_block_witnesses_signed: register_int_counter_with_registry!(
+                "pq_block_witnesses_signed",
+                "Number of own blocks that this authority signed a post-quantum witness for",
+                registry,
+            ).unwrap(),
+            pq_block_witnesses_verified: register_int_counter_vec_with_registry!(
+                "pq_block_witnesses_verified",
+                "Number of received block witnesses that verified, per author",
+                &["authority"],
+                registry,
+            ).unwrap(),
+            pq_block_witnesses_invalid: register_int_counter_vec_with_registry!(
+                "pq_block_witnesses_invalid",
+                "Number of received block witnesses that were dropped, per author, source and reason",
+                &["authority", "source", "reason"],
                 registry,
             ).unwrap(),
             proposed_blocks: register_int_counter_vec_with_registry!(

@@ -8,6 +8,7 @@ use consensus_config::{NetworkKeyPair, ProtocolKeyPair};
 use consensus_types::block::BlockTimestampMs;
 use tokio::time::Instant;
 
+use crate::block_witness::BlockWitnessHandler;
 use crate::metrics::Metrics;
 use crate::metrics::test_metrics;
 
@@ -29,6 +30,8 @@ pub struct Context {
     pub metrics: Arc<Metrics>,
     /// Access to local clock
     pub clock: Arc<Clock>,
+    /// Connects post-quantum block witnesses to data outside of consensus, such as checkpoints.
+    pub block_witness_handler: Option<Arc<dyn BlockWitnessHandler>>,
 }
 
 impl Context {
@@ -56,6 +59,7 @@ impl Context {
             protocol_config,
             metrics,
             clock,
+            block_witness_handler: None,
         }
     }
 
@@ -115,6 +119,11 @@ impl Context {
 
     pub fn with_protocol_config(mut self, protocol_config: ConsensusProtocolConfig) -> Self {
         self.protocol_config = protocol_config;
+        self
+    }
+
+    pub fn with_block_witness_handler(mut self, handler: Arc<dyn BlockWitnessHandler>) -> Self {
+        self.block_witness_handler = Some(handler);
         self
     }
 

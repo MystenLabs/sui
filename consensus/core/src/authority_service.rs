@@ -20,6 +20,7 @@ use crate::{
     block::{BlockAPI as _, ExtendedBlock, GENESIS_ROUND, SignedBlock, VerifiedBlock},
     block_sync_service::BlockSyncService,
     block_verifier::BlockVerifier,
+    block_witness::attach_received_witness,
     commit::{CommitRange, TrustedCommit},
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
     context::Context,
@@ -28,6 +29,7 @@ use crate::{
     error::{ConsensusError, ConsensusResult},
     network::{
         BlockStream, ExtendedSerializedBlock, PeerId, SerializedBlockForm, ValidatorNetworkService,
+        serialized_witness,
     },
     round_tracker::RoundTracker,
     synchronizer::SynchronizerHandle,
@@ -162,6 +164,7 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         let SerializedBlockForm::Full(serialized_bytes) = serialized_block.block else {
             return Err(ConsensusError::UnexpectedBlockForm);
         };
+        let witness = serialized_block.witness;
         let signed_block: SignedBlock =
             bcs::from_bytes(&serialized_bytes).map_err(ConsensusError::MalformedBlock)?;
 
@@ -185,18 +188,23 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         // Reject blocks failing parsing and validations.
         let block_verifier = self.block_verifier.clone();
         let serialized = serialized_bytes.clone();
-        let (verified_block, reject_txn_votes) =
-            spawn_blocking(move || block_verifier.verify_and_vote(signed_block, serialized))
-                .await?
-                .tap_err(|e| {
-                    self.context
-                        .metrics
-                        .node_metrics
-                        .invalid_blocks
-                        .with_label_values(&[peer_hostname.as_str(), "handle_send_block", e.name()])
-                        .inc();
-                    info!("Invalid block from {}: {}", peer, e);
-                })?;
+        let context = self.context.clone();
+        let (verified_block, reject_txn_votes) = spawn_blocking(move || {
+            let (block, reject_txn_votes) =
+                block_verifier.verify_and_vote(signed_block, serialized)?;
+            let block = attach_received_witness(&context, block, witness, "handle_send_block");
+            Ok::<_, ConsensusError>((block, reject_txn_votes))
+        })
+        .await?
+        .tap_err(|e| {
+            self.context
+                .metrics
+                .node_metrics
+                .invalid_blocks
+                .with_label_values(&[peer_hostname.as_str(), "handle_send_block", e.name()])
+                .inc();
+            info!("Invalid block from {}: {}", peer, e);
+        })?;
         let excluded_ancestors = self
             .parse_excluded_ancestors(peer, &verified_block, serialized_block.excluded_ancestors)
             .tap_err(|e| {
@@ -385,6 +393,7 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
                     .map(|block| ExtendedSerializedBlock {
                         block: SerializedBlockForm::Full(block.serialized().clone()),
                         excluded_ancestors: vec![],
+                        witness: serialized_witness(&block),
                     }),
             )
         };
@@ -436,7 +445,7 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
 
         // Delegate to BlockSyncService
         self.block_sync_service
-            .fetch_blocks(block_refs, fetch_after_rounds, fetch_missing_ancestors)
+            .fetch_blocks_with_witnesses(block_refs, fetch_after_rounds, fetch_missing_ancestors)
             .await
     }
 
@@ -963,6 +972,7 @@ mod tests {
         let serialized = ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(input_block.serialized().clone()),
             excluded_ancestors: vec![],
+            witness: None,
         };
 
         tokio::spawn({
@@ -988,6 +998,7 @@ mod tests {
         let extended_block = ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(invalid_block.serialized().clone()),
             excluded_ancestors: vec![],
+            witness: None,
         };
         service
             .handle_send_block(
@@ -1002,6 +1013,7 @@ mod tests {
         let slim_block = ExtendedSerializedBlock {
             block: SerializedBlockForm::Slim(Bytes::from_static(b"slim")),
             excluded_ancestors: vec![],
+            witness: None,
         };
         let result = service
             .handle_send_block(context.committee.to_authority_index(0).unwrap(), slim_block)
@@ -1025,6 +1037,7 @@ mod tests {
         let extended_block = ExtendedSerializedBlock {
             block: SerializedBlockForm::Full(input_block.serialized().clone()),
             excluded_ancestors: invalid_excluded_ancestors,
+            witness: None,
         };
         service
             .handle_send_block(

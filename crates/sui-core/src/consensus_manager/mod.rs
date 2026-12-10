@@ -412,6 +412,7 @@ impl ConsensusManager {
             parameters.clone(),
             consensus_protocol_config,
             self.protocol_keypair.clone(),
+            None,
             self.network_keypair.clone(),
             Arc::new(Clock::default()),
             Arc::new(tx_validator.clone()),
@@ -420,6 +421,7 @@ impl ConsensusManager {
             registry.clone(),
             *boot_counter,
             randomness_signature_handler,
+            None,
         )
         .await;
         let client = pool_context

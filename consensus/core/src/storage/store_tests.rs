@@ -379,3 +379,45 @@ async fn read_and_scan_commits(
         assert_eq!(scanned_commits, written_commits,);
     }
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_store_block_witnesses(
+    #[values(new_rocksdb_teststore(), new_mem_teststore())] test_store: TestStore,
+) {
+    use std::sync::Arc;
+
+    use consensus_config::{PqKeyPair, PqScheme};
+    use rand::{SeedableRng, rngs::StdRng};
+    use shared_crypto::signed_info::{SignedClass, SignedInfos};
+
+    use crate::block_witness::{BlockWitness, block_hash};
+
+    let store = test_store.store();
+    let keypair = PqKeyPair::generate(PqScheme::MlDsa65, &mut StdRng::from_seed([3; 32]));
+    let witnessed = VerifiedBlock::new_for_test(TestBlock::new(1, 0).build());
+    let infos = SignedInfos::new(0).with(SignedClass::ConsensusBlock, block_hash(&witnessed));
+    let witness = BlockWitness::sign(infos, &keypair);
+    let witnessed = witnessed.with_witness(Arc::new(witness.clone()));
+    let bare = VerifiedBlock::new_for_test(TestBlock::new(1, 1).build());
+    store
+        .write(WriteBatch::default().blocks(vec![witnessed.clone(), bare.clone()]))
+        .unwrap();
+
+    let read = store
+        .read_blocks(&[witnessed.reference(), bare.reference()])
+        .unwrap();
+    let read_witness = read[0].as_ref().unwrap().witness().unwrap();
+    assert_eq!(read_witness.serialized(), witness.serialized());
+    assert_eq!(read_witness.infos(), witness.infos());
+    assert!(read[1].as_ref().unwrap().witness().is_none());
+
+    // Scans read the witnesses too.
+    let scanned = store
+        .scan_blocks_by_author(AuthorityIndex::new_for_test(0), 1)
+        .unwrap();
+    assert_eq!(
+        scanned[0].witness().unwrap().serialized(),
+        witness.serialized()
+    );
+}

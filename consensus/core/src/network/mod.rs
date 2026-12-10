@@ -394,6 +394,8 @@ pub(crate) struct ExtendedSerializedBlock {
     pub(crate) block: SerializedBlockForm,
     // Serialized BlockRefs that are excluded from the blocks ancestors.
     pub(crate) excluded_ancestors: Vec<Vec<u8>>,
+    // The serialized post-quantum witness of the block, if the sender has one.
+    pub(crate) witness: Option<Bytes>,
 }
 
 /// Wire framing for one block on live subscription streams, carried inside a bytes
@@ -402,6 +404,9 @@ pub(crate) struct ExtendedSerializedBlock {
 pub(crate) struct SerializedBlockEnvelope {
     #[prost(oneof = "SerializedBlockForm", tags = "1, 2")]
     pub(crate) block: Option<SerializedBlockForm>,
+    /// The serialized post-quantum witness of the block. Empty if the sender has none.
+    #[prost(bytes = "bytes", tag = "3")]
+    pub(crate) witness: Bytes,
 }
 
 /// Which representation of a block a payload holds.
@@ -418,7 +423,12 @@ pub(crate) enum SerializedBlockForm {
 
 impl SerializedBlockEnvelope {
     pub(crate) fn encode_form(form: SerializedBlockForm) -> Bytes {
-        Self { block: Some(form) }.encode_to_vec().into()
+        Self {
+            block: Some(form),
+            witness: Bytes::new(),
+        }
+        .encode_to_vec()
+        .into()
     }
 
     pub(crate) fn decode_form(bytes: &[u8]) -> ConsensusResult<SerializedBlockForm> {
@@ -436,6 +446,7 @@ impl SerializedBlockEnvelope {
 impl From<ExtendedBlock> for ExtendedSerializedBlock {
     fn from(extended_block: ExtendedBlock) -> Self {
         Self {
+            witness: serialized_witness(&extended_block.block),
             block: SerializedBlockForm::Full(extended_block.block.serialized().clone()),
             excluded_ancestors: extended_block
                 .excluded_ancestors
@@ -450,6 +461,55 @@ impl From<ExtendedBlock> for ExtendedSerializedBlock {
                 .collect(),
         }
     }
+}
+
+/// The serialized witness of `block`, if it has one.
+pub(crate) fn serialized_witness(block: &VerifiedBlock) -> Option<Bytes> {
+    block.witness().map(|witness| witness.serialized().clone())
+}
+
+/// Encodes one block of a `fetch_blocks` or `fetch_latest_blocks` response of the validator
+/// service. With block witnesses enabled, each block travels in a [`SerializedBlockEnvelope`] with
+/// its witness, the framing that slim propagation uses on the subscription stream. Otherwise the
+/// payload is the serialized `SignedBlock`. The observer service always sends the serialized
+/// `SignedBlock`.
+pub(crate) fn encode_fetched_block(context: &Context, block: &VerifiedBlock) -> Bytes {
+    if !context.protocol_config.pq_block_witnesses() {
+        return block.serialized().clone();
+    }
+    SerializedBlockEnvelope {
+        block: Some(SerializedBlockForm::Full(block.serialized().clone())),
+        witness: serialized_witness(block).unwrap_or_default(),
+    }
+    .encode_to_vec()
+    .into()
+}
+
+/// Inverse of [`encode_fetched_block`]. `from_validator_service` says whether the validator service
+/// of the peer sent the payload: a validator asks other validators through it, and everything else
+/// goes through the observer service. Returns the serialized `SignedBlock` and the serialized
+/// witness, if the peer sent one.
+pub(crate) fn decode_fetched_block(
+    context: &Context,
+    from_validator_service: bool,
+    payload: Bytes,
+) -> ConsensusResult<(Bytes, Option<Bytes>)> {
+    if !from_validator_service || !context.protocol_config.pq_block_witnesses() {
+        return Ok((payload, None));
+    }
+    let envelope =
+        SerializedBlockEnvelope::decode(payload).map_err(ConsensusError::MalformedBlockEnvelope)?;
+    let Some(SerializedBlockForm::Full(block)) = envelope.block else {
+        return Err(ConsensusError::UnexpectedBlockForm);
+    };
+    let witness = (!envelope.witness.is_empty()).then_some(envelope.witness);
+    Ok((block, witness))
+}
+
+/// Whether a request of this node to `peer` goes to the peer's validator service. It mirrors the
+/// routing of [`SynchronizerClient`] and [`CommitSyncerClient`].
+pub(crate) fn uses_validator_service(context: &Context, peer: &PeerId) -> bool {
+    context.is_validator() && matches!(peer, PeerId::Validator(_))
 }
 
 /// Attempts to convert a multiaddr of the form `/[ip4,ip6,dns]/{}/udp/{port}` into

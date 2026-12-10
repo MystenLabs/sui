@@ -15,6 +15,7 @@ use crate::{
         Block, BlockAPI, BlockTransactionVotes, BlockV1, BlockV2, BlockV3, ExtendedBlock,
         GENESIS_ROUND, SignedBlock, Slot, VerifiedBlock, max_transaction_vote_targets,
     },
+    block_witness::{WitnessSigner, witness_infos},
     context::Context,
     dag_state::DagState,
     leader_schedule_v3::NextCommitLeaderSchedule,
@@ -74,6 +75,7 @@ pub(crate) struct ValidatorProposer {
     propagation_delay: Round,
     last_included_ancestors: Vec<Option<BlockRef>>,
     block_signer: ProtocolKeyPair,
+    witness_signer: Option<WitnessSigner>,
     last_known_proposed_round: Option<Round>,
     ancestor_state_manager: AncestorStateManager,
     round_tracker: Arc<RwLock<RoundTracker>>,
@@ -88,6 +90,7 @@ impl ValidatorProposer {
         transaction_pool: Arc<dyn TransactionPool>,
         transaction_vote_tracker: TransactionVoteTracker,
         block_signer: ProtocolKeyPair,
+        witness_signer: Option<WitnessSigner>,
         last_known_proposed_round: Option<Round>,
         ancestor_state_manager: AncestorStateManager,
         round_tracker: Arc<RwLock<RoundTracker>>,
@@ -101,6 +104,7 @@ impl ValidatorProposer {
             propagation_delay: 0,
             last_included_ancestors,
             block_signer,
+            witness_signer,
             last_known_proposed_round,
             ancestor_state_manager,
             round_tracker,
@@ -653,7 +657,13 @@ impl Proposer for ValidatorProposer {
             .proposed_block_size
             .observe(serialized.len() as f64);
         // Own blocks are assumed to be valid.
-        let verified_block = VerifiedBlock::new_verified(signed_block, serialized);
+        let mut verified_block = VerifiedBlock::new_verified(signed_block, serialized);
+
+        if let Some(witness_signer) = &self.witness_signer {
+            let infos = witness_infos(&self.context, &verified_block);
+            let witness = witness_signer.sign(&self.context, &verified_block, infos);
+            verified_block = verified_block.with_witness(Arc::new(witness));
+        }
 
         // Record the interval from last proposal.
         let last_proposed_block = self.last_proposed_block();

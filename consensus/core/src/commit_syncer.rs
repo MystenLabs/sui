@@ -49,6 +49,7 @@ use crate::{
     CommitIndex, ConsumerMonitor,
     block::{BlockAPI, ExtendedBlock, SignedBlock, VerifiedBlock},
     block_verifier::BlockVerifier,
+    block_witness::attach_received_witness,
     commit::{
         CertifiedCommit, CertifiedCommits, Commit, CommitAPI as _, CommitDigest, CommitRange,
         CommitRef, TrustedCommit,
@@ -58,7 +59,10 @@ use crate::{
     core_thread::CoreThreadDispatcher,
     dag_state::DagState,
     error::{ConsensusError, ConsensusResult},
-    network::{CommitSyncerClient, ObserverNetworkClient, PeerId, ValidatorNetworkClient},
+    network::{
+        CommitSyncerClient, ObserverNetworkClient, PeerId, ValidatorNetworkClient,
+        decode_fetched_block, uses_validator_service,
+    },
     peers_pool::PeersPool,
     round_tracker::RoundTracker,
     stake_aggregator::{QuorumThreshold, StakeAggregator},
@@ -637,6 +641,15 @@ where
                         });
                     }
                     // 6. Verify returned blocks have valid formats.
+                    let from_validator_service = uses_validator_service(&inner.context, &peer);
+                    let (serialized_blocks, witnesses): (Vec<_>, Vec<_>) = serialized_blocks
+                        .into_iter()
+                        .map(|payload| {
+                            decode_fetched_block(&inner.context, from_validator_service, payload)
+                        })
+                        .collect::<ConsensusResult<Vec<_>>>()?
+                        .into_iter()
+                        .unzip();
                     let signed_blocks = serialized_blocks
                         .iter()
                         .map(|serialized| {
@@ -648,10 +661,12 @@ where
                     // 7. Verify the returned blocks match the requested block refs.
                     // If they do match, the returned blocks can be considered verified as well.
                     let mut blocks = Vec::new();
-                    for ((requested_block_ref, signed_block), serialized) in request_block_refs
-                        .iter()
-                        .zip_debug_eq(signed_blocks)
-                        .zip_debug_eq(serialized_blocks)
+                    for (((requested_block_ref, signed_block), serialized), witness) in
+                        request_block_refs
+                            .iter()
+                            .zip_debug_eq(signed_blocks)
+                            .zip_debug_eq(serialized_blocks)
+                            .zip_debug_eq(witnesses)
                     {
                         let signed_block_digest = VerifiedBlock::compute_digest(&serialized);
                         let received_block_ref = BlockRef::new(
@@ -666,9 +681,24 @@ where
                                 received: received_block_ref,
                             });
                         }
-                        blocks.push(VerifiedBlock::new_verified(signed_block, serialized));
+                        let block = VerifiedBlock::new_verified(signed_block, serialized);
+                        blocks.push((block, witness));
                     }
-                    Ok(blocks)
+                    // Verify the witnesses off the async runtime: a chunk can hold
+                    // max_blocks_per_fetch post-quantum signatures.
+                    if blocks.iter().all(|(_, witness)| witness.is_none()) {
+                        return Ok(blocks.into_iter().map(|(block, _)| block).collect());
+                    }
+                    let context = inner.context.clone();
+                    spawn_blocking(move || {
+                        blocks
+                            .into_iter()
+                            .map(|(block, witness)| {
+                                attach_received_witness(&context, block, witness, "commit_syncer")
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
                 }
             })
             .collect();

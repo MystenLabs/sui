@@ -7,7 +7,7 @@ use std::{
 };
 
 use consensus_config::{
-    Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey, Parameters,
+    Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey, Parameters, PqKeyPair,
     ProtocolKeyPair,
 };
 use consensus_types::block::Round;
@@ -24,6 +24,7 @@ use crate::{
     block_manager::BlockManager,
     block_sync_service::BlockSyncService,
     block_verifier::SignedBlockVerifier,
+    block_witness::{BlockWitnessHandler, WitnessSigner},
     commit_observer::CommitObserver,
     commit_syncer::{CommitSyncer, CommitSyncerHandle},
     commit_vote_monitor::CommitVoteMonitor,
@@ -68,6 +69,9 @@ impl ConsensusAuthority {
         protocol_config: ConsensusProtocolConfig,
         // Only required for validator nodes. Observer nodes don't have a protocol keypair.
         protocol_keypair: Option<ProtocolKeyPair>,
+        // The validator's post-quantum keypair. It signs block witnesses only if the protocol
+        // config enables them and the committee lists its public key for this authority.
+        pq_keypair: Option<PqKeyPair>,
         network_keypair: NetworkKeyPair,
         clock: Arc<Clock>,
         transaction_verifier: Arc<dyn TransactionVerifier>,
@@ -81,6 +85,8 @@ impl ConsensusAuthority {
         // When `boot_counter` is 0, `ConsensusAuthority` will initiate the process of amnesia recovery if that's enabled in the parameters.
         boot_counter: u64,
         randomness_signature_handler: Option<Arc<dyn RandomnessSignatureHandler>>,
+        // Connects block witnesses to data outside of consensus, such as checkpoints.
+        block_witness_handler: Option<Arc<dyn BlockWitnessHandler>>,
     ) -> Self {
         match network_type {
             NetworkType::Tonic => {
@@ -90,6 +96,7 @@ impl ConsensusAuthority {
                     parameters,
                     protocol_config,
                     protocol_keypair,
+                    pq_keypair,
                     network_keypair,
                     clock,
                     transaction_verifier,
@@ -98,6 +105,7 @@ impl ConsensusAuthority {
                     registry,
                     boot_counter,
                     randomness_signature_handler,
+                    block_witness_handler,
                 )
                 .await;
                 Self::WithTonic(authority)
@@ -196,6 +204,7 @@ where
         parameters: Parameters,
         protocol_config: ConsensusProtocolConfig,
         protocol_keypair: Option<ProtocolKeyPair>,
+        pq_keypair: Option<PqKeyPair>,
         network_keypair: NetworkKeyPair,
         clock: Arc<Clock>,
         transaction_verifier: Arc<dyn TransactionVerifier>,
@@ -204,6 +213,7 @@ where
         registry: Registry,
         boot_counter: u64,
         randomness_signature_handler: Option<Arc<dyn RandomnessSignatureHandler>>,
+        block_witness_handler: Option<Arc<dyn BlockWitnessHandler>>,
     ) -> Self {
         let metrics = initialise_metrics(registry);
 
@@ -252,7 +262,7 @@ where
         );
         info!("Consensus parameters: {:?}", parameters);
         info!("Consensus committee: {:?}", committee);
-        let context = Arc::new(Context::new(
+        let mut context = Context::new(
             epoch_start_timestamp_ms,
             own_index,
             committee,
@@ -260,7 +270,13 @@ where
             protocol_config,
             metrics,
             clock,
-        ));
+        );
+        if let Some(handler) = block_witness_handler {
+            context = context.with_block_witness_handler(handler);
+        }
+        let context = Arc::new(context);
+        // The post-quantum keypair, like the protocol keypair, is kept only in Core.
+        let witness_signer = WitnessSigner::new(&context, pq_keypair);
         let start_time = Instant::now();
 
         context
@@ -375,6 +391,7 @@ where
                 commit_observer,
                 core_signals,
                 protocol_keypair.expect("protocol keypair is required when running as validator"),
+                witness_signer,
                 dag_state.clone(),
                 sync_last_known_own_block,
                 round_tracker.clone(),
@@ -713,6 +730,7 @@ mod tests {
 
     use consensus_config::{
         AuthorityIndex, ObserverParameters, Parameters, PeerRecord, local_committee_and_keys,
+        local_committee_and_keys_with_pq_keys,
     };
     use mysten_metrics::RegistryService;
     use mysten_metrics::monitored_mpsc::UnboundedReceiver;
@@ -723,9 +741,14 @@ mod tests {
     use tokio::time::{sleep, timeout};
     use typed_store::DBMetrics;
 
+    use shared_crypto::{
+        merkle_accumulator::MerkleAccumulator,
+        signed_info::{SignedClass, SignedHash, SignedInfo},
+    };
+
     use super::*;
     use crate::{
-        CommittedSubDag,
+        BlockWitness, CommittedSubDag,
         block::{BlockAPI as _, GENESIS_ROUND},
         transaction::{NoopTransactionVerifier, Priority},
     };
@@ -758,6 +781,7 @@ mod tests {
             parameters,
             ConsensusProtocolConfig::for_testing(),
             Some(protocol_keypair),
+            None,
             network_keypair,
             Arc::new(Clock::default()),
             Arc::new(txn_verifier),
@@ -765,6 +789,7 @@ mod tests {
             commit_consumer,
             registry,
             0,
+            None,
             None,
         )
         .await;
@@ -774,6 +799,112 @@ mod tests {
         assert_eq!(authority.context().committee.size(), 1);
 
         authority.stop().await;
+    }
+
+    /// Records the witnesses that consensus passes to sui-core, and signs a fixed checkpoint entry.
+    struct RecordingWitnessHandler {
+        checkpoint: SignedInfo,
+        witnesses: parking_lot::Mutex<Vec<(AuthorityIndex, Arc<BlockWitness>)>>,
+    }
+
+    impl BlockWitnessHandler for RecordingWitnessHandler {
+        fn signed_infos(&self) -> Vec<(SignedClass, SignedInfo)> {
+            vec![(SignedClass::Checkpoint, self.checkpoint.clone())]
+        }
+
+        fn on_witness(&self, author: AuthorityIndex, witness: &Arc<BlockWitness>) {
+            self.witnesses.lock().push((author, witness.clone()));
+        }
+    }
+
+    /// Authorities 0, 1 and 2 have post-quantum keys and sign a witness for every block. Every
+    /// authority verifies the witnesses, keeps them with the blocks, and passes them to its handler.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_committee_with_block_witnesses() {
+        telemetry_subscribers::init_for_testing();
+        let db_registry = Registry::new();
+        DBMetrics::init(RegistryService::new(db_registry));
+
+        let has_pq_key = [true, true, true, false];
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &has_pq_key);
+        let mut protocol_config = ConsensusProtocolConfig::for_testing();
+        protocol_config.set_pq_block_witnesses_for_testing(true);
+        let temp_dirs = (0..4).map(|_| TempDir::new().unwrap()).collect::<Vec<_>>();
+        let checkpoint = MerkleAccumulator::from_leaves(&[SignedHash::new([7; 32])]).signed_info();
+
+        let mut authorities = vec![];
+        let mut receivers = vec![];
+        let mut handlers = vec![];
+        for (index, _) in committee.authorities() {
+            let (network_keypair, protocol_keypair, pq_keypair) = keypairs[index].clone();
+            let (commit_consumer, commit_receiver) = CommitConsumerArgs::new(0, 0);
+            let handler = Arc::new(RecordingWitnessHandler {
+                checkpoint: checkpoint.clone(),
+                witnesses: Default::default(),
+            });
+            let authority = ConsensusAuthority::start(
+                NetworkType::Tonic,
+                0,
+                committee.clone(),
+                Parameters {
+                    db_path: temp_dirs[index.value()].path().to_path_buf(),
+                    ..Default::default()
+                },
+                protocol_config.clone(),
+                Some(protocol_keypair),
+                pq_keypair,
+                network_keypair,
+                Arc::new(Clock::default()),
+                Arc::new(NoopTransactionVerifier {}),
+                None,
+                commit_consumer,
+                Registry::new(),
+                0,
+                None,
+                Some(handler.clone()),
+            )
+            .await;
+            authorities.push(authority);
+            receivers.push(commit_receiver);
+            handlers.push(handler);
+        }
+
+        for receiver in &mut receivers {
+            let mut witnessed_per_author = [0usize; 4];
+            while witnessed_per_author[..3].iter().any(|count| *count < 3) {
+                let subdag = timeout(Duration::from_secs(10), receiver.recv())
+                    .await
+                    .expect("Commits should advance")
+                    .unwrap();
+                for block in subdag.blocks.iter().filter(|b| b.round() > GENESIS_ROUND) {
+                    let author = block.author().value();
+                    if let Some(witness) = block.witness() {
+                        assert!(
+                            has_pq_key[author],
+                            "block {block} of an author without a key"
+                        );
+                        assert_eq!(witness.infos().get(SignedClass::Checkpoint), &checkpoint);
+                        witnessed_per_author[author] += 1;
+                    }
+                }
+            }
+        }
+
+        for handler in &handlers {
+            let witnesses = handler.witnesses.lock();
+            for (author, has_key) in has_pq_key.iter().enumerate() {
+                let count = witnesses
+                    .iter()
+                    .filter(|(a, _)| a.value() == author)
+                    .count();
+                assert_eq!(count > 0, *has_key, "author {author}: {count} witnesses");
+            }
+        }
+
+        for authority in authorities {
+            authority.stop().await;
+        }
     }
 
     #[rstest]
@@ -800,6 +931,7 @@ mod tests {
             committee.clone(),
             parameters,
             ConsensusProtocolConfig::for_testing(),
+            None,
             None, // No protocol keypair for observer node
             network_keypair,
             Arc::new(Clock::default()),
@@ -808,6 +940,7 @@ mod tests {
             commit_consumer,
             registry,
             0,
+            None,
             None,
         )
         .await;
@@ -917,6 +1050,7 @@ mod tests {
             committee.clone(),
             observer_parameters,
             protocol_config.clone(),
+            None,
             None, // No protocol keypair for observer
             observer_network_keypair,
             Arc::new(Clock::default()),
@@ -925,6 +1059,7 @@ mod tests {
             observer_commit_consumer,
             Registry::new(),
             0,
+            None,
             None,
         )
         .await;
@@ -1355,6 +1490,7 @@ mod tests {
             parameters,
             protocol_config,
             Some(protocol_keypair),
+            None,
             network_keypair,
             Arc::new(Clock::default()),
             Arc::new(txn_verifier),
@@ -1362,6 +1498,7 @@ mod tests {
             commit_consumer,
             registry,
             boot_counter,
+            None,
             None,
         )
         .await;

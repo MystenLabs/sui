@@ -239,6 +239,9 @@ impl DagState {
         recovered_blocks.sort_by_key(|b| b.reference());
         for block in &recovered_blocks {
             state.update_block_metadata(block);
+            // The witness trackers keep their entries in memory. The stored witnesses of the
+            // recovered blocks restore them.
+            state.observe_witness(block);
         }
 
         if let Some(last_commit) = last_commit {
@@ -358,6 +361,7 @@ impl DagState {
             }
         }
         self.update_block_metadata(&block);
+        self.observe_witness(&block);
         self.blocks_to_write.push(block);
         let source = if self.context.own_index == block_ref.author {
             "own"
@@ -370,6 +374,16 @@ impl DagState {
             .accepted_blocks
             .with_label_values(&[source])
             .inc();
+    }
+
+    /// Passes the witness of an accepted block to the witness handler.
+    fn observe_witness(&mut self, block: &VerifiedBlock) {
+        let Some(witness) = block.witness() else {
+            return;
+        };
+        if let Some(handler) = &self.context.block_witness_handler {
+            handler.on_witness(block.author(), witness);
+        }
     }
 
     /// Updates internal metadata for a block.

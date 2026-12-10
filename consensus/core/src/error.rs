@@ -25,6 +25,9 @@ pub enum ConsensusError {
     #[error("Error decoding block envelope: {0}")]
     MalformedBlockEnvelope(prost::DecodeError),
 
+    #[error("Error deserializing a stored block witness: {0}")]
+    MalformedBlockWitness(String),
+
     #[error("Error deserializing commit: {0}")]
     MalformedCommit(bcs::Error),
 

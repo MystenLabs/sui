@@ -416,11 +416,13 @@ mod test {
                     ExtendedSerializedBlock {
                         block: SerializedBlockForm::Slim(Bytes::from(vec![2u8; 8])),
                         excluded_ancestors: vec![],
+                        witness: None,
                     }
                 } else {
                     ExtendedSerializedBlock {
                         block: SerializedBlockForm::Full(Bytes::from(vec![1u8; 8])),
                         excluded_ancestors: vec![],
+                        witness: None,
                     }
                 };
                 Some((block, i.wrapping_add(1)))
@@ -505,6 +507,7 @@ mod test {
                 ExtendedSerializedBlock {
                     block: SerializedBlockForm::Full(Bytes::from(vec![1u8; 8])),
                     excluded_ancestors: vec![],
+                    witness: None,
                 }
             );
         }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 
 use crate::{
+    block_witness::BlockWitness,
     commit::CommitVote,
     context::Context,
     ensure,
@@ -574,6 +575,9 @@ pub struct VerifiedBlock {
     // Cached Block digest and serialized SignedBlock, to avoid re-computing these values.
     digest: BlockDigest,
     serialized: Bytes,
+
+    // The verified post-quantum witness of the block, if it has one. The digest does not cover it.
+    witness: Option<Arc<BlockWitness>>,
 }
 
 impl VerifiedBlock {
@@ -584,6 +588,7 @@ impl VerifiedBlock {
             block: Arc::new(signed_block),
             digest,
             serialized,
+            witness: None,
         }
     }
 
@@ -602,7 +607,20 @@ impl VerifiedBlock {
             block: Arc::new(signed_block),
             digest,
             serialized,
+            witness: None,
         }
+    }
+
+    /// Attaches a witness. The caller must have verified it, or read it from storage, where only
+    /// verified witnesses are written.
+    pub(crate) fn with_witness(mut self, witness: Arc<BlockWitness>) -> Self {
+        self.witness = Some(witness);
+        self
+    }
+
+    /// The post-quantum witness of the block, if this node has one.
+    pub fn witness(&self) -> Option<&Arc<BlockWitness>> {
+        self.witness.as_ref()
     }
 
     /// Returns reference to the block.

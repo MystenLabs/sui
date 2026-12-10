@@ -156,6 +156,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
                         Ok(block) => Some(ExtendedSerializedBlock {
                             block,
                             excluded_ancestors: response.excluded_ancestors,
+                            witness: (!response.witness.is_empty()).then_some(response.witness),
                         }),
                         // A payload that does not frame as an envelope is a peer or
                         // configuration fault, not an invalid block. Ending the stream
@@ -389,6 +390,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         let mut client = self.get_client(peer, timeout).await?;
         let mut request = Request::new(SendBlockRequest {
             block: block.serialized().clone(),
+            witness: super::serialized_witness(block).unwrap_or_default(),
         });
         request.set_timeout(timeout);
         client
@@ -607,12 +609,13 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
         else {
             return Err(tonic::Status::internal("PeerInfo not found"));
         };
-        let block = request.into_inner().block;
+        let request = request.into_inner();
         // The unicast send path stays raw full SignedBlock bytes; only the live
         // subscription stream uses the envelope framing.
         let block = ExtendedSerializedBlock {
-            block: SerializedBlockForm::Full(block),
+            block: SerializedBlockForm::Full(request.block),
             excluded_ancestors: vec![],
+            witness: (!request.witness.is_empty()).then_some(request.witness),
         };
         self.service()?
             .handle_send_block(peer_index, block)
@@ -667,6 +670,7 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
                         context.protocol_config.slim_block_propagation_enabled(),
                     )?,
                     excluded_ancestors: block.excluded_ancestors,
+                    witness: block.witness.unwrap_or_default(),
                 };
                 // Pre-compression payload bytes by form, so the saving from the
                 // slim form is measurable independently of zstd below. With slim
@@ -1412,6 +1416,9 @@ pub(crate) struct SendBlockRequest {
     // Serialized SignedBlock.
     #[prost(bytes = "bytes", tag = "1")]
     block: Bytes,
+    // Serialized post-quantum witness of the block. Empty if the sender has none.
+    #[prost(bytes = "bytes", tag = "2")]
+    witness: Bytes,
 }
 
 #[derive(Clone, prost::Message)]
@@ -1466,6 +1473,9 @@ pub(crate) struct SubscribeBlocksResponse {
     // Serialized BlockRefs that are excluded from the blocks ancestors.
     #[prost(bytes = "vec", repeated, tag = "2")]
     excluded_ancestors: Vec<Vec<u8>>,
+    // Serialized post-quantum witness of the block. Empty if the sender has none.
+    #[prost(bytes = "bytes", tag = "3")]
+    witness: Bytes,
 }
 
 #[derive(Clone, prost::Message)]
