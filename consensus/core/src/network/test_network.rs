@@ -91,9 +91,9 @@ impl ValidatorNetworkService for Mutex<TestService> {
         &self,
         peer: AuthorityIndex,
         commit_range: CommitRange,
-    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>)> {
+    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>, Option<Bytes>)> {
         self.lock().handle_fetch_commits.push((peer, commit_range));
-        Ok((vec![], vec![]))
+        Ok((vec![], vec![], None))
     }
 
     async fn handle_fetch_latest_blocks(

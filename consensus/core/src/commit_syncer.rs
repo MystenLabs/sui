@@ -54,6 +54,7 @@ use crate::{
         CertifiedCommit, CertifiedCommits, Commit, CommitAPI as _, CommitDigest, CommitRange,
         CommitRef, TrustedCommit,
     },
+    commit_tree::{pq_commit_certification, verify_commit_certificate},
     commit_vote_monitor::CommitVoteMonitor,
     context::Context,
     core_thread::CoreThreadDispatcher,
@@ -568,10 +569,15 @@ where
             .await?;
 
         // 1. Fetch commits in the commit range from the target authority.
-        let (serialized_commits, serialized_blocks) = inner
+        let (serialized_commits, serialized_blocks, commit_certificate) = inner
             .network_client
             .fetch_commits(target_peer.clone(), commit_range.clone(), timeout)
             .await?;
+        // Validators certify commits for each other with post-quantum witnesses when they can.
+        // The observer service sends no certificates.
+        let commit_certificate = (pq_commit_certification(&inner.context)
+            && uses_validator_service(&inner.context, &target_peer))
+        .then_some(commit_certificate);
 
         // 2. Verify the response contains blocks that can certify the last returned commit,
         // and the returned commits are chained by digests, so earlier commits are certified
@@ -588,6 +594,7 @@ where
                     commit_range,
                     serialized_commits,
                     serialized_blocks,
+                    commit_certificate,
                 )
             }
         })
@@ -857,6 +864,7 @@ impl<VC: ValidatorNetworkClient, OC: ObserverNetworkClient> Inner<VC, OC> {
         commit_range: CommitRange,
         serialized_commits: Vec<Bytes>,
         serialized_vote_blocks: Vec<Bytes>,
+        commit_certificate: Option<Bytes>,
     ) -> ConsensusResult<(
         Vec<TrustedCommit>,
         Vec<(VerifiedBlock, Vec<TransactionIndex>)>,
@@ -919,8 +927,29 @@ impl<VC: ValidatorNetworkClient, OC: ObserverNetworkClient> Inner<VC, OC> {
             commit_certifying_blocks.push((block, reject_transaction_votes));
         }
 
-        // Check if the end commit has enough votes.
-        if !stake_aggregator.reached_threshold(&context.committee) {
+        let metrics = &context.metrics.node_metrics;
+        if let Some(commit_certificate) = commit_certificate {
+            // The post-quantum certificate certifies the end commit, and the votes in the
+            // Ed25519-signed certifier blocks do not decide.
+            verify_commit_certificate(context, end_commit_ref, &commit_certificate).map_err(
+                |reason| ConsensusError::InvalidCommitCertificate {
+                    peer: peer.clone(),
+                    reason,
+                },
+            )?;
+            if !stake_aggregator.reached_threshold(&context.committee) {
+                debug!(
+                    "Commit {end_commit_ref} is certified by witnesses, and its votes from {peer} \
+                     hold stake {} only",
+                    stake_aggregator.stake()
+                );
+                metrics.commit_sync_pq_certified_without_vote_quorum.inc();
+            }
+            metrics
+                .commit_sync_pq_certified_commits
+                .inc_by(commits.len() as u64);
+        } else if !stake_aggregator.reached_threshold(&context.committee) {
+            // Check if the end commit has enough votes.
             return Err(ConsensusError::NotEnoughCommitVotes {
                 stake: stake_aggregator.stake(),
                 peer,
@@ -995,7 +1024,7 @@ mod tests {
             _peer: AuthorityIndex,
             _commit_range: CommitRange,
             _timeout: Duration,
-        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
+        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)> {
             unimplemented!("Unimplemented")
         }
 
@@ -1263,6 +1292,107 @@ mod tests {
                 "Observer should be able to use more parallelism than validator's 2/3 limit"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn verify_commits_with_pq_certificates() {
+        use consensus_config::local_committee_and_keys_with_pq_keys;
+        use shared_crypto::{
+            merkle_accumulator::MerkleAccumulator,
+            signed_info::{SignedClass, SignedHash, SignedInfos},
+        };
+
+        use super::Inner;
+        use crate::{
+            block_witness::BlockWitness,
+            commit_tree::{CommitTree, commit_hash},
+            error::ConsensusError,
+            network::PeerId,
+            test_dag_builder::DagBuilder,
+        };
+
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let (context, _) = Context::new_for_test(4);
+        let mut context = context.with_committee(committee);
+        context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        let context = Arc::new(context);
+
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=10).build();
+        let commits = dag_builder
+            .get_sub_dag_and_commits(1..=10)
+            .into_iter()
+            .map(|(_subdag, commit)| commit)
+            .collect::<Vec<_>>();
+        let refs = commits.iter().map(|c| c.reference()).collect::<Vec<_>>();
+        let last = *refs.last().unwrap();
+        let serialized = commits
+            .iter()
+            .map(|c| c.serialized().clone())
+            .collect::<Vec<_>>();
+        let range: CommitRange = (1..=last.index).into();
+
+        // Authorities 0, 1 and 2 sign the tree of all commits.
+        let leaves = refs
+            .iter()
+            .map(|r| commit_hash(r.digest))
+            .collect::<Vec<_>>();
+        let signed_tree = MerkleAccumulator::from_leaves(&leaves)
+            .signed_tree()
+            .unwrap();
+        let mut tree = CommitTree::new(&context, refs.iter().copied());
+        for author in 0..3u32 {
+            let infos = SignedInfos::new(0)
+                .with(
+                    SignedClass::ConsensusBlock,
+                    SignedHash::new([author as u8; 32]),
+                )
+                .with(SignedClass::ConsensusCommit, signed_tree.clone());
+            let keypair = keypairs[author as usize].2.as_ref().unwrap();
+            let witness = Arc::new(BlockWitness::sign(infos, keypair));
+            tree.observe(&context, AuthorityIndex::new_for_test(author), &witness);
+        }
+        let certificate = tree.certificate(&context, last.index).unwrap();
+
+        let peer = PeerId::Validator(AuthorityIndex::new_for_test(0));
+        let verify = |certificate: Option<Bytes>| {
+            Inner::<FakeNetworkClient, FakeNetworkClient>::verify_commits(
+                &context,
+                &NoopBlockVerifier {},
+                peer.clone(),
+                range.clone(),
+                serialized.clone(),
+                vec![],
+                certificate,
+            )
+        };
+
+        // The certificate certifies the commits without any block that votes for them.
+        let (verified, certifier_blocks) = verify(Some(certificate)).unwrap();
+        assert_eq!(verified.len(), commits.len());
+        assert!(certifier_blocks.is_empty());
+        let metrics = &context.metrics.node_metrics;
+        assert_eq!(
+            metrics.commit_sync_pq_certified_commits.get(),
+            commits.len() as u64
+        );
+        assert_eq!(
+            metrics.commit_sync_pq_certified_without_vote_quorum.get(),
+            1
+        );
+        // Without commit sync by certificates, the missing votes fail the response.
+        assert!(matches!(
+            verify(None),
+            Err(ConsensusError::NotEnoughCommitVotes { .. })
+        ));
+        // A certificate that does not verify fails the response.
+        assert!(matches!(
+            verify(Some(Bytes::from_static(b"not a certificate"))),
+            Err(ConsensusError::InvalidCommitCertificate { .. })
+        ));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

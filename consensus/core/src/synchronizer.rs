@@ -1533,7 +1533,7 @@ mod tests {
             _peer: AuthorityIndex,
             _commit_range: crate::commit::CommitRange,
             _timeout: Duration,
-        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
+        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)> {
             unimplemented!("fetch_commits not implemented in mock")
         }
 

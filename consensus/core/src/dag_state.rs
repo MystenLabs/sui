@@ -11,6 +11,7 @@ use std::{
     vec,
 };
 
+use bytes::Bytes;
 use consensus_config::AuthorityIndex;
 use consensus_types::block::{BlockDigest, BlockRef, BlockTimestampMs, Round, TransactionIndex};
 use itertools::Itertools as _;
@@ -442,11 +443,16 @@ impl DagState {
 
     /// The highest commit index that the verified commit trees of a quorum of stake cover. 0 when
     /// block witnesses are disabled.
-    #[cfg(test)]
     pub(crate) fn pq_certified_commit_index(&self) -> CommitIndex {
         self.commit_tree
             .as_ref()
             .map_or(0, |commit_tree| commit_tree.certified_index())
+    }
+
+    /// The serialized certificate of commit `index` for commit sync, if verified commit trees of
+    /// a quorum of stake cover it.
+    pub(crate) fn commit_certificate(&self, index: CommitIndex) -> Option<Bytes> {
+        self.commit_tree.as_ref()?.certificate(&self.context, index)
     }
 
     /// Updates internal metadata for a block.

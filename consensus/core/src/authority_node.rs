@@ -838,7 +838,7 @@ mod tests {
         let mut receivers = vec![];
         let mut handlers = vec![];
         for (index, _) in committee.authorities() {
-            let (network_keypair, protocol_keypair, pq_keypair) = keypairs[index].clone();
+            let (network_keypair, protocol_keypair, pq_keypair) = keypairs[index.value()].clone();
             let (commit_consumer, commit_receiver) = CommitConsumerArgs::new(0, 0);
             let handler = Arc::new(RecordingWitnessHandler {
                 checkpoint: checkpoint.clone(),
@@ -919,6 +919,109 @@ mod tests {
                 assert_eq!(count > 0, *has_key, "author {author}: {count} witnesses");
             }
         }
+
+        for authority in authorities {
+            authority.stop().await;
+        }
+    }
+
+    /// Starts authority `index` with its post-quantum key and with the commit sync parameters of
+    /// `make_authority`, so that it catches up by commit sync after a restart.
+    async fn start_pq_authority(
+        index: AuthorityIndex,
+        db_dir: &TempDir,
+        committee: Committee,
+        keypairs: &[(NetworkKeyPair, ProtocolKeyPair, Option<PqKeyPair>)],
+        protocol_config: ConsensusProtocolConfig,
+        boot_counter: u64,
+    ) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
+        let (network_keypair, protocol_keypair, pq_keypair) = keypairs[index.value()].clone();
+        let (commit_consumer, commit_receiver) = CommitConsumerArgs::new(0, 0);
+        let authority = ConsensusAuthority::start(
+            NetworkType::Tonic,
+            0,
+            committee,
+            Parameters {
+                db_path: db_dir.path().to_path_buf(),
+                dag_state_cached_rounds: 5,
+                commit_sync_parallel_fetches: 2,
+                commit_sync_batch_size: 3,
+                sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+                ..Default::default()
+            },
+            protocol_config,
+            Some(protocol_keypair),
+            pq_keypair,
+            network_keypair,
+            Arc::new(Clock::default()),
+            Arc::new(NoopTransactionVerifier {}),
+            None,
+            commit_consumer,
+            Registry::new(),
+            boot_counter,
+            None,
+            None,
+        )
+        .await;
+        (authority, commit_receiver)
+    }
+
+    /// Every authority has a post-quantum key. An authority that restarts after the others moved
+    /// on catches up by commit sync, and accepts the fetched commits on post-quantum commit
+    /// certificates.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_commit_sync_with_pq_certificates() {
+        telemetry_subscribers::init_for_testing();
+        let db_registry = Registry::new();
+        DBMetrics::init(RegistryService::new(db_registry));
+
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let mut protocol_config = ConsensusProtocolConfig::for_testing();
+        protocol_config.set_pq_block_witnesses_for_testing(true);
+        let temp_dirs = (0..4).map(|_| TempDir::new().unwrap()).collect::<Vec<_>>();
+
+        let mut authorities = vec![];
+        let mut receivers = vec![];
+        for (index, _) in committee.authorities() {
+            let (authority, receiver) = start_pq_authority(
+                index,
+                &temp_dirs[index.value()],
+                committee.clone(),
+                &keypairs,
+                protocol_config.clone(),
+                0,
+            )
+            .await;
+            authorities.push(authority);
+            receivers.push(receiver);
+        }
+
+        // Stop authority 3 while the others commit.
+        let index = committee.to_authority_index(3).unwrap();
+        sleep(Duration::from_secs(2)).await;
+        authorities.pop().unwrap().stop().await;
+        sleep(Duration::from_secs(10)).await;
+
+        let (authority, receiver) = start_pq_authority(
+            index,
+            &temp_dirs[index.value()],
+            committee.clone(),
+            &keypairs,
+            protocol_config.clone(),
+            1,
+        )
+        .await;
+        receivers[index.value()] = receiver;
+        let metrics = authority.context().metrics.clone();
+        timeout(Duration::from_secs(30), async {
+            while metrics.node_metrics.commit_sync_pq_certified_commits.get() == 0 {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("The restarted authority should accept commits on post-quantum certificates");
+        authorities.push(authority);
 
         for authority in authorities {
             authority.stop().await;

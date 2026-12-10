@@ -11,17 +11,19 @@
 
 use std::sync::Arc;
 
-use consensus_config::AuthorityIndex;
+use bytes::Bytes;
+use consensus_config::{AuthorityIndex, Stake};
+use serde::{Deserialize, Serialize};
 use shared_crypto::{
     merkle_accumulator::MerkleAccumulator,
-    signed_info::{SignedClass, SignedHash, SignedTree},
+    signed_info::{MerkleTreeProof, SignedClass, SignedHash, SignedTree},
     tree_tracker::{Observation, TreeTracker},
 };
 use tracing::warn;
 
 use crate::{
     CommitIndex,
-    block_witness::BlockWitness,
+    block_witness::{BlockWitness, MAX_WITNESS_BYTES},
     commit::{CommitDigest, CommitRef},
     context::Context,
 };
@@ -29,6 +31,94 @@ use crate::{
 /// The leaf of a commit in the commit tree.
 pub(crate) fn commit_hash(digest: CommitDigest) -> SignedHash {
     SignedHash::new(digest.into_inner())
+}
+
+/// Whether commit sync between validators certifies commits with the commit trees of block
+/// witnesses instead of the commit votes in Ed25519-signed blocks. It needs block witnesses on,
+/// and authorities with registered post-quantum keys that hold a quorum of stake. Otherwise no
+/// commit could reach a quorum of witnesses.
+pub(crate) fn pq_commit_certification(context: &Context) -> bool {
+    if !context.protocol_config.pq_block_witnesses() {
+        return false;
+    }
+    let committee = &context.committee;
+    let keyed_stake: Stake = committee
+        .authorities()
+        .filter(|(_, authority)| authority.pq_key.is_some())
+        .map(|(_, authority)| authority.stake)
+        .sum();
+    keyed_stake >= committee.quorum_threshold()
+}
+
+/// The witnesses of authorities with a quorum of stake whose commit trees cover one commit, and
+/// the path of that commit in each tree. A commit sync response carries one for its last commit.
+/// Earlier commits of the response follow from the digest chain.
+#[derive(Serialize, Deserialize)]
+struct CommitCertificate {
+    entries: Vec<CertificateEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CertificateEntry {
+    author: AuthorityIndex,
+    /// The serialized witness, as it travels next to a block.
+    witness: Vec<u8>,
+    /// The path of the commit in the commit tree that the witness signs.
+    proof: MerkleTreeProof,
+}
+
+/// Checks that `certificate` certifies `commit`: the witnesses of authorities with a quorum of
+/// stake sign commit trees that hold the commit's digest at its index. Returns why it does not.
+pub(crate) fn verify_commit_certificate(
+    context: &Context,
+    commit: CommitRef,
+    certificate: &[u8],
+) -> Result<(), String> {
+    let committee = &context.committee;
+    // A path has at most one hash per bit of the leaf count.
+    let max_entry_bytes = MAX_WITNESS_BYTES + 64 * 33 + 64;
+    if certificate.len() > committee.size() * max_entry_bytes {
+        return Err(format!("{} bytes", certificate.len()));
+    }
+    let certificate: CommitCertificate =
+        bcs::from_bytes(certificate).map_err(|e| format!("malformed: {e}"))?;
+    if commit.index == 0 {
+        return Err("commit index 0".to_string());
+    }
+    let leaf = commit_hash(commit.digest);
+    let leaf_index = commit.index as u64 - 1;
+    let mut signers = vec![false; committee.size()];
+    let mut stake: Stake = 0;
+    for entry in certificate.entries {
+        let author = entry.author;
+        if !committee.is_valid_index(author) || signers[author.value()] {
+            return Err(format!("authority {author} is unknown or repeated"));
+        }
+        if entry.witness.len() > MAX_WITNESS_BYTES {
+            return Err(format!("witness of {author} is too large"));
+        }
+        let witness = BlockWitness::from_bytes(Bytes::from(entry.witness))
+            .map_err(|e| format!("witness of {author}: {e:?}"))?;
+        witness
+            .verify_signature(context, author)
+            .map_err(|e| format!("witness of {author}: {e:?}"))?;
+        let Some(tree) = witness.infos().tree(SignedClass::ConsensusCommit) else {
+            return Err(format!("witness of {author} signs no commit tree"));
+        };
+        if entry.proof.leaf_index() != leaf_index || tree.num_leaves() <= leaf_index {
+            return Err(format!(
+                "the tree of {author} does not cover commit {commit}"
+            ));
+        }
+        tree.verify_inclusion(&leaf, &entry.proof)
+            .map_err(|e| format!("path of {author}: {e}"))?;
+        signers[author.value()] = true;
+        stake += committee.stake(author);
+    }
+    if stake < committee.quorum_threshold() {
+        return Err(format!("stake {stake} is below the quorum"));
+    }
+    Ok(())
 }
 
 pub(crate) struct CommitTree {
@@ -132,6 +222,38 @@ impl CommitTree {
     /// The highest commit index that verified trees of a quorum of stake cover, or 0.
     pub(crate) fn certified_index(&self) -> CommitIndex {
         self.tracker.certified_size() as CommitIndex
+    }
+
+    /// The serialized certificate of commit `index`, from the verified trees that cover it. None
+    /// if those trees do not hold a quorum of stake.
+    pub(crate) fn certificate(&self, context: &Context, index: CommitIndex) -> Option<Bytes> {
+        if index == 0 {
+            return None;
+        }
+        let committee = &context.committee;
+        let mut stake: Stake = 0;
+        let mut entries = vec![];
+        for (signer, tree, witness) in self.tracker.witnesses_covering(index as u64) {
+            let author = committee
+                .to_authority_index(signer)
+                .expect("The tracker has one signer per authority");
+            let proof = self
+                .tree
+                .proof_at(index as u64 - 1, tree.num_leaves())
+                .expect("A verified tree is not larger than the local tree");
+            stake += committee.stake(author);
+            entries.push(CertificateEntry {
+                author,
+                witness: witness.serialized().to_vec(),
+                proof,
+            });
+        }
+        if stake < committee.quorum_threshold() {
+            return None;
+        }
+        let certificate = bcs::to_bytes(&CommitCertificate { entries })
+            .expect("Certificate serialization should not fail");
+        Some(certificate.into())
     }
 
     /// The number of commits that the tree of `author` covers, as far as it is verified.
@@ -240,6 +362,47 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn certificates_certify_the_commits_that_a_quorum_covers() {
+        let (context, keys) = context_with_keys();
+        let all = commits(6);
+        let mut tree = CommitTree::new(&context, all.iter().copied());
+        tree.observe(&context, authority(0), &witness(&keys, 0, &all[..6]));
+        tree.observe(&context, authority(1), &witness(&keys, 1, &all[..5]));
+        tree.observe(&context, authority(2), &witness(&keys, 2, &all[..4]));
+        assert_eq!(tree.certified_index(), 4);
+
+        let certificate = tree.certificate(&context, 4).unwrap();
+        verify_commit_certificate(&context, all[3], &certificate).unwrap();
+        // Only authorities 0 and 1 cover commit 5.
+        assert!(tree.certificate(&context, 5).is_none());
+        // The certificate of commit 4 does not certify another commit.
+        assert!(verify_commit_certificate(&context, all[2], &certificate).is_err());
+        let forked = commit(4, CommitDigest::MAX);
+        assert!(verify_commit_certificate(&context, forked, &certificate).is_err());
+        assert!(verify_commit_certificate(&context, all[3], b"not a certificate").is_err());
+
+        // In another epoch the signatures do not verify.
+        let (committee, _) = local_committee_and_keys_with_pq_keys(1, vec![1; 4], &[true; 4]);
+        let other_epoch = context.clone().with_committee(committee);
+        assert!(verify_commit_certificate(&other_epoch, all[3], &certificate).is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_sync_uses_certificates_when_keys_hold_a_quorum() {
+        let (context, _) = context_with_keys();
+        assert!(pq_commit_certification(&context));
+        let mut disabled = context.clone();
+        disabled
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(false);
+        assert!(!pq_commit_certification(&disabled));
+        let (committee, _) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true, true, false, false]);
+        let few_keys = context.clone().with_committee(committee);
+        assert!(!pq_commit_certification(&few_keys));
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@ where
         peer: PeerId,
         commit_range: CommitRange,
         timeout: Duration,
-    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
+    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)> {
         // A validator node will always talk via the validator interface to another authority.
         // Otherwise, the only way to communicate with the other peer is via the observer interface.
         if self.context.is_validator()
@@ -163,7 +163,9 @@ where
             let client = self.observer_client.as_ref().ok_or_else(|| {
                 ConsensusError::NetworkConfig("Observer client not available".to_string())
             })?;
-            client.fetch_commits(peer, commit_range, timeout).await
+            let (commits, certifier_blocks) =
+                client.fetch_commits(peer, commit_range, timeout).await?;
+            Ok((commits, certifier_blocks, Bytes::new()))
         }
     }
 

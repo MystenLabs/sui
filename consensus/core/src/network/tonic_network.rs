@@ -274,7 +274,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         peer: AuthorityIndex,
         commit_range: CommitRange,
         timeout: Duration,
-    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
+    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)> {
         let mut client = self.get_client(peer, timeout).await?;
         let mut request = Request::new(FetchCommitsRequest {
             start: commit_range.start(),
@@ -286,7 +286,11 @@ impl ValidatorNetworkClient for TonicValidatorClient {
             .await
             .map_err(|e| ConsensusError::NetworkRequest(format!("fetch_commits failed: {e:?}")))?;
         let response = response.into_inner();
-        Ok((response.commits, response.certifier_blocks))
+        Ok((
+            response.commits,
+            response.certifier_blocks,
+            response.commit_certificate,
+        ))
     }
 
     async fn fetch_latest_blocks(
@@ -748,7 +752,7 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
             return Err(tonic::Status::internal("PeerInfo not found"));
         };
         let request = request.into_inner();
-        let (commits, certifier_blocks) = self
+        let (commits, certifier_blocks, commit_certificate) = self
             .service()?
             .handle_fetch_commits(peer_index, (request.start..=request.end).into())
             .await
@@ -764,6 +768,7 @@ impl<S: ValidatorNetworkService> ConsensusService for TonicServiceProxy<S> {
         Ok(Response::new(FetchCommitsResponse {
             commits,
             certifier_blocks,
+            commit_certificate: commit_certificate.unwrap_or_default(),
         }))
     }
 
@@ -1517,6 +1522,9 @@ pub(crate) struct FetchCommitsResponse {
     // Serialized SignedBlock that certify the last commit from above.
     #[prost(bytes = "bytes", repeated, tag = "2")]
     certifier_blocks: Vec<Bytes>,
+    // Serialized post-quantum certificate of the last commit. Empty if the server sent none.
+    #[prost(bytes = "bytes", tag = "3")]
+    commit_certificate: Bytes,
 }
 
 #[derive(Clone, prost::Message)]

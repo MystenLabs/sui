@@ -104,13 +104,23 @@ impl BlockWitness {
         context: &Context,
         block: &VerifiedBlock,
     ) -> Result<(), WitnessError> {
-        if self.infos.epoch() != context.committee.epoch() {
-            return Err(WitnessError::WrongEpoch);
-        }
         if self.infos.singular(SignedClass::ConsensusBlock) != Some(&block_hash(block)) {
             return Err(WitnessError::NotThisBlock);
         }
-        let Some(key) = context.committee.authority(block.author()).pq_key.as_ref() else {
+        self.verify_signature(context, block.author())
+    }
+
+    /// Checks that `author` signed this witness in the current epoch. It does not check which
+    /// block the witness is for: commit sync uses the commit tree of a witness without the block.
+    pub(crate) fn verify_signature(
+        &self,
+        context: &Context,
+        author: AuthorityIndex,
+    ) -> Result<(), WitnessError> {
+        if self.infos.epoch() != context.committee.epoch() {
+            return Err(WitnessError::WrongEpoch);
+        }
+        let Some(key) = context.committee.authority(author).pq_key.as_ref() else {
             return Err(WitnessError::NoRegisteredKey);
         };
         key.verify(&self.infos.signing_bytes(), &self.signature)

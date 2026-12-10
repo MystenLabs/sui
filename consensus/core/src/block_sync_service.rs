@@ -286,15 +286,24 @@ impl BlockSyncService {
     ///
     /// Returns commits within the specified range along with the blocks that certify
     /// the last commit (if it has reached quorum).
+    /// With `with_certificate`, the response ends at the last commit that the commit trees of
+    /// block witnesses certify, and it carries the certificate of that commit. The vote count does
+    /// not decide where it ends. See `pq_commit_certification`.
     pub async fn fetch_commits(
         &self,
         commit_range: CommitRange,
-    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>)> {
+        with_certificate: bool,
+    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>, Option<Bytes>)> {
         // Compute an inclusive end index and bound the maximum number of commits scanned
         let inclusive_end = commit_range.end().min(
             commit_range.start() + self.context.parameters.commit_sync_batch_size as CommitIndex
                 - 1,
         );
+        if with_certificate {
+            return self
+                .fetch_certified_commits(commit_range.start(), inclusive_end)
+                .await;
+        }
         let mut commits = self
             .store
             .scan_commits((commit_range.start()..=inclusive_end).into())?;
@@ -336,7 +345,37 @@ impl BlockSyncService {
             .flatten()
             .collect();
 
-        Ok((commits, certifier_blocks))
+        Ok((commits, certifier_blocks, None))
+    }
+
+    async fn fetch_certified_commits(
+        &self,
+        start: CommitIndex,
+        inclusive_end: CommitIndex,
+    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>, Option<Bytes>)> {
+        let certified_index = self.dag_state.read().pq_certified_commit_index();
+        let inclusive_end = inclusive_end.min(certified_index);
+        if inclusive_end < start {
+            return Ok((vec![], vec![], None));
+        }
+        // The store can be behind DagState, so the last stored commit decides the certificate.
+        let commits = self.store.scan_commits((start..=inclusive_end).into())?;
+        let Some(last_index) = commits.last().map(|commit| commit.index()) else {
+            return Ok((vec![], vec![], None));
+        };
+        let Some(certificate) = self.dag_state.read().commit_certificate(last_index) else {
+            return Ok((vec![], vec![], None));
+        };
+        // The blocks that vote for the last commit do not certify it here. The fetcher still
+        // uses them for transaction votes and peer progress.
+        let vote_refs = self.store.read_commit_votes(last_index)?;
+        let certifier_blocks = self
+            .store
+            .read_blocks(&vote_refs)?
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok((commits, certifier_blocks, Some(certificate)))
     }
 
     /// Fetches the latest blocks for the specified authorities.

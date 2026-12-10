@@ -150,14 +150,15 @@ pub(crate) trait ValidatorNetworkClient: Send + Sync + Sized + 'static {
     ) -> ConsensusResult<Vec<Bytes>>;
 
     /// Fetches serialized commits in the commit range from a peer.
-    /// Returns a tuple of both the serialized commits, and serialized blocks that contain
-    /// votes certifying the last commit.
+    /// Returns the serialized commits, serialized blocks that contain votes for the last commit,
+    /// and the serialized post-quantum certificate of the last commit. The certificate is empty
+    /// if the peer sent none.
     async fn fetch_commits(
         &self,
         peer: AuthorityIndex,
         commit_range: CommitRange,
         timeout: Duration,
-    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)>;
+    ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)>;
 
     /// Fetches the latest block from `peer` for the requested `authorities`. The latest blocks
     /// are returned in the serialised format of `SignedBlocks`. The method can return multiple
@@ -219,12 +220,14 @@ pub(crate) trait ValidatorNetworkService: Send + Sync + 'static {
         fetch_missing_ancestors: bool,
     ) -> ConsensusResult<Vec<Bytes>>;
 
-    /// Handles the request to fetch commits by index range from the peer.
+    /// Handles the request to fetch commits by index range from the peer. Returns the commits, the
+    /// blocks that vote for the last commit, and the post-quantum certificate of the last commit
+    /// when commit sync uses one.
     async fn handle_fetch_commits(
         &self,
         peer: AuthorityIndex,
         commit_range: CommitRange,
-    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>)>;
+    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>, Option<Bytes>)>;
 
     /// Handles the request to fetch the latest block for the provided `authorities`.
     async fn handle_fetch_latest_blocks(
@@ -343,7 +346,7 @@ pub(crate) trait ObserverNetworkClient: Send + Sync + Sized + 'static {
 
     /// Fetches serialized commits in the commit range from a peer.
     /// Returns a tuple of both the serialized commits, and serialized blocks that contain
-    /// votes certifying the last commit.
+    /// votes certifying the last commit. Observers send no post-quantum certificates.
     async fn fetch_commits(
         &self,
         peer: PeerId,

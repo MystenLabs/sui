@@ -183,6 +183,9 @@ pub enum ConsensusError {
         commit: Box<Commit>,
     },
 
+    #[error("Invalid post-quantum commit certificate from peer {peer}: {reason}")]
+    InvalidCommitCertificate { peer: PeerId, reason: String },
+
     #[error("Received unexpected block from peer {peer}: {requested:?} vs {received:?}")]
     UnexpectedBlockForCommit {
         peer: PeerId,

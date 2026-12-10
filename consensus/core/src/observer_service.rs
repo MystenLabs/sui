@@ -359,8 +359,12 @@ impl ObserverNetworkService for ObserverService {
     ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>)> {
         fail_point_async!("consensus-rpc-response");
 
-        // Delegate to BlockSyncService
-        self.block_sync_service.fetch_commits(commit_range).await
+        // Delegate to BlockSyncService. Observers have no post-quantum commit certificates.
+        let (commits, certifier_blocks, _) = self
+            .block_sync_service
+            .fetch_commits(commit_range, false)
+            .await?;
+        Ok((commits, certifier_blocks))
     }
 }
 

@@ -22,6 +22,7 @@ use crate::{
     block_verifier::BlockVerifier,
     block_witness::attach_received_witness,
     commit::{CommitRange, TrustedCommit},
+    commit_tree::pq_commit_certification,
     commit_vote_monitor::{CommitVoteMonitor, is_commit_lagging},
     context::Context,
     core_thread::CoreThreadDispatcher,
@@ -453,11 +454,13 @@ impl<C: CoreThreadDispatcher> ValidatorNetworkService for AuthorityService<C> {
         &self,
         _peer: AuthorityIndex,
         commit_range: CommitRange,
-    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>)> {
+    ) -> ConsensusResult<(Vec<TrustedCommit>, Vec<VerifiedBlock>, Option<Bytes>)> {
         fail_point_async!("consensus-rpc-response");
 
         // Delegate to BlockSyncService
-        self.block_sync_service.fetch_commits(commit_range).await
+        self.block_sync_service
+            .fetch_commits(commit_range, pq_commit_certification(&self.context))
+            .await
     }
 
     async fn handle_fetch_latest_blocks(
@@ -854,7 +857,7 @@ mod tests {
             _peer: AuthorityIndex,
             _commit_range: CommitRange,
             _timeout: Duration,
-        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
+        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>, Bytes)> {
             unimplemented!("Unimplemented")
         }
 
