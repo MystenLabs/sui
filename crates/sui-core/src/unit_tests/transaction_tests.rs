@@ -1349,8 +1349,8 @@ async fn zk_multisig_test() {
     execute_transaction_assert_err(authority_state, transfer_transaction, vec![object_id]).await;
 }
 
-/// A validator and a function that builds a transfer from a 2-of-3 multisig over `keys()`,
-/// given the member signatures, by member index, and the bitmap.
+/// Builds a validator, and a function that builds a transfer from a 2-of-3 multisig over
+/// `keys()` given the indices of the signing members and the bitmap.
 async fn multisig_count_test_setup(
     protocol_config: ProtocolConfig,
 ) -> (Arc<AuthorityState>, impl Fn(&[usize], u16) -> Transaction) {
@@ -1406,10 +1406,12 @@ async fn multisig_count_test_setup(
 
 #[sim_test]
 async fn test_multisig_signature_count_must_match_bitmap() {
-    let (authority_state, transaction) =
-        multisig_count_test_setup(ProtocolConfig::get_for_max_version_UNSAFE()).await;
+    let (authority_state, transaction) = multisig_count_test_setup(
+        ProtocolConfig::get_for_version(ProtocolVersion::new(147), Chain::Mainnet),
+    )
+    .await;
 
-    // The bitmap marks two members, and a third signature follows their two.
+    // The bitmap marks two members, and a third signature follows theirs.
     let err =
         handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap_err();
     assert!(
@@ -1417,7 +1419,7 @@ async fn test_multisig_signature_count_must_match_bitmap() {
             .contains("Multisig signature count 3 does not match bitmap member count 2"),
         "{err}"
     );
-    // The bitmap marks two members, and only one of them has a signature.
+    // The bitmap marks two members, and only one of them signed.
     let err = handle_transaction_for_test(&authority_state, transaction(&[0], 0b011)).unwrap_err();
     assert!(
         err.to_string()
@@ -1430,6 +1432,8 @@ async fn test_multisig_signature_count_must_match_bitmap() {
 
 /// Before the flag, verification pairs signatures with bitmap members as it always did, and
 /// reports the mismatch through `debug_fatal`, which panics in tests.
+// `debug_fatal` panics only when debug assertions are on.
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "zip_debug_eq")]
 async fn test_multisig_signature_count_unchecked_before_protocol_version_147() {

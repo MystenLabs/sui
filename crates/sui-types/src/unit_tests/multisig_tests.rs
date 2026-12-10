@@ -1130,7 +1130,7 @@ struct CountTestMultiSig {
     sigs: Vec<CompressedSignature>,
 }
 
-/// A 1-of-3 multisig over `keys()` with a signature from each member.
+/// Builds a 1-of-3 multisig over `keys()`, with a signature from each member.
 fn count_test_multisig() -> CountTestMultiSig {
     let keys = keys();
     let multisig_pk = MultiSigPublicKey::new(
@@ -1188,12 +1188,12 @@ fn test_multisig_signature_count_must_match_bitmap() {
 
     assert!(verify(vec![sigs[0].clone()], 0b001).is_ok());
     assert!(verify(vec![sigs[0].clone(), sigs[1].clone()], 0b011).is_ok());
-    // An extra signature that the bitmap does not mark.
+    // The bitmap does not mark the second signature.
     assert!(is_count_mismatch(verify(
         vec![sigs[0].clone(), sigs[1].clone()],
         0b001
     )));
-    // A member that the bitmap marks but that has no signature.
+    // The bitmap marks a second member, which has no signature.
     assert!(is_count_mismatch(verify(vec![sigs[0].clone()], 0b011)));
 }
 
@@ -1203,7 +1203,7 @@ fn test_legacy_multisig_signature_count_must_match_bitmap() {
     use crate::sui_serde::SuiBitmap;
     use serde_with::serde_as;
 
-    // Mirrors the wire layout of `MultiSigLegacy`, whose fields are private.
+    // This struct mirrors the wire layout of `MultiSigLegacy`, whose fields are private.
     #[serde_as]
     #[derive(serde::Serialize)]
     struct LegacyLayout {
@@ -1279,6 +1279,8 @@ fn test_multisig_signature_count_check_is_off_by_default() {
 
 /// With the flag off, verification pairs signatures with bitmap members as it did before the
 /// flag, and reports the mismatch through `debug_fatal`.
+// `debug_fatal` panics only when debug assertions are on.
+#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "zip_debug_eq")]
 fn test_multisig_signature_count_unchecked_with_flag_off() {
