@@ -23,6 +23,7 @@ use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::Transaction as ProtoTransaction;
 use sui_rpc::proto::sui::rpc::v2::UserSignature;
+use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
 use sui_types::base_types::ObjectRef;
 use sui_types::crypto::AccountKeyPair;
 use sui_types::crypto::get_key_pair;
@@ -270,6 +271,60 @@ async fn executes_and_answers_as_the_fullnode_answers() {
     let mut shared = executed;
     shared.objects = None;
     assert_eq!(shared, indexed);
+}
+
+/// kv-rpc renders the clever error of a transaction that aborts in an ordinary package as the
+/// fullnode renders it. kv-rpc loads the package from BigTable, because a Move call's objects do
+/// not include the package it calls, so the call waits for kv-rpc to index the package.
+#[tokio::test]
+async fn renders_a_clever_abort_as_the_fullnode_renders_it() {
+    let cluster = ExecutingCluster::new().await;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packages/clever_abort");
+    let publish = cluster
+        .onchain
+        .test_transaction_builder()
+        .await
+        .publish_async(path)
+        .await
+        .build();
+    let published = cluster.onchain.sign_and_execute_transaction(&publish).await;
+    let [package_id] = published.effects.published_packages()[..] else {
+        panic!("expected one published package: {:?}", published.effects);
+    };
+    cluster
+        .indexed_transaction(published.effects.transaction_digest(), "digest")
+        .await;
+    let tx_data = cluster
+        .onchain
+        .test_transaction_builder()
+        .await
+        .move_call(package_id, "clever_abort", "fail", vec![])
+        .build();
+    let transaction = cluster.onchain.sign_transaction(&tx_data).await;
+
+    let executed = execute(&mut cluster.kv_rpc(), &transaction, "effects")
+        .await
+        .unwrap();
+    assert!(!succeeded(&executed), "{executed:?}");
+    let clever_error = executed
+        .effects
+        .as_ref()
+        .and_then(|effects| effects.status.as_ref())
+        .and_then(|status| status.error.as_ref())
+        .and_then(|error| match &error.error_details {
+            Some(ErrorDetails::Abort(move_abort)) => move_abort.clever_error.as_ref(),
+            _ => None,
+        });
+    assert_eq!(
+        clever_error.and_then(|clever_error| clever_error.constant_name.as_deref()),
+        Some("ENotAllowed"),
+        "{executed:?}"
+    );
+
+    let on_fullnode = execute(&mut cluster.fullnode(), &transaction, "effects")
+        .await
+        .unwrap();
+    assert_eq!(executed, on_fullnode);
 }
 
 /// kv-rpc refuses each transaction that validators reject with the status the fullnode refuses it

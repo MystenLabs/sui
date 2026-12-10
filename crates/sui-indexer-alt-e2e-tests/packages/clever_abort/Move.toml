@@ -1,0 +1,9 @@
+[package]
+name = "clever_abort"
+edition = "2024.beta"
+
+[dependencies]
+Sui = { local = "../../../sui-framework/packages/sui-framework" }
+
+[addresses]
+clever_abort = "0x0"

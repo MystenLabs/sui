@@ -11,6 +11,13 @@
 //! yet: `checkpoint` and `timestamp` stay unset. Without a driver it refuses with `Unimplemented`
 //! (`NOT_SERVED_HERE`, cause `disabled_by_config`), as kv-rpc refuses its disabled alpha features.
 //!
+//! A fullnode resolves the clever error of a Move abort against its latest state. kv-rpc resolves
+//! it as of the transaction's epoch instead, as it does for an indexed transaction. An abort in a
+//! system package then gets a clever error only while the replica serves that epoch, because the
+//! served checkpoint locates the system package versions the epoch runs. A transaction from an
+//! epoch the replica has not reached, or one resubmitted from an earlier epoch, keeps only its raw
+//! abort code.
+//!
 //! `SimulateTransaction` always refuses the same way.
 
 use std::collections::HashMap;
@@ -41,6 +48,8 @@ use tracing::warn;
 
 use crate::KvRpcServer;
 use crate::bigtable_client::BigTableClient;
+use crate::clever_error::CleverErrorResolver;
+use crate::clever_error::ExecutedAt;
 use crate::package_store::overlay_resolver;
 use crate::render::UnindexedTransaction;
 use crate::render::unindexed_transaction_to_response;
@@ -61,11 +70,11 @@ impl TransactionExecutionService for KvRpcServer {
             )
             .into());
         };
-        let served_epoch = ServedHeight::of(&request).map(|height| height.epoch);
+        let served = ServedHeight::of(&request);
         execute_transaction(
             submitter.as_ref(),
             &self.signatures,
-            served_epoch,
+            served,
             self.limited_client("ExecuteTransaction"),
             self.package_resolver.package_store().clone(),
             request.into_inner(),
@@ -89,11 +98,10 @@ impl TransactionExecutionService for KvRpcServer {
 
 /// Validate `request`, verify its user signatures with `signatures` as validators running the
 /// served epoch do, submit its transaction through `submitter`, and render what validators return
-/// under the request's read mask. An invalid request is refused before `served_epoch`, which a
-/// replica without a served height does not have, is needed. Packages resolve from the
-/// transaction's own objects first, and then from `package_store`. A signature error or a
-/// submission error maps to its status as on a fullnode, and a transaction whose signatures fail
-/// is never submitted.
+/// under the request's read mask. An invalid request is refused before `served`, which a replica
+/// without a served height does not have, is needed. Packages resolve from the transaction's own
+/// objects first, and then from `package_store`. A signature error or a submission error maps to
+/// its status as on a fullnode, and a transaction whose signatures fail is never submitted.
 ///
 /// Read-only consensus inputs are read through `client` only to set the `object_type` of their
 /// unchanged consensus entries in the effects, as a fullnode reads them from its store. An input
@@ -102,7 +110,7 @@ impl TransactionExecutionService for KvRpcServer {
 async fn execute_transaction(
     submitter: &dyn SubmitTransaction,
     signatures: &SignatureChecker,
-    served_epoch: Result<EpochId, RpcError>,
+    served: Result<ServedHeight, RpcError>,
     client: BigTableClient,
     package_store: Arc<dyn PackageStore>,
     request: ExecuteTransactionRequest,
@@ -113,8 +121,9 @@ async fn execute_transaction(
         ..
     } = validate_execute_request(request)?;
 
+    let served = served?;
     signatures
-        .check_transaction(&client, served_epoch?, &signed_transaction)
+        .check_transaction(&client, served.epoch, &signed_transaction)
         .await?;
 
     let QuorumTransactionResponse {
@@ -143,9 +152,27 @@ async fn execute_transaction(
     };
 
     let resolver = overlay_resolver(&source.objects, package_store);
-    let transaction =
-        unindexed_transaction_to_response(&source, &read_only_objects, &read_mask, &resolver).await;
+    let clever_errors = CleverErrorResolver::new(client, resolver.clone());
+    let transaction = unindexed_transaction_to_response(
+        &source,
+        &read_only_objects,
+        &read_mask,
+        &resolver,
+        &clever_errors,
+        executed_at(served, source.effects.executed_epoch()),
+    )
+    .await;
     Ok(ExecuteTransactionResponse::default().with_transaction(transaction))
+}
+
+/// Where a transaction that executed in `executed_epoch` executed, for its clever error, on a
+/// replica that serves `served`. The served checkpoint locates the system package versions of
+/// `executed_epoch` only if it is in that epoch.
+fn executed_at(served: ServedHeight, executed_epoch: EpochId) -> ExecutedAt {
+    ExecutedAt {
+        checkpoint: (served.epoch == executed_epoch).then_some(served.checkpoint),
+        epoch: executed_epoch,
+    }
 }
 
 /// Whether `read_mask` renders the `object_type` of the effects' unchanged consensus entries,
@@ -208,6 +235,7 @@ mod tests {
     use prometheus::Registry;
     use prost_types::value::Kind;
     use sui_kvstore::tables::objects;
+    use sui_kvstore::tables::packages;
     use sui_kvstore::testing::MockBigtableServer;
     use sui_protocol_config::ProtocolConfig;
     use sui_protocol_config::ProtocolVersion;
@@ -218,8 +246,10 @@ mod tests {
     use sui_rpc::proto::sui::rpc::v2::UserSignature as ProtoUserSignature;
     use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
     use sui_rpc_api::ErrorReason;
+    use sui_types::MOVE_STDLIB_PACKAGE_ID;
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::base_types::ObjectID;
+    use sui_types::base_types::SequenceNumber;
     use sui_types::base_types::SuiAddress;
     use sui_types::crypto::AccountKeyPair;
     use sui_types::crypto::deterministic_random_account_key;
@@ -228,6 +258,7 @@ mod tests {
     use sui_types::error::ErrorCategory;
     use sui_types::event::Event;
     use sui_types::full_checkpoint_content::Checkpoint;
+    use sui_types::move_package::MovePackage;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::transaction::Transaction;
     use sui_types::transaction_driver_types::EffectsFinalityInfo;
@@ -238,7 +269,11 @@ mod tests {
     use crate::ServerConfig;
     use crate::StagesConfig;
     use crate::X_SUI_MIN_CHECKPOINT;
-    use crate::clever_error::CleverErrorResolver;
+    use crate::clever_error::testing::clever_abort_code;
+    use crate::clever_error::testing::clever_error_of;
+    use crate::clever_error::testing::expected;
+    use crate::clever_error::testing::module;
+    use crate::clever_error::testing::move_abort;
     use crate::render::transaction_to_response;
     use crate::tests::local_address;
     use crate::v2::test_utils::insert_address_aliases;
@@ -419,6 +454,17 @@ mod tests {
             TransactionDigest::genesis_marker(),
             &ProtocolConfig::get_for_max_version_UNSAFE(),
             [],
+        )
+        .expect("build the package")
+    }
+
+    /// An ordinary package that no indexed checkpoint holds, whose module `a` names the clever
+    /// error `EExecuted`.
+    fn clever_package() -> Object {
+        Object::new_package_for_testing(
+            &[module(ObjectID::from_single_byte(0xCC), "EExecuted", 1)],
+            TransactionDigest::genesis_marker(),
+            Vec::<MovePackage>::new(),
         )
         .expect("build the package")
     }
@@ -840,6 +886,65 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(object_reads(&mock, shared).await, reads, "{mask}");
+        }
+    }
+
+    /// A Move abort in an ordinary package renders its clever error under the default read mask,
+    /// from the package among the transaction's own objects.
+    #[tokio::test]
+    async fn renders_the_clever_error_of_an_ordinary_package_abort() {
+        let package = clever_package();
+        let mut checkpoint = executed_checkpoint(&unindexed_package());
+        *checkpoint.transactions[EXECUTED]
+            .effects
+            .status_mut_for_testing() = move_abort(package.id(), clever_abort_code());
+        let transaction = signed_transaction(&checkpoint);
+        let mock = MockBigtableServer::new();
+        let (server, _, _mock_server) =
+            executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+        let executed = execute(&server, request(&transaction, None)).await.unwrap();
+
+        assert_eq!(clever_error_of(&executed), expected("EExecuted", 1));
+    }
+
+    /// A Move abort in a system package renders its clever error when the transaction executed in
+    /// the served epoch, from the version the `packages` table locates before the served
+    /// checkpoint. In another epoch the abort keeps only its code.
+    #[tokio::test]
+    async fn renders_a_system_package_abort_only_in_the_served_epoch() {
+        let package = unindexed_package();
+        for (executed_epoch, clever_error) in [(0, expected("EStdlib", 1)), (1, None)] {
+            let mut checkpoint = executed_checkpoint(&package);
+            let effects = &mut checkpoint.transactions[EXECUTED].effects;
+            *effects.status_mut_for_testing() =
+                move_abort(MOVE_STDLIB_PACKAGE_ID, clever_abort_code());
+            *effects.executed_epoch_mut_for_testing() = executed_epoch;
+            let transaction = signed_transaction(&checkpoint);
+            let mock = MockBigtableServer::new();
+            let stdlib = Object::new_system_package(
+                &[module(MOVE_STDLIB_PACKAGE_ID, "EStdlib", 1)],
+                SequenceNumber::from_u64(1),
+                vec![],
+                TransactionDigest::genesis_marker(),
+            );
+            insert_object(&mock, &stdlib).await;
+            mock.insert_row(
+                packages::NAME,
+                Bytes::from(packages::encode_key(MOVE_STDLIB_PACKAGE_ID.as_ref(), 1)),
+                packages::encode(0, MOVE_STDLIB_PACKAGE_ID.as_ref(), true),
+            )
+            .await;
+            let (server, _, _mock_server) =
+                executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
+
+            let executed = execute(&server, request(&transaction, None)).await.unwrap();
+
+            assert_eq!(
+                clever_error_of(&executed),
+                clever_error,
+                "executed in epoch {executed_epoch}"
+            );
         }
     }
 
