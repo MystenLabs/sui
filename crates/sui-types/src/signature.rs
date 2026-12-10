@@ -255,8 +255,9 @@ fn multisig_denied_schemes(
     if is_denied(SignatureScheme::MultiSig) {
         return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
     }
-    // Verification ignores signatures beyond the bitmap, so an unverified extra signature
-    // that uses an enabled scheme must not clear the denial.
+    // Without `strict_multisig_signature_count`, verification ignores signatures beyond the
+    // bitmap, so an unverified extra signature that uses an enabled scheme must not clear the
+    // denial.
     if member_sigs.len() != bitmap_len {
         return Err(SuiErrorKind::InvalidSignature {
             error: "Multisig bitmap does not match the number of signatures".to_string(),
