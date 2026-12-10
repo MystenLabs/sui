@@ -44,7 +44,7 @@ use crate::authority_aggregator::AuthorityAggregator;
 use crate::authority_client::{AuthorityAPI, NetworkAuthorityClient};
 use crate::transaction_driver::{OnsiteReconfigObserver, ReconfigObserver};
 use crate::transaction_driver::{
-    QuorumTransactionResponse, SubmitTransactionOptions, TransactionDriver, TransactionDriverError,
+    QuorumTransactionResponse, SubmitTransactionOptions, TransactionDriver,
     TransactionDriverMetrics,
 };
 
@@ -788,21 +788,7 @@ where
                 timeout_duration,
             )
             .await
-            .map_err(|e| match e {
-                TransactionDriverError::TimeoutWithLastRetriableError {
-                    last_error,
-                    attempts,
-                    timeout,
-                } => TransactionSubmissionError::TimeoutBeforeFinalityWithErrors {
-                    last_error: last_error.map(|e| e.to_string()).unwrap_or_default(),
-                    attempts,
-                    timeout,
-                },
-                other => TransactionSubmissionError::TransactionFailed {
-                    category: other.categorize(),
-                    details: other.to_string(),
-                },
-            });
+            .map_err(TransactionSubmissionError::from);
 
         match td_response {
             Err(e) => {

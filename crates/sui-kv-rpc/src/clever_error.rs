@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clever error rendering for the Move aborts in the effects of checkpointed transactions.
+//! Clever error rendering for the Move aborts in the effects of checkpointed transactions, and of
+//! the transactions `ExecuteTransaction` submits.
 //!
 //! A clever abort code packs a source line number and two indexes into the constant pool of the
 //! aborting module. Decoding it needs that module's bytecode at the version the transaction ran
@@ -66,7 +67,10 @@ enum PackageLoad {
 /// version of `epoch` decides whether its abort names the aborting package by storage ID.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExecutedAt {
-    pub(crate) checkpoint: u64,
+    /// A checkpoint of `epoch` at or below the served height: the transaction's own, or, for a
+    /// transaction no indexed checkpoint holds yet, the served checkpoint. `None` when no such
+    /// checkpoint is known, which leaves the clever error of an abort in a system package unset.
+    pub(crate) checkpoint: Option<u64>,
     pub(crate) epoch: EpochId,
 }
 
@@ -234,8 +238,9 @@ impl CleverErrorResolver {
             .clone();
         *answer
             .get_or_init(|| async {
-                // The transaction's epoch started at or below the served height, which bounds the
-                // epoch-start pipeline, so its row is written.
+                // A checkpointed transaction's epoch started at or below the served height, which
+                // bounds the epoch-start pipeline, so its row is written. An executed transaction's
+                // epoch can be newer than the served epoch, and its row then may not be written.
                 epoch_protocol_version(&self.client, executed_at.epoch)
                     .await
                     .ok()
@@ -252,20 +257,24 @@ impl CleverErrorResolver {
     /// transaction of its epoch's last checkpoint. Every transaction of an epoch, the
     /// end-of-epoch transaction included, therefore ran against the version in force at the end
     /// of the checkpoint before its own, which is the same for every checkpoint of the epoch.
-    /// The caller's transaction is in a checkpoint at or below the served height, so the
-    /// `packages` rows through the checkpoint before it are written.
+    /// `executed_at.checkpoint` is a checkpoint of the epoch at or below the served height, so
+    /// the `packages` rows through the checkpoint before it are written. Without one, the version
+    /// is unknown.
     async fn system_package_in_epoch(
         &self,
         package_id: ObjectID,
         executed_at: ExecutedAt,
     ) -> Option<Arc<Package>> {
+        // Returning before the shared load leaves it unset for a caller that has a checkpoint.
+        let checkpoint = executed_at.checkpoint?;
         let load = self.shared_load(PackageLoad::SystemInEpoch {
             package_id,
             epoch: executed_at.epoch,
         });
         load.get_or_init(|| async {
-            // Only genesis, which cannot abort, is in checkpoint 0.
-            let previous_checkpoint = executed_at.checkpoint.checked_sub(1)?;
+            // Only genesis, which cannot abort, is in checkpoint 0. A transaction executed while
+            // the replica serves only checkpoint 0 gets no clever error from a system package.
+            let previous_checkpoint = checkpoint.checked_sub(1)?;
             let data = self
                 .client
                 .get_package_latest(package_id, previous_checkpoint)
@@ -287,15 +296,99 @@ impl CleverErrorResolver {
     }
 }
 
+/// Move aborts with clever errors, for the tests of every method that renders them.
 #[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-    use futures::TryStreamExt;
+pub(crate) mod testing {
     use move_binary_format::file_format::{CompiledModule, Constant, SignatureToken, empty_module};
     use move_command_line_common::error_bitset::ErrorBitsetBuilder;
     use move_core_types::account_address::AccountAddress;
     use move_core_types::identifier::Identifier;
     use move_core_types::language_storage::ModuleId;
+    use sui_rpc::proto::sui::rpc::v2::execution_error::ErrorDetails;
+    use sui_rpc::proto::sui::rpc::v2::{CleverError, ExecutedTransaction, MoveAbort, clever_error};
+    use sui_types::base_types::ObjectID;
+    use sui_types::execution_status::{
+        ExecutionErrorKind, ExecutionFailure, ExecutionStatus, MoveLocation,
+    };
+
+    /// The source line and error code [`clever_abort_code`] packs.
+    const LINE: u16 = 7;
+    const ERROR_CODE: u8 = 3;
+
+    /// Module `a` at `address`, whose constant pool holds the name `name` at index 0 and the
+    /// value `value` at index 1, the indexes [`clever_abort_code`] names.
+    pub(crate) fn module(address: ObjectID, name: &str, value: u64) -> CompiledModule {
+        let mut module = empty_module();
+        module.identifiers[0] = Identifier::new("a").unwrap();
+        module.address_identifiers[0] = AccountAddress::from(address);
+        module.constant_pool = vec![
+            Constant {
+                type_: SignatureToken::Vector(Box::new(SignatureToken::U8)),
+                data: bcs::to_bytes(name.as_bytes()).unwrap(),
+            },
+            Constant {
+                type_: SignatureToken::U64,
+                data: bcs::to_bytes(&value).unwrap(),
+            },
+        ];
+        module
+    }
+
+    pub(crate) fn clever_abort_code() -> u64 {
+        let mut builder = ErrorBitsetBuilder::new(LINE);
+        builder.with_error_code(ERROR_CODE);
+        builder.with_identifier_index(0);
+        builder.with_constant_index(1);
+        builder.build().bits()
+    }
+
+    /// The clever error [`clever_abort_code`] renders in a module built by [`module`].
+    pub(crate) fn expected(name: &str, value: u64) -> Option<CleverError> {
+        let mut clever_error = CleverError::default();
+        clever_error.constant_name = Some(name.to_owned());
+        clever_error.value = Some(clever_error::Value::Rendered(value.to_string()));
+        clever_error.error_code = Some(ERROR_CODE.into());
+        clever_error.line_number = Some(LINE.into());
+        Some(clever_error)
+    }
+
+    /// The Move abort in the effects of `transaction`.
+    pub(crate) fn move_abort_of(transaction: &ExecutedTransaction) -> &MoveAbort {
+        let details = transaction
+            .effects
+            .as_ref()
+            .and_then(|effects| effects.status.as_ref())
+            .and_then(|status| status.error.as_ref())
+            .and_then(|error| error.error_details.as_ref());
+        match details {
+            Some(ErrorDetails::Abort(move_abort)) => move_abort,
+            other => panic!("expected a Move abort, got {other:?}"),
+        }
+    }
+
+    pub(crate) fn clever_error_of(transaction: &ExecutedTransaction) -> Option<CleverError> {
+        move_abort_of(transaction).clever_error.clone()
+    }
+
+    /// A transaction status that aborts with `abort_code` in module `a` of `package_id`.
+    pub(crate) fn move_abort(package_id: ObjectID, abort_code: u64) -> ExecutionStatus {
+        let location = MoveLocation {
+            module: ModuleId::new(package_id.into(), Identifier::new("a").unwrap()),
+            function: 0,
+            instruction: 0,
+            function_name: Some("f".to_owned()),
+        };
+        ExecutionStatus::Failure(ExecutionFailure::new(
+            ExecutionErrorKind::MoveAbort(location, abort_code),
+            Some(0),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use futures::TryStreamExt;
     use mysten_common::ZipDebugEqIteratorExt;
     use sui_kvstore::tables;
     use sui_kvstore::testing::{MockBigtableServer, insert_checkpoint_rows};
@@ -304,14 +397,12 @@ mod tests {
     use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::{
         BatchGetTransactionsRequest, GetCheckpointRequest, GetTransactionRequest,
-        ListCheckpointsRequest, ListTransactionsRequest, clever_error,
+        ListCheckpointsRequest, ListTransactionsRequest,
     };
     use sui_types::base_types::SequenceNumber;
     use sui_types::digests::TransactionDigest;
     use sui_types::effects::TransactionEffectsAPI;
-    use sui_types::execution_status::{
-        ExecutionErrorKind, ExecutionFailure, ExecutionStatus, MoveLocation,
-    };
+    use sui_types::execution_status::ExecutionStatus;
     use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
     use sui_types::move_package::MovePackage;
     use sui_types::object::{Data, Object};
@@ -319,6 +410,9 @@ mod tests {
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::{MOVE_STDLIB_PACKAGE_ID, SUI_FRAMEWORK_PACKAGE_ID, SUI_SYSTEM_PACKAGE_ID};
 
+    use super::testing::{
+        clever_abort_code, clever_error_of, expected, module, move_abort, move_abort_of,
+    };
     use super::*;
     use crate::config::StagesConfig;
     use crate::operation::QueryContext;
@@ -355,9 +449,6 @@ mod tests {
     /// package, at its own storage ID.
     const UPGRADED_ORDINARY_ABORT: u64 = 3;
 
-    /// The source line, error code, and constant pool indexes [`clever_abort_code`] packs.
-    const LINE: u16 = 7;
-    const ERROR_CODE: u8 = 3;
     /// The protocol version of epoch 0, whose aborts name packages by storage ID.
     const PROTOCOL_VERSION: u64 = 48;
 
@@ -368,56 +459,6 @@ mod tests {
     /// The storage ID of version 2 of the ordinary package.
     fn upgraded_package_id() -> ObjectID {
         ObjectID::from_single_byte(0xBB)
-    }
-
-    /// Module `a` at `address`, whose constant pool holds the name `name` at index 0 and the
-    /// value `value` at index 1, the indexes [`clever_abort_code`] names.
-    fn module(address: ObjectID, name: &str, value: u64) -> CompiledModule {
-        let mut module = empty_module();
-        module.identifiers[0] = Identifier::new("a").unwrap();
-        module.address_identifiers[0] = AccountAddress::from(address);
-        module.constant_pool = vec![
-            Constant {
-                type_: SignatureToken::Vector(Box::new(SignatureToken::U8)),
-                data: bcs::to_bytes(name.as_bytes()).unwrap(),
-            },
-            Constant {
-                type_: SignatureToken::U64,
-                data: bcs::to_bytes(&value).unwrap(),
-            },
-        ];
-        module
-    }
-
-    fn clever_abort_code() -> u64 {
-        let mut builder = ErrorBitsetBuilder::new(LINE);
-        builder.with_error_code(ERROR_CODE);
-        builder.with_identifier_index(0);
-        builder.with_constant_index(1);
-        builder.build().bits()
-    }
-
-    /// The clever error [`clever_abort_code`] renders in a module built by [`module`].
-    fn expected(name: &str, value: u64) -> Option<CleverError> {
-        let mut clever_error = CleverError::default();
-        clever_error.constant_name = Some(name.to_owned());
-        clever_error.value = Some(clever_error::Value::Rendered(value.to_string()));
-        clever_error.error_code = Some(ERROR_CODE.into());
-        clever_error.line_number = Some(LINE.into());
-        Some(clever_error)
-    }
-
-    fn move_abort(package_id: ObjectID, abort_code: u64) -> ExecutionStatus {
-        let location = MoveLocation {
-            module: ModuleId::new(package_id.into(), Identifier::new("a").unwrap()),
-            function: 0,
-            instruction: 0,
-            function_name: Some("f".to_owned()),
-        };
-        ExecutionStatus::Failure(ExecutionFailure::new(
-            ExecutionErrorKind::MoveAbort(location, abort_code),
-            Some(0),
-        ))
     }
 
     /// The status of the transaction in `checkpoint`, if it aborts.
@@ -434,23 +475,6 @@ mod tests {
             PLAIN_ABORT => move_abort(MOVE_STDLIB_PACKAGE_ID, 3),
             _ => return None,
         })
-    }
-
-    fn move_abort_of(transaction: &ExecutedTransaction) -> &MoveAbort {
-        let details = transaction
-            .effects
-            .as_ref()
-            .and_then(|effects| effects.status.as_ref())
-            .and_then(|status| status.error.as_ref())
-            .and_then(|error| error.error_details.as_ref());
-        match details {
-            Some(ErrorDetails::Abort(move_abort)) => move_abort,
-            other => panic!("expected a Move abort, got {other:?}"),
-        }
-    }
-
-    fn clever_error_of(transaction: &ExecutedTransaction) -> Option<CleverError> {
-        move_abort_of(transaction).clever_error.clone()
     }
 
     async fn insert_object(mock: &MockBigtableServer, object: &Object) {
@@ -604,6 +628,21 @@ mod tests {
             clever_error_of(&self.get_transaction(checkpoint, "effects.status").await)
         }
 
+        /// The clever error `resolver` renders for the transaction in `checkpoint`, as if it
+        /// executed at `executed_at`.
+        async fn clever_error_rendered_by(
+            &self,
+            resolver: &CleverErrorResolver,
+            checkpoint: u64,
+            executed_at: ExecutedAt,
+        ) -> Option<CleverError> {
+            let mut transaction = self.get_transaction(checkpoint, "effects.status").await;
+            let effects = transaction.effects.as_mut().expect("effects are requested");
+            let effects_mask = FieldMaskTree::from(FieldMask::from_str("status"));
+            resolver.render(effects, &effects_mask, executed_at).await;
+            clever_error_of(&transaction)
+        }
+
         /// The tables of the reads made since the last call.
         async fn tables_read(&self) -> Vec<String> {
             let tables = self
@@ -680,7 +719,7 @@ mod tests {
             (0, expected("EOrdinary", 1)),
         ] {
             let executed_at = ExecutedAt {
-                checkpoint: ORDINARY_ABORT,
+                checkpoint: Some(ORDINARY_ABORT),
                 epoch,
             };
             resolver
@@ -699,6 +738,47 @@ mod tests {
                 "epoch {epoch}"
             );
         }
+    }
+
+    /// Without a checkpoint of its epoch, as for a transaction that `ExecuteTransaction` submits
+    /// in an epoch the replica does not serve, an abort in an ordinary package renders and an
+    /// abort in a system package does not. A later abort in the same response that has a
+    /// checkpoint still loads the system package.
+    #[tokio::test]
+    async fn without_a_checkpoint_only_ordinary_package_aborts_render() {
+        let fixture = Fixture::new().await;
+        let resolver = CleverErrorResolver::new(
+            fixture.ctx.client().clone(),
+            fixture.ctx.package_resolver().clone(),
+        );
+        let without_checkpoint = ExecutedAt {
+            checkpoint: None,
+            epoch: 0,
+        };
+        let stdlib_abort = STDLIB_ABORTS[0];
+
+        assert_eq!(
+            fixture
+                .clever_error_rendered_by(&resolver, ORDINARY_ABORT, without_checkpoint)
+                .await,
+            expected("EOrdinary", 1),
+        );
+        assert_eq!(
+            fixture
+                .clever_error_rendered_by(&resolver, stdlib_abort, without_checkpoint)
+                .await,
+            None,
+        );
+        let with_checkpoint = ExecutedAt {
+            checkpoint: Some(stdlib_abort),
+            epoch: 0,
+        };
+        assert_eq!(
+            fixture
+                .clever_error_rendered_by(&resolver, stdlib_abort, with_checkpoint)
+                .await,
+            expected("EVersionOne", 1),
+        );
     }
 
     /// Aborts in one response that need the same ordinary package share one load of it, even

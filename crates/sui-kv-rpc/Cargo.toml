@@ -35,6 +35,8 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 strum.workspace = true
+# Submits transactions to validators with the TransactionDriver.
+sui-core.workspace = true
 sui-futures.workspace = true
 sui-indexer-alt-framework-store-traits.workspace = true
 sui-inverted-index.workspace = true
@@ -45,6 +47,8 @@ sui-rpc.workspace = true
 sui-rpc-api.workspace = true
 sui-types.workspace = true
 telemetry-subscribers.workspace = true
+# Holds the transaction driver's committee store.
+tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tonic.workspace = true
@@ -63,4 +67,8 @@ roaring.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # Enables the in-memory mock BigTable server for the real-stage resolver tests.
 sui-kvstore = { workspace = true, features = ["testing"] }
+# Builds a genesis system state with validators for the transaction driver tests.
+sui-swarm-config.workspace = true
+# Builds the proposer sets of the transaction validity tests.
+nonempty.workspace = true
 tracing-subscriber.workspace = true

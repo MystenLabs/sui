@@ -166,6 +166,7 @@ mod tests {
     use crate::served_watermarks::ServedPipelines;
     use crate::served_watermarks::ServedWatermarks;
     use crate::tests::get_service_info;
+    use crate::tests::local_address;
     use crate::tests::seed_watermarks;
     use crate::tests::v2_ledger_history;
     use crate::tests::watermark_reads;
@@ -194,14 +195,6 @@ mod tests {
             .names()
             .map(|pipeline| (pipeline.to_string(), watermark(checkpoint(pipeline))))
             .collect()
-    }
-
-    /// A free local address.
-    fn local_address() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
     }
 
     /// A kvstore indexer's `WatermarkService`, streaming the durable progress in `progress`.

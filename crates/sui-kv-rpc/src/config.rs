@@ -30,6 +30,9 @@ const DEFAULT_MAX_BITMAP_FILTER_LITERALS: usize = 10;
 // when following them. A replica slower than this is genuinely behind, and the client is better
 // off retrying elsewhere.
 const DEFAULT_MONOTONIC_READ_WAIT_TIMEOUT_MS: u64 = 100;
+// The fullnode's default wait for finality, so that a transaction gets as long on kv-rpc as on a
+// fullnode.
+const DEFAULT_EXECUTE_TRANSACTION_FINALITY_TIMEOUT_MS: u64 = 90_000;
 const DEFAULT_BITMAP_DRAIN_PROBE_ROWS: u32 = 50;
 const DEFAULT_WATERMARK_BEACON_BUCKETS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 const DEFAULT_REQUEST_BIGTABLE_CONCURRENCY: usize = 50;
@@ -650,7 +653,7 @@ pub struct KvRpcConfig {
     pub tls_key: Option<String>,
 
     /// Address a second, unencrypted gRPC listener binds to. Serves the same
-    /// LedgerService as `address`, without TLS — for trusted internal callers
+    /// services as `address`, without TLS — for trusted internal callers
     /// (e.g. other in-cluster services) that should not need to negotiate
     /// TLS. A full socket address, so it can be bound to a narrower, private
     /// network interface than `address`. Unset disables this listener.
@@ -799,6 +802,25 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_protocol_configs_v2: Option<bool>,
 
+    /// Serve `ExecuteTransaction` by submitting each transaction to validators with a transaction
+    /// driver. Startup reads the system state of the genesis epoch and of the latest epoch from
+    /// the `epochs` table, and fails if either is missing. The driver connects to the latest
+    /// epoch's validators and moves to the committee of each later epoch once this instance serves
+    /// it. It also pings every validator about every 15 seconds to rank them by latency, so this
+    /// instance must be able to reach every validator.
+    ///
+    /// When off, `ExecuteTransaction` answers `Unimplemented` (`NOT_SERVED_HERE`, cause
+    /// `disabled_by_config`). Defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_execute_transaction: Option<bool>,
+
+    /// How long `ExecuteTransaction` waits for a transaction to reach finality, across every
+    /// submission attempt, before it answers `Unavailable`. Must be greater than zero.
+    ///
+    /// Defaults to `90000` (90 seconds), as on a fullnode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_transaction_finality_timeout_ms: Option<u64>,
+
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_history: Option<LedgerHistoryConfig>,
@@ -917,6 +939,18 @@ impl KvRpcConfig {
         }
     }
 
+    /// Whether to serve `ExecuteTransaction` (see `enable-execute-transaction`).
+    pub fn enable_execute_transaction(&self) -> bool {
+        self.enable_execute_transaction.unwrap_or(false)
+    }
+
+    pub fn execute_transaction_finality_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.execute_transaction_finality_timeout_ms
+                .unwrap_or(DEFAULT_EXECUTE_TRANSACTION_FINALITY_TIMEOUT_MS),
+        )
+    }
+
     /// TLS identity, when both cert and key are set and non-empty.
     pub fn tls_identity(&self) -> anyhow::Result<Option<tonic::transport::Identity>> {
         let (Some(cert), Some(key)) = (self.tls_cert.as_deref(), self.tls_key.as_deref()) else {
@@ -1026,6 +1060,10 @@ impl KvRpcConfig {
         anyhow::ensure!(
             self.request_bigtable_concurrency() > 0,
             "request_bigtable_concurrency must be greater than zero",
+        );
+        anyhow::ensure!(
+            !self.execute_transaction_finality_timeout().is_zero(),
+            "execute_transaction_finality_timeout_ms must be greater than zero",
         );
         self.read_rows_retry().validate(self.channel_timeout())?;
         self.pool_config().validate()?;
@@ -1538,6 +1576,43 @@ render-ahead = 3
         assert!(
             served_names(&cfg).contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
             "the protocol configs v2 pipeline must bound the height",
+        );
+    }
+
+    #[test]
+    fn execute_transaction_off_by_default() {
+        assert!(!KvRpcConfig::default().enable_execute_transaction());
+
+        let cfg: KvRpcConfig = toml::from_str("enable-execute-transaction = true\n").unwrap();
+        assert!(cfg.enable_execute_transaction());
+    }
+
+    #[test]
+    fn execute_transaction_finality_timeout_defaults_to_the_fullnodes() {
+        assert_eq!(
+            KvRpcConfig::default().execute_transaction_finality_timeout(),
+            Duration::from_secs(90)
+        );
+
+        let cfg: KvRpcConfig =
+            toml::from_str("execute-transaction-finality-timeout-ms = 2500\n").unwrap();
+        assert_eq!(
+            cfg.execute_transaction_finality_timeout(),
+            Duration::from_millis(2_500)
+        );
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_zero_execute_transaction_finality_timeout() {
+        let cfg: KvRpcConfig =
+            toml::from_str("execute-transaction-finality-timeout-ms = 0\n").unwrap();
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("execute_transaction_finality_timeout_ms must be greater than zero"),
+            "{error:#}"
         );
     }
 

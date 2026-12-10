@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +13,7 @@ use enum_dispatch::enum_dispatch;
 use fastcrypto::groups::bls12381;
 use fastcrypto_threshold::dkg_v1;
 use fastcrypto_threshold::nodes::PartyId;
-use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId, OIDCProvider};
-use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
+use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
 use futures::future::{Either, join_all};
 use itertools::Itertools;
 use move_bytecode_utils::module_cache::SyncModuleCache;
@@ -981,34 +979,11 @@ impl AuthorityPerEpochStore {
             expensive_safety_check_config,
         );
 
-        let zklogin_env = match chain.1 {
-            // Testnet and mainnet are treated the same since it is permanent.
-            Chain::Mainnet | Chain::Testnet => ZkLoginEnv::Prod,
-            _ => ZkLoginEnv::Test,
-        };
-
-        let supported_providers = protocol_config
-            .zklogin_supported_providers()
-            .iter()
-            .map(|s| OIDCProvider::from_str(s).expect("Invalid provider string"))
-            .collect::<Vec<_>>();
-
         let signature_verifier = SignatureVerifier::new(
             committee.clone(),
             object_store.clone(),
             signature_verifier_metrics,
-            supported_providers,
-            zklogin_env,
-            protocol_config.zklogin_circuit_mode(),
-            protocol_config.verify_legacy_zklogin_address(),
-            protocol_config.accept_zklogin_in_multisig(),
-            protocol_config.accept_passkey_in_multisig(),
-            protocol_config.mldsa65_auth(),
-            protocol_config.zklogin_max_epoch_upper_bound_delta(),
-            protocol_config.additional_multisig_checks(),
-            protocol_config.validate_zklogin_public_identifier(),
-            protocol_config.secp256r1_strict_public_keys(),
-            protocol_config.address_aliases(),
+            SignatureVerificationParams::new(&protocol_config, chain.1),
         );
 
         let authenticator_state_exists = epoch_start_configuration

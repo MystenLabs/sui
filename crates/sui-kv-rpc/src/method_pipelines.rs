@@ -8,6 +8,9 @@
 //! request's selectors, so each entry is the union of every table the method can read. A method
 //! reads the `objects` table whenever it renders JSON, because the package resolver loads
 //! packages from it.
+//!
+//! The table also names the methods that ignore `x-sui-min-checkpoint` (see
+//! [`ignores_min_checkpoint`]), as the fullnode's monotonic-read table does.
 
 use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::Pipeline::*;
@@ -65,6 +68,14 @@ const PACKAGE_VERSIONS: &[Pipeline] = &[Objects, Packages, PackagesById, Package
 /// `ListSystemPackages`: the system package IDs and each one's version at the checkpoint.
 const SYSTEM_PACKAGES: &[Pipeline] = &[SystemPackages, Packages];
 
+/// `ExecuteTransaction`: the served epoch's system state, whose protocol version, reference gas
+/// price, and committee set the signature and validity rules, and whose protocol version decides
+/// how a clever error is resolved; from the `objects` table, the signers' aliases, the
+/// authenticator state's JWKs, the read-only consensus inputs that type the effects' unchanged
+/// consensus entries, and the packages that render events and clever errors; and the `packages`
+/// rows that locate the system package versions a clever error resolves against.
+const EXECUTE_TRANSACTION: &[Pipeline] = &[EpochStart, Objects, Packages];
+
 /// Every method of the services kv-rpc mounts, with the pipelines it reads.
 const METHODS: &[(&str, &[Pipeline])] = &[
     // `GetServiceInfo` reports the height every method can serve.
@@ -103,7 +114,27 @@ const METHODS: &[(&str, &[Pipeline])] = &[
         "/sui.rpc.v2.MovePackageService/ListSystemPackages",
         SYSTEM_PACKAGES,
     ),
+    (
+        "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
+        EXECUTE_TRANSACTION,
+    ),
+    // Refused without reads until kv-rpc simulates transactions.
+    (
+        "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
+        EVERY,
+    ),
 ];
+
+/// The methods whose requests admission serves at the current watermark of their pipelines,
+/// without reading `x-sui-min-checkpoint`, as a fullnode does: the signed transaction and
+/// validators decide `ExecuteTransaction`'s outcome, not this replica's height.
+const IGNORE_MIN_CHECKPOINT: &[&str] =
+    &["/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction"];
+
+/// Whether admission ignores `x-sui-min-checkpoint` on a request to the gRPC method at `path`.
+pub(crate) fn ignores_min_checkpoint(path: &str) -> bool {
+    IGNORE_MIN_CHECKPOINT.contains(&path)
+}
 
 /// The pipelines the gRPC method at `path` (`/package.Service/Method`) reads. A path outside the
 /// table (reflection, or a method missing from it) waits for every served pipeline.
@@ -121,6 +152,7 @@ mod tests {
     use sui_kvstore::BitmapSchema;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
     use sui_rpc::proto::sui::rpc::v2::move_package_service_server::MovePackageServiceServer;
+    use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
     use tonic::server::NamedService;
 
     use super::*;
@@ -138,6 +170,7 @@ mod tests {
         let mounted = [
             <LedgerServiceServer<KvRpcServer> as NamedService>::NAME,
             <MovePackageServiceServer<KvRpcServer> as NamedService>::NAME,
+            <TransactionExecutionServiceServer<KvRpcServer> as NamedService>::NAME,
         ];
         let served: HashSet<String> = sui_rpc_api::grpc_method_paths_from_file_descriptor_sets(&[
             sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
@@ -164,6 +197,24 @@ mod tests {
         );
 
         assert_eq!(listed.len(), METHODS.len(), "duplicate entries");
+    }
+
+    /// A method ignores `x-sui-min-checkpoint` on kv-rpc exactly when it does on a fullnode.
+    #[test]
+    fn min_checkpoint_policy_matches_the_fullnode() {
+        for (path, _) in METHODS {
+            assert_eq!(
+                ignores_min_checkpoint(path),
+                sui_rpc_api::monotonic_read::method_entry(path).is_none(),
+                "{path}"
+            );
+        }
+        for path in IGNORE_MIN_CHECKPOINT {
+            assert!(
+                METHODS.iter().any(|(method, _)| method == path),
+                "{path} has no table entry"
+            );
+        }
     }
 
     /// A lagging alpha pipeline holds back the methods that read it only on a replica that serves
