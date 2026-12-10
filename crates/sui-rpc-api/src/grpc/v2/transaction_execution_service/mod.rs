@@ -25,7 +25,7 @@ use sui_types::storage::ObjectKey;
 use sui_types::transaction_executor::TransactionExecutor;
 use tap::Pipe;
 
-mod simulate;
+pub mod simulate;
 
 #[tonic::async_trait]
 impl TransactionExecutionService for RpcService {

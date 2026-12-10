@@ -1,15 +1,25 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! The simulate core, which `SimulateTransaction` runs on every server of the API.
+//!
+//! [`simulate`] resolves a request's transaction, estimates its budget, selects its gas payment,
+//! and simulates it, reading and executing through a [`SimulationBackend`]. It returns the
+//! transaction and the simulation's result unrendered, so each server renders the response from
+//! its own data. The fullnode's handler, [`simulate_transaction`], runs it over
+//! [`RpcServiceBackend`] and renders the response from the node's store.
+
 use crate::ErrorReason;
 use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
 use crate::error::InsufficientGasBalanceError;
 use crate::grpc::v2::render::{ExecutedAt, RenderContext};
+use backend::RpcServiceBackend;
 use itertools::Itertools;
 use sui_protocol_config::ProtocolConfig;
 use sui_protocol_config::ProtocolVersion;
+use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::merge::Merge;
@@ -33,17 +43,26 @@ use sui_types::transaction::InputObjectKind;
 use sui_types::transaction::InputObjects;
 use sui_types::transaction::MAX_UNPAID_ALLOWED_PROPOSERS;
 use sui_types::transaction::ObjectReadResult;
+use sui_types::transaction::TransactionData;
 use sui_types::transaction::TransactionDataAPI;
 use sui_types::transaction::TransactionExpiration;
 use sui_types::transaction::TransactionKind;
 use sui_types::transaction_executor::SimulateTransactionResult;
 use sui_types::transaction_executor::TransactionChecks;
 
+pub use backend::SimulationBackend;
+pub use backend::SimulationParameters;
+
+mod backend;
 mod resolve;
+
+#[cfg(test)]
+mod core_tests;
 
 const GAS_COIN_SIZE_BYTES: u64 = 40;
 
-pub fn simulate_transaction(
+/// The fullnode's `SimulateTransaction` handler.
+pub(super) fn simulate_transaction(
     service: &RpcService,
     request: SimulateTransactionRequest,
     client_protocol_version: Option<ProtocolVersion>,
@@ -53,226 +72,25 @@ pub fn simulate_transaction(
         .as_ref()
         .ok_or_else(|| RpcError::new(tonic::Code::Unimplemented, "no transaction executor"))?;
 
-    let read_mask = match request.read_mask.as_ref() {
-        Some(read_mask) => {
-            read_mask
-                .validate::<SimulateTransactionResponse>()
-                .map_err(|path| {
-                    FieldViolation::new("read_mask")
-                        .with_description(format!("invalid read_mask path: {path}"))
-                        .with_reason(ErrorReason::FieldInvalid)
-                })?;
-            FieldMaskTree::from_field_mask(read_mask)
-        }
-        None => FieldMaskTree::new_wildcard(),
-    };
+    let read_mask = validate_simulate_read_mask(request.read_mask.as_ref())?;
 
-    let transaction_proto = request
-        .transaction
-        .as_ref()
-        .ok_or_else(|| FieldViolation::new("transaction").with_reason(ErrorReason::FieldMissing))?;
-
-    let checks = TransactionChecks::from(request.checks());
-
-    // TODO make this more efficient
-    let (reference_gas_price, protocol_config) = {
-        let system_state = service.reader.get_system_state_summary()?;
-        let protocol_config = ProtocolConfig::get_for_version_if_supported(
-            system_state.protocol_version.into(),
-            service.reader.inner().get_chain_identifier()?.chain(),
-        )
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                "unable to get current protocol config",
-            )
-        })?;
-
-        (system_state.reference_gas_price, protocol_config)
-    };
-    let offer_allowed_proposers =
-        can_offer_allowed_proposers(&protocol_config, client_protocol_version);
-
-    // Try to parse out a fully-formed transaction. If one wasn't provided then we will attempt to
-    // perform transaction resolution.
-    let mut transaction = match sui_sdk_types::Transaction::try_from(transaction_proto) {
-        Ok(transaction) => sui_types::transaction::TransactionData::try_from(transaction)?,
-
-        // If we weren't able to parse out a fully-formed transaction and the client provided BCS
-        // TransactionData, then we'll error out early since we're unable to perform resolution
-        // given a BCS payload
-        Err(e) if transaction_proto.bcs.is_some() => {
-            return Err(FieldViolation::new("transaction")
-                .with_description(format!("invalid transaction: {e}"))
-                .with_reason(ErrorReason::FieldInvalid)
-                .into());
-        }
-
-        // We weren't able to parse out a fully-formed transaction so we'll attempt to perform
-        // transaction resolution
-        _ => resolve::resolve_transaction(
-            service,
-            transaction_proto,
-            reference_gas_price,
-            &protocol_config,
-        )?,
-    };
-
-    let perform_gas_selection = request.do_gas_selection() && checks.enabled();
-    let simulation_result = 'simulate: {
-        // BCS transactions that are already in gasless shape (price=0, no payment) are simulated
-        // as-is — the caller pre-built the transaction, so gas selection is not needed and the
-        // priced flow must be skipped (it would fail with GasPriceUnderRGP for price=0).
-        let skip_gas_selection_for_bcs_gasless = perform_gas_selection
-            && request.transaction().bcs_opt().is_some()
-            && transaction.is_gasless_transaction();
-
-        if perform_gas_selection && !skip_gas_selection_for_bcs_gasless {
-            // If the caller didn't set a non-zero price and the tx passes the cheap structural +
-            // object-input gasless checks, try a gasless simulate first. Post-execution gasless
-            // requirements (all input Coins consumed, minimum transfer amounts) can only be
-            // verified by running the tx. If that fails, we discard the gasless variant and
-            // fall through to the priced flow. `payment` is already empty here, verified by
-            // is_gasless_candidate.
-            if is_gasless_candidate(&request, &transaction, &protocol_config, service)? {
-                let mut gasless_tx = transaction.clone();
-                gasless_tx.gas_data_mut().price = 0;
-                gasless_tx.gas_data_mut().budget = 0;
-                // All gasless txns must carry an epoch-scoped validity window for replay
-                // protection.
-                configure_transaction_validity(service, offer_allowed_proposers, &mut gasless_tx)?;
-
-                let simulation_result = executor
-                    .simulate_transaction(gasless_tx.clone(), checks, false)
-                    .map_err(simulation_error_to_rpc_error)?;
-
-                if !is_gasless_post_execution_failure(simulation_result.effects.status()) {
-                    transaction = gasless_tx;
-                    break 'simulate simulation_result;
-                }
-            }
-
-            // Priced-flow budget estimation and gas selection.
-            // At this point, the budget on the transaction can be set to one of the following:
-            // - The budget from the request, if specified.
-            // - The total balance of all of the gas payment coins (clamped to the protocol
-            //   MAX_GAS_BUDGET) in the request if the budget was not
-            //   specified but the gas payment coins were specified.
-            // - Protocol MAX_GAS_BUDGET if the request did not specified neither gas payment or budget.
-            //
-            // If the request did not specify a budget, then simulate the transaction to get a budget estimate and
-            // overwrite the resolved budget with the more accurate estimate.
-            // When the request didn't specify a budget, the budget computed below covers
-            // computation + storage + safe-overhead, with the synthetic gas coin's storage
-            // cost subtracted (it doesn't exist at execution time). The cost of loading
-            // any additional payment objects is added either in `estimate_gas_budget_from_gas_cost`
-            // (when payment was specified) or incrementally inside `select_gas` (when gas
-            // selection picks the coins).
-            let budget_was_estimated = request.transaction().gas_payment().budget.is_none()
-                && request.transaction().bcs_opt().is_none();
-            let estimation_failure = if budget_was_estimated {
-                let mut estimation_transaction = transaction.clone();
-                estimation_transaction.gas_data_mut().payment = Vec::new();
-                estimation_transaction.gas_data_mut().budget = protocol_config.max_tx_gas();
-
-                let simulation_result = executor
-                    .simulate_transaction(
-                        estimation_transaction,
-                        TransactionChecks::Enabled,
-                        true, /* allow mock gas coin */
-                    )
-                    .map_err(simulation_error_to_rpc_error)?;
-
-                let estimate = estimate_gas_budget_from_gas_cost(
-                    simulation_result.effects.gas_cost_summary(),
-                    reference_gas_price,
-                    request.transaction().gas_payment().objects.len(),
-                    mock_gas_storage_cost(&simulation_result),
-                    &protocol_config,
-                );
-
-                // If the request specified gas payment, then transaction.gas_data().budget should have been
-                // resolved to the cumulative balance of those coins. We don't want to return a resolved transaction
-                // where the gas payment can't satisfy the budget, so validate that balance can actually cover the
-                // estimated budget.
-                let gas_balance = transaction.gas_data().budget;
-                if gas_balance < estimate {
-                    return Err(RpcError::new(
-                        tonic::Code::InvalidArgument,
-                        format!(
-                            "Insufficient gas balance to cover estimated transaction cost. \
-                            Available gas balance: {gas_balance} MIST. Estimated gas budget required: {estimate} MIST"
-                        ),
-                    ));
-                }
-                transaction.gas_data_mut().budget = estimate;
-
-                match simulation_result.effects.status() {
-                    ExecutionStatus::Success => None,
-                    ExecutionStatus::Failure(failure) => Some(failure.clone()),
-                }
-            } else {
-                None
-            };
-
-            if transaction.gas_data().payment.is_empty() {
-                let gas_selection = select_gas(
-                    service,
-                    &mut transaction,
-                    // Only adjust the budget for actually-selected coins when we just
-                    // computed the budget from estimation. A caller-supplied budget is
-                    // taken as-is.
-                    budget_was_estimated.then_some(reference_gas_price),
-                    &protocol_config,
-                    offer_allowed_proposers,
-                )?;
-                if let Err(insufficient_balance) = gas_selection {
-                    // Clients use the insufficient-gas error as a funding quote, which only makes
-                    // sense for a transaction that succeeded in its estimation run. For one that
-                    // failed, report the execution failure instead; its kind tells the caller what
-                    // to fix.
-                    return Err(match estimation_failure {
-                        Some(failure) => simulation_failure_error(service, failure),
-                        None => insufficient_balance.into(),
-                    });
-                }
-            }
-
-            // Coin-paid transactions get a proposer restriction too, so that nobody else can
-            // amplify them into consensus. A no-op on the address-balance paths, which already
-            // set their expiration above.
-            restrict_transaction_proposers(service, offer_allowed_proposers, &mut transaction)?;
-        }
-
-        // With gas selection off, a transaction without gas payment is simulated with a mock gas
-        // coin, unless it already pays for gas from address balance. Simulating such a
-        // transaction with a mock gas coin would charge storage for a coin that execution never
-        // writes, against a budget that `estimate_gas_budget_from_gas_cost` estimated without it.
-        let allow_mock_gas_coin = !(perform_gas_selection
-            || (checks.enabled()
-                && address_balance_pays_gas(service, &protocol_config, &transaction)));
-        executor
-            .simulate_transaction(transaction.clone(), checks, allow_mock_gas_coin)
-            .map_err(simulation_error_to_rpc_error)?
-    };
-
-    let SimulateTransactionResult {
-        effects,
-        events,
-        objects,
-        execution_result,
-        mock_gas_id,
-        unchanged_loaded_runtime_objects,
-        suggested_gas_price,
-    } = simulation_result;
-
-    if perform_gas_selection && mock_gas_id.is_some() {
-        // If we don't allow for using a mock coin, but we still did, return a server error
-        return Err(RpcError::new(
-            tonic::Code::Internal,
-            "unexpected mock gas coin used",
-        ));
-    }
+    let backend = RpcServiceBackend::new(service, executor.as_ref());
+    let SimulatedTransaction {
+        transaction,
+        result:
+            SimulateTransactionResult {
+                effects,
+                events,
+                objects,
+                execution_result,
+                mock_gas_id: _,
+                unchanged_loaded_runtime_objects,
+                suggested_gas_price,
+            },
+    } = simulate(&backend, &request, client_protocol_version).map_err(|e| match e {
+        SimulationError::Rpc(e) => e,
+        SimulationError::EstimationFailed(failure) => render_simulation_failure(service, failure),
+    })?;
 
     let render_context = RenderContext::new(&service.reader, Some(&objects));
     let transaction = if let Some(submask) = read_mask.subtree("transaction") {
@@ -362,6 +180,255 @@ pub fn simulate_transaction(
         response.suggested_gas_price = suggested_gas_price;
     }
     Ok(response)
+}
+
+/// Check a `SimulateTransactionRequest`'s read mask. A request without one reads every field.
+pub fn validate_simulate_read_mask(read_mask: Option<&FieldMask>) -> Result<FieldMaskTree> {
+    match read_mask {
+        Some(read_mask) => {
+            read_mask
+                .validate::<SimulateTransactionResponse>()
+                .map_err(|path| {
+                    FieldViolation::new("read_mask")
+                        .with_description(format!("invalid read_mask path: {path}"))
+                        .with_reason(ErrorReason::FieldInvalid)
+                })?;
+            Ok(FieldMaskTree::from_field_mask(read_mask))
+        }
+        None => Ok(FieldMaskTree::new_wildcard()),
+    }
+}
+
+/// A transaction that [`simulate`] simulated, before rendering.
+#[derive(Debug)]
+pub struct SimulatedTransaction {
+    /// The transaction as it was simulated last: resolved, and with the gas price, budget,
+    /// payment, and expiration that simulation chose.
+    pub transaction: TransactionData,
+    /// The result of that simulation.
+    pub result: SimulateTransactionResult,
+}
+
+/// Why [`simulate`] returned no transaction.
+#[derive(Debug)]
+pub enum SimulationError {
+    /// The request fails with this error.
+    Rpc(RpcError),
+    /// The transaction failed in the run that estimated its budget, and the gas owner's funds did
+    /// not cover the estimate. The response is [`simulation_failure_error`] for this failure,
+    /// with its clever error rendered as the server renders one in effects.
+    EstimationFailed(ExecutionFailure),
+}
+
+impl From<RpcError> for SimulationError {
+    fn from(error: RpcError) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+/// Simulate the transaction of `request` through `backend`.
+///
+/// A transaction that the request does not fully specify is resolved first. With gas selection
+/// requested and checks enabled, simulation then tries the transaction without gas, estimates
+/// its budget, selects its gas payment, and restricts its proposers, before the final run.
+/// `client_protocol_version` is the protocol version that the client reports, which decides
+/// whether the transaction may be restricted to a set of allowed proposers. The caller checks the
+/// request's read mask with [`validate_simulate_read_mask`] first.
+pub fn simulate(
+    backend: &dyn SimulationBackend,
+    request: &SimulateTransactionRequest,
+    client_protocol_version: Option<ProtocolVersion>,
+) -> Result<SimulatedTransaction, SimulationError> {
+    let transaction_proto = request
+        .transaction
+        .as_ref()
+        .ok_or_else(|| FieldViolation::new("transaction").with_reason(ErrorReason::FieldMissing))
+        .map_err(RpcError::from)?;
+
+    let checks = TransactionChecks::from(request.checks());
+
+    let SimulationParameters {
+        reference_gas_price,
+        protocol_config,
+    } = backend.parameters()?;
+    let offer_allowed_proposers =
+        can_offer_allowed_proposers(&protocol_config, client_protocol_version);
+
+    // Try to parse out a fully-formed transaction. If one wasn't provided then we will attempt to
+    // perform transaction resolution.
+    let mut transaction = match sui_sdk_types::Transaction::try_from(transaction_proto) {
+        Ok(transaction) => TransactionData::try_from(transaction).map_err(RpcError::from)?,
+
+        // If we weren't able to parse out a fully-formed transaction and the client provided BCS
+        // TransactionData, then we'll error out early since we're unable to perform resolution
+        // given a BCS payload
+        Err(e) if transaction_proto.bcs.is_some() => {
+            return Err(RpcError::from(
+                FieldViolation::new("transaction")
+                    .with_description(format!("invalid transaction: {e}"))
+                    .with_reason(ErrorReason::FieldInvalid),
+            )
+            .into());
+        }
+
+        // We weren't able to parse out a fully-formed transaction so we'll attempt to perform
+        // transaction resolution
+        _ => resolve::resolve_transaction(
+            backend,
+            transaction_proto,
+            reference_gas_price,
+            &protocol_config,
+        )?,
+    };
+
+    let perform_gas_selection = request.do_gas_selection() && checks.enabled();
+    let simulation_result = 'simulate: {
+        // BCS transactions that are already in gasless shape (price=0, no payment) are simulated
+        // as-is — the caller pre-built the transaction, so gas selection is not needed and the
+        // priced flow must be skipped (it would fail with GasPriceUnderRGP for price=0).
+        let skip_gas_selection_for_bcs_gasless = perform_gas_selection
+            && request.transaction().bcs_opt().is_some()
+            && transaction.is_gasless_transaction();
+
+        if perform_gas_selection && !skip_gas_selection_for_bcs_gasless {
+            // If the caller didn't set a non-zero price and the tx passes the cheap structural +
+            // object-input gasless checks, try a gasless simulate first. Post-execution gasless
+            // requirements (all input Coins consumed, minimum transfer amounts) can only be
+            // verified by running the tx. If that fails, we discard the gasless variant and
+            // fall through to the priced flow. `payment` is already empty here, verified by
+            // is_gasless_candidate.
+            if is_gasless_candidate(request, &transaction, &protocol_config, backend)? {
+                let mut gasless_tx = transaction.clone();
+                gasless_tx.gas_data_mut().price = 0;
+                gasless_tx.gas_data_mut().budget = 0;
+                // All gasless txns must carry an epoch-scoped validity window for replay
+                // protection.
+                configure_transaction_validity(backend, offer_allowed_proposers, &mut gasless_tx)?;
+
+                let simulation_result = backend
+                    .simulate_transaction(gasless_tx.clone(), checks, false)
+                    .map_err(simulation_error_to_rpc_error)?;
+
+                if !is_gasless_post_execution_failure(simulation_result.effects.status()) {
+                    transaction = gasless_tx;
+                    break 'simulate simulation_result;
+                }
+            }
+
+            // Priced-flow budget estimation and gas selection.
+            // At this point, the budget on the transaction can be set to one of the following:
+            // - The budget from the request, if specified.
+            // - The total balance of all of the gas payment coins (clamped to the protocol
+            //   MAX_GAS_BUDGET) in the request if the budget was not
+            //   specified but the gas payment coins were specified.
+            // - Protocol MAX_GAS_BUDGET if the request did not specified neither gas payment or budget.
+            //
+            // If the request did not specify a budget, then simulate the transaction to get a budget estimate and
+            // overwrite the resolved budget with the more accurate estimate.
+            // When the request didn't specify a budget, the budget computed below covers
+            // computation + storage + safe-overhead, with the synthetic gas coin's storage
+            // cost subtracted (it doesn't exist at execution time). The cost of loading
+            // any additional payment objects is added either in `estimate_gas_budget_from_gas_cost`
+            // (when payment was specified) or incrementally inside `select_gas` (when gas
+            // selection picks the coins).
+            let budget_was_estimated = request.transaction().gas_payment().budget.is_none()
+                && request.transaction().bcs_opt().is_none();
+            let estimation_failure = if budget_was_estimated {
+                let mut estimation_transaction = transaction.clone();
+                estimation_transaction.gas_data_mut().payment = Vec::new();
+                estimation_transaction.gas_data_mut().budget = protocol_config.max_tx_gas();
+
+                let simulation_result = backend
+                    .simulate_transaction(
+                        estimation_transaction,
+                        TransactionChecks::Enabled,
+                        true, /* allow mock gas coin */
+                    )
+                    .map_err(simulation_error_to_rpc_error)?;
+
+                let estimate = estimate_gas_budget_from_gas_cost(
+                    simulation_result.effects.gas_cost_summary(),
+                    reference_gas_price,
+                    request.transaction().gas_payment().objects.len(),
+                    mock_gas_storage_cost(&simulation_result),
+                    &protocol_config,
+                );
+
+                // If the request specified gas payment, then transaction.gas_data().budget should have been
+                // resolved to the cumulative balance of those coins. We don't want to return a resolved transaction
+                // where the gas payment can't satisfy the budget, so validate that balance can actually cover the
+                // estimated budget.
+                let gas_balance = transaction.gas_data().budget;
+                if gas_balance < estimate {
+                    return Err(RpcError::new(
+                        tonic::Code::InvalidArgument,
+                        format!(
+                            "Insufficient gas balance to cover estimated transaction cost. \
+                            Available gas balance: {gas_balance} MIST. Estimated gas budget required: {estimate} MIST"
+                        ),
+                    )
+                    .into());
+                }
+                transaction.gas_data_mut().budget = estimate;
+
+                match simulation_result.effects.status() {
+                    ExecutionStatus::Success => None,
+                    ExecutionStatus::Failure(failure) => Some(failure.clone()),
+                }
+            } else {
+                None
+            };
+
+            if transaction.gas_data().payment.is_empty() {
+                let gas_selection = select_gas(
+                    backend,
+                    &mut transaction,
+                    // Only adjust the budget for actually-selected coins when we just
+                    // computed the budget from estimation. A caller-supplied budget is
+                    // taken as-is.
+                    budget_was_estimated.then_some(reference_gas_price),
+                    &protocol_config,
+                    offer_allowed_proposers,
+                )?;
+                if let Err(insufficient_balance) = gas_selection {
+                    // Clients use the insufficient-gas error as a funding quote, which only makes
+                    // sense for a transaction that succeeded in its estimation run. For one that
+                    // failed, report the execution failure instead; its kind tells the caller what
+                    // to fix.
+                    return Err(match estimation_failure {
+                        Some(failure) => SimulationError::EstimationFailed(failure),
+                        None => RpcError::from(insufficient_balance).into(),
+                    });
+                }
+            }
+
+            // Coin-paid transactions get a proposer restriction too, so that nobody else can
+            // amplify them into consensus. A no-op on the address-balance paths, which already
+            // set their expiration above.
+            restrict_transaction_proposers(backend, offer_allowed_proposers, &mut transaction)?;
+        }
+
+        // With gas selection off, a transaction without gas payment is simulated with a mock gas
+        // coin, unless it already pays for gas from address balance. Simulating such a
+        // transaction with a mock gas coin would charge storage for a coin that execution never
+        // writes, against a budget that `estimate_gas_budget_from_gas_cost` estimated without it.
+        let allow_mock_gas_coin = !(perform_gas_selection
+            || (checks.enabled()
+                && address_balance_pays_gas(backend, &protocol_config, &transaction)?));
+        backend
+            .simulate_transaction(transaction.clone(), checks, allow_mock_gas_coin)
+            .map_err(simulation_error_to_rpc_error)?
+    };
+
+    if perform_gas_selection && simulation_result.mock_gas_id.is_some() {
+        // If we don't allow for using a mock coin, but we still did, return a server error
+        return Err(RpcError::new(tonic::Code::Internal, "unexpected mock gas coin used").into());
+    }
+
+    Ok(SimulatedTransaction {
+        transaction,
+        result: simulation_result,
+    })
 }
 
 fn simulation_error_to_rpc_error(error: SuiError) -> RpcError {
@@ -520,7 +587,7 @@ const MAX_ALLOWED_PROPOSERS: usize = MAX_UNPAID_ALLOWED_PROPOSERS as usize;
 /// When this node can name the validators it would submit to, the expiration also restricts the
 /// transaction to them, so that nobody else can amplify it into consensus.
 fn configure_transaction_validity(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     offer_allowed_proposers: bool,
     transaction: &mut sui_types::transaction::TransactionData,
 ) -> Result<()> {
@@ -532,14 +599,14 @@ fn configure_transaction_validity(
         return Ok(());
     }
 
-    let current_epoch = service.reader.inner().get_latest_checkpoint()?.epoch();
+    let current_epoch = backend.current_epoch()?;
     let min_epoch = Some(current_epoch);
     let max_epoch = Some(current_epoch.saturating_add(1));
-    let chain = service.chain_id;
+    let chain = backend.chain_identifier();
     let nonce = rand::random();
 
     *transaction.expiration_mut() =
-        match select_allowed_proposers(service, offer_allowed_proposers, current_epoch) {
+        match select_allowed_proposers(backend, offer_allowed_proposers, current_epoch) {
             Some(allowed_proposers) => TransactionExpiration::Validity {
                 min_epoch,
                 max_epoch,
@@ -568,7 +635,7 @@ fn configure_transaction_validity(
 /// is only touched when the caller left it unset and a proposer set is actually available;
 /// otherwise the transaction is returned exactly as resolved.
 fn restrict_transaction_proposers(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     offer_allowed_proposers: bool,
     transaction: &mut sui_types::transaction::TransactionData,
 ) -> Result<()> {
@@ -576,9 +643,9 @@ fn restrict_transaction_proposers(
         return Ok(());
     }
 
-    let current_epoch = service.reader.inner().get_latest_checkpoint()?.epoch();
+    let current_epoch = backend.current_epoch()?;
     let Some(allowed_proposers) =
-        select_allowed_proposers(service, offer_allowed_proposers, current_epoch)
+        select_allowed_proposers(backend, offer_allowed_proposers, current_epoch)
     else {
         return Ok(());
     };
@@ -588,7 +655,7 @@ fn restrict_transaction_proposers(
         max_epoch: Some(current_epoch.saturating_add(1)),
         min_timestamp: None,
         max_timestamp: None,
-        chain: service.chain_id,
+        chain: backend.chain_identifier(),
         nonce: rand::random(),
         allowed_proposers: Some(allowed_proposers),
     };
@@ -623,24 +690,22 @@ fn can_offer_allowed_proposers(
 /// is only usable while this epoch lasts; a set naming any other epoch is not emitted, and the
 /// transaction simply stays unrestricted rather than becoming unproposable.
 fn select_allowed_proposers(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     offer_allowed_proposers: bool,
     current_epoch: u64,
 ) -> Option<AllowedProposers> {
     if !offer_allowed_proposers {
         return None;
     }
-    service
-        .proposer_selector
-        .as_ref()
-        .and_then(|selector| selector.preferred_proposers(MAX_ALLOWED_PROPOSERS))
+    backend
+        .preferred_proposers(MAX_ALLOWED_PROPOSERS)
         .filter(|allowed| allowed.epoch == current_epoch)
 }
 
 /// Selects gas payment for `transaction`. The outer error reports failures while reading or
 /// preparing gas payment; the inner error reports that the gas owner's funds can't cover the budget.
 fn select_gas(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     transaction: &mut sui_types::transaction::TransactionData,
     incremental_loading_rgp: Option<u64>,
     protocol_config: &ProtocolConfig,
@@ -656,8 +721,6 @@ fn select_gas(
     use sui_types::transaction::Command;
     use sui_types::transaction::TransactionDataAPI;
 
-    let reader = &service.reader;
-
     let owner = transaction.gas_data().owner;
     let budget = transaction.gas_data().budget;
 
@@ -665,7 +728,7 @@ fn select_gas(
         .kind()
         .iter_commands()
         .any(Command::is_gas_coin_used);
-    let address_balance = address_balance_available_for_gas(service, transaction);
+    let address_balance = address_balance_available_for_gas(backend, transaction)?;
 
     // If the gas coin isn't used and there is sufficient address balance budget to satisfy the
     // required budget then we will use the `owner`s address balance to pay for gas. Otherwise we
@@ -679,7 +742,7 @@ fn select_gas(
         transaction.gas_data_mut().payment.clear();
 
         if matches!(transaction.expiration(), TransactionExpiration::None) {
-            configure_transaction_validity(service, offer_allowed_proposers, transaction)?;
+            configure_transaction_validity(backend, offer_allowed_proposers, transaction)?;
         }
 
         (budget, 0)
@@ -696,21 +759,11 @@ fn select_gas(
             })
             .collect_vec();
 
-        let gas_coins = reader
-            .inner()
-            .indexes()
-            .ok_or_else(RpcError::not_found)?
-            .owned_objects_iter(
-                sui_types::storage::OwnedObjectOwner::Address(owner),
-                Some(&sui_types::storage::OwnedObjectFilter::object_type(
-                    GasCoin::type_(),
-                )),
-                std::ops::Bound::Unbounded,
-                std::ops::Bound::Unbounded,
-                false,
-            )?
-            .filter_ok(|info| !input_objects.contains(&info.object_id))
-            .filter_map_ok(|info| reader.inner().get_object(&info.object_id))
+        let gas_coins = backend
+            .owned_gas_coins(owner)?
+            .filter_ok(|object_id| !input_objects.contains(object_id))
+            .map(|object_id| object_id.and_then(|object_id| backend.get_object(&object_id)))
+            .filter_map(Result::transpose)
             // filter for objects which are not ConsensusAddress owned,
             // since only Address owned can be used for gas payments today
             .filter_ok(|object| !object.is_consensus())
@@ -725,8 +778,7 @@ fn select_gas(
         let mut coin_balance = 0;
 
         for maybe_coin in gas_coins {
-            let (object_ref, value) =
-                maybe_coin.map_err(|e| RpcError::new(tonic::Code::Internal, e.to_string()))?;
+            let (object_ref, value) = maybe_coin?;
             selected_gas.push(object_ref);
             coin_balance += value;
         }
@@ -740,7 +792,7 @@ fn select_gas(
             && let Some(ab_value) = address_balance
             && ab_value > 0
         {
-            let current_epoch = service.reader.inner().get_latest_checkpoint()?.epoch();
+            let current_epoch = backend.current_epoch()?;
 
             let accumulator_obj_id =
                 AccumulatorValue::get_field_id(owner, &Balance::type_tag(GAS::type_tag()))
@@ -756,14 +808,15 @@ fn select_gas(
                 current_epoch,
                 ab_value,
             );
-            let coin_reservation = reservation.encode(SequenceNumber::new(), service.chain_id);
+            let coin_reservation =
+                reservation.encode(SequenceNumber::new(), backend.chain_identifier());
 
             // Prepend coin reservation to make address balance accessible via GasCoin
             selected_gas.insert(0, coin_reservation);
             selected_gas_value += ab_value;
 
             if matches!(transaction.expiration(), TransactionExpiration::None) {
-                configure_transaction_validity(service, offer_allowed_proposers, transaction)?;
+                configure_transaction_validity(backend, offer_allowed_proposers, transaction)?;
             }
         }
 
@@ -806,30 +859,43 @@ fn select_gas(
     }
 }
 
-/// The error returned for a transaction that fails during simulation. The message names the
-/// failure and, when known, the command that raised it. The details carry a
-/// `TRANSACTION_EXECUTION_FAILED` `ErrorInfo`, whose metadata holds the failure's `kind`
-/// (`ExecutionErrorKind` name) and failing `command` index (empty when unknown), followed by the
-/// `ExecutionError` that a simulation of the same transaction reports in `effects.status.error`.
-fn simulation_failure_error(service: &RpcService, failure: ExecutionFailure) -> RpcError {
-    use crate::ErrorDetails;
-    use sui_rpc::proto::google::rpc::ErrorInfo;
+/// [`simulation_failure_error`] for `failure`, with its clever error rendered from the
+/// fullnode's latest state.
+fn render_simulation_failure(service: &RpcService, failure: ExecutionFailure) -> RpcError {
     use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
-
-    let mut message = format!("Transaction fails in simulation: {}", failure.error);
-    if let Some(command) = failure.command {
-        message.push_str(&format!(" in command {command}"));
-    }
 
     // Render the failure exactly as simulation effects do, including clever error rendering of
     // Move aborts.
     let mut effects = TransactionEffects::default();
-    effects.status = Some(ExecutionStatus::Failure(failure).into());
+    effects.status = Some(ExecutionStatus::Failure(failure.clone()).into());
     service.render_clever_error(&mut effects, ExecutedAt::LatestState);
     let execution_error = effects
         .status
         .and_then(|status| status.error)
         .expect("a failed execution status carries an error");
+
+    simulation_failure_error(&failure, execution_error)
+}
+
+/// The error returned for a transaction that fails during simulation. The message names the
+/// failure and, when known, the command that raised it. The details carry a
+/// `TRANSACTION_EXECUTION_FAILED` `ErrorInfo`, whose metadata holds the failure's `kind`
+/// (`ExecutionErrorKind` name) and failing `command` index (empty when unknown), followed by
+/// `execution_error`.
+///
+/// `execution_error` is `failure` as a simulation of the same transaction reports it in
+/// `effects.status.error`, with the server's clever error rendering applied.
+pub fn simulation_failure_error(
+    failure: &ExecutionFailure,
+    execution_error: sui_rpc::proto::sui::rpc::v2::ExecutionError,
+) -> RpcError {
+    use crate::ErrorDetails;
+    use sui_rpc::proto::google::rpc::ErrorInfo;
+
+    let mut message = format!("Transaction fails in simulation: {}", failure.error);
+    if let Some(command) = failure.command {
+        message.push_str(&format!(" in command {command}"));
+    }
 
     let metadata = [
         ("kind", execution_error.kind().as_str_name().to_owned()),
@@ -859,40 +925,37 @@ fn simulation_failure_error(service: &RpcService, failure: ExecutionFailure) -> 
 /// SUI in the gas owner's address balance that is left for gas after the transaction's explicit
 /// SUI withdrawals from that owner. `None` if the owner has no SUI address balance.
 fn address_balance_available_for_gas(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     transaction: &sui_types::transaction::TransactionData,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     use sui_types::accumulator_root::AccumulatorValue;
     use sui_types::balance::Balance;
-    use sui_types::coin_reservation::CoinReservationResolver;
     use sui_types::gas_coin::GAS;
 
-    let reader = &service.reader;
     let owner = transaction.gas_data().owner;
 
-    reader
-        .lookup_address_balance(owner, GAS::type_())
-        .map(|balance| {
-            // Sum up the explicit SUI reservations (excluding the implicit gas payment) for the
-            // `owner` so that we can deduct that from the available address balance. We use the
-            // estimation variant to avoid double-counting: the gas budget is what we're trying to
-            // satisfy, not a pre-existing reservation.
-            let coin_resolver = CoinReservationResolver::new(reader.inner().clone());
+    Ok(backend.sui_address_balance(owner)?.map(|balance| {
+        // Sum up the explicit SUI reservations (excluding the implicit gas payment) for the
+        // `owner` so that we can deduct that from the available address balance. We use the
+        // estimation variant to avoid double-counting: the gas budget is what we're trying to
+        // satisfy, not a pre-existing reservation.
+        let reserved_sui = transaction
+            .process_funds_withdrawals_for_estimation(
+                backend.chain_identifier(),
+                backend.coin_reservation_resolver(),
+            )
+            .ok()
+            .and_then(|withdrawals| {
+                let sui_type = Balance::type_tag(GAS::type_tag());
+                let sui_account_id = AccumulatorValue::get_field_id(owner, &sui_type).ok()?;
+                withdrawals
+                    .get(&sui_account_id)
+                    .map(|(amount, _, _)| *amount)
+            })
+            .unwrap_or(0);
 
-            let reserved_sui = transaction
-                .process_funds_withdrawals_for_estimation(service.chain_id, &coin_resolver)
-                .ok()
-                .and_then(|withdrawals| {
-                    let sui_type = Balance::type_tag(GAS::type_tag());
-                    let sui_account_id = AccumulatorValue::get_field_id(owner, &sui_type).ok()?;
-                    withdrawals
-                        .get(&sui_account_id)
-                        .map(|(amount, _, _)| *amount)
-                })
-                .unwrap_or(0);
-
-            balance.saturating_sub(reserved_sui)
-        })
+        balance.saturating_sub(reserved_sui)
+    }))
 }
 
 /// Whether `transaction`, exactly as given, pays for gas from the gas owner's SUI address balance
@@ -900,45 +963,46 @@ fn address_balance_available_for_gas(
 /// balance covers the budget (the conditions under which `select_gas` picks address-balance gas),
 /// and the transaction is replay-protected without a gas coin.
 fn address_balance_pays_gas(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     protocol_config: &ProtocolConfig,
     transaction: &sui_types::transaction::TransactionData,
-) -> bool {
+) -> Result<bool> {
     use sui_types::transaction::Command;
 
-    protocol_config.enable_address_balance_gas_payments()
+    Ok(protocol_config.enable_address_balance_gas_payments()
         && transaction.is_gas_paid_from_address_balance()
         && !transaction
             .kind()
             .iter_commands()
             .any(Command::is_gas_coin_used)
-        && is_replay_protected_without_gas_coin(service, transaction)
-        && address_balance_available_for_gas(service, transaction)
-            .is_some_and(|balance| balance >= transaction.gas_data().budget)
+        && is_replay_protected_without_gas_coin(backend, transaction)?
+        && address_balance_available_for_gas(backend, transaction)?
+            .is_some_and(|balance| balance >= transaction.gas_data().budget))
 }
 
 /// Whether `transaction` passes the signing-time replay-protection check with no gas coin in its
 /// payment. Owned inputs are read at their latest version; a stale object reference fails signing
 /// regardless.
 fn is_replay_protected_without_gas_coin(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     transaction: &sui_types::transaction::TransactionData,
-) -> bool {
+) -> Result<bool> {
     // Lazy: objects are read only if the expiration doesn't already protect the transaction, and
-    // reading stops at the first replay-protected input.
+    // reading stops at the first replay-protected input or the first failed read.
     let owned_inputs = transaction
         .input_objects()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|kind| match kind {
-            InputObjectKind::ImmOrOwnedMoveObject((id, _, _)) => service
-                .reader
-                .inner()
+            InputObjectKind::ImmOrOwnedMoveObject((id, _, _)) => backend
                 .get_object(&id)
-                .map(|object| ObjectReadResult::new(kind, object.into())),
+                .map(|object| object.map(|object| ObjectReadResult::new(kind, object.into())))
+                .transpose(),
             InputObjectKind::MovePackage(_) | InputObjectKind::SharedMoveObject { .. } => None,
         });
-    transaction.has_replay_protection(owned_inputs)
+    itertools::process_results(owned_inputs, |owned_inputs| {
+        transaction.has_replay_protection(owned_inputs)
+    })
 }
 
 /// Returns true if the simulate request is eligible for auto gas_price=0 handling.
@@ -951,7 +1015,7 @@ fn is_gasless_candidate(
     request: &SimulateTransactionRequest,
     transaction: &sui_types::transaction::TransactionData,
     protocol_config: &ProtocolConfig,
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
 ) -> Result<bool> {
     if !protocol_config.enable_gasless() {
         return Ok(false);
@@ -992,13 +1056,13 @@ fn is_gasless_candidate(
         match kind {
             InputObjectKind::MovePackage(_) => continue,
             InputObjectKind::ImmOrOwnedMoveObject(object_ref) => {
-                let Some(object) = service.reader.inner().get_object(&object_ref.0) else {
+                let Some(object) = backend.get_object(&object_ref.0)? else {
                     return Ok(false);
                 };
                 loaded.push(ObjectReadResult::new(kind, object.into()));
             }
             InputObjectKind::SharedMoveObject { id, .. } => {
-                let Some(object) = service.reader.inner().get_object(&id) else {
+                let Some(object) = backend.get_object(&id)? else {
                     return Ok(false);
                 };
                 loaded.push(ObjectReadResult::new(kind, object.into()));

@@ -16209,6 +16209,7 @@ dependencies = [
  "move-core-types",
  "mysten-common",
  "mysten-network",
+ "nonempty",
  "prometheus",
  "prost 0.14.1",
  "prost-build",
