@@ -11,6 +11,7 @@ use super::Key;
 use super::KeyToolCommand;
 use super::write_keypair_to_file;
 use anyhow::Ok;
+use clap::Parser;
 use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::encoding::Base64;
 use fastcrypto::encoding::Encoding;
@@ -34,6 +35,7 @@ use sui_types::crypto::EncodeDecodeBase64;
 use sui_types::crypto::MLDSA65SuiSignature;
 use sui_types::crypto::Secp256k1SuiSignature;
 use sui_types::crypto::Secp256r1SuiSignature;
+use sui_types::crypto::Secp384r1SuiSignature;
 use sui_types::crypto::Signature;
 use sui_types::crypto::SignatureScheme;
 use sui_types::crypto::SuiKeyPair;
@@ -53,6 +55,39 @@ use tokio::test;
 // of generating a keypair.
 const MLDSA65_TEST_SUIPRIVKEY: &str =
     "suiprivkey1qupqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyghdug7";
+
+// The P-384 interop vector shared with the sui-types crypto tests. OpenSSL computed the public
+// key from the private scalar 0x0102...2f30.
+const SECP384R1_TEST_PRIVATE_KEY_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+const SECP384R1_TEST_PUBLIC_KEY_HEX: &str = "03c76f2283dda95cd49b0ed9e733d2904474e37216f124e13d2c9ab4cf01021c49ad9cabb3d0b97499aef2f0ab313fa028";
+// The suiprivkey is Bech32 of `0x09 || private scalar`.
+const SECP384R1_TEST_SUIPRIVKEY: &str = "suiprivkey1pyqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0jqgfzyvjz2f389q5j52ev95hz7vqydtqn0";
+// The address is Blake2b-256 of `0x09 || compressed public key`.
+const SECP384R1_TEST_ADDRESS: &str =
+    "0x1f96401f0b4d7129fba9e18567c228b098650f219383b2b07ca8c28b5cf6b21f";
+
+fn secp384r1_test_keypair() -> SuiKeyPair {
+    SuiKeyPair::decode(SECP384R1_TEST_SUIPRIVKEY).unwrap()
+}
+
+fn secp384r1_test_address() -> SuiAddress {
+    SuiAddress::from_str(SECP384R1_TEST_ADDRESS).unwrap()
+}
+
+#[derive(clap::Parser)]
+struct KeyToolCli {
+    #[clap(subcommand)]
+    cmd: KeyToolCommand,
+}
+
+/// Parses `args` as the arguments of `sui keytool` and runs the command.
+async fn keytool(
+    context: &mut WalletContext,
+    args: &[&str],
+) -> Result<CommandOutput, anyhow::Error> {
+    let cli = KeyToolCli::try_parse_from(std::iter::once("keytool").chain(args.iter().copied()))?;
+    cli.cmd.execute(context).await
+}
 
 const TEST_MNEMONIC: &str = "result crisp session latin must fruit genuine question prevent start coconut brave speak student dismiss";
 
@@ -93,6 +128,7 @@ async fn test_flag_in_signature_and_keypair() -> Result<(), anyhow::Error> {
     keystore
         .import(None, SuiKeyPair::decode(MLDSA65_TEST_SUIPRIVKEY).unwrap())
         .await?;
+    keystore.import(None, secp384r1_test_keypair()).await?;
 
     for pk in keystore.entries() {
         let pk1 = pk.clone();
@@ -129,6 +165,13 @@ async fn test_flag_in_signature_and_keypair() -> Result<(), anyhow::Error> {
                     MLDSA65SuiSignature::SCHEME.flag()
                 );
                 assert!(pk1.flag() == MLDSA65SuiSignature::SCHEME.flag())
+            }
+            Signature::Secp384r1SuiSignature(_) => {
+                assert_eq!(
+                    *sig.as_ref().first().unwrap(),
+                    Secp384r1SuiSignature::SCHEME.flag()
+                );
+                assert!(pk1.flag() == Secp384r1SuiSignature::SCHEME.flag())
             }
         }
     }
@@ -995,5 +1038,104 @@ async fn keytool_decode_multisig_checks_the_signer() -> Result<(), anyhow::Error
     );
     let res = decode_multisig(&mut context, sign(&tx_data)?, &tx_data).await?;
     assert_eq!(res, "OK");
+    Ok(())
+}
+
+#[tokio::test]
+async fn secp384r1_suiprivkey_matches_the_interop_vector() -> Result<(), anyhow::Error> {
+    let mut bytes = vec![SignatureScheme::Secp384r1.flag()];
+    bytes.extend(Hex::decode(SECP384R1_TEST_PRIVATE_KEY_HEX)?);
+    let kp = SuiKeyPair::from_bytes(&bytes).unwrap();
+    assert!(matches!(kp, SuiKeyPair::Secp384r1(_)));
+    assert_eq!(kp, secp384r1_test_keypair());
+    assert_eq!(kp.encode().unwrap(), SECP384R1_TEST_SUIPRIVKEY);
+
+    let pk = kp.public();
+    assert_eq!(pk.scheme(), SignatureScheme::Secp384r1);
+    assert_eq!(pk.as_ref(), Hex::decode(SECP384R1_TEST_PUBLIC_KEY_HEX)?);
+    assert_eq!(SuiAddress::from(&pk), secp384r1_test_address());
+
+    // `keytool convert` maps either encoding of the key to all of them.
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+    let base64 = Base64::encode(&bytes);
+    for input in [SECP384R1_TEST_SUIPRIVKEY, base64.as_str()] {
+        let CommandOutput::Convert(out) = keytool(&mut context, &["convert", input]).await? else {
+            panic!("expected a conversion");
+        };
+        assert_eq!(out.bech32_with_flag, SECP384R1_TEST_SUIPRIVKEY);
+        assert_eq!(out.base64_with_flag, base64);
+        assert_eq!(out.hex_without_flag, SECP384R1_TEST_PRIVATE_KEY_HEX);
+        assert_eq!(out.scheme, "secp384r1");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keytool_reads_and_writes_secp384r1_keypair_files() -> Result<(), anyhow::Error> {
+    let dir = TempDir::new()?;
+    let kp = secp384r1_test_keypair();
+    let file = dir.path().join("p384.key");
+    write_keypair_to_file(&kp, &file)?;
+
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+    let CommandOutput::LoadKeypair(data) = KeyToolCommand::LoadKeypair { file }
+        .execute(&mut context)
+        .await?
+    else {
+        panic!("expected a keypair");
+    };
+    assert_eq!(data.account_keypair, kp.encode_base64());
+    let private_key = Base64::encode(Hex::decode(SECP384R1_TEST_PRIVATE_KEY_HEX)?);
+    assert_eq!(data.network_keypair, Some(private_key));
+    Ok(())
+}
+
+// Keytool verifies offline with `VerifyParams::default()`, so that has to accept secp384r1.
+#[tokio::test]
+async fn keytool_verifies_secp384r1_offline() -> Result<(), anyhow::Error> {
+    let kp = secp384r1_test_keypair();
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+
+    let tx_data = pay_sui_from((&kp.public()).into());
+    let sig = Signature::new_secure(
+        &IntentMessage::new(Intent::sui_transaction(), tx_data.clone()),
+        &kp,
+    );
+    let out = KeyToolCommand::DecodeOrVerifyTx {
+        tx_bytes: Base64::encode(bcs::to_bytes(&tx_data)?),
+        sig: Some(GenericSignature::Signature(sig)),
+        cur_epoch: 0,
+    }
+    .execute(&mut context)
+    .await?;
+    match out {
+        CommandOutput::DecodeOrVerifyTx(o) => o.result.expect("a signature was passed")?,
+        other => panic!("unexpected output {other}"),
+    }
+
+    // (members, threshold, signers): secp384r1 alone, both schemes signing, and a mixed
+    // committee where only the Ed25519 member signs.
+    let ed = SuiKeyPair::Ed25519(get_key_pair().1);
+    let cases = [
+        (vec![&kp], 1, vec![&kp]),
+        (vec![&kp, &ed], 2, vec![&kp, &ed]),
+        (vec![&kp, &ed], 1, vec![&ed]),
+    ];
+    for (members, threshold, signers) in cases {
+        let pks = members.iter().map(|k| k.public()).collect();
+        let multisig_pk = MultiSigPublicKey::new(pks, vec![1; members.len()], threshold)?;
+        let tx_data = pay_sui_from((&multisig_pk).into());
+        let msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
+        let sigs = signers
+            .iter()
+            .map(|k| Signature::new_secure(&msg, *k).into())
+            .collect();
+        let multisig = MultiSig::combine(sigs, multisig_pk)?;
+        let res = decode_multisig(&mut context, multisig, &tx_data).await?;
+        assert_eq!(res, "OK");
+    }
     Ok(())
 }

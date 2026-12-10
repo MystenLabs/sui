@@ -17,6 +17,7 @@ pub use enum_dispatch::enum_dispatch;
 use fastcrypto::ed25519::{Ed25519PublicKey, Ed25519Signature};
 use fastcrypto::secp256k1::{Secp256k1PublicKey, Secp256k1Signature};
 use fastcrypto::secp256r1::{Secp256r1PublicKey, Secp256r1Signature};
+use fastcrypto::secp384r1::{Secp384r1PublicKey, Secp384r1Signature};
 use fastcrypto::{
     error::FastCryptoError,
     traits::{EncodeDecodeBase64, ToFromBytes},
@@ -43,6 +44,7 @@ pub struct VerifyParams {
     pub accept_zklogin_in_multisig: bool,
     pub accept_passkey_in_multisig: bool,
     pub accept_mldsa65_in_multisig: bool,
+    pub accept_secp384r1: bool,
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
@@ -50,7 +52,7 @@ pub struct VerifyParams {
 }
 
 /// For verifiers with no protocol config, like keytool. Every bool flag but
-/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65, so a
+/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65 and secp384r1, so a
 /// pass means the signature is valid, not that a network accepts the scheme.
 /// A zkLogin proof still cannot verify with these alone, since the JWK map is
 /// empty. Validators take the flags from the protocol config.
@@ -65,6 +67,7 @@ impl Default for VerifyParams {
             accept_zklogin_in_multisig: true,
             accept_passkey_in_multisig: true,
             accept_mldsa65_in_multisig: true,
+            accept_secp384r1: true,
             // No bound: these callers may not have the current epoch.
             zklogin_max_epoch_upper_bound_delta: None,
             additional_multisig_checks: true,
@@ -97,6 +100,7 @@ impl VerifyParams {
             accept_zklogin_in_multisig,
             accept_passkey_in_multisig,
             accept_mldsa65_in_multisig: false,
+            accept_secp384r1: false,
             zklogin_max_epoch_upper_bound_delta,
             additional_multisig_checks,
             validate_zklogin_public_identifier,
@@ -108,6 +112,13 @@ impl VerifyParams {
     /// member. Validators set it from the `mldsa65_auth` protocol flag.
     pub fn with_mldsa65_in_multisig(mut self, accept: bool) -> Self {
         self.accept_mldsa65_in_multisig = accept;
+        self
+    }
+
+    /// Whether secp384r1 signatures are accepted, standalone or as a multisig member. Validators
+    /// set it from the `secp384r1_auth` protocol flag.
+    pub fn with_secp384r1(mut self, accept: bool) -> Self {
+        self.accept_secp384r1 = accept;
         self
     }
 
@@ -210,6 +221,25 @@ impl GenericSignature {
         matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::MLDSA65)
     }
 
+    pub fn is_secp384r1(&self) -> bool {
+        matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::Secp384r1)
+    }
+
+    /// Returns whether a secp384r1 key or signature appears anywhere, including multisig members
+    /// and zkLogin ephemeral signatures. Older binaries cannot decode any of these.
+    pub fn uses_secp384r1(&self) -> bool {
+        match self {
+            GenericSignature::Signature(s) => s.scheme() == SignatureScheme::Secp384r1,
+            GenericSignature::MultiSig(multisig) => multisig.uses_secp384r1(),
+            GenericSignature::MultiSigLegacy(multisig) => multisig.uses_secp384r1(),
+            GenericSignature::ZkLoginAuthenticator(zklogin) => {
+                zklogin.user_signature.scheme() == SignatureScheme::Secp384r1
+            }
+            // Decoding rejects a passkey whose signature is not secp256r1.
+            GenericSignature::PasskeyAuthenticator(_) => false,
+        }
+    }
+
     pub fn is_upgraded_multisig(&self) -> bool {
         matches!(self, GenericSignature::MultiSig(_))
     }
@@ -263,6 +293,14 @@ impl GenericSignature {
                         })?)
                             .into(),
                     ))),
+                    SignatureScheme::Secp384r1 => Ok(CompressedSignature::Secp384r1(
+                        (&Secp384r1Signature::from_bytes(bytes).map_err(|_| {
+                            SuiErrorKind::InvalidSignature {
+                                error: "Cannot parse secp384r1 sig".to_string(),
+                            }
+                        })?)
+                            .into(),
+                    )),
                     SignatureScheme::Secp256r1 | SignatureScheme::PasskeyAuthenticator => {
                         Ok(CompressedSignature::Secp256r1(
                             (&Secp256r1Signature::from_bytes(bytes).map_err(|_| {
@@ -328,6 +366,14 @@ impl GenericSignature {
                         })?)
                             .into(),
                     )),
+                    SignatureScheme::Secp384r1 => Ok(PublicKey::Secp384r1(
+                        (&Secp384r1PublicKey::from_bytes(bytes).map_err(|_| {
+                            SuiErrorKind::KeyConversionError(
+                                "Cannot parse secp384r1 pk".to_string(),
+                            )
+                        })?)
+                            .into(),
+                    )),
                     _ => Err(SuiErrorKind::UnsupportedFeatureError {
                         error: "Unsupported signature scheme in MultiSig".to_string(),
                     }
@@ -358,7 +404,8 @@ impl ToFromBytes for GenericSignature {
                 SignatureScheme::ED25519
                 | SignatureScheme::Secp256k1
                 | SignatureScheme::Secp256r1
-                | SignatureScheme::MLDSA65 => Ok(GenericSignature::Signature(
+                | SignatureScheme::MLDSA65
+                | SignatureScheme::Secp384r1 => Ok(GenericSignature::Signature(
                     Signature::from_bytes(bytes).map_err(|_| FastCryptoError::InvalidSignature)?,
                 )),
                 SignatureScheme::MultiSig => match MultiSig::from_bytes(bytes) {
@@ -450,6 +497,12 @@ impl AuthenticatorTrait for Signature {
         if self.scheme() == SignatureScheme::MLDSA65 && !verify_params.accept_mldsa65_in_multisig {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "ML-DSA-65 signatures not supported".to_string(),
+            }
+            .into());
+        }
+        if self.scheme() == SignatureScheme::Secp384r1 && !verify_params.accept_secp384r1 {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "secp384r1 signatures not supported".to_string(),
             }
             .into());
         }

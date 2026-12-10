@@ -845,6 +845,328 @@ fn test_multisig_mldsa65_member_gated_by_protocol_config() {
         .unwrap();
 }
 
+fn verify_multisig(
+    multisig: &MultiSig,
+    msg: &IntentMessage<PersonalMessage>,
+    address: SuiAddress,
+    params: &VerifyParams,
+) -> Result<(), crate::error::SuiErrorKind> {
+    multisig
+        .verify_claims(
+            msg,
+            address,
+            params,
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .map_err(|e| e.into_inner())
+}
+
+fn assert_invalid_signature(res: Result<(), crate::error::SuiErrorKind>, expected: &str) {
+    assert!(
+        matches!(&res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
+            if error.contains(expected)),
+        "expected InvalidSignature containing {expected:?}, got {res:?}"
+    );
+}
+
+#[test]
+fn test_multisig_secp384r1_hybrid() {
+    use crate::crypto::SuiSignature as _;
+
+    let p384_kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let other_msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Bye".as_bytes().to_vec(),
+        },
+    );
+    let p384_sig: GenericSignature = Signature::new_secure(&msg, &p384_kp).into();
+    let params = VerifyParams::default();
+
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    // Both members weight 1, threshold 2: the transaction needs both signatures.
+    let multisig_pk =
+        MultiSigPublicKey::new(vec![p384_kp.public(), ed_kp.public()], vec![1, 1], 2).unwrap();
+    let address = SuiAddress::from(&multisig_pk);
+    let ed_sig: GenericSignature = Signature::new_secure(&msg, &ed_kp).into();
+    let multisig =
+        MultiSig::combine(vec![ed_sig.clone(), p384_sig.clone()], multisig_pk.clone()).unwrap();
+
+    // Verify a committee parsed off the wire, not only the locally built value.
+    let generic = GenericSignature::MultiSig(multisig.clone());
+    let GenericSignature::MultiSig(parsed) =
+        GenericSignature::from_bytes(generic.as_bytes()).unwrap()
+    else {
+        panic!("expected multisig");
+    };
+    assert_eq!(parsed, multisig);
+    verify_multisig(&parsed, &msg, address, &params).unwrap();
+
+    // A secp384r1 signature over a different message fails verification.
+    let wrong_p384: GenericSignature = Signature::new_secure(&other_msg, &p384_kp).into();
+    let bad = MultiSig::combine(vec![wrong_p384, ed_sig.clone()], multisig_pk.clone()).unwrap();
+    assert!(verify_multisig(&bad, &msg, address, &params).is_err());
+
+    // The Ed25519 member alone cannot meet the threshold.
+    let ed_only = MultiSig::combine(vec![ed_sig.clone()], multisig_pk.clone()).unwrap();
+    assert_invalid_signature(
+        verify_multisig(&ed_only, &msg, address, &params),
+        "Insufficient weight",
+    );
+
+    // This multisig puts an Ed25519 signature at the index of the secp384r1 member. `combine`
+    // cannot build it, since it looks members up by public key.
+    let ed_at_p384 = MultiSig::insecure_new(
+        vec![ed_sig.to_compressed().unwrap()],
+        0b01,
+        multisig_pk.clone(),
+    );
+    assert_invalid_signature(
+        verify_multisig(&ed_at_p384, &msg, address, &params),
+        "signature/pubkey type mismatch",
+    );
+
+    // n - s is the high-s form of the same signature. Multisig verification rejects it, as
+    // standalone verification does.
+    let p384_order = fastcrypto::encoding::Hex::decode(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    )
+    .unwrap();
+    let GenericSignature::Signature(low_s) = &p384_sig else {
+        panic!("expected a standalone signature");
+    };
+    let (r, s) = low_s.signature_bytes().split_at(48);
+    let mut high_s = [0u8; 48];
+    let mut borrow = 0i16;
+    for i in (0..48).rev() {
+        let digit = p384_order[i] as i16 - s[i] as i16 - borrow;
+        high_s[i] = digit.rem_euclid(256) as u8;
+        borrow = i16::from(digit < 0);
+    }
+    let high_s_sig = Signature::from_bytes(
+        &[
+            &[crate::crypto::SignatureScheme::Secp384r1.flag()][..],
+            r,
+            &high_s,
+            low_s.public_key_bytes(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let malleated =
+        MultiSig::combine(vec![ed_sig.clone(), high_s_sig.into()], multisig_pk.clone()).unwrap();
+    assert!(verify_multisig(&malleated, &msg, address, &params).is_err());
+}
+
+/// `accept_secp384r1` off rejects a multisig with any secp384r1 part, even when only the Ed25519
+/// member signs.
+#[test]
+fn test_multisig_secp384r1_gated_by_verify_params() {
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let ed_kp2 = SuiKeyPair::Ed25519(get_key_pair().1);
+    let p384_kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let ed_sig: GenericSignature = Signature::new_secure(&msg, &ed_kp).into();
+    let p384_sig: GenericSignature = Signature::new_secure(&msg, &p384_kp).into();
+
+    let multisig_pk =
+        MultiSigPublicKey::new(vec![ed_kp.public(), p384_kp.public()], vec![1, 1], 1).unwrap();
+    let address = SuiAddress::from(&multisig_pk);
+    let ed_only = MultiSig::combine(vec![ed_sig.clone()], multisig_pk.clone()).unwrap();
+    let p384_only = MultiSig::combine(vec![p384_sig.clone()], multisig_pk.clone()).unwrap();
+
+    let on = VerifyParams::default();
+    let off = VerifyParams::default().with_secp384r1(false);
+    for multisig in [&ed_only, &p384_only] {
+        verify_multisig(multisig, &msg, address, &on).unwrap();
+        assert_invalid_signature(
+            verify_multisig(multisig, &msg, address, &off),
+            "secp384r1 member not supported inside multisig",
+        );
+    }
+    // Turning off ML-DSA-65 does not reject a committee with a secp384r1 member.
+    verify_multisig(
+        &ed_only,
+        &msg,
+        address,
+        &VerifyParams::default().with_mldsa65_in_multisig(false),
+    )
+    .unwrap();
+
+    // A secp384r1 signature on an Ed25519-only committee is gated by the signature alone.
+    let ed_committee =
+        MultiSigPublicKey::new(vec![ed_kp.public(), ed_kp2.public()], vec![1, 1], 1).unwrap();
+    let ed_committee_address = SuiAddress::from(&ed_committee);
+    let unchecked = MultiSig::insecure_new(
+        vec![p384_sig.to_compressed().unwrap()],
+        0b01,
+        ed_committee.clone(),
+    );
+    assert_invalid_signature(
+        verify_multisig(&unchecked, &msg, ed_committee_address, &off),
+        "secp384r1 member not supported inside multisig",
+    );
+    assert_invalid_signature(
+        verify_multisig(&unchecked, &msg, ed_committee_address, &on),
+        "signature/pubkey type mismatch",
+    );
+
+    // The flag does not affect an Ed25519-only committee.
+    let ed_committee_multisig = MultiSig::combine(vec![ed_sig], ed_committee).unwrap();
+    verify_multisig(&ed_committee_multisig, &msg, ed_committee_address, &off).unwrap();
+}
+
+/// The validity check accepts secp384r1, standalone or in an upgraded multisig, only when
+/// `secp384r1_auth` is on. It always rejects secp384r1 in the legacy format.
+#[test]
+fn test_secp384r1_gated_by_protocol_config() {
+    use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+    use crate::transaction::{
+        GasData, SenderSignedData, TransactionData, TransactionKind, TxValidityCheckContext,
+    };
+    use sui_protocol_config::ProtocolConfig;
+
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let ed_kp2 = SuiKeyPair::Ed25519(get_key_pair().1);
+    let p384_kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let pks = vec![ed_kp.public(), p384_kp.public()];
+    let multisig_pk = MultiSigPublicKey::new(pks.clone(), vec![1, 1], 1).unwrap();
+    let legacy_pk = MultiSigPublicKeyLegacy::new(pks, vec![1, 1], 1).unwrap();
+    let ed_committee =
+        MultiSigPublicKey::new(vec![ed_kp.public(), ed_kp2.public()], vec![1, 1], 1).unwrap();
+    let ed_committee_legacy =
+        MultiSigPublicKeyLegacy::new(vec![ed_kp.public(), ed_kp2.public()], vec![1, 1], 1).unwrap();
+
+    // The validity check does not verify signatures, so every transaction can share one sender.
+    let sender = SuiAddress::from(&multisig_pk);
+    let tx_data = TransactionData::new_with_gas_data(
+        TransactionKind::ProgrammableTransaction(
+            crate::programmable_transaction_builder::ProgrammableTransactionBuilder::new().finish(),
+        ),
+        sender,
+        GasData {
+            payment: vec![crate::base_types::random_object_ref()],
+            owner: sender,
+            price: 1000,
+            budget: 1_000_000,
+        },
+    );
+    let intent_msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
+    let ed_sig: GenericSignature = Signature::new_secure(&intent_msg, &ed_kp).into();
+    let p384_sig: GenericSignature = Signature::new_secure(&intent_msg, &p384_kp).into();
+    let signed = |sig: GenericSignature| SenderSignedData::new(tx_data.clone(), vec![sig]);
+
+    let standalone = signed(p384_sig.clone());
+    let upgraded = [
+        // Only the Ed25519 member signs.
+        MultiSig::combine(vec![ed_sig.clone()], multisig_pk.clone()).unwrap(),
+        MultiSig::combine(vec![p384_sig.clone()], multisig_pk.clone()).unwrap(),
+        // Only `insecure_new` can put a secp384r1 signature on an Ed25519-only committee.
+        MultiSig::insecure_new(
+            vec![p384_sig.to_compressed().unwrap()],
+            0b01,
+            ed_committee.clone(),
+        ),
+    ]
+    .map(|multisig| signed(GenericSignature::MultiSig(multisig)));
+    let legacy = [
+        MultiSigLegacy::combine(vec![ed_sig.clone()], legacy_pk.clone()).unwrap(),
+        MultiSigLegacy::combine(vec![p384_sig], legacy_pk).unwrap(),
+    ]
+    .map(|multisig| signed(GenericSignature::MultiSigLegacy(multisig)));
+    // These signatures have no secp384r1 part, so the flag must not affect them.
+    let ed_committee_sigs = [
+        ed_sig.clone(),
+        GenericSignature::MultiSig(MultiSig::combine(vec![ed_sig.clone()], ed_committee).unwrap()),
+        GenericSignature::MultiSigLegacy(
+            MultiSigLegacy::combine(vec![ed_sig], ed_committee_legacy).unwrap(),
+        ),
+    ]
+    .map(signed);
+
+    // Consensus block validation looks for the same secp384r1 parts.
+    for tx in std::iter::once(&standalone).chain(&upgraded).chain(&legacy) {
+        assert!(tx.tx_signatures()[0].uses_secp384r1());
+    }
+    for tx in &ed_committee_sigs {
+        assert!(!tx.tx_signatures()[0].uses_secp384r1());
+    }
+
+    let check = |tx: &SenderSignedData, config: &ProtocolConfig| {
+        tx.validity_check(&TxValidityCheckContext::from_cfg_for_testing(config))
+            .map(|_| ())
+            .map_err(|e| e.into_inner())
+    };
+    let assert_unsupported = |res: Result<(), crate::error::SuiErrorKind>, expected: &str| {
+        assert!(
+            matches!(
+                &res,
+                Err(crate::error::SuiErrorKind::UserInputError {
+                    error: crate::error::UserInputError::Unsupported(msg)
+                }) if msg.contains(expected)
+            ),
+            "expected Unsupported containing {expected:?}, got {res:?}"
+        );
+    };
+
+    let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+    config.set_secp384r1_auth_for_testing(false);
+    assert_unsupported(
+        check(&standalone, &config),
+        "secp384r1 signatures are not enabled on this network",
+    );
+    for tx in upgraded.iter().chain(&legacy) {
+        assert_unsupported(
+            check(tx, &config),
+            "secp384r1 multisig members are not enabled on this network",
+        );
+    }
+    for tx in &ed_committee_sigs {
+        check(tx, &config).unwrap();
+    }
+
+    config.set_secp384r1_auth_for_testing(true);
+    check(&standalone, &config).unwrap();
+    for tx in &upgraded {
+        check(tx, &config).unwrap();
+    }
+    for tx in &legacy {
+        assert_unsupported(
+            check(tx, &config),
+            "secp384r1 multisig members are not supported in the legacy multisig format",
+        );
+        // Signature verification refuses the legacy format too, for paths that skip the
+        // validity check. The default params accept secp384r1.
+        let res = tx.tx_signatures()[0]
+            .verify_claims(
+                &intent_msg,
+                sender,
+                &VerifyParams::default(),
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .map_err(|e| e.into_inner());
+        assert!(
+            matches!(&res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
+                if error.contains("not supported in the legacy multisig format")),
+            "{res:?}"
+        );
+    }
+    for tx in &ed_committee_sigs {
+        check(tx, &config).unwrap();
+    }
+}
+
 fn verify_personal_message(
     sig: impl Into<GenericSignature>,
     msg: &IntentMessage<PersonalMessage>,

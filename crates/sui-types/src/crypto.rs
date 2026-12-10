@@ -29,6 +29,10 @@ use fastcrypto::secp256r1::{
     Secp256r1KeyPair, Secp256r1PublicKey, Secp256r1PublicKeyAsBytes, Secp256r1Signature,
     Secp256r1SignatureAsBytes,
 };
+use fastcrypto::secp384r1::{
+    Secp384r1KeyPair, Secp384r1PublicKey, Secp384r1PublicKeyAsBytes, Secp384r1Signature,
+    Secp384r1SignatureAsBytes,
+};
 pub use fastcrypto::traits::KeyPair as KeypairTraits;
 pub use fastcrypto::traits::Signer;
 pub use fastcrypto::traits::{
@@ -132,7 +136,7 @@ pub fn verify_proof_of_possession(
 //
 // * The following section defines the keypairs that are used by
 // * accounts to interact with Sui.
-// * Currently we support eddsa, ecdsa and ML-DSA-65 on Sui.
+// * Currently we support eddsa, ecdsa (secp256k1, secp256r1 and secp384r1) and ML-DSA-65 on Sui.
 //
 
 #[allow(clippy::large_enum_variant)]
@@ -142,6 +146,7 @@ pub enum SuiKeyPair {
     Secp256k1(Secp256k1KeyPair),
     Secp256r1(Secp256r1KeyPair),
     MLDSA65(MLDSA65KeyPair),
+    Secp384r1(Secp384r1KeyPair),
 }
 
 impl SuiKeyPair {
@@ -151,6 +156,7 @@ impl SuiKeyPair {
             SuiKeyPair::Secp256k1(kp) => PublicKey::Secp256k1(kp.public().into()),
             SuiKeyPair::Secp256r1(kp) => PublicKey::Secp256r1(kp.public().into()),
             SuiKeyPair::MLDSA65(kp) => PublicKey::MLDSA65(Box::new(kp.public().into())),
+            SuiKeyPair::Secp384r1(kp) => PublicKey::Secp384r1(kp.public().into()),
         }
     }
 
@@ -160,6 +166,7 @@ impl SuiKeyPair {
             SuiKeyPair::Secp256k1(kp) => kp.copy().into(),
             SuiKeyPair::Secp256r1(kp) => kp.copy().into(),
             SuiKeyPair::MLDSA65(kp) => kp.copy().into(),
+            SuiKeyPair::Secp384r1(kp) => kp.copy().into(),
         }
     }
 }
@@ -171,6 +178,7 @@ impl Signer<Signature> for SuiKeyPair {
             SuiKeyPair::Secp256k1(kp) => kp.sign(msg),
             SuiKeyPair::Secp256r1(kp) => kp.sign(msg),
             SuiKeyPair::MLDSA65(kp) => kp.sign(msg),
+            SuiKeyPair::Secp384r1(kp) => kp.sign(msg),
         }
     }
 }
@@ -204,6 +212,9 @@ impl SuiKeyPair {
             SuiKeyPair::MLDSA65(kp) => {
                 bytes.extend_from_slice(kp.as_bytes());
             }
+            SuiKeyPair::Secp384r1(kp) => {
+                bytes.extend_from_slice(kp.as_bytes());
+            }
         }
         bytes
     }
@@ -229,6 +240,11 @@ impl SuiKeyPair {
                 SignatureScheme::MLDSA65 => Ok(SuiKeyPair::MLDSA65(MLDSA65KeyPair::from_bytes(
                     bytes.get(1..).ok_or_else(|| eyre!("Invalid length"))?,
                 )?)),
+                SignatureScheme::Secp384r1 => {
+                    Ok(SuiKeyPair::Secp384r1(Secp384r1KeyPair::from_bytes(
+                        bytes.get(1..).ok_or_else(|| eyre!("Invalid length"))?,
+                    )?))
+                }
                 _ => Err(eyre!("Invalid flag byte")),
             },
             _ => Err(eyre!("Invalid bytes")),
@@ -241,6 +257,7 @@ impl SuiKeyPair {
             SuiKeyPair::Secp256k1(kp) => kp.as_bytes().to_vec(),
             SuiKeyPair::Secp256r1(kp) => kp.as_bytes().to_vec(),
             SuiKeyPair::MLDSA65(kp) => kp.as_bytes().to_vec(),
+            SuiKeyPair::Secp384r1(kp) => kp.as_bytes().to_vec(),
         }
     }
 
@@ -289,6 +306,9 @@ pub enum PublicKey {
     // unchanged, since deprecated JSON-RPC will never serve ML-DSA.
     #[schemars(skip)]
     MLDSA65(Box<MLDSA65PublicKeyAsBytes>),
+    // The schema skips this variant for the same reason it skips `PublicKey::MLDSA65`.
+    #[schemars(skip)]
+    Secp384r1(Secp384r1PublicKeyAsBytes),
 }
 
 /// A wrapper struct to retrofit in [enum PublicKey] for zkLogin.
@@ -360,6 +380,7 @@ impl AsRef<[u8]> for PublicKey {
             PublicKey::ZkLogin(z) => &z.0,
             PublicKey::Passkey(pk) => &pk.0,
             PublicKey::MLDSA65(pk) => &pk.0,
+            PublicKey::Secp384r1(pk) => &pk.0,
         }
     }
 }
@@ -402,6 +423,11 @@ impl EncodeDecodeBase64 for PublicKey {
                         FastCryptoError::InputLengthWrong(MLDSA65PublicKey::LENGTH + 1),
                     )?)?;
                     Ok(PublicKey::MLDSA65(Box::new((&pk).into())))
+                } else if x == &SignatureScheme::Secp384r1.flag() {
+                    let pk = Secp384r1PublicKey::from_bytes(bytes.get(1..).ok_or(
+                        FastCryptoError::InputLengthWrong(Secp384r1PublicKey::LENGTH + 1),
+                    )?)?;
+                    Ok(PublicKey::Secp384r1((&pk).into()))
                 } else {
                     Err(FastCryptoError::InvalidInput)
                 }
@@ -436,6 +462,9 @@ impl PublicKey {
             SignatureScheme::MLDSA65 => Ok(PublicKey::MLDSA65(Box::new(
                 (&MLDSA65PublicKey::from_bytes(key_bytes)?).into(),
             ))),
+            SignatureScheme::Secp384r1 => Ok(PublicKey::Secp384r1(
+                (&Secp384r1PublicKey::from_bytes(key_bytes)?).into(),
+            )),
             _ => Err(eyre!("Unsupported curve")),
         }
     }
@@ -448,6 +477,7 @@ impl PublicKey {
             PublicKey::ZkLogin(_) => SignatureScheme::ZkLoginAuthenticator,
             PublicKey::Passkey(_) => SignatureScheme::PasskeyAuthenticator,
             PublicKey::MLDSA65(_) => MLDSA65SuiSignature::SCHEME,
+            PublicKey::Secp384r1(_) => Secp384r1SuiSignature::SCHEME,
         }
     }
 
@@ -757,6 +787,9 @@ pub enum Signature {
     // Schema-only skip: see `PublicKey::MLDSA65`.
     #[schemars(skip)]
     MLDSA65SuiSignature,
+    // The schema skips this variant for the same reason it skips `PublicKey::Secp384r1`.
+    #[schemars(skip)]
+    Secp384r1SuiSignature,
 }
 
 impl Serialize for Signature {
@@ -821,6 +854,7 @@ impl AsRef<[u8]> for Signature {
             Signature::Secp256k1SuiSignature(sig) => sig.as_ref(),
             Signature::Secp256r1SuiSignature(sig) => sig.as_ref(),
             Signature::MLDSA65SuiSignature(sig) => sig.as_ref(),
+            Signature::Secp384r1SuiSignature(sig) => sig.as_ref(),
         }
     }
 }
@@ -831,6 +865,7 @@ impl AsMut<[u8]> for Signature {
             Signature::Secp256k1SuiSignature(sig) => sig.as_mut(),
             Signature::Secp256r1SuiSignature(sig) => sig.as_mut(),
             Signature::MLDSA65SuiSignature(sig) => sig.as_mut(),
+            Signature::Secp384r1SuiSignature(sig) => sig.as_mut(),
         }
     }
 }
@@ -847,6 +882,8 @@ impl ToFromBytes for Signature {
                     Ok(<Secp256r1SuiSignature as ToFromBytes>::from_bytes(bytes)?.into())
                 } else if x == &MLDSA65SuiSignature::SCHEME.flag() {
                     Ok(<MLDSA65SuiSignature as ToFromBytes>::from_bytes(bytes)?.into())
+                } else if x == &Secp384r1SuiSignature::SCHEME.flag() {
+                    Ok(<Secp384r1SuiSignature as ToFromBytes>::from_bytes(bytes)?.into())
                 } else {
                     Err(FastCryptoError::InvalidInput)
                 }
@@ -992,6 +1029,49 @@ impl ToFromBytes for Secp256r1SuiSignature {
 impl Signer<Signature> for Secp256r1KeyPair {
     fn sign(&self, msg: &[u8]) -> Signature {
         Secp256r1SuiSignature::new(self, msg).into()
+    }
+}
+
+//
+// Secp384r1 Sui Signature port
+//
+/// A P-384 ECDSA signature, encoded as `flag || signature || public key`. It signs the
+/// Blake2b-256 intent digest, which ECDSA hashes again with SHA-384.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, AsRef, AsMut)]
+#[as_ref(forward)]
+#[as_mut(forward)]
+pub struct Secp384r1SuiSignature(
+    #[schemars(with = "Base64")]
+    #[serde_as(as = "Readable<Base64, Bytes>")]
+    [u8; Secp384r1PublicKey::LENGTH + Secp384r1Signature::LENGTH + 1],
+);
+
+impl SuiSignatureInner for Secp384r1SuiSignature {
+    type Sig = Secp384r1Signature;
+    type PubKey = Secp384r1PublicKey;
+    type KeyPair = Secp384r1KeyPair;
+    const LENGTH: usize = Secp384r1PublicKey::LENGTH + Secp384r1Signature::LENGTH + 1;
+}
+
+impl SuiPublicKey for Secp384r1PublicKey {
+    const SIGNATURE_SCHEME: SignatureScheme = SignatureScheme::Secp384r1;
+}
+
+impl ToFromBytes for Secp384r1SuiSignature {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
+        if bytes.len() != Self::LENGTH {
+            return Err(FastCryptoError::InputLengthWrong(Self::LENGTH));
+        }
+        let mut sig_bytes = [0; Self::LENGTH];
+        sig_bytes.copy_from_slice(bytes);
+        Ok(Self(sig_bytes))
+    }
+}
+
+impl Signer<Signature> for Secp384r1KeyPair {
+    fn sign(&self, msg: &[u8]) -> Signature {
+        Secp384r1SuiSignature::new(self, msg).into()
     }
 }
 
@@ -1842,6 +1922,7 @@ pub enum SignatureScheme {
     ZkLoginAuthenticator,
     PasskeyAuthenticator,
     MLDSA65,
+    Secp384r1,
 }
 
 impl SignatureScheme {
@@ -1855,6 +1936,7 @@ impl SignatureScheme {
             SignatureScheme::ZkLoginAuthenticator => 0x05,
             SignatureScheme::PasskeyAuthenticator => 0x06,
             SignatureScheme::MLDSA65 => 0x07,
+            SignatureScheme::Secp384r1 => 0x09,
         }
     }
 
@@ -1875,6 +1957,7 @@ impl SignatureScheme {
             0x05 => Ok(SignatureScheme::ZkLoginAuthenticator),
             0x06 => Ok(SignatureScheme::PasskeyAuthenticator),
             0x07 => Ok(SignatureScheme::MLDSA65),
+            0x09 => Ok(SignatureScheme::Secp384r1),
             _ => Err(SuiErrorKind::KeyConversionError("Invalid key scheme".to_string()).into()),
         }
     }
@@ -1890,6 +1973,9 @@ pub enum CompressedSignature {
     // Boxed and schema-skipped for the same reasons as `PublicKey::MLDSA65`.
     #[schemars(skip)]
     MLDSA65(Box<MLDSA65SignatureAsBytes>),
+    // The schema skips this variant for the same reason it skips `PublicKey::Secp384r1`.
+    #[schemars(skip)]
+    Secp384r1(Secp384r1SignatureAsBytes),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -1907,6 +1993,7 @@ impl AsRef<[u8]> for CompressedSignature {
             CompressedSignature::ZkLogin(sig) => &sig.0,
             CompressedSignature::Passkey(sig) => &sig.0,
             CompressedSignature::MLDSA65(sig) => &sig.0,
+            CompressedSignature::Secp384r1(sig) => &sig.0,
         }
     }
 }

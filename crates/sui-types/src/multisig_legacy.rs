@@ -117,6 +117,15 @@ impl AuthenticatorTrait for MultiSigLegacy {
     where
         T: Serialize,
     {
+        // Validators refuse this shape in the validity check. This covers paths that skip that
+        // check, such as Simulacrum.
+        if self.uses_secp384r1() {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "secp384r1 multisig members are not supported in the legacy multisig format"
+                    .to_string(),
+            }
+            .into());
+        }
         let multisig: MultiSig =
             self.clone()
                 .try_into()
@@ -226,6 +235,15 @@ impl MultiSigLegacy {
                 .sigs
                 .iter()
                 .any(|s| matches!(s, CompressedSignature::MLDSA65(_)))
+    }
+
+    /// Returns whether any committee key or signature is secp384r1.
+    pub fn uses_secp384r1(&self) -> bool {
+        self.multisig_pk.has_secp384r1_member()
+            || self
+                .sigs
+                .iter()
+                .any(|s| matches!(s, CompressedSignature::Secp384r1(_)))
     }
 
     pub fn get_sigs(&self) -> &[CompressedSignature] {
@@ -345,6 +363,12 @@ impl MultiSigPublicKeyLegacy {
         self.pk_map
             .iter()
             .any(|(pk, _)| matches!(pk, PublicKey::MLDSA65(_)))
+    }
+
+    pub fn has_secp384r1_member(&self) -> bool {
+        self.pk_map
+            .iter()
+            .any(|(pk, _)| matches!(pk, PublicKey::Secp384r1(_)))
     }
 
     pub fn validate(&self) -> Result<Self, FastCryptoError> {

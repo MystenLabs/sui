@@ -159,6 +159,20 @@ fn get_registry() -> Result<Registry> {
     let hybrid_multisig = MultiSig::combine(vec![sig_mldsa, sig1.clone()], hybrid_pk).unwrap();
     tracer.trace_value(&mut samples, &hybrid_multisig).unwrap();
 
+    // A secp384r1 + Ed25519 committee pins the BCS variant index of the
+    // Secp384r1 arms of both PublicKey and CompressedSignature.
+    let kp_secp384r1 = SuiKeyPair::Secp384r1(
+        fastcrypto::secp384r1::Secp384r1KeyPair::from_bytes(&[3u8; 48]).unwrap(),
+    );
+    let secp384r1_pk =
+        MultiSigPublicKey::new(vec![kp_secp384r1.public(), kp1.public()], vec![1, 1], 2).unwrap();
+    let sig_secp384r1: GenericSignature = Signature::new_secure(&msg, &kp_secp384r1).into();
+    let secp384r1_multisig =
+        MultiSig::combine(vec![sig_secp384r1, sig1.clone()], secp384r1_pk).unwrap();
+    tracer
+        .trace_value(&mut samples, &secp384r1_multisig)
+        .unwrap();
+
     tracer.trace_value(&mut samples, &sig1).unwrap();
     tracer.trace_value(&mut samples, &sig2).unwrap();
     tracer.trace_value(&mut samples, &sig3).unwrap();

@@ -294,6 +294,10 @@ pub fn examine_key(path: &PathBuf, is_validator_key: bool) -> Result<(), anyhow:
             println!("ML-DSA-65 key:");
             kp.public().as_bytes().to_vec()
         }
+        SuiKeyPair::Secp384r1(kp) => {
+            println!("Secp384r1 key:");
+            kp.public().as_bytes().to_vec()
+        }
     };
     println!("Corresponding Sui address: {:?}", sui_address);
     println!("Corresponding PublicKey: {:?}", Hex::encode(pubkey));
