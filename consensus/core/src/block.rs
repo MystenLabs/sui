@@ -618,6 +618,11 @@ impl VerifiedBlock {
         self
     }
 
+    pub(crate) fn without_witness(mut self) -> Self {
+        self.witness = None;
+        self
+    }
+
     /// The post-quantum witness of the block, if this node has one.
     pub fn witness(&self) -> Option<&Arc<BlockWitness>> {
         self.witness.as_ref()

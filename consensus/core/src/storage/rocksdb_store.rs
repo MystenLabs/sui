@@ -380,6 +380,19 @@ impl Store for RocksDBStore {
         Ok(blocks)
     }
 
+    fn delete_block_witnesses(&self, refs: &[BlockRef]) -> ConsensusResult<()> {
+        // Keys are deleted one by one: Tidehunter does not support range deletes.
+        let mut batch = self.tables.block_witnesses.batch();
+        batch
+            .delete_batch(
+                &self.tables.block_witnesses,
+                refs.iter().map(|r| (r.round, r.author, r.digest)),
+            )
+            .map_err(ConsensusError::RocksDBFailure)?;
+        batch.write().map_err(ConsensusError::RocksDBFailure)?;
+        Ok(())
+    }
+
     fn read_last_commit(&self) -> ConsensusResult<Option<TrustedCommit>> {
         let Some(result) = self
             .tables

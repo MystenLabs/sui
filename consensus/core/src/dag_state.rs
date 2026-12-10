@@ -116,7 +116,24 @@ pub struct DagState {
     // The tree of the commits of the epoch, when block witnesses are enabled. The witnesses of own
     // blocks sign it, and the witnesses of other blocks are checked against it.
     commit_tree: Option<CommitTree>,
+
+    // The refs of the stored blocks whose witnesses are not deleted yet, when block witnesses are
+    // enabled.
+    stored_witnesses: BTreeSet<BlockRef>,
+
+    // The leader rounds of the last `witness_retention_commits` commits, oldest first.
+    recent_commit_rounds: VecDeque<Round>,
+
+    // See WITNESS_RETENTION_COMMITS.
+    witness_retention_commits: usize,
 }
+
+/// Stored witnesses of blocks at or below the GC round as of this many commits ago are deleted,
+/// except the witness of the last block of each author. A node that is fewer commits behind its
+/// peers catches up by block sync, which fetches blocks above its own GC round. A node that is
+/// further behind catches up by commit sync, which fetches committed blocks by digest and needs no
+/// block witness.
+const WITNESS_RETENTION_COMMITS: usize = 200;
 
 impl DagState {
     /// Initializes DagState from storage.
@@ -215,6 +232,9 @@ impl DagState {
             cached_rounds,
             evicted_rounds: vec![0; num_authorities],
             commit_tree,
+            stored_witnesses: BTreeSet::new(),
+            recent_commit_rounds: VecDeque::new(),
+            witness_retention_commits: WITNESS_RETENTION_COMMITS,
         };
 
         let mut recovered_blocks = Vec::new();
@@ -261,6 +281,11 @@ impl DagState {
             // The witness trackers keep their entries in memory. The stored witnesses of the
             // recovered blocks restore them.
             state.observe_witness(block);
+            // Witnesses that were stored before the restart and are below the recovered blocks
+            // are not deleted. The epoch's consensus store is dropped at the end of the epoch.
+            if state.commit_tree.is_some() && block.witness().is_some() {
+                state.stored_witnesses.insert(block.reference());
+            }
         }
 
         if let Some(last_commit) = last_commit {
@@ -1130,6 +1155,10 @@ impl DagState {
         self.last_commit = Some(commit.clone());
         if let Some(commit_tree) = &mut self.commit_tree {
             commit_tree.append(&self.context, commit.reference());
+            self.recent_commit_rounds.push_back(commit.round());
+            while self.recent_commit_rounds.len() > self.witness_retention_commits {
+                self.recent_commit_rounds.pop_front();
+            }
         }
 
         if commit_round_advanced {
@@ -1277,6 +1306,52 @@ impl DagState {
         self.calculate_gc_round(self.last_commit_round())
     }
 
+    /// Deletes the stored witnesses of blocks at or below the GC round as of
+    /// `witness_retention_commits` commits ago. The witness of the last block of each author is
+    /// kept: after a restart it restores the author's entry in the witness trackers.
+    fn delete_old_witnesses(&mut self) {
+        if self.recent_commit_rounds.len() < self.witness_retention_commits {
+            return;
+        }
+        let Some(oldest_commit_round) = self.recent_commit_rounds.front() else {
+            return;
+        };
+        let floor = self.calculate_gc_round(*oldest_commit_round);
+        let mut deleted = vec![];
+        let mut kept = vec![];
+        while let Some(block_ref) = self.stored_witnesses.first().copied() {
+            if block_ref.round > floor {
+                break;
+            }
+            self.stored_witnesses.pop_first();
+            let last_of_author = self.recent_refs_by_authority[block_ref.author]
+                .last()
+                .is_some_and(|last| *last == block_ref);
+            if last_of_author {
+                kept.push(block_ref);
+            } else {
+                deleted.push(block_ref);
+            }
+        }
+        self.stored_witnesses.extend(kept);
+        if deleted.is_empty() {
+            return;
+        }
+        self.store
+            .delete_block_witnesses(&deleted)
+            .unwrap_or_else(|e| panic!("Failed to delete block witnesses: {:?}", e));
+        self.context
+            .metrics
+            .node_metrics
+            .pq_block_witnesses_pruned
+            .inc_by(deleted.len() as u64);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_witness_retention_commits_for_testing(&mut self, commits: usize) {
+        self.witness_retention_commits = commits;
+    }
+
     /// Calculates the GC round from the input leader round, which can be different
     /// from the last committed leader round.
     pub(crate) fn calculate_gc_round(&self, commit_round: Round) -> Round {
@@ -1337,6 +1412,14 @@ impl DagState {
                 .map(|(commit_ref, _)| commit_ref.to_string())
                 .join(","),
         );
+        if self.commit_tree.is_some() {
+            self.stored_witnesses.extend(
+                pending_blocks
+                    .iter()
+                    .filter(|block| block.witness().is_some())
+                    .map(|block| block.reference()),
+            );
+        }
         self.store
             .write(WriteBatch::new(
                 pending_blocks,
@@ -1345,6 +1428,7 @@ impl DagState {
                 pending_finalized_commits,
             ))
             .unwrap_or_else(|e| panic!("Failed to write to storage: {:?}", e));
+        self.delete_old_witnesses();
         self.context
             .metrics
             .node_metrics
@@ -2805,6 +2889,71 @@ mod test {
         let dag_state = DagState::new(context.clone(), store.clone());
         assert_eq!(dag_state.signed_commit_tree(), Some(signed));
         assert_eq!(dag_state.pq_certified_commit_index(), num_commits);
+    }
+
+    /// Flushes delete the stored witnesses of blocks at or below the GC round as of
+    /// `witness_retention_commits` commits ago, except the witness of each author's last block.
+    #[tokio::test]
+    async fn test_witness_pruning() {
+        use consensus_config::local_committee_and_keys_with_pq_keys;
+        use shared_crypto::signed_info::{SignedClass, SignedInfos};
+
+        use crate::block_witness::{BlockWitness, block_hash};
+
+        const RETENTION: usize = 3;
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let (context, _) = Context::new_for_test(4);
+        let mut context = context.with_committee(committee);
+        context
+            .protocol_config
+            .set_pq_block_witnesses_for_testing(true);
+        context.protocol_config.set_gc_depth_for_testing(2);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+        dag_state.set_witness_retention_commits_for_testing(RETENTION);
+
+        // Authority 3 proposes no block after round 3.
+        let mut dag_builder = DagBuilder::new(context.clone());
+        dag_builder.layers(1..=3).build();
+        dag_builder
+            .layers(4..=14)
+            .authorities(vec![AuthorityIndex::new_for_test(3)])
+            .skip_block()
+            .build();
+        let blocks = dag_builder
+            .blocks(1..=14)
+            .into_iter()
+            .map(|block| {
+                let infos =
+                    SignedInfos::new(0).with(SignedClass::ConsensusBlock, block_hash(&block));
+                let keypair = keypairs[block.author()].2.as_ref().unwrap();
+                block.with_witness(Arc::new(BlockWitness::sign(infos, keypair)))
+            })
+            .collect::<Vec<_>>();
+        dag_state.accept_blocks(blocks.clone());
+        let commits = dag_builder
+            .get_sub_dag_and_commits(1..=14)
+            .into_iter()
+            .map(|(_subdag, commit)| commit)
+            .collect::<Vec<_>>();
+        assert!(commits.len() > RETENTION);
+        let floor = dag_state.calculate_gc_round(commits[commits.len() - RETENTION].round());
+        assert!(floor > 3, "floor {floor}");
+        for commit in commits {
+            dag_state.add_commit(commit);
+        }
+        dag_state.flush();
+
+        let refs = blocks.iter().map(|b| b.reference()).collect::<Vec<_>>();
+        let stored = store.read_blocks(&refs).unwrap();
+        for block in stored.into_iter().map(Option::unwrap) {
+            let last_of_author = block.author().value() == 3 && block.round() == 3;
+            let kept = block.round() > floor || last_of_author;
+            assert_eq!(block.witness().is_some(), kept, "block {block}");
+        }
+        assert!(context.metrics.node_metrics.pq_block_witnesses_pruned.get() > 0);
     }
 
     #[tokio::test]

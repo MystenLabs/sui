@@ -188,6 +188,18 @@ impl Store for MemStore {
         Ok(blocks)
     }
 
+    fn delete_block_witnesses(&self, refs: &[BlockRef]) -> ConsensusResult<()> {
+        let mut inner = self.inner.write();
+        for r in refs {
+            if let Some(block) = inner.blocks.remove(&(r.round, r.author, r.digest)) {
+                inner
+                    .blocks
+                    .insert((r.round, r.author, r.digest), block.without_witness());
+            }
+        }
+        Ok(())
+    }
+
     fn read_last_commit(&self) -> ConsensusResult<Option<TrustedCommit>> {
         let inner = self.inner.read();
         Ok(inner

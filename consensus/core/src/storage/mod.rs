@@ -56,6 +56,9 @@ pub trait Store: Send + Sync {
         before_round: Option<Round>,
     ) -> ConsensusResult<Vec<VerifiedBlock>>;
 
+    /// Deletes the stored witnesses of `refs`. The blocks stay.
+    fn delete_block_witnesses(&self, refs: &[BlockRef]) -> ConsensusResult<()>;
+
     /// Reads the last commit.
     fn read_last_commit(&self) -> ConsensusResult<Option<TrustedCommit>>;
 
