@@ -11,7 +11,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use sui_config::node::KeyPairWithPath;
 use sui_macros::sim_test;
 use sui_node::SuiNode;
-use sui_protocol_config::ProtocolConfig;
+use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::base_types::SuiAddress;
@@ -21,6 +21,7 @@ use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemS
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
 };
+use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use sui_types::transaction::CallArg;
 use test_cluster::{TestCluster, TestClusterBuilder};
 
@@ -109,21 +110,37 @@ fn metric_values(node: &SuiNode, name: &str, label: Option<(&str, &str)>) -> Vec
         .collect()
 }
 
-/// Every validator registers a post-quantum key in epoch 0 and runs epoch 1 with it. In epoch 1
-/// every block carries a witness, and every validator certifies commits and checkpoints with the
-/// trees in the witnesses. No validator signs a tree that differs from another validator's tree.
+/// Every validator registers a post-quantum key in epoch 0, which runs without block witnesses.
+/// Epoch 1 upgrades to a protocol version with witnesses on. Validators then reject blocks without
+/// a valid witness, so every block of epoch 1 carries one, and every validator certifies commits
+/// and checkpoints with the trees in the witnesses. No validator signs a tree that differs from
+/// another validator's tree.
 #[sim_test]
 async fn test_block_witnesses_certify_commits_and_checkpoints() {
-    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+    // Witnesses need a registered key for every validator, and keys are registered during an
+    // epoch, so only the next protocol version turns witnesses on.
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|version, mut config| {
         config.set_validator_pq_pubkeys_for_testing(true);
-        config.set_consensus_pq_block_witnesses_for_testing(true);
+        if version > ProtocolVersion::MAX {
+            config.set_consensus_pq_block_witnesses_for_testing(true);
+        }
         config
     });
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(4)
         .with_epoch_duration_ms(600_000)
+        .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
+            ProtocolVersion::MAX.as_u64(),
+            ProtocolVersion::MAX_ALLOWED.as_u64(),
+        ))
         .build()
         .await;
+    for handle in test_cluster.swarm.validator_node_handles() {
+        handle.with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert!(!epoch_store.protocol_config().consensus_pq_block_witnesses());
+        });
+    }
 
     let validators: Vec<_> = test_cluster.swarm.validator_nodes().collect();
     for (index, node) in validators.iter().enumerate() {
@@ -143,11 +160,10 @@ async fn test_block_witnesses_certify_commits_and_checkpoints() {
     let handles = test_cluster.swarm.validator_node_handles();
     for handle in &handles {
         handle.with(|node| {
-            let committee = node
-                .state()
-                .epoch_store_for_testing()
-                .epoch_start_state()
-                .get_consensus_committee();
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert_eq!(epoch_store.protocol_version(), ProtocolVersion::MAX_ALLOWED);
+            assert!(epoch_store.protocol_config().consensus_pq_block_witnesses());
+            let committee = epoch_store.epoch_start_state().get_consensus_committee();
             assert_eq!(committee.epoch(), 1);
             assert!(
                 committee

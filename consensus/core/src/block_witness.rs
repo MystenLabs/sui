@@ -21,7 +21,7 @@ use bytes::Bytes;
 use consensus_config::{AuthorityIndex, PqKeyPair, PqSignature};
 use serde::{Deserialize, Serialize};
 use shared_crypto::signed_info::{SignedClass, SignedHash, SignedInfo, SignedInfos};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     block::{BlockAPI as _, VerifiedBlock},
@@ -30,21 +30,48 @@ use crate::{
 };
 
 /// Whether the witness of a block replaces its Ed25519 signature. When it is true and witnesses
-/// are on, a validator authenticates each block of an authority with a registered post-quantum
-/// key by the block's witness alone: it does not verify the Ed25519 signature, and it rejects the
-/// block when the witness is missing or invalid. Blocks of authorities without a registered key,
-/// and all blocks on observers, which receive no witnesses, are still authenticated by their
-/// Ed25519 signature. When it is false, the Ed25519 signature authenticates every block and a
-/// witness is optional.
+/// are on, a validator authenticates every block by its witness alone: it does not verify the
+/// Ed25519 signature, and it rejects the block when the witness is missing or invalid. A block of
+/// an authority without a registered post-quantum key is always rejected, so every validator must
+/// register a key before the flag turns on. How keys and the flag roll out is not designed yet.
+/// Observers receive no witnesses and still authenticate blocks by their Ed25519 signature. When
+/// it is false, the Ed25519 signature authenticates every block and a witness is optional.
 pub(crate) const REQUIRE_PQ_BLOCK_SIGNATURE: bool = true;
 
-/// Whether a received block of `author` is authenticated by its witness instead of its Ed25519
-/// signature. See [`REQUIRE_PQ_BLOCK_SIGNATURE`].
-pub(crate) fn requires_witness(context: &Context, author: AuthorityIndex) -> bool {
+/// Whether received blocks are authenticated by their witnesses instead of their Ed25519
+/// signatures. See [`REQUIRE_PQ_BLOCK_SIGNATURE`].
+pub(crate) fn requires_witness(context: &Context) -> bool {
     REQUIRE_PQ_BLOCK_SIGNATURE
         && context.protocol_config.pq_block_witnesses()
         && context.is_validator()
-        && context.committee.authority(author).pq_key.is_some()
+}
+
+/// Reports the stake of authorities without a registered post-quantum key. With
+/// [`requires_witness`], validators reject every block of those authorities, so consensus halts
+/// when their stake and the stake of faulty authorities exceed one third.
+pub(crate) fn report_authorities_without_keys(context: &Context) {
+    if !context.protocol_config.pq_block_witnesses() {
+        return;
+    }
+    let committee = &context.committee;
+    let (hostnames, stake): (Vec<_>, Vec<_>) = committee
+        .authorities()
+        .filter(|(_, authority)| authority.pq_key.is_none())
+        .map(|(_, authority)| (authority.hostname.as_str(), authority.stake))
+        .unzip();
+    let stake: u64 = stake.into_iter().sum();
+    context
+        .metrics
+        .node_metrics
+        .pq_stake_without_keys
+        .set(stake as i64);
+    if stake > 0 && requires_witness(context) {
+        error!(
+            "Authorities without a registered post-quantum key hold {stake} of {} stake. Their \
+             blocks are rejected: {hostnames:?}",
+            committee.total_stake()
+        );
+    }
 }
 
 /// Connects block witnesses to data that consensus does not hold, such as checkpoints.
@@ -188,36 +215,36 @@ impl WitnessSigner {
             return None;
         }
         let registered = &context.committee.authority(context.own_index).pq_key;
-        match (keypair, registered) {
+        let problem = match (keypair, registered) {
             (Some(keypair), Some(registered)) if keypair.public() == *registered => {
                 info!("Signing block witnesses with post-quantum key {registered:?}");
-                Some(Self { keypair })
+                return Some(Self { keypair });
             }
-            (Some(keypair), Some(registered)) => {
-                warn!(
-                    "Configured post-quantum key {:?} differs from the registered key \
-                     {registered:?}. Blocks are proposed without witnesses.",
-                    keypair.public()
-                );
-                None
+            (Some(keypair), Some(registered)) => format!(
+                "Configured post-quantum key {:?} differs from the registered key {registered:?}",
+                keypair.public()
+            ),
+            (Some(keypair), None) => format!(
+                "Post-quantum key {:?} is not registered for this epoch",
+                keypair.public()
+            ),
+            (None, Some(registered)) => format!(
+                "Post-quantum key {registered:?} is registered for this authority but not \
+                 configured"
+            ),
+            (None, None) => {
+                "No post-quantum key is registered or configured for this authority".to_string()
             }
-            (Some(keypair), None) => {
-                info!(
-                    "Post-quantum key {:?} is not registered for this epoch. Blocks are proposed \
-                     without witnesses.",
-                    keypair.public()
-                );
-                None
-            }
-            (None, Some(registered)) => {
-                warn!(
-                    "Post-quantum key {registered:?} is registered for this authority but not \
-                     configured. Blocks are proposed without witnesses."
-                );
-                None
-            }
-            (None, None) => None,
+        };
+        if REQUIRE_PQ_BLOCK_SIGNATURE {
+            error!(
+                "{problem}. Blocks are proposed without witnesses, and other validators reject \
+                 them."
+            );
+        } else {
+            warn!("{problem}. Blocks are proposed without witnesses.");
         }
+        None
     }
 
     /// Signs the witness of `block`, an own block that is about to be accepted.
@@ -268,7 +295,7 @@ pub(crate) fn authenticate_by_witness(
     witness: Option<Bytes>,
 ) -> ConsensusResult<VerifiedBlock> {
     const SOURCE: &str = "block_verifier";
-    if !requires_witness(context, block.author()) {
+    if !requires_witness(context) {
         return Ok(attach_received_witness(context, block, witness, SOURCE));
     }
     match check_witness(context, &block, witness) {

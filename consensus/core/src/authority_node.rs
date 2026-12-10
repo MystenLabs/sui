@@ -24,7 +24,7 @@ use crate::{
     block_manager::BlockManager,
     block_sync_service::BlockSyncService,
     block_verifier::SignedBlockVerifier,
-    block_witness::{BlockWitnessHandler, WitnessSigner},
+    block_witness::{BlockWitnessHandler, WitnessSigner, report_authorities_without_keys},
     commit_observer::CommitObserver,
     commit_syncer::{CommitSyncer, CommitSyncerHandle},
     commit_vote_monitor::CommitVoteMonitor,
@@ -277,6 +277,7 @@ where
         let context = Arc::new(context);
         // The post-quantum keypair, like the protocol keypair, is kept only in Core.
         let witness_signer = WitnessSigner::new(&context, pq_keypair);
+        report_authorities_without_keys(&context);
         let start_time = Instant::now();
 
         context
@@ -819,7 +820,8 @@ mod tests {
 
     /// Authorities 0, 1 and 2 have post-quantum keys and sign a witness for every block. Every
     /// authority verifies the witnesses, keeps them with the blocks, passes them to its handler,
-    /// and certifies commits with the commit trees in them.
+    /// and certifies commits with the commit trees in them. Authority 3 has no key, so the others
+    /// reject its blocks and no authority commits one of them.
     #[tokio::test(flavor = "current_thread")]
     async fn test_committee_with_block_witnesses() {
         telemetry_subscribers::init_for_testing();
@@ -880,11 +882,11 @@ mod tests {
                     .unwrap();
                 for block in subdag.blocks.iter().filter(|b| b.round() > GENESIS_ROUND) {
                     let author = block.author().value();
+                    assert!(
+                        has_pq_key[author],
+                        "committed block {block} of an author without a key"
+                    );
                     if let Some(witness) = block.witness() {
-                        assert!(
-                            has_pq_key[author],
-                            "block {block} of an author without a key"
-                        );
                         assert_eq!(witness.infos().get(SignedClass::Checkpoint), &checkpoint);
                         witnessed_per_author[author] += 1;
                     }
@@ -895,6 +897,15 @@ mod tests {
         // Authorities 0, 1 and 2 hold a quorum of stake, so their commit trees certify commits on
         // every authority.
         for authority in &authorities {
+            assert_eq!(
+                authority
+                    .context()
+                    .metrics
+                    .node_metrics
+                    .pq_stake_without_keys
+                    .get(),
+                1
+            );
             let certified = &authority
                 .context()
                 .metrics

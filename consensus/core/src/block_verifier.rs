@@ -110,9 +110,9 @@ impl SignedBlockVerifier {
             });
         }
 
-        // Verify the block's signature. For an author whose blocks are authenticated by
-        // witnesses, `verify_and_vote` checks the witness instead.
-        if !requires_witness(&self.context, block.author()) {
+        // Verify the block's signature. When blocks are authenticated by witnesses,
+        // `verify_and_vote` checks the witness instead.
+        if !requires_witness(&self.context) {
             block.verify_signature(&self.context)?;
         }
 
@@ -811,16 +811,20 @@ mod test {
         // The same block with a valid witness is accepted afterwards.
         verify(&context, &serialized, witness(&serialized, 1)).unwrap();
 
-        // The Ed25519 signature authenticates a block of an authority without a key.
-        let block = verify(&context, &signed_block(10, 3, Some(3)), None).unwrap();
-        assert!(block.witness().is_none());
-        assert!(matches!(
-            verify(&context, &signed_block(10, 3, Some(1)), None),
-            Err(ConsensusError::SignatureVerificationFailure(_))
-        ));
+        // A block of an authority without a key is rejected, even with a valid Ed25519 signature
+        // or with a witness signed by another key.
+        let serialized = signed_block(10, 3, Some(3));
+        assert_eq!(
+            witness_error(verify(&context, &serialized, None)),
+            "Missing"
+        );
+        assert_eq!(
+            witness_error(verify(&context, &serialized, witness(&serialized, 0))),
+            "NoRegisteredKey"
+        );
 
         // Observers receive no witnesses, and with witnesses off nothing replaces the Ed25519
-        // signature.
+        // signature. Both accept blocks of authorities without keys.
         let observer = context.clone().with_authority_index(AuthorityIndex::MAX);
         let mut disabled = context.clone();
         disabled
@@ -833,6 +837,7 @@ mod test {
                 Err(ConsensusError::SignatureVerificationFailure(_))
             ));
             verify(&context, &signed_block(10, 1, Some(1)), None).unwrap();
+            verify(&context, &signed_block(10, 3, Some(3)), None).unwrap();
         }
     }
 

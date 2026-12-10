@@ -23,7 +23,7 @@ use tracing::warn;
 
 use crate::{
     CommitIndex,
-    block_witness::{BlockWitness, MAX_WITNESS_BYTES},
+    block_witness::{BlockWitness, MAX_WITNESS_BYTES, REQUIRE_PQ_BLOCK_SIGNATURE},
     commit::{CommitDigest, CommitRef},
     context::Context,
 };
@@ -34,12 +34,16 @@ pub(crate) fn commit_hash(digest: CommitDigest) -> SignedHash {
 }
 
 /// Whether commit sync between validators certifies commits with the commit trees of block
-/// witnesses instead of the commit votes in Ed25519-signed blocks. It needs block witnesses on,
-/// and authorities with registered post-quantum keys that hold a quorum of stake. Otherwise no
-/// commit could reach a quorum of witnesses.
+/// witnesses instead of the commit votes in Ed25519-signed blocks. It needs block witnesses on.
+/// With [`REQUIRE_PQ_BLOCK_SIGNATURE`], commit votes never certify a commit. Without it,
+/// certificates are used only when authorities with registered post-quantum keys hold a quorum of
+/// stake, because otherwise no commit could reach a quorum of witnesses.
 pub(crate) fn pq_commit_certification(context: &Context) -> bool {
     if !context.protocol_config.pq_block_witnesses() {
         return false;
+    }
+    if REQUIRE_PQ_BLOCK_SIGNATURE {
+        return true;
     }
     let committee = &context.committee;
     let keyed_stake: Stake = committee
@@ -391,7 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_sync_uses_certificates_when_keys_hold_a_quorum() {
+    async fn commit_sync_uses_certificates_when_witnesses_are_on() {
         let (context, _) = context_with_keys();
         assert!(pq_commit_certification(&context));
         let mut disabled = context.clone();
@@ -402,7 +406,12 @@ mod tests {
         let (committee, _) =
             local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true, true, false, false]);
         let few_keys = context.clone().with_committee(committee);
-        assert!(!pq_commit_certification(&few_keys));
+        // With witnesses required, commit votes never certify commits, so a committee whose keys
+        // hold less than a quorum certifies nothing.
+        assert_eq!(
+            pq_commit_certification(&few_keys),
+            REQUIRE_PQ_BLOCK_SIGNATURE
+        );
     }
 
     #[tokio::test]

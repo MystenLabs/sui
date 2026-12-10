@@ -134,6 +134,7 @@ pub(crate) struct NodeMetrics {
     pub(crate) pq_block_witnesses_verified: IntCounterVec,
     pub(crate) pq_block_witnesses_invalid: IntCounterVec,
     pub(crate) pq_block_witnesses_pruned: IntCounter,
+    pub(crate) pq_stake_without_keys: IntGauge,
     pub(crate) pq_commit_tree_size: IntGauge,
     pub(crate) pq_commit_tree_observations: IntCounterVec,
     pub(crate) pq_certified_commit_index: IntGauge,
@@ -321,6 +322,12 @@ impl NodeMetrics {
             pq_block_witnesses_pruned: register_int_counter_with_registry!(
                 "pq_block_witnesses_pruned",
                 "Number of stored block witnesses that were deleted below the witness floor",
+                registry,
+            ).unwrap(),
+            pq_stake_without_keys: register_int_gauge_with_registry!(
+                "pq_stake_without_keys",
+                "Stake of authorities without a registered post-quantum key, in epochs with block \
+                 witnesses",
                 registry,
             ).unwrap(),
             pq_commit_tree_size: register_int_gauge_with_registry!(
