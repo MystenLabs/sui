@@ -11,8 +11,8 @@ use test_cluster::TestClusterBuilder;
 
 use super::mldsa65::{execute, signed_transfer};
 
-/// gRPC execution carries the secp384r1 scheme through the proto. The signature is submitted
-/// both as BCS and as structured proto fields, so the server rebuilds it from fields too.
+/// Submits the secp384r1 signature as BCS and as proto fields, so the server also rebuilds it
+/// from the fields.
 #[sim_test]
 async fn execute_transaction_secp384r1() {
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
