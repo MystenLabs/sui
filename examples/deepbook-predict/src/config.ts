@@ -15,7 +15,8 @@ export const FULLNODE_URL =
 		? 'https://fullnode.mainnet.sui.io:443'
 		: 'https://fullnode.testnet.sui.io:443';
 
-// One underlying is live on this deployment.
+// The underlying these examples trade. Testnet lists BTC and ETH, and Mainnet
+// lists BTC.
 export const UNDERLYING = 'BTC';
 
 // The SDK carries the IDs of whichever deployments its release was cut against.

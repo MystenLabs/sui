@@ -34,20 +34,20 @@ price for a fixed instant. `queue-mint.ts`, `queue-sell.ts` and
 `sessions-queue.ts` use that path. `mint.ts`, `mint-range.ts`, `redeem.ts` and
 the trade wrappers in `sessions-trade.ts` are the immediate path, which a
 network runs only before its delayed-execution cutover, so those files abort on
-both networks. Both networks run Predict protocol version 5, which also retires
-settled redemption, so `claimSettled` in `redeem.ts` and
-`claimSettledAsSession` in `sessions-trade.ts` abort too. The queue's
-settlement walk pays every queued fill with no claim. Only Predict protocol
-version 5, `deepbook_predict_orders` version 2 and Sessions version 4 accept
-calls. `client.predict.read.executionMode()` reports which path a network is
-on.
+both networks. Predict protocol version 5 also retires settled redemption, so
+`claimSettled` in `redeem.ts` and `claimSettledAsSession` in
+`sessions-trade.ts` abort too. The queue's settlement walk pays every queued
+fill with no claim. Testnet runs Predict protocol version 6 and
+`deepbook_predict_orders` version 3. Mainnet runs Predict protocol version 5,
+`deepbook_predict_orders` version 2 and Sessions version 4.
+`client.predict.read.executionMode()` reports which path a network is on.
 
-Testnet works from `@mysten/deepbook-v3` 2.10.0. Mainnet needs 2.13.0 or
-later, the first release that calls Predict protocol version 5,
-`deepbook_predict_orders` version 2 and Sessions version 4 there, because
-earlier releases call a Predict, order-desk or Sessions version that the
-Mainnet Version 5 cutover retired. The `package.json` floor is 2.13.0, with
-the `@mysten/sui` 2.39.1 peer dependency it names.
+Testnet needs `@mysten/deepbook-v3` 3.2.0 or later, the first release that
+calls Predict protocol version 6 and `deepbook_predict_orders` version 3
+there, because earlier releases call a Predict or order-desk version that the
+Testnet Version 6 cutover retired. Mainnet works from 2.13.0. The
+`package.json` floor is 3.2.0, with the `@mysten/sui` 3.1.2 peer dependency it
+names.
 
 The `sessions-*` files import from `@mysten/deepbook-v3/sessions`, a separate
 subpath from `/predict`. They build owner-signed grant transactions and

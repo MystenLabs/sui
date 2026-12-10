@@ -20,7 +20,9 @@ export async function liveMarkets(): Promise<ActiveMarket[]> {
 	);
 }
 
-// A market with enough life left to quote, sign, and land a transaction.
+// A market on `UNDERLYING` with enough life left to quote, sign, and land a
+// transaction. Underlyings share expiries, so match the market's `underlying`
+// as well as its expiry.
 //
 // Taking the soonest expiry is a trap. On the one-minute cadence the entry
 // probability converges toward 0 or 1 in the closing seconds, so a quote taken
@@ -35,6 +37,7 @@ export async function tradeableMarket(minTtlMs = 30_000): Promise<ActiveMarket> 
 	const now = Date.now();
 	const open = (await liveMarkets()).filter(
 		(m) =>
+			m.underlying === UNDERLYING &&
 			!m.mintPaused &&
 			m.referencePrice !== null &&
 			Number(m.expiryMs) - now >= minTtlMs,
