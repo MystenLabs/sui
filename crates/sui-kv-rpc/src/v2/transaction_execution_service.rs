@@ -175,14 +175,16 @@ fn executed_at(served: ServedHeight, executed_epoch: EpochId) -> ExecutedAt {
     }
 }
 
-/// Whether `read_mask` renders the `object_type` of the effects' unchanged consensus entries,
-/// which needs the read-only consensus inputs.
+/// Whether `read_mask` renders the effects' unchanged consensus entries, whose `object_type` needs
+/// the read-only consensus inputs. The effects merge copies each entry whole whenever the mask
+/// names the entries, whichever of their fields it names, and a fullnode then sets the
+/// `object_type` of each entry, so a mask that names only `object_id` gets typed entries too.
 fn types_unchanged_consensus_objects(read_mask: &FieldMaskTree) -> bool {
     read_mask.contains(
         ExecutedTransaction::path_builder()
             .effects()
             .unchanged_consensus_objects()
-            .object_type(),
+            .finish(),
     )
 }
 
@@ -855,37 +857,45 @@ mod tests {
         );
     }
 
-    /// The read-only inputs are read only for a read mask that renders the `object_type` of the
-    /// effects' unchanged consensus entries.
+    /// A read mask that names the effects' unchanged consensus entries, whichever of their fields
+    /// it names, renders them whole and typed, as on a fullnode, and reads the read-only inputs
+    /// once. Any other mask reads none.
     #[tokio::test]
-    async fn reads_the_read_only_inputs_only_to_type_unchanged_consensus_entries() {
+    async fn reads_the_read_only_inputs_for_any_mask_that_names_unchanged_consensus_entries() {
         let package = unindexed_package();
         let checkpoint = executed_checkpoint(&package);
         let transaction = signed_transaction(&checkpoint);
         let mock = MockBigtableServer::new();
+        let shared = read_shared_key(&checkpoint);
+        insert_object(&mock, checkpoint.object_set.get(&shared).unwrap()).await;
         let (server, _, _mock_server) =
             executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
 
-        let shared = read_shared_key(&checkpoint);
-        let cases = [
-            ("digest", 0),
-            ("effects.changed_objects", 0),
-            ("events,objects", 0),
-            ("effects.unchanged_consensus_objects.object_id", 0),
-            (
-                "effects.unchanged_consensus_objects.kind,effects.unchanged_consensus_objects.version",
-                0,
-            ),
-            ("effects", 1),
-            ("effects.unchanged_consensus_objects", 1),
-            ("effects.unchanged_consensus_objects.object_type", 1),
-        ];
-        for (mask, reads) in cases {
+        for mask in ["digest", "effects.changed_objects", "events,objects"] {
             mock.clear_read_rows_calls().await;
             execute(&server, request(&transaction, Some(mask)))
                 .await
                 .unwrap();
-            assert_eq!(object_reads(&mock, shared).await, reads, "{mask}");
+            assert_eq!(object_reads(&mock, shared).await, 0, "{mask}");
+        }
+        for mask in [
+            "effects",
+            "effects.unchanged_consensus_objects",
+            "effects.unchanged_consensus_objects.object_type",
+            "effects.unchanged_consensus_objects.object_id",
+            "effects.unchanged_consensus_objects.kind,effects.unchanged_consensus_objects.version",
+        ] {
+            mock.clear_read_rows_calls().await;
+            let executed = execute(&server, request(&transaction, Some(mask)))
+                .await
+                .unwrap();
+            assert_eq!(object_reads(&mock, shared).await, 1, "{mask}");
+            let effects = executed.effects.unwrap();
+            let [unchanged] = effects.unchanged_consensus_objects.as_slice() else {
+                panic!("{mask}: expected one unchanged consensus entry: {effects:?}");
+            };
+            assert!(unchanged.object_id.is_some(), "{mask}: {unchanged:?}");
+            assert!(unchanged.object_type.is_some(), "{mask}: {unchanged:?}");
         }
     }
 
