@@ -190,9 +190,9 @@ async fn shared_object_deletion_multiple_times_cert_racing() {
 
 /// Test for execution of shared object certs that are sequenced after a shared object is deleted.
 /// The test strategy is:
-/// 0. Inject a random delay just before execution of a transaction.
-/// 1. Create a shared object
-/// 2. Create a delete cert and two increment certs, but do not execute any of them yet.
+/// 0. Create a shared object.
+/// 1. Create a delete cert and two increment certs, but do not execute any of them yet.
+/// 2. Inject a random delay just before execution of a transaction.
 /// 3. Execute the delete cert.
 /// 4. Execute the two increment certs.
 ///
@@ -202,16 +202,6 @@ async fn shared_object_deletion_multiple_times_cert_racing() {
 /// get the same effects regardless of the order. (checkpoint fork detection will also test this).
 #[sim_test]
 async fn shared_object_deletion_multi_certs() {
-    // cause random delay just before tx is executed
-    register_fail_point_async("transaction_execution_delay", move || async move {
-        let delay = {
-            let dist = rand::distributions::Uniform::new(0, 1000);
-            let mut rng = rand::thread_rng();
-            dist.sample(&mut rng)
-        };
-        sleep(Duration::from_millis(delay)).await;
-    });
-
     let mut test_cluster = TestClusterBuilder::new()
         .with_num_validators(4)
         .build()
@@ -257,6 +247,22 @@ async fn shared_object_deletion_multi_certs() {
     let inc_tx_b = test_cluster.sign_transaction(&inc_tx_b).await;
     let inc_tx_b_digest = *inc_tx_b.digest();
     let client_ip = SocketAddr::new([127, 0, 0, 1].into(), 0);
+
+    // cause random delay just before tx is executed
+    //
+    // Each commit's prologue also waits out this delay, and prologues execute serially because
+    // each advances the Clock. While the delay is registered, prologues execute slower than
+    // commits arrive and checkpoint lag grows. Registering it after setup keeps that lag out of
+    // the setup transactions, which each wait to be included in a checkpoint. The submissions
+    // below wait for effects only, and the fullnode wait has no timeout.
+    register_fail_point_async("transaction_execution_delay", move || async move {
+        let delay = {
+            let dist = rand::distributions::Uniform::new(0, 1000);
+            let mut rng = rand::thread_rng();
+            dist.sample(&mut rng)
+        };
+        sleep(Duration::from_millis(delay)).await;
+    });
 
     // delete obj on all validators, await effects
     test_cluster
