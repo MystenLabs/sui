@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use mysten_metrics::spawn_monitored_task;
 use prometheus::Registry;
 use sui_core::authority_aggregator::AuthorityAggregator;
 use sui_core::authority_aggregator::ClientIdentitySource;
@@ -29,6 +30,7 @@ use sui_core::transaction_driver::QuorumTransactionResponse;
 use sui_core::transaction_driver::ReconfigObserver;
 use sui_core::transaction_driver::SubmitTransactionOptions;
 use sui_core::transaction_driver::TransactionDriver;
+use sui_core::transaction_driver::TransactionDriverError;
 use sui_core::transaction_driver::TransactionDriverMetrics;
 use sui_core::validator_client_monitor::ValidatorClientMetrics;
 use sui_kvstore::BigTableClient;
@@ -36,6 +38,7 @@ use sui_kvstore::EpochData;
 use sui_kvstore::tables::epochs;
 use sui_types::committee::Committee;
 use sui_types::committee::EpochId;
+use sui_types::error::ErrorCategory;
 use sui_types::messages_grpc::SubmitTxRequest;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
@@ -120,17 +123,37 @@ impl SubmitTransaction for DriverSubmitter {
         &self,
         transaction: Transaction,
     ) -> Result<QuorumTransactionResponse, TransactionSubmissionError> {
+        let driver = self.driver.clone();
+        let finality_timeout = self.finality_timeout;
         // No client address is forwarded and no validator is excluded, as on a fullnode whose
         // gRPC handler executes a transaction.
-        self.driver
-            .drive_transaction(
-                SubmitTxRequest::new_transaction(transaction),
-                SubmitTransactionOptions::default(),
-                Some(self.finality_timeout),
-            )
-            .await
-            .map_err(TransactionSubmissionError::from)
+        run_detached(async move {
+            driver
+                .drive_transaction(
+                    SubmitTxRequest::new_transaction(transaction),
+                    SubmitTransactionOptions::default(),
+                    Some(finality_timeout),
+                )
+                .await
+        })
+        .await
     }
+}
+
+/// Run `drive` to completion on its own task, as a fullnode's orchestrator does, so that a caller
+/// that stops waiting for it, as a handler does when its client disconnects or its deadline
+/// passes, does not cancel the submission partway. A task that panics fails the submission as an
+/// internal error, as on a fullnode.
+async fn run_detached<T: Send + 'static>(
+    drive: impl Future<Output = Result<T, TransactionDriverError>> + Send + 'static,
+) -> Result<T, TransactionSubmissionError> {
+    spawn_monitored_task!(drive)
+        .await
+        .map_err(|error| TransactionSubmissionError::TransactionFailed {
+            category: ErrorCategory::Internal,
+            details: error.to_string(),
+        })?
+        .map_err(TransactionSubmissionError::from)
 }
 
 /// A `CommitteeStore` that holds `genesis`, in a temporary directory that is removed when the
@@ -489,6 +512,33 @@ pub(crate) mod tests {
 
         served.send_replace(served_with(3, 3));
         wait_for_moves(&recorder, &[2, 3]).await;
+    }
+
+    /// A drive keeps running after its caller stops waiting for it, as when a client disconnects.
+    #[tokio::test]
+    async fn a_drive_outlives_its_caller() {
+        let (started, drive_started) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(run_detached(async move {
+            started.send(()).unwrap();
+            released.await.unwrap();
+            finish.send(()).unwrap();
+            Ok::<_, TransactionDriverError>(())
+        }));
+
+        timeout(WAIT, drive_started)
+            .await
+            .expect("the drive never started")
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // The drive was dropped with its caller if this send finds no receiver.
+        let _ = release.send(());
+        timeout(WAIT, finished)
+            .await
+            .expect("the drive never finished")
+            .expect("the drive was cancelled with its caller");
     }
 
     /// A served epoch whose row cannot be read leaves the driver where it is, and the observer
