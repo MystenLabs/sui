@@ -9,10 +9,10 @@
 //! epoch whose row this replica's `epoch_start` pipeline has written. `ExecuteTransaction` submits
 //! through [`SubmitTransaction`], which [`DriverSubmitter`] implements with the driver.
 //!
-//! The driver's validator clients check signatures against a `CommitteeStore`, which needs the
-//! committee of every epoch whose signatures they check. The store is a RocksDB database in a
-//! temporary directory. It starts with the genesis committee, which the store requires, and the
-//! latest epoch's committee, and the observer adds each new committee before it moves the driver.
+//! `AuthorityAggregator` requires a `CommitteeStore`, but the driver never reads it: submitting a
+//! transaction and waiting for its effects check no signature against a stored committee. The
+//! store is a RocksDB database in a temporary directory that holds only the genesis committee,
+//! which `CommitteeStore::new` requires.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,9 +70,6 @@ pub(crate) async fn start(
     let latest = latest_epoch_start_state(&mut client).await?;
 
     let (committee_store, committee_dir) = temp_committee_store(&genesis.get_sui_committee())?;
-    committee_store
-        .insert_new_committee(&latest.get_sui_committee())
-        .with_context(|| format!("failed to store the committee of epoch {}", latest.epoch()))?;
     let aggregator = AuthorityAggregator::new_from_epoch_start_state(
         &latest,
         &committee_store,
@@ -182,7 +179,7 @@ pub(crate) struct KvRpcReconfigObserver {
     client: BigTableClient,
     served: watch::Receiver<Option<ServedWatermarks>>,
     retry_delay: Duration,
-    /// Keeps the committee store's directory while the observer can still add committees to it.
+    /// Keeps the directory of the committee store that the driver's aggregators hold.
     _committee_dir: Arc<TempDir>,
 }
 
@@ -231,10 +228,6 @@ impl KvRpcReconfigObserver {
     ) -> anyhow::Result<()> {
         let state = epoch_start_state(&mut self.client, epoch).await?;
         let current = updatable.authority_aggregator();
-        current
-            .clone_committee_store()
-            .insert_new_committee(&state.get_sui_committee())
-            .with_context(|| format!("failed to store the committee of epoch {epoch}"))?;
         updatable.update_authority_aggregator(Arc::new(
             current.recreate_with_new_epoch_start_state(&state),
         ));
@@ -406,9 +399,6 @@ pub(crate) mod tests {
             temp_committee_store(&genesis.clone().into_epoch_start_state().get_sui_committee())
                 .unwrap();
         let epoch_1 = system_state_at(genesis, 1).into_epoch_start_state();
-        committee_store
-            .insert_new_committee(&epoch_1.get_sui_committee())
-            .unwrap();
         let recorder = Arc::new(Recorder {
             aggregator: Mutex::new(Arc::new(AuthorityAggregator::new_from_epoch_start_state(
                 &epoch_1,
@@ -447,8 +437,8 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// The observer moves the driver to each served epoch above the driver's, with that epoch's
-    /// committee stored, and ignores a served epoch at or below the driver's.
+    /// The observer moves the driver to each served epoch above the driver's, and ignores a served
+    /// epoch at or below the driver's.
     #[tokio::test]
     async fn moves_to_each_later_served_epoch_and_ignores_earlier_ones() {
         let genesis = genesis_system_state();
@@ -462,8 +452,6 @@ pub(crate) mod tests {
 
         served.send_replace(served_at_epoch(2));
         wait_for_moves(&recorder, &[2]).await;
-        let committee_store = recorder.authority_aggregator().clone_committee_store();
-        assert_eq!(committee_store.get_committee(&2).unwrap().unwrap().epoch, 2);
 
         // Neither the driver's epoch nor an earlier one reads a row or moves the driver.
         mock.clear_read_rows_calls().await;
@@ -582,8 +570,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The driver starts with the latest epoch's committee, and its committee store holds the
-    /// genesis and latest committees.
+    /// The driver starts with the latest epoch's committee.
     #[tokio::test]
     async fn starts_with_the_latest_epochs_committee() {
         let genesis = genesis_system_state();
@@ -599,18 +586,7 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(driver.epoch(), 4);
-        let committee_store = driver.authority_aggregator().load().clone_committee_store();
-        for epoch in [0, 4] {
-            assert_eq!(
-                committee_store
-                    .get_committee(&epoch)
-                    .unwrap()
-                    .unwrap()
-                    .epoch,
-                epoch
-            );
-        }
-        assert!(committee_store.get_committee(&3).unwrap().is_none());
+        assert_eq!(driver.authority_aggregator().load().committee.epoch, 4);
     }
 
     /// Startup fails with an error that names the missing row when the `epochs` table has no
