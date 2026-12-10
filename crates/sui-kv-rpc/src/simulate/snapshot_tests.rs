@@ -172,7 +172,7 @@ fn with_version(object: Object, at: u64) -> Object {
 }
 
 /// Write `object` as the version of its ID at the end of `checkpoint`.
-async fn insert_live(mock: &MockBigtableServer, checkpoint: u64, object: &Object) {
+pub(super) async fn insert_live(mock: &MockBigtableServer, checkpoint: u64, object: &Object) {
     insert_object(mock, object).await;
     mock.insert_row(
         object_versions_by_checkpoint::NAME,
