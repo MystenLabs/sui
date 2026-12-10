@@ -24,7 +24,6 @@ use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionResponse;
 use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
-use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
 use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
 use sui_rpc_api::NotServedHereCause;
 use sui_rpc_api::RpcError;
@@ -38,6 +37,7 @@ use sui_types::full_checkpoint_content::ObjectSet;
 use sui_types::object::Object;
 use sui_types::storage::ObjectKey;
 use sui_types::transaction_driver_types::FinalizedEffects;
+use tracing::warn;
 
 use crate::KvRpcServer;
 use crate::bigtable_client::BigTableClient;
@@ -95,11 +95,10 @@ impl TransactionExecutionService for KvRpcServer {
 /// submission error maps to its status as on a fullnode, and a transaction whose signatures fail
 /// is never submitted.
 ///
-/// Read-only consensus inputs are read through `client` only to type their unchanged consensus
-/// entries in the effects, as a fullnode reads them from its store. An input that BigTable does
-/// not hold yet stays untyped. A failed read fails the request, so that a response never looks
-/// complete when it is not. The transaction has executed by then, and resubmitting it returns
-/// its effects.
+/// Read-only consensus inputs are read through `client` only to set the `object_type` of their
+/// unchanged consensus entries in the effects, as a fullnode reads them from its store. An input
+/// that BigTable does not hold yet stays untyped. A failed read is logged and leaves every such
+/// entry untyped, because the transaction has executed by then and its effects are the answer.
 async fn execute_transaction(
     submitter: &dyn SubmitTransaction,
     signatures: &SignatureChecker,
@@ -138,7 +137,7 @@ async fn execute_transaction(
     };
 
     let read_only_objects = if types_unchanged_consensus_objects(&read_mask) {
-        read_only_consensus_inputs(&client, &source).await?
+        read_only_consensus_inputs(&client, &source).await
     } else {
         HashMap::new()
     };
@@ -149,19 +148,23 @@ async fn execute_transaction(
     Ok(ExecuteTransactionResponse::default().with_transaction(transaction))
 }
 
-/// Whether `read_mask` renders the unchanged consensus entries of the effects, whose types need
-/// the read-only consensus inputs.
+/// Whether `read_mask` renders the `object_type` of the effects' unchanged consensus entries,
+/// which needs the read-only consensus inputs.
 fn types_unchanged_consensus_objects(read_mask: &FieldMaskTree) -> bool {
-    read_mask
-        .subtree(ExecutedTransaction::EFFECTS_FIELD)
-        .is_some_and(|mask| mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD))
+    read_mask.contains(
+        ExecutedTransaction::path_builder()
+            .effects()
+            .unchanged_consensus_objects()
+            .object_type(),
+    )
 }
 
-/// The read-only consensus inputs of `source` that BigTable holds, by key.
+/// The read-only consensus inputs of `source` that BigTable holds, by key, or none if the read
+/// fails.
 async fn read_only_consensus_inputs(
     client: &BigTableClient,
     source: &UnindexedTransaction,
-) -> Result<HashMap<ObjectKey, Object>, RpcError> {
+) -> HashMap<ObjectKey, Object> {
     let keys: Vec<ObjectKey> = source
         .effects
         .unchanged_consensus_objects()
@@ -174,22 +177,22 @@ async fn read_only_consensus_inputs(
         })
         .collect();
     if keys.is_empty() {
-        return Ok(HashMap::new());
+        return HashMap::new();
     }
-    let objects = client.get_objects(&keys).await.map_err(|error| {
-        RpcError::new(
-            error.code(),
-            format!(
-                "transaction {} executed, but reading its read-only consensus inputs failed; \
-                 resubmit it to read its effects: {error}",
-                source.transaction.digest()
-            ),
-        )
-    })?;
-    Ok(objects
-        .into_iter()
-        .map(|object| (ObjectKey(object.id(), object.version()), object))
-        .collect())
+    match client.get_objects(&keys).await {
+        Ok(objects) => objects
+            .into_iter()
+            .map(|object| (ObjectKey(object.id(), object.version()), object))
+            .collect(),
+        Err(error) => {
+            warn!(
+                digest = %source.transaction.digest(),
+                "failed to read an executed transaction's read-only consensus inputs, so their \
+                 effects entries stay untyped: {error}"
+            );
+            HashMap::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -765,10 +768,10 @@ mod tests {
         assert_eq!(object_reads(&mock, read_shared_key(&checkpoint)).await, 1);
     }
 
-    /// A failed read of the read-only inputs fails the request with a message that says the
-    /// transaction executed.
+    /// A failed read of the read-only inputs leaves their effects entries untyped, and the
+    /// response still succeeds, because the transaction has executed.
     #[tokio::test]
-    async fn a_failed_read_of_the_read_only_inputs_fails_the_request() {
+    async fn a_failed_read_of_the_read_only_inputs_leaves_them_untyped() {
         let package = unindexed_package();
         let checkpoint = executed_checkpoint(&package);
         let transaction = signed_transaction(&checkpoint);
@@ -782,24 +785,34 @@ mod tests {
         let (server, _, _mock_server) =
             executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
 
-        let status = execute(&server, request(&transaction, Some("effects")))
+        let executed = execute(&server, request(&transaction, Some("effects")))
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+        let effects = executed.effects.unwrap();
+        let [unchanged] = effects.unchanged_consensus_objects.as_slice() else {
+            panic!("expected one unchanged consensus entry: {effects:?}");
+        };
+        assert!(unchanged.object_type.is_none(), "{unchanged:?}");
+        assert!(unchanged.object_id.is_some(), "{unchanged:?}");
         assert!(
-            status.message().contains(&format!(
-                "transaction {} executed, but reading its read-only consensus inputs failed",
-                transaction.digest()
-            )),
-            "{status:?}"
+            effects
+                .changed_objects
+                .iter()
+                .all(|changed| changed.object_type.is_some()),
+            "{effects:?}"
+        );
+        assert_eq!(
+            object_reads(&mock, read_shared_key(&checkpoint)).await,
+            1,
+            "the request read the input"
         );
     }
 
-    /// A read mask that does not render the effects' unchanged consensus entries does not read the
-    /// read-only inputs.
+    /// The read-only inputs are read only for a read mask that renders the `object_type` of the
+    /// effects' unchanged consensus entries.
     #[tokio::test]
-    async fn reads_the_read_only_inputs_only_for_unchanged_consensus_entries() {
+    async fn reads_the_read_only_inputs_only_to_type_unchanged_consensus_entries() {
         let package = unindexed_package();
         let checkpoint = executed_checkpoint(&package);
         let transaction = signed_transaction(&checkpoint);
@@ -808,20 +821,26 @@ mod tests {
             executing_server(&mock, Ok(validator_response(&checkpoint, &package))).await;
 
         let shared = read_shared_key(&checkpoint);
-        for mask in ["digest", "effects.changed_objects", "events,objects"] {
+        let cases = [
+            ("digest", 0),
+            ("effects.changed_objects", 0),
+            ("events,objects", 0),
+            ("effects.unchanged_consensus_objects.object_id", 0),
+            (
+                "effects.unchanged_consensus_objects.kind,effects.unchanged_consensus_objects.version",
+                0,
+            ),
+            ("effects", 1),
+            ("effects.unchanged_consensus_objects", 1),
+            ("effects.unchanged_consensus_objects.object_type", 1),
+        ];
+        for (mask, reads) in cases {
             mock.clear_read_rows_calls().await;
             execute(&server, request(&transaction, Some(mask)))
                 .await
                 .unwrap();
-            assert_eq!(object_reads(&mock, shared).await, 0, "{mask}");
+            assert_eq!(object_reads(&mock, shared).await, reads, "{mask}");
         }
-        execute(
-            &server,
-            request(&transaction, Some("effects.unchanged_consensus_objects")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(object_reads(&mock, shared).await, 1);
     }
 
     /// A submission error answers with the status a fullnode answers with.
