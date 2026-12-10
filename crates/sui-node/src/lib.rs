@@ -2511,6 +2511,12 @@ impl SuiNode {
         &self.endpoint_manager
     }
 
+    /// The registries of the node's metrics, including the registry of the current epoch's
+    /// consensus.
+    pub fn registry_service(&self) -> &RegistryService {
+        &self.registry_service
+    }
+
     pub async fn address_prober_report(&self) -> Option<address_prober::ProbeReport> {
         match &self.address_prober {
             Some(handle) => handle.probe_report().await,

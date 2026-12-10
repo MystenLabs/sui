@@ -16,6 +16,7 @@ mod onsite_reconfig_observer_tests;
 mod overload_monitor_tests;
 mod passkey_e2e_tests;
 mod per_epoch_config_stress_tests;
+mod pq_witness_tests;
 mod randomness_tests;
 mod reconfiguration_tests;
 mod shared_objects_tests;
