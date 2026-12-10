@@ -115,6 +115,7 @@ use crate::consensus_handler::{
     ConsensusCommitInfo, SequencedConsensusTransaction, SequencedConsensusTransactionKey,
     VerifiedSequencedConsensusTransaction,
 };
+use crate::encrypted_transactions::{EncryptedTransactionKeys, EncryptedTransactionQueue};
 use crate::epoch::epoch_metrics::EpochMetrics;
 use crate::epoch::randomness::{
     RandomnessManager, RandomnessReporter, SINGLETON_KEY, VersionedProcessedMessage,
@@ -447,6 +448,9 @@ pub struct AuthorityPerEpochStore {
     pub(crate) randomness_manager: OnceCell<tokio::sync::Mutex<RandomnessManager>>,
     randomness_reporter: OnceCell<RandomnessReporter>,
 
+    /// Derives encrypted transaction keys. Set by the node when it starts the epoch.
+    encrypted_transaction_keys: OnceCell<Arc<dyn EncryptedTransactionKeys>>,
+
     /// Manages recording execution time observations and generating estimates.
     pub(crate) execution_time_estimator: tokio::sync::Mutex<ExecutionTimeEstimator>,
     tx_local_execution_time: OnceCell<mpsc::Sender<LocalExecutionTimeData>>,
@@ -600,6 +604,9 @@ pub struct AuthorityEpochTables {
     /// Records the final output of DKG after completion, including the public VSS key and
     /// any local private shares. `None` indicates DKG completed as a failure.
     pub(crate) dkg_output_v2: DBMap<u64, Option<dkg_v1::Output<PkG, EncG>>>,
+
+    /// The state of the queue of encrypted transactions.
+    pub(crate) encrypted_transaction_queue: DBMap<u64, EncryptedTransactionQueue>,
 }
 
 #[cfg(not(tidehunter))]
@@ -813,6 +820,10 @@ impl AuthorityEpochTables {
             ),
             (
                 "dkg_output_v2".to_string(),
+                ThConfig::new(8, 1, KeyType::uniform(1)),
+            ),
+            (
+                "encrypted_transaction_queue".to_string(),
                 ThConfig::new(8, 1, KeyType::uniform(1)),
             ),
         ];
@@ -1123,6 +1134,7 @@ impl AuthorityPerEpochStore {
             jwk_aggregator,
             randomness_manager: OnceCell::new(),
             randomness_reporter: OnceCell::new(),
+            encrypted_transaction_keys: OnceCell::new(),
             execution_time_estimator: tokio::sync::Mutex::new(execution_time_estimator),
             tx_local_execution_time: OnceCell::new(),
             tx_object_debts: OnceCell::new(),
@@ -1165,6 +1177,16 @@ impl AuthorityPerEpochStore {
         self.epoch_start_configuration
             .randomness_obj_initial_shared_version()
             .is_some()
+    }
+
+    pub fn set_encrypted_transaction_keys(&self, keys: Arc<dyn EncryptedTransactionKeys>) {
+        if self.encrypted_transaction_keys.set(keys).is_err() {
+            debug_fatal!("BUG: `set_encrypted_transaction_keys` called more than once");
+        }
+    }
+
+    pub fn encrypted_transaction_keys(&self) -> Option<Arc<dyn EncryptedTransactionKeys>> {
+        self.encrypted_transaction_keys.get().cloned()
     }
 
     pub fn randomness_reporter(&self) -> Option<RandomnessReporter> {
