@@ -15,8 +15,9 @@ use consensus_config::{
     NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, PqKeyPair, ProtocolKeyPair, Stake,
 };
 use consensus_core::{
-    Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority, ConsumerMonitor, NetworkType,
-    RandomnessSignatureHandler, TransactionPool, storage::rocksdb_store::RocksDBStore,
+    BlockWitnessHandler, Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority,
+    ConsumerMonitor, NetworkType, RandomnessSignatureHandler, TransactionPool,
+    storage::rocksdb_store::RocksDBStore,
 };
 use core::panic;
 use fastcrypto::encoding::{Encoding, Hex};
@@ -426,7 +427,9 @@ impl ConsensusManager {
             registry.clone(),
             *boot_counter,
             randomness_signature_handler,
-            None,
+            epoch_store
+                .checkpoint_witnesses()
+                .map(|witnesses| witnesses.clone() as Arc<dyn BlockWitnessHandler>),
         )
         .await;
         let client = pool_context

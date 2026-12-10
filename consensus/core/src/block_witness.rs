@@ -72,7 +72,7 @@ pub(crate) enum WitnessError {
 }
 
 impl BlockWitness {
-    pub(crate) fn sign(infos: SignedInfos, keypair: &PqKeyPair) -> Self {
+    pub fn sign(infos: SignedInfos, keypair: &PqKeyPair) -> Self {
         let signature = keypair.sign(&infos.signing_bytes());
         let serialized = bcs::to_bytes(&SerializedWitness {
             infos: infos.clone(),

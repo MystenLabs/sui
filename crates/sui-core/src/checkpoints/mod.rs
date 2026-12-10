@@ -6,6 +6,7 @@ pub mod checkpoint_executor;
 mod checkpoint_output;
 mod locally_built_checkpoints;
 mod metrics;
+pub mod pq_witnesses;
 
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
 use crate::authority::AuthorityState;
@@ -1925,6 +1926,13 @@ impl CheckpointBuilder {
 
         batch.write()?;
 
+        // The checkpoint enters the post-quantum checkpoint tree before its BLS signature goes to
+        // consensus. A block that carries the BLS signature then also carries a witness whose tree
+        // covers the checkpoint.
+        if let Some(checkpoint_witnesses) = self.epoch_store.checkpoint_witnesses() {
+            checkpoint_witnesses.append(summary);
+        }
+
         // Send checkpoint sigs to consensus.
         self.output
             .checkpoint_created(summary, contents, &self.epoch_store, &self.store)
@@ -3002,6 +3010,21 @@ impl CheckpointService {
                 .unwrap_or(0);
 
         let (highest_currently_built_seq_tx, _) = watch::channel(highest_currently_built_seq);
+
+        // The post-quantum checkpoint tree is in memory. It is rebuilt from the checkpoints that
+        // this node built in the epoch before the builder builds more.
+        if let Some(checkpoint_witnesses) = epoch_store.checkpoint_witnesses() {
+            let first = epoch_store.previous_epoch_last_checkpoint() + 1;
+            for item in checkpoint_store
+                .tables
+                .locally_computed_checkpoints
+                .safe_iter_with_bounds(Some(first), None)
+            {
+                let (_, summary) =
+                    item.expect("Reading locally computed checkpoints should not fail");
+                checkpoint_witnesses.append(&summary);
+            }
+        }
 
         let (signature_sender, signature_receiver) = mpsc::unbounded_channel();
 

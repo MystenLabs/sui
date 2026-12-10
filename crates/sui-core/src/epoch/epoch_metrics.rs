@@ -149,6 +149,13 @@ pub struct EpochMetrics {
 
     /// The number of shared object assignments in the quarantine.
     pub shared_object_assignments_size: IntGauge,
+
+    /// The number of checkpoints in the post-quantum checkpoint tree of the epoch.
+    pub pq_checkpoint_tree_size: IntGauge,
+    /// The highest checkpoint that verified checkpoint trees of a quorum of stake cover.
+    pub pq_certified_checkpoint: IntGauge,
+    /// Results of checking the checkpoint trees in block witnesses against the local tree.
+    pub pq_checkpoint_tree_observations: IntCounterVec,
 }
 
 impl EpochMetrics {
@@ -296,6 +303,25 @@ impl EpochMetrics {
                 "epoch_execution_time_observations_dropped",
                 "The number of execution time observations dropped",
                 &["reason"],
+                registry
+            )
+            .unwrap(),
+            pq_checkpoint_tree_size: register_int_gauge_with_registry!(
+                "pq_checkpoint_tree_size",
+                "Number of checkpoints in the post-quantum checkpoint tree of the epoch",
+                registry
+            )
+            .unwrap(),
+            pq_certified_checkpoint: register_int_gauge_with_registry!(
+                "pq_certified_checkpoint",
+                "Highest checkpoint that verified checkpoint trees of a quorum of stake cover",
+                registry
+            )
+            .unwrap(),
+            pq_checkpoint_tree_observations: register_int_counter_vec_with_registry!(
+                "pq_checkpoint_tree_observations",
+                "Results of checking the checkpoint trees in block witnesses against the local tree, per author and result",
+                &["authority", "result"],
                 registry
             )
             .unwrap(),

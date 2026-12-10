@@ -108,6 +108,7 @@ use crate::authority::execution_time_estimator::EXTRA_FIELD_EXECUTION_TIME_ESTIM
 use crate::authority::shared_object_version_manager::{
     AsTx, AssignedTxAndVersions, ConsensusSharedObjVerAssignment, Schedulable, SharedObjVerManager,
 };
+use crate::checkpoints::pq_witnesses::CheckpointWitnesses;
 use crate::checkpoints::{
     BuilderCheckpointSummary, CheckpointHeight, EpochStats, PendingCheckpoint,
 };
@@ -393,6 +394,9 @@ pub struct AuthorityPerEpochStore {
     /// consensus handler.
     /// In epoch 0, this is checkpoint_seq 0 - our first non-genesis checkpoint is seq=1.
     previous_epoch_last_checkpoint: CheckpointSequenceNumber,
+
+    /// The post-quantum checkpoint tree of the epoch, when block witnesses are enabled.
+    checkpoint_witnesses: Option<Arc<CheckpointWitnesses>>,
 
     /// Execution state that has to restart at each epoch change
     execution_component: ExecutionComponents,
@@ -929,6 +933,17 @@ impl AuthorityPerEpochStore {
         // Tell antithesis which flag-gated reachability assertions are live under the config
         // this epoch actually runs with. See sui_protocol_config::reachability.
         sui_protocol_config::reachability::register_reachability_for_config(&protocol_config);
+        // The checkpoint builder builds checkpoints from the one after the last checkpoint of the
+        // previous epoch. In epoch 0 it starts at 1, after the genesis checkpoint.
+        let checkpoint_witnesses = protocol_config.consensus_pq_block_witnesses().then(|| {
+            Arc::new(CheckpointWitnesses::new(
+                &epoch_start_configuration
+                    .epoch_start_state()
+                    .get_consensus_committee(),
+                previous_epoch_last_checkpoint + 1,
+                metrics.clone(),
+            ))
+        });
         let staggered_submission = StaggeredSubmission::new(
             SignalConfig::from_protocol_config(&protocol_config),
             node_config.enable_staggered_submission_signal
@@ -1077,6 +1092,7 @@ impl AuthorityPerEpochStore {
             metrics,
             epoch_start_configuration,
             previous_epoch_last_checkpoint,
+            checkpoint_witnesses,
             execution_component,
             chain,
             jwk_aggregator,
@@ -1247,6 +1263,11 @@ impl AuthorityPerEpochStore {
             .epoch_start_timestamp_ms()
             .checked_add(epoch_start_state.epoch_duration_ms())
             .expect("Overflow calculating next_reconfiguration_timestamp_ms")
+    }
+
+    /// The post-quantum checkpoint tree of the epoch, when block witnesses are enabled.
+    pub fn checkpoint_witnesses(&self) -> Option<&Arc<CheckpointWitnesses>> {
+        self.checkpoint_witnesses.as_ref()
     }
 
     pub fn previous_epoch_last_checkpoint(&self) -> CheckpointSequenceNumber {
