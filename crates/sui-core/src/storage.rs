@@ -18,6 +18,7 @@ use sui_types::base_types::SequenceNumber;
 use sui_types::base_types::SuiAddress;
 use sui_types::base_types::TransactionDigest;
 use sui_types::base_types::VerifiedExecutionData;
+use sui_types::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee};
 use sui_types::committee::Committee;
 use sui_types::committee::EpochId;
 use sui_types::effects::{TransactionEffects, TransactionEvents};
@@ -255,6 +256,24 @@ impl ReadStore for RocksDbStore {
         self.committee_store.get_committee(&epoch).unwrap()
     }
 
+    fn get_pq_committee(
+        &self,
+        epoch: EpochId,
+    ) -> Result<Option<PqCommittee>, sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .get_pq_committee(epoch)
+            .map_err(Into::into)
+    }
+
+    fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>, sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .get_pq_checkpoint_certificate(sequence_number)
+            .map_err(Into::into)
+    }
+
     fn get_transaction(&self, digest: &TransactionDigest) -> Option<Arc<VerifiedTransaction>> {
         self.cache_traits
             .transaction_cache_reader
@@ -485,6 +504,24 @@ impl WriteStore for RocksDbStore {
             .insert_new_committee(&new_committee)
             .unwrap();
         Ok(())
+    }
+
+    fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<(), sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .insert_pq_checkpoint_certificate(certificate)
+            .map_err(Into::into)
+    }
+
+    fn insert_pq_committee(
+        &self,
+        committee: &PqCommittee,
+    ) -> Result<(), sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .insert_pq_committee(committee)
+            .map_err(Into::into)
     }
 }
 

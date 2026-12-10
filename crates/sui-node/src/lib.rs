@@ -98,6 +98,7 @@ use sui_core::authority_aggregator::{AuthorityAggregator, ClientIdentitySource};
 use sui_core::authority_server::{UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
 use sui_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetrics;
 use sui_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
+use sui_core::checkpoints::pq_witnesses::CheckpointWitnesses;
 use sui_core::checkpoints::{
     CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore,
     LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher, LogCheckpointOutput,
@@ -244,6 +245,9 @@ use sui_core::{
 
 const DEFAULT_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const VALIDATOR_GRPC_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a validator keeps consensus running at the end of an epoch while it waits for the
+/// post-quantum certificate of the epoch's last checkpoint.
+const END_OF_EPOCH_PQ_CERTIFICATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long after reconfiguration every reference to the previous epoch's store must be gone.
 /// The longest legitimate holder is an RPC handler on a fullnode waiting up to the local
@@ -707,6 +711,7 @@ impl SuiNode {
         )?;
 
         info!("created epoch store");
+        checkpoint_store.record_epoch_pq_committee(epoch_store.epoch_start_state())?;
 
         replay_log!(
             "Beginning replay run. Epoch: {:?}, Protocol config: {:?}",
@@ -2209,6 +2214,13 @@ impl SuiNode {
                 Some(cur_epoch_store.epoch_start_state()),
             );
 
+            if cur_epoch_store.is_validator()
+                && let Some(checkpoint_witnesses) = cur_epoch_store.checkpoint_witnesses()
+            {
+                self.wait_for_end_of_epoch_pq_certificate(&cur_epoch_store, checkpoint_witnesses)
+                    .await;
+            }
+
             let mut validator_components_lock_guard = self.validator_components.lock().await;
 
             // The following code handles 4 different cases, depending on whether the node
@@ -2223,6 +2235,10 @@ impl SuiNode {
                     hasher.clone(),
                 )
                 .await;
+
+            self.checkpoint_store
+                .record_epoch_pq_committee(new_epoch_store.epoch_start_state())
+                .expect("Storing the post-quantum committee should not fail");
 
             let new_role = new_epoch_store.node_role();
             if !new_role.is_validator()
@@ -2436,6 +2452,46 @@ impl SuiNode {
         }
         if let Some(context) = &self.transaction_pool_context {
             context.set_unavailable(self.state.load_epoch_store_one_call_per_task().epoch());
+        }
+    }
+
+    /// Waits until this validator stores the post-quantum certificate of the last checkpoint of
+    /// the epoch, or until a timeout. The certificate certifies every checkpoint of the epoch and
+    /// carries the next epoch's post-quantum committee. Consensus keeps running while it waits,
+    /// so the blocks of this validator keep carrying witnesses whose trees hold the last
+    /// checkpoint to the other validators.
+    async fn wait_for_end_of_epoch_pq_certificate(
+        &self,
+        cur_epoch_store: &AuthorityPerEpochStore,
+        checkpoint_witnesses: &CheckpointWitnesses,
+    ) {
+        let last_checkpoint = self
+            .checkpoint_store
+            .get_epoch_last_checkpoint_seq_number(cur_epoch_store.epoch())
+            .expect("Error loading the last checkpoint of the epoch");
+        let Some(last_checkpoint) = last_checkpoint else {
+            return;
+        };
+        // A validator that did not build the last checkpoint, for example because it executed the
+        // epoch change from state sync, cannot certify it.
+        if !checkpoint_witnesses.holds(last_checkpoint) {
+            warn!(
+                "The post-quantum checkpoint tree does not hold the last checkpoint \
+                 {last_checkpoint} of the epoch"
+            );
+            return;
+        }
+        let wait = checkpoint_witnesses.wait_for_certificate(last_checkpoint);
+        if tokio::time::timeout(END_OF_EPOCH_PQ_CERTIFICATE_TIMEOUT, wait)
+            .await
+            .is_err()
+        {
+            warn!(
+                "No post-quantum certificate of the last checkpoint {last_checkpoint} of the \
+                 epoch after {END_OF_EPOCH_PQ_CERTIFICATE_TIMEOUT:?}"
+            );
+        } else {
+            info!("Stored the post-quantum certificate of the last checkpoint {last_checkpoint}");
         }
     }
 

@@ -127,7 +127,7 @@ use sui_types::error::{ExecutionError, SuiErrorKind, UserInputError};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::execution_status::{ExecutionErrorKind, ExecutionStatus};
 use sui_types::gas::{GasCostSummary, GasUsageReport};
-use sui_types::inner_temporary_store::InnerTemporaryStore;
+use sui_types::inner_temporary_store::{InnerTemporaryStore, WrittenObjects};
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::{
     CheckpointCommitment, CheckpointContents, CheckpointContentsDigest, CheckpointDigest,
@@ -5117,7 +5117,7 @@ impl AuthorityState {
         // This may be less than `checkpoint - 1` if the end-of-epoch PendingCheckpoint produced
         // >1 checkpoint.
         last_checkpoint: CheckpointSequenceNumber,
-    ) -> CheckpointBuilderResult<(SuiSystemState, TransactionEffects)> {
+    ) -> CheckpointBuilderResult<(SuiSystemState, TransactionEffects, WrittenObjects)> {
         // The order of these transactions is part of the protocol and must not change.
         let mut txns = Vec::new();
 
@@ -5320,6 +5320,7 @@ impl AuthorityState {
             .expect("change epoch tx must write to system object");
 
         let effects = transaction_outputs.effects;
+        let written = transaction_outputs.written;
         // We must write tx and effects to the state sync tables so that state sync is able to
         // deliver to the transaction to CheckpointExecutor after it is included in a certified
         // checkpoint.
@@ -5333,7 +5334,7 @@ impl AuthorityState {
         epoch_store.record_checkpoint_builder_is_safe_mode_metric(system_obj.safe_mode());
         // The change epoch transaction cannot fail to execute.
         assert!(effects.status().is_ok());
-        Ok((system_obj, effects))
+        Ok((system_obj, effects, written))
     }
 
     #[instrument(level = "error", skip_all)]

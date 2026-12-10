@@ -22,6 +22,7 @@ pub use crate::checkpoints::locally_built_checkpoints::{
     LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher,
 };
 pub use crate::checkpoints::metrics::CheckpointMetrics;
+use crate::checkpoints::pq_witnesses::StoredCheckpointLeaf;
 use crate::consensus_manager::ReplayWaiter;
 use crate::execution_cache::TransactionCacheRead;
 
@@ -47,7 +48,10 @@ use sui_types::execution::ExecutionTimeObservationKey;
 use sui_types::messages_checkpoint::{
     CheckpointArtifacts, CheckpointCommitment, VersionedFullCheckpointContents,
 };
-use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+use sui_types::sui_system_state::epoch_start_sui_system_state::{
+    EpochStartSystemState, EpochStartSystemStateTrait,
+};
+use sui_types::sui_system_state::validator_pq_pubkey::epoch_start_state_with_pq_keys;
 use tokio::sync::{mpsc, watch};
 #[cfg(not(tidehunter))]
 use typed_store::rocks::{DBOptions, ReadWriteOptions, default_db_options};
@@ -68,7 +72,8 @@ use std::sync::Weak;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use sui_protocol_config::ProtocolVersion;
-use sui_types::base_types::{AuthorityName, EpochId, TransactionDigest};
+use sui_types::base_types::{AuthorityName, EpochId, ObjectID, TransactionDigest};
+use sui_types::checkpoint_pq_certificate::{PqCheckpointCertificate, PqCommittee, checkpoint_leaf};
 use sui_types::committee::StakeUnit;
 use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::digests::{
@@ -77,6 +82,7 @@ use sui_types::digests::{
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{SuiErrorKind, SuiResult};
 use sui_types::gas::GasCostSummary;
+use sui_types::inner_temporary_store::WrittenObjects;
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::{
     CertifiedCheckpointSummary, CheckpointContents, CheckpointResponseV2, CheckpointSequenceNumber,
@@ -86,7 +92,9 @@ use sui_types::messages_checkpoint::{
 };
 use sui_types::messages_checkpoint::{CheckpointRequestV2, SignedCheckpointSummary};
 use sui_types::messages_consensus::ConsensusTransactionKey;
+use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
+use sui_types::storage::{BackingPackageStore, PackageObject, RuntimeObjectResolver};
 use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait};
 use sui_types::transaction::{
     TransactionDataAPI, TransactionKey, TransactionKind, VerifiedTransaction,
@@ -225,6 +233,20 @@ pub struct CheckpointStoreTables {
 
     /// Stores checkpoint fork detection information, including the binary version that forked.
     pub(crate) checkpoint_fork_detected: DBMap<u8, CheckpointForkInfo>,
+
+    /// The leaves of the post-quantum checkpoint tree of the current epoch, written in the batch
+    /// of each locally computed checkpoint. Leaves of earlier epochs are deleted when the next
+    /// epoch's tree is built. See [`pq_witnesses`].
+    pub(crate) pq_checkpoint_leaves: DBMap<CheckpointSequenceNumber, StoredCheckpointLeaf>,
+
+    /// Post-quantum certificates of checkpoints, for the checkpoints that
+    /// `stores_pq_certificate` selects. Validators write the certificates that they assemble, and
+    /// other nodes the certificates that they verify in state sync.
+    pub(crate) pq_checkpoint_certificates: DBMap<CheckpointSequenceNumber, PqCheckpointCertificate>,
+
+    /// The post-quantum keys of the committee of each epoch whose checkpoints have post-quantum
+    /// certificates.
+    pub(crate) pq_committees: DBMap<EpochId, PqCommittee>,
 }
 
 #[cfg(not(tidehunter))]
@@ -356,6 +378,9 @@ impl CheckpointStoreTables {
                     true,
                 )),
             ),
+            ("pq_checkpoint_leaves", config_u64.clone()),
+            ("pq_checkpoint_certificates", config_u64.clone()),
+            ("pq_committees", config_u64.clone()),
         ];
         Self::open_tables_read_write(
             path.to_path_buf(),
@@ -712,6 +737,56 @@ impl CheckpointStore {
         self.tables.full_checkpoint_content_v2.get(&seq)
     }
 
+    pub fn get_pq_committee(&self, epoch: EpochId) -> Result<Option<PqCommittee>, TypedStoreError> {
+        self.tables.pq_committees.get(&epoch)
+    }
+
+    /// Stores the post-quantum committee of an epoch. A different committee for the same epoch
+    /// is replaced and logged: every source derives it from the same state.
+    pub fn insert_pq_committee(&self, committee: &PqCommittee) -> Result<(), TypedStoreError> {
+        if let Some(stored) = self.get_pq_committee(committee.epoch())? {
+            if &stored == committee {
+                return Ok(());
+            }
+            error!(
+                epoch = committee.epoch(),
+                "The post-quantum committee differs from the stored one: {committee:?}, \
+                 stored {stored:?}"
+            );
+        }
+        self.tables
+            .pq_committees
+            .insert(&committee.epoch(), committee)
+    }
+
+    /// Stores the post-quantum committee of the epoch that `epoch_start_state` starts, if the
+    /// state has post-quantum keys.
+    pub fn record_epoch_pq_committee(
+        &self,
+        epoch_start_state: &EpochStartSystemState,
+    ) -> Result<(), TypedStoreError> {
+        match epoch_start_state.pq_committee() {
+            Some(committee) => self.insert_pq_committee(&committee),
+            None => Ok(()),
+        }
+    }
+
+    pub fn get_pq_checkpoint_certificate(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqCheckpointCertificate>, TypedStoreError> {
+        self.tables.pq_checkpoint_certificates.get(&sequence_number)
+    }
+
+    pub fn insert_pq_checkpoint_certificate(
+        &self,
+        certificate: &PqCheckpointCertificate,
+    ) -> Result<(), TypedStoreError> {
+        self.tables
+            .pq_checkpoint_certificates
+            .insert(&certificate.sequence_number(), certificate)
+    }
+
     fn prune_local_summaries(&self) -> SuiResult {
         if let Some((last_local_summary, _)) = self
             .tables
@@ -732,6 +807,8 @@ impl CheckpointStore {
         Ok(())
     }
 
+    /// Also clears the leaves of the post-quantum checkpoint tree from `from_seq`, so the tree is
+    /// rebuilt from the checkpoints that the node builds again.
     pub fn clear_locally_computed_checkpoints_from(
         &self,
         from_seq: CheckpointSequenceNumber,
@@ -742,6 +819,17 @@ impl CheckpointStore {
             .safe_iter_with_bounds(Some(from_seq), None)
             .map(|r| r.map(|(k, _)| k))
             .collect::<Result<_, _>>()?;
+        let leaf_keys: Vec<_> = self
+            .tables
+            .pq_checkpoint_leaves
+            .safe_iter_with_bounds(Some(from_seq), None)
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<Result<_, _>>()?;
+        if !leaf_keys.is_empty() {
+            let mut batch = self.tables.pq_checkpoint_leaves.batch();
+            batch.delete_batch(&self.tables.pq_checkpoint_leaves, leaf_keys.iter())?;
+            batch.write()?;
+        }
         if let Some(&last_local_summary) = keys.last() {
             let mut batch = self.tables.locally_computed_checkpoints.batch();
             batch
@@ -1505,6 +1593,57 @@ pub struct CheckpointSignatureAggregator {
     metrics: Arc<CheckpointMetrics>,
 }
 
+/// Reads objects as they are after the advance-epoch transaction: the objects that it wrote or
+/// removed from its outputs, and other objects from the store. Reads must have a version bound at
+/// or above the lamport version of the transaction.
+struct AfterAdvanceEpoch<'a> {
+    written: &'a WrittenObjects,
+    removed: HashSet<ObjectID>,
+    store: &'a (dyn RuntimeObjectResolver + Send + Sync),
+}
+
+impl BackingPackageStore for AfterAdvanceEpoch<'_> {
+    fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
+        match self.written.get(package_id) {
+            Some(object) if object.is_package() => Ok(Some(PackageObject::new(object.clone()))),
+            _ => self.store.get_package_object(package_id),
+        }
+    }
+}
+
+impl RuntimeObjectResolver for AfterAdvanceEpoch<'_> {
+    fn read_child_object(
+        &self,
+        parent: &ObjectID,
+        child: &ObjectID,
+        child_version_upper_bound: SequenceNumber,
+    ) -> SuiResult<Option<Object>> {
+        if self.removed.contains(child) {
+            return Ok(None);
+        }
+        if let Some(object) = self.written.get(child) {
+            return Ok(Some(object.clone()));
+        }
+        self.store
+            .read_child_object(parent, child, child_version_upper_bound)
+    }
+
+    fn get_object_received_at_version(
+        &self,
+        owner: &ObjectID,
+        receiving_object_id: &ObjectID,
+        receive_object_at_version: SequenceNumber,
+        epoch_id: EpochId,
+    ) -> SuiResult<Option<Object>> {
+        self.store.get_object_received_at_version(
+            owner,
+            receiving_object_id,
+            receive_object_at_version,
+            epoch_id,
+        )
+    }
+}
+
 impl CheckpointBuilder {
     fn new(
         state: Arc<AuthorityState>,
@@ -1624,13 +1763,14 @@ impl CheckpointBuilder {
         let (poll_count, result) = poll_count(self.resolve_checkpoint_transactions(pending)).await;
         let (sorted_tx_effects_included_in_checkpoint, all_roots) = result?;
 
-        let new_checkpoint = self
+        let (summary, contents, next_epoch_pq_committee) = self
             .create_checkpoint(
                 sorted_tx_effects_included_in_checkpoint,
                 &details,
                 &all_roots,
             )
             .await?;
+        let new_checkpoint = (summary, contents);
         let sequence = *new_checkpoint.0.sequence_number();
         let digest = new_checkpoint.0.digest();
         if sequence <= highest_executed_sequence && poll_count > 1 {
@@ -1639,8 +1779,12 @@ impl CheckpointBuilder {
             );
         }
 
-        self.write_checkpoint(details.checkpoint_height, new_checkpoint)
-            .await?;
+        self.write_checkpoint(
+            details.checkpoint_height,
+            new_checkpoint,
+            next_epoch_pq_committee,
+        )
+        .await?;
         info!(
             seq = sequence,
             %digest,
@@ -1868,6 +2012,7 @@ impl CheckpointBuilder {
         &mut self,
         height: CheckpointHeight,
         new_checkpoint: (CheckpointSummary, CheckpointContents),
+        next_epoch_pq_committee: Option<PqCommittee>,
     ) -> SuiResult {
         let _scope = monitored_scope("CheckpointBuilder::write_checkpoint");
         let mut batch = self.store.tables.checkpoint_content.batch();
@@ -1924,13 +2069,39 @@ impl CheckpointBuilder {
             [(sequence_number, summary)],
         )?;
 
+        // The leaf of the post-quantum checkpoint tree is stored with the checkpoint, so a restart
+        // rebuilds the tree without reading checkpoints. The leaf of the last checkpoint of the
+        // epoch binds the next epoch's committee, which is stored in the same batch.
+        let pq_leaf = if self.epoch_store.checkpoint_witnesses().is_some() {
+            let last_of_epoch = summary.end_of_epoch_data.is_some();
+            let leaf = StoredCheckpointLeaf {
+                leaf: checkpoint_leaf(summary, next_epoch_pq_committee.as_ref()),
+                last_of_epoch,
+            };
+            batch.insert_batch(
+                &self.store.tables.pq_checkpoint_leaves,
+                [(sequence_number, leaf.clone())],
+            )?;
+            if let Some(committee) = &next_epoch_pq_committee {
+                batch.insert_batch(
+                    &self.store.tables.pq_committees,
+                    [(committee.epoch(), committee.clone())],
+                )?;
+            }
+            Some((leaf, next_epoch_pq_committee))
+        } else {
+            None
+        };
+
         batch.write()?;
 
         // The checkpoint enters the post-quantum checkpoint tree before its BLS signature goes to
         // consensus. A block that carries the BLS signature then also carries a witness whose tree
         // covers the checkpoint.
-        if let Some(checkpoint_witnesses) = self.epoch_store.checkpoint_witnesses() {
-            checkpoint_witnesses.append(summary);
+        if let (Some(checkpoint_witnesses), Some((leaf, next_epoch_pq_committee))) =
+            (self.epoch_store.checkpoint_witnesses(), pq_leaf)
+        {
+            checkpoint_witnesses.append(sequence_number, &leaf, next_epoch_pq_committee);
         }
 
         // Send checkpoint sigs to consensus.
@@ -1984,7 +2155,7 @@ impl CheckpointBuilder {
         all_effects: Vec<TransactionEffects>,
         details: &PendingCheckpointInfo,
         all_roots: &HashSet<TransactionDigest>,
-    ) -> CheckpointBuilderResult<(CheckpointSummary, CheckpointContents)> {
+    ) -> CheckpointBuilderResult<(CheckpointSummary, CheckpointContents, Option<PqCommittee>)> {
         let _scope = monitored_scope("CheckpointBuilder::create_checkpoint");
 
         let last_checkpoint =
@@ -2128,8 +2299,8 @@ impl CheckpointBuilder {
         let epoch_rolling_gas_cost_summary =
             self.get_epoch_total_gas_cost(last_checkpoint.as_ref().map(|(_, c)| c), &effects);
 
-        let end_of_epoch_data = if last_checkpoint_of_epoch {
-            let system_state_obj = self
+        let (end_of_epoch_data, next_epoch_pq_committee) = if last_checkpoint_of_epoch {
+            let (system_state_obj, next_epoch_pq_committee) = self
                 .augment_epoch_last_checkpoint(
                     &epoch_rolling_gas_cost_summary,
                     timestamp_ms,
@@ -2180,19 +2351,22 @@ impl CheckpointBuilder {
                 vec![]
             };
 
-            Some(EndOfEpochData {
-                next_epoch_committee: committee.voting_rights,
-                next_epoch_protocol_version: ProtocolVersion::new(
-                    system_state_obj.protocol_version(),
-                ),
-                epoch_commitments,
-            })
+            (
+                Some(EndOfEpochData {
+                    next_epoch_committee: committee.voting_rights,
+                    next_epoch_protocol_version: ProtocolVersion::new(
+                        system_state_obj.protocol_version(),
+                    ),
+                    epoch_commitments,
+                }),
+                next_epoch_pq_committee,
+            )
         } else {
             self.send_to_hasher
                 .send((sequence_number, effects.clone()))
                 .await?;
 
-            None
+            (None, None)
         };
         let contents = if self.epoch_store.protocol_config().address_aliases() {
             CheckpointContents::new_v2(&effects, signatures)
@@ -2261,7 +2435,7 @@ impl CheckpointBuilder {
             }
         }
 
-        Ok((summary, contents))
+        Ok((summary, contents, next_epoch_pq_committee))
     }
 
     fn get_epoch_total_gas_cost(
@@ -2287,6 +2461,34 @@ impl CheckpointBuilder {
         }
     }
 
+    /// The post-quantum committee of the next epoch, read in the way that reconfiguration reads
+    /// it, from the state after the advance-epoch transaction. The checkpoint executor commits the
+    /// outputs of that transaction only after the checkpoint is built, so they are read from
+    /// `written` and `effects`. None if the next epoch has no post-quantum block witnesses.
+    fn next_epoch_pq_committee(
+        &self,
+        system_state: &SuiSystemState,
+        effects: &TransactionEffects,
+        written: &WrittenObjects,
+    ) -> Option<PqCommittee> {
+        let resolver = AfterAdvanceEpoch {
+            written,
+            removed: effects
+                .all_removed_objects()
+                .into_iter()
+                .map(|((id, _, _), _)| id)
+                .collect(),
+            store: self.state.get_runtime_object_resolver().as_ref(),
+        };
+        epoch_start_state_with_pq_keys(
+            system_state.clone(),
+            &resolver,
+            effects.lamport_version(),
+            self.epoch_store.get_chain(),
+        )
+        .pq_committee()
+    }
+
     #[instrument(level = "error", skip_all)]
     async fn augment_epoch_last_checkpoint(
         &self,
@@ -2299,8 +2501,8 @@ impl CheckpointBuilder {
         // This may be less than `checkpoint - 1` if the end-of-epoch PendingCheckpoint produced
         // >1 checkpoint.
         last_checkpoint: CheckpointSequenceNumber,
-    ) -> CheckpointBuilderResult<SuiSystemState> {
-        let (system_state, effects) = self
+    ) -> CheckpointBuilderResult<(SuiSystemState, Option<PqCommittee>)> {
+        let (system_state, effects, written) = self
             .state
             .create_and_execute_advance_epoch_tx(
                 &self.epoch_store,
@@ -2311,9 +2513,14 @@ impl CheckpointBuilder {
                 last_checkpoint,
             )
             .await?;
+        let next_epoch_pq_committee = if self.epoch_store.checkpoint_witnesses().is_some() {
+            self.next_epoch_pq_committee(&system_state, &effects, &written)
+        } else {
+            None
+        };
         checkpoint_effects.push(effects);
         signatures.push(vec![]);
-        Ok(system_state)
+        Ok((system_state, next_epoch_pq_committee))
     }
 
     // Checks the invariants of the consensus commit prologue transactions in the checkpoint
@@ -3011,19 +3218,10 @@ impl CheckpointService {
 
         let (highest_currently_built_seq_tx, _) = watch::channel(highest_currently_built_seq);
 
-        // The post-quantum checkpoint tree is in memory. It is rebuilt from the checkpoints that
-        // this node built in the epoch before the builder builds more.
+        // The post-quantum checkpoint tree is in memory. It is rebuilt from the stored leaves
+        // before the builder builds more checkpoints.
         if let Some(checkpoint_witnesses) = epoch_store.checkpoint_witnesses() {
-            let first = epoch_store.previous_epoch_last_checkpoint() + 1;
-            for item in checkpoint_store
-                .tables
-                .locally_computed_checkpoints
-                .safe_iter_with_bounds(Some(first), None)
-            {
-                let (_, summary) =
-                    item.expect("Reading locally computed checkpoints should not fail");
-                checkpoint_witnesses.append(&summary);
-            }
+            checkpoint_witnesses.start(checkpoint_store.clone());
         }
 
         let (signature_sender, signature_receiver) = mpsc::unbounded_channel();
