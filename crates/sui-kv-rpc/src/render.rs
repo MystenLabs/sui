@@ -150,7 +150,7 @@ pub(crate) async fn render_full_checkpoint(
         .summary
         .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))?;
     let executed_at = ExecutedAt {
-        checkpoint: summary.sequence_number,
+        checkpoint: Some(summary.sequence_number),
         epoch: summary.epoch,
     };
     let cp_seq = summary.sequence_number;
@@ -290,7 +290,7 @@ pub(crate) async fn transaction_to_response(
         && let Some(effects) = &source.effects
     {
         let executed_at = ExecutedAt {
-            checkpoint: source.checkpoint_number,
+            checkpoint: Some(source.checkpoint_number),
             epoch: effects.executed_epoch(),
         };
         let mut effects = effects_to_response(
@@ -354,13 +354,16 @@ pub(crate) struct UnindexedTransaction {
 /// executed. The response lists `source.objects` in (id, version) order and derives its balance
 /// changes from them. `read_only_objects` holds whichever read-only consensus inputs were found,
 /// which only type their unchanged consensus entries in the effects. An effects entry without its
-/// object stays untyped. `checkpoint` and `timestamp` stay unset, because no indexed checkpoint
+/// object stays untyped. `clever_errors` renders the clever error of a Move abort in the effects
+/// as of `executed_at`. `checkpoint` and `timestamp` stay unset, because no indexed checkpoint
 /// holds the transaction.
 pub(crate) async fn unindexed_transaction_to_response(
     source: &UnindexedTransaction,
     read_only_objects: &HashMap<ObjectKey, Object>,
     mask: &FieldMaskTree,
     resolver: &PackageResolver,
+    clever_errors: &CleverErrorResolver,
+    executed_at: ExecutedAt,
 ) -> ExecutedTransaction {
     let mut message = ExecutedTransaction::default();
 
@@ -385,12 +388,16 @@ pub(crate) async fn unindexed_transaction_to_response(
     }
 
     if let Some(submask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD.name) {
-        message.effects = Some(effects_to_response(&source.effects, &[], &submask, |key| {
+        let mut effects = effects_to_response(&source.effects, &[], &submask, |key| {
             source
                 .objects
                 .get(key)
                 .or_else(|| read_only_objects.get(key))
-        }));
+        });
+        clever_errors
+            .render(&mut effects, &submask, executed_at)
+            .await;
+        message.effects = Some(effects);
     }
 
     if let Some(submask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD.name)
