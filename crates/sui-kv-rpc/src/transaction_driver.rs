@@ -6,8 +6,8 @@
 //! kv-rpc has no local chain state to reconfigure from, so it learns each epoch's validators from
 //! the epoch-start system state in BigTable's `epochs` table. [`start`] builds the driver for the
 //! latest epoch row, and [`KvRpcReconfigObserver`] then moves it to the committee of each later
-//! epoch this replica serves. `ExecuteTransaction` submits through [`SubmitTransaction`], which
-//! [`DriverSubmitter`] implements with the driver.
+//! epoch whose row this replica's `epoch_start` pipeline has written. `ExecuteTransaction` submits
+//! through [`SubmitTransaction`], which [`DriverSubmitter`] implements with the driver.
 //!
 //! The driver's validator clients check signatures against a `CommitteeStore`, which needs the
 //! committee of every epoch whose signatures they check. The store is a RocksDB database in a
@@ -47,6 +47,7 @@ use tokio::sync::watch;
 use tracing::info;
 use tracing::warn;
 
+use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::ServedWatermarks;
 
 /// How long [`KvRpcReconfigObserver`] waits to read an epoch's row again after a failed read.
@@ -145,13 +146,14 @@ fn temp_committee_store(
     Ok((Arc::new(store), Arc::new(dir)))
 }
 
-/// Moves a driver to the committee of each epoch above the driver's that this replica serves.
+/// Moves a driver to the committee of each epoch above the driver's that this replica's
+/// `epoch_start` pipeline reaches.
 ///
-/// The served epoch is the epoch of the lowest watermark among the served pipelines, the epoch
-/// `GetServiceInfo` reports. The `epochs` table's start pipeline is one of them, so the epoch's
-/// row is present once it is served. A replica learns about a new epoch
-/// only once it serves the epoch's first checkpoint, and until then the driver submits to the
-/// previous committee.
+/// The observer follows that pipeline's watermark, not the lowest served watermark, because the
+/// pipeline writes the `epochs` row the committee comes from, and a pipeline that lags for
+/// another reason must not hold the driver on the previous committee. A replica learns about a new
+/// epoch only once the pipeline indexes the epoch's first checkpoint, and until then the driver
+/// submits to the previous committee.
 #[derive(Clone)]
 pub(crate) struct KvRpcReconfigObserver {
     client: BigTableClient,
@@ -221,9 +223,11 @@ impl KvRpcReconfigObserver {
     }
 }
 
-/// The epoch of the lowest served watermark, `None` before the replica knows it.
+/// The epoch of the `epoch_start` pipeline's watermark, `None` before the replica knows it.
 fn served_epoch(served: &Option<ServedWatermarks>) -> Option<EpochId> {
-    served.as_ref().map(|served| served.lowest().epoch)
+    served
+        .as_ref()
+        .map(|served| served.watermark(&[Pipeline::EpochStart]).epoch)
 }
 
 /// The epoch-start system state in `epoch`'s `epochs` row.
@@ -448,6 +452,42 @@ pub(crate) mod tests {
         assert_eq!(*recorder.moves.borrow(), [2]);
 
         served.send_replace(served_at_epoch(3));
+        wait_for_moves(&recorder, &[2, 3]).await;
+    }
+
+    /// The observer follows the `epoch_start` pipeline: another pipeline that lags behind the new
+    /// epoch does not hold the driver back, and one that leads it does not move the driver to an
+    /// epoch whose row the pipeline has not written.
+    #[tokio::test]
+    async fn follows_the_epoch_start_pipeline() {
+        let genesis = genesis_system_state();
+        let mock = MockBigtableServer::new();
+        let (client, _mock_server) = client(&mock).await;
+        for epoch in 1..=3 {
+            insert_epoch(&mock, epoch, &system_state_at(&genesis, epoch)).await;
+        }
+        // `served_watermarks` puts checkpoint `epoch * 10` in `epoch`.
+        let served_with = |epoch_start: EpochId, others: EpochId| {
+            let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+            Some(served_watermarks(&served, |pipeline| {
+                if pipeline == Pipeline::EpochStart {
+                    epoch_start * 10
+                } else {
+                    others * 10
+                }
+            }))
+        };
+        let served = watch::Sender::new(served_with(1, 1));
+        let recorder = run_observer(client, served.subscribe(), &genesis);
+
+        served.send_replace(served_with(2, 1));
+        wait_for_moves(&recorder, &[2]).await;
+
+        served.send_replace(served_with(2, 3));
+        tokio::time::sleep(QUIET_PERIOD).await;
+        assert_eq!(*recorder.moves.borrow(), [2]);
+
+        served.send_replace(served_with(3, 3));
         wait_for_moves(&recorder, &[2, 3]).await;
     }
 
