@@ -30,6 +30,7 @@ struct Inner {
     blocks: BTreeMap<(Round, AuthorityIndex, BlockDigest), VerifiedBlock>,
     digests_by_authorities: BTreeSet<(AuthorityIndex, Round, BlockDigest)>,
     commits: BTreeMap<(CommitIndex, CommitDigest), TrustedCommit>,
+    commit_digests: BTreeMap<CommitIndex, CommitDigest>,
     commit_votes: BTreeSet<(CommitIndex, CommitDigest, BlockRef)>,
     commit_info: BTreeMap<(CommitIndex, CommitDigest), CommitInfo>,
     finalized_commits:
@@ -43,11 +44,20 @@ impl MemStore {
                 blocks: BTreeMap::new(),
                 digests_by_authorities: BTreeSet::new(),
                 commits: BTreeMap::new(),
+                commit_digests: BTreeMap::new(),
                 commit_votes: BTreeSet::new(),
                 commit_info: BTreeMap::new(),
                 finalized_commits: BTreeMap::new(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+impl MemStore {
+    /// Removes the commit digests, as in a store that a binary without that table wrote.
+    pub(crate) fn remove_commit_digests_for_test(&self) {
+        self.inner.write().commit_digests.clear();
     }
 }
 
@@ -80,6 +90,7 @@ impl Store for MemStore {
         }
 
         for commit in write_batch.commits {
+            inner.commit_digests.insert(commit.index(), commit.digest());
             inner
                 .commits
                 .insert((commit.index(), commit.digest()), commit);
@@ -223,12 +234,9 @@ impl Store for MemStore {
     fn scan_commit_refs(&self, range: CommitRange) -> ConsensusResult<Vec<CommitRef>> {
         let inner = self.inner.read();
         Ok(inner
-            .commits
-            .range((
-                Included((range.start(), CommitDigest::MIN)),
-                Included((range.end(), CommitDigest::MAX)),
-            ))
-            .map(|((index, digest), _)| CommitRef::new(*index, *digest))
+            .commit_digests
+            .range(range.start()..=range.end())
+            .map(|(index, digest)| CommitRef::new(*index, *digest))
             .collect())
     }
 

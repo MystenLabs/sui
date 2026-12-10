@@ -18,7 +18,7 @@ use itertools::Itertools as _;
 use mysten_common::ZipDebugEqIteratorExt;
 use shared_crypto::signed_info::SignedTree;
 use tokio::time::Instant;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     CommittedSubDag,
@@ -204,9 +204,7 @@ impl DagState {
         // checked against it below.
         let commit_tree = context.protocol_config.pq_block_witnesses().then(|| {
             let commits = match last_commit.as_ref() {
-                Some(last_commit) => store
-                    .scan_commit_refs((GENESIS_COMMIT_INDEX + 1..=last_commit.index()).into())
-                    .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e)),
+                Some(last_commit) => read_commit_tree_leaves(store.as_ref(), last_commit),
                 None => vec![],
             };
             CommitTree::new(&context, commits)
@@ -1624,6 +1622,39 @@ impl RoundInfo {
     }
 }
 
+/// Reads the refs of commits 1 to `last_commit`, which are the leaves of the commit tree. They come
+/// from the table of commit digests, which holds 36 bytes per commit. If that table misses a
+/// commit, for example because a binary without the table wrote it, the refs come from the commits
+/// in chunks. That reads about 4 KB per commit on mainnet.
+fn read_commit_tree_leaves(store: &dyn Store, last_commit: &TrustedCommit) -> Vec<CommitRef> {
+    const FALLBACK_CHUNK_COMMITS: CommitIndex = 1_000;
+
+    let last_index = last_commit.index();
+    let refs = store
+        .scan_commit_refs((GENESIS_COMMIT_INDEX + 1..=last_index).into())
+        .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e));
+    // Indexes in the table are unique, so the count shows that none is missing.
+    if refs.len() == last_index as usize && refs.last() == Some(&last_commit.reference()) {
+        return refs;
+    }
+    warn!(
+        "The commit digest table holds {} of {last_index} commits. Reading the commit tree leaves \
+        from the commits",
+        refs.len()
+    );
+    let mut refs = Vec::with_capacity(last_index as usize);
+    let mut start = GENESIS_COMMIT_INDEX + 1;
+    while start <= last_index {
+        let end = last_index.min(start.saturating_add(FALLBACK_CHUNK_COMMITS - 1));
+        let commits = store
+            .scan_commits((start..=end).into())
+            .unwrap_or_else(|e| panic!("Failed to read from storage: {:?}", e));
+        refs.extend(commits.iter().map(TrustedCommit::reference));
+        start = end + 1;
+    }
+    refs
+}
+
 #[cfg(test)]
 mod test {
     use std::vec;
@@ -2835,8 +2866,9 @@ mod test {
         assert_eq!(result, expected);
     }
 
-    /// The commit tree is rebuilt from the stored commits, and the stored witnesses of the recovered
-    /// blocks restore the verified trees of their authors.
+    /// The commit tree is rebuilt from the table of commit digests, or from the commits when that
+    /// table misses entries, and the stored witnesses of the recovered blocks restore the verified
+    /// trees of their authors.
     #[tokio::test]
     async fn test_commit_tree_recovery() {
         use consensus_config::local_committee_and_keys_with_pq_keys;
@@ -2892,6 +2924,19 @@ mod test {
         dag_state.flush();
         drop(dag_state);
 
+        let dag_state = DagState::new(context.clone(), store.clone());
+        assert_eq!(dag_state.signed_commit_tree(), Some(signed.clone()));
+        assert_eq!(dag_state.pq_certified_commit_index(), num_commits);
+        drop(dag_state);
+
+        store.remove_commit_digests_for_test();
+        assert_eq!(
+            store
+                .scan_commit_refs((1..=num_commits).into())
+                .unwrap()
+                .len(),
+            0
+        );
         let dag_state = DagState::new(context.clone(), store.clone());
         assert_eq!(dag_state.signed_commit_tree(), Some(signed));
         assert_eq!(dag_state.pq_certified_commit_index(), num_commits);

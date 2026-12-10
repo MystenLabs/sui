@@ -53,6 +53,9 @@ struct ConsensusTables {
     digests_by_authorities: DBMap<(AuthorityIndex, Round, BlockDigest), ()>,
     /// Maps commit index to Commit.
     commits: DBMap<(CommitIndex, CommitDigest), Bytes>,
+    /// Maps commit index to commit digest. The commit tree is rebuilt from it at startup, which
+    /// reads 36 bytes per commit instead of the whole commit.
+    commit_digests: DBMap<CommitIndex, CommitDigest>,
     /// Collects votes on commits.
     /// TODO: batch multiple votes into a single row.
     commit_votes: DBMap<(CommitIndex, CommitDigest, BlockRef), ()>,
@@ -68,6 +71,7 @@ impl RocksDBStore {
     const BLOCK_WITNESSES_CF: &'static str = "block_witnesses";
     const DIGESTS_BY_AUTHORITIES_CF: &'static str = "digests";
     const COMMITS_CF: &'static str = "commits";
+    const COMMIT_DIGESTS_CF: &'static str = "commit_digests";
     const COMMIT_VOTES_CF: &'static str = "commit_votes";
     const COMMIT_INFO_CF: &'static str = "commit_info";
     const FINALIZED_COMMITS_CF: &'static str = "finalized_commits";
@@ -96,6 +100,7 @@ impl RocksDBStore {
                 cf_options.clone(),
             ),
             (Self::COMMITS_CF.to_string(), cf_options.clone()),
+            (Self::COMMIT_DIGESTS_CF.to_string(), cf_options.clone()),
             (Self::COMMIT_VOTES_CF.to_string(), cf_options.clone()),
             (Self::COMMIT_INFO_CF.to_string(), cf_options.clone()),
             (Self::FINALIZED_COMMITS_CF.to_string(), cf_options.clone()),
@@ -151,6 +156,10 @@ impl RocksDBStore {
             (
                 Self::COMMITS_CF.to_string(),
                 ThConfig::new_with_indexing(index_digest_key.clone(), mutexes, u32_prefix),
+            ),
+            (
+                Self::COMMIT_DIGESTS_CF.to_string(),
+                ThConfig::new(4, mutexes, u32_prefix),
             ),
             (
                 Self::COMMIT_VOTES_CF.to_string(),
@@ -237,6 +246,12 @@ impl Store for RocksDBStore {
                 .insert_batch(
                     &self.tables.commits,
                     [((commit.index(), commit.digest()), commit.serialized())],
+                )
+                .map_err(ConsensusError::RocksDBFailure)?;
+            batch
+                .insert_batch(
+                    &self.tables.commit_digests,
+                    [(commit.index(), commit.digest())],
                 )
                 .map_err(ConsensusError::RocksDBFailure)?;
         }
@@ -430,11 +445,12 @@ impl Store for RocksDBStore {
 
     fn scan_commit_refs(&self, range: CommitRange) -> ConsensusResult<Vec<CommitRef>> {
         let mut refs = vec![];
-        for result in self.tables.commits.safe_range_iter((
-            Included((range.start(), CommitDigest::MIN)),
-            Included((range.end(), CommitDigest::MAX)),
-        )) {
-            let ((index, digest), _) = result?;
+        for result in self
+            .tables
+            .commit_digests
+            .safe_range_iter(range.start()..=range.end())
+        {
+            let (index, digest) = result?;
             refs.push(CommitRef::new(index, digest));
         }
         Ok(refs)

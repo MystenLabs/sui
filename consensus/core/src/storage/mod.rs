@@ -65,8 +65,9 @@ pub trait Store: Send + Sync {
     /// Reads all commits from start (inclusive) until end (inclusive).
     fn scan_commits(&self, range: CommitRange) -> ConsensusResult<Vec<TrustedCommit>>;
 
-    /// Reads the refs of all commits from start (inclusive) until end (inclusive), without
-    /// deserializing the commits.
+    /// Reads the refs of commits from start (inclusive) until end (inclusive) from the table of
+    /// commit digests, which is written in the same batch as the commits. It reads no commits. A
+    /// commit that a binary without that table wrote has no ref there.
     fn scan_commit_refs(&self, range: CommitRange) -> ConsensusResult<Vec<CommitRef>>;
 
     /// Reads all blocks voting on a particular commit.
