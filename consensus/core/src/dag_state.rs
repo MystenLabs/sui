@@ -28,6 +28,7 @@ use crate::{
         GENESIS_COMMIT_INDEX, TrustedCommit, load_committed_subdag_from_store,
     },
     commit_tree::CommitTree,
+    commit_vote_monitor::COMMIT_LAG_MULTIPLIER,
     context::Context,
     leader_scoring::{ReputationScores, ScoringSubdag},
     stake_aggregator::{QuorumThreshold, StakeAggregator},
@@ -125,16 +126,23 @@ pub struct DagState {
     // The leader rounds of the last `witness_retention_commits` commits, oldest first.
     recent_commit_rounds: VecDeque<Round>,
 
-    // See WITNESS_RETENTION_COMMITS.
+    // See `witness_retention_commits()`.
     witness_retention_commits: usize,
 }
 
 /// Stored witnesses of blocks at or below the GC round as of this many commits ago are deleted,
-/// except the witness of the last block of each author. A node that is fewer commits behind its
-/// peers catches up by block sync, which fetches blocks above its own GC round. A node that is
-/// further behind catches up by commit sync, which fetches committed blocks by digest and needs no
-/// block witness.
-const WITNESS_RETENTION_COMMITS: usize = 200;
+/// except the witness of the last block of each author.
+///
+/// A validator fetches blocks by block sync, which needs their witnesses, while it is at most
+/// `commit_sync_batch_size * COMMIT_LAG_MULTIPLIER` commits behind the quorum commit index (see
+/// `is_commit_lagging`). It requests only blocks above its own GC round. A validator that is
+/// further behind stops block sync and catches up by commit sync, which needs no block witnesses.
+/// The retention is twice that lag, so that a peer whose last commit is ahead of the quorum commit
+/// index still holds the witnesses that block sync requests. With the default parameters it is
+/// 1,000 commits.
+fn witness_retention_commits(context: &Context) -> usize {
+    2 * context.parameters.commit_sync_batch_size as usize * COMMIT_LAG_MULTIPLIER as usize
+}
 
 impl DagState {
     /// Initializes DagState from storage.
@@ -233,7 +241,7 @@ impl DagState {
             commit_tree,
             stored_witnesses: BTreeSet::new(),
             recent_commit_rounds: VecDeque::new(),
-            witness_retention_commits: WITNESS_RETENTION_COMMITS,
+            witness_retention_commits: witness_retention_commits(&context),
         };
 
         let mut recovered_blocks = Vec::new();
@@ -2963,6 +2971,10 @@ mod test {
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let mut dag_state = DagState::new(context.clone(), store.clone());
+        // By default, witnesses outlive the lag at which block sync stops, with a margin.
+        let block_sync_lag =
+            context.parameters.commit_sync_batch_size as usize * COMMIT_LAG_MULTIPLIER as usize;
+        assert_eq!(dag_state.witness_retention_commits, 2 * block_sync_lag);
         dag_state.set_witness_retention_commits_for_testing(RETENTION);
 
         // Authority 3 proposes no block after round 3.
