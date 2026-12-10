@@ -204,6 +204,7 @@ codes!(
         DeprecatedWillBeRemoved: { msg: "DEPRECATED. will be removed", severity: Warning },
         DeprecatedSpecItem: { msg: "DEPRECATED. unexpected spec item", severity: NonblockingError },
         UnableToMigrate: { msg: "migration failed", severity: NonblockingError },
+        TooManyLocals: { msg: "too many locals in function", severity: NonblockingError },
     ],
     // syntax errors
     Syntax: [
