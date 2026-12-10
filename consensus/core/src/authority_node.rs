@@ -1068,6 +1068,89 @@ mod tests {
         }
     }
 
+    /// Authority 3 has a registered post-quantum key but starts without it. It proposes no
+    /// blocks, because its peers would reject blocks without witnesses. After a restart with its
+    /// key, its blocks are accepted and committed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_authority_without_its_key_proposes_after_restart_with_it() {
+        telemetry_subscribers::init_for_testing();
+        let db_registry = Registry::new();
+        DBMetrics::init(RegistryService::new(db_registry));
+
+        let (committee, keypairs) =
+            local_committee_and_keys_with_pq_keys(0, vec![1; 4], &[true; 4]);
+        let mut protocol_config = ConsensusProtocolConfig::for_testing();
+        protocol_config.set_pq_block_witnesses_for_testing(true);
+        let temp_dirs = (0..4).map(|_| TempDir::new().unwrap()).collect::<Vec<_>>();
+        let index = committee.to_authority_index(3).unwrap();
+        let mut keypairs_without_3 = keypairs.clone();
+        keypairs_without_3[index.value()].2 = None;
+
+        let mut authorities = vec![];
+        let mut receivers = vec![];
+        for (authority_index, _) in committee.authorities() {
+            let (authority, receiver) = start_pq_authority(
+                authority_index,
+                &temp_dirs[authority_index.value()],
+                committee.clone(),
+                &keypairs_without_3,
+                protocol_config.clone(),
+                0,
+            )
+            .await;
+            authorities.push(authority);
+            receivers.push(receiver);
+        }
+
+        timeout(Duration::from_secs(30), async {
+            while receivers[0].recv().await.unwrap().commit_ref.index < 10 {}
+        })
+        .await
+        .expect("Authorities 0, 1 and 2 should commit without authority 3");
+        let node_metrics = &authorities[index.value()].context().metrics.node_metrics;
+        let proposed = ["true", "false"].map(|force| {
+            node_metrics
+                .proposed_blocks
+                .with_label_values(&[force])
+                .get()
+        });
+        assert_eq!(proposed, [0, 0]);
+        assert!(
+            node_metrics
+                .core_skipped_proposals
+                .with_label_values(&["no_witness_signer"])
+                .get()
+                > 0
+        );
+
+        authorities.pop().unwrap().stop().await;
+        let (authority, _receiver) = start_pq_authority(
+            index,
+            &temp_dirs[index.value()],
+            committee.clone(),
+            &keypairs,
+            protocol_config.clone(),
+            1,
+        )
+        .await;
+        authorities.push(authority);
+
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let subdag = receivers[0].recv().await.unwrap();
+                if subdag.blocks.iter().any(|block| block.author() == index) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Blocks of authority 3 should be committed after it restarts with its key");
+
+        for authority in authorities {
+            authority.stop().await;
+        }
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_observer_start_and_stop(#[values(NetworkType::Tonic)] network_type: NetworkType) {

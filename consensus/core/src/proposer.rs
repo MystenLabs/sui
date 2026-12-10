@@ -16,7 +16,7 @@ use crate::{
         Block, BlockAPI, BlockTransactionVotes, BlockV1, BlockV2, BlockV3, ExtendedBlock,
         GENESIS_ROUND, SignedBlock, Slot, VerifiedBlock, max_transaction_vote_targets,
     },
-    block_witness::{WitnessSigner, witness_infos},
+    block_witness::{WitnessSigner, requires_witness, witness_infos},
     context::Context,
     dag_state::DagState,
     leader_schedule_v3::NextCommitLeaderSchedule,
@@ -749,6 +749,18 @@ impl Proposer for ValidatorProposer {
     fn should_propose(&self) -> bool {
         let clock_round = self.dag_state.read().threshold_clock_round();
         let core_skipped_proposals = &self.context.metrics.node_metrics.core_skipped_proposals;
+
+        // Peers reject a block without a witness. Such a block would also stay the own ancestor
+        // of every later block, so peers would reject those too after a restart with a key.
+        if self.witness_signer.is_none() && requires_witness(&self.context) {
+            debug!(
+                "Skip proposing for round {clock_round}, no post-quantum key to sign witnesses."
+            );
+            core_skipped_proposals
+                .with_label_values(&["no_witness_signer"])
+                .inc();
+            return false;
+        }
 
         if self.propagation_delay
             > self

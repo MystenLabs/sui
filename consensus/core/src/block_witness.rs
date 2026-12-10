@@ -238,8 +238,8 @@ impl WitnessSigner {
         };
         if REQUIRE_PQ_BLOCK_SIGNATURE {
             error!(
-                "{problem}. Blocks are proposed without witnesses, and other validators reject \
-                 them."
+                "{problem}. This validator proposes no blocks, because other validators reject \
+                 blocks without witnesses."
             );
         } else {
             warn!("{problem}. Blocks are proposed without witnesses.");
