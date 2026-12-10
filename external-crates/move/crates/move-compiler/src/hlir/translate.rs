@@ -2121,9 +2121,9 @@ fn still_has_break(name: &BlockLabel, block: &Block) -> bool {
             } => has_break_block(name, if_block) || has_break_block(name, else_block),
             S::While {
                 name: _,
-                cond: _,
+                cond: (cond_block, _),
                 block,
-            } => has_break_block(name, block),
+            } => has_break_block(name, cond_block) || has_break_block(name, block),
             S::Loop {
                 name: _,
                 has_break: _,
