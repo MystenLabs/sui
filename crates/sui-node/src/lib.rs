@@ -53,6 +53,7 @@ use sui_network::randomness;
 use sui_rpc_api::ServerVersion;
 use sui_rpc_api::subscription::SubscriptionService;
 use sui_rpc_api::subscription::SubscriptionTip;
+use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::ConciseableName;
 use sui_types::crypto::RandomnessRound;
 use sui_types::digests::{
@@ -141,6 +142,7 @@ use sui_types::storage::RpcStateReader;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+use sui_types::sui_system_state::validator_pq_pubkey::epoch_start_state_with_pq_keys;
 use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use typed_store::DBMetrics;
 use typed_store::rocks::default_db_options;
@@ -2168,7 +2170,18 @@ impl SuiNode {
             }
 
             cur_epoch_store.record_is_safe_mode_metric(latest_system_state.safe_mode());
-            let new_epoch_start_state = latest_system_state.into_epoch_start_state();
+            let system_state_object_version = self
+                .state
+                .get_object_store()
+                .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+                .expect("Sui System State object must exist")
+                .version();
+            let new_epoch_start_state = epoch_start_state_with_pq_keys(
+                latest_system_state,
+                self.state.get_runtime_object_resolver().as_ref(),
+                system_state_object_version,
+                cur_epoch_store.get_chain(),
+            );
 
             self.auth_agg.store(Arc::new(
                 self.auth_agg

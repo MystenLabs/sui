@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use enum_dispatch::enum_dispatch;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::base_types::{AuthorityName, EpochId, SuiAddress};
 use crate::committee::{Committee, CommitteeWithNetworkMetadata, NetworkMetadata, StakeUnit};
 use crate::crypto::{AuthorityPublicKey, NetworkPublicKey};
 use crate::multiaddr::Multiaddr;
 use anemo::PeerId;
-use consensus_config::{Authority, Committee as ConsensusCommittee};
+use consensus_config::{Authority, Committee as ConsensusCommittee, PqPublicKey};
 use mysten_common::ZipDebugEqIteratorExt;
 use serde::{Deserialize, Serialize};
 use sui_protocol_config::ProtocolVersion;
@@ -44,6 +44,7 @@ pub trait EpochStartSystemStateTrait {
 #[enum_dispatch(EpochStartSystemStateTrait)]
 pub enum EpochStartSystemState {
     V1(EpochStartSystemStateV1),
+    V2(EpochStartSystemStateV2),
 }
 
 impl EpochStartSystemState {
@@ -71,17 +72,21 @@ impl EpochStartSystemState {
         Self::V1(EpochStartSystemStateV1::new_for_testing_with_epoch(epoch))
     }
 
+    /// Adds the post-quantum public keys of the active validators, keyed by validator address.
+    pub fn with_pq_keys(self, pq_keys: BTreeMap<SuiAddress, PqPublicKey>) -> Self {
+        let base = match self {
+            Self::V1(base) => base,
+            Self::V2(state) => state.base,
+        };
+        Self::V2(EpochStartSystemStateV2 { base, pq_keys })
+    }
+
     pub fn new_at_next_epoch_for_testing(&self) -> Self {
-        // Only need to support the latest version for testing.
         match self {
-            Self::V1(state) => Self::V1(EpochStartSystemStateV1 {
-                epoch: state.epoch + 1,
-                protocol_version: state.protocol_version,
-                reference_gas_price: state.reference_gas_price,
-                safe_mode: state.safe_mode,
-                epoch_start_timestamp_ms: state.epoch_start_timestamp_ms,
-                epoch_duration_ms: state.epoch_duration_ms,
-                active_validators: state.active_validators.clone(),
+            Self::V1(state) => Self::V1(state.new_at_next_epoch_for_testing()),
+            Self::V2(state) => Self::V2(EpochStartSystemStateV2 {
+                base: state.base.new_at_next_epoch_for_testing(),
+                pq_keys: state.pq_keys.clone(),
             }),
         }
     }
@@ -113,6 +118,62 @@ impl EpochStartSystemStateV1 {
             epoch_duration_ms: 1000,
             active_validators: vec![],
         }
+    }
+
+    fn new_at_next_epoch_for_testing(&self) -> Self {
+        Self {
+            epoch: self.epoch + 1,
+            protocol_version: self.protocol_version,
+            reference_gas_price: self.reference_gas_price,
+            safe_mode: self.safe_mode,
+            epoch_start_timestamp_ms: self.epoch_start_timestamp_ms,
+            epoch_duration_ms: self.epoch_duration_ms,
+            active_validators: self.active_validators.clone(),
+        }
+    }
+
+    fn consensus_committee(
+        &self,
+        pq_keys: &BTreeMap<SuiAddress, PqPublicKey>,
+    ) -> ConsensusCommittee {
+        let mut authorities = vec![];
+        for validator in self.active_validators.iter() {
+            authorities.push(Authority {
+                stake: validator.voting_power as consensus_config::Stake,
+                // TODO(mysticeti): Add EpochStartValidatorInfoV2 with new field for mysticeti address.
+                address: validator.narwhal_primary_address.clone(),
+                hostname: validator.hostname.clone(),
+                authority_name: consensus_config::AuthorityName::from_bytes(
+                    validator.protocol_pubkey.as_ref(),
+                ),
+                protocol_key: consensus_config::ProtocolPublicKey::new(
+                    validator.narwhal_worker_pubkey.clone(),
+                ),
+                network_key: consensus_config::NetworkPublicKey::new(
+                    validator.narwhal_network_pubkey.clone(),
+                ),
+                pq_key: pq_keys.get(&validator.sui_address).cloned(),
+            });
+        }
+
+        // Sort the authorities by their protocol (public) key in ascending order, same as the order
+        // in the Sui committee returned from get_sui_committee().
+        authorities.sort_by(|a1, a2| a1.authority_name.cmp(&a2.authority_name));
+
+        for ((i, mysticeti_authority), sui_authority_name) in authorities
+            .iter()
+            .enumerate()
+            .zip_debug_eq(self.get_sui_committee().names())
+        {
+            if sui_authority_name.0 != mysticeti_authority.authority_name.to_bytes() {
+                error!(
+                    "Mismatched authority order between Sui and Mysticeti! Index {}, Mysticeti authority {:?}\nSui authority name {}",
+                    i, mysticeti_authority, sui_authority_name
+                );
+            }
+        }
+
+        ConsensusCommittee::new(self.epoch as consensus_config::Epoch, authorities)
     }
 }
 
@@ -180,44 +241,7 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
     }
 
     fn get_consensus_committee(&self) -> ConsensusCommittee {
-        let mut authorities = vec![];
-        for validator in self.active_validators.iter() {
-            authorities.push(Authority {
-                stake: validator.voting_power as consensus_config::Stake,
-                // TODO(mysticeti): Add EpochStartValidatorInfoV2 with new field for mysticeti address.
-                address: validator.narwhal_primary_address.clone(),
-                hostname: validator.hostname.clone(),
-                authority_name: consensus_config::AuthorityName::from_bytes(
-                    validator.protocol_pubkey.as_ref(),
-                ),
-                protocol_key: consensus_config::ProtocolPublicKey::new(
-                    validator.narwhal_worker_pubkey.clone(),
-                ),
-                network_key: consensus_config::NetworkPublicKey::new(
-                    validator.narwhal_network_pubkey.clone(),
-                ),
-                pq_key: None,
-            });
-        }
-
-        // Sort the authorities by their protocol (public) key in ascending order, same as the order
-        // in the Sui committee returned from get_sui_committee().
-        authorities.sort_by(|a1, a2| a1.authority_name.cmp(&a2.authority_name));
-
-        for ((i, mysticeti_authority), sui_authority_name) in authorities
-            .iter()
-            .enumerate()
-            .zip_debug_eq(self.get_sui_committee().names())
-        {
-            if sui_authority_name.0 != mysticeti_authority.authority_name.to_bytes() {
-                error!(
-                    "Mismatched authority order between Sui and Mysticeti! Index {}, Mysticeti authority {:?}\nSui authority name {}",
-                    i, mysticeti_authority, sui_authority_name
-                );
-            }
-        }
-
-        ConsensusCommittee::new(self.epoch as consensus_config::Epoch, authorities)
+        self.consensus_committee(&BTreeMap::new())
     }
 
     fn get_validator_as_p2p_peers(
@@ -259,6 +283,74 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
     }
 }
 
+/// `EpochStartSystemStateV1` plus the post-quantum public keys that validators registered in
+/// `ValidatorMetadata.extra_fields`. Nodes write this version only in epochs whose protocol
+/// version enables post-quantum block signatures, so a binary rollback to a version without it
+/// does not find a V2 state in the database.
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
+pub struct EpochStartSystemStateV2 {
+    base: EpochStartSystemStateV1,
+    /// Post-quantum public keys by validator address. Validators without a key are absent.
+    pq_keys: BTreeMap<SuiAddress, PqPublicKey>,
+}
+
+impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
+    fn epoch(&self) -> EpochId {
+        self.base.epoch()
+    }
+
+    fn protocol_version(&self) -> ProtocolVersion {
+        self.base.protocol_version()
+    }
+
+    fn reference_gas_price(&self) -> u64 {
+        self.base.reference_gas_price()
+    }
+
+    fn safe_mode(&self) -> bool {
+        self.base.safe_mode()
+    }
+
+    fn epoch_start_timestamp_ms(&self) -> u64 {
+        self.base.epoch_start_timestamp_ms()
+    }
+
+    fn epoch_duration_ms(&self) -> u64 {
+        self.base.epoch_duration_ms()
+    }
+
+    fn get_validator_addresses(&self) -> Vec<SuiAddress> {
+        self.base.get_validator_addresses()
+    }
+
+    fn get_sui_committee(&self) -> Committee {
+        self.base.get_sui_committee()
+    }
+
+    fn get_sui_committee_with_network_metadata(&self) -> CommitteeWithNetworkMetadata {
+        self.base.get_sui_committee_with_network_metadata()
+    }
+
+    fn get_consensus_committee(&self) -> ConsensusCommittee {
+        self.base.consensus_committee(&self.pq_keys)
+    }
+
+    fn get_validator_as_p2p_peers(
+        &self,
+        excluding_self: AuthorityName,
+    ) -> Vec<(PeerId, Multiaddr)> {
+        self.base.get_validator_as_p2p_peers(excluding_self)
+    }
+
+    fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId> {
+        self.base.get_authority_names_to_peer_ids()
+    }
+
+    fn get_authority_names_to_hostnames(&self) -> HashMap<AuthorityName, String> {
+        self.base.get_authority_names_to_hostnames()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct EpochStartValidatorInfoV1 {
     pub sui_address: SuiAddress,
@@ -282,22 +374,26 @@ impl EpochStartValidatorInfoV1 {
 #[cfg(test)]
 mod test {
     use crate::base_types::SuiAddress;
-    use crate::committee::CommitteeTrait;
+    use crate::committee::{CommitteeTrait, TOTAL_VOTING_POWER};
     use crate::crypto::{AuthorityKeyPair, NetworkKeyPair, get_key_pair};
+    use std::collections::{BTreeMap, HashMap};
+
     use crate::sui_system_state::epoch_start_sui_system_state::{
-        EpochStartSystemStateTrait, EpochStartSystemStateV1, EpochStartValidatorInfoV1,
+        EpochStartSystemState, EpochStartSystemStateTrait, EpochStartSystemStateV1,
+        EpochStartValidatorInfoV1,
     };
+    use consensus_config::{PqKeyPair, PqScheme};
     use fastcrypto::traits::KeyPair;
+    use mysten_common::ZipDebugEqIteratorExt;
     use mysten_network::Multiaddr;
     use rand::thread_rng;
+    use rand::{SeedableRng, rngs::StdRng};
     use sui_protocol_config::ProtocolVersion;
 
-    #[test]
-    fn test_sui_and_mysticeti_committee_are_same() {
-        // GIVEN
+    fn state_with_validators(count: usize) -> EpochStartSystemStateV1 {
         let mut active_validators = vec![];
 
-        for i in 0..10 {
+        for i in 0..count {
             let (sui_address, protocol_key): (SuiAddress, AuthorityKeyPair) = get_key_pair();
             let narwhal_network_key = NetworkKeyPair::generate(&mut thread_rng());
 
@@ -310,12 +406,12 @@ mod test {
                 p2p_address: Multiaddr::empty(),
                 narwhal_primary_address: Multiaddr::empty(),
                 narwhal_worker_address: Multiaddr::empty(),
-                voting_power: 1_000,
+                voting_power: TOTAL_VOTING_POWER / count as u64,
                 hostname: format!("host-{i}").to_string(),
             })
         }
 
-        let state = EpochStartSystemStateV1 {
+        EpochStartSystemStateV1 {
             epoch: 10,
             protocol_version: ProtocolVersion::MAX.as_u64(),
             reference_gas_price: 0,
@@ -323,7 +419,13 @@ mod test {
             epoch_start_timestamp_ms: 0,
             epoch_duration_ms: 0,
             active_validators,
-        };
+        }
+    }
+
+    #[test]
+    fn test_sui_and_mysticeti_committee_are_same() {
+        // GIVEN
+        let state = state_with_validators(10);
 
         // WHEN
         let sui_committee = state.get_sui_committee();
@@ -359,5 +461,46 @@ mod test {
                 "Mysten & SUI committee member stake differs"
             );
         }
+    }
+
+    #[test]
+    fn test_consensus_committee_has_registered_pq_keys() {
+        let base = state_with_validators(4);
+        let pq_key = |seed: u8| {
+            PqKeyPair::generate(PqScheme::MlDsa65, &mut StdRng::from_seed([seed; 32])).public()
+        };
+        // Validators 0 and 2 registered keys.
+        let pq_keys = BTreeMap::from([
+            (base.active_validators[0].sui_address, pq_key(0)),
+            (base.active_validators[2].sui_address, pq_key(2)),
+        ]);
+        let address_by_name: HashMap<_, _> = base
+            .active_validators
+            .iter()
+            .map(|v| (v.authority_name().0, v.sui_address))
+            .collect();
+        let v1_committee = base.get_consensus_committee();
+
+        let v2 = EpochStartSystemState::V1(base).with_pq_keys(pq_keys.clone());
+        assert!(matches!(v2, EpochStartSystemState::V2(_)));
+        let v2_committee = v2.get_consensus_committee();
+
+        // The keys do not change the order of the authorities.
+        for ((_, a1), (_, a2)) in v1_committee
+            .authorities()
+            .zip_debug_eq(v2_committee.authorities())
+        {
+            assert_eq!(a1.authority_name, a2.authority_name);
+            assert!(a1.pq_key.is_none());
+            let address = address_by_name[a2.authority_name.to_bytes()];
+            assert_eq!(a2.pq_key, pq_keys.get(&address).cloned());
+        }
+        assert_eq!(
+            v2_committee
+                .authorities()
+                .filter(|(_, a)| a.pq_key.is_some())
+                .count(),
+            2
+        );
     }
 }

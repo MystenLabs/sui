@@ -12,7 +12,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use consensus_config::{
     ChainType, Committee, ConsensusProtocolConfig, NetworkKeyPair,
-    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, ProtocolKeyPair, Stake,
+    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, PqKeyPair, ProtocolKeyPair, Stake,
 };
 use consensus_core::{
     Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority, ConsumerMonitor, NetworkType,
@@ -189,6 +189,7 @@ fn to_consensus_protocol_config(config: &ProtocolConfig) -> ConsensusProtocolCon
 pub struct ConsensusManager {
     consensus_config: ConsensusConfig,
     protocol_keypair: Option<ProtocolKeyPair>,
+    pq_keypair: Option<PqKeyPair>,
     network_keypair: NetworkKeyPair,
     storage_base_path: PathBuf,
     metrics: Arc<ConsensusManagerMetrics>,
@@ -236,14 +237,18 @@ impl ConsensusManager {
         ));
         let client = Arc::new(LazyMysticetiClient::new());
         let (consumer_monitor_sender, _) = broadcast::channel(1);
-        let protocol_keypair = if node_role.is_validator() {
-            Some(ProtocolKeyPair::new(node_config.worker_key_pair().copy()))
+        let (protocol_keypair, pq_keypair) = if node_role.is_validator() {
+            (
+                Some(ProtocolKeyPair::new(node_config.worker_key_pair().copy())),
+                node_config.pq_key_pair(),
+            )
         } else {
-            None
+            (None, None)
         };
         Self {
             consensus_config: consensus_config.clone(),
             protocol_keypair,
+            pq_keypair,
             network_keypair: NetworkKeyPair::new(node_config.network_key_pair().copy()),
             storage_base_path: consensus_config.db_path().to_path_buf(),
             metrics,
@@ -412,7 +417,7 @@ impl ConsensusManager {
             parameters.clone(),
             consensus_protocol_config,
             self.protocol_keypair.clone(),
-            None,
+            self.pq_keypair.clone(),
             self.network_keypair.clone(),
             Arc::new(Clock::default()),
             Arc::new(tx_validator.clone()),

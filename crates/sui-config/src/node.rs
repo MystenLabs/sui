@@ -67,6 +67,11 @@ pub struct NodeConfig {
     pub account_key_pair: KeyPairWithPath,
     #[serde(default = "default_key_pair")]
     pub network_key_pair: KeyPairWithPath,
+    /// The post-quantum key pair that signs consensus blocks. Only ML-DSA-65 is accepted.
+    /// Consensus uses the key only in epochs where the validator's on-chain post-quantum public
+    /// key matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_key_pair: Option<KeyPairWithPath>,
 
     pub db_path: PathBuf,
     #[serde(default = "default_grpc_address")]
@@ -1071,6 +1076,24 @@ impl NodeConfig {
                 "Invalid keypair type: {:?}, only Ed25519 is allowed for network key",
                 other
             ),
+        }
+    }
+
+    /// The post-quantum key pair, if one is configured. A key of another scheme is logged and
+    /// ignored, so an unused optional key cannot stop the node from starting.
+    pub fn pq_key_pair(&self) -> Option<consensus_config::PqKeyPair> {
+        let key_pair = self.pq_key_pair.as_ref()?;
+        match key_pair.keypair() {
+            SuiKeyPair::MLDSA65(kp) => {
+                Some(consensus_config::PqKeyPair::MlDsa65(Box::new(kp.copy())))
+            }
+            other => {
+                tracing::error!(
+                    "Ignoring the post-quantum key pair of scheme {:?}: only ML-DSA-65 is allowed",
+                    other.public().scheme()
+                );
+                None
+            }
         }
     }
 

@@ -14,7 +14,10 @@ use crate::crypto::{DefaultHash, SignatureScheme};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::{SuiErrorKind, SuiResult};
 use crate::storage::RuntimeObjectResolver;
-use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
+use crate::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
+use crate::sui_system_state::sui_system_state_inner_v1::{ValidatorMetadataV1, ValidatorV1};
+use crate::sui_system_state::{SuiSystemState, SuiSystemStateTrait};
+use consensus_config::PqPublicKey;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::{Signer, ToFromBytes, VerifyingKey};
@@ -24,6 +27,9 @@ use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use serde::{Deserialize, Serialize};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use std::collections::BTreeMap;
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use tracing::error;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
@@ -235,6 +241,65 @@ fn read_pq_public_key(
         ))
     })?;
     Ok(Some(pubkey))
+}
+
+/// Builds the epoch start state of the epoch that `system_state` starts. If the epoch's protocol
+/// version enables post-quantum block witnesses, the state holds the [`ValidatorPqPubkeyRole::Protocol`]
+/// keys of the active validators, which sign the witnesses. Otherwise it is an
+/// `EpochStartSystemState::V1`, which binaries without post-quantum support can read from the
+/// database after a rollback.
+///
+/// `system_state_object_version` is the version of the Sui system state object that holds
+/// `system_state`. A key that cannot be read is skipped with an error log: the witnesses of that
+/// validator are then not verified, and nothing else changes.
+pub fn epoch_start_state_with_pq_keys(
+    system_state: SuiSystemState,
+    object_resolver: &dyn RuntimeObjectResolver,
+    system_state_object_version: SequenceNumber,
+    chain: Chain,
+) -> EpochStartSystemState {
+    let witnesses_enabled = ProtocolConfig::get_for_version_if_supported(
+        ProtocolVersion::new(system_state.protocol_version()),
+        chain,
+    )
+    .is_some_and(|config| config.consensus_pq_block_witnesses());
+    if !witnesses_enabled {
+        return system_state.into_epoch_start_state();
+    }
+    let validators: &[ValidatorV1] = match &system_state {
+        SuiSystemState::V1(state) => &state.validators.active_validators,
+        SuiSystemState::V2(state) => &state.validators.active_validators,
+        #[cfg(msim)]
+        _ => &[],
+    };
+    let mut pq_keys = BTreeMap::new();
+    for validator in validators {
+        let metadata = &validator.metadata;
+        let key = get_validator_pq_public_key(
+            object_resolver,
+            metadata,
+            system_state_object_version,
+            ValidatorPqPubkeyRole::Protocol,
+        )
+        .and_then(|key| {
+            key.map(|key| {
+                PqPublicKey::from_bytes(&key.to_bytes())
+                    .map_err(|e| SuiErrorKind::SuiSystemStateReadError(format!("{e:?}")).into())
+            })
+            .transpose()
+        });
+        match key {
+            Ok(Some(key)) => {
+                pq_keys.insert(metadata.sui_address, key);
+            }
+            Ok(None) => {}
+            Err(e) => error!(
+                "Cannot read the post-quantum key of validator {}: {e:?}",
+                metadata.sui_address
+            ),
+        }
+    }
+    system_state.into_epoch_start_state().with_pq_keys(pq_keys)
 }
 
 #[cfg(test)]
