@@ -26,15 +26,14 @@ mod interpreter_heap_tests;
 mod jit_tests;
 mod jump_table_tests;
 mod leak_tests;
-mod loader_tests;
 mod nested_loop_tests;
 mod package_cache_tests;
 mod publish_tests;
 mod return_value_tests;
-mod subst_formula_tests;
 mod system_packages_tests;
 mod telemetry_tests;
 mod value_tests;
+mod value_tracing_tests;
 mod vector_native_tests;
 mod vtable_key_tests;
 

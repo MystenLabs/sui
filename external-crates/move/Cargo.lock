@@ -3164,6 +3164,7 @@ dependencies = [
  "sha2 0.9.9",
  "sha3",
  "smallvec",
+ "static_assertions",
  "tempfile",
  "tracing",
 ]

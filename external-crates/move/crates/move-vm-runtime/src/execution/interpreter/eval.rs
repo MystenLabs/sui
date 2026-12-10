@@ -608,33 +608,33 @@ fn op_step_impl(
         }
         Bytecode::CastU8 => {
             gas_meter.charge_simple_instr(S::CastU8)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u8(integer_value.cast_u8()?))?;
+            let value = state.pop_operand()?.cast_u8()?;
+            state.push_operand(value)?;
         }
         Bytecode::CastU16 => {
             gas_meter.charge_simple_instr(S::CastU16)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u16(integer_value.cast_u16()?))?;
+            let value = state.pop_operand()?.cast_u16()?;
+            state.push_operand(value)?;
         }
         Bytecode::CastU32 => {
             gas_meter.charge_simple_instr(S::CastU32)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u32(integer_value.cast_u32()?))?;
+            let value = state.pop_operand()?.cast_u32()?;
+            state.push_operand(value)?;
         }
         Bytecode::CastU64 => {
             gas_meter.charge_simple_instr(S::CastU64)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u64(integer_value.cast_u64()?))?;
+            let value = state.pop_operand()?.cast_u64()?;
+            state.push_operand(value)?;
         }
         Bytecode::CastU128 => {
             gas_meter.charge_simple_instr(S::CastU128)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u128(integer_value.cast_u128()?))?;
+            let value = state.pop_operand()?.cast_u128()?;
+            state.push_operand(value)?;
         }
         Bytecode::CastU256 => {
             gas_meter.charge_simple_instr(S::CastU256)?;
-            let integer_value = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(Value::u256(integer_value.cast_u256()?))?;
+            let value = state.pop_operand()?.cast_u256()?;
+            state.push_operand(value)?;
         }
         // Arithmetic Operations
         Bytecode::Add => {
@@ -672,14 +672,14 @@ fn op_step_impl(
         Bytecode::Shl => {
             gas_meter.charge_simple_instr(S::Shl)?;
             let rhs = state.pop_operand_as::<u8>()?;
-            let lhs = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(lhs.shl_checked(rhs)?.into_value())?;
+            let lhs = state.pop_operand()?;
+            state.push_operand(lhs.shl_checked(rhs)?)?;
         }
         Bytecode::Shr => {
             gas_meter.charge_simple_instr(S::Shr)?;
             let rhs = state.pop_operand_as::<u8>()?;
-            let lhs = state.pop_operand_as::<IntegerValue>()?;
-            state.push_operand(lhs.shr_checked(rhs)?.into_value())?;
+            let lhs = state.pop_operand()?;
+            state.push_operand(lhs.shr_checked(rhs)?)?;
         }
         Bytecode::Or => {
             gas_meter.charge_simple_instr(S::Or)?;
@@ -1116,16 +1116,10 @@ fn binop_int<F>(state: &mut MachineState, f: F) -> PartialVMResult<()>
 where
     F: FnOnce(IntegerValue, IntegerValue) -> PartialVMResult<IntegerValue>,
 {
-    binop(state, |lhs, rhs| {
-        Ok(match f(lhs, rhs)? {
-            IntegerValue::U8(x) => Value::u8(x),
-            IntegerValue::U16(x) => Value::u16(x),
-            IntegerValue::U32(x) => Value::u32(x),
-            IntegerValue::U64(x) => Value::u64(x),
-            IntegerValue::U128(x) => Value::u128(x),
-            IntegerValue::U256(x) => Value::u256(x),
-        })
-    })
+    let rhs = state.pop_operand_as::<IntegerValue>()?;
+    let lhs = state.pop_operand()?;
+    let result = f(lhs.integer_snapshot()?, rhs)?;
+    state.push_operand(lhs.with_integer_result(result)?)
 }
 
 /// Perform a binary operation for boolean values.

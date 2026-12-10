@@ -121,7 +121,7 @@ impl BaseHeap {
             .ok_or_else(|| {
                 partial_vm_error!(UNKNOWN_INVARIANT_VIOLATION_ERROR, "Invalid index: {}", ndx)
             })
-            .and_then(|value| Ok(matches!(&*value.try_borrow()?, &Value::Invalid)))
+            .map(MemBox::is_invalid)
     }
 }
 
@@ -187,10 +187,7 @@ impl StackFrame {
     /// Moves a location out of memory, swapping it with `ValueImpl::Invalid`
     pub fn move_loc(&mut self, ndx: usize) -> PartialVMResult<Value> {
         let value_slot = self.get_valid_mut(ndx)?;
-        Ok(std::mem::replace(
-            &mut *value_slot.try_borrow_mut()?,
-            Value::invalid(),
-        ))
+        value_slot.try_replace(Value::invalid())
     }
 
     pub fn borrow_loc(&mut self, ndx: usize) -> PartialVMResult<Value> {
@@ -228,7 +225,7 @@ impl StackFrame {
                 partial_vm_error!(INTERNAL_TYPE_ERROR, "Local index out of bounds: {}", ndx)
             })
             .and_then(|value| {
-                if matches!(&*value.try_borrow()?, &Value::Invalid) {
+                if value.is_invalid() {
                     Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "Local index {} is unset",
@@ -248,7 +245,7 @@ impl StackFrame {
                 partial_vm_error!(INTERNAL_TYPE_ERROR, "Local index out of bounds: {}", ndx)
             })
             .and_then(|value| {
-                if matches!(&*value.try_borrow()?, &Value::Invalid) {
+                if value.is_invalid() {
                     Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "Local index {} is unset",
@@ -261,54 +258,18 @@ impl StackFrame {
     }
 
     pub fn drop_all_values(&mut self) -> PartialVMResult<Vec<Value>> {
-        let borrow_muts = self
-            .slice
-            .iter_mut()
-            .map(|membox| {
-                let value_ref = &mut *membox.try_borrow_mut()?;
-                match &*value_ref {
-                    Value::Invalid => Ok(None),
-                    Value::Reference(_) => {
-                        *value_ref = Value::Invalid;
-                        Ok(None)
-                    }
-                    Value::U8(_)
-                    | Value::U16(_)
-                    | Value::U32(_)
-                    | Value::U64(_)
-                    | Value::U128(_)
-                    | Value::U256(_)
-                    | Value::Bool(_)
-                    | Value::Address(_)
-                    | Value::Vec(_)
-                    | Value::PrimVec(_)
-                    | Value::Struct(_)
-                    | Value::Variant(_) => {
-                        Ok(Some(std::mem::replace(&mut *value_ref, Value::Invalid)))
-                    }
-                }
-            })
-            .collect::<PartialVMResult<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<Value>>();
-        Ok(borrow_muts)
-    }
-
-    #[cfg(test)]
-    #[allow(non_snake_case, clippy::indexing_slicing)]
-    /// This is strictly for testing cycle dropping.
-    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
-    pub(crate) fn UNSAFE_copy_local_box(&mut self, ndx: usize) -> MemBox<Value> {
-        self.slice[ndx].UNSAFE_ptr_clone()
-    }
-
-    #[cfg(test)]
-    #[allow(non_snake_case)]
-    /// This is strictly for testing dropping.
-    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
-    pub(crate) fn UNSAFE_borrow_slice(&self) -> &[MemBox<Value>] {
-        &self.slice
+        let mut values = Vec::new();
+        for cell in &mut self.slice {
+            if cell.is_invalid() {
+                continue;
+            }
+            let is_reference = cell.is_reference();
+            let value = cell.try_replace(Value::invalid())?;
+            if !is_reference {
+                values.push(value);
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -329,5 +290,40 @@ impl std::fmt::Display for StackFrame {
 impl std::fmt::Display for BaseHeapId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "base#{}", self.0)
+    }
+}
+
+#[cfg(test)]
+impl StackFrame {
+    #[allow(non_snake_case, clippy::indexing_slicing)]
+    /// [SAFETY] This cycle-dropping helper can create reference cycles and must remain test-only.
+    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
+    pub(crate) fn UNSAFE_copy_local_box(&mut self, ndx: usize) -> MemBox<Value> {
+        self.slice[ndx].UNSAFE_ptr_clone()
+    }
+
+    #[allow(non_snake_case)]
+    /// [SAFETY] This drop-test accessor exposes frame storage and must remain test-only.
+    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
+    pub(crate) fn UNSAFE_borrow_slice(&self) -> &[MemBox<Value>] {
+        &self.slice
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_borrowed_local_returns_an_error_without_modifying_it() -> PartialVMResult<()> {
+        let mut frame = StackFrame {
+            slice: vec![MemBox::new(Value::u64(7))],
+        };
+        let alias = frame.UNSAFE_copy_local_box(0);
+        let guard = alias.try_borrow()?;
+        assert!(frame.move_loc(0).is_err());
+        drop(guard);
+        assert_eq!(frame.move_loc(0)?.value_as::<u64>()?, 7);
+        Ok(())
     }
 }

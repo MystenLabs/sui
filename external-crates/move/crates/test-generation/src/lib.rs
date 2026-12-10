@@ -86,9 +86,9 @@ fn run_vm(module: CompiledModule) -> Result<(), VMError> {
         .0
         .iter()
         .map(|sig_tok| match sig_tok {
-            SignatureToken::Address => Value::Address(Box::new(AccountAddress::ZERO)),
-            SignatureToken::U64 => Value::U64(0),
-            SignatureToken::Bool => Value::Bool(true),
+            SignatureToken::Address => Value::address(AccountAddress::ZERO),
+            SignatureToken::U64 => Value::u64(0),
+            SignatureToken::Bool => Value::bool(true),
             SignatureToken::Vector(inner_tok) if **inner_tok == SignatureToken::U8 => Vector::pack(
                 move_vm_runtime::execution::values::VectorSpecialization::U8,
                 vec![],

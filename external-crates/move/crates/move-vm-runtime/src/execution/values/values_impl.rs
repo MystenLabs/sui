@@ -1,6 +1,13 @@
+// Copyright (c) Mysten Labs, Inc.
 // Copyright (c) The Diem Core Contributors
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
+
+use super::datatypes::{
+    mem_box::{self, CellHeader, CellValue},
+    thin::{TaggedThinSlice, ThinIntoIter, ThinSlice, ThinVec},
+};
+use std::{cell::UnsafeCell, mem::ManuallyDrop, ptr::NonNull};
 
 use crate::{
     cache::arena::{ArenaBuilder, ArenaVec},
@@ -32,15 +39,9 @@ use std::fmt::{self, Debug, Display, Formatter};
 //  concrete Move concepts and may carry additional information that is not defined by the
 //  language, but required by the implementation.
 
-pub struct MemBox<T: Sized>(std::rc::Rc<std::cell::RefCell<T>>);
-
-impl<T: Debug> std::fmt::Debug for MemBox<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "MemBox[{:p}](", self.0)?;
-        write!(f, "{:?}", self.0)?;
-        write!(f, ")")
-    }
-}
+pub type MemBox<T = Value> = mem_box::MemBox<T>;
+pub(super) type MemBoxRef<'a> = mem_box::MemBoxRef<'a, Value>;
+pub(super) type MemBoxRefMut<'a> = mem_box::MemBoxRefMut<'a, Value>;
 
 #[derive(Debug)]
 pub enum Value {
@@ -57,31 +58,35 @@ pub enum Value {
     Address(Box<AccountAddress>),
 
     // Containers
-    Vec(Vec<MemBox<Value>>),
+    Vec(ThinVec<MemBox<Value>>),
     PrimVec(PrimVec),
     Struct(Struct),
     Variant(Variant),
 
     // References
-    Reference(Reference),
+    // Reference(Reference) needs an 8-byte encoding to preserve 16-byte values,
+    // requiring low-bit pointer tagging or similar complexity.
+    DirectReference(MemBox<Value>),
+    IndexedReference(Box<IndexedRef>),
 }
 
 #[derive(Debug)]
 pub enum PrimVec {
-    VecU8(Vec<u8>),
-    VecU16(Vec<u16>),
-    VecU32(Vec<u32>),
-    VecU64(Vec<u64>),
-    VecU128(Vec<u128>),
-    VecU256(Vec<u256::U256>),
-    VecBool(Vec<bool>),
-    VecAddress(Vec<AccountAddress>),
+    VecU8(ThinVec<u8>),
+    VecU16(ThinVec<u16>),
+    VecU32(ThinVec<u32>),
+    VecU64(ThinVec<u64>),
+    VecU128(ThinVec<u128>),
+    VecU256(ThinVec<u256::U256>),
+    VecBool(ThinVec<bool>),
+    VecAddress(ThinVec<AccountAddress>),
 }
 
+#[repr(transparent)]
 #[derive(Debug)]
-pub struct FixedSizeVec(Box<[MemBox<Value>]>);
+pub struct FixedSizeVec(ThinSlice<MemBox<Value>>);
 
-/// Runtime representation of a Move value.
+/// A direct or indexed Move reference.
 #[derive(Debug)]
 pub enum Reference {
     Value(MemBox<Value>),
@@ -108,11 +113,13 @@ pub enum IntegerValue {
     U256(u256::U256),
 }
 
+#[repr(transparent)]
 #[derive(Debug)]
 pub struct Struct(FixedSizeVec);
 
+#[repr(transparent)]
 #[derive(Debug)]
-pub struct Variant(Box<(VariantTag, FixedSizeVec)>);
+pub struct Variant(TaggedThinSlice<MemBox<Value>>);
 
 // A vector. This is an alias for a Container for now but we may change
 // it once Containers are restructured.
@@ -147,9 +154,9 @@ enum VectorMatch<Vec, PrimVec> {
 }
 
 #[repr(transparent)]
-struct VectorMatchRef<'v>(VectorMatch<&'v Vec<MemBox<Value>>, &'v PrimVec>);
+struct VectorMatchRef<'v>(VectorMatch<&'v ThinVec<MemBox<Value>>, PrimVecRef<'v>>);
 #[repr(transparent)]
-struct VectorMatchRefMut<'v>(VectorMatch<&'v mut Vec<MemBox<Value>>, &'v mut PrimVec>);
+struct VectorMatchRefMut<'v>(VectorMatch<&'v mut ThinVec<MemBox<Value>>, PrimVecMut<'v>>);
 
 /// A special "slot" in global storage that can hold a resource. It also keeps track of the status
 /// of the resource relative to the global state, which is necessary to compute the effects to emit
@@ -201,6 +208,102 @@ pub(crate) enum ConstantContainer {
     Variant(VariantTag, ArenaVec<ConstantValue>),
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+union Payload {
+    bits: u64,
+    pointer: NonNull<()>,
+}
+
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValueKind {
+    Invalid,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    U256,
+    Bool,
+    Address,
+    Vec,
+    VecU8,
+    VecU16,
+    VecU32,
+    VecU64,
+    VecU128,
+    VecU256,
+    VecBool,
+    VecAddress,
+    Struct,
+    Variant,
+    DirectReference,
+    IndexedReference,
+}
+
+#[repr(C)]
+pub struct StoredValue {
+    header: CellHeader<ValueKind>,
+    payload: UnsafeCell<Payload>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ValueRef<'a> {
+    Invalid,
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    U128(&'a u128),
+    U256(&'a u256::U256),
+    Bool(bool),
+    Address(&'a AccountAddress),
+    Vec(&'a ThinVec<MemBox<Value>>),
+    PrimVec(PrimVecRef<'a>),
+    Struct(&'a Struct),
+    Variant(&'a Variant),
+    DirectReference(&'a MemBox<Value>),
+    IndexedReference(&'a IndexedRef),
+}
+
+pub(super) enum ValueMut<'a> {
+    Other,
+    Vec(&'a mut ThinVec<MemBox<Value>>),
+    PrimVec(PrimVecMut<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PrimVecRef<'a> {
+    VecU8(&'a ThinVec<u8>),
+    VecU16(&'a ThinVec<u16>),
+    VecU32(&'a ThinVec<u32>),
+    VecU64(&'a ThinVec<u64>),
+    VecU128(&'a ThinVec<u128>),
+    VecU256(&'a ThinVec<u256::U256>),
+    VecBool(&'a ThinVec<bool>),
+    VecAddress(&'a ThinVec<AccountAddress>),
+}
+
+pub(super) enum PrimVecMut<'a> {
+    VecU8(&'a mut ThinVec<u8>),
+    VecU16(&'a mut ThinVec<u16>),
+    VecU32(&'a mut ThinVec<u32>),
+    VecU64(&'a mut ThinVec<u64>),
+    VecU128(&'a mut ThinVec<u128>),
+    VecU256(&'a mut ThinVec<u256::U256>),
+    VecBool(&'a mut ThinVec<bool>),
+    VecAddress(&'a mut ThinVec<AccountAddress>),
+}
+
+type IndexedRef = (MemBox<Value>, usize);
+
+#[derive(Clone, Copy, Debug)]
+enum ReferenceRef<'a> {
+    Value(&'a MemBox<Value>),
+    Indexed(&'a IndexedRef),
+}
+
 // -------------------------------------------------------------------------------------------------
 // Helper Macros
 // -------------------------------------------------------------------------------------------------
@@ -208,30 +311,44 @@ pub(crate) enum ConstantContainer {
 
 macro_rules! match_prim_vec {
     ($prim_vec:expr, $items:ident, $rhs:expr) => {
+        match_prim_vec!(PrimVec, $prim_vec, $items, $rhs)
+    };
+    ($kind:ident, $prim_vec:expr, $items:ident, $rhs:expr) => {
         match $prim_vec {
-            PrimVec::VecU8($items) => $rhs,
-            PrimVec::VecU16($items) => $rhs,
-            PrimVec::VecU32($items) => $rhs,
-            PrimVec::VecU64($items) => $rhs,
-            PrimVec::VecU128($items) => $rhs,
-            PrimVec::VecU256($items) => $rhs,
-            PrimVec::VecBool($items) => $rhs,
-            PrimVec::VecAddress($items) => $rhs,
+            $kind::VecU8($items) => $rhs,
+            $kind::VecU16($items) => $rhs,
+            $kind::VecU32($items) => $rhs,
+            $kind::VecU64($items) => $rhs,
+            $kind::VecU128($items) => $rhs,
+            $kind::VecU256($items) => $rhs,
+            $kind::VecBool($items) => $rhs,
+            $kind::VecAddress($items) => $rhs,
         }
     };
 }
 
 macro_rules! match_prim_vec_pair {
     ($prim_vec_1:expr, $prim_vec_2:expr, $items_1:ident, $items_2:ident, $rhs:expr, $err:expr) => {
+        match_prim_vec_pair!(
+            PrimVec,
+            $prim_vec_1,
+            $prim_vec_2,
+            $items_1,
+            $items_2,
+            $rhs,
+            $err
+        )
+    };
+    ($kind:ident, $prim_vec_1:expr, $prim_vec_2:expr, $items_1:ident, $items_2:ident, $rhs:expr, $err:expr) => {
         match ($prim_vec_1, $prim_vec_2) {
-            (PrimVec::VecU8($items_1), PrimVec::VecU8($items_2)) => Ok($rhs),
-            (PrimVec::VecU16($items_1), PrimVec::VecU16($items_2)) => Ok($rhs),
-            (PrimVec::VecU32($items_1), PrimVec::VecU32($items_2)) => Ok($rhs),
-            (PrimVec::VecU64($items_1), PrimVec::VecU64($items_2)) => Ok($rhs),
-            (PrimVec::VecU128($items_1), PrimVec::VecU128($items_2)) => Ok($rhs),
-            (PrimVec::VecU256($items_1), PrimVec::VecU256($items_2)) => Ok($rhs),
-            (PrimVec::VecBool($items_1), PrimVec::VecBool($items_2)) => Ok($rhs),
-            (PrimVec::VecAddress($items_1), PrimVec::VecAddress($items_2)) => Ok($rhs),
+            ($kind::VecU8($items_1), $kind::VecU8($items_2)) => Ok($rhs),
+            ($kind::VecU16($items_1), $kind::VecU16($items_2)) => Ok($rhs),
+            ($kind::VecU32($items_1), $kind::VecU32($items_2)) => Ok($rhs),
+            ($kind::VecU64($items_1), $kind::VecU64($items_2)) => Ok($rhs),
+            ($kind::VecU128($items_1), $kind::VecU128($items_2)) => Ok($rhs),
+            ($kind::VecU256($items_1), $kind::VecU256($items_2)) => Ok($rhs),
+            ($kind::VecBool($items_1), $kind::VecBool($items_2)) => Ok($rhs),
+            ($kind::VecAddress($items_1), $kind::VecAddress($items_2)) => Ok($rhs),
             _ => Err($err),
         }
     };
@@ -239,32 +356,45 @@ macro_rules! match_prim_vec_pair {
 
 macro_rules! map_prim_vec {
     ($prim_vec:expr, $items:ident, $rhs:expr) => {
+        map_prim_vec!(PrimVec, $prim_vec, $items, $rhs)
+    };
+    ($kind:ident, $prim_vec:expr, $items:ident, $rhs:expr) => {
         match $prim_vec {
-            PrimVec::VecU8($items) => PrimVec::VecU8($rhs),
-            PrimVec::VecU16($items) => PrimVec::VecU16($rhs),
-            PrimVec::VecU32($items) => PrimVec::VecU32($rhs),
-            PrimVec::VecU64($items) => PrimVec::VecU64($rhs),
-            PrimVec::VecU128($items) => PrimVec::VecU128($rhs),
-            PrimVec::VecU256($items) => PrimVec::VecU256($rhs),
-            PrimVec::VecBool($items) => PrimVec::VecBool($rhs),
-            PrimVec::VecAddress($items) => PrimVec::VecAddress($rhs),
+            $kind::VecU8($items) => PrimVec::VecU8($rhs),
+            $kind::VecU16($items) => PrimVec::VecU16($rhs),
+            $kind::VecU32($items) => PrimVec::VecU32($rhs),
+            $kind::VecU64($items) => PrimVec::VecU64($rhs),
+            $kind::VecU128($items) => PrimVec::VecU128($rhs),
+            $kind::VecU256($items) => PrimVec::VecU256($rhs),
+            $kind::VecBool($items) => PrimVec::VecBool($rhs),
+            $kind::VecAddress($items) => PrimVec::VecAddress($rhs),
         }
     };
 }
 
 macro_rules! map_prim_vec_pair {
     ($prim_vec_1:expr, $prim_vec_2:expr, $items_1:ident, $items_2:ident, $rhs:expr, $err:expr) => {
+        map_prim_vec_pair!(
+            PrimVec,
+            PrimVec,
+            $prim_vec_1,
+            $prim_vec_2,
+            $items_1,
+            $items_2,
+            $rhs,
+            $err
+        )
+    };
+    ($l:ident, $r:ident, $prim_vec_1:expr, $prim_vec_2:expr, $items_1:ident, $items_2:ident, $rhs:expr, $err:expr) => {
         match ($prim_vec_1, $prim_vec_2) {
-            (PrimVec::VecU8($items_1), PrimVec::VecU8($items_2)) => Ok(PrimVec::VecU8($rhs)),
-            (PrimVec::VecU16($items_1), PrimVec::VecU16($items_2)) => Ok(PrimVec::VecU16($rhs)),
-            (PrimVec::VecU32($items_1), PrimVec::VecU32($items_2)) => Ok(PrimVec::VecU32($rhs)),
-            (PrimVec::VecU64($items_1), PrimVec::VecU64($items_2)) => Ok(PrimVec::VecU64($rhs)),
-            (PrimVec::VecU128($items_1), PrimVec::VecU128($items_2)) => Ok(PrimVec::VecU128($rhs)),
-            (PrimVec::VecU256($items_1), PrimVec::VecU256($items_2)) => Ok(PrimVec::VecU256($rhs)),
-            (PrimVec::VecBool($items_1), PrimVec::VecBool($items_2)) => Ok(PrimVec::VecBool($rhs)),
-            (PrimVec::VecAddress($items_1), PrimVec::VecAddress($items_2)) => {
-                Ok(PrimVec::VecAddress($rhs))
-            }
+            ($l::VecU8($items_1), $r::VecU8($items_2)) => Ok(PrimVec::VecU8($rhs)),
+            ($l::VecU16($items_1), $r::VecU16($items_2)) => Ok(PrimVec::VecU16($rhs)),
+            ($l::VecU32($items_1), $r::VecU32($items_2)) => Ok(PrimVec::VecU32($rhs)),
+            ($l::VecU64($items_1), $r::VecU64($items_2)) => Ok(PrimVec::VecU64($rhs)),
+            ($l::VecU128($items_1), $r::VecU128($items_2)) => Ok(PrimVec::VecU128($rhs)),
+            ($l::VecU256($items_1), $r::VecU256($items_2)) => Ok(PrimVec::VecU256($rhs)),
+            ($l::VecBool($items_1), $r::VecBool($items_2)) => Ok(PrimVec::VecBool($rhs)),
+            ($l::VecAddress($items_1), $r::VecAddress($items_2)) => Ok(PrimVec::VecAddress($rhs)),
             _ => Err($err),
         }
     };
@@ -273,15 +403,44 @@ macro_rules! map_prim_vec_pair {
 // -------------------------------------------------------------------------------------------------
 // Helper Functions
 // -------------------------------------------------------------------------------------------------
-// Types visible from outside the module. They are almost exclusively wrappers around the internal
 
 impl Value {
     pub fn invalid() -> Value {
         Value::Invalid
     }
 
-    fn variant_ref(&self) -> PartialVMResult<&Variant> {
-        if let Value::Variant(variant) = self {
+    pub(super) fn view(&self) -> ValueRef<'_> {
+        match self {
+            Self::Invalid => ValueRef::Invalid,
+            Self::U8(x) => ValueRef::U8(*x),
+            Self::U16(x) => ValueRef::U16(*x),
+            Self::U32(x) => ValueRef::U32(*x),
+            Self::U64(x) => ValueRef::U64(*x),
+            Self::U128(x) => ValueRef::U128(x),
+            Self::U256(x) => ValueRef::U256(x),
+            Self::Bool(x) => ValueRef::Bool(*x),
+            Self::Address(x) => ValueRef::Address(x),
+            Self::Vec(x) => ValueRef::Vec(x),
+            Self::PrimVec(x) => ValueRef::PrimVec(x.as_ref()),
+            Self::Struct(x) => ValueRef::Struct(x),
+            Self::Variant(x) => ValueRef::Variant(x),
+            Self::DirectReference(x) => ValueRef::DirectReference(x),
+            Self::IndexedReference(x) => ValueRef::IndexedReference(x),
+        }
+    }
+
+    fn vector_ref(&self) -> PartialVMResult<VectorMatchRef<'_>> {
+        self.view().vector_ref()
+    }
+
+    pub(super) fn direct_reference(cell: MemBox<Value>) -> Self {
+        Self::DirectReference(cell)
+    }
+}
+
+impl<'a> ValueRef<'a> {
+    fn variant_ref(self) -> PartialVMResult<&'a Variant> {
+        if let Self::Variant(variant) = self {
             Ok(variant)
         } else {
             Err(partial_vm_error!(
@@ -292,8 +451,8 @@ impl Value {
         }
     }
 
-    fn prim_vec_ref(&self) -> PartialVMResult<&PrimVec> {
-        if let Value::PrimVec(prim_vec) = self {
+    fn prim_vec_ref(self) -> PartialVMResult<PrimVecRef<'a>> {
+        if let Self::PrimVec(prim_vec) = self {
             Ok(prim_vec)
         } else {
             Err(partial_vm_error!(
@@ -304,174 +463,201 @@ impl Value {
         }
     }
 
-    fn prim_vec_mut_ref(&mut self) -> PartialVMResult<&mut PrimVec> {
-        if let Value::PrimVec(prim_vec) = self {
-            Ok(prim_vec)
-        } else {
-            Err(partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "{:?} is not a primitive vector",
-                self
-            ))
-        }
-    }
-
-    fn vector_ref(&self) -> PartialVMResult<VectorMatchRef<'_>> {
+    fn vector_ref(self) -> PartialVMResult<VectorMatchRef<'a>> {
         match self {
-            Value::Vec(vec) => Ok(VectorMatchRef(VectorMatch::Vec(vec))),
-            Value::PrimVec(mem_box) => Ok(VectorMatchRef(VectorMatch::PrimVec(mem_box))),
-            Value::Invalid
-            | Value::U8(_)
-            | Value::U16(_)
-            | Value::U32(_)
-            | Value::U64(_)
-            | Value::U128(_)
-            | Value::U256(_)
-            | Value::Bool(_)
-            | Value::Address(_)
-            | Value::Struct(_)
-            | Value::Variant(_)
-            | Value::Reference(_) => Err(partial_vm_error!(
+            Self::Vec(x) => Ok(VectorMatchRef(VectorMatch::Vec(x))),
+            Self::PrimVec(x) => Ok(VectorMatchRef(VectorMatch::PrimVec(x))),
+            value => Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 "{:?} is not a vector",
-                self
+                value
             )),
         }
     }
 
-    fn vector_mut_ref(&mut self) -> PartialVMResult<VectorMatchRefMut<'_>> {
+    fn as_reference(self) -> Option<ReferenceRef<'a>> {
         match self {
-            Value::Vec(vec) => Ok(VectorMatchRefMut(VectorMatch::Vec(vec))),
-            Value::PrimVec(mem_box) => Ok(VectorMatchRefMut(VectorMatch::PrimVec(mem_box))),
-            Value::Invalid
-            | Value::U8(_)
-            | Value::U16(_)
-            | Value::U32(_)
-            | Value::U64(_)
-            | Value::U128(_)
-            | Value::U256(_)
-            | Value::Bool(_)
-            | Value::Address(_)
-            | Value::Struct(_)
-            | Value::Variant(_)
-            | Value::Reference(_) => Err(partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "{:?} is not a vector",
-                self
-            )),
+            Self::DirectReference(x) => Some(ReferenceRef::Value(x)),
+            Self::IndexedReference(x) => Some(ReferenceRef::Indexed(x)),
+            _ => None,
         }
-    }
-}
-
-impl<T: Debug> MemBox<T> {
-    pub fn new(t: T) -> MemBox<T> {
-        Self(std::rc::Rc::new(std::cell::RefCell::new(t)))
-    }
-
-    pub fn try_borrow(&self) -> PartialVMResult<std::cell::Ref<'_, T>> {
-        self.0.try_borrow().map_err(|err| {
-            partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "failed to borrow reference due to existing mutable borrow {:?}",
-                err
-            )
-        })
-    }
-
-    /// Panics if the RefCell is already mutably borrowed. Only use in Display/Debug
-    /// implementations and test code where PartialVMResult is not the return type.
-    /// Prefer `try_borrow()` in all production code paths.
-    pub fn borrow(&self) -> std::cell::Ref<'_, T> {
-        self.0.borrow()
-    }
-
-    pub fn try_borrow_mut(&self) -> PartialVMResult<std::cell::RefMut<'_, T>> {
-        self.0.try_borrow_mut().map_err(|err| {
-            partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "failed to borrow mutable reference due to previous borrow {:?}",
-                err
-            )
-        })
-    }
-
-    pub fn replace(&mut self, t: T) -> T {
-        self.0.replace(t)
-    }
-
-    fn ptr_clone(&self) -> Self {
-        MemBox(std::rc::Rc::clone(&self.0))
-    }
-
-    #[cfg(test)]
-    #[allow(non_snake_case)]
-    /// This is strictly for testing cycle dropping.
-    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
-    pub(crate) fn UNSAFE_ptr_clone(&self) -> Self {
-        MemBox(std::rc::Rc::clone(&self.0))
     }
 }
 
 impl MemBox<Value> {
     pub fn as_ref_value(&self) -> Value {
-        Value::Reference(Reference::Value(self.ptr_clone()))
+        Value::DirectReference(self.ptr_clone())
     }
 
     pub fn take(mut self) -> Value {
         self.replace(Value::Invalid)
     }
 
-    // Returns the underlying pointer
-    fn as_ptr(&self) -> usize {
-        self.0.as_ptr() as usize
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.value_kind() == ValueKind::Invalid
+    }
+
+    pub(crate) fn is_reference(&self) -> bool {
+        matches!(
+            self.value_kind(),
+            ValueKind::DirectReference | ValueKind::IndexedReference
+        )
     }
 }
 
 impl PrimVec {
+    fn as_ref(&self) -> PrimVecRef<'_> {
+        match self {
+            Self::VecU8(x) => PrimVecRef::VecU8(x),
+            Self::VecU16(x) => PrimVecRef::VecU16(x),
+            Self::VecU32(x) => PrimVecRef::VecU32(x),
+            Self::VecU64(x) => PrimVecRef::VecU64(x),
+            Self::VecU128(x) => PrimVecRef::VecU128(x),
+            Self::VecU256(x) => PrimVecRef::VecU256(x),
+            Self::VecBool(x) => PrimVecRef::VecBool(x),
+            Self::VecAddress(x) => PrimVecRef::VecAddress(x),
+        }
+    }
+
     /// Returns the length of the vector.
     pub fn len(&self) -> usize {
         match_prim_vec!(self, items, items.len())
     }
 
-    /// Indicate if the vector is emtpy.
+    /// Returns whether the vector is empty.
     pub fn is_empty(&self) -> bool {
         match_prim_vec!(self, items, items.is_empty())
     }
 }
 
+impl<'a> PrimVecRef<'a> {
+    fn value_at(self, index: usize) -> Option<ValueRef<'a>> {
+        match self {
+            Self::VecU8(x) => x.get(index).copied().map(ValueRef::U8),
+            Self::VecU16(x) => x.get(index).copied().map(ValueRef::U16),
+            Self::VecU32(x) => x.get(index).copied().map(ValueRef::U32),
+            Self::VecU64(x) => x.get(index).copied().map(ValueRef::U64),
+            Self::VecU128(x) => x.get(index).map(ValueRef::U128),
+            Self::VecU256(x) => x.get(index).map(ValueRef::U256),
+            Self::VecBool(x) => x.get(index).copied().map(ValueRef::Bool),
+            Self::VecAddress(x) => x.get(index).map(ValueRef::Address),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match_prim_vec!(PrimVecRef, self, items, items.len())
+    }
+}
+
+impl Reference {
+    fn as_ref(&self) -> ReferenceRef<'_> {
+        match self {
+            Self::Value(x) => ReferenceRef::Value(x),
+            Self::Indexed(x) => ReferenceRef::Indexed(x),
+        }
+    }
+
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Value(x) => Value::DirectReference(x),
+            Self::Indexed(x) => Value::IndexedReference(x),
+        }
+    }
+}
+
+impl MemBoxRef<'_> {
+    fn variant_ref(&self) -> PartialVMResult<&Variant> {
+        self.view().variant_ref()
+    }
+
+    fn prim_vec_ref(&self) -> PartialVMResult<PrimVecRef<'_>> {
+        self.view().prim_vec_ref()
+    }
+
+    fn vector_ref(&self) -> PartialVMResult<VectorMatchRef<'_>> {
+        self.view().vector_ref()
+    }
+
+    fn equals(&self, other: &Self) -> PartialVMResult<bool> {
+        self.view().equals(&other.view())
+    }
+
+    pub fn copy_value(&self) -> Value {
+        self.view().copy_value()
+    }
+}
+
+impl Debug for MemBoxRef<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.view(), f)
+    }
+}
+
+impl MemBoxRefMut<'_> {
+    fn prim_vec_mut_ref(&mut self) -> PartialVMResult<PrimVecMut<'_>> {
+        if !matches!(self.view(), ValueRef::PrimVec(_)) {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "{:?} is not a primitive vector",
+                self.view()
+            ));
+        }
+        match self.view_mut() {
+            ValueMut::PrimVec(x) => Ok(x),
+            _ => Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "primitive vector kind changed during exclusive borrow"
+            )),
+        }
+    }
+
+    fn vector_mut_ref(&mut self) -> PartialVMResult<VectorMatchRefMut<'_>> {
+        self.view().vector_ref()?;
+        match self.view_mut() {
+            ValueMut::Vec(x) => Ok(VectorMatchRefMut(VectorMatch::Vec(x))),
+            ValueMut::PrimVec(x) => Ok(VectorMatchRefMut(VectorMatch::PrimVec(x))),
+            ValueMut::Other => Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "vector kind changed during exclusive borrow"
+            )),
+        }
+    }
+}
+
 impl FixedSizeVec {
     /// Returns the length of the fixed-size vector.
-    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Creates a `FixedSizeVec` from a `Vec<ValueImpl>`.
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+
+    /// Creates a fixed-size vector from owned value cells.
     pub fn from_vec(input: Vec<MemBox<Value>>) -> Self {
-        FixedSizeVec(input.into_boxed_slice())
+        FixedSizeVec(ThinSlice::from_vec(input))
     }
 
     /// Returns an iterator over the `FixedSizeVec`.
     pub fn iter(&self) -> std::slice::Iter<'_, MemBox<Value>> {
-        self.0.iter()
+        self.0.as_slice().iter()
     }
 
     pub fn as_slice(&self) -> &[MemBox<Value>] {
-        &self.0
+        self.0.as_slice()
     }
 }
 
 impl std::iter::IntoIterator for FixedSizeVec {
     type Item = MemBox<Value>;
-    type IntoIter = std::vec::IntoIter<MemBox<Value>>;
+    type IntoIter = ThinIntoIter<MemBox<Value>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_vec().into_iter()
+        self.0.into_iter()
     }
 }
 
-// Implement `AsRef<[Membox<Value>]>` for `FixedSizeVec` to get access to the `SafeIndex` trait to
-// allow safe immutable indexing.
 impl AsRef<[MemBox<Value>]> for FixedSizeVec {
     fn as_ref(&self) -> &[MemBox<Value>] {
         self.as_slice()
@@ -482,65 +668,53 @@ trait IndexRef {
     fn copy_element(&self) -> PartialVMResult<Value>;
 }
 
-impl IndexRef for Box<(MemBox<Value>, usize)> {
+impl IndexRef for Box<IndexedRef> {
     fn copy_element(&self) -> PartialVMResult<Value> {
-        let (vec, ndx) = self.as_ref();
-        let opt_ = match vec.try_borrow()?.prim_vec_ref()? {
-            PrimVec::VecU8(items) => items.get(*ndx).copied().map(Value::U8),
-            PrimVec::VecU16(items) => items.get(*ndx).copied().map(Value::U16),
-            PrimVec::VecU32(items) => items.get(*ndx).copied().map(Value::U32),
-            PrimVec::VecU64(items) => items.get(*ndx).copied().map(Value::U64),
-            PrimVec::VecU128(items) => items.get(*ndx).copied().map(|v| Value::U128(Box::new(v))),
-            PrimVec::VecU256(items) => items.get(*ndx).cloned().map(|v| Value::U256(Box::new(v))),
-            PrimVec::VecBool(items) => items.get(*ndx).copied().map(Value::Bool),
-            PrimVec::VecAddress(items) => items
-                .get(*ndx)
-                .cloned()
-                .map(|v| Value::Address(Box::new(v))),
-        };
-        opt_.ok_or_else(|| partial_vm_error!(INDEX_OUT_OF_BOUNDS))
+        let (parent, index) = self.as_ref();
+        parent
+            .try_borrow()?
+            .prim_vec_ref()?
+            .value_at(*index)
+            .map(ValueRef::copy_value)
+            .ok_or_else(|| partial_vm_error!(INDEX_OUT_OF_BOUNDS))
     }
 }
 
 // -------------------------------------------------------------------------------------------------
 // Reference Conversions
 // -------------------------------------------------------------------------------------------------
-// Helpers to obtain a Rust reference to a value via a VM reference. Required for equalities.
 // Implementation of Move copy. It is intentional we avoid implementing the standard library trait
 // Clone, to prevent surprising behaviors from happening.
 
 impl Value {
     pub fn copy_value(&self) -> Self {
+        self.view().copy_value()
+    }
+}
+
+impl ValueRef<'_> {
+    pub(super) fn copy_value(self) -> Value {
         match self {
-            Self::Invalid => Self::Invalid,
-
-            Self::U8(x) => Self::U8(*x),
-            Self::U16(x) => Self::U16(*x),
-            Self::U32(x) => Self::U32(*x),
-            Self::U64(x) => Self::U64(*x),
-            Self::U128(v) => Self::U128(Box::new(**v)),
-            Self::U256(v) => Self::U256(Box::new(**v)),
-            Self::Bool(x) => Self::Bool(*x),
-            Self::Address(x) => Self::Address(Box::new(*x.clone())),
-
-            // When cloning a container, we need to make sure we make a deep
-            // copy of the data instead of a shallow copy of the Rc.
-            Self::Struct(struct_) => Self::Struct(Struct::pack_boxed(
-                struct_.0.iter().map(|value| value.copy_value()).collect(),
-            )),
-            Self::Variant(variant_) => {
-                let (tag, entries) = variant_.as_ref();
-                let new_entries = entries
-                    .iter()
-                    .map(|value| value.copy_value())
-                    .collect::<Vec<_>>();
-                let variant = Variant::pack_boxed(*tag, new_entries);
-                Self::Variant(variant)
+            Self::Invalid => Value::Invalid,
+            Self::U8(x) => Value::U8(x),
+            Self::U16(x) => Value::U16(x),
+            Self::U32(x) => Value::U32(x),
+            Self::U64(x) => Value::U64(x),
+            Self::U128(x) => Value::U128(Box::new(*x)),
+            Self::U256(x) => Value::U256(Box::new(*x)),
+            Self::Bool(x) => Value::Bool(x),
+            Self::Address(x) => Value::Address(Box::new(*x)),
+            // Container copies must not share their value cells.
+            Self::Struct(x) => Value::Struct(Struct::from_cells(x.iter().map(MemBox::copy_value))),
+            Self::Variant(x) => {
+                Value::make_variant_boxed(x.tag(), x.iter().map(MemBox::copy_value))
             }
-            Self::Vec(vec) => Self::Vec(vec.iter().map(|value| value.copy_value()).collect()),
-            Self::PrimVec(prim_vec) => Self::PrimVec(map_prim_vec!(prim_vec, items, items.clone())),
-
-            Self::Reference(ref_) => Self::Reference(ref_.copy_value()),
+            Self::Vec(x) => Value::Vec(x.iter().map(MemBox::copy_value).collect()),
+            Self::PrimVec(x) => Value::PrimVec(map_prim_vec!(PrimVecRef, x, items, items.clone())),
+            Self::DirectReference(x) => Value::DirectReference(x.ptr_clone()),
+            Self::IndexedReference((parent, index)) => {
+                Value::IndexedReference(Box::new((parent.ptr_clone(), *index)))
+            }
         }
     }
 }
@@ -553,11 +727,16 @@ impl MemBox<Value> {
 
 impl Reference {
     pub fn copy_value(&self) -> Self {
+        self.as_ref().copy_value()
+    }
+}
+
+impl ReferenceRef<'_> {
+    fn copy_value(self) -> Reference {
         match self {
-            Reference::Value(mem_box) => Reference::Value(mem_box.ptr_clone()),
-            Reference::Indexed(entry) => {
-                let (vec, ndx) = entry.as_ref();
-                Reference::Indexed(Box::new((vec.ptr_clone(), *ndx)))
+            Self::Value(x) => Reference::Value(x.ptr_clone()),
+            Self::Indexed((parent, index)) => {
+                Reference::Indexed(Box::new((parent.ptr_clone(), *index)))
             }
         }
     }
@@ -585,7 +764,7 @@ impl Value {
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 "invalid value in constant"
             )),
-            Value::Reference(_) => Err(partial_vm_error!(
+            Value::DirectReference(_) | Value::IndexedReference(_) => Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 "invalid reference in constant"
             )),
@@ -629,7 +808,7 @@ impl Value {
                 )))
             }
             Value::Variant(variant) => {
-                let (tag, values) = *variant.0;
+                let (tag, values) = variant.0.into_parts();
                 let constants = values
                     .into_iter()
                     .map(|v| v.take().into_constant_value(arena))
@@ -670,7 +849,7 @@ impl ConstantContainer {
                     .iter()
                     .map(ConstantValue::to_value)
                     .map(MemBox::new)
-                    .collect::<Vec<_>>();
+                    .collect();
                 Value::Vec(values)
             }
             ConstantContainer::Struct(const_values) => {
@@ -683,28 +862,28 @@ impl ConstantContainer {
             }
             // TODO: auto-gen this?
             ConstantContainer::VecU8(const_values) => {
-                Value::PrimVec(PrimVec::VecU8(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU8(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecU64(const_values) => {
-                Value::PrimVec(PrimVec::VecU64(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU64(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecU128(const_values) => {
-                Value::PrimVec(PrimVec::VecU128(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU128(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecBool(const_values) => {
-                Value::PrimVec(PrimVec::VecBool(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecBool(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecAddress(const_values) => {
-                Value::PrimVec(PrimVec::VecAddress(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecAddress(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecU16(const_values) => {
-                Value::PrimVec(PrimVec::VecU16(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU16(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecU32(const_values) => {
-                Value::PrimVec(PrimVec::VecU32(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU32(const_values.iter().copied().collect()))
             }
             ConstantContainer::VecU256(const_values) => {
-                Value::PrimVec(PrimVec::VecU256(const_values.to_vec()))
+                Value::PrimVec(PrimVec::VecU256(const_values.iter().copied().collect()))
             }
             ConstantContainer::Variant(tag, const_values) => {
                 let values = const_values
@@ -733,9 +912,16 @@ impl ConstantContainer {
 
 impl Value {
     pub fn equals(&self, other: &Value) -> PartialVMResult<bool> {
-        // TODO: auto-gen this?
+        self.view().equals(&other.view())
+    }
+}
+
+impl ValueRef<'_> {
+    fn equals(&self, other: &Self) -> PartialVMResult<bool> {
+        if let (Some(lhs), Some(rhs)) = (self.as_reference(), other.as_reference()) {
+            return lhs.equals(rhs);
+        }
         match (self, other) {
-            (Self::Reference(v1), Self::Reference(v2)) => v1.equals(v2),
             (Self::U8(v1), Self::U8(v2)) => Ok(v1 == v2),
             (Self::U16(v1), Self::U16(v2)) => Ok(v1 == v2),
             (Self::U32(v1), Self::U32(v2)) => Ok(v1 == v2),
@@ -746,11 +932,12 @@ impl Value {
             (Self::Address(v1), Self::Address(v2)) => Ok(v1 == v2),
             (Self::PrimVec(v1), Self::PrimVec(v2)) => Ok(v1.len() == v2.len()
                 && match_prim_vec_pair!(
+                    PrimVecRef,
                     v1,
                     v2,
                     lhs,
                     rhs,
-                    lhs == rhs,
+                    lhs.as_slice() == rhs.as_slice(),
                     partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "cannot compare values: {:?}, {:?}",
@@ -793,26 +980,38 @@ impl Value {
 
 impl Reference {
     pub fn equals(&self, other: &Reference) -> PartialVMResult<bool> {
+        self.as_ref().equals(other.as_ref())
+    }
+}
+
+impl ReferenceRef<'_> {
+    fn equals(self, other: Self) -> PartialVMResult<bool> {
         match (self, other) {
-            (Reference::Value(mem_box_1), Reference::Value(mem_box_2))
-                if mem_box_1.as_ptr() == mem_box_2.as_ptr() =>
-            {
-                Ok(true)
+            (Self::Value(lhs), Self::Value(rhs)) if lhs.ptr_eq(rhs) => Ok(true),
+            (Self::Value(lhs), Self::Value(rhs)) => {
+                let lhs = lhs.try_borrow()?;
+                let rhs = rhs.try_borrow()?;
+                lhs.equals(&rhs)
             }
-            (Reference::Value(mem_box_1), Reference::Value(mem_box_2)) => {
-                let ref_1 = mem_box_1.try_borrow()?;
-                let ref_2 = mem_box_2.try_borrow()?;
-                ref_1.equals(&ref_2)
+            (Self::Indexed((lhs, i)), Self::Indexed((rhs, j))) if lhs.ptr_eq(rhs) => {
+                let borrowed = lhs.try_borrow()?;
+                Ok(match_prim_vec!(
+                    PrimVecRef,
+                    borrowed.prim_vec_ref()?,
+                    items,
+                    items.safe_get(*i)? == items.safe_get(*j)?
+                ))
             }
-            (Reference::Indexed(ref_1), Reference::Indexed(ref_2)) => {
-                let (vec_1, ndx_1) = ref_1.as_ref();
-                let (vec_2, ndx_2) = ref_2.as_ref();
+            (Self::Indexed((lhs, i)), Self::Indexed((rhs, j))) => {
+                let lhs = lhs.try_borrow()?;
+                let rhs = rhs.try_borrow()?;
                 match_prim_vec_pair!(
-                    vec_1.try_borrow()?.prim_vec_ref()?,
-                    vec_2.try_borrow()?.prim_vec_ref()?,
-                    items1,
-                    items2,
-                    items1.safe_get(*ndx_1)? == items2.safe_get(*ndx_2)?,
+                    PrimVecRef,
+                    lhs.prim_vec_ref()?,
+                    rhs.prim_vec_ref()?,
+                    a,
+                    b,
+                    a.safe_get(*i)? == b.safe_get(*j)?,
                     partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "cannot compare values: {:?}, {:?}",
@@ -821,27 +1020,41 @@ impl Reference {
                     )
                 )
             }
-            (Reference::Value(mem_box), Reference::Indexed(entry))
-            | (Reference::Indexed(entry), Reference::Value(mem_box)) => {
-                let box_value = &*mem_box.try_borrow()?;
-                let (vec, ndx) = entry.as_ref();
-                let Value::PrimVec(vec) = &*vec.try_borrow()? else {
+            (Self::Value(cell), Self::Indexed((parent, index)))
+            | (Self::Indexed((parent, index)), Self::Value(cell)) => {
+                let boxed = cell.try_borrow()?;
+                let parent = parent.try_borrow()?;
+                let ValueRef::PrimVec(vec) = parent.view() else {
                     return Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "invalid indexed reference: {:?}",
-                        vec
+                        parent
                     ));
                 };
-                match (vec, box_value) {
-                    (PrimVec::VecU8(lhs), Value::U8(rhs)) => Ok(lhs.safe_get(*ndx)? == rhs),
-                    (PrimVec::VecU16(lhs), Value::U16(rhs)) => Ok(lhs.safe_get(*ndx)? == rhs),
-                    (PrimVec::VecU32(lhs), Value::U32(rhs)) => Ok(lhs.safe_get(*ndx)? == rhs),
-                    (PrimVec::VecU64(lhs), Value::U64(rhs)) => Ok(lhs.safe_get(*ndx)? == rhs),
-                    (PrimVec::VecU128(lhs), Value::U128(rhs)) => Ok(lhs.safe_get(*ndx)? == &**rhs),
-                    (PrimVec::VecU256(lhs), Value::U256(rhs)) => Ok(lhs.safe_get(*ndx)? == &**rhs),
-                    (PrimVec::VecBool(lhs), Value::Bool(rhs)) => Ok(lhs.safe_get(*ndx)? == rhs),
-                    (PrimVec::VecAddress(lhs), Value::Address(rhs)) => {
-                        Ok(lhs.safe_get(*ndx)? == &**rhs)
+                match (vec, boxed.view()) {
+                    (PrimVecRef::VecU8(lhs), ValueRef::U8(rhs)) => {
+                        Ok(*lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecU16(lhs), ValueRef::U16(rhs)) => {
+                        Ok(*lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecU32(lhs), ValueRef::U32(rhs)) => {
+                        Ok(*lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecU64(lhs), ValueRef::U64(rhs)) => {
+                        Ok(*lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecU128(lhs), ValueRef::U128(rhs)) => {
+                        Ok(lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecU256(lhs), ValueRef::U256(rhs)) => {
+                        Ok(lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecBool(lhs), ValueRef::Bool(rhs)) => {
+                        Ok(*lhs.safe_get(*index)? == rhs)
+                    }
+                    (PrimVecRef::VecAddress(lhs), ValueRef::Address(rhs)) => {
+                        Ok(lhs.safe_get(*index)? == rhs)
                     }
                     _ => Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
@@ -942,15 +1155,15 @@ impl Reference {
                     }};
                 }
                 let (vec, ndx) = &*index_ref;
-                match &mut *vec.try_borrow_mut()?.prim_vec_mut_ref()? {
-                    PrimVec::VecU8(items) => assign!(items, *ndx, U8, value),
-                    PrimVec::VecU16(items) => assign!(items, *ndx, U16, value),
-                    PrimVec::VecU32(items) => assign!(items, *ndx, U32, value),
-                    PrimVec::VecU64(items) => assign!(items, *ndx, U64, value),
-                    PrimVec::VecU128(items) => assign!(Box, items, *ndx, U128, value),
-                    PrimVec::VecU256(items) => assign!(Box, items, *ndx, U256, value),
-                    PrimVec::VecBool(items) => assign!(items, *ndx, Bool, value),
-                    PrimVec::VecAddress(items) => assign!(Box, items, *ndx, Address, value),
+                match vec.try_borrow_mut()?.prim_vec_mut_ref()? {
+                    PrimVecMut::VecU8(items) => assign!(items, *ndx, U8, value),
+                    PrimVecMut::VecU16(items) => assign!(items, *ndx, U16, value),
+                    PrimVecMut::VecU32(items) => assign!(items, *ndx, U32, value),
+                    PrimVecMut::VecU64(items) => assign!(items, *ndx, U64, value),
+                    PrimVecMut::VecU128(items) => assign!(Box, items, *ndx, U128, value),
+                    PrimVecMut::VecU256(items) => assign!(Box, items, *ndx, U256, value),
+                    PrimVecMut::VecBool(items) => assign!(items, *ndx, Bool, value),
+                    PrimVecMut::VecAddress(items) => assign!(Box, items, *ndx, Address, value),
                 };
             }
         }
@@ -968,39 +1181,15 @@ impl StructRef {
     pub fn borrow_field(&self, index: usize) -> PartialVMResult<Value> {
         // Borrow the inner Value from the MemBox.
         let container = self.0.try_borrow()?;
-        match &*container {
+        match container.view() {
             // If the contained value is a Struct (i.e. a FixedSizeVec),
             // index into it to obtain the desired field.
-            Value::Struct(fixed_vec) => {
+            ValueRef::Struct(fixed_vec) => {
                 // fixed_vec is a FixedSizeVec, so we can use the Index impl.
                 let field: &MemBox<Value> = fixed_vec.safe_get(index)?;
-                // Return a Value::Reference wrapping a clone of the field.
-                Ok(Value::Reference(Reference::Value(field.ptr_clone())))
+                Ok(Value::DirectReference(field.ptr_clone()))
             }
             // If not a struct, return an error.
-            _ => Err(partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "Container is not a struct"
-            )),
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(non_snake_case)]
-    /// This is strictly for testing cycle dropping.
-    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
-    pub fn UNSAFE_write_field_box(
-        &mut self,
-        index: usize,
-        mem_box: MemBox<Value>,
-    ) -> PartialVMResult<()> {
-        let container = &mut *self.0.try_borrow_mut()?;
-        match container {
-            Value::Struct(fixed_vec) => {
-                // [SAFETY] Unsafe is fine here because we are testing.
-                fixed_vec.0.0[index] = mem_box;
-                Ok(())
-            }
             _ => Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 "Container is not a struct"
@@ -1012,12 +1201,12 @@ impl StructRef {
 impl VariantRef {
     /// Returns the variant tag if the contained value is a variant.
     pub fn get_tag(&self) -> PartialVMResult<VariantTag> {
-        Ok(*self.0.try_borrow()?.variant_ref()?.as_ref().0)
+        Ok(self.0.try_borrow()?.variant_ref()?.tag())
     }
 
     /// Checks that the variant tag matches the expected tag.
     pub fn check_tag(&self, expected_tag: VariantTag) -> PartialVMResult<()> {
-        let tag = *self.0.try_borrow()?.variant_ref()?.as_ref().0;
+        let tag = self.0.try_borrow()?.variant_ref()?.tag();
         if tag == expected_tag {
             Ok(())
         } else {
@@ -1030,17 +1219,16 @@ impl VariantRef {
         }
     }
 
-    /// Unpacks the variant and returns a Vec of field references (in order).
-    /// Each field is returned as a Value::Reference wrapping a cloned pointer.
+    /// Borrows all variant fields in declaration order.
     pub fn unpack_variant(&self) -> PartialVMResult<Vec<Value>> {
         let value_ref = self.0.try_borrow()?;
-        if let Value::Variant(boxed_variant) = &*value_ref {
+        if let ValueRef::Variant(boxed_variant) = value_ref.view() {
             let (_tag, fixed_vec) = boxed_variant.as_ref();
             // fixed_vec is a FixedSizeVec; we iterate over its fields.
             let mut result = Vec::new();
             for field in fixed_vec.iter() {
                 // Use ptr_clone() to create a new pointer to the field.
-                result.push(Value::Reference(Reference::Value(field.ptr_clone())));
+                result.push(Value::DirectReference(field.ptr_clone()));
             }
             Ok(result)
         } else {
@@ -1053,8 +1241,7 @@ impl VariantRef {
 }
 
 impl VectorRef {
-    /// Borrows an element from the container, returning it as a reference wrapped in `ValueImpl::Reference`.
-    /// The result is a `PartialVmResult<ValueImpl>` containing the element as a `Reference`.
+    /// Borrows the vector element at `index`.
     pub fn borrow_elem(&self, index: usize, type_param: &Type) -> PartialVMResult<Value> {
         self.borrow_elem_specialized(index, VectorSpecialization::try_from(type_param)?)
     }
@@ -1065,11 +1252,12 @@ impl VectorRef {
         specialization: VectorSpecialization,
     ) -> PartialVMResult<Value> {
         // Borrow the container inside the MemBox.
-        let value = &*self.0.try_borrow()?;
+        let borrowed = self.0.try_borrow()?;
+        let value = borrowed.view();
         check_elem_layout(specialization, value)?;
         match value {
             // For a Vec container, extract the element.
-            Value::Vec(vec) => {
+            ValueRef::Vec(vec) => {
                 if index >= vec.len() {
                     return Err(partial_vm_error!(
                         VECTOR_OPERATION_ERROR,
@@ -1079,20 +1267,20 @@ impl VectorRef {
                 }
                 let elem = vec.safe_get(index)?;
                 // Return a reference value to the element.
-                Ok(Value::Reference(Reference::Value(elem.ptr_clone())))
+                Ok(Value::DirectReference(elem.ptr_clone()))
             }
             // For a primitive vector, return an Indexed reference.
-            Value::PrimVec(prim_vec) => {
+            ValueRef::PrimVec(prim_vec) => {
                 // Determine the length of the inner vector.
                 let len = match prim_vec {
-                    PrimVec::VecU8(items) => items.len(),
-                    PrimVec::VecU16(items) => items.len(),
-                    PrimVec::VecU32(items) => items.len(),
-                    PrimVec::VecU64(items) => items.len(),
-                    PrimVec::VecU128(items) => items.len(),
-                    PrimVec::VecU256(items) => items.len(),
-                    PrimVec::VecBool(items) => items.len(),
-                    PrimVec::VecAddress(items) => items.len(),
+                    PrimVecRef::VecU8(items) => items.len(),
+                    PrimVecRef::VecU16(items) => items.len(),
+                    PrimVecRef::VecU32(items) => items.len(),
+                    PrimVecRef::VecU64(items) => items.len(),
+                    PrimVecRef::VecU128(items) => items.len(),
+                    PrimVecRef::VecU256(items) => items.len(),
+                    PrimVecRef::VecBool(items) => items.len(),
+                    PrimVecRef::VecAddress(items) => items.len(),
                 };
                 if index >= len {
                     return Err(partial_vm_error!(
@@ -1102,10 +1290,10 @@ impl VectorRef {
                     .with_sub_status(INDEX_OUT_OF_BOUNDS));
                 }
                 // Return an indexed reference.
-                Ok(Value::Reference(Reference::Indexed(Box::new((
+                Ok(Value::IndexedReference(Box::new((
                     self.0.ptr_clone(),
                     index,
-                )))))
+                ))))
             }
             // If the container is neither a Vec nor a PrimVec, signal an error.
             _ => Err(partial_vm_error!(
@@ -1121,9 +1309,9 @@ impl SignerRef {
     pub fn borrow_signer(&self) -> PartialVMResult<Value> {
         // Borrow the inner value from the MemBox.
         let container = self.0.try_borrow()?;
-        match &*container {
+        match container.view() {
             // Expect a struct, i.e. a FixedSizeVec of fields.
-            Value::Struct(fixed_vec) => {
+            ValueRef::Struct(fixed_vec) => {
                 // Ensure that the struct has exactly one field.
                 if fixed_vec.len() != 1 {
                     return Err(partial_vm_error!(
@@ -1134,7 +1322,7 @@ impl SignerRef {
                 // Retrieve the 0th element.
                 let field = fixed_vec.safe_get(0)?;
                 // Check that the field is an address.
-                let Value::Address(_) = &*field.try_borrow()? else {
+                let ValueRef::Address(_) = field.try_borrow()?.view() else {
                     return Err(partial_vm_error!(
                         UNKNOWN_INVARIANT_VIOLATION_ERROR,
                         "Signer struct field must be an address"
@@ -1142,7 +1330,7 @@ impl SignerRef {
                 };
 
                 // Return it as a reference by cloning its pointer.
-                Ok(Value::Reference(Reference::Value(field.ptr_clone())))
+                Ok(Value::DirectReference(field.ptr_clone()))
             }
             _ => Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
@@ -1153,7 +1341,7 @@ impl SignerRef {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Public Value Constructios
+// Public Value Constructors
 // -------------------------------------------------------------------------------------------------
 // Constructors to allow the creation of values outside of this module.
 
@@ -1161,7 +1349,7 @@ impl SignerRef {
 macro_rules! impl_vector_fn {
     ($fn_name:ident, $variant:ident, $item_ty:ty) => {
         pub fn $fn_name(it: impl IntoIterator<Item = $item_ty>) -> Self {
-            let vec: Vec<$item_ty> = it.into_iter().collect();
+            let vec: ThinVec<$item_ty> = it.into_iter().collect();
             Value::PrimVec(PrimVec::$variant(vec))
         }
     };
@@ -1283,35 +1471,40 @@ impl_vm_value_cast_primitive!(u128, U128, |x: Box<u128>| *x);
 impl_vm_value_cast_primitive!(u256::U256, U256, |x: Box<u256::U256>| *x);
 impl_vm_value_cast_primitive!(bool, Bool, |x| x);
 impl_vm_value_cast_primitive!(AccountAddress, Address, |x: Box<AccountAddress>| *x);
-impl_vm_value_cast_primitive!(Reference, Reference, |x| x);
+impl VMValueCast<Reference> for Value {
+    fn cast(self) -> PartialVMResult<Reference> {
+        match self {
+            Value::DirectReference(cell) => Ok(Reference::Value(cell)),
+            Value::IndexedReference(indexed) => Ok(Reference::Indexed(indexed)),
+            other => Err(partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "Expected Value::Reference but found {:?}",
+                other
+            )),
+        }
+    }
+}
 
 impl VMValueCast<StructRef> for Value {
     fn cast(self) -> PartialVMResult<StructRef> {
         match self {
-            Value::Reference(r) => {
-                match r {
-                    // For a direct reference, check the inner value.
-                    Reference::Value(mem_box) => {
-                        let inner = mem_box.try_borrow()?;
-                        if let Value::Struct(_) = &*inner {
-                            // The reference holds a struct; return a StructRef by cloning the pointer.
-                            Ok(StructRef(mem_box.ptr_clone()))
-                        } else {
-                            Err(partial_vm_error!(
-                                INTERNAL_TYPE_ERROR,
-                                "Expected a Struct in reference, found {:?}",
-                                inner
-                            ))
-                        }
+            Value::DirectReference(mem_box) => {
+                {
+                    let inner = mem_box.try_borrow()?;
+                    if !matches!(inner.view(), ValueRef::Struct(_)) {
+                        return Err(partial_vm_error!(
+                            INTERNAL_TYPE_ERROR,
+                            "Expected a Struct in reference, found {:?}",
+                            inner
+                        ));
                     }
-                    // We do not support indexed references for StructRef conversion.
-                    Reference::Indexed(_) => Err(partial_vm_error!(
-                        INTERNAL_TYPE_ERROR,
-                        "Expected a Struct reference, got an Indexed reference"
-                    )),
                 }
+                Ok(StructRef(mem_box))
             }
-            // Otherwise, it's not a struct.
+            Value::IndexedReference(_) => Err(partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "Expected a Struct reference, got an Indexed reference"
+            )),
             other => Err(partial_vm_error!(
                 INTERNAL_TYPE_ERROR,
                 "Expected a Struct, found {:?}",
@@ -1324,30 +1517,23 @@ impl VMValueCast<StructRef> for Value {
 impl VMValueCast<VariantRef> for Value {
     fn cast(self) -> PartialVMResult<VariantRef> {
         match self {
-            Value::Reference(r) => {
-                match r {
-                    // For a direct reference, check the inner value.
-                    Reference::Value(mem_box) => {
-                        let inner = mem_box.try_borrow()?;
-                        if let Value::Variant(_) = &*inner {
-                            // The reference holds a struct; return a StructRef by cloning the pointer.
-                            Ok(VariantRef(mem_box.ptr_clone()))
-                        } else {
-                            Err(partial_vm_error!(
-                                INTERNAL_TYPE_ERROR,
-                                "Expected a Variant in reference, found {:?}",
-                                inner
-                            ))
-                        }
+            Value::DirectReference(mem_box) => {
+                {
+                    let inner = mem_box.try_borrow()?;
+                    if !matches!(inner.view(), ValueRef::Variant(_)) {
+                        return Err(partial_vm_error!(
+                            INTERNAL_TYPE_ERROR,
+                            "Expected a Variant in reference, found {:?}",
+                            inner
+                        ));
                     }
-                    // We do not support indexed references for StructRef conversion.
-                    Reference::Indexed(_) => Err(partial_vm_error!(
-                        INTERNAL_TYPE_ERROR,
-                        "Expected a Variant reference, got an Indexed reference"
-                    )),
                 }
+                Ok(VariantRef(mem_box))
             }
-            // Otherwise, it's not a struct.
+            Value::IndexedReference(_) => Err(partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "Expected a Variant reference, got an Indexed reference"
+            )),
             other => Err(partial_vm_error!(
                 INTERNAL_TYPE_ERROR,
                 "Expected a Variant, found {:?}",
@@ -1360,37 +1546,31 @@ impl VMValueCast<VariantRef> for Value {
 impl VMValueCast<SignerRef> for Value {
     fn cast(self) -> PartialVMResult<SignerRef> {
         match self {
-            Value::Reference(r) => {
-                match r {
-                    // For a direct reference, check the inner value.
-                    Reference::Value(mem_box) => {
-                        let inner = mem_box.try_borrow()?;
-                        if let Value::Struct(struct_) = &*inner {
-                            if struct_.len() != 1 {
-                                return Err(partial_vm_error!(
-                                    INTERNAL_TYPE_ERROR,
-                                    "Expected signer struct with one field, found {} fields",
-                                    struct_.len()
-                                ));
-                            };
-                            // The reference holds a struct; return a StructRef by cloning the pointer.
-                            Ok(SignerRef(mem_box.ptr_clone()))
-                        } else {
-                            Err(partial_vm_error!(
+            Value::DirectReference(mem_box) => {
+                {
+                    let inner = mem_box.try_borrow()?;
+                    if let ValueRef::Struct(struct_) = inner.view() {
+                        if struct_.len() != 1 {
+                            return Err(partial_vm_error!(
                                 INTERNAL_TYPE_ERROR,
-                                "Expected a Struct in reference, found {:?}",
-                                inner
-                            ))
+                                "Expected signer struct with one field, found {} fields",
+                                struct_.len()
+                            ));
                         }
+                    } else {
+                        return Err(partial_vm_error!(
+                            INTERNAL_TYPE_ERROR,
+                            "Expected a Struct in reference, found {:?}",
+                            inner
+                        ));
                     }
-                    // We do not support indexed references for StructRef conversion.
-                    Reference::Indexed(_) => Err(partial_vm_error!(
-                        INTERNAL_TYPE_ERROR,
-                        "Expected a Struct reference, got an Indexed reference"
-                    )),
                 }
+                Ok(SignerRef(mem_box))
             }
-            // Otherwise, it's not a struct.
+            Value::IndexedReference(_) => Err(partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "Expected a Struct reference, got an Indexed reference"
+            )),
             other => Err(partial_vm_error!(
                 INTERNAL_TYPE_ERROR,
                 "Expected a Struct, found {:?}",
@@ -1403,27 +1583,24 @@ impl VMValueCast<SignerRef> for Value {
 impl VMValueCast<VectorRef> for Value {
     fn cast(self) -> PartialVMResult<VectorRef> {
         match self {
-            // Direct container case.
             Value::Vec(_) | Value::PrimVec(_) => Ok(VectorRef(MemBox::new(self))),
-            // A reference may also wrap a vector-like value.
-            Value::Reference(r) => match r {
-                Reference::Value(mem_box) => {
+            Value::DirectReference(mem_box) => {
+                {
                     let inner = mem_box.try_borrow()?;
-                    match &*inner {
-                        Value::Vec(_) | Value::PrimVec(_) => Ok(VectorRef(mem_box.ptr_clone())),
-                        _ => Err(partial_vm_error!(
+                    if !matches!(inner.view(), ValueRef::Vec(_) | ValueRef::PrimVec(_)) {
+                        return Err(partial_vm_error!(
                             INTERNAL_TYPE_ERROR,
                             "Expected a vector container in reference, found {:?}",
                             inner
-                        )),
+                        ));
                     }
                 }
-                Reference::Indexed(_) => Err(partial_vm_error!(
-                    INTERNAL_TYPE_ERROR,
-                    "Expected a vector container, got an Indexed reference"
-                )),
-            },
-            // Otherwise, the value isn't a vector-like container.
+                Ok(VectorRef(mem_box))
+            }
+            Value::IndexedReference(_) => Err(partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "Expected a vector container, got an Indexed reference"
+            )),
             other => Err(partial_vm_error!(
                 INTERNAL_TYPE_ERROR,
                 "Expected a vector container, found {:?}",
@@ -1500,7 +1677,7 @@ macro_rules! impl_vec_vm_value_cast {
             fn cast(self) -> PartialVMResult<Vec<$vec_type>> {
                 match self {
                     Value::PrimVec(prim_vec) => match prim_vec {
-                        PrimVec::$prim_vec_type(vec) => Ok(vec),
+                        PrimVec::$prim_vec_type(vec) => Ok(vec.into_vec()),
                         v => Err(partial_vm_error!(INTERNAL_TYPE_ERROR, $error_msg, v)),
                     },
                     v => Err(partial_vm_error!(INTERNAL_TYPE_ERROR, $error_msg, v)),
@@ -1803,6 +1980,124 @@ impl IntegerValue {
 }
 
 // -------------------------------------------------------------------------------------------------
+// Owned Integer Operations
+// -------------------------------------------------------------------------------------------------
+
+macro_rules! owned_integer_op {
+    ($name:ident) => {
+        pub fn $name(self, other: Self) -> PartialVMResult<Self> {
+            let rhs = other.value_as::<IntegerValue>()?;
+            let lhs = self.integer_snapshot()?;
+            self.with_integer_result(lhs.$name(rhs)?)
+        }
+    };
+}
+
+macro_rules! owned_integer_cast {
+    ($name:ident, $variant:ident, $constructor:ident) => {
+        pub fn $name(self) -> PartialVMResult<Self> {
+            if matches!(&self, Value::$variant(_)) {
+                return Ok(self);
+            }
+            let value = self.integer_snapshot()?.$name()?;
+            drop(self);
+            Ok(Self::$constructor(value))
+        }
+    };
+}
+
+impl Value {
+    pub(crate) fn integer_snapshot(&self) -> PartialVMResult<IntegerValue> {
+        Ok(match self {
+            Value::U8(v) => IntegerValue::U8(*v),
+            Value::U16(v) => IntegerValue::U16(*v),
+            Value::U32(v) => IntegerValue::U32(*v),
+            Value::U64(v) => IntegerValue::U64(*v),
+            Value::U128(v) => IntegerValue::U128(**v),
+            Value::U256(v) => IntegerValue::U256(**v),
+            value @ (Value::Invalid
+            | Value::Bool(_)
+            | Value::Address(_)
+            | Value::Vec(_)
+            | Value::PrimVec(_)
+            | Value::Struct(_)
+            | Value::Variant(_)
+            | Value::DirectReference(_)
+            | Value::IndexedReference(_)) => {
+                return Err(partial_vm_error!(
+                    INTERNAL_TYPE_ERROR,
+                    "cannot cast {:?} to integer",
+                    value
+                ));
+            }
+        })
+    }
+
+    pub(crate) fn with_integer_result(self, result: IntegerValue) -> PartialVMResult<Self> {
+        Ok(match (self, result) {
+            (Value::U8(_), IntegerValue::U8(v)) => Value::U8(v),
+            (Value::U16(_), IntegerValue::U16(v)) => Value::U16(v),
+            (Value::U32(_), IntegerValue::U32(v)) => Value::U32(v),
+            (Value::U64(_), IntegerValue::U64(v)) => Value::U64(v),
+            (Value::U128(mut payload), IntegerValue::U128(v)) => {
+                *payload = v;
+                Value::U128(payload)
+            }
+            (Value::U256(mut payload), IntegerValue::U256(v)) => {
+                *payload = v;
+                Value::U256(payload)
+            }
+            (value, result) => {
+                return Err(partial_vm_error!(
+                    INTERNAL_TYPE_ERROR,
+                    "integer result type mismatch: {:?}, {:?}",
+                    value,
+                    result
+                ));
+            }
+        })
+    }
+
+    owned_integer_op!(add_checked);
+
+    owned_integer_op!(sub_checked);
+
+    owned_integer_op!(mul_checked);
+
+    owned_integer_op!(div_checked);
+
+    owned_integer_op!(rem_checked);
+
+    owned_integer_op!(bit_or);
+
+    owned_integer_op!(bit_and);
+
+    owned_integer_op!(bit_xor);
+
+    owned_integer_cast!(cast_u8, U8, u8);
+
+    owned_integer_cast!(cast_u16, U16, u16);
+
+    owned_integer_cast!(cast_u32, U32, u32);
+
+    owned_integer_cast!(cast_u64, U64, u64);
+
+    owned_integer_cast!(cast_u128, U128, u128);
+
+    owned_integer_cast!(cast_u256, U256, u256);
+
+    pub fn shl_checked(self, bits: u8) -> PartialVMResult<Self> {
+        let result = self.integer_snapshot()?.shl_checked(bits)?;
+        self.with_integer_result(result)
+    }
+
+    pub fn shr_checked(self, bits: u8) -> PartialVMResult<Self> {
+        let result = self.integer_snapshot()?.shr_checked(bits)?;
+        self.with_integer_result(result)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
 // Struct Operations
 // -------------------------------------------------------------------------------------------------
 
@@ -1813,14 +2108,20 @@ impl Struct {
         self.0.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn pack<I: IntoIterator<Item = Value>>(input: I) -> Self {
-        let values = input.into_iter().map(MemBox::new).collect::<Vec<_>>();
-        Self::pack_boxed(values)
+        Self::from_cells(input.into_iter().map(MemBox::new))
     }
 
     pub fn pack_boxed(input: Vec<MemBox<Value>>) -> Self {
-        let values = FixedSizeVec(input.into_boxed_slice());
-        Struct(values)
+        Self::from_cells(input)
+    }
+
+    pub fn from_cells(input: impl IntoIterator<Item = MemBox<Value>>) -> Self {
+        Struct(FixedSizeVec(input.into_iter().collect()))
     }
 
     pub fn unpack(self) -> impl Iterator<Item = Value> {
@@ -1835,12 +2136,16 @@ impl Struct {
     pub fn iter(&self) -> std::slice::Iter<'_, MemBox<Value>> {
         self.0.iter()
     }
+
+    pub fn as_slice(&self) -> &[MemBox<Value>] {
+        self.0.as_slice()
+    }
 }
 
 // Implement the `Index` trait to allow immutable indexing.
 impl AsRef<[MemBox<Value>]> for Struct {
     fn as_ref(&self) -> &[MemBox<Value>] {
-        self.0.as_slice()
+        self.as_slice()
     }
 }
 
@@ -1852,36 +2157,49 @@ impl Variant {
     /// Returns the length of the fixed-size vector.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.0.as_ref().1.len()
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn pack<I: IntoIterator<Item = Value>>(tag: VariantTag, input: I) -> Self {
-        let values = input.into_iter().map(MemBox::new).collect::<Vec<_>>();
-        Self::pack_boxed(tag, values)
+        Self::from_cells(tag, input.into_iter().map(MemBox::new))
     }
 
     pub fn pack_boxed<I: IntoIterator<Item = MemBox<Value>>>(tag: VariantTag, input: I) -> Self {
-        let values = FixedSizeVec(input.into_iter().collect::<Vec<_>>().into_boxed_slice());
-        Variant(Box::new((tag, values)))
+        Self::from_cells(tag, input)
     }
 
-    pub fn as_ref(&self) -> (&VariantTag, &FixedSizeVec) {
-        let (tag, fields) = self.0.as_ref();
-        (tag, fields)
+    pub fn from_cells(tag: VariantTag, input: impl IntoIterator<Item = MemBox<Value>>) -> Self {
+        Variant(TaggedThinSlice::from_vec(tag, input.into_iter().collect()))
+    }
+
+    pub fn tag(&self) -> VariantTag {
+        self.0.tag()
+    }
+
+    pub fn as_ref(&self) -> (VariantTag, &[MemBox<Value>]) {
+        (self.tag(), self.as_slice())
     }
 
     /// Returns an iterator over the fields
     pub fn iter(&self) -> std::slice::Iter<'_, MemBox<Value>> {
-        self.0.as_ref().1.iter()
+        self.as_slice().iter()
+    }
+
+    pub fn as_slice(&self) -> &[MemBox<Value>] {
+        self.0.as_slice()
     }
 
     pub fn unpack(self) -> impl Iterator<Item = Value> {
-        let (_tag, fields) = *self.0;
+        let (_tag, fields) = self.0.into_parts();
         fields.into_iter().map(|value| value.take())
     }
 
     pub fn check_tag(&self, expected_tag: VariantTag) -> PartialVMResult<()> {
-        let variant_tag = self.0.as_ref().0;
+        let variant_tag = self.tag();
         if expected_tag != variant_tag {
             Err(partial_vm_error!(
                 VARIANT_TAG_MISMATCH,
@@ -1925,21 +2243,12 @@ fn checked_range<T>(v: &[T], i: usize, j: usize) -> PartialVMResult<&[T]> {
     v.get(i..j).ok_or_else(|| range_out_of_bounds(i, j, len))
 }
 
-fn replace_range_impl<T>(v: &mut Vec<T>, i: usize, j: usize, mut other: Vec<T>) -> Vec<T> {
-    if i == 0 && j == v.len() {
-        return std::mem::replace(v, other);
-    }
-    if other.len() == j.saturating_sub(i) {
-        if let Some(range) = v.get_mut(i..j) {
-            range.swap_with_slice(&mut other);
-        }
-        return other;
-    }
-    v.splice(i..j, other).collect()
+fn replace_range_impl<T>(v: &mut ThinVec<T>, i: usize, j: usize, other: ThinVec<T>) -> ThinVec<T> {
+    v.replace_range(i, j, other)
 }
 
-fn check_elem_layout(specialization: VectorSpecialization, v: &Value) -> PartialVMResult<()> {
-    use PrimVec as PV;
+fn check_elem_layout(specialization: VectorSpecialization, v: ValueRef<'_>) -> PartialVMResult<()> {
+    use PrimVecRef as PV;
     use VectorSpecialization as S;
     // Mirrors the original type-based check: a container value expects a `Container` element, and
     // each primitive-vector value expects its own primitive specialization. The specialization is
@@ -1960,27 +2269,28 @@ fn check_elem_layout(specialization: VectorSpecialization, v: &Value) -> Partial
         };
     }
     match v {
-        Value::Vec(_) => expect!(S::Container),
-        Value::PrimVec(PV::VecU8(_)) => expect!(S::U8),
-        Value::PrimVec(PV::VecU16(_)) => expect!(S::U16),
-        Value::PrimVec(PV::VecU32(_)) => expect!(S::U32),
-        Value::PrimVec(PV::VecU64(_)) => expect!(S::U64),
-        Value::PrimVec(PV::VecU128(_)) => expect!(S::U128),
-        Value::PrimVec(PV::VecU256(_)) => expect!(S::U256),
-        Value::PrimVec(PV::VecBool(_)) => expect!(S::Bool),
-        Value::PrimVec(PV::VecAddress(_)) => expect!(S::Address),
-        Value::U8(_)
-        | Value::U16(_)
-        | Value::U32(_)
-        | Value::U64(_)
-        | Value::U128(_)
-        | Value::U256(_)
-        | Value::Bool(_)
-        | Value::Address(_)
-        | Value::Struct(_)
-        | Value::Variant(_)
-        | Value::Invalid
-        | Value::Reference(_) => Err(partial_vm_error!(
+        ValueRef::Vec(_) => expect!(S::Container),
+        ValueRef::PrimVec(PV::VecU8(_)) => expect!(S::U8),
+        ValueRef::PrimVec(PV::VecU16(_)) => expect!(S::U16),
+        ValueRef::PrimVec(PV::VecU32(_)) => expect!(S::U32),
+        ValueRef::PrimVec(PV::VecU64(_)) => expect!(S::U64),
+        ValueRef::PrimVec(PV::VecU128(_)) => expect!(S::U128),
+        ValueRef::PrimVec(PV::VecU256(_)) => expect!(S::U256),
+        ValueRef::PrimVec(PV::VecBool(_)) => expect!(S::Bool),
+        ValueRef::PrimVec(PV::VecAddress(_)) => expect!(S::Address),
+        ValueRef::U8(_)
+        | ValueRef::U16(_)
+        | ValueRef::U32(_)
+        | ValueRef::U64(_)
+        | ValueRef::U128(_)
+        | ValueRef::U256(_)
+        | ValueRef::Bool(_)
+        | ValueRef::Address(_)
+        | ValueRef::Struct(_)
+        | ValueRef::Variant(_)
+        | ValueRef::Invalid
+        | ValueRef::DirectReference(_)
+        | ValueRef::IndexedReference(_) => Err(partial_vm_error!(
             UNKNOWN_INVARIANT_VIOLATION_ERROR,
             "value {:?} is not a vector",
             v
@@ -1995,7 +2305,9 @@ macro_rules! match_vec_ref_container {
         vec $r_vec:ident => $vec_expr:expr;
     ) => {
         match $vec.0 {
-            VectorMatch::PrimVec(prim_vec) => match_prim_vec!(&mut *prim_vec, $r, $prim_expr),
+            VectorMatch::PrimVec(prim_vec) => {
+                match_prim_vec!(PrimVecMut, prim_vec, $r, $prim_expr)
+            }
             VectorMatch::Vec($r_vec) => $vec_expr,
         }
     };
@@ -2006,7 +2318,9 @@ macro_rules! match_vec_ref_container {
         vec $r_vec:ident => $vec_expr:expr;
     ) => {
         match $vec.0 {
-            VectorMatch::PrimVec(prim_vec) => match_prim_vec!(&*prim_vec, $r, $prim_expr),
+            VectorMatch::PrimVec(prim_vec) => {
+                match_prim_vec!(PrimVecRef, prim_vec, $r, $prim_expr)
+            }
             VectorMatch::Vec($r_vec) => $vec_expr,
         }
     };
@@ -2016,7 +2330,7 @@ impl VectorMatchRef<'_> {
     fn len(&self) -> usize {
         match &self.0 {
             VectorMatch::Vec(vec) => vec.len(),
-            VectorMatch::PrimVec(mem_box) => mem_box.len(),
+            VectorMatch::PrimVec(prim_vec) => (*prim_vec).len(),
         }
     }
 
@@ -2030,7 +2344,9 @@ impl VectorMatchRefMut<'_> {
     fn len(&self) -> usize {
         match &self.0 {
             VectorMatch::Vec(vec) => vec.len(),
-            VectorMatch::PrimVec(mem_box) => mem_box.len(),
+            VectorMatch::PrimVec(prim_vec) => {
+                match_prim_vec!(PrimVecMut, prim_vec, items, items.len())
+            }
         }
     }
 
@@ -2040,18 +2356,26 @@ impl VectorMatchRefMut<'_> {
     }
 }
 
-// A custom type that holds both the outer borrow and the inner borrow.
+// A custom type that holds the vector's shared borrow.
 pub struct VecU8Ref<'a> {
-    // The outer borrow (of the Value) must be kept alive.
-    _outer: std::cell::Ref<'a, Value>,
-    // The inner borrow (of the PrimVec) is mapped to a &Vec<u8>.
-    inner: std::cell::Ref<'a, Vec<u8>>,
+    guard: MemBoxRef<'a>,
+}
+
+impl VecU8Ref<'_> {
+    pub fn as_slice(&self) -> &[u8] {
+        self
+    }
 }
 
 impl std::ops::Deref for VecU8Ref<'_> {
-    type Target = Vec<u8>;
+    type Target = [u8];
+
+    #[allow(clippy::unreachable)]
     fn deref(&self) -> &Self::Target {
-        &self.inner
+        let ValueRef::PrimVec(PrimVecRef::VecU8(vec)) = self.guard.view() else {
+            unreachable!("INTERNAL PANIC: Value changed between matching and borrowing.");
+        };
+        vec.as_slice()
     }
 }
 
@@ -2075,8 +2399,8 @@ impl VectorRef {
     }
 
     fn elem_len_specialized(&self, specialization: VectorSpecialization) -> PartialVMResult<usize> {
-        let value = &*self.0.try_borrow()?;
-        check_elem_layout(specialization, value)?;
+        let value = self.0.try_borrow()?;
+        check_elem_layout(specialization, value.view())?;
         Ok(value.vector_ref()?.len())
     }
 
@@ -2090,8 +2414,8 @@ impl VectorRef {
         specialization: VectorSpecialization,
         capacity: u64,
     ) -> PartialVMResult<()> {
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
         let vec = value.vector_mut_ref()?;
         let size = vec.len();
 
@@ -2115,20 +2439,14 @@ impl VectorRef {
     /// elements outside the range.
     pub fn keep_range(&self, start: usize, end: usize, type_param: &Type) -> PartialVMResult<()> {
         let specialization = VectorSpecialization::try_from(type_param)?;
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
         let vec = value.vector_mut_ref()?;
         check_vector_range(start, end, vec.len())?;
         match_vec_ref_container!(
             (mut vec)
-            prim r => {
-                r.truncate(end);
-                drop(r.drain(..start));
-            };
-            vec r => {
-                r.truncate(end);
-                drop(r.drain(..start));
-            };
+            prim r => r.keep_range(start, end);
+            vec r => r.keep_range(start, end);
         );
         Ok(())
     }
@@ -2136,8 +2454,8 @@ impl VectorRef {
     /// Reverses `v` in place.
     pub fn reverse(&self, type_param: &Type) -> PartialVMResult<()> {
         let specialization = VectorSpecialization::try_from(type_param)?;
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
         let vec = value.vector_mut_ref()?;
         match_vec_ref_container!(
             (mut vec)
@@ -2151,13 +2469,14 @@ impl VectorRef {
     /// deep-copied.
     pub fn copy_range(&self, i: usize, j: usize, type_param: &Type) -> PartialVMResult<Value> {
         let specialization = VectorSpecialization::try_from(type_param)?;
-        let value = &*self.0.try_borrow()?;
-        check_elem_layout(specialization, value)?;
+        let value = self.0.try_borrow()?;
+        check_elem_layout(specialization, value.view())?;
         Ok(match value.vector_ref()?.0 {
             VectorMatch::PrimVec(prim_vec) => Value::PrimVec(map_prim_vec!(
+                PrimVecRef,
                 prim_vec,
                 items,
-                checked_range(items, i, j)?.to_vec()
+                checked_range(items, i, j)?.iter().cloned().collect()
             )),
             VectorMatch::Vec(items) => Value::Vec(
                 checked_range(items, i, j)?
@@ -2179,10 +2498,10 @@ impl VectorRef {
         capacity: u64,
     ) -> PartialVMResult<Value> {
         let specialization = VectorSpecialization::try_from(type_param)?;
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
         let Vector(other) = other;
-        check_elem_layout(specialization, &other)?;
+        check_elem_layout(specialization, other.view())?;
 
         let other_len = other.vector_ref()?.len();
         let len = value.vector_mut_ref()?.len();
@@ -2210,9 +2529,11 @@ impl VectorRef {
                 "vector::splice called on mismatched or non-vector containers"
             )
         };
-        match (value, other) {
-            (Value::PrimVec(vec), Value::PrimVec(other_vec)) => {
+        match (value.vector_mut_ref()?.0, other) {
+            (VectorMatch::PrimVec(vec), Value::PrimVec(other_vec)) => {
                 Ok(Value::PrimVec(map_prim_vec_pair!(
+                    PrimVecMut,
+                    PrimVec,
                     vec,
                     other_vec,
                     items,
@@ -2221,49 +2542,23 @@ impl VectorRef {
                     mismatch()
                 )?))
             }
-            (Value::Vec(vec), Value::Vec(other_vec)) => {
+            (VectorMatch::Vec(vec), Value::Vec(other_vec)) => {
                 Ok(Value::Vec(replace_range_impl(vec, i, j, other_vec)))
             }
             _ => Err(mismatch()),
         }
     }
 
-    pub fn as_bytes_ref(&self) -> PartialVMResult<std::cell::Ref<'_, Vec<u8>>> {
-        let borrowed = self.0.try_borrow()?;
-        match &*borrowed {
-            Value::PrimVec(PrimVec::VecU8(_)) => {
-                #[allow(clippy::unreachable)]
-                // We just checked the type, so this match should always succeed. If it fails, who knows:
-                // we should just panic full stop.
-                Ok(std::cell::Ref::map(borrowed, |value| {
-                    match value {
-                        Value::PrimVec(PrimVec::VecU8(vec)) => vec,
-                        // We already checked, but provide a safe fallback
-                        _ => unreachable!(
-                            "INTERNAL PANIC: Value changed between matching and borrowing."
-                        ),
-                    }
-                }))
-            }
-            Value::PrimVec(_)
-            | Value::Invalid
-            | Value::U8(_)
-            | Value::U16(_)
-            | Value::U32(_)
-            | Value::U64(_)
-            | Value::U128(_)
-            | Value::U256(_)
-            | Value::Bool(_)
-            | Value::Address(_)
-            | Value::Vec(_)
-            | Value::Struct(_)
-            | Value::Variant(_)
-            | Value::Reference(_) => Err(partial_vm_error!(
+    pub fn as_bytes_ref(&self) -> PartialVMResult<VecU8Ref<'_>> {
+        let guard = self.0.try_borrow()?;
+        if !matches!(guard.view(), ValueRef::PrimVec(PrimVecRef::VecU8(_))) {
+            return Err(partial_vm_error!(
                 INTERNAL_TYPE_ERROR,
                 "expected vector<u8>, found {:?}",
                 self
-            )),
+            ));
         }
+        Ok(VecU8Ref { guard })
     }
 
     pub fn pop(&self, type_param: &Type) -> PartialVMResult<Value> {
@@ -2274,8 +2569,8 @@ impl VectorRef {
         &self,
         specialization: VectorSpecialization,
     ) -> PartialVMResult<Value> {
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
 
         macro_rules! pop_vec_item {
             ($items:expr, $value:ident, $rhs:expr) => {
@@ -2289,7 +2584,7 @@ impl VectorRef {
             };
         }
 
-        use PrimVec as PV;
+        use PrimVecMut as PV;
         use VectorMatch as V;
 
         match value.vector_mut_ref()?.0 {
@@ -2300,7 +2595,9 @@ impl VectorRef {
             V::PrimVec(PV::VecU128(xs)) => pop_vec_item!(xs, x, Value::U128(Box::new(x))),
             V::PrimVec(PV::VecU256(xs)) => pop_vec_item!(xs, x, Value::U256(Box::new(x))),
             V::PrimVec(PV::VecBool(xs)) => pop_vec_item!(xs, x, Value::Bool(x)),
-            V::PrimVec(PV::VecAddress(xs)) => pop_vec_item!(xs, x, Value::Address(Box::new(x))),
+            V::PrimVec(PV::VecAddress(xs)) => {
+                pop_vec_item!(xs, x, Value::Address(Box::new(x)))
+            }
             V::Vec(items) => pop_vec_item!(items, value, value.take()),
         }
     }
@@ -2315,8 +2612,8 @@ impl VectorRef {
         idx2: usize,
         specialization: VectorSpecialization,
     ) -> PartialVMResult<()> {
-        let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(specialization, value)?;
+        let mut value = self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value.view())?;
 
         macro_rules! swap {
             ($v: expr) => {{
@@ -2329,7 +2626,7 @@ impl VectorRef {
             }};
         }
 
-        use PrimVec as PV;
+        use PrimVecMut as PV;
         use VectorMatch as V;
 
         match value.vector_mut_ref()?.0 {
@@ -2483,7 +2780,7 @@ impl Vector {
         specialization: VectorSpecialization,
         expected_num: u64,
     ) -> PartialVMResult<Vec<Value>> {
-        check_elem_layout(specialization, &self.0)?;
+        check_elem_layout(specialization, self.0.view())?;
 
         use PrimVec as PV;
         use Value as V;
@@ -2494,9 +2791,14 @@ impl Vector {
             V::PrimVec(PV::VecU32(xs)) => take_and_map!(xs, Value::U32),
             V::PrimVec(PV::VecU64(xs)) => take_and_map!(xs, Value::U64),
             V::PrimVec(PV::VecU128(xs)) => take_and_map!(xs, |x| Value::U128(Box::new(x))),
-            V::PrimVec(PV::VecU256(xs)) => take_and_map!(xs, |x| Value::U256(Box::new(x))),
+            // In-place collection reuses the U256 buffer to limit peak memory.
+            V::PrimVec(PV::VecU256(xs)) => {
+                take_and_map!(xs.into_vec(), |x| Value::U256(Box::new(x)))
+            }
             V::PrimVec(PV::VecBool(xs)) => take_and_map!(xs, Value::Bool),
-            V::PrimVec(PV::VecAddress(xs)) => take_and_map!(xs, |x| Value::Address(Box::new(x))),
+            V::PrimVec(PV::VecAddress(xs)) => {
+                take_and_map!(xs, |x| Value::Address(Box::new(x)))
+            }
             V::Vec(items) => items.into_iter().map(|v| v.take()).collect(),
             value => {
                 return Err(partial_vm_error!(
@@ -2521,9 +2823,9 @@ impl Vector {
 
     #[allow(dead_code)]
     pub fn to_vec_u8(self) -> PartialVMResult<Vec<u8>> {
-        check_elem_layout(VectorSpecialization::U8, &self.0)?;
+        check_elem_layout(VectorSpecialization::U8, self.0.view())?;
         if let Value::PrimVec(PrimVec::VecU8(xs)) = self.0 {
-            Ok(xs.into_iter().collect())
+            Ok(xs.into_vec())
         } else {
             Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
@@ -2568,7 +2870,7 @@ impl GlobalValueImpl {
                         "global value is not empty"
                     ));
                 }
-                if !matches!(&*container.try_borrow()?, Value::Struct(_)) {
+                if !matches!(container.try_borrow()?.view(), ValueRef::Struct(_)) {
                     return Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "global value is not a struct: {:#?}",
@@ -2602,14 +2904,14 @@ impl GlobalValueImpl {
         match self {
             Self::Empty => Err(partial_vm_error!(MISSING_DATA)),
             GlobalValueImpl::Filled(container) => {
-                if !matches!(&*container.try_borrow()?, Value::Struct(_)) {
+                if !matches!(container.try_borrow()?.view(), ValueRef::Struct(_)) {
                     return Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "borrow_global: global value is not a struct: {:#?}",
                         container.try_borrow()?
                     ));
                 }
-                Ok(Value::Reference(Reference::Value(container.ptr_clone())))
+                Ok(Value::direct_reference(container.ptr_clone()))
             }
         }
     }
@@ -2631,7 +2933,8 @@ impl GlobalValueImpl {
                 | Value::Vec(_)
                 | Value::PrimVec(_)
                 | Value::Variant(_)
-                | Value::Reference(_)) => {
+                | Value::DirectReference(_)
+                | Value::IndexedReference(_)) => {
                     return Err(partial_vm_error!(
                         INTERNAL_TYPE_ERROR,
                         "global value is not a struct: {:#?}",
@@ -2694,58 +2997,89 @@ where
     write!(f, "]")
 }
 
-impl Display for Value {
+fn display_fixed_size_items(items: &[MemBox<Value>], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Struct(")?;
+    display_list_of_items(items.iter().map(|mb| mb.borrow()), f)?;
+    write!(f, ")")
+}
+
+impl Display for ValueRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::Invalid => write!(f, "Invalid"),
+        match *self {
+            ValueRef::Invalid => write!(f, "Invalid"),
             // Primitives
-            Value::U8(x) => write!(f, "U8({})", x),
-            Value::U16(x) => write!(f, "U16({})", x),
-            Value::U32(x) => write!(f, "U32({})", x),
-            Value::U64(x) => write!(f, "U64({})", x),
-            Value::U128(x) => write!(f, "U128({})", x),
-            Value::U256(x) => write!(f, "U256({})", x),
-            Value::Bool(x) => write!(f, "Bool({})", x),
-            Value::Address(addr) => write!(f, "Address({})", addr.short_str_lossless()),
+            ValueRef::U8(x) => write!(f, "U8({})", x),
+            ValueRef::U16(x) => write!(f, "U16({})", x),
+            ValueRef::U32(x) => write!(f, "U32({})", x),
+            ValueRef::U64(x) => write!(f, "U64({})", x),
+            ValueRef::U128(x) => write!(f, "U128({})", x),
+            ValueRef::U256(x) => write!(f, "U256({})", x),
+            ValueRef::Bool(x) => write!(f, "Bool({})", x),
+            ValueRef::Address(addr) => write!(f, "Address({})", addr.short_str_lossless()),
 
             // Containers
-            Value::Vec(vec) => {
+            ValueRef::Vec(vec) => {
                 write!(f, "Vec(")?;
                 display_list_of_items(vec.iter().map(|v| v.borrow()), f)?;
                 write!(f, "])")
             }
-            Value::PrimVec(prim_vec) => write!(f, "PrimVec({})", prim_vec),
-            Value::Struct(s) => write!(f, "Struct({})", s.0),
-            Value::Variant(var) => {
+            ValueRef::PrimVec(prim_vec) => write!(f, "PrimVec({})", prim_vec),
+            ValueRef::Struct(s) => write!(f, "Struct({})", s.0),
+            ValueRef::Variant(var) => {
                 let (tag, fields) = var.as_ref();
-                write!(f, "Variant(tag: {}, fields: {})", tag, fields)
+                write!(f, "Variant(tag: {}, fields: ", tag)?;
+                display_fixed_size_items(fields, f)?;
+                write!(f, ")")
             }
 
             // References
-            Value::Reference(r) => write!(f, "Reference({})", r),
+            ValueRef::DirectReference(r) => {
+                write!(f, "Reference({})", ReferenceRef::Value(r))
+            }
+            ValueRef::IndexedReference(r) => {
+                write!(f, "Reference({})", ReferenceRef::Indexed(r))
+            }
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.view(), f)
+    }
+}
+
+impl Display for MemBoxRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.view(), f)
+    }
+}
+
+impl Display for PrimVecRef<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        macro_rules! display_items {
+            ($name:expr, $items:expr) => {{
+                write!(f, "{}(", $name)?;
+                display_list_of_items($items.iter(), f)?;
+                write!(f, ")")
+            }};
+        }
+        match self {
+            PrimVecRef::VecU8(items) => display_items!("VecU8", items),
+            PrimVecRef::VecU16(items) => display_items!("VecU16", items),
+            PrimVecRef::VecU32(items) => display_items!("VecU32", items),
+            PrimVecRef::VecU64(items) => display_items!("VecU64", items),
+            PrimVecRef::VecU128(items) => display_items!("VecU128", items),
+            PrimVecRef::VecU256(items) => display_items!("VecU256", items),
+            PrimVecRef::VecBool(items) => display_items!("VecBool", items),
+            PrimVecRef::VecAddress(items) => display_items!("VecAddress", items),
         }
     }
 }
 
 impl Display for PrimVec {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        macro_rules! display_items {
-            ($name:expr, $items:expr) => {{
-                write!(f, "{}(", $name)?;
-                display_list_of_items($items, f)?;
-                write!(f, ")")
-            }};
-        }
-        match self {
-            PrimVec::VecU8(items) => display_items!("VecU8", items),
-            PrimVec::VecU16(items) => display_items!("VecU16", items),
-            PrimVec::VecU32(items) => display_items!("VecU32", items),
-            PrimVec::VecU64(items) => display_items!("VecU64", items),
-            PrimVec::VecU128(items) => display_items!("VecU128", items),
-            PrimVec::VecU256(items) => display_items!("VecU256", items),
-            PrimVec::VecBool(items) => display_items!("VecBool", items),
-            PrimVec::VecAddress(items) => display_items!("VecAddress", items),
-        }
+        Display::fmt(&self.as_ref(), f)
     }
 }
 
@@ -2753,28 +3087,33 @@ impl Display for FixedSizeVec {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         // Display the struct as a list of its fields.
         // Each field is a MemBox<Value>; we borrow the inner value to display it.
-        write!(f, "Struct(")?;
-        display_list_of_items(self.0.iter().map(|mb| mb.borrow()), f)?;
-        write!(f, ")")
+        display_fixed_size_items(self.as_slice(), f)
+    }
+}
+
+impl Display for ReferenceRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReferenceRef::Value(mem_box) => write!(f, "{}", mem_box.borrow()),
+            ReferenceRef::Indexed(index_ref) => {
+                let guard = index_ref.0.borrow();
+                let ValueRef::PrimVec(vec) = guard.view() else {
+                    return Err(fmt::Error);
+                };
+                match_prim_vec!(
+                    PrimVecRef,
+                    vec,
+                    vec,
+                    write!(f, "{}", vec.safe_get(index_ref.1).map_err(|_| fmt::Error)?)
+                )
+            }
+        }
     }
 }
 
 impl Display for Reference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Reference::Value(mem_box) => write!(f, "{}", mem_box.borrow()),
-            Reference::Indexed(index_ref) => {
-                let (vec, ndx) = index_ref.as_ref();
-                let Value::PrimVec(vec) = &*vec.borrow() else {
-                    return Err(fmt::Error);
-                };
-                match_prim_vec!(
-                    vec,
-                    vec,
-                    write!(f, "{}", vec.safe_get(*ndx).map_err(|_| fmt::Error)?)
-                )
-            }
-        }
+        Display::fmt(&self.as_ref(), f)
     }
 }
 
@@ -2879,38 +3218,42 @@ pub mod debug {
         Ok(())
     }
 
-    fn print_value_impl<B: Write>(buf: &mut B, val: &Value) -> PartialVMResult<()> {
+    fn print_reference<B: Write>(buf: &mut B, reference: ReferenceRef<'_>) -> PartialVMResult<()> {
+        debug_write!(buf, "(&) ");
+        let value = reference.copy_value().read_ref()?;
+        print_value_impl(buf, value.view())
+    }
+
+    fn print_value_impl<B: Write>(buf: &mut B, val: ValueRef<'_>) -> PartialVMResult<()> {
         match val {
-            Value::Invalid => print_invalid(buf),
-            Value::U8(x) => print_u8(buf, x),
-            Value::U16(x) => print_u16(buf, x),
-            Value::U32(x) => print_u32(buf, x),
-            Value::U64(x) => print_u64(buf, x),
-            Value::U128(x) => print_u128(buf, x),
-            Value::U256(x) => print_u256(buf, x),
-            Value::Bool(x) => print_bool(buf, x),
-            Value::Address(x) => print_address(buf, x),
-            Value::Reference(r) => {
-                debug_write!(buf, "(&) ");
-                print_value_impl(buf, &r.copy_value().read_ref()?)
-            }
-            Value::Vec(items) => print_list(buf, "[", items.iter(), print_box_value_impl, "]"),
-            Value::PrimVec(prim_vec) => match prim_vec {
-                PrimVec::VecU8(items) => print_list(buf, "[", items.iter(), print_u8, "]"),
-                PrimVec::VecU16(items) => print_list(buf, "[", items.iter(), print_u16, "]"),
-                PrimVec::VecU32(items) => print_list(buf, "[", items.iter(), print_u32, "]"),
-                PrimVec::VecU64(items) => print_list(buf, "[", items.iter(), print_u64, "]"),
-                PrimVec::VecU128(items) => print_list(buf, "[", items.iter(), print_u128, "]"),
-                PrimVec::VecU256(u256s) => print_list(buf, "[", u256s.iter(), print_u256, "]"),
-                PrimVec::VecBool(items) => print_list(buf, "[", items.iter(), print_bool, "]"),
-                PrimVec::VecAddress(items) => {
+            ValueRef::Invalid => print_invalid(buf),
+            ValueRef::U8(x) => print_u8(buf, &x),
+            ValueRef::U16(x) => print_u16(buf, &x),
+            ValueRef::U32(x) => print_u32(buf, &x),
+            ValueRef::U64(x) => print_u64(buf, &x),
+            ValueRef::U128(x) => print_u128(buf, x),
+            ValueRef::U256(x) => print_u256(buf, x),
+            ValueRef::Bool(x) => print_bool(buf, &x),
+            ValueRef::Address(x) => print_address(buf, x),
+            ValueRef::DirectReference(r) => print_reference(buf, ReferenceRef::Value(r)),
+            ValueRef::IndexedReference(r) => print_reference(buf, ReferenceRef::Indexed(r)),
+            ValueRef::Vec(items) => print_list(buf, "[", items.iter(), print_box_value_impl, "]"),
+            ValueRef::PrimVec(prim_vec) => match prim_vec {
+                PrimVecRef::VecU8(items) => print_list(buf, "[", items.iter(), print_u8, "]"),
+                PrimVecRef::VecU16(items) => print_list(buf, "[", items.iter(), print_u16, "]"),
+                PrimVecRef::VecU32(items) => print_list(buf, "[", items.iter(), print_u32, "]"),
+                PrimVecRef::VecU64(items) => print_list(buf, "[", items.iter(), print_u64, "]"),
+                PrimVecRef::VecU128(items) => print_list(buf, "[", items.iter(), print_u128, "]"),
+                PrimVecRef::VecU256(u256s) => print_list(buf, "[", u256s.iter(), print_u256, "]"),
+                PrimVecRef::VecBool(items) => print_list(buf, "[", items.iter(), print_bool, "]"),
+                PrimVecRef::VecAddress(items) => {
                     print_list(buf, "[", items.iter(), print_address, "]")
                 }
             },
-            Value::Struct(fields) => {
+            ValueRef::Struct(fields) => {
                 print_list(buf, "{ ", fields.iter(), print_box_value_impl, " }")
             }
-            Value::Variant(variant_) => {
+            ValueRef::Variant(variant_) => {
                 let (tag, fields) = variant_.as_ref();
                 print_list(
                     buf,
@@ -2926,7 +3269,7 @@ pub mod debug {
     #[allow(clippy::borrowed_box)]
     fn print_box_value_impl<B: Write>(buf: &mut B, val: &MemBox<Value>) -> PartialVMResult<()> {
         let val_ref = val.try_borrow()?;
-        print_value_impl(buf, &val_ref)
+        print_value_impl(buf, val_ref.view())
     }
 
     fn print_list<'a, B, I, X, F>(
@@ -2963,43 +3306,39 @@ pub mod debug {
         // REVIEW: The number of spaces in the indent is currently hard coded.
         for (idx, val) in stack_frame.iter().enumerate() {
             debug_write!(buf, "            [{}] ", idx);
-            let val_ref = val.try_borrow()?;
-            print_value_impl(buf, &val_ref)?;
+            let val_ref = val.borrow();
+            print_value_impl(buf, val_ref.view())?;
             debug_writeln!(buf);
         }
         Ok(())
     }
 
     pub fn print_value<B: Write>(buf: &mut B, val: &Value) -> PartialVMResult<()> {
-        print_value_impl(buf, val)
+        print_value_impl(buf, val.view())
     }
 }
 
-/***************************************************************************************
- *
- * Serialization & Deserialization
- *
- *   BCS implementation for VM values. Note although values are represented as Rust
- *   enums that carry type info in the tags, we should NOT rely on them for
- *   serialization:
- *     1) Depending on the specific internal representation, it may be impossible to
- *        reconstruct the layout from a value. For example, one cannot tell if a general
- *        container is a struct or a value.
- *     2) Even if 1) is not a problem at a certain time, we may change to a different
- *        internal representation that breaks the 1-1 mapping. Extremely speaking, if
- *        we switch to untagged unions one day, none of the type info will be carried
- *        by the value.
- *
- *   Therefore the appropriate & robust way to implement serialization & deserialization
- *   is to involve an explicit representation of the type layout.
- *
- **************************************************************************************/
+// -------------------------------------------------------------------------------------------------
+// Serialization & Deserialization
+// -------------------------------------------------------------------------------------------------
+
+// BCS implementation for VM values. Although values are represented by Rust enums that carry
+// type information in their tags, serialization must not rely on those tags.
+//
+// 1. Depending on the internal representation, it may be impossible to reconstruct the layout
+//    from a value. For example, a general container does not identify its Move type.
+// 2. The internal representation can change and break any one-to-one mapping. An untagged runtime
+//    representation would carry no type information in the value itself.
+//
+// Serialization and deserialization therefore use an explicit representation of the type layout.
 
 use serde::{
     Deserialize,
     de::Error as DeError,
     ser::{Error as SerError, SerializeSeq, SerializeTuple},
 };
+
+struct SerializableCells<'a>(&'a [MemBox<Value>]);
 
 impl Value {
     pub fn simple_deserialize(blob: &[u8], layout: &MoveTypeLayout) -> Option<Value> {
@@ -3027,50 +3366,59 @@ impl Value {
 
 impl serde::Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Value::U8(x) => serializer.serialize_u8(*x),
-            Value::U16(x) => serializer.serialize_u16(*x),
-            Value::U32(x) => serializer.serialize_u32(*x),
-            Value::U64(x) => serializer.serialize_u64(*x),
-            Value::U128(x) => serializer.serialize_u128(**x),
-            Value::U256(x) => x.serialize(serializer),
-            Value::Bool(x) => serializer.serialize_bool(*x),
-            Value::Address(x) => x.serialize(serializer),
+        self.view().serialize(serializer)
+    }
+}
 
-            Value::Struct(struct_) => struct_.0.serialize(serializer),
-            Value::Variant(variant) => {
-                let tag = if variant.0.0 as u64 > VARIANT_TAG_MAX_VALUE {
+impl serde::Serialize for ValueRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            ValueRef::U8(x) => serializer.serialize_u8(x),
+            ValueRef::U16(x) => serializer.serialize_u16(x),
+            ValueRef::U32(x) => serializer.serialize_u32(x),
+            ValueRef::U64(x) => serializer.serialize_u64(x),
+            ValueRef::U128(x) => serializer.serialize_u128(*x),
+            ValueRef::U256(x) => x.serialize(serializer),
+            ValueRef::Bool(x) => serializer.serialize_bool(x),
+            ValueRef::Address(x) => x.serialize(serializer),
+
+            ValueRef::Struct(struct_) => struct_.0.serialize(serializer),
+            ValueRef::Variant(variant) => {
+                let tag = if variant.tag() as u64 > VARIANT_TAG_MAX_VALUE {
                     return Err(serde::ser::Error::custom(format!(
                         "Variant tag {} is greater than the maximum allowed value of {}",
-                        variant.0.0, VARIANT_TAG_MAX_VALUE
+                        variant.tag(),
+                        VARIANT_TAG_MAX_VALUE
                     )));
                 } else {
-                    checked_as!(variant.0.0, u8).map_err(|e| {
+                    checked_as!(variant.tag(), u8).map_err(|e| {
                         serde::ser::Error::custom(format!(
                             "Variant tag {} cannot be safely cast to u8: {:?}",
-                            variant.0.0, e
+                            variant.tag(),
+                            e
                         ))
                     })?
                 };
 
                 let mut t = serializer.serialize_tuple(2)?;
                 t.serialize_element(&tag)?;
-                t.serialize_element(&variant.0.1)?;
+                t.serialize_element(&SerializableCells(variant.as_slice()))?;
                 t.end()
             }
 
-            Value::PrimVec(prim_vec) => prim_vec.serialize(serializer),
+            ValueRef::PrimVec(prim_vec) => prim_vec.serialize(serializer),
 
-            Value::Vec(r) => {
-                let v = r;
+            ValueRef::Vec(v) => {
                 let mut t = serializer.serialize_seq(Some(v.len()))?;
                 for val in v.iter() {
-                    let val = &*val.borrow();
-                    t.serialize_element(val)?;
+                    let val = val.borrow();
+                    t.serialize_element(&val.view())?;
                 }
                 t.end()
             }
-            val @ (Value::Invalid | Value::Reference(_)) => Err(invariant_violation::<S>(format!(
+            val @ (ValueRef::Invalid
+            | ValueRef::DirectReference(_)
+            | ValueRef::IndexedReference(_)) => Err(invariant_violation::<S>(format!(
                 "cannot serialize value {val:?}",
             ))),
         }
@@ -3079,15 +3427,21 @@ impl serde::Serialize for Value {
 
 impl serde::Serialize for PrimVec {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(serializer)
+    }
+}
+
+impl serde::Serialize for PrimVecRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            PrimVec::VecU8(r) => r.serialize(serializer),
-            PrimVec::VecU16(r) => r.serialize(serializer),
-            PrimVec::VecU32(r) => r.serialize(serializer),
-            PrimVec::VecU64(r) => r.serialize(serializer),
-            PrimVec::VecU128(r) => r.serialize(serializer),
-            PrimVec::VecU256(r) => r.serialize(serializer),
-            PrimVec::VecBool(r) => r.serialize(serializer),
-            PrimVec::VecAddress(r) => r.serialize(serializer),
+            PrimVecRef::VecU8(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecU16(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecU32(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecU64(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecU128(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecU256(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecBool(r) => r.as_slice().serialize(serializer),
+            PrimVecRef::VecAddress(r) => r.as_slice().serialize(serializer),
         }
     }
 }
@@ -3095,15 +3449,26 @@ impl serde::Serialize for PrimVec {
 impl serde::Serialize for FixedSizeVec {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut t = serializer.serialize_tuple(self.len())?;
-        for val in self.0.iter() {
-            let val = &*val.borrow();
-            t.serialize_element(val)?;
+        for val in self.iter() {
+            let val = val.borrow();
+            t.serialize_element(&val.view())?;
         }
         t.end()
     }
 }
 
-struct AnnotatedValue<'a, 'b, T1, T2> {
+impl serde::Serialize for SerializableCells<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut t = serializer.serialize_tuple(self.0.len())?;
+        for val in self.0.iter() {
+            let val = val.borrow();
+            t.serialize_element(&val.view())?;
+        }
+        t.end()
+    }
+}
+
+struct AnnotatedValue<'a, 'b, T1, T2: ?Sized> {
     layout: &'a T1,
     val: &'b T2,
 }
@@ -3114,69 +3479,100 @@ fn invariant_violation<S: serde::Serializer>(message: String) -> S::Error {
 
 impl serde::Serialize for AnnotatedValue<'_, '_, MoveTypeLayout, Value> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match (self.layout, self.val) {
-            (MoveTypeLayout::U8, Value::U8(x)) => serializer.serialize_u8(*x),
-            (MoveTypeLayout::U16, Value::U16(x)) => serializer.serialize_u16(*x),
-            (MoveTypeLayout::U32, Value::U32(x)) => serializer.serialize_u32(*x),
-            (MoveTypeLayout::U64, Value::U64(x)) => serializer.serialize_u64(*x),
-            (MoveTypeLayout::U128, Value::U128(x)) => serializer.serialize_u128(**x),
-            (MoveTypeLayout::U256, Value::U256(x)) => x.serialize(serializer),
-            (MoveTypeLayout::Bool, Value::Bool(x)) => serializer.serialize_bool(*x),
-            (MoveTypeLayout::Address, Value::Address(x)) => x.serialize(serializer),
+        let val = self.val.view();
+        (AnnotatedValue {
+            layout: self.layout,
+            val: &val,
+        })
+        .serialize(serializer)
+    }
+}
 
-            (MoveTypeLayout::Struct(struct_layout), Value::Struct(struct_)) => (AnnotatedValue {
-                layout: struct_layout.as_ref(),
-                val: &struct_.0,
-            })
-            .serialize(serializer),
+impl serde::Serialize for AnnotatedValue<'_, '_, MoveTypeLayout, ValueRef<'_>> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.layout, *self.val) {
+            (MoveTypeLayout::U8, ValueRef::U8(x)) => serializer.serialize_u8(x),
+            (MoveTypeLayout::U16, ValueRef::U16(x)) => serializer.serialize_u16(x),
+            (MoveTypeLayout::U32, ValueRef::U32(x)) => serializer.serialize_u32(x),
+            (MoveTypeLayout::U64, ValueRef::U64(x)) => serializer.serialize_u64(x),
+            (MoveTypeLayout::U128, ValueRef::U128(x)) => serializer.serialize_u128(*x),
+            (MoveTypeLayout::U256, ValueRef::U256(x)) => x.serialize(serializer),
+            (MoveTypeLayout::Bool, ValueRef::Bool(x)) => serializer.serialize_bool(x),
+            (MoveTypeLayout::Address, ValueRef::Address(x)) => x.serialize(serializer),
 
-            (MoveTypeLayout::Enum(enum_layout), Value::Variant(entry)) => (AnnotatedValue {
+            (MoveTypeLayout::Struct(struct_layout), ValueRef::Struct(struct_)) => {
+                (AnnotatedValue {
+                    layout: struct_layout.as_ref(),
+                    val: &struct_.0,
+                })
+                .serialize(serializer)
+            }
+
+            (MoveTypeLayout::Enum(enum_layout), ValueRef::Variant(entry)) => (AnnotatedValue {
                 layout: enum_layout.as_ref(),
-                val: entry.0.as_ref(),
+                val: entry,
             })
             .serialize(serializer),
 
-            (MoveTypeLayout::Vector(layout), Value::PrimVec(prim_vec)) => {
+            (MoveTypeLayout::Vector(layout), ValueRef::PrimVec(prim_vec)) => {
                 let layout = layout.as_ref();
                 match (layout, prim_vec) {
-                    (MoveTypeLayout::U8, PrimVec::VecU8(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::U16, PrimVec::VecU16(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::U32, PrimVec::VecU32(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::U64, PrimVec::VecU64(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::U128, PrimVec::VecU128(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::U256, PrimVec::VecU256(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::Bool, PrimVec::VecBool(r)) => r.serialize(serializer),
-                    (MoveTypeLayout::Address, PrimVec::VecAddress(r)) => r.serialize(serializer),
+                    (MoveTypeLayout::U8, PrimVecRef::VecU8(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::U16, PrimVecRef::VecU16(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::U32, PrimVecRef::VecU32(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::U64, PrimVecRef::VecU64(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::U128, PrimVecRef::VecU128(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::U256, PrimVecRef::VecU256(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::Bool, PrimVecRef::VecBool(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
+                    (MoveTypeLayout::Address, PrimVecRef::VecAddress(r)) => {
+                        r.as_slice().serialize(serializer)
+                    }
                     (layout, container) => Err(invariant_violation::<S>(format!(
                         "cannot serialize container {:?} as {:?}",
                         container, layout
                     ))),
                 }
             }
-            (MoveTypeLayout::Vector(layout), Value::Vec(r)) => {
+            (MoveTypeLayout::Vector(layout), ValueRef::Vec(v)) => {
                 let layout = layout.as_ref();
-                let v = r;
                 let mut t = serializer.serialize_seq(Some(v.len()))?;
                 for val in v.iter() {
-                    let val = &*val.borrow();
-                    t.serialize_element(&AnnotatedValue { layout, val })?;
+                    let val = val.borrow();
+                    let val = val.view();
+                    t.serialize_element(&AnnotatedValue { layout, val: &val })?;
                 }
                 t.end()
             }
 
-            (MoveTypeLayout::Signer, Value::Struct(struct_)) => {
+            (MoveTypeLayout::Signer, ValueRef::Struct(struct_)) => {
                 if struct_.len() != 1 {
                     return Err(invariant_violation::<S>(format!(
                         "cannot serialize container as a signer -- expected 1 field got {}",
                         struct_.len()
                     )));
                 }
+                let val = struct_
+                    .safe_get(0)
+                    .map_err(|e| invariant_violation::<S>(e.to_string()))?
+                    .borrow();
+                let val = val.view();
                 (AnnotatedValue {
                     layout: &MoveTypeLayout::Address,
-                    val: &*struct_
-                        .safe_get(0)
-                        .map_err(|e| invariant_violation::<S>(e.to_string()))?
-                        .borrow(),
+                    val: &val,
                 })
                 .serialize(serializer)
             }
@@ -3201,26 +3597,27 @@ impl serde::Serialize for AnnotatedValue<'_, '_, MoveStructLayout, FixedSizeVec>
         }
         let mut t = serializer.serialize_tuple(values.len())?;
         for (field_layout, val) in fields.iter().zip(values.iter()) {
-            let val = &*val.borrow();
+            let val = val.borrow();
+            let val = val.view();
             t.serialize_element(&AnnotatedValue {
                 layout: field_layout,
-                val,
+                val: &val,
             })?;
         }
         t.end()
     }
 }
 
-impl serde::Serialize for AnnotatedValue<'_, '_, MoveEnumLayout, (VariantTag, FixedSizeVec)> {
+impl serde::Serialize for AnnotatedValue<'_, '_, MoveEnumLayout, Variant> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (tag, values) = &self.val;
-        let tag = if *tag as u64 > VARIANT_TAG_MAX_VALUE {
+        let (tag, values) = self.val.as_ref();
+        let tag = if tag as u64 > VARIANT_TAG_MAX_VALUE {
             return Err(serde::ser::Error::custom(format!(
                 "Variant tag {} is greater than the maximum allowed value of {}",
                 tag, VARIANT_TAG_MAX_VALUE
             )));
         } else {
-            checked_as!(*tag, u8).map_err(|e| {
+            checked_as!(tag, u8).map_err(|e| {
                 serde::ser::Error::custom(format!(
                     "Variant tag {} cannot be safely cast to u8: {:?}",
                     tag, e
@@ -3254,7 +3651,7 @@ impl serde::Serialize for AnnotatedValue<'_, '_, MoveEnumLayout, (VariantTag, Fi
 
 struct VariantFields<'a>(&'a [MoveTypeLayout]);
 
-impl<'a> serde::Serialize for AnnotatedValue<'a, '_, VariantFields<'a>, FixedSizeVec> {
+impl<'a> serde::Serialize for AnnotatedValue<'a, '_, VariantFields<'a>, [MemBox<Value>]> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let values = self.val;
         let types = self.layout.0;
@@ -3266,10 +3663,11 @@ impl<'a> serde::Serialize for AnnotatedValue<'a, '_, VariantFields<'a>, FixedSiz
         }
         let mut t = serializer.serialize_tuple(values.len())?;
         for (field_layout, val) in types.iter().zip(values.iter()) {
-            let val = &*val.borrow();
+            let val = val.borrow();
+            let val = val.view();
             t.serialize_element(&AnnotatedValue {
                 layout: field_layout,
-                val,
+                val: &val,
             })?;
         }
         t.end()
@@ -3315,14 +3713,30 @@ impl<'d> serde::de::DeserializeSeed<'d> for SeedWrapper<&MoveTypeLayout> {
 
             L::Vector(layout) => {
                 let value = match layout.as_ref() {
-                    L::U8 => V::PrimVec(PV::VecU8(Vec::deserialize(deserializer)?)),
-                    L::U16 => V::PrimVec(PV::VecU16(Vec::deserialize(deserializer)?)),
-                    L::U32 => V::PrimVec(PV::VecU32(Vec::deserialize(deserializer)?)),
-                    L::U64 => V::PrimVec(PV::VecU64(Vec::deserialize(deserializer)?)),
-                    L::U128 => V::PrimVec(PV::VecU128(Vec::deserialize(deserializer)?)),
-                    L::U256 => V::PrimVec(PV::VecU256(Vec::deserialize(deserializer)?)),
-                    L::Bool => V::PrimVec(PV::VecBool(Vec::deserialize(deserializer)?)),
-                    L::Address => V::PrimVec(PV::VecAddress(Vec::deserialize(deserializer)?)),
+                    L::U8 => V::PrimVec(PV::VecU8(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::U16 => V::PrimVec(PV::VecU16(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::U32 => V::PrimVec(PV::VecU32(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::U64 => V::PrimVec(PV::VecU64(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::U128 => V::PrimVec(PV::VecU128(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::U256 => V::PrimVec(PV::VecU256(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::Bool => V::PrimVec(PV::VecBool(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
+                    L::Address => V::PrimVec(PV::VecAddress(ThinVec::from_vec(Vec::deserialize(
+                        deserializer,
+                    )?))),
                     layout => {
                         // TODO: Box this as part of deserialization to avoid the second iteration?
                         let v = deserializer
@@ -3465,13 +3879,12 @@ impl<'d> serde::de::DeserializeSeed<'d> for &MoveRuntimeVariantFieldLayout<'_> {
     }
 }
 
-/***************************************************************************************
-*
-* Constants
-*
-*   Implementation of deserialization of constant data into a runtime value
-*
-**************************************************************************************/
+// -------------------------------------------------------------------------------------------------
+// Constants
+// -------------------------------------------------------------------------------------------------
+
+// Constant data is deserialized into a runtime value. Only the subset of layouts allowed by the
+// bytecode constant format can be reconstructed here.
 
 impl Value {
     fn constant_sig_token_to_layout(constant_signature: &SignatureToken) -> Option<MoveTypeLayout> {
@@ -3507,40 +3920,40 @@ impl Value {
 // -------------------------------------------------------------------------------------------------
 // Visitors and Views allow for walking and inspecting values, including a depth bound.
 
-impl PrimVec {
+impl PrimVecRef<'_> {
     /// Visit the indexed element, using the provided visitor and depth (or 0 is no depth is
     /// provided).
     fn visit_indexed(
-        &self,
+        self,
         ndx: usize,
         visitor: &mut impl ValueVisitor,
         depth: usize,
     ) -> PartialVMResult<()> {
         match self {
-            PrimVec::VecU8(xs) => visitor.visit_u8(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecU16(xs) => visitor.visit_u16(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecU32(xs) => visitor.visit_u32(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecU64(xs) => visitor.visit_u64(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecU128(xs) => visitor.visit_u128(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecU256(xs) => visitor.visit_u256(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecBool(xs) => visitor.visit_bool(depth, *xs.safe_get(ndx)?),
-            PrimVec::VecAddress(xs) => visitor.visit_address(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU8(xs) => visitor.visit_u8(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU16(xs) => visitor.visit_u16(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU32(xs) => visitor.visit_u32(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU64(xs) => visitor.visit_u64(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU128(xs) => visitor.visit_u128(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecU256(xs) => visitor.visit_u256(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecBool(xs) => visitor.visit_bool(depth, *xs.safe_get(ndx)?),
+            PrimVecRef::VecAddress(xs) => visitor.visit_address(depth, *xs.safe_get(ndx)?),
         }
     }
 }
 
-impl Reference {
-    fn visit_impl(&self, visitor: &mut impl ValueVisitor, depth: usize) -> PartialVMResult<()> {
+impl ReferenceRef<'_> {
+    fn visit_impl(self, visitor: &mut impl ValueVisitor, depth: usize) -> PartialVMResult<()> {
         if visitor.visit_ref(depth)? {
             match self {
-                Reference::Value(mem_box) => mem_box.try_borrow()?.visit_impl(visitor, depth)?,
-                Reference::Indexed(entry) => {
-                    let (vec, ndx) = entry.as_ref();
-                    vec.try_borrow()?.prim_vec_ref()?.visit_indexed(
-                        *ndx,
-                        visitor,
-                        depth.safe_add(1)?,
-                    )?
+                ReferenceRef::Value(mem_box) => {
+                    mem_box.try_borrow()?.view().visit_impl(visitor, depth)?
+                }
+                ReferenceRef::Indexed(entry) => {
+                    let (vec, ndx) = entry;
+                    let vec = vec.try_borrow()?;
+                    vec.prim_vec_ref()?
+                        .visit_indexed(*ndx, visitor, depth.safe_add(1)?)?
                 }
             }
         }
@@ -3548,58 +3961,77 @@ impl Reference {
     }
 }
 
-impl Value {
+impl Reference {
     fn visit_impl(&self, visitor: &mut impl ValueVisitor, depth: usize) -> PartialVMResult<()> {
+        self.as_ref().visit_impl(visitor, depth)
+    }
+}
+
+impl ValueRef<'_> {
+    fn visit_impl(self, visitor: &mut impl ValueVisitor, depth: usize) -> PartialVMResult<()> {
         match self {
-            Value::Invalid => Err(partial_vm_error!(
+            ValueRef::Invalid => Err(partial_vm_error!(
                 UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 "cannot visit invalid value"
             )),
-            Value::U8(val) => visitor.visit_u8(depth, *val),
-            Value::U16(val) => visitor.visit_u16(depth, *val),
-            Value::U32(val) => visitor.visit_u32(depth, *val),
-            Value::U64(val) => visitor.visit_u64(depth, *val),
-            Value::U128(val) => visitor.visit_u128(depth, *val.as_ref()),
-            Value::U256(val) => visitor.visit_u256(depth, *val.as_ref()),
-            Value::Bool(val) => visitor.visit_bool(depth, *val),
-            Value::Address(val) => visitor.visit_address(depth, **val),
-            Value::Reference(r) => r.visit_impl(visitor, depth),
-            Value::Vec(items) => {
+            ValueRef::U8(val) => visitor.visit_u8(depth, val),
+            ValueRef::U16(val) => visitor.visit_u16(depth, val),
+            ValueRef::U32(val) => visitor.visit_u32(depth, val),
+            ValueRef::U64(val) => visitor.visit_u64(depth, val),
+            ValueRef::U128(val) => visitor.visit_u128(depth, *val),
+            ValueRef::U256(val) => visitor.visit_u256(depth, *val),
+            ValueRef::Bool(val) => visitor.visit_bool(depth, val),
+            ValueRef::Address(val) => visitor.visit_address(depth, *val),
+            ValueRef::DirectReference(r) => ReferenceRef::Value(r).visit_impl(visitor, depth),
+            ValueRef::IndexedReference(r) => ReferenceRef::Indexed(r).visit_impl(visitor, depth),
+            ValueRef::Vec(items) => {
                 if visitor.visit_vec(depth, items.len())? {
-                    for item in items {
-                        item.try_borrow()?.visit_impl(visitor, depth.safe_add(1)?)?;
+                    for item in items.iter() {
+                        item.try_borrow()?
+                            .view()
+                            .visit_impl(visitor, depth.safe_add(1)?)?;
                     }
                 }
                 Ok(())
             }
-            Value::PrimVec(prim_vec) => match prim_vec {
-                PrimVec::VecU8(r) => visitor.visit_vec_u8(depth, r),
-                PrimVec::VecU16(r) => visitor.visit_vec_u16(depth, r),
-                PrimVec::VecU32(r) => visitor.visit_vec_u32(depth, r),
-                PrimVec::VecU64(r) => visitor.visit_vec_u64(depth, r),
-                PrimVec::VecU128(r) => visitor.visit_vec_u128(depth, r),
-                PrimVec::VecU256(r) => visitor.visit_vec_u256(depth, r),
-                PrimVec::VecBool(r) => visitor.visit_vec_bool(depth, r),
-                PrimVec::VecAddress(r) => visitor.visit_vec_address(depth, r),
+            ValueRef::PrimVec(prim_vec) => match prim_vec {
+                PrimVecRef::VecU8(r) => visitor.visit_vec_u8(depth, r.as_slice()),
+                PrimVecRef::VecU16(r) => visitor.visit_vec_u16(depth, r.as_slice()),
+                PrimVecRef::VecU32(r) => visitor.visit_vec_u32(depth, r.as_slice()),
+                PrimVecRef::VecU64(r) => visitor.visit_vec_u64(depth, r.as_slice()),
+                PrimVecRef::VecU128(r) => visitor.visit_vec_u128(depth, r.as_slice()),
+                PrimVecRef::VecU256(r) => visitor.visit_vec_u256(depth, r.as_slice()),
+                PrimVecRef::VecBool(r) => visitor.visit_vec_bool(depth, r.as_slice()),
+                PrimVecRef::VecAddress(r) => visitor.visit_vec_address(depth, r.as_slice()),
             },
-            Value::Struct(struct_) => {
+            ValueRef::Struct(struct_) => {
                 if visitor.visit_struct(depth, struct_.len())? {
                     for item in struct_.iter() {
-                        item.try_borrow()?.visit_impl(visitor, depth.safe_add(1)?)?;
+                        item.try_borrow()?
+                            .view()
+                            .visit_impl(visitor, depth.safe_add(1)?)?;
                     }
                 }
                 Ok(())
             }
-            Value::Variant(entry) => {
+            ValueRef::Variant(entry) => {
                 let (_tag, fields) = entry.as_ref();
                 if visitor.visit_struct(depth, fields.len())? {
                     for item in fields.iter() {
-                        item.try_borrow()?.visit_impl(visitor, depth.safe_add(1)?)?;
+                        item.try_borrow()?
+                            .view()
+                            .visit_impl(visitor, depth.safe_add(1)?)?;
                     }
                 }
                 Ok(())
             }
         }
+    }
+}
+
+impl Value {
+    fn visit_impl(&self, visitor: &mut impl ValueVisitor, depth: usize) -> PartialVMResult<()> {
+        self.view().visit_impl(visitor, depth)
     }
 }
 
@@ -3611,7 +4043,7 @@ impl ValueView for Value {
 
 impl ValueView for MemBox<Value> {
     fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
-        self.try_borrow()?.visit_impl(visitor, 0)
+        self.try_borrow()?.view().visit_impl(visitor, 0)
     }
 }
 
@@ -3619,7 +4051,7 @@ impl ValueView for Struct {
     fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
         if visitor.visit_struct(0, self.0.len())? {
             for val in self.0.iter() {
-                val.try_borrow()?.visit_impl(visitor, 1)?;
+                val.try_borrow()?.view().visit_impl(visitor, 1)?;
             }
         }
         Ok(())
@@ -3658,7 +4090,7 @@ macro_rules! impl_container_ref_views {
         $(
             impl ValueView for $type_name {
                 fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
-                    self.0.try_borrow()?.visit_impl(visitor, 0)
+                    self.0.try_borrow()?.view().visit_impl(visitor, 0)
                 }
             }
         )+
@@ -3677,7 +4109,7 @@ impl Struct {
 impl Variant {
     #[allow(clippy::needless_lifetimes)]
     pub fn field_views<'a>(&'a self) -> impl ExactSizeIterator<Item = impl ValueView + 'a> {
-        self.0.as_ref().1.iter()
+        self.iter()
     }
 }
 
@@ -3697,9 +4129,9 @@ impl Vector {
 
         impl ValueView for ElemView<'_> {
             fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
-                match &self.container {
-                    Value::Vec(v) => v.safe_get(self.ndx)?.try_borrow()?.visit(visitor),
-                    Value::PrimVec(v) => v.visit_indexed(self.ndx, visitor, 0),
+                match self.container.view() {
+                    ValueRef::Vec(v) => v.safe_get(self.ndx)?.visit(visitor),
+                    ValueRef::PrimVec(v) => v.visit_indexed(self.ndx, visitor, 0),
                     _ => Err(partial_vm_error!(
                         UNREACHABLE,
                         "Expected a vector value for elem view, got {:?}",
@@ -3721,16 +4153,19 @@ impl Vector {
 impl Reference {
     #[allow(clippy::needless_lifetimes)]
     pub fn value_view<'a>(&'a self) -> impl ValueView + 'a {
-        struct ValueBehindRef<'b>(&'b Reference);
+        struct ValueBehindRef<'b>(ReferenceRef<'b>);
 
-        /// Returns a `value` behind a reference; visiting it visits the underlying vaouel.
-        impl<'b> ValueView for ValueBehindRef<'b> {
+        /// Returns a value behind a reference. Visiting it visits the underlying value.
+        impl ValueView for ValueBehindRef<'_> {
             fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
                 match self.0 {
-                    Reference::Value(mem_box) => mem_box.try_borrow()?.visit_impl(visitor, 0),
-                    Reference::Indexed(entry) => {
-                        let (vec, ndx) = entry.as_ref();
-                        let Value::PrimVec(prim_vec) = &*vec.try_borrow()? else {
+                    ReferenceRef::Value(mem_box) => {
+                        mem_box.try_borrow()?.view().visit_impl(visitor, 0)
+                    }
+                    ReferenceRef::Indexed(entry) => {
+                        let (vec, ndx) = entry;
+                        let vec = vec.try_borrow()?;
+                        let ValueRef::PrimVec(prim_vec) = vec.view() else {
                             return Err(partial_vm_error!(
                                 UNREACHABLE,
                                 "Expected prim vec for indexed reference, got {:?}",
@@ -3743,7 +4178,7 @@ impl Reference {
             }
         }
 
-        ValueBehindRef(self)
+        ValueBehindRef(self.as_ref())
     }
 }
 
@@ -3754,10 +4189,10 @@ impl GlobalValue {
 
         struct Wrapper<'b>(&'b MemBox<Value>);
 
-        impl<'b> ValueView for Wrapper<'b> {
+        impl ValueView for Wrapper<'_> {
             fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
                 let borrowed = self.0.try_borrow()?;
-                let Value::Struct(struct_) = &*borrowed else {
+                let ValueRef::Struct(struct_) = borrowed.view() else {
                     return Err(partial_vm_error!(
                         UNREACHABLE,
                         "Expected a struct value for global value, got {:?}",
@@ -3766,7 +4201,7 @@ impl GlobalValue {
                 };
                 if visitor.visit_struct(0, struct_.len())? {
                     for val in struct_.iter() {
-                        val.try_borrow()?.visit_impl(visitor, 1)?;
+                        val.try_borrow()?.view().visit_impl(visitor, 1)?;
                     }
                 }
                 Ok(())
@@ -3780,165 +4215,60 @@ impl GlobalValue {
     }
 }
 
-// -------------------------------------------------------------------------------------------------
-// Prop Testing
-// -------------------------------------------------------------------------------------------------
-// Random generation of values that fit into a given layout.
-
-#[cfg(all(test, feature = "fuzzing"))]
-pub mod prop {
-    use super::*;
-    use proptest::{collection::vec, prelude::*};
-
-    pub fn value_strategy_with_layout(
-        layout: &MoveTypeLayout,
-    ) -> impl Strategy<Value = Value> + use<> {
-        use MoveTypeLayout as L;
-
-        match layout {
-            L::U8 => any::<u8>().prop_map(Value::u8).boxed(),
-            L::U16 => any::<u16>().prop_map(Value::u16).boxed(),
-            L::U32 => any::<u32>().prop_map(Value::u32).boxed(),
-            L::U64 => any::<u64>().prop_map(Value::u64).boxed(),
-            L::U128 => any::<u128>().prop_map(Value::u128).boxed(),
-            L::U256 => any::<u256::U256>().prop_map(Value::u256).boxed(),
-            L::Bool => any::<bool>().prop_map(Value::bool).boxed(),
-            L::Address => any::<AccountAddress>().prop_map(Value::address).boxed(),
-            L::Signer => any::<AccountAddress>().prop_map(Value::signer).boxed(),
-
-            L::Vector(layout) => match &**layout {
-                L::U8 => vec(any::<u8>(), 0..10).prop_map(Value::vector_u8).boxed(),
-                L::U16 => vec(any::<u16>(), 0..10).prop_map(Value::vector_u16).boxed(),
-                L::U32 => vec(any::<u32>(), 0..10).prop_map(Value::vector_u32).boxed(),
-                L::U64 => vec(any::<u64>(), 0..10).prop_map(Value::vector_u64).boxed(),
-                L::U128 => vec(any::<u128>(), 0..10)
-                    .prop_map(Value::vector_u128)
-                    .boxed(),
-                L::U256 => vec(any::<u256::U256>(), 0..10)
-                    .prop_map(Value::vector_u256)
-                    .boxed(),
-                L::Bool => vec(any::<bool>(), 0..10)
-                    .prop_map(Value::vector_bool)
-                    .boxed(),
-                L::Address => vec(any::<AccountAddress>(), 0..10)
-                    .prop_map(Value::vector_address)
-                    .boxed(),
-                layout => vec(value_strategy_with_layout(layout), 0..10)
-                    .prop_map(|vals| Value::Vec(vals.into_iter().map(MemBox::new).collect()))
-                    .boxed(),
-            },
-
-            L::Struct(struct_layout) => struct_layout
-                .fields()
-                .iter()
-                .map(value_strategy_with_layout)
-                .collect::<Vec<_>>()
-                .prop_map(move |vals| Value::struct_(Struct::pack(vals)))
-                .boxed(),
-
-            L::Enum(enum_layout) => {
-                let MoveEnumLayout(variants) = &**enum_layout;
-                let variant_strategies: Vec<_> = variants
-                    .iter()
-                    .enumerate()
-                    .map(|(tag, field_layouts)| {
-                        let tag = tag as u16;
-                        field_layouts
-                            .iter()
-                            .map(value_strategy_with_layout)
-                            .collect::<Vec<_>>()
-                            .prop_map(move |vals| Value::make_variant(tag, vals))
-                            .boxed()
-                    })
-                    .collect();
-                proptest::strategy::Union::new(variant_strategies).boxed()
-            }
-        }
-    }
-
-    pub fn layout_strategy() -> impl Strategy<Value = MoveTypeLayout> {
-        use MoveTypeLayout as L;
-
-        let leaf = prop_oneof![
-            1 => Just(L::U8),
-            1 => Just(L::U16),
-            1 => Just(L::U32),
-            1 => Just(L::U64),
-            1 => Just(L::U128),
-            1 => Just(L::U256),
-            1 => Just(L::Bool),
-            1 => Just(L::Address),
-            1 => Just(L::Signer),
-        ];
-
-        leaf.prop_recursive(8, 32, 2, |inner| {
-            prop_oneof![
-                1 => inner.clone().prop_map(|layout| L::Vector(Box::new(layout))),
-                1 => vec(inner.clone(), 0..1).prop_map(|f_layouts| {
-                     L::Struct(Box::new(MoveStructLayout::new(f_layouts)))}),
-                1 => vec(vec(inner, 0..3), 1..4).prop_map(|variant_layouts| {
-                     L::Enum(Box::new(MoveEnumLayout(Box::new(variant_layouts))))}),
-            ]
-        })
-    }
-
-    pub fn layout_and_value_strategy() -> impl Strategy<Value = (MoveTypeLayout, Value)> {
-        layout_strategy().no_shrink().prop_flat_map(|layout| {
-            let value_strategy = value_strategy_with_layout(&layout);
-            (Just(layout), value_strategy)
-        })
-    }
-}
-
 use move_core_types::runtime_value::{
     MoveStruct as RuntimeStruct, MoveValue as RuntimeValue, MoveVariant as RuntimeVariant,
 };
 
 impl Value {
     pub fn as_move_value(&self, layout: &MoveTypeLayout) -> PartialVMResult<RuntimeValue> {
+        self.view().as_move_value(layout)
+    }
+}
+
+impl ValueRef<'_> {
+    fn as_move_value(self, layout: &MoveTypeLayout) -> PartialVMResult<RuntimeValue> {
         use MoveTypeLayout as L;
-        use PrimVec as PV;
+        use PrimVecRef as PV;
 
         Ok(match (layout, self) {
-            (L::U8, Value::U8(x)) => RuntimeValue::U8(*x),
-            (L::U16, Value::U16(x)) => RuntimeValue::U16(*x),
-            (L::U32, Value::U32(x)) => RuntimeValue::U32(*x),
-            (L::U64, Value::U64(x)) => RuntimeValue::U64(*x),
-            (L::U128, Value::U128(x)) => RuntimeValue::U128(**x),
-            (L::U256, Value::U256(x)) => RuntimeValue::U256(**x),
-            (L::Bool, Value::Bool(x)) => RuntimeValue::Bool(*x),
-            (L::Address, Value::Address(x)) => RuntimeValue::Address(**x),
+            (L::U8, ValueRef::U8(x)) => RuntimeValue::U8(x),
+            (L::U16, ValueRef::U16(x)) => RuntimeValue::U16(x),
+            (L::U32, ValueRef::U32(x)) => RuntimeValue::U32(x),
+            (L::U64, ValueRef::U64(x)) => RuntimeValue::U64(x),
+            (L::U128, ValueRef::U128(x)) => RuntimeValue::U128(*x),
+            (L::U256, ValueRef::U256(x)) => RuntimeValue::U256(*x),
+            (L::Bool, ValueRef::Bool(x)) => RuntimeValue::Bool(x),
+            (L::Address, ValueRef::Address(x)) => RuntimeValue::Address(*x),
 
-            // Enum variant case with dereferencing the Box.
-            (L::Enum(enum_layout), Value::Variant(entry)) => {
+            // Enum variant case with the tag stored separately from the fields.
+            (L::Enum(enum_layout), ValueRef::Variant(entry)) => {
                 let MoveEnumLayout(variants) = &**enum_layout;
                 let (tag, values) = entry.as_ref();
-                let tag = *tag; // Simply copy the u16 value, no need for dereferencing
                 let field_layouts = variants.safe_get(tag as usize)?;
                 let mut fields = vec![];
                 for (v, field_layout) in values.iter().zip(field_layouts) {
-                    fields.push(v.try_borrow()?.as_move_value(field_layout)?);
+                    fields.push(v.try_borrow()?.view().as_move_value(field_layout)?);
                 }
                 RuntimeValue::Variant(RuntimeVariant { tag, fields })
             }
 
-            // Struct case with direct access to Box
-            (L::Struct(struct_layout), Value::Struct(values)) => {
+            // Struct case with direct access to fixed-size fields.
+            (L::Struct(struct_layout), ValueRef::Struct(values)) => {
                 let mut fields = vec![];
                 for (v, field_layout) in values.iter().zip(struct_layout.fields().iter()) {
-                    fields.push(v.try_borrow()?.as_move_value(field_layout)?);
+                    fields.push(v.try_borrow()?.view().as_move_value(field_layout)?);
                 }
                 RuntimeValue::Struct(RuntimeStruct::new(fields))
             }
 
-            // Vector case with handling different container types
-            (L::Vector(inner_layout), Value::Vec(values)) => RuntimeValue::Vector(
+            // Vector case with handling different container types.
+            (L::Vector(inner_layout), ValueRef::Vec(values)) => RuntimeValue::Vector(
                 values
                     .iter()
-                    .map(|v| v.try_borrow()?.as_move_value(inner_layout.as_ref()))
+                    .map(|v| v.try_borrow()?.view().as_move_value(inner_layout.as_ref()))
                     .collect::<PartialVMResult<_>>()?,
             ),
-            (L::Vector(inner_layout), Value::PrimVec(values)) => {
+            (L::Vector(inner_layout), ValueRef::PrimVec(values)) => {
                 use RuntimeValue as MV;
                 macro_rules! make_vec {
                     ($xs:expr, $ctor:ident) => {
@@ -3982,8 +4312,8 @@ impl Value {
                 }
             }
 
-            // Signer case: just dereferencing the box and checking for address
-            (L::Signer, Value::Struct(values)) => {
+            // Signer case checks both the one-field representation and its address payload.
+            (L::Signer, ValueRef::Struct(values)) => {
                 if values.len() != 1 {
                     return Err(partial_vm_error!(
                         UNREACHABLE,
@@ -3991,8 +4321,9 @@ impl Value {
                         values
                     ));
                 }
-                match &*values.safe_get(0)?.try_borrow()? {
-                    Value::Address(a) => RuntimeValue::Signer(**a),
+                let value = values.safe_get(0)?.try_borrow()?;
+                match value.view() {
+                    ValueRef::Address(a) => RuntimeValue::Signer(*a),
                     v => {
                         return Err(partial_vm_error!(
                             UNREACHABLE,
@@ -4003,6 +4334,12 @@ impl Value {
                 }
             }
 
+            (layout, ValueRef::DirectReference(reference)) => {
+                ReferenceRef::Value(reference).as_move_value(layout)?
+            }
+            (layout, ValueRef::IndexedReference(reference)) => {
+                ReferenceRef::Indexed(reference).as_move_value(layout)?
+            }
             (layout, val) => {
                 return Err(partial_vm_error!(
                     UNREACHABLE,
@@ -4024,27 +4361,34 @@ impl Value {
     /// Converts the value to an annotated move value. This is only needed for tracing and care
     /// should be taken when using this function as it can possibly inflate the size of the value.
     pub fn as_annotated_move_value(&self, layout: &AnnTypeLayout) -> Option<AnnValue> {
+        self.view().as_annotated_move_value(layout)
+    }
+}
+
+impl ValueRef<'_> {
+    fn as_annotated_move_value(self, layout: &AnnTypeLayout) -> Option<AnnValue> {
         use AnnTypeLayout as L;
         use AnnValue as AV;
         match (layout, self) {
-            (L::U8, Value::U8(x)) => Some(AnnValue::U8(*x)),
-            (L::U16, Value::U16(x)) => Some(AnnValue::U16(*x)),
-            (L::U32, Value::U32(x)) => Some(AnnValue::U32(*x)),
-            (L::U64, Value::U64(x)) => Some(AnnValue::U64(*x)),
-            (L::U128, Value::U128(x)) => Some(AnnValue::U128(**x)),
-            (L::U256, Value::U256(x)) => Some(AnnValue::U256(**x)),
-            (L::Bool, Value::Bool(x)) => Some(AnnValue::Bool(*x)),
-            (L::Address, Value::Address(x)) => Some(AnnValue::Address(**x)),
-            (L::Enum(e_layout), Value::Variant(var_box)) => {
+            (L::U8, ValueRef::U8(x)) => Some(AnnValue::U8(x)),
+            (L::U16, ValueRef::U16(x)) => Some(AnnValue::U16(x)),
+            (L::U32, ValueRef::U32(x)) => Some(AnnValue::U32(x)),
+            (L::U64, ValueRef::U64(x)) => Some(AnnValue::U64(x)),
+            (L::U128, ValueRef::U128(x)) => Some(AnnValue::U128(*x)),
+            (L::U256, ValueRef::U256(x)) => Some(AnnValue::U256(*x)),
+            (L::Bool, ValueRef::Bool(x)) => Some(AnnValue::Bool(x)),
+            (L::Address, ValueRef::Address(x)) => Some(AnnValue::Address(*x)),
+            (L::Enum(e_layout), ValueRef::Variant(var_box)) => {
                 let AnnEnumLayout { type_, variants } = e_layout.as_ref();
                 let (tag, values) = var_box.as_ref();
-                let tag = *tag;
                 let ((name, _), field_layouts) = variants.iter().find(|((_, t), _)| *t == tag)?;
                 let mut fields = vec![];
                 for (v, field_layout) in values.iter().zip(field_layouts) {
                     fields.push((
                         field_layout.name.clone(),
-                        v.borrow().as_annotated_move_value(&field_layout.layout)?,
+                        v.borrow()
+                            .view()
+                            .as_annotated_move_value(&field_layout.layout)?,
                     ));
                 }
                 Some(AV::Variant(AnnVariant {
@@ -4054,12 +4398,14 @@ impl Value {
                     variant_name: name.clone(),
                 }))
             }
-            (L::Struct(struct_layout), Value::Struct(values)) => {
+            (L::Struct(struct_layout), ValueRef::Struct(values)) => {
                 let mut fields = vec![];
                 for (v, field_layout) in values.iter().zip(struct_layout.fields.iter()) {
                     fields.push((
                         field_layout.name.clone(),
-                        v.borrow().as_annotated_move_value(&field_layout.layout)?,
+                        v.borrow()
+                            .view()
+                            .as_annotated_move_value(&field_layout.layout)?,
                     ));
                 }
                 Some(AV::Struct(AnnStruct::new(
@@ -4067,102 +4413,566 @@ impl Value {
                     fields,
                 )))
             }
-            (L::Vector(inner_layout), Value::Vec(vec)) => {
+            (L::Vector(inner_layout), ValueRef::Vec(vec)) => {
                 let result: Option<Vec<_>> = vec
                     .iter()
-                    .map(|mb| mb.borrow().as_annotated_move_value(inner_layout))
+                    .map(|mb| mb.borrow().view().as_annotated_move_value(inner_layout))
                     .collect();
                 Some(AV::Vector(result?))
             }
-            (L::Vector(inner_layout), Value::PrimVec(values)) => {
+            (L::Vector(inner_layout), ValueRef::PrimVec(values)) => {
                 macro_rules! make_vec {
                     ($xs:expr, $ctor:ident) => {
                         Some(AV::Vector($xs.iter().map(|x| AV::$ctor(*x)).collect()))
                     };
                 }
                 match (inner_layout.as_ref(), values) {
-                    (L::U8, PrimVec::VecU8(xs)) => make_vec!(xs, U8),
-                    (L::U16, PrimVec::VecU16(xs)) => make_vec!(xs, U16),
-                    (L::U32, PrimVec::VecU32(xs)) => make_vec!(xs, U32),
-                    (L::U64, PrimVec::VecU64(xs)) => make_vec!(xs, U64),
-                    (L::U128, PrimVec::VecU128(xs)) => make_vec!(xs, U128),
-                    (L::U256, PrimVec::VecU256(xs)) => make_vec!(xs, U256),
-                    (L::Bool, PrimVec::VecBool(xs)) => make_vec!(xs, Bool),
-                    (L::Address, PrimVec::VecAddress(xs)) => make_vec!(xs, Address),
+                    (L::U8, PrimVecRef::VecU8(xs)) => make_vec!(xs, U8),
+                    (L::U16, PrimVecRef::VecU16(xs)) => make_vec!(xs, U16),
+                    (L::U32, PrimVecRef::VecU32(xs)) => make_vec!(xs, U32),
+                    (L::U64, PrimVecRef::VecU64(xs)) => make_vec!(xs, U64),
+                    (L::U128, PrimVecRef::VecU128(xs)) => make_vec!(xs, U128),
+                    (L::U256, PrimVecRef::VecU256(xs)) => make_vec!(xs, U256),
+                    (L::Bool, PrimVecRef::VecBool(xs)) => make_vec!(xs, Bool),
+                    (L::Address, PrimVecRef::VecAddress(xs)) => make_vec!(xs, Address),
                     (_, _) => None,
                 }
             }
-            (L::Signer, Value::Struct(values)) => {
+            (L::Signer, ValueRef::Struct(values)) => {
                 if values.len() != 1 {
                     return None;
                 }
-                match &*values.safe_get(0).ok()?.borrow() {
-                    Value::Address(a) => Some(AV::Signer(**a)),
+                match values.as_slice().safe_get(0).ok()?.borrow().view() {
+                    ValueRef::Address(a) => Some(AV::Signer(*a)),
                     _ => None,
                 }
             }
-            (layout, Value::Reference(ref_)) => ref_.as_annotated_move_value(layout),
+            (layout, ValueRef::DirectReference(reference)) => {
+                ReferenceRef::Value(reference).as_annotated_move_value(layout)
+            }
+            (layout, ValueRef::IndexedReference(reference)) => {
+                ReferenceRef::Indexed(reference).as_annotated_move_value(layout)
+            }
             (_, _) => None,
         }
     }
 }
 
 impl Reference {
+    /// Materializes the referent using its layout, not the parent vector's layout.
     pub fn as_annotated_move_value(&self, layout: &AnnTypeLayout) -> Option<AnnValue> {
-        use AnnValue as AV;
-        use move_core_types::annotated_value::MoveTypeLayout as L;
+        self.as_ref().as_annotated_move_value(layout)
+    }
+}
+
+impl ReferenceRef<'_> {
+    fn as_move_value(self, layout: &MoveTypeLayout) -> PartialVMResult<RuntimeValue> {
         match self {
-            // If the reference is a direct reference, delegate to the inner Value.
-            Reference::Value(mem_box) => mem_box.borrow().as_annotated_move_value(layout),
-            // If it is an indexed reference, we need to extract the element.
-            Reference::Indexed(entry) => {
-                let (container, ndx) = &**entry;
-                match &*container.borrow() {
-                    // For a vector container, expect a Value::Vec.
-                    Value::Vec(vec) => {
-                        // Get the element at the index and recursively convert.
-                        let field = vec.get(*ndx)?;
-                        field.borrow().as_annotated_move_value(layout)
-                    }
-                    // For a primitive vector container, expect Value::PrimVec.
-                    Value::PrimVec(prim_vec) => {
-                        // We require that the layout is for a vector; then we inspect
-                        // the inner layout and the PrimVec variant.
-                        match layout {
-                            L::Vector(inner_layout) => match (inner_layout.as_ref(), prim_vec) {
-                                (L::U8, PrimVec::VecU8(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U8(*u)).collect()))
-                                }
-                                (L::U16, PrimVec::VecU16(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U16(*u)).collect()))
-                                }
-                                (L::U32, PrimVec::VecU32(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U32(*u)).collect()))
-                                }
-                                (L::U64, PrimVec::VecU64(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U64(*u)).collect()))
-                                }
-                                (L::U128, PrimVec::VecU128(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U128(*u)).collect()))
-                                }
-                                (L::U256, PrimVec::VecU256(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|u| AV::U256(*u)).collect()))
-                                }
-                                (L::Bool, PrimVec::VecBool(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|b| AV::Bool(*b)).collect()))
-                                }
-                                (L::Address, PrimVec::VecAddress(xs)) => {
-                                    Some(AV::Vector(xs.iter().map(|a| AV::Address(*a)).collect()))
-                                }
-                                (_ty, _vec) => None,
-                            },
-                            _ => None,
-                        }
-                    }
-                    // Otherwise, the container is not a supported vector-like type.
+            Self::Value(cell) => cell.try_borrow()?.view().as_move_value(layout),
+            Self::Indexed((parent, index)) => {
+                let parent = parent.try_borrow()?;
+                parent
+                    .prim_vec_ref()?
+                    .value_at(*index)
+                    .ok_or_else(|| partial_vm_error!(INDEX_OUT_OF_BOUNDS))?
+                    .as_move_value(layout)
+            }
+        }
+    }
+
+    fn as_annotated_move_value(self, layout: &AnnTypeLayout) -> Option<AnnValue> {
+        match self {
+            Self::Value(cell) => cell.borrow().view().as_annotated_move_value(layout),
+            Self::Indexed((parent, index)) => {
+                let parent = parent.borrow();
+                match parent.view() {
+                    ValueRef::Vec(vec) => vec
+                        .get(*index)?
+                        .borrow()
+                        .view()
+                        .as_annotated_move_value(layout),
+                    ValueRef::PrimVec(vec) => vec.value_at(*index)?.as_annotated_move_value(layout),
                     _ => None,
                 }
             }
         }
     }
 }
+
+// -----------------------------------------------
+// UNSAFE reference views
+
+impl StoredValue {
+    /// [SAFETY] The tag must describe the payload, whose allocations must remain shared-borrowed for the returned view's lifetime.
+    #[allow(unsafe_code)]
+    unsafe fn view_parts(kind: ValueKind, payload: &Payload) -> ValueRef<'_> {
+        // [SAFETY] The caller guarantees the active payload type and shared borrow, and wrappers are pointer-sized repr(transparent) types.
+        unsafe {
+            let bits = || payload.bits;
+            let pointer = || payload.pointer;
+            match kind {
+                ValueKind::Invalid => ValueRef::Invalid,
+                ValueKind::U8 => {
+                    ValueRef::U8(u8::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U16 => {
+                    ValueRef::U16(u16::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U32 => {
+                    ValueRef::U32(u32::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U64 => ValueRef::U64(bits()),
+                ValueKind::U128 => ValueRef::U128(pointer().cast().as_ref()),
+                ValueKind::U256 => ValueRef::U256(pointer().cast().as_ref()),
+                ValueKind::Bool => ValueRef::Bool(bits() != 0),
+                ValueKind::Address => ValueRef::Address(pointer().cast().as_ref()),
+                ValueKind::Vec => {
+                    ValueRef::Vec(&*(payload as *const Payload).cast::<ThinVec<MemBox<Value>>>())
+                }
+                ValueKind::VecU8 => ValueRef::PrimVec(PrimVecRef::VecU8(
+                    &*(payload as *const Payload).cast::<ThinVec<u8>>(),
+                )),
+                ValueKind::VecU16 => ValueRef::PrimVec(PrimVecRef::VecU16(
+                    &*(payload as *const Payload).cast::<ThinVec<u16>>(),
+                )),
+                ValueKind::VecU32 => ValueRef::PrimVec(PrimVecRef::VecU32(
+                    &*(payload as *const Payload).cast::<ThinVec<u32>>(),
+                )),
+                ValueKind::VecU64 => ValueRef::PrimVec(PrimVecRef::VecU64(
+                    &*(payload as *const Payload).cast::<ThinVec<u64>>(),
+                )),
+                ValueKind::VecU128 => ValueRef::PrimVec(PrimVecRef::VecU128(
+                    &*(payload as *const Payload).cast::<ThinVec<u128>>(),
+                )),
+                ValueKind::VecU256 => ValueRef::PrimVec(PrimVecRef::VecU256(
+                    &*(payload as *const Payload).cast::<ThinVec<u256::U256>>(),
+                )),
+                ValueKind::VecBool => ValueRef::PrimVec(PrimVecRef::VecBool(
+                    &*(payload as *const Payload).cast::<ThinVec<bool>>(),
+                )),
+                ValueKind::VecAddress => ValueRef::PrimVec(PrimVecRef::VecAddress(
+                    &*(payload as *const Payload).cast::<ThinVec<AccountAddress>>(),
+                )),
+                ValueKind::Struct => {
+                    ValueRef::Struct(&*(payload as *const Payload).cast::<Struct>())
+                }
+                ValueKind::Variant => {
+                    ValueRef::Variant(&*(payload as *const Payload).cast::<Variant>())
+                }
+                ValueKind::DirectReference => {
+                    ValueRef::DirectReference(&*(payload as *const Payload).cast::<MemBox<Value>>())
+                }
+                ValueKind::IndexedReference => {
+                    ValueRef::IndexedReference(pointer().cast::<IndexedRef>().as_ref())
+                }
+            }
+        }
+    }
+
+    /// [SAFETY] The tag must describe the payload, whose allocations must remain exclusively borrowed for the returned view's lifetime.
+    #[allow(unsafe_code)]
+    unsafe fn view_parts_mut(kind: ValueKind, payload: &mut Payload) -> ValueMut<'_> {
+        // [SAFETY] The caller guarantees the active payload type and exclusive borrow, and wrappers are pointer-sized repr(transparent) types.
+        unsafe {
+            match kind {
+                ValueKind::Invalid
+                | ValueKind::U8
+                | ValueKind::U16
+                | ValueKind::U32
+                | ValueKind::U64
+                | ValueKind::U128
+                | ValueKind::U256
+                | ValueKind::Bool
+                | ValueKind::Address
+                | ValueKind::Struct
+                | ValueKind::Variant
+                | ValueKind::DirectReference
+                | ValueKind::IndexedReference => ValueMut::Other,
+                ValueKind::Vec => {
+                    ValueMut::Vec(&mut *(payload as *mut Payload).cast::<ThinVec<MemBox<Value>>>())
+                }
+                ValueKind::VecU8 => ValueMut::PrimVec(PrimVecMut::VecU8(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u8>>(),
+                )),
+                ValueKind::VecU16 => ValueMut::PrimVec(PrimVecMut::VecU16(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u16>>(),
+                )),
+                ValueKind::VecU32 => ValueMut::PrimVec(PrimVecMut::VecU32(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u32>>(),
+                )),
+                ValueKind::VecU64 => ValueMut::PrimVec(PrimVecMut::VecU64(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u64>>(),
+                )),
+                ValueKind::VecU128 => ValueMut::PrimVec(PrimVecMut::VecU128(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u128>>(),
+                )),
+                ValueKind::VecU256 => ValueMut::PrimVec(PrimVecMut::VecU256(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<u256::U256>>(),
+                )),
+                ValueKind::VecBool => ValueMut::PrimVec(PrimVecMut::VecBool(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<bool>>(),
+                )),
+                ValueKind::VecAddress => ValueMut::PrimVec(PrimVecMut::VecAddress(
+                    &mut *(payload as *mut Payload).cast::<ThinVec<AccountAddress>>(),
+                )),
+            }
+        }
+    }
+}
+
+impl MemBoxRef<'_> {
+    #[allow(unsafe_code)]
+    pub(super) fn view(&self) -> ValueRef<'_> {
+        let storage = self.storage();
+        // [SAFETY] The guard retains the matching kind and shared payload borrow for the view's lifetime.
+        unsafe { StoredValue::view_parts(storage.header.value_kind(), &*storage.payload.get()) }
+    }
+}
+
+impl MemBoxRefMut<'_> {
+    #[allow(unsafe_code)]
+    pub(super) fn view(&self) -> ValueRef<'_> {
+        let storage = self.storage();
+        // [SAFETY] The guard excludes other borrowers, and the shared view cannot outlive its guard borrow.
+        unsafe { StoredValue::view_parts(storage.header.value_kind(), &*storage.payload.get()) }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn view_mut(&mut self) -> ValueMut<'_> {
+        let storage = self.storage();
+        // [SAFETY] The mutable guard borrow excludes overlapping views and only exposes the payload, never the header.
+        unsafe {
+            StoredValue::view_parts_mut(storage.header.value_kind(), &mut *storage.payload.get())
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Value Storage
+// -------------------------------------------------------------------------------------------------
+
+impl StoredValue {
+    #[inline]
+    fn new(value: Value) -> Self {
+        fn immediate(kind: ValueKind, bits: u64) -> (ValueKind, Payload) {
+            (kind, Payload { bits })
+        }
+        fn pointer(kind: ValueKind, pointer: NonNull<()>) -> (ValueKind, Payload) {
+            (kind, Payload { pointer })
+        }
+        let (value_kind, payload) = match value {
+            Value::Invalid => immediate(ValueKind::Invalid, 0),
+            Value::U8(v) => immediate(ValueKind::U8, v.into()),
+            Value::U16(v) => immediate(ValueKind::U16, v.into()),
+            Value::U32(v) => immediate(ValueKind::U32, v.into()),
+            Value::U64(v) => immediate(ValueKind::U64, v),
+            Value::U128(v) => pointer(ValueKind::U128, NonNull::from(Box::leak(v)).cast()),
+            Value::U256(v) => pointer(ValueKind::U256, NonNull::from(Box::leak(v)).cast()),
+            Value::Bool(v) => immediate(ValueKind::Bool, v.into()),
+            Value::Address(v) => pointer(ValueKind::Address, NonNull::from(Box::leak(v)).cast()),
+            Value::Vec(v) => pointer(ValueKind::Vec, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU8(v)) => pointer(ValueKind::VecU8, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU16(v)) => pointer(ValueKind::VecU16, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU32(v)) => pointer(ValueKind::VecU32, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU64(v)) => pointer(ValueKind::VecU64, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU128(v)) => pointer(ValueKind::VecU128, v.into_raw()),
+            Value::PrimVec(PrimVec::VecU256(v)) => pointer(ValueKind::VecU256, v.into_raw()),
+            Value::PrimVec(PrimVec::VecBool(v)) => pointer(ValueKind::VecBool, v.into_raw()),
+            Value::PrimVec(PrimVec::VecAddress(v)) => pointer(ValueKind::VecAddress, v.into_raw()),
+            Value::Struct(v) => pointer(ValueKind::Struct, v.0.0.into_raw()),
+            Value::Variant(v) => pointer(ValueKind::Variant, v.0.into_raw()),
+            Value::DirectReference(v) => pointer(ValueKind::DirectReference, v.into_raw()),
+            Value::IndexedReference(v) => pointer(
+                ValueKind::IndexedReference,
+                NonNull::from(Box::leak(v)).cast(),
+            ),
+        };
+        Self {
+            header: CellHeader::new(value_kind),
+            payload: UnsafeCell::new(payload),
+        }
+    }
+}
+
+// -----------------------------------------------
+// UNSAFE storage operations
+
+impl StoredValue {
+    /// [SAFETY] The caller must transfer one matching payload's ownership exactly once.
+    #[allow(unsafe_code)]
+    unsafe fn decode(kind: ValueKind, payload: Payload) -> Value {
+        // [SAFETY] The typed kind identifies the initialized payload whose ownership transfers to the matching Rust variant.
+        unsafe {
+            let bits = || payload.bits;
+            let pointer = || payload.pointer;
+            match kind {
+                ValueKind::Invalid => Value::Invalid,
+                ValueKind::U8 => {
+                    Value::U8(u8::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U16 => {
+                    Value::U16(u16::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U32 => {
+                    Value::U32(u32::try_from(bits()).unwrap_or_else(|_| std::process::abort()))
+                }
+                ValueKind::U64 => Value::U64(bits()),
+                ValueKind::U128 => Value::U128(Box::from_raw(pointer().cast().as_ptr())),
+                ValueKind::U256 => Value::U256(Box::from_raw(pointer().cast().as_ptr())),
+                ValueKind::Bool => Value::Bool(bits() != 0),
+                ValueKind::Address => Value::Address(Box::from_raw(pointer().cast().as_ptr())),
+                ValueKind::Vec => Value::Vec(ThinVec::from_raw(pointer())),
+                ValueKind::VecU8 => Value::PrimVec(PrimVec::VecU8(ThinVec::from_raw(pointer()))),
+                ValueKind::VecU16 => Value::PrimVec(PrimVec::VecU16(ThinVec::from_raw(pointer()))),
+                ValueKind::VecU32 => Value::PrimVec(PrimVec::VecU32(ThinVec::from_raw(pointer()))),
+                ValueKind::VecU64 => Value::PrimVec(PrimVec::VecU64(ThinVec::from_raw(pointer()))),
+                ValueKind::VecU128 => {
+                    Value::PrimVec(PrimVec::VecU128(ThinVec::from_raw(pointer())))
+                }
+                ValueKind::VecU256 => {
+                    Value::PrimVec(PrimVec::VecU256(ThinVec::from_raw(pointer())))
+                }
+                ValueKind::VecBool => {
+                    Value::PrimVec(PrimVec::VecBool(ThinVec::from_raw(pointer())))
+                }
+                ValueKind::VecAddress => {
+                    Value::PrimVec(PrimVec::VecAddress(ThinVec::from_raw(pointer())))
+                }
+                ValueKind::Struct => {
+                    Value::Struct(Struct(FixedSizeVec(ThinSlice::from_raw(pointer()))))
+                }
+                ValueKind::Variant => Value::Variant(Variant(TaggedThinSlice::from_raw(pointer()))),
+                ValueKind::DirectReference => Value::DirectReference(MemBox::from_raw(pointer())),
+                ValueKind::IndexedReference => {
+                    Value::IndexedReference(Box::from_raw(pointer().cast().as_ptr()))
+                }
+            }
+        }
+    }
+
+    /// [SAFETY] The caller must hold the storage's exclusive borrow without outstanding payload views.
+    #[allow(unsafe_code)]
+    unsafe fn replace_value(&self, value: Value) -> Value {
+        let replacement = ManuallyDrop::new(Self::new(value));
+        let value_kind = replacement.header.value_kind();
+        // [SAFETY] The replacement transfers its payload once and retains no destructor.
+        let payload = unsafe { replacement.payload.get().read() };
+        // [SAFETY] The exclusive borrow excludes views throughout the non-panicking kind and payload exchange.
+        unsafe {
+            let old_kind = self.header.replace_kind(value_kind);
+            let old_payload = self.payload.get().replace(payload);
+            Self::decode(old_kind, old_payload)
+        }
+    }
+}
+
+// -----------------------------------------------
+// Cell value implementation
+
+#[allow(unsafe_code)]
+// [SAFETY] StoredValue owns its payload, initializes its embedded header, and replacement leaves both counters unchanged.
+unsafe impl CellValue for Value {
+    type Kind = ValueKind;
+    type Storage = StoredValue;
+
+    #[inline]
+    fn into_storage(self) -> StoredValue {
+        StoredValue::new(self)
+    }
+
+    #[inline]
+    fn header(storage: &StoredValue) -> &CellHeader<ValueKind> {
+        &storage.header
+    }
+
+    fn replace(guard: &mut MemBoxRefMut<'_>, value: Self) -> Self {
+        // [SAFETY] The mutable guard borrow excludes outstanding payload views throughout replacement.
+        unsafe { guard.storage().replace_value(value) }
+    }
+
+    #[inline]
+    fn is_leaf(storage: &StoredValue) -> bool {
+        match storage.header.value_kind() {
+            ValueKind::Invalid
+            | ValueKind::U8
+            | ValueKind::U16
+            | ValueKind::U32
+            | ValueKind::U64
+            | ValueKind::U128
+            | ValueKind::U256
+            | ValueKind::Bool
+            | ValueKind::Address
+            | ValueKind::VecU8
+            | ValueKind::VecU16
+            | ValueKind::VecU32
+            | ValueKind::VecU64
+            | ValueKind::VecU128
+            | ValueKind::VecU256
+            | ValueKind::VecBool
+            | ValueKind::VecAddress => true,
+            ValueKind::Vec
+            | ValueKind::Struct
+            | ValueKind::Variant
+            | ValueKind::DirectReference
+            | ValueKind::IndexedReference => false,
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Drop
+// -------------------------------------------------------------------------------------------------
+
+impl Drop for StoredValue {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        let value_kind = self.header.value_kind();
+        let payload = *self.payload.get_mut();
+        // [SAFETY] Exclusive ownership transfers the initialized payload once into its normal Rust destructor.
+        drop(unsafe { Self::decode(value_kind, payload) });
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Static size assertions
+// -------------------------------------------------------------------------------------------------
+
+const _: () = {
+    assert!(size_of::<ValueKind>() == 2);
+    assert!(size_of::<CellHeader<ValueKind>>() == 8);
+    assert!(mem_box::cell_layout::<Value>().0 == 16);
+    assert!(mem_box::cell_layout::<Value>().1 == 8);
+    assert!(std::mem::offset_of!(StoredValue, payload) == 8);
+    assert!(size_of::<MemBox<Value>>() == 8);
+    assert!(size_of::<PrimVec>() == 16);
+    assert!(size_of::<ValueRef<'_>>() == 16);
+    assert!(size_of::<ValueMut<'_>>() == 16);
+    assert!(size_of::<Value>() == 16);
+    assert!(align_of::<Value>() == 8);
+    assert!(size_of::<Struct>() == 8);
+    assert!(size_of::<Variant>() == 8);
+};
+
+// -------------------------------------------------------------------------------------------------
+// Test-only accessors
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+impl Value {
+    #[cfg(feature = "fuzzing")]
+    fn generic_vector(values: impl IntoIterator<Item = MemBox<Value>>) -> Self {
+        Self::Vec(values.into_iter().collect())
+    }
+
+    fn kind(&self) -> ValueKind {
+        match self {
+            Self::Invalid => ValueKind::Invalid,
+            Self::U8(_) => ValueKind::U8,
+            Self::U16(_) => ValueKind::U16,
+            Self::U32(_) => ValueKind::U32,
+            Self::U64(_) => ValueKind::U64,
+            Self::U128(_) => ValueKind::U128,
+            Self::U256(_) => ValueKind::U256,
+            Self::Bool(_) => ValueKind::Bool,
+            Self::Address(_) => ValueKind::Address,
+            Self::Vec(_) => ValueKind::Vec,
+            Self::PrimVec(PrimVec::VecU8(_)) => ValueKind::VecU8,
+            Self::PrimVec(PrimVec::VecU16(_)) => ValueKind::VecU16,
+            Self::PrimVec(PrimVec::VecU32(_)) => ValueKind::VecU32,
+            Self::PrimVec(PrimVec::VecU64(_)) => ValueKind::VecU64,
+            Self::PrimVec(PrimVec::VecU128(_)) => ValueKind::VecU128,
+            Self::PrimVec(PrimVec::VecU256(_)) => ValueKind::VecU256,
+            Self::PrimVec(PrimVec::VecBool(_)) => ValueKind::VecBool,
+            Self::PrimVec(PrimVec::VecAddress(_)) => ValueKind::VecAddress,
+            Self::Struct(_) => ValueKind::Struct,
+            Self::Variant(_) => ValueKind::Variant,
+            Self::DirectReference(_) => ValueKind::DirectReference,
+            Self::IndexedReference(_) => ValueKind::IndexedReference,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        if let ValueRef::U64(value) = self.view() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        if let ValueRef::Bool(value) = self.view() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+impl FixedSizeVec {
+    fn as_mut_slice(&mut self) -> &mut [MemBox<Value>] {
+        self.0.as_mut_slice()
+    }
+}
+
+#[cfg(test)]
+impl StructRef {
+    /// [SAFETY] This helper can create reference cycles and must remain test-only.
+    /// If you ever mark this not #[cfg(test)] you will have your VM implementor card revoked.
+    #[allow(non_snake_case)]
+    pub fn UNSAFE_write_field_box(
+        &mut self,
+        index: usize,
+        value: MemBox<Value>,
+    ) -> PartialVMResult<()> {
+        let mut container = self.0.try_borrow_mut()?;
+        let Some(struct_) = container.struct_mut() else {
+            return Err(partial_vm_error!(INTERNAL_TYPE_ERROR));
+        };
+        *struct_
+            .0
+            .as_mut_slice()
+            .get_mut(index)
+            .ok_or_else(|| partial_vm_error!(INDEX_OUT_OF_BOUNDS))? = value;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl MemBoxRefMut<'_> {
+    #[allow(unsafe_code)]
+    pub(super) fn struct_mut(&mut self) -> Option<&mut Struct> {
+        let storage = self.storage();
+        if storage.header.value_kind() != ValueKind::Struct {
+            return None;
+        }
+        // [SAFETY] The mutable guard excludes payload views and the checked kind identifies a transparent Struct wrapper.
+        Some(unsafe { &mut *storage.payload.get().cast::<Struct>() })
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Test-only modules
+// -------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "tests/interface_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "tests/representation_tests.rs"]
+mod representation_tests;
+
+// -------------------------------------------------------------------------------------------------
+// Prop Testing
+// -------------------------------------------------------------------------------------------------
+
+// Property strategies generate values that fit their paired Move layouts.
+
+#[cfg(test)]
+#[path = "tests/contract_tests.rs"]
+mod contract_tests;
+
+#[cfg(all(test, feature = "fuzzing"))]
+#[path = "tests/prop.rs"]
+pub mod prop;
