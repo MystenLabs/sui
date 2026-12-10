@@ -28,6 +28,7 @@ use imbl::hashmap::HashMap as ImHashMap;
 use schemars::JsonSchema;
 use serde::Serialize;
 use shared_crypto::intent::IntentMessage;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::sync::Arc;
 #[derive(Debug, Clone)]
@@ -198,6 +199,71 @@ pub enum GenericSignature {
     PasskeyAuthenticator,
 }
 
+impl CompressedSignature {
+    fn collect_schemes(&self, schemes: &mut BTreeSet<SignatureScheme>) -> SuiResult {
+        match self {
+            CompressedSignature::Ed25519(_) => {
+                schemes.insert(SignatureScheme::ED25519);
+            }
+            CompressedSignature::Secp256k1(_) => {
+                schemes.insert(SignatureScheme::Secp256k1);
+            }
+            CompressedSignature::Secp256r1(_) => {
+                schemes.insert(SignatureScheme::Secp256r1);
+            }
+            CompressedSignature::MLDSA65(_) => {
+                schemes.insert(SignatureScheme::MLDSA65);
+            }
+            CompressedSignature::Passkey(_) => schemes.extend([
+                SignatureScheme::PasskeyAuthenticator,
+                SignatureScheme::Secp256r1,
+            ]),
+            CompressedSignature::ZkLogin(z) => {
+                let authenticator = ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
+                    SuiErrorKind::InvalidSignature {
+                        error: "Invalid zklogin authenticator bytes".to_string(),
+                    }
+                })?;
+                schemes.extend([
+                    SignatureScheme::ZkLoginAuthenticator,
+                    authenticator.user_signature.scheme(),
+                ]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `bitmap_len` is the number of members that the bitmap marks as signers.
+fn multisig_denied_schemes(
+    member_sigs: &[CompressedSignature],
+    bitmap_len: usize,
+    is_denied: impl Fn(SignatureScheme) -> bool,
+) -> SuiResult<BTreeSet<SignatureScheme>> {
+    if is_denied(SignatureScheme::MultiSig) {
+        return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
+    }
+    // Verification ignores signatures beyond the bitmap, so an unverified extra signature
+    // that uses an enabled scheme must not clear the denial.
+    if member_sigs.len() != bitmap_len {
+        return Err(SuiErrorKind::InvalidSignature {
+            error: "Multisig bitmap does not match the number of signatures".to_string(),
+        }
+        .into());
+    }
+    let mut denied = BTreeSet::new();
+    for sig in member_sigs {
+        let mut schemes = BTreeSet::new();
+        sig.collect_schemes(&mut schemes)?;
+        schemes.retain(|s| is_denied(*s));
+        if schemes.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        denied.extend(schemes);
+    }
+    Ok(denied)
+}
+
 impl GenericSignature {
     pub fn is_zklogin(&self) -> bool {
         matches!(self, GenericSignature::ZkLoginAuthenticator(_))
@@ -208,6 +274,36 @@ impl GenericSignature {
 
     pub fn is_mldsa65(&self) -> bool {
         matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::MLDSA65)
+    }
+
+    /// Returns the denied schemes that prevent this signature from authorizing a transaction,
+    /// or an empty set if it may authorize one. A zkLogin or passkey signature relies on its
+    /// inner key's scheme as well as its own. A multisig is denied only if every member
+    /// signature relies on a denied scheme, so that a member that uses an enabled scheme, such
+    /// as a post-quantum key, keeps the multisig usable. Denying `MultiSig` denies every multisig.
+    pub fn denied_schemes(
+        &self,
+        is_denied: impl Fn(SignatureScheme) -> bool,
+    ) -> SuiResult<BTreeSet<SignatureScheme>> {
+        let schemes = match self {
+            GenericSignature::MultiSig(m) => {
+                return multisig_denied_schemes(m.get_sigs(), m.get_indices()?.len(), is_denied);
+            }
+            GenericSignature::MultiSigLegacy(m) => {
+                let bitmap_len = m.get_bitmap().len() as usize;
+                return multisig_denied_schemes(m.get_sigs(), bitmap_len, is_denied);
+            }
+            GenericSignature::Signature(s) => BTreeSet::from([s.scheme()]),
+            GenericSignature::ZkLoginAuthenticator(z) => BTreeSet::from([
+                SignatureScheme::ZkLoginAuthenticator,
+                z.user_signature.scheme(),
+            ]),
+            GenericSignature::PasskeyAuthenticator(_) => BTreeSet::from([
+                SignatureScheme::PasskeyAuthenticator,
+                SignatureScheme::Secp256r1,
+            ]),
+        };
+        Ok(schemes.into_iter().filter(|s| is_denied(*s)).collect())
     }
 
     pub fn is_upgraded_multisig(&self) -> bool {

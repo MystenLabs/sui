@@ -20,6 +20,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
 };
+use sui_core::transaction_deny_config_manager::{omits_signature_schemes, shareable_rules};
 use sui_network::endpoint_manager::{AddressSource, EndpointId};
 use sui_types::{
     base_types::{AuthorityName, ConciseableName},
@@ -30,7 +31,7 @@ use sui_types::{
 };
 use telemetry_subscribers::TracingHandle;
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{info, warn};
 
 // Example commands:
 //
@@ -707,14 +708,40 @@ async fn submit_transaction_deny_config_update(
         }
     };
 
+    let use_v2 = epoch_store
+        .protocol_config()
+        .share_transaction_deny_config_v2();
+    let note = match &rules {
+        Some(r) if omits_signature_schemes(r, use_v2) => {
+            let sent_as = if shareable_rules(r.clone(), use_v2).is_empty() {
+                "; sent as a withdrawal because no other rules remain"
+            } else {
+                ""
+            };
+            format!(
+                "denied_signature_schemes omitted: not supported by current protocol version{sent_as}\n"
+            )
+        }
+        _ => String::new(),
+    };
+
     match authority_state
         .transaction_deny_config_manager()
         .submit_broadcast(rules, &consensus_adapter, &epoch_store)
     {
-        Ok(generation) => (
-            StatusCode::OK,
-            format!("UpdateTransactionDenyConfig submitted at generation {generation}\n"),
-        ),
+        Ok(generation) => {
+            if !note.is_empty() {
+                warn!(
+                    generation,
+                    "Transaction deny config broadcast: {}",
+                    note.trim_end()
+                );
+            }
+            (
+                StatusCode::OK,
+                format!("UpdateTransactionDenyConfig submitted at generation {generation}\n{note}"),
+            )
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")),
     }
 }
@@ -751,7 +778,10 @@ async fn transaction_deny_config_dump(State(state): State<Arc<AppState>>) -> (St
         .iter()
         .map(|(authority, msg)| {
             let key = format!("{}", authority.concise());
+            // A V1 vote cannot carry denied signature schemes, so it has to be
+            // distinguishable from a V2 vote that names none.
             let value = json!({
+                "version": msg.version(),
                 "generation": msg.generation(),
                 "rules": msg.rules(),
             });

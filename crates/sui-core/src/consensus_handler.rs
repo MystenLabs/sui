@@ -5963,7 +5963,7 @@ mod tests {
                     sui_types::messages_consensus::SharedTransactionDenyConfigV1 {
                         authority,
                         generation,
-                        rules: Some(sui_types::transaction_deny_rules::TransactionDenyRules {
+                        rules: Some(sui_types::transaction_deny_rules::TransactionDenyRulesV1 {
                             package_publish_disabled: true,
                             ..Default::default()
                         }),

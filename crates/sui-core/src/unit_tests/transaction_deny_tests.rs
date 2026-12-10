@@ -11,6 +11,7 @@ use crate::test_utils::make_transfer_sui_transaction;
 use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::traits::KeyPair;
 use move_core_types::ident_str;
+use shared_crypto::intent::{Intent, IntentMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 use sui_config::certificate_deny_config::CertificateDenyConfigBuilder;
@@ -20,11 +21,13 @@ use sui_swarm_config::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT};
 use sui_swarm_config::network_config::NetworkConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::{ObjectID, ObjectRef, SuiAddress};
+use sui_types::crypto::{Signature, SignatureScheme, SuiKeyPair, get_key_pair};
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::executable_transaction::VerifiedExecutableTransaction;
 use sui_types::execution_status::{ExecutionErrorKind, ExecutionFailure, ExecutionStatus};
-use sui_types::object::Owner;
+use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+use sui_types::object::{Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{
     CallArg, GasData, ProgrammableTransaction, TEST_ONLY_GAS_UNIT_FOR_TRANSFER, Transaction,
@@ -34,7 +37,8 @@ use sui_types::transaction::{
 use sui_types::transaction_executor::TransactionChecks;
 use sui_types::utils::get_zklogin_user_address;
 use sui_types::utils::{
-    make_zklogin_tx, to_sender_signed_transaction, to_sender_signed_transaction_with_multi_signers,
+    keys, make_zklogin_tx, to_sender_signed_transaction,
+    to_sender_signed_transaction_with_multi_signers,
 };
 
 const ACCOUNT_NUM: usize = 5;
@@ -242,6 +246,180 @@ async fn test_zklogin_transaction_disabled() {
     .await;
     let (_, tx1, _) = make_zklogin_tx(get_zklogin_user_address(), false);
     assert_denied(&process_zklogin_tx(tx1, &state1));
+}
+
+#[sim_test]
+async fn test_signature_scheme_denied() {
+    let deny = |scheme| {
+        TransactionDenyConfigBuilder::new()
+            .add_denied_signature_scheme(scheme)
+            .build()
+    };
+    let (network_config, mut state) = setup_test(deny(SignatureScheme::ED25519)).await;
+    let accounts = get_accounts_and_coins(&network_config);
+    assert_denied(&transfer_with_account(&accounts[0], &accounts[0], &state));
+
+    // The ephemeral key of this zkLogin signature is ed25519.
+    let (_, zklogin_tx, _) = make_zklogin_tx(get_zklogin_user_address(), false);
+    assert_denied(&process_zklogin_tx(zklogin_tx.clone(), &state));
+
+    // A 2-of-3 multisig of ed25519, secp256k1 and secp256r1 keys is signed by its ed25519 and
+    // secp256k1 members. It is denied if the MultiSig scheme is denied, or if both members use
+    // denied schemes.
+    let keys = keys();
+    let pk =
+        MultiSigPublicKey::new(keys.iter().map(|k| k.public()).collect(), vec![1; 3], 2).unwrap();
+    let sender = SuiAddress::from(&pk);
+    let gas = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+    state.insert_genesis_object(gas.clone());
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let data = TransactionData::new_transfer_sui(
+        sender,
+        sender,
+        None,
+        gas.compute_object_reference(),
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER * rgp,
+        rgp,
+    );
+    let msg = IntentMessage::new(Intent::sui_transaction(), data.clone());
+    let sigs = keys[..2]
+        .iter()
+        .map(|k| Signature::new_secure(&msg, k).into())
+        .collect();
+    let multisig_tx =
+        Transaction::from_generic_sig_data(data, vec![MultiSig::combine(sigs, pk).unwrap().into()]);
+    for (schemes, denied) in [
+        (vec![SignatureScheme::MultiSig], true),
+        (
+            vec![SignatureScheme::ED25519, SignatureScheme::Secp256k1],
+            true,
+        ),
+        (vec![SignatureScheme::ED25519], false),
+        (vec![SignatureScheme::Secp256k1], false),
+        (vec![SignatureScheme::Secp256r1], false),
+    ] {
+        let mut config = TransactionDenyConfigBuilder::new();
+        for scheme in &schemes {
+            config = config.add_denied_signature_scheme(*scheme);
+        }
+        state = reload_state_with_new_deny_config(&network_config, state, config.build()).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let verified_tx = epoch_store
+            .verify_transaction_require_no_aliases(multisig_tx.clone())
+            .unwrap()
+            .into_tx();
+        let result = state.handle_vote_transaction(&epoch_store, verified_tx);
+        if !denied {
+            result.unwrap();
+            continue;
+        }
+        assert_denied(&result);
+        assert_eq!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Every multisig member signature"),
+            schemes != [SignatureScheme::MultiSig],
+            "{schemes:?}"
+        );
+    }
+    state =
+        reload_state_with_new_deny_config(&network_config, state, deny(SignatureScheme::Secp256r1))
+            .await;
+    transfer_with_account(&accounts[0], &accounts[0], &state).unwrap();
+}
+
+#[sim_test]
+async fn test_signature_scheme_denied_for_sponsor() {
+    let (network_config, mut state) = setup_test(TransactionDenyConfigBuilder::new().build()).await;
+    let sponsor = &get_accounts_and_coins(&network_config)[0];
+    let sender_key = SuiKeyPair::Secp256k1(get_key_pair().1);
+    let sender = SuiAddress::from(&sender_key.public());
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let data = TransactionData::new_transfer_sui_allow_sponsor(
+        sender,
+        sender,
+        None,
+        sponsor.2[0],
+        TEST_ONLY_GAS_UNIT_FOR_TRANSFER * rgp,
+        rgp,
+        sponsor.0,
+    );
+    let tx = to_sender_signed_transaction_with_multi_signers(data, vec![&sender_key, &sponsor.1]);
+
+    // The sender signs with secp256k1 and the sponsor signs with ed25519.
+    for (scheme, denied) in [
+        (SignatureScheme::ED25519, true),
+        (SignatureScheme::Secp256k1, true),
+        (SignatureScheme::Secp256r1, false),
+    ] {
+        let config = TransactionDenyConfigBuilder::new()
+            .add_denied_signature_scheme(scheme)
+            .build();
+        state = reload_state_with_new_deny_config(&network_config, state, config).await;
+        let epoch_store = state.epoch_store_for_testing();
+        let verified_tx = epoch_store
+            .verify_transaction_require_no_aliases(tx.clone())
+            .unwrap()
+            .into_tx();
+        let result = state.handle_vote_transaction(&epoch_store, verified_tx);
+        if denied {
+            assert_denied(&result);
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[sim_test]
+async fn test_multisig_with_post_quantum_member_not_denied() {
+    let (_, state) = setup_test(
+        TransactionDenyConfigBuilder::new()
+            .add_denied_signature_scheme(SignatureScheme::ED25519)
+            .build(),
+    )
+    .await;
+    let ed25519_a = SuiKeyPair::Ed25519(get_key_pair().1);
+    let ed25519_b = SuiKeyPair::Ed25519(get_key_pair().1);
+    let mldsa65 =
+        SuiKeyPair::from_bytes(&[&[SignatureScheme::MLDSA65.flag()][..], &[7; 32]].concat())
+            .unwrap();
+    let epoch_store = state.epoch_store_for_testing();
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let vote = |members: &[&SuiKeyPair], threshold, signers: &[&SuiKeyPair]| {
+        let pks = members.iter().map(|k| k.public()).collect();
+        let pk = MultiSigPublicKey::new(pks, vec![1; members.len()], threshold).unwrap();
+        let sender = SuiAddress::from(&pk);
+        let gas = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        state.insert_genesis_object(gas.clone());
+        let data = TransactionData::new_transfer_sui(
+            sender,
+            sender,
+            None,
+            gas.compute_object_reference(),
+            TEST_ONLY_GAS_UNIT_FOR_TRANSFER * rgp,
+            rgp,
+        );
+        let msg = IntentMessage::new(Intent::sui_transaction(), data.clone());
+        let sigs = signers
+            .iter()
+            .map(|k| Signature::new_secure(&msg, *k).into())
+            .collect();
+        let multisig = MultiSig::combine(sigs, pk).unwrap();
+        let tx = Transaction::from_generic_sig_data(data, vec![multisig.into()]);
+        let tx = epoch_store
+            .verify_transaction_require_no_aliases(tx)
+            .unwrap()
+            .into_tx();
+        state.handle_vote_transaction(&epoch_store, tx)
+    };
+
+    vote(&[&ed25519_a, &mldsa65], 2, &[&ed25519_a, &mldsa65]).unwrap();
+
+    // A 2-of-3 multisig is denied only when both ed25519 members sign without the ML-DSA-65 member.
+    let members = [&ed25519_a, &ed25519_b, &mldsa65];
+    vote(&members, 2, &[&ed25519_a, &mldsa65]).unwrap();
+    assert_denied(&vote(&members, 2, &[&ed25519_a, &ed25519_b]));
 }
 
 #[sim_test]

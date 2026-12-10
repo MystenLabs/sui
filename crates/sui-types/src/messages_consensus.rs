@@ -14,7 +14,7 @@ use crate::supported_protocol_versions::{
     Chain, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
 };
 use crate::transaction::{CertifiedTransaction, PlainTransactionWithClaims, Transaction};
-use crate::transaction_deny_rules::TransactionDenyRules;
+use crate::transaction_deny_rules::{TransactionDenyRules, TransactionDenyRulesV1};
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::Bytes;
 use consensus_types::block::{BlockRef, PING_TRANSACTION_INDEX, TransactionIndex};
@@ -25,6 +25,7 @@ use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
 use mysten_common::debug_fatal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -326,6 +327,7 @@ impl Debug for ConsensusTransactionKey {
 #[derive(Serialize, Deserialize, Clone, Hash, Debug, PartialEq, Eq)]
 pub enum SharedTransactionDenyConfig {
     V1(SharedTransactionDenyConfigV1),
+    V2(SharedTransactionDenyConfigV2),
 }
 
 impl SharedTransactionDenyConfig {
@@ -336,18 +338,49 @@ impl SharedTransactionDenyConfig {
     pub fn authority(&self) -> AuthorityName {
         match self {
             Self::V1(inner) => inner.authority,
+            Self::V2(inner) => inner.authority,
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        match self {
+            Self::V1(_) => 1,
+            Self::V2(_) => 2,
         }
     }
 
     pub fn generation(&self) -> u64 {
         match self {
             Self::V1(inner) => inner.generation,
+            Self::V2(inner) => inner.generation,
         }
     }
 
-    pub fn rules(&self) -> Option<&TransactionDenyRules> {
+    pub fn rules(&self) -> Option<Cow<'_, TransactionDenyRules>> {
         match self {
-            Self::V1(inner) => inner.rules.as_ref(),
+            Self::V1(inner) => inner.rules.clone().map(|rules| Cow::Owned(rules.into())),
+            Self::V2(inner) => inner.rules.as_ref().map(Cow::Borrowed),
+        }
+    }
+
+    pub fn is_withdrawal(&self) -> bool {
+        match self {
+            Self::V1(inner) => inner.rules.is_none(),
+            Self::V2(inner) => inner.rules.is_none(),
+        }
+    }
+
+    /// Reject rules that are too large to share via consensus.
+    pub fn check_share_limits(&self) -> Result<(), String> {
+        match self {
+            Self::V1(inner) => inner
+                .rules
+                .as_ref()
+                .map_or(Ok(()), |rules| rules.check_share_limits()),
+            Self::V2(inner) => inner
+                .rules
+                .as_ref()
+                .map_or(Ok(()), |rules| rules.check_share_limits()),
         }
     }
 }
@@ -361,6 +394,17 @@ pub struct SharedTransactionDenyConfigV1 {
     /// for that authority.
     pub generation: u64,
     /// `Some(rules)` = recommendation; `None` = withdraw a previous recommendation.
+    pub rules: Option<TransactionDenyRulesV1>,
+}
+
+/// Adds `denied_signature_schemes` to the rules of V1.
+#[derive(Serialize, Deserialize, Clone, Hash, Debug, PartialEq, Eq)]
+pub struct SharedTransactionDenyConfigV2 {
+    /// See `SharedTransactionDenyConfigV1::authority`.
+    pub authority: AuthorityName,
+    /// See `SharedTransactionDenyConfigV1::generation`.
+    pub generation: u64,
+    /// See `SharedTransactionDenyConfigV1::rules`.
     pub rules: Option<TransactionDenyRules>,
 }
 
@@ -846,8 +890,11 @@ fn test_shared_transaction_deny_config_bcs_roundtrip() {
     let mut providers: BTreeSet<String> = BTreeSet::new();
     providers.insert("Google".to_string());
     rules.zklogin_disabled_providers = providers;
+    rules
+        .denied_signature_schemes
+        .insert(crate::crypto::SignatureScheme::Secp256r1.into());
 
-    let msg = SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
+    let msg = SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
         authority,
         generation: 12345,
         rules: Some(rules),

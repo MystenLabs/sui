@@ -188,6 +188,7 @@ feature_flags:
   limit_groth16_pvk_inputs: true
   check_groth16_pvk_length: true
   share_transaction_deny_config_in_consensus: true
+  share_transaction_deny_config_v2: true
   granular_post_execution_checks: true
   early_exit_on_iffw: true
   enable_unified_linkage: true

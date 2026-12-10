@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sui_types::base_types::{AuthorityName, ObjectID, SuiAddress};
-pub use sui_types::transaction_deny_rules::{DenyElementKind, TransactionDenyRules};
+use sui_types::crypto::SignatureScheme;
+pub use sui_types::transaction_deny_rules::{
+    DeniedSignatureScheme, DenyElementKind, TransactionDenyRules,
+};
 
 use crate::dynamic_transaction_signing_checks::{
     DynamicCheckRunnerContext, DynamicCheckRunnerError,
@@ -231,6 +234,10 @@ impl TransactionDenyConfig {
         &self.rules.zklogin_disabled_providers
     }
 
+    pub fn denied_signature_schemes(&self) -> &BTreeSet<DeniedSignatureScheme> {
+        &self.rules.denied_signature_schemes
+    }
+
     pub fn dynamic_transaction_checks(&self) -> &Option<DynamicCheckRunnerContext> {
         &self.dynamic_transaction_checks
     }
@@ -321,6 +328,14 @@ impl TransactionDenyConfigBuilder {
         self
     }
 
+    pub fn add_denied_signature_scheme(mut self, scheme: SignatureScheme) -> Self {
+        self.config
+            .rules
+            .denied_signature_schemes
+            .insert(scheme.into());
+        self
+    }
+
     pub fn add_dynamic_transaction_checks(
         mut self,
         checks: String,
@@ -405,6 +420,7 @@ mod tests {
             .disable_zklogin_sig()
             .add_zklogin_disabled_provider("Google".to_string())
             .add_zklogin_disabled_provider("Apple".to_string())
+            .add_denied_signature_scheme(SignatureScheme::Secp256r1)
             .build();
 
         let yaml = serde_yaml::to_string(&cfg).expect("serialize");

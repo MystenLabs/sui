@@ -8,6 +8,7 @@ use sui_config::{
 };
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
+    crypto::SignatureScheme,
     error::{SuiError, SuiErrorKind, SuiResult, UserInputError},
     signature::GenericSignature,
     storage::BackingPackageStore,
@@ -156,6 +157,37 @@ fn check_disabled_features(
         }
         Ok(())
     })?;
+
+    let denied_schemes = filter_config.denied_signature_schemes();
+    if !denied_schemes.is_empty() {
+        for signature in tx_signatures {
+            let denied = signature.denied_schemes(|s| denied_schemes.contains(&s.into()))?;
+            if denied.is_empty() {
+                continue;
+            }
+            let names = denied
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let error = match signature {
+                GenericSignature::MultiSig(_) | GenericSignature::MultiSigLegacy(_)
+                    if !denied.contains(&SignatureScheme::MultiSig) =>
+                {
+                    format!(
+                        "Every multisig member signature uses a temporarily disabled signature \
+                         scheme ({names}). Include a signature from a member that uses an \
+                         enabled scheme"
+                    )
+                }
+                _ => format!("Signature scheme {names} is temporarily disabled"),
+            };
+            return Err(SuiErrorKind::UserInputError {
+                error: UserInputError::TransactionDenied { error },
+            }
+            .into());
+        }
+    }
 
     if !filter_config.package_publish_disabled() && !filter_config.package_upgrade_disabled() {
         return Ok(());

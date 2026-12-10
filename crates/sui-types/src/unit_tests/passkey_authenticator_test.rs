@@ -1,12 +1,14 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::to_signing_message;
 use crate::crypto::DefaultHash;
 use crate::error::SuiErrorKind;
 use crate::multisig::{MultiSig, MultiSigPublicKey};
+use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
 use crate::passkey_authenticator::{PasskeyAuthenticator, RawPasskeyAuthenticator};
 use crate::signature::{AuthenticatorTrait, VerifyParams};
 use crate::{
@@ -17,6 +19,7 @@ use crate::{
     signature::GenericSignature,
     signature_verification::VerifiedDigestCache,
     transaction::{TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionData},
+    utils::{get_zklogin_user_address, keys, make_zklogin_tx},
 };
 use fastcrypto::encoding::Base64;
 use fastcrypto::encoding::Encoding;
@@ -514,4 +517,122 @@ async fn test_passkey_compact_public_key_gated_by_protocol_config() {
     assert!(
         matches!(err.into_inner(), SuiErrorKind::InvalidSignature { error } if error.contains("compact encoding"))
     );
+}
+
+#[tokio::test]
+async fn test_denied_schemes_include_nested_schemes() {
+    let origin = Url::parse("https://www.sui.io").unwrap();
+    let request = make_credential_creation_option(&origin);
+    let response = create_credential_and_sign_test_tx(&origin, request).await;
+    let passkey = GenericSignature::PasskeyAuthenticator(
+        PasskeyAuthenticator::new_for_testing(
+            response.authenticator_data,
+            response.client_data_json,
+            Signature::from_bytes(&response.user_sig_bytes).unwrap(),
+        )
+        .unwrap(),
+    );
+    // The ephemeral key is ed25519.
+    let (_, _, zklogin) = make_zklogin_tx(get_zklogin_user_address(), false);
+    let secp256k1: GenericSignature =
+        Signature::new_secure(&response.intent_msg, &keys()[1]).into();
+
+    let passkey_schemes = BTreeSet::from([
+        SignatureScheme::PasskeyAuthenticator,
+        SignatureScheme::Secp256r1,
+    ]);
+    let zklogin_schemes = BTreeSet::from([
+        SignatureScheme::ZkLoginAuthenticator,
+        SignatureScheme::ED25519,
+    ]);
+    let deny_all = |_| true;
+    assert_eq!(passkey.denied_schemes(deny_all).unwrap(), passkey_schemes);
+    assert_eq!(zklogin.denied_schemes(deny_all).unwrap(), zklogin_schemes);
+
+    // Denying every scheme except MultiSig reports the schemes of the members.
+    let deny_members = |s| s != SignatureScheme::MultiSig;
+
+    for (member, member_schemes) in [
+        (passkey, passkey_schemes),
+        (zklogin, zklogin_schemes),
+        (
+            secp256k1.clone(),
+            BTreeSet::from([SignatureScheme::Secp256k1]),
+        ),
+    ] {
+        let pk = MultiSigPublicKey::new(vec![member.to_public_key().unwrap()], vec![1], 1).unwrap();
+        let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
+        assert_eq!(
+            multisig.denied_schemes(deny_members).unwrap(),
+            member_schemes
+        );
+    }
+
+    let pk = MultiSigPublicKeyLegacy::new(vec![secp256k1.to_public_key().unwrap()], vec![1], 1);
+    let legacy = MultiSigLegacy::combine(vec![secp256k1], pk.unwrap()).unwrap();
+    assert_eq!(
+        GenericSignature::MultiSigLegacy(legacy)
+            .denied_schemes(deny_members)
+            .unwrap(),
+        BTreeSet::from([SignatureScheme::Secp256k1])
+    );
+}
+
+#[tokio::test]
+async fn test_multisig_denied_schemes_with_nested_members() {
+    let origin = Url::parse("https://www.sui.io").unwrap();
+    let request = make_credential_creation_option(&origin);
+    let response = create_credential_and_sign_test_tx(&origin, request).await;
+    let passkey = GenericSignature::PasskeyAuthenticator(
+        PasskeyAuthenticator::new_for_testing(
+            response.authenticator_data,
+            response.client_data_json,
+            Signature::from_bytes(&response.user_sig_bytes).unwrap(),
+        )
+        .unwrap(),
+    );
+    // The ephemeral key is ed25519.
+    let (_, _, zklogin) = make_zklogin_tx(get_zklogin_user_address(), false);
+    let secp256k1: GenericSignature =
+        Signature::new_secure(&response.intent_msg, &keys()[1]).into();
+
+    // Each nested member is paired with a secp256k1 member in a 1-of-2 multisig.
+    for (member, member_denied) in [
+        (
+            passkey,
+            [
+                SignatureScheme::Secp256r1,
+                SignatureScheme::PasskeyAuthenticator,
+            ],
+        ),
+        (
+            zklogin,
+            [
+                SignatureScheme::ED25519,
+                SignatureScheme::ZkLoginAuthenticator,
+            ],
+        ),
+    ] {
+        let pk = MultiSigPublicKey::new(
+            vec![
+                member.to_public_key().unwrap(),
+                secp256k1.to_public_key().unwrap(),
+            ],
+            vec![1, 1],
+            1,
+        )
+        .unwrap();
+        let both = GenericSignature::MultiSig(
+            MultiSig::combine(vec![member.clone(), secp256k1.clone()], pk.clone()).unwrap(),
+        );
+        let alone = GenericSignature::MultiSig(MultiSig::combine(vec![member], pk).unwrap());
+        for scheme in member_denied {
+            let is_denied = |s| s == scheme;
+            assert!(both.denied_schemes(is_denied).unwrap().is_empty());
+            assert_eq!(
+                alone.denied_schemes(is_denied).unwrap(),
+                BTreeSet::from([scheme])
+            );
+        }
+    }
 }

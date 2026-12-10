@@ -118,6 +118,9 @@ use sui_core::rpc_store_embed::EmbeddedRpcStore;
 use sui_core::signature_verifier::SignatureVerifierMetrics;
 use sui_core::storage::RocksDbStore;
 use sui_core::storage::RpcStoreReadStore;
+use sui_core::transaction_deny_config_manager::{
+    check_share_limits, omits_signature_schemes, shareable_rules,
+};
 use sui_core::transaction_orchestrator::TransactionOrchestrator;
 use sui_core::{
     authority::{AuthorityState, AuthorityStore},
@@ -2111,12 +2114,30 @@ impl SuiNode {
                             warn!("Failed to broadcast transaction deny config: {e:?}");
                         }
                     };
+                    let use_v2 = cur_epoch_store
+                        .protocol_config()
+                        .share_transaction_deny_config_v2();
+                    let local_rules = manager.local().rules();
+                    let shareable = shareable_rules(local_rules.clone(), use_v2);
                     let action = deny_config_broadcast_payload(
-                        manager.local().rules(),
+                        &shareable,
                         should_broadcast,
                         is_startup,
                         manager.may_have_outstanding_broadcast(),
+                        use_v2,
                     );
+                    // Warn only when the omission changes what is sent: a broadcast without
+                    // the schemes, or a withdrawal because only schemes were configured.
+                    if should_broadcast
+                        && omits_signature_schemes(local_rules, use_v2)
+                        && (shareable.is_empty()
+                            || matches!(action, DenyConfigBroadcastAction::Broadcast(_)))
+                    {
+                        warn!(
+                            "Omitting denied_signature_schemes from the shared deny config: \
+                             not supported by current protocol version",
+                        );
+                    }
                     match action {
                         DenyConfigBroadcastAction::Skip => {}
                         DenyConfigBroadcastAction::Broadcast(rules) => publish(Some(rules)),
@@ -3336,8 +3357,9 @@ fn deny_config_broadcast_payload(
     broadcast: bool,
     is_startup: bool,
     may_have_prior_broadcast: bool,
+    use_v2: bool,
 ) -> DenyConfigBroadcastAction {
-    let shareable = local_rules.is_empty() || local_rules.check_share_limits().is_ok();
+    let shareable = local_rules.is_empty() || check_share_limits(local_rules, use_v2).is_ok();
     if broadcast && shareable {
         // An empty local config broadcasts a withdrawal.
         if local_rules.is_empty() {
@@ -3394,6 +3416,8 @@ mod tests {
     use std::collections::BTreeMap;
     use sui_config::node::{ForkCrashBehavior, ForkRecoveryConfig};
     use sui_core::checkpoints::{CheckpointMetrics, CheckpointStore};
+    use sui_types::base_types::SuiAddress;
+    use sui_types::crypto::SignatureScheme;
     use sui_types::digests::{CheckpointDigest, TransactionDigest, TransactionEffectsDigest};
 
     #[test]
@@ -3413,38 +3437,78 @@ mod tests {
 
         // broadcast=true: (re-)broadcast the current local config.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, true, true, false),
+            deny_config_broadcast_payload(&populated, true, true, false, true),
             DenyConfigBroadcastAction::Broadcast(populated.clone()),
         );
         // broadcast=true with an empty local config: broadcast a withdrawal.
         assert_eq!(
-            deny_config_broadcast_payload(&empty, true, true, false),
+            deny_config_broadcast_payload(&empty, true, true, false, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         // Not broadcasting, startup, prior vote -> withdraw it.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, true, true),
+            deny_config_broadcast_payload(&populated, false, true, true, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         // Not broadcasting, startup, no prior vote -> nothing.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, true, false),
+            deny_config_broadcast_payload(&populated, false, true, false, true),
             DenyConfigBroadcastAction::Skip,
         );
         // Epoch change (not startup) without broadcast -> nothing, even with a prior vote.
         assert_eq!(
-            deny_config_broadcast_payload(&populated, false, false, true),
+            deny_config_broadcast_payload(&populated, false, false, true, true),
             DenyConfigBroadcastAction::Skip,
         );
         // An oversized local config is unshareable: broadcast=true falls back to
         // withdrawing a prior vote instead of attempting an (oversized) broadcast.
         assert_eq!(
-            deny_config_broadcast_payload(&oversized, true, true, true),
+            deny_config_broadcast_payload(&oversized, true, true, true, true),
             DenyConfigBroadcastAction::Withdraw,
         );
         assert_eq!(
-            deny_config_broadcast_payload(&oversized, true, true, false),
+            deny_config_broadcast_payload(&oversized, true, true, false, true),
             DenyConfigBroadcastAction::Skip,
+        );
+    }
+
+    #[test]
+    fn deny_config_broadcast_payload_checks_the_v1_encoding_when_v2_is_off() {
+        let populated = TransactionDenyRules {
+            package_publish_disabled: true,
+            ..Default::default()
+        };
+        let oversized = TransactionDenyRules {
+            zklogin_disabled_providers: std::iter::once(
+                "x".repeat(TransactionDenyRules::MAX_ZKLOGIN_PROVIDER_LENGTH + 1),
+            )
+            .collect(),
+            ..Default::default()
+        };
+        // The denied scheme puts V2 one entry over the limit, and V1 drops it.
+        let over_v2_entry_limit = TransactionDenyRules {
+            address_deny_list: (0..TransactionDenyRules::MAX_SHARE_ENTRIES)
+                .map(|_| SuiAddress::random_for_testing_only())
+                .collect(),
+            denied_signature_schemes: [SignatureScheme::ED25519.into()].into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            deny_config_broadcast_payload(&populated, true, true, false, false),
+            DenyConfigBroadcastAction::Broadcast(populated.clone()),
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&oversized, true, true, true, false),
+            DenyConfigBroadcastAction::Withdraw,
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&over_v2_entry_limit, true, true, false, false),
+            DenyConfigBroadcastAction::Broadcast(over_v2_entry_limit.clone()),
+        );
+        assert_eq!(
+            deny_config_broadcast_payload(&over_v2_entry_limit, true, true, true, true),
+            DenyConfigBroadcastAction::Withdraw,
         );
     }
 

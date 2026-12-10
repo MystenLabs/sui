@@ -26,6 +26,7 @@ use prometheus::{
     IntCounterVec, IntGauge, IntGaugeVec, Registry, register_int_counter_vec_with_registry,
     register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use sui_config::transaction_deny_config::{
@@ -37,8 +38,11 @@ use sui_types::committee::{Committee, StakeUnit, TOTAL_VOTING_POWER};
 use sui_types::error::{SuiError, SuiResult};
 use sui_types::messages_consensus::{
     ConsensusTransaction, SharedTransactionDenyConfig, SharedTransactionDenyConfigV1,
+    SharedTransactionDenyConfigV2,
 };
-use sui_types::transaction_deny_rules::{DenyElement, DenyElementKind, TransactionDenyRules};
+use sui_types::transaction_deny_rules::{
+    DenyElement, DenyElementKind, TransactionDenyRules, TransactionDenyRulesV1,
+};
 use tracing::{debug, info, warn};
 use typed_store::Map;
 
@@ -102,10 +106,22 @@ impl TransactionDenyConfigManager {
             &evaluation,
         );
 
+        // Named so that an operator can confirm the schemes that took effect: a misspelled
+        // config key is ignored without an error.
+        let scheme_names = |rules: &TransactionDenyRules| {
+            rules
+                .denied_signature_schemes
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         info!(
             rulesets = sync_config.rulesets.len(),
             default_buckets = sync_config.default_buckets.len(),
             seeded_proposals = peer_configs.len(),
+            local_denied_signature_schemes = %scheme_names(local_config.rules()),
+            effective_denied_signature_schemes = %scheme_names(&evaluation.effective_rules),
             "TransactionDenyConfigManager initialized",
         );
 
@@ -356,16 +372,33 @@ impl TransactionDenyConfigManager {
     fn build_share_message(
         &self,
         rules: Option<TransactionDenyRules>,
+        use_v2: bool,
     ) -> SuiResult<SharedTransactionDenyConfig> {
+        // Rules that only named signature schemes become a withdrawal when V2 is off.
+        let rules = match rules {
+            Some(rules) if omits_signature_schemes(&rules, use_v2) => {
+                Some(shareable_rules(rules, use_v2)).filter(|rules| !rules.is_empty())
+            }
+            rules => rules,
+        };
         if let Some(rules) = &rules {
-            rules.check_share_limits().map_err(SuiError::from)?;
+            check_share_limits(rules, use_v2).map_err(SuiError::from)?;
         }
         let generation = self.allocate_next_broadcast_generation()?;
+        if use_v2 {
+            return Ok(SharedTransactionDenyConfig::V2(
+                SharedTransactionDenyConfigV2 {
+                    authority: self.self_authority,
+                    generation,
+                    rules,
+                },
+            ));
+        }
         Ok(SharedTransactionDenyConfig::V1(
             SharedTransactionDenyConfigV1 {
                 authority: self.self_authority,
                 generation,
-                rules,
+                rules: rules.map(TransactionDenyRulesV1::from_rules_lossy),
             },
         ))
     }
@@ -378,7 +411,10 @@ impl TransactionDenyConfigManager {
         consensus_adapter: &Arc<ConsensusAdapter>,
         epoch_store: &Arc<AuthorityPerEpochStore>,
     ) -> SuiResult<u64> {
-        let msg = self.build_share_message(rules)?;
+        let use_v2 = epoch_store
+            .protocol_config()
+            .share_transaction_deny_config_v2();
+        let msg = self.build_share_message(rules, use_v2)?;
         let generation = msg.generation();
         let tx = ConsensusTransaction::new_update_transaction_deny_config(msg.clone());
         info!(?tx, "Updating transaction deny config vote");
@@ -403,6 +439,31 @@ impl TransactionDenyConfigManager {
     }
 }
 
+/// Whether sharing `rules` under the current protocol version drops their denied
+/// signature schemes.
+pub fn omits_signature_schemes(rules: &TransactionDenyRules, use_v2: bool) -> bool {
+    !use_v2 && !rules.denied_signature_schemes.is_empty()
+}
+
+/// Check `rules` against the share limits in the encoding that the current protocol
+/// version sends, which is the encoding that receivers check.
+pub fn check_share_limits(rules: &TransactionDenyRules, use_v2: bool) -> Result<(), String> {
+    if use_v2 {
+        rules.check_share_limits()
+    } else {
+        TransactionDenyRulesV1::from_rules_lossy(shareable_rules(rules.clone(), use_v2))
+            .check_share_limits()
+    }
+}
+
+/// The subset of `rules` that the current protocol version can share.
+pub fn shareable_rules(mut rules: TransactionDenyRules, use_v2: bool) -> TransactionDenyRules {
+    if omits_signature_schemes(&rules, use_v2) {
+        rules.denied_signature_schemes.clear();
+    }
+    rules
+}
+
 /// Evaluate the current voting state from a manager's fields. A free function so `new`
 /// (which has no `self` yet) and the instance methods share one wiring.
 fn evaluate(
@@ -411,10 +472,14 @@ fn evaluate(
     peer_configs: &BTreeMap<AuthorityName, SharedTransactionDenyConfig>,
     committee: &Committee,
 ) -> DenyConfigEvaluation {
-    let votes: BTreeMap<AuthorityName, &TransactionDenyRules> = peer_configs
+    let rules: BTreeMap<AuthorityName, Cow<'_, TransactionDenyRules>> = peer_configs
         .iter()
         .filter(|(name, _)| committee.authority_exists(name))
         .filter_map(|(name, msg)| msg.rules().map(|rules| (*name, rules)))
+        .collect();
+    let votes: BTreeMap<AuthorityName, &TransactionDenyRules> = rules
+        .iter()
+        .map(|(name, rules)| (*name, rules.as_ref()))
         .collect();
     let stakes: BTreeMap<AuthorityName, StakeUnit> = committee
         .members()
@@ -427,10 +492,7 @@ fn evaluate(
 fn active_proposal_count(
     peer_configs: &BTreeMap<AuthorityName, SharedTransactionDenyConfig>,
 ) -> usize {
-    peer_configs
-        .values()
-        .filter(|m| m.rules().is_some())
-        .count()
+    peer_configs.values().filter(|m| !m.is_withdrawal()).count()
 }
 
 pub struct PrelistedRulesetStatus {
@@ -624,6 +686,7 @@ struct DenyRulesGauges {
     num_denied_objects: IntGauge,
     num_denied_packages: IntGauge,
     num_denied_addresses: IntGauge,
+    num_denied_signature_schemes: IntGauge,
 }
 
 impl DenyRulesGauges {
@@ -662,6 +725,10 @@ impl DenyRulesGauges {
                 "num_denied_addresses",
                 format!("Number of addresses in the {layer_help} address_deny_list"),
             ),
+            num_denied_signature_schemes: gauge(
+                "num_denied_signature_schemes",
+                format!("Number of signature schemes denied in the {layer_help}"),
+            ),
         }
     }
 
@@ -680,6 +747,8 @@ impl DenyRulesGauges {
             .set(rules.package_deny_list.len() as i64);
         self.num_denied_addresses
             .set(rules.address_deny_list.len() as i64);
+        self.num_denied_signature_schemes
+            .set(rules.denied_signature_schemes.len() as i64);
     }
 }
 
@@ -812,6 +881,7 @@ mod tests {
         TransactionDenyConfigBuilder, ValidatorEligibility,
     };
     use sui_types::base_types::{ObjectID, dbg_addr};
+    use sui_types::crypto::SignatureScheme;
 
     fn fake_name(byte: u8) -> AuthorityName {
         AuthorityName::new([byte; sui_types::crypto::AuthorityPublicKey::LENGTH])
@@ -1263,7 +1333,7 @@ mod tests {
         generation: u64,
         rules: Option<TransactionDenyRules>,
     ) -> SharedTransactionDenyConfig {
-        SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
+        SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
             authority,
             generation,
             rules,
@@ -1570,10 +1640,10 @@ mod tests {
         // Within-limit rules and a withdrawal both build fine.
         assert!(
             manager
-                .build_share_message(Some(rules_with_objects(&[1])))
+                .build_share_message(Some(rules_with_objects(&[1])), true)
                 .is_ok()
         );
-        assert!(manager.build_share_message(None).is_ok());
+        assert!(manager.build_share_message(None, true).is_ok());
 
         // A zkLogin provider name past the per-string limit makes the rules
         // unshareable, so the build is rejected.
@@ -1584,7 +1654,118 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        assert!(manager.build_share_message(Some(oversized)).is_err());
+        assert!(manager.build_share_message(Some(oversized), true).is_err());
+    }
+
+    /// Rules whose V1 encoding is exactly at the byte limit are shareable as V1, though their
+    /// V2 encoding is one byte over, because receivers check the encoding they receive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_limits_apply_to_the_sent_encoding() {
+        let limit = TransactionDenyRules::MAX_SHARE_SERIALIZED_BYTES as usize;
+        let v1_size = |rules: &TransactionDenyRules| {
+            bcs::serialized_size(&TransactionDenyRulesV1::from_rules_lossy(rules.clone())).unwrap()
+        };
+        let mut rules = TransactionDenyRules::default();
+        let width = TransactionDenyRules::MAX_ZKLOGIN_PROVIDER_LENGTH;
+        while limit - v1_size(&rules) > 2 * width {
+            let i = rules.zklogin_disabled_providers.len();
+            rules
+                .zklogin_disabled_providers
+                .insert(format!("{i:0>width$}"));
+        }
+        // Two providers of distinct letters fill the remainder exactly.
+        let remaining = limit - v1_size(&rules);
+        // Each provider adds its length plus a length prefix of at most two bytes, and the
+        // set's count prefix can grow by one byte.
+        let fill = (1..=width)
+            .rev()
+            .flat_map(|a| (remaining.saturating_sub(a + 5)..=remaining - a).map(move |b| (a, b)))
+            .filter(|(_, b)| (1..=width).contains(b))
+            .find_map(|(a, b)| {
+                let mut candidate = rules.clone();
+                candidate.zklogin_disabled_providers.insert("x".repeat(a));
+                candidate.zklogin_disabled_providers.insert("y".repeat(b));
+                (v1_size(&candidate) == limit).then_some(candidate)
+            })
+            .unwrap_or_else(|| panic!("no fill for {remaining} bytes"));
+        assert_eq!(v1_size(&fill), limit);
+
+        assert!(check_share_limits(&fill, false).is_ok());
+        assert!(check_share_limits(&fill, true).is_err());
+        let v1 = SharedTransactionDenyConfig::V1(SharedTransactionDenyConfigV1 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(TransactionDenyRulesV1::from_rules_lossy(fill.clone())),
+        });
+        assert!(v1.check_share_limits().is_ok());
+        let v2 = SharedTransactionDenyConfig::V2(SharedTransactionDenyConfigV2 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(fill),
+        });
+        assert!(v2.check_share_limits().is_err());
+    }
+
+    /// Persisted votes and blocks from older binaries encode V1 as variant 0, so the variant
+    /// indices must not change.
+    #[test]
+    fn shared_deny_config_variant_indices() {
+        let v1 = SharedTransactionDenyConfigV1 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(TransactionDenyRulesV1::from_rules_lossy(
+                rules_with_objects(&[1]),
+            )),
+        };
+        let v2 = SharedTransactionDenyConfigV2 {
+            authority: AuthorityName::ZERO,
+            generation: 1,
+            rules: Some(rules_with_objects(&[1])),
+        };
+        assert_eq!(
+            bcs::to_bytes(&SharedTransactionDenyConfig::V1(v1.clone())).unwrap(),
+            [vec![0], bcs::to_bytes(&v1).unwrap()].concat()
+        );
+        assert_eq!(
+            bcs::to_bytes(&SharedTransactionDenyConfig::V2(v2.clone())).unwrap(),
+            [vec![1], bcs::to_bytes(&v2).unwrap()].concat()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn build_share_message_omits_signature_schemes_from_v1() {
+        let (committee, names) = test_committee(4);
+        let (manager, _dir) = manager_with(
+            names[0],
+            TransactionDenyConfigBuilder::new().build(),
+            PeerDenySyncConfig::default(),
+            committee,
+        );
+        let build_v1 = |rules| match manager.build_share_message(Some(rules), false).unwrap() {
+            SharedTransactionDenyConfig::V1(msg) => msg.rules,
+            msg => panic!("expected V1, got {msg:?}"),
+        };
+        let schemes_only = TransactionDenyRules {
+            denied_signature_schemes: [SignatureScheme::Secp256r1.into()].into(),
+            ..Default::default()
+        };
+
+        // The omitted scheme does not count toward the entry limit.
+        let objects = TransactionDenyRules {
+            object_deny_list: (0..TransactionDenyRules::MAX_SHARE_ENTRIES)
+                .map(|_| ObjectID::random())
+                .collect(),
+            ..Default::default()
+        };
+        let mut objects_and_scheme = objects.clone();
+        objects_and_scheme.merge(&schemes_only);
+        assert_eq!(
+            build_v1(objects_and_scheme).map(TransactionDenyRules::from),
+            Some(objects)
+        );
+
+        // With nothing left to share, the message is a withdrawal.
+        assert_eq!(build_v1(schemes_only), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
