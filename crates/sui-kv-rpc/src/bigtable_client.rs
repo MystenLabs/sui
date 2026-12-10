@@ -248,8 +248,9 @@ impl BigTableClient {
     }
 
     /// Read objects from the `objects_v2` table rather than `objects`, for a replica that
-    /// serves [`crate::AlphaFeatures::objects_v2`]. Both tables hold every live object version,
-    /// so the reads return the same objects.
+    /// serves [`crate::AlphaFeatures::objects_v2`]. Exact-version reads return the same objects
+    /// from either table. A latest read from `objects_v2` also sees every deletion and wrap,
+    /// where `objects` holds tombstones only where the tombstones pipeline wrote them.
     pub(crate) fn with_objects_v2(mut self, objects_v2: bool) -> Self {
         self.objects_v2 = objects_v2;
         self
