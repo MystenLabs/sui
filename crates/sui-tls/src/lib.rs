@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub use acceptor::{TlsAcceptor, TlsConnectionInfo};
 pub use certgen::SelfSignedCertificate;
 use rustls::ClientConfig;
+use rustls::crypto::CryptoProvider;
 pub use verifier::{
     AllowAll, AllowPublicKeys, Allower, ClientCertVerifier, ServerCertVerifier,
     public_key_from_certificate,
@@ -30,14 +31,12 @@ pub fn create_rustls_server_config(
     let self_signed_cert = SelfSignedCertificate::new(private_key, server_name.as_str());
     let tls_cert = self_signed_cert.rustls_certificate();
     let tls_private_key = self_signed_cert.rustls_private_key();
-    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap_or_else(|e| panic!("Failed to create TLS server config: {:?}", e))
-    .with_no_client_auth()
-    .with_single_cert(vec![tls_cert], tls_private_key)
-    .unwrap_or_else(|e| panic!("Failed to create TLS server config: {:?}", e));
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap_or_else(|e| panic!("Failed to create TLS server config: {:?}", e))
+        .with_no_client_auth()
+        .with_single_cert(vec![tls_cert], tls_private_key)
+        .unwrap_or_else(|e| panic!("Failed to create TLS server config: {:?}", e));
     tls_config.alpn_protocols = vec![b"h2".to_vec()];
     tls_config
 }
@@ -78,6 +77,23 @@ pub fn create_rustls_client_config(
     .unwrap_or_else(|e| panic!("Failed to create TLS client config: {e:?}"))
 }
 
+/// The provider of every config here. It offers X25519MLKEM768 first, and a peer without it
+/// still connects on X25519: a client sends an X25519 share next to the hybrid one, so there is
+/// no retry. ring has no X25519MLKEM768, hence aws-lc-rs. Its default groups change with rustls'
+/// `prefer-post-quantum` feature, so we set ours.
+fn provider() -> Arc<CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    let mut provider = default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -86,6 +102,9 @@ mod tests {
     use fastcrypto::ed25519::Ed25519KeyPair;
     use fastcrypto::traits::KeyPair;
     use fastcrypto::traits::ToFromBytes;
+    use rand::RngCore;
+    use rustls::HandshakeKind;
+    use rustls::NamedGroup;
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::ServerName;
     use rustls::pki_types::UnixTime;
@@ -314,5 +333,185 @@ mod tests {
             sha256_hex(&cert.rustls_certificate()),
             "332f79ff32fd184c95000a9a34dc47f521e2657c89ee58129610c04500ab4206"
         );
+    }
+
+    fn name() -> String {
+        SUI_VALIDATOR_SERVER_NAME.to_string()
+    }
+
+    /// One end of a handshake.
+    struct Node {
+        private_key: [u8; 32],
+        /// On a binary from before X25519MLKEM768, whose configs are on ring.
+        old: bool,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let mut private_key = [0; 32];
+            rand::thread_rng().fill_bytes(&mut private_key);
+            Self {
+                private_key,
+                old: false,
+            }
+        }
+
+        fn old() -> Self {
+            Self {
+                old: true,
+                ..Self::new()
+            }
+        }
+
+        fn private_key(&self) -> Ed25519PrivateKey {
+            Ed25519PrivateKey::from_bytes(&self.private_key).unwrap()
+        }
+
+        fn public_key(&self) -> Ed25519PublicKey {
+            (&self.private_key()).into()
+        }
+
+        fn client(&self, server: &Node) -> Arc<ClientConfig> {
+            let (target, key) = (server.public_key(), self.private_key());
+            Arc::new(if self.old {
+                ring_client_config(target, key)
+            } else {
+                create_rustls_client_config(target, name(), Some(key))
+            })
+        }
+
+        /// A server that only takes `client`.
+        fn server(&self, client: &Node) -> Arc<ServerConfig> {
+            let key = self.private_key();
+            let allower = AllowPublicKeys::new(BTreeSet::from([client.public_key()]));
+            Arc::new(if self.old {
+                ring_server_config(key, allower)
+            } else {
+                create_rustls_server_config_with_client_verifier(key, name(), allower)
+            })
+        }
+    }
+
+    /// The client config of a binary from before X25519MLKEM768.
+    fn ring_client_config(target: Ed25519PublicKey, key: Ed25519PrivateKey) -> ClientConfig {
+        let verifier = ServerCertVerifier::new(target, name());
+        let cert = SelfSignedCertificate::new(key, SUI_VALIDATOR_SERVER_NAME);
+        rustls::ClientConfig::builder_with_provider(ring())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_client_auth_cert(vec![cert.rustls_certificate()], cert.rustls_private_key())
+            .unwrap()
+    }
+
+    /// The server config of a binary from before X25519MLKEM768.
+    fn ring_server_config(key: Ed25519PrivateKey, allower: AllowPublicKeys) -> ServerConfig {
+        let verifier = ClientCertVerifier::new(allower, name());
+        let cert = SelfSignedCertificate::new(key, SUI_VALIDATOR_SERVER_NAME);
+        rustls::ServerConfig::builder_with_provider(ring())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_single_cert(vec![cert.rustls_certificate()], cert.rustls_private_key())
+            .unwrap()
+    }
+
+    fn ring() -> Arc<CryptoProvider> {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    /// What a finished handshake negotiated.
+    struct Handshake {
+        group: NamedGroup,
+        kind: HandshakeKind,
+    }
+
+    /// Runs a handshake in memory.
+    fn handshake(
+        client: &Arc<ClientConfig>,
+        server: &Arc<ServerConfig>,
+    ) -> Result<Handshake, rustls::Error> {
+        let server_name = ServerName::try_from(SUI_VALIDATOR_SERVER_NAME).unwrap();
+        let mut client = rustls::ClientConnection::new(client.clone(), server_name)?;
+        let mut server = rustls::ServerConnection::new(server.clone())?;
+
+        let mut flight = Vec::new();
+        while client.wants_write() || server.wants_write() {
+            flight.clear();
+            while client.wants_write() {
+                client.write_tls(&mut flight).unwrap();
+            }
+            let mut pending = flight.as_slice();
+            while !pending.is_empty() {
+                server.read_tls(&mut pending).unwrap();
+                server.process_new_packets()?;
+            }
+
+            flight.clear();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            let mut pending = flight.as_slice();
+            while !pending.is_empty() {
+                client.read_tls(&mut pending).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+
+        let group = client.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(
+            group,
+            server.negotiated_key_exchange_group().unwrap().name()
+        );
+        Ok(Handshake {
+            group,
+            kind: client.handshake_kind().unwrap(),
+        })
+    }
+
+    #[test]
+    fn every_config_offers_x25519mlkem768_first() {
+        let groups = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ];
+        let node = Node::new();
+        let server_config = create_rustls_server_config(node.private_key(), name());
+        let client_config = create_rustls_client_config(node.public_key(), name(), None);
+
+        for provider in [
+            server_config.crypto_provider(),
+            client_config.crypto_provider(),
+            node.server(&node).crypto_provider(),
+            node.client(&node).crypto_provider(),
+        ] {
+            let names: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+            assert_eq!(names, groups);
+        }
+    }
+
+    #[test]
+    fn old_peers_negotiate_x25519() {
+        let node = |old: bool| if old { Node::old() } else { Node::new() };
+        for client_old in [false, true] {
+            for server_old in [false, true] {
+                let (client, server) = (node(client_old), node(server_old));
+                let pair = format!("old client: {client_old}, old server: {server_old}");
+                let seen = handshake(&client.client(&server), &server.server(&client)).unwrap();
+
+                let group = if client.old || server.old {
+                    NamedGroup::X25519
+                } else {
+                    NamedGroup::X25519MLKEM768
+                };
+                assert_eq!(seen.group, group, "{pair}");
+                // No retry: a client with the hybrid group sends an X25519 share next to it.
+                assert_eq!(seen.kind, HandshakeKind::Full, "{pair}");
+            }
+        }
     }
 }
