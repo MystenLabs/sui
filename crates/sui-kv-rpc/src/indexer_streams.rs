@@ -151,6 +151,7 @@ mod tests {
     use sui_kvstore::testing::MockBigtableServer;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
     use sui_rpc_api::proto::timestamp_ms_to_proto;
+    use sui_types::digests::ChainIdentifier;
     use tokio::time::sleep;
     use tokio::time::timeout;
 
@@ -242,6 +243,7 @@ mod tests {
         let server = KvRpcServer::new_local_with_config(
             bigtable.to_string(),
             "test".to_string(),
+            ChainIdentifier::default(),
             None,
             crate::ReadCacheConfig::default(),
             v2_ledger_history(),
