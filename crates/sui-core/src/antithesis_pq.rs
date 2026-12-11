@@ -21,8 +21,9 @@ enum Record {
     None,
 }
 
-/// What is on record for each validator, by its place in the committee. Two keyed, two not.
-const RECORDS: [Record; 4] = [Record::Own, Record::Own, Record::None, Record::None];
+/// What is on record for each validator, by its place in the committee. Two keyed, one not, and
+/// one with a key it doesn't hold, which gets left out.
+const RECORDS: [Record; 4] = [Record::Own, Record::Own, Record::None, Record::Other];
 
 pub fn with_test_records(committee: Committee) -> Committee {
     let records: BTreeMap<_, _> = committee
