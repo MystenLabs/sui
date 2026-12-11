@@ -740,6 +740,16 @@ impl AuthorityPerpetualTables {
         Ok(())
     }
 
+    pub fn set_highest_committed_checkpoint_without_wb(
+        &self,
+        checkpoint_number: CheckpointSequenceNumber,
+    ) -> SuiResult {
+        let mut wb = self.highest_committed_checkpoint.batch();
+        self.set_highest_committed_checkpoint(&mut wb, checkpoint_number)?;
+        wb.write()?;
+        Ok(())
+    }
+
     pub fn get_highest_pruned_effects_checkpoint(
         &self,
     ) -> Result<Option<CheckpointSequenceNumber>, TypedStoreError> {

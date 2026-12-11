@@ -1409,3 +1409,438 @@ async fn test_backpressure_cleared_at_end_of_epoch() {
     s.clear_state_end_of_epoch();
     assert!(!subscriber.is_backpressure_active());
 }
+
+#[tokio::test]
+async fn test_committed_cache_ignores_dirty_writes() {
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+
+    // Commit tx1: obj 1 (v1), obj 2 (v1). `SUI_FRAMEWORK_PACKAGE_ID` is already committed in
+    // genesis.
+    s.with_created(&[1, 2]);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+
+    let id1 = s.obj_id(1);
+    let id2 = s.obj_id(2);
+    let pkg3 = sui_types::SUI_FRAMEWORK_PACKAGE_ID;
+    let committed_obj1 = s.cache.get_object(&id1).unwrap();
+    let committed_obj2 = s.cache.get_object(&id2).unwrap();
+    let committed_pkg3 = s.cache.get_package_object(&pkg3).unwrap().unwrap();
+    let v1 = committed_obj1.version();
+
+    // Execute tx2 without committing: mutate obj 1 (v2) + received marker, delete obj 2 (v2),
+    // create dirty obj 4 (v1) and dirty pkg 5 (v1).
+    s.with_mutated(&[1]);
+    s.with_received(&[1]);
+    s.with_deleted(&[2]);
+    s.with_created(&[4]);
+    s.with_packages(&[5]);
+    let tx2 = s.do_tx().await;
+
+    let id4 = s.obj_id(4);
+    let pkg5 = s.obj_id(5);
+    let v2 = v1.next();
+    let full_id1 = committed_obj1.full_id();
+
+    let committed = CommittedCache::new(s.cache.clone());
+    let committed_read: &dyn ObjectCacheRead = &committed;
+
+    // Live WritebackCache sees dirty tx2.
+    assert_eq!(s.cache.get_object(&id1).unwrap().version(), v2);
+    assert!(s.cache.get_object(&id2).is_none());
+    assert!(s.cache.get_object(&id4).is_some());
+    assert!(s.cache.get_package_object(&pkg5).unwrap().is_some());
+    assert_eq!(
+        s.cache.get_marker_value(FullObjectKey::new(full_id1, v2), 1),
+        Some(MarkerValue::Received)
+    );
+
+    // CommittedCache sees only tx1 across every read surface.
+    assert_eq!(committed_read.get_object(&id1).unwrap().version(), v1);
+    assert_eq!(committed_read.get_object(&id2).unwrap().version(), v1);
+    assert!(committed_read.get_object(&id4).is_none());
+    assert_eq!(
+        committed_read.get_object_by_key(&id1, v1).unwrap().version(),
+        v1
+    );
+    assert!(committed_read.get_object_by_key(&id1, v2).is_none());
+    assert!(committed_read.get_object_by_key(&id4, v1).is_none());
+    let multi = committed_read.multi_get_objects_by_key(&[
+        ObjectKey(id1, v1),
+        ObjectKey(id1, v2),
+        ObjectKey(id4, v1),
+    ]);
+    assert!(multi[0].is_some());
+    assert!(multi[1].is_none());
+    assert!(multi[2].is_none());
+    assert!(committed_read.object_exists_by_key(&id1, v1));
+    assert!(!committed_read.object_exists_by_key(&id1, v2));
+    assert_eq!(
+        committed_read.multi_object_exists_by_key(&[ObjectKey(id1, v1), ObjectKey(id1, v2)]),
+        vec![true, false]
+    );
+    assert_eq!(
+        committed_read.get_latest_object_ref_or_tombstone(id1),
+        Some(committed_obj1.compute_object_reference())
+    );
+    assert_eq!(
+        committed_read.get_latest_object_ref_or_tombstone(id2),
+        Some(committed_obj2.compute_object_reference())
+    );
+    assert!(committed_read.get_latest_object_ref_or_tombstone(id4).is_none());
+    assert_eq!(
+        committed_read.get_latest_object_or_tombstone(id1).unwrap().0,
+        ObjectKey(id1, v1)
+    );
+    assert_eq!(
+        committed_read.get_latest_object_or_tombstone(id2).unwrap().0,
+        ObjectKey(id2, v1)
+    );
+    assert!(committed_read.get_latest_object_or_tombstone(id4).is_none());
+    assert_eq!(
+        committed_read
+            .find_object_lt_or_eq_version(id1, v2)
+            .unwrap()
+            .version(),
+        v1
+    );
+    assert_eq!(
+        committed_read
+            .find_object_lt_or_eq_version(id2, v2)
+            .unwrap()
+            .version(),
+        v1
+    );
+    assert!(committed_read.find_object_lt_or_eq_version(id4, v2).is_none());
+    let found1 = committed_read
+        .find_object_or_tombstone_lt_or_eq_version_unlocked(id1, v2)
+        .unwrap();
+    assert!(found1.committed);
+    assert!(matches!(&found1.entry, ObjectOrTombstone::Object(o) if o.version() == v1));
+    assert!(
+        committed_read
+            .find_object_or_tombstone_lt_or_eq_version_unlocked(id4, v2)
+            .is_none()
+    );
+    assert_eq!(
+        committed_read
+            .get_package_object(&pkg3)
+            .unwrap()
+            .unwrap()
+            .object()
+            .digest(),
+        committed_pkg3.object().digest()
+    );
+    assert!(committed_read.get_package_object(&pkg5).unwrap().is_none());
+    assert!(
+        committed_read
+            .get_marker_value(FullObjectKey::new(full_id1, v2), 1)
+            .is_none()
+    );
+    assert!(committed_read.get_latest_marker(full_id1, 1).is_none());
+    assert_eq!(
+        committed_read._get_live_objref(id1).unwrap(),
+        committed_obj1.compute_object_reference()
+    );
+    assert!(committed_read._get_live_objref(id4).is_err());
+
+    // Implicitly read system object: dirty Clock update is invisible to CommittedCache and never
+    // blocks.
+    let clock = s.cache.get_object(&sui_types::SUI_CLOCK_OBJECT_ID).unwrap();
+    let clock_v = clock.version();
+    let dirty_clock = Scenario::inc_version_by(clock.clone(), 1);
+    let dirty_clock_v = dirty_clock.version();
+    s.cache.write_object_entry(
+        &sui_types::SUI_CLOCK_OBJECT_ID,
+        dirty_clock_v,
+        dirty_clock.into(),
+    );
+    assert_eq!(
+        committed
+            .load_implicitly_read_system_object(
+                &sui_types::SUI_CLOCK_OBJECT_ID,
+                ConsensusObjectVersion {
+                    initial_shared_version: clock_v,
+                    version: clock_v,
+                },
+            )
+            .unwrap()
+            .version(),
+        clock_v
+    );
+    assert!(
+        committed
+            .load_implicitly_read_system_object(
+                &sui_types::SUI_CLOCK_OBJECT_ID,
+                ConsensusObjectVersion {
+                    initial_shared_version: clock_v,
+                    version: dirty_clock_v,
+                },
+            )
+            .is_none()
+    );
+    // Clean up synthetic dirty clock entry before committing tx2.
+    s.cache.dirty.objects.remove(&sui_types::SUI_CLOCK_OBJECT_ID);
+    s.cache
+        .object_by_id_cache
+        .invalidate(&sui_types::SUI_CLOCK_OBJECT_ID);
+
+    // Committed slow-path reads must not have overwritten dirty entries in shared caches.
+    assert_eq!(
+        s.cache
+            .object_by_id_cache
+            .get(&id1)
+            .unwrap()
+            .lock()
+            .version(),
+        Some(v2)
+    );
+    assert!(s.cache.packages.contains_key(&pkg5));
+
+    // Once tx2 commits, CommittedCache immediately sees tx2's outputs.
+    s.commit(tx2).await.unwrap();
+    assert_eq!(committed_read.get_object(&id1).unwrap().version(), v2);
+    assert!(committed_read.get_object(&id2).is_none());
+    assert!(committed_read.get_object(&id4).is_some());
+    assert!(committed_read.get_package_object(&pkg5).unwrap().is_some());
+    assert_eq!(
+        committed_read.get_marker_value(FullObjectKey::new(full_id1, v2), 1),
+        Some(MarkerValue::Received)
+    );
+    assert_eq!(
+        committed_read.get_latest_marker(full_id1, 1),
+        Some((v2, MarkerValue::Received))
+    );
+}
+
+#[tokio::test]
+async fn test_committed_cache_account_funds_ignores_dirty_settlement() {
+    use sui_types::balance::Balance;
+    use sui_types::gas_coin::GAS;
+
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+    let committed = CommittedCache::new(s.cache.clone());
+
+    let v10 = SequenceNumber::from_u64(10);
+    let root_v10 = Object::with_id_owner_version_for_testing(
+        SUI_ACCUMULATOR_ROOT_OBJECT_ID,
+        v10,
+        Owner::Shared {
+            initial_shared_version: SequenceNumber::from_u64(1),
+        },
+    );
+    let (owner, _) = deterministic_random_account_key();
+    let balance_type_tag: sui_types::TypeTag = Balance::type_(GAS::type_tag()).into();
+    let account_v10 =
+        AccumulatorValue::create_for_testing(owner, balance_type_tag.clone(), 1_000);
+    let account_id = AccumulatorValue::get_field_id(owner, &balance_type_tag).unwrap();
+    let mut account_inner = account_v10.into_inner();
+    account_inner
+        .data
+        .try_as_move_mut()
+        .unwrap()
+        .increment_version_to(v10);
+    let account_v10: Object = account_inner.into();
+
+    // Commit root and account at v10.
+    s.outputs
+        .written
+        .insert(SUI_ACCUMULATOR_ROOT_OBJECT_ID, root_v10);
+    s.outputs.written.insert(*account_id.inner(), account_v10);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+
+    // Write dirty settlement at v11 (root bumped and account deleted), uncommitted.
+    let v11 = v10.next();
+    let root_v11 = Object::with_id_owner_version_for_testing(
+        SUI_ACCUMULATOR_ROOT_OBJECT_ID,
+        v11,
+        Owner::Shared {
+            initial_shared_version: SequenceNumber::from_u64(1),
+        },
+    );
+    s.cache
+        .write_object_entry(&SUI_ACCUMULATOR_ROOT_OBJECT_ID, v11, root_v11.into());
+    s.cache
+        .write_object_entry(account_id.inner(), v11, ObjectEntry::Deleted);
+
+    // Live sees v11 (0); CommittedCache sees committed v10 (1_000).
+    assert_eq!(
+        AccountFundsRead::get_consistent_latest_account_amount_and_version(&*s.cache, &account_id),
+        (0, v11)
+    );
+    assert_eq!(
+        AccountFundsRead::get_consistent_latest_account_amount_and_version(&committed, &account_id),
+        (1_000, v10)
+    );
+}
+
+#[tokio::test]
+async fn test_committed_cache_stage5_torn_flush_reads_store() {
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+
+    // Commit parent (1) and child (2) at v1 so `cached.object_cache` holds v1.
+    s.with_created(&[1, 2]);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+
+    let parent_id = s.obj_id(1);
+    let child_id = s.obj_id(2);
+    let v1 = s.cache.get_object(&child_id).unwrap().version();
+
+    // Execute tx2 mutating both to v2, then write ONLY the DB batch without flushing
+    // `dirty.objects` -> `cached.object_cache`. This reproduces the stage-5 window where `store`
+    // already holds v2, `dirty.objects` still holds v2, and `cached.object_cache` holds only v1.
+    s.with_mutated(&[1, 2]);
+    let tx2 = s.do_tx().await;
+    let v2 = v1.next();
+    let batch = s.cache().build_db_batch(1, &[tx2]);
+    batch.1.write().unwrap();
+
+    let committed = CommittedCache::new(s.cache.clone());
+    let committed_read: &dyn ObjectCacheRead = &committed;
+
+    // `CommittedCache` must see v2 from `store` — never stale v1 from `cached.object_cache`
+    // and never a false `NegativeHit` for v2 from `cached.object_cache`.
+    assert_eq!(committed_read.get_object(&parent_id).unwrap().version(), v2);
+    assert_eq!(committed_read.get_object(&child_id).unwrap().version(), v2);
+    assert_eq!(
+        committed_read.get_object_by_key(&child_id, v2).unwrap().version(),
+        v2
+    );
+    assert!(committed_read.object_exists_by_key(&child_id, v2));
+    assert_eq!(
+        committed_read
+            .find_object_lt_or_eq_version(child_id, v2)
+            .unwrap()
+            .version(),
+        v2
+    );
+    assert_eq!(
+        committed_read
+            .get_latest_object_or_tombstone(child_id)
+            .unwrap()
+            .0,
+        ObjectKey(child_id, v2)
+    );
+    // Exact hit for committed v1 still works from `cached.object_cache`.
+    assert_eq!(
+        committed_read.get_object_by_key(&child_id, v1).unwrap().version(),
+        v1
+    );
+}
+
+#[tokio::test]
+async fn test_committed_cache_end_of_epoch_revert_and_live_race() {
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+
+    // Commit obj 1 (v1); `SUI_FRAMEWORK_PACKAGE_ID` is already committed in genesis.
+    s.with_created(&[1]);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+
+    let id1 = s.obj_id(1);
+    let pkg2 = sui_types::SUI_FRAMEWORK_PACKAGE_ID;
+    let v1 = s.cache.get_object(&id1).unwrap().version();
+
+    // Dirty writes to be reverted at end of epoch: obj 1 -> v2, new obj 3, new pkg 4.
+    s.with_mutated(&[1]);
+    s.with_created(&[3]);
+    s.with_packages(&[4]);
+    let _tx2 = s.do_tx().await;
+    let id3 = s.obj_id(3);
+    let pkg4 = s.obj_id(4);
+    let v2 = v1.next();
+
+    // Evict shared caches to exercise the miss paths on dirty entries.
+    s.cache.object_by_id_cache.invalidate(&id1);
+    s.cache.object_by_id_cache.invalidate(&id3);
+    s.cache.packages.invalidate(&pkg4);
+
+    // Live `find_object_lt_or_eq_version` and `get_package_object` must serve dirty entries
+    // WITHOUT re-inserting them into `object_by_id_cache` or `packages` via read tickets.
+    assert_eq!(
+        s.cache.find_object_lt_or_eq_version(id1, v1).unwrap().version(),
+        v1
+    );
+    assert!(!s.cache.object_by_id_cache.contains_key(&id1));
+    assert!(s.cache.get_package_object(&pkg4).unwrap().is_some());
+    assert!(!s.cache.packages.contains_key(&pkg4));
+
+    // Re-populate shared caches with dirty entries, then simulate an in-flight revert (odd
+    // generation) while `dirty.objects` is cleared: `CommittedCache` must bypass shared caches
+    // and read committed state from `store`.
+    let committed = CommittedCache::new(s.cache.clone());
+    let committed_read: &dyn ObjectCacheRead = &committed;
+    s.cache
+        .object_by_id_cache
+        .insert(
+            &id1,
+            LatestObjectCacheEntry::Object(v2, ObjectEntry::Deleted),
+            Ticket::Write,
+        )
+        .ok();
+    s.cache
+        .revert_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(committed_read.get_object(&id1).unwrap().version(), v1);
+    assert_eq!(
+        committed_read
+            .find_object_lt_or_eq_version(id1, v2)
+            .unwrap()
+            .version(),
+        v1
+    );
+    s.cache
+        .revert_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    // End-of-epoch clear reverts dirty state and invalidates shared caches cleanly.
+    s.clear_state_end_of_epoch();
+    assert_eq!(
+        s.cache
+            .revert_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            & 1,
+        0
+    );
+    assert!(!s.cache.object_by_id_cache.contains_key(&id1));
+    assert!(!s.cache.object_by_id_cache.contains_key(&id3));
+    assert!(!s.cache.packages.contains_key(&pkg4));
+    assert_eq!(committed_read.get_object(&id1).unwrap().version(), v1);
+    assert_eq!(s.cache.get_object(&id1).unwrap().version(), v1);
+    assert!(committed_read.get_object(&id3).is_none());
+    assert!(s.cache.get_object(&id3).is_none());
+    assert!(committed_read.get_package_object(&pkg2).unwrap().is_some());
+    assert!(committed_read.get_package_object(&pkg4).unwrap().is_none());
+    assert!(s.cache.get_package_object(&pkg4).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_committed_cache_cold_miss_warms_caches() {
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+
+    s.with_created(&[1]);
+    s.with_packages(&[2]);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+    s.evict_caches();
+
+    let id1 = s.obj_id(1);
+    let pkg2 = s.obj_id(2);
+    let committed = CommittedCache::new(s.cache.clone());
+    let committed_read: &dyn ObjectCacheRead = &committed;
+
+    assert!(!s.cache.object_by_id_cache.contains_key(&id1));
+    assert!(!s.cache.packages.contains_key(&pkg2));
+
+    assert!(committed_read.get_object(&id1).is_some());
+    assert!(committed_read.get_package_object(&pkg2).unwrap().is_some());
+    assert!(s.cache.object_by_id_cache.contains_key(&id1));
+    assert!(s.cache.packages.contains_key(&pkg2));
+}

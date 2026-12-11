@@ -83,6 +83,18 @@ impl RocksDbStore {
         }
     }
 
+    /// Returns a view backed by [`crate::execution_cache::CommittedCache`] so object and package
+    /// reads see only checkpoint-committed state.
+    pub fn with_committed_reads(&self) -> Self {
+        Self {
+            cache_traits: self.cache_traits.with_committed_reads(),
+            committee_store: self.committee_store.clone(),
+            checkpoint_store: self.checkpoint_store.clone(),
+            highest_verified_checkpoint: self.highest_verified_checkpoint.clone(),
+            highest_synced_checkpoint: self.highest_synced_checkpoint.clone(),
+        }
+    }
+
     pub fn get_objects(&self, object_keys: &[ObjectKey]) -> Vec<Option<Object>> {
         self.cache_traits
             .object_cache_reader
@@ -554,14 +566,15 @@ fn execution_watermark(
     (!runs_consensus).then(|| rocks.get_execution_watermark())
 }
 
-/// [`RpcStateReader::get_latest_object_or_tombstone`] through the execution cache, which also
-/// holds a removal not yet committed to the store.
+/// [`RpcStateReader::get_latest_object_or_tombstone`] through `rocks`'s execution cache view
+/// (committed-only when constructed via [`RocksDbStore::with_committed_reads`], or live otherwise).
 fn latest_object_or_tombstone(
-    state: &AuthorityState,
+    rocks: &RocksDbStore,
     object_id: &ObjectID,
 ) -> Option<ObjectOrTombstone> {
-    state
-        .get_object_cache_reader()
+    rocks
+        .cache_traits
+        .object_cache_reader
         .get_latest_object_or_tombstone(*object_id)
         .map(|(_, item)| item)
 }
@@ -780,14 +793,14 @@ impl RpcStateReader for RestReadStore {
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
-        Box::new(self.state.get_backing_package_store().as_ref())
+        Box::new(self.rocks.cache_traits.backing_package_store.as_ref())
     }
 
     fn get_latest_object_or_tombstone(
         &self,
         object_id: &ObjectID,
     ) -> Result<Option<ObjectOrTombstone>> {
-        Ok(latest_object_or_tombstone(&self.state, object_id))
+        Ok(latest_object_or_tombstone(&self.rocks, object_id))
     }
 
     /// Unchecked: without rpc indexes this node cannot tell a pruned entry apart (see the trait
@@ -1263,7 +1276,7 @@ impl RpcStateReader for RpcStoreReadStore {
         &self,
         object_id: &ObjectID,
     ) -> Result<Option<ObjectOrTombstone>> {
-        Ok(latest_object_or_tombstone(&self.state, object_id))
+        Ok(latest_object_or_tombstone(&self.rocks, object_id))
     }
 
     fn get_object_or_tombstone_lt_or_eq_version(
@@ -1295,7 +1308,7 @@ impl RpcStateReader for RpcStoreReadStore {
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
-        Box::new(self.state.get_backing_package_store().as_ref())
+        Box::new(self.rocks.cache_traits.backing_package_store.as_ref())
     }
 }
 

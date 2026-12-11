@@ -50,7 +50,7 @@ pub mod metrics;
 mod object_locks;
 pub mod writeback_cache;
 
-pub use writeback_cache::WritebackCache;
+pub use writeback_cache::{CommittedCache, WritebackCache};
 
 use metrics::ExecutionCacheMetrics;
 
@@ -85,24 +85,12 @@ pub struct ExecutionCacheTraitPointers {
     pub cache_commit: Arc<dyn ExecutionCacheCommit>,
     pub testing_api: Arc<dyn TestingAPI>,
     pub account_funds_read: Arc<dyn AccountFundsRead>,
+    pub committed_cache: Arc<CommittedCache>,
 }
 
 impl ExecutionCacheTraitPointers {
-    pub fn new<T>(cache: Arc<T>) -> Self
-    where
-        T: ObjectCacheRead
-            + TransactionCacheRead
-            + ExecutionCacheWrite
-            + BackingStore
-            + ExecutionCacheReconfigAPI
-            + GlobalStateHashStore
-            + CheckpointCache
-            + StateSyncAPI
-            + ExecutionCacheCommit
-            + TestingAPI
-            + AccountFundsRead
-            + 'static,
-    {
+    pub fn new(cache: Arc<WritebackCache>) -> Self {
+        let committed_cache = Arc::new(CommittedCache::new(cache.clone()));
         Self {
             object_cache_reader: cache.clone(),
             transaction_cache_reader: cache.clone(),
@@ -117,7 +105,23 @@ impl ExecutionCacheTraitPointers {
             state_sync_store: cache.clone(),
             cache_commit: cache.clone(),
             testing_api: cache.clone(),
-            account_funds_read: cache.clone(),
+            account_funds_read: cache,
+            committed_cache,
+        }
+    }
+
+    /// Returns a view of these trait pointers whose object, package, and account-funds read
+    /// surfaces read only committed state via [`CommittedCache`].
+    pub fn with_committed_reads(&self) -> Self {
+        let committed = self.committed_cache.clone();
+        Self {
+            object_cache_reader: committed.clone(),
+            backing_store: committed.clone(),
+            runtime_object_resolver: committed.clone(),
+            backing_package_store: committed.clone(),
+            object_store: committed.clone(),
+            account_funds_read: committed,
+            ..self.clone()
         }
     }
 }
@@ -971,6 +975,7 @@ macro_rules! implement_passthrough_traits {
 use implement_passthrough_traits;
 
 implement_storage_traits!(WritebackCache);
+implement_storage_traits!(CommittedCache);
 
 pub trait ExecutionCacheAPI:
     ObjectCacheRead
