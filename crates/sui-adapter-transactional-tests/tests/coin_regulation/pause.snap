@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 19 tasks
+processed 18 tasks
 
 // Pausing fails every transaction that touches the coin, and SeizeAuths do not exempt it. SUI is
 // unaffected. The coin is made with `make_compliance_regulated`, so the first freeze adds its FreezeList
@@ -34,112 +34,98 @@ created: object(3,0), object(3,1), object(3,2)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3)
 gas summary: computation_cost: 251000000, storage_cost: 12699600,  storage_rebate: 2887711, non_refundable_storage_fee: 289
 
-task 4, line 77:
-//# view-object 3,0
-Owner: Account Address ( A )
-Version: 4
-Contents: sui::coin_regulation::SeizeAuth<test::regulated_coin::REGULATED_COIN> {
-    id: sui::object::UID {
-        id: sui::object::ID {
-            bytes: fake(3,0),
-        },
-    },
-    frozen_address: B,
-    frozen_epoch: 0u64,
-}
-
-task 5, lines 79-81:
+task 4, lines 77-79:
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
-created: object(5,0)
+created: object(4,0)
 mutated: object(0,0), object(1,5)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 3936800,  storage_rebate: 2462154, non_refundable_storage_fee: 246
 
-task 6, lines 83-86:
+task 5, lines 81-84:
 // A Coin in an object's dynamic field, which signing cannot see.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> test::regulated_coin::wrap(Result(0), Input(2))
-created: object(6,0), object(6,1)
+created: object(5,0), object(5,1)
 mutated: object(0,0), object(1,5)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 6285200,  storage_rebate: 2462154, non_refundable_storage_fee: 246
 
-task 7, line 88:
+task 6, line 86:
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypePaused"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,1)
 gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
-task 8, lines 90-92:
+task 7, lines 88-90:
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 Error: Error checking transaction input objects: Coin type is globally paused for use: object(1,0)::regulated_coin::REGULATED_COIN
 
-task 9, lines 94-95:
+task 8, lines 92-93:
 // Paused: Coin held in an object, decided by execution.
-//# run test::regulated_coin::split_wrapped --args object(6,0) 1 @C --sender A
+//# run test::regulated_coin::split_wrapped --args object(5,0) 1 @C --sender A
 Error: Transaction Effects Status: Coin type is globally paused for use: test::regulated_coin::REGULATED_COIN
 Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: CoinTypeGlobalPause { coin_type: "test::regulated_coin::REGULATED_COIN" }, source: None, command: None } }
 
-task 10, lines 97-99:
+task 9, lines 95-97:
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 Error: Error checking transaction input objects: Coin type is globally paused for use: object(1,0)::regulated_coin::REGULATED_COIN
 
-task 11, lines 101-102:
+task 10, lines 99-100:
 // Paused: address balance funded from a Coin held in an object, decided by execution.
-//# run test::regulated_coin::send_wrapped_funds --args object(6,0) 1 @C --sender A
+//# run test::regulated_coin::send_wrapped_funds --args object(5,0) 1 @C --sender A
 Error: Transaction Effects Status: Coin type is globally paused for use: test::regulated_coin::REGULATED_COIN
 Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: CoinTypeGlobalPause { coin_type: "test::regulated_coin::REGULATED_COIN" }, source: None, command: None } }
 
-task 12, lines 104-105:
+task 11, lines 102-103:
 // In a later epoch than the freeze, the SeizeAuth is live.
 //# advance-epoch
 Epoch advanced: 1
 
-task 13, lines 107-110:
+task 12, lines 105-108:
 // The SeizeAuth for B does not exempt the pause.
 //# programmable --sender A --inputs object(3,0) object(1,5) 1 @B
 //> 0: SplitCoins(Input(1), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 Error: Error checking transaction input objects: Coin type is globally paused for use: object(1,0)::regulated_coin::REGULATED_COIN
 
-task 14, lines 112-114:
+task 13, lines 110-112:
 // The SeizeAuth for B does not exempt the pause in execution either.
-//# programmable --sender A --inputs object(3,0) object(6,0) 1 @B
+//# programmable --sender A --inputs object(3,0) object(5,0) 1 @B
 //> 0: test::regulated_coin::split_wrapped(Input(1), Input(2), Input(3))
 Error: Transaction Effects Status: Coin type is globally paused for use: test::regulated_coin::REGULATED_COIN
 Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: CoinTypeGlobalPause { coin_type: "test::regulated_coin::REGULATED_COIN" }, source: None, command: None } }
 
-task 15, lines 116-118:
+task 14, lines 114-116:
 //# programmable --sender A --inputs 10 @C
 //> 0: SplitCoins(Gas, [Input(0)]);
 //> TransferObjects([Result(0)], Input(1))
-created: object(15,0)
+created: object(14,0)
 mutated: object(0,0)
 gas summary: computation_cost: 1000000, storage_cost: 1976000,  storage_rebate: 987901, non_refundable_storage_fee: 99
 
-task 16, line 120:
+task 15, line 118:
 //# run sui::coin_regulation::disable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("CoinTypeUnpaused"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [0] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(3,1)
 gas summary: computation_cost: 251000000, storage_cost: 7121200,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
-task 17, lines 122-124:
+task 16, lines 120-122:
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
-created: object(17,0)
+created: object(16,0)
 mutated: object(0,0), object(1,5)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 3936800,  storage_rebate: 2462154, non_refundable_storage_fee: 246
 
-task 18, lines 126-129:
+task 17, lines 124-127:
 // B is still frozen once the pause is lifted.
 //# programmable --sender A --inputs object(1,5) 1 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);

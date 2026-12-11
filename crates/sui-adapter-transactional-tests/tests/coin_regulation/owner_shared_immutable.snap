@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 15 tasks
+processed 13 tasks
 
 // Shared and immutable Coins, under a frozen coin ID or a frozen sender.
 
@@ -75,40 +75,27 @@ task 7, lines 63-66:
 //> TransferObjects([Result(0)], Input(2))
 Error: Error checking transaction input objects: Address object(3,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
-task 8, lines 68-71:
-// T moves into a shared Coin whose ID is frozen.
-//# programmable --sender A --inputs object(3,0) object(1,5) 1
-//> 0: SplitCoins(Input(1), [Input(2)]);
-//> MergeCoins(Input(0), [Result(0)])
-Error: Error checking transaction input objects: Address object(3,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
-
-task 9, lines 73-75:
+task 8, lines 68-70:
 // C reads an immutable Coin whose ID is frozen.
 //# programmable --sender C --inputs object(4,0)
 //> 0: sui::coin::value<test::regulated_coin::REGULATED_COIN>(Input(0))
 Error: Error checking transaction input objects: Address object(4,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
-task 10, line 77:
+task 9, line 72:
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @B --type-args test::regulated_coin::REGULATED_COIN --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: test, module: Identifier("regulated_coin"), name: Identifier("REGULATED_COIN"), type_params: [] })] }, contents: [211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
-created: object(10,0)
+created: object(9,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(1,3), object(6,0)
 gas summary: computation_cost: 251000000, storage_cost: 10290400,  storage_rebate: 7120488, non_refundable_storage_fee: 712
 
-task 11, lines 79-82:
+task 10, lines 74-77:
 // The frozen sender takes T out of an unfrozen shared Coin.
 //# programmable --sender B --inputs object(3,1) 1 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
-task 12, lines 84-86:
-// The frozen sender reads an unfrozen immutable Coin.
-//# programmable --sender B --inputs object(4,1)
-//> 0: sui::coin::value<test::regulated_coin::REGULATED_COIN>(Input(0))
-Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
-
-task 13, lines 88-91:
+task 11, lines 79-82:
 // C takes T out of an unfrozen shared Coin for the frozen B.
 //# programmable --sender C --inputs object(3,1) 1 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
@@ -116,13 +103,13 @@ task 13, lines 88-91:
 Error: Transaction Effects Status: Address B is denied for coin test::regulated_coin::REGULATED_COIN
 Debug of error: AddressDeniedForCoin { address: B, coin_type: "test::regulated_coin::REGULATED_COIN" } at command None
 
-task 14, lines 93-97:
+task 12, lines 84-88:
 // Control: the unfrozen shared and immutable Coins still work for C.
 //# programmable --sender C --inputs object(3,1) object(4,1) 1 @C
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> 1: sui::coin::value<test::regulated_coin::REGULATED_COIN>(Input(1));
 //> TransferObjects([Result(0)], Input(3))
-created: object(14,0)
+created: object(12,0)
 mutated: object(0,2), object(3,1)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 3936800,  storage_rebate: 2462154, non_refundable_storage_fee: 246

@@ -133,31 +133,37 @@ public fun take_receive(
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // Each holding place gets 100 and stays with A.
+// Dynamic field holding a Balance.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::df_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
+// Dynamic object field holding a Coin.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::dof_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
+// Bag entry holding a Balance.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::bag_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
+// Table entry holding a Balance.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::table_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
+// Address balance of the object's ID.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::account_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
+// Coin sent to the object's ID and not received.
 //# programmable --sender A --inputs object(1,5) 100 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> 1: test::regulated_coin::receive_vault(Result(0));
@@ -177,29 +183,9 @@ public fun take_receive(
 //# programmable --sender A --inputs object(9,0) @C
 //> TransferObjects([Input(0)], Input(1))
 
-// Dynamic field holding a Balance.
-//# programmable --sender A --inputs object(3,0) @C
-//> TransferObjects([Input(0)], Input(1))
-
-// Dynamic object field holding a Coin.
-//# programmable --sender A --inputs object(4,1) @C
-//> TransferObjects([Input(0)], Input(1))
-
-// Bag entry holding a Balance.
-//# programmable --sender A --inputs object(5,0) @C
-//> TransferObjects([Input(0)], Input(1))
-
-// Table entry holding a Balance.
-//# programmable --sender A --inputs object(6,0) @C
-//> TransferObjects([Input(0)], Input(1))
-
-// Address balance of the object's ID.
-//# programmable --sender A --inputs object(7,0) @C
-//> TransferObjects([Input(0)], Input(1))
-
-// Coin sent to the object's ID and not received.
-//# programmable --sender A --inputs object(8,1) @C
-//> TransferObjects([Input(0)], Input(1))
+// Every object that holds the coin outside its bytes is transferred while the coin is paused.
+//# programmable --sender A --inputs object(3,0) object(4,1) object(5,0) object(6,0) object(7,0) object(8,1) @C
+//> TransferObjects([Input(0), Input(1), Input(2), Input(3), Input(4), Input(5)], Input(6))
 
 // The new owner tries to take the coin out of each while the coin is paused.
 //# programmable --sender C --inputs object(3,0) @C
@@ -228,31 +214,15 @@ public fun take_receive(
 
 //# run sui::coin_regulation::disable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
-//# programmable --sender C --inputs object(3,0) @C
+// Once the pause is lifted, C takes the coin out of each and merges the six.
+//# programmable --sender C --inputs object(3,0) object(4,1) object(5,0) object(6,0) object(7,0) 100 object(8,1) receiving(8,0) @C
 //> 0: test::regulated_coin::take_df(Input(0));
-//> TransferObjects([Result(0)], Input(1))
+//> 1: test::regulated_coin::take_dof(Input(1));
+//> 2: test::regulated_coin::take_bag(Input(2));
+//> 3: test::regulated_coin::take_table(Input(3));
+//> 4: test::regulated_coin::take_account(Input(4), Input(5));
+//> 5: test::regulated_coin::take_receive(Input(6), Input(7));
+//> 6: MergeCoins(Result(0), [Result(1), Result(2), Result(3), Result(4), Result(5)]);
+//> TransferObjects([Result(0)], Input(8))
 
-//# programmable --sender C --inputs object(4,1) @C
-//> 0: test::regulated_coin::take_dof(Input(0));
-//> TransferObjects([Result(0)], Input(1))
-
-//# programmable --sender C --inputs object(5,0) @C
-//> 0: test::regulated_coin::take_bag(Input(0));
-//> TransferObjects([Result(0)], Input(1))
-
-//# programmable --sender C --inputs object(6,0) @C
-//> 0: test::regulated_coin::take_table(Input(0));
-//> TransferObjects([Result(0)], Input(1))
-
-//# programmable --sender C --inputs object(7,0) 100 @C
-//> 0: test::regulated_coin::take_account(Input(0), Input(1));
-//> TransferObjects([Result(0)], Input(2))
-
-//# programmable --sender C --inputs object(8,1) receiving(8,0) @C
-//> 0: test::regulated_coin::take_receive(Input(0), Input(1));
-//> TransferObjects([Result(0)], Input(2))
-
-//# programmable --sender C --inputs object(26,0) object(4,0) object(28,0) object(29,0) object(30,0) object(8,0)
-//> MergeCoins(Input(0), [Input(1), Input(2), Input(3), Input(4), Input(5)])
-
-//# view-object 26,0
+//# view-object 21,0
