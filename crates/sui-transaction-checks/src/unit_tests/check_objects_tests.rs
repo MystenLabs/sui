@@ -8,7 +8,6 @@ use sui_types::base_types::{EpochId, ObjectID, SequenceNumber, SuiAddress};
 use sui_types::coin_regulation::SeizeAuth;
 use sui_types::digests::TransactionDigest;
 use sui_types::error::UserInputError;
-use sui_types::id::UID;
 use sui_types::object::{MoveObject, Object, Owner};
 use sui_types::parse_sui_type_tag;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
@@ -31,35 +30,7 @@ fn protocol_config(enable_coin_regulation: bool) -> ProtocolConfig {
 const SEIZE_EPOCH: EpochId = 1;
 
 fn seize_auth(coin_type: &TypeTag, frozen: SuiAddress, owner: SuiAddress) -> Object {
-    seize_auth_at(coin_type, frozen, owner, 0)
-}
-
-fn seize_auth_at(
-    coin_type: &TypeTag,
-    frozen: SuiAddress,
-    owner: SuiAddress,
-    frozen_epoch: EpochId,
-) -> Object {
-    let auth = SeizeAuth {
-        id: UID::new(ObjectID::random()),
-        frozen_address: frozen,
-        frozen_epoch,
-    };
-    let object = unsafe {
-        MoveObject::new_from_execution_with_limit(
-            SeizeAuth::type_(coin_type.clone()).into(),
-            false,
-            SequenceNumber::from_u64(1),
-            bcs::to_bytes(&auth).unwrap(),
-            256,
-        )
-    }
-    .unwrap();
-    Object::new_move(
-        object,
-        Owner::AddressOwner(owner),
-        TransactionDigest::genesis_marker(),
-    )
+    SeizeAuth::object_for_testing(coin_type.clone(), frozen, 0, Owner::AddressOwner(owner))
 }
 
 fn coin(coin_type: &TypeTag, owner: SuiAddress) -> Object {
@@ -170,15 +141,21 @@ fn seize_auth_authorizes_coin_of_frozen_owner_or_id() {
     let issuer = SuiAddress::random_for_testing_only();
     let user = SuiAddress::random_for_testing_only();
     let rc = regulated_coin();
-    let user_coin = coin(&rc, user);
+    let consensus_owned = Owner::ConsensusAddressOwner {
+        start_version: SequenceNumber::from_u64(1),
+        owner: user,
+    };
+    for owner in [Owner::AddressOwner(user), consensus_owned] {
+        let user_coin = coin_owned_as(&rc, owner);
 
-    let for_user = seize_auth(&rc, user, issuer);
-    check(&config, issuer, issuer, &[&user_coin, &for_user]).unwrap();
+        let for_user = seize_auth(&rc, user, issuer);
+        check(&config, issuer, issuer, &[&user_coin, &for_user]).unwrap();
 
-    let for_coin = seize_auth(&rc, user_coin.id().into(), issuer);
-    check(&config, issuer, issuer, &[&user_coin, &for_coin]).unwrap();
+        let for_coin = seize_auth(&rc, user_coin.id().into(), issuer);
+        check(&config, issuer, issuer, &[&user_coin, &for_coin]).unwrap();
 
-    assert_incorrect_signer(check(&config, issuer, issuer, &[&user_coin]));
+        assert_incorrect_signer(check(&config, issuer, issuer, &[&user_coin]));
+    }
 }
 
 #[test]
@@ -236,7 +213,7 @@ fn seize_auth_authorizes_only_after_the_freeze_epoch() {
     let user = SuiAddress::random_for_testing_only();
     let rc = regulated_coin();
     let user_coin = coin(&rc, user);
-    let for_user = seize_auth_at(&rc, user, issuer, 5);
+    let for_user = SeizeAuth::object_for_testing(rc.clone(), user, 5, Owner::AddressOwner(issuer));
     for epoch in [4, 5] {
         assert_incorrect_signer(check_in_epoch(
             &config,
@@ -247,26 +224,6 @@ fn seize_auth_authorizes_only_after_the_freeze_epoch() {
         ));
     }
     check_in_epoch(&config, issuer, issuer, &[&user_coin, &for_user], 6).unwrap();
-}
-
-#[test]
-fn seize_auth_authorizes_consensus_owned_coin() {
-    let config = protocol_config(true);
-    let issuer = SuiAddress::random_for_testing_only();
-    let user = SuiAddress::random_for_testing_only();
-    let rc = regulated_coin();
-    let user_coin = coin_owned_as(
-        &rc,
-        Owner::ConsensusAddressOwner {
-            start_version: SequenceNumber::from_u64(1),
-            owner: user,
-        },
-    );
-    let for_user = seize_auth(&rc, user, issuer);
-    check(&config, issuer, issuer, &[&user_coin, &for_user]).unwrap();
-    let for_coin = seize_auth(&rc, user_coin.id().into(), issuer);
-    check(&config, issuer, issuer, &[&user_coin, &for_coin]).unwrap();
-    assert_incorrect_signer(check(&config, issuer, issuer, &[&user_coin]));
 }
 
 #[test]

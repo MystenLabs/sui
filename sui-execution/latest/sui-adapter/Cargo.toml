@@ -46,6 +46,7 @@ either.workspace = true
 
 [dev-dependencies]
 sui-framework.workspace = true
+sui-types = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 prometheus.workspace = true
 
