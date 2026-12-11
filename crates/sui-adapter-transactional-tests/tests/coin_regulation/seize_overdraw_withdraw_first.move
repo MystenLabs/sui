@@ -71,28 +71,16 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
 
-//# programmable --sender A --inputs object(3,0) object(9,0) 40 @A
-//> test::regulated_coin::withdraw_to(Input(0), Input(2), Input(3))
-
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(9,0)) object(9,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
 // The runner's advance-epoch does not settle pending withdrawals, unlike a real epoch end.
 //# create-checkpoint
 
 //# advance-epoch
 
+// The pre-freeze withdrawal has settled, leaving 40.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(9,0)) object(9,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-//# create-checkpoint
-
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1,@vault,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

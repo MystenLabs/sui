@@ -86,6 +86,13 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //# programmable --sender A --inputs object(3,0) 1 @A
 //> test::regulated_coin::withdraw_to(Input(0), Input(1), Input(2))
 
+// Signing rejects the frozen object as an input next to its own seize, so a seize and a runtime
+// withdrawal cannot overdraw it together.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(60,@vault,object(8,0)) object(8,0) @A object(3,0) 60
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+//> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
+
 //# create-checkpoint
 
 // The seized amount is no longer available to the object.

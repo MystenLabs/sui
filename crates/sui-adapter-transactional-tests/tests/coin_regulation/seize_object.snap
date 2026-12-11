@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 18 tasks
+processed 19 tasks
 
 // Seizing a frozen object's balance with a FrozenAddress withdrawal.
 
@@ -90,18 +90,27 @@ task 13, lines 86-87:
 Error: Transaction Effects Status: Address vault is denied for coin test::regulated_coin::REGULATED_COIN
 Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: AddressDeniedForCoin { address: vault, coin_type: "test::regulated_coin::REGULATED_COIN" }, source: None, command: None } }
 
-task 14, line 89:
+task 14, lines 89-94:
+// Signing rejects the frozen object as an input next to its own seize, so a seize and a runtime
+// withdrawal cannot overdraw it together.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(60,@vault,object(8,0)) object(8,0) @A object(3,0) 60
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
+//> test::regulated_coin::withdraw_to(Input(3), Input(4), Input(2))
+Error: Error checking transaction input objects: Address object(3,0) is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
+
+task 15, line 96:
 //# create-checkpoint
 Checkpoint created: 2
 
-task 15, lines 91-94:
+task 16, lines 98-101:
 // The seized amount is no longer available to the object.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(61,@vault,object(8,0)) object(8,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 61 but only 60 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
 
-task 16, lines 96-98:
+task 17, lines 103-105:
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(60,@vault,object(8,0)) object(8,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
@@ -110,6 +119,6 @@ unchanged_shared: 0x000000000000000000000000000000000000000000000000000000000000
 accumulators_written: (object(4,0), vault, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 60), (object(11,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 60)
 gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
 
-task 17, line 100:
+task 18, line 107:
 //# create-checkpoint
 Checkpoint created: 3
