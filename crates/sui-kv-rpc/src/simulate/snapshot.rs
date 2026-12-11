@@ -313,6 +313,15 @@ impl From<Poisoned> for SuiError {
     }
 }
 
+/// A [`sui_rpc_api::grpc::v2::transaction_execution_service::simulate::SimulationBackend`] read
+/// returns this error to stop the simulate core at its first failed read. No client sees it, for
+/// the same reason as the `SuiError` above.
+impl From<Poisoned> for RpcError {
+    fn from(Poisoned: Poisoned) -> Self {
+        RpcError::new(Code::Internal, "a read of the simulation's snapshot failed")
+    }
+}
+
 impl Row {
     fn from_read(row: ObjectVersionRow) -> Result<Self, RpcError> {
         match row {
@@ -485,6 +494,15 @@ impl BlockingSnapshot<'_> {
                 self.inner.checkpoint
             ))),
         }
+    }
+
+    /// `Err` if a read of the store has failed. A read through a trait that cannot carry the error
+    /// answers "absent" instead, which its caller can tell apart from a missing object only here.
+    pub(crate) fn ensure_unpoisoned(&self) -> Result<(), Poisoned> {
+        if self.inner.poisoned.load(Ordering::Acquire) {
+            return Err(Poisoned);
+        }
+        Ok(())
     }
 
     /// `id` as of C, if it was live at the end of C.

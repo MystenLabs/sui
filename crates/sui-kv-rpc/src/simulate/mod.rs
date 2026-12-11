@@ -2,21 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `SimulateTransaction` on kv-rpc: the simulate core from sui-rpc-api, run against a snapshot of
-//! BigTable at the request's served height.
+//! BigTable at the request's served height (see [`service`]).
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the SimulateTransaction handler does not call the simulator yet"
-    )
-)]
-
+mod backend;
 mod epoch;
 mod package_cache;
+mod service;
+#[cfg(test)]
+mod service_tests;
 mod simulator;
 #[cfg(test)]
 mod simulator_tests;
 mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;
+
+pub(crate) use service::SimulationService;
