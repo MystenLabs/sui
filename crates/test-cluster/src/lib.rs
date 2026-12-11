@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sui_config::genesis::Genesis;
+use sui_config::node::ExpensiveSafetyCheckConfig;
 use sui_config::node::FundsWithdrawSchedulerType;
 use sui_config::node::{
     AuthorityOverloadConfig, ConsensusTransactionPoolConfig, DBCheckpointConfig, RunWithRange,
@@ -1368,6 +1369,7 @@ pub struct TestClusterBuilder {
     authority_overload_config: Option<AuthorityOverloadConfig>,
     consensus_transaction_pool_config: Option<ConsensusTransactionPoolConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
+    expensive_safety_check_config: Option<ExpensiveSafetyCheckConfig>,
     data_ingestion_dir: Option<PathBuf>,
     fullnode_run_with_range: Option<RunWithRange>,
 
@@ -1418,6 +1420,7 @@ impl TestClusterBuilder {
             authority_overload_config: None,
             consensus_transaction_pool_config: None,
             execution_cache_config: None,
+            expensive_safety_check_config: None,
             data_ingestion_dir: None,
             fullnode_run_with_range: None,
             validator_global_state_hash_v2_enabled_config: GlobalStateHashV2EnabledConfig::Global(
@@ -1686,6 +1689,22 @@ impl TestClusterBuilder {
         self
     }
 
+    /// Sets the expensive safety checks of the nodes that this builder configures: the
+    /// validators of the network config that it builds, and the fullnodes. The config replaces
+    /// the defaults of both: a validator has `ExpensiveSafetyCheckConfig::default()` and a
+    /// fullnode has `ExpensiveSafetyCheckConfig::new_enable_all()`.
+    ///
+    /// It does not apply to the validators of a network config from `set_network_config`, or
+    /// to a validator that `TestCluster::spawn_new_validator` adds later.
+    pub fn with_expensive_safety_check_config(
+        mut self,
+        config: ExpensiveSafetyCheckConfig,
+    ) -> Self {
+        assert!(self.network_config.is_none());
+        self.expensive_safety_check_config = Some(config);
+        self
+    }
+
     pub fn with_execution_cache_config(mut self, config: ExecutionCacheConfig) -> Self {
         assert!(self.network_config.is_none());
         self.execution_cache_config = Some(config);
@@ -1898,6 +1917,10 @@ impl TestClusterBuilder {
 
         if let Some(execution_cache_config) = self.execution_cache_config.take() {
             builder = builder.with_execution_cache_config(execution_cache_config);
+        }
+
+        if let Some(config) = self.expensive_safety_check_config.take() {
+            builder = builder.with_expensive_safety_check_config(config);
         }
 
         if let Some(fullnode_rpc_port) = self.fullnode_rpc_port {

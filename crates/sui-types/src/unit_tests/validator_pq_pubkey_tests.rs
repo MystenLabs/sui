@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::base_types::{EpochId, ObjectID};
+use crate::collection_types::Bag;
+use crate::error::SuiErrorKind;
+use crate::id::UID;
+use crate::object::Object;
+use crate::storage::{BackingPackageStore, PackageObject, check_child_object_owner};
 use fastcrypto::traits::KeyPair;
 use fastcrypto_pq::mldsa65::{MLDSA65_PUBLIC_KEY_LENGTH, MLDSA65_SIGNATURE_LENGTH};
 
@@ -105,4 +111,237 @@ fn proof_of_possession_binds_key_role_and_validator() {
     let truncated = &pop.as_ref()[..MLDSA65_SIGNATURE_LENGTH - 1];
     assert_eq!(verify(role, &bytes, truncated, address(3)), err);
     assert_eq!(verify(role, &bytes, &[], address(3)), err);
+}
+
+// The stored role is the value of the Move constant, not the index of the variant.
+#[test]
+fn role_serializes_as_move_constant() {
+    for (role, value) in [
+        (ValidatorPqPubkeyRole::Protocol, 0u8),
+        (ValidatorPqPubkeyRole::Network, 1),
+        (ValidatorPqPubkeyRole::Worker, 2),
+    ] {
+        assert_eq!(bcs::to_bytes(&role).unwrap(), vec![value]);
+        assert_eq!(
+            bcs::from_bytes::<ValidatorPqPubkeyRole>(&[value]).unwrap(),
+            role
+        );
+    }
+    assert!(bcs::from_bytes::<ValidatorPqPubkeyRole>(&[3]).is_err());
+}
+
+/// A store of dynamic field objects that keeps every version that is written to it.
+#[derive(Default)]
+struct TestStore {
+    objects: Vec<Object>,
+    fails: bool,
+}
+
+impl BackingPackageStore for TestStore {
+    fn get_package_object(&self, _package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
+        Ok(None)
+    }
+}
+
+impl RuntimeObjectResolver for TestStore {
+    fn read_child_object(
+        &self,
+        parent: &ObjectID,
+        child: &ObjectID,
+        child_version_upper_bound: SequenceNumber,
+    ) -> SuiResult<Option<Object>> {
+        if self.fails {
+            return Err(SuiErrorKind::Storage("the store fails".to_owned()).into());
+        }
+        self.objects
+            .iter()
+            .filter(|object| object.id() == *child && object.version() <= child_version_upper_bound)
+            .max_by_key(|object| object.version())
+            .cloned()
+            .map(|object| check_child_object_owner(parent, object))
+            .transpose()
+    }
+
+    fn get_object_received_at_version(
+        &self,
+        _owner: &ObjectID,
+        _receiving_object_id: &ObjectID,
+        _receive_object_at_version: SequenceNumber,
+        _epoch_id: EpochId,
+    ) -> SuiResult<Option<Object>> {
+        unimplemented!()
+    }
+}
+
+fn metadata(extra_fields: ObjectID, size: u64) -> ValidatorMetadataV1 {
+    ValidatorMetadataV1 {
+        sui_address: address(3),
+        protocol_pubkey_bytes: vec![],
+        network_pubkey_bytes: vec![],
+        worker_pubkey_bytes: vec![],
+        proof_of_possession_bytes: vec![],
+        name: String::new(),
+        description: String::new(),
+        image_url: String::new(),
+        project_url: String::new(),
+        net_address: String::new(),
+        p2p_address: String::new(),
+        primary_address: String::new(),
+        worker_address: String::new(),
+        next_epoch_protocol_pubkey_bytes: None,
+        next_epoch_proof_of_possession: None,
+        next_epoch_network_pubkey_bytes: None,
+        next_epoch_worker_pubkey_bytes: None,
+        next_epoch_net_address: None,
+        next_epoch_p2p_address: None,
+        next_epoch_primary_address: None,
+        next_epoch_worker_address: None,
+        extra_fields: Bag {
+            id: UID::new(extra_fields),
+            size,
+        },
+    }
+}
+
+/// The dynamic field of the bag `extra_fields` that holds `bytes` as the key for `role`,
+/// written at `version`.
+fn pubkey_field(
+    extra_fields: ObjectID,
+    role: ValidatorPqPubkeyRole,
+    version: u64,
+    bytes: Vec<u8>,
+) -> Object {
+    pq_public_key_field_for_testing(extra_fields, role, SequenceNumber::from_u64(version), bytes)
+}
+
+#[test]
+fn committee_keys_are_read_for_every_role_with_a_key() {
+    let extra_fields = ObjectID::from_single_byte(7);
+    let network = pubkey_bytes(&keypair(1));
+    let worker = pubkey_bytes(&keypair(2));
+    let store = TestStore {
+        objects: vec![
+            pubkey_field(
+                extra_fields,
+                ValidatorPqPubkeyRole::Network,
+                5,
+                network.clone(),
+            ),
+            pubkey_field(
+                extra_fields,
+                ValidatorPqPubkeyRole::Worker,
+                5,
+                worker.clone(),
+            ),
+        ],
+        fails: false,
+    };
+    let pubkeys = get_validator_pq_public_keys(
+        &store,
+        &metadata(extra_fields, 2),
+        SequenceNumber::from_u64(5),
+    )
+    .unwrap();
+    let pubkeys: Vec<_> = pubkeys
+        .into_iter()
+        .map(|(role, pubkey)| (role, pubkey.to_bytes()))
+        .collect();
+    assert_eq!(
+        pubkeys,
+        vec![
+            (ValidatorPqPubkeyRole::Network, network),
+            (ValidatorPqPubkeyRole::Worker, worker),
+        ]
+    );
+}
+
+// The store holds a key that was written after the version of the system state object that
+// the caller holds. The read returns the key as of that version, not the latest key.
+#[test]
+fn committee_keys_are_read_as_of_the_system_state_object_version() {
+    let extra_fields = ObjectID::from_single_byte(7);
+    let role = ValidatorPqPubkeyRole::Network;
+    let old = pubkey_bytes(&keypair(1));
+    let new = pubkey_bytes(&keypair(2));
+    let store = TestStore {
+        objects: vec![
+            pubkey_field(extra_fields, role, 5, old.clone()),
+            pubkey_field(extra_fields, role, 9, new.clone()),
+        ],
+        fails: false,
+    };
+    let read = |version| {
+        get_validator_pq_public_keys(
+            &store,
+            &metadata(extra_fields, 1),
+            SequenceNumber::from_u64(version),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(_, pubkey)| pubkey.to_bytes())
+        .collect::<Vec<_>>()
+    };
+    assert!(read(4).is_empty());
+    assert_eq!(read(5), vec![old.clone()]);
+    assert_eq!(read(8), vec![old]);
+    assert_eq!(read(9), vec![new]);
+}
+
+// A key of a scheme that this binary does not know is left out. The keys of the other roles
+// are still read.
+#[test]
+fn committee_key_of_unknown_scheme_is_skipped() {
+    let extra_fields = ObjectID::from_single_byte(7);
+    let worker = pubkey_bytes(&keypair(2));
+    let store = TestStore {
+        objects: vec![
+            pubkey_field(
+                extra_fields,
+                ValidatorPqPubkeyRole::Network,
+                5,
+                vec![0xff, 1, 2, 3],
+            ),
+            pubkey_field(
+                extra_fields,
+                ValidatorPqPubkeyRole::Worker,
+                5,
+                worker.clone(),
+            ),
+        ],
+        fails: false,
+    };
+    let pubkeys = get_validator_pq_public_keys(
+        &store,
+        &metadata(extra_fields, 2),
+        SequenceNumber::from_u64(5),
+    )
+    .unwrap();
+    assert_eq!(pubkeys.len(), 1);
+    assert_eq!(pubkeys[0].0, ValidatorPqPubkeyRole::Worker);
+    assert_eq!(pubkeys[0].1.to_bytes(), worker);
+}
+
+#[test]
+fn committee_key_read_error_is_returned() {
+    let extra_fields = ObjectID::from_single_byte(7);
+    let store = TestStore {
+        objects: vec![],
+        fails: true,
+    };
+    let err = get_validator_pq_public_keys(
+        &store,
+        &metadata(extra_fields, 1),
+        SequenceNumber::from_u64(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err.as_inner(), SuiErrorKind::Storage(_)));
+
+    // The bag of a validator without keys is empty, so the store is not read.
+    let pubkeys = get_validator_pq_public_keys(
+        &store,
+        &metadata(extra_fields, 0),
+        SequenceNumber::from_u64(5),
+    )
+    .unwrap();
+    assert!(pubkeys.is_empty());
 }

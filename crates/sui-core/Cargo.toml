@@ -103,6 +103,8 @@ zstd.workspace = true
 
 [dev-dependencies]
 sui-move-build.workspace = true
+sui-types = { workspace = true, features = ["testing"] }
+fastcrypto-pq.workspace = true
 clap.workspace = true
 criterion.workspace = true
 expect-test.workspace = true

@@ -53,7 +53,7 @@ use sui_core::checkpoints::CheckpointStore;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::storage::RocksDbStore;
 use sui_snapshot::reader::{StateAccumulatorSender, StateSnapshotReaderV1};
-use sui_snapshot::setup_db_state;
+use sui_snapshot::{check_snapshot_protocol_version, setup_db_state};
 use sui_storage::object_store::ObjectStoreGetExt;
 use sui_storage::object_store::util::{exists, get_path};
 use sui_types::full_checkpoint_content::CheckpointData;
@@ -847,6 +847,30 @@ pub async fn download_formal_snapshot(
         .into_iter()
         .take((epoch + 1) as usize)
         .collect();
+
+    // `setup_db_state` rejects a snapshot at a protocol version that this binary does not
+    // support. This check rejects it before the download. The checkpoint is not verified here.
+    let last_checkpoint_seq_num = *end_of_epoch_checkpoint_seq_nums
+        .get(epoch as usize)
+        .ok_or_else(|| {
+            anyhow!(
+                "Epoch {epoch} has no last checkpoint in the end of epoch data at {ingestion_url}"
+            )
+        })?;
+    let last_checkpoint = fetch_checkpoint(
+        &build_object_store(ingestion_url, vec![], vec![]),
+        last_checkpoint_seq_num,
+    )
+    .await?;
+    let protocol_version = last_checkpoint
+        .summary
+        .end_of_epoch_data
+        .as_ref()
+        .ok_or_else(|| {
+            anyhow!("Checkpoint {last_checkpoint_seq_num} is not the last checkpoint of an epoch")
+        })?
+        .next_epoch_protocol_version;
+    check_snapshot_protocol_version(protocol_version, network)?;
 
     let summaries_handle = start_summary_sync(
         perpetual_db.clone(),

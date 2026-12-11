@@ -3,7 +3,8 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use crate::base_types::ObjectID;
+use self::validator_pq_pubkey::get_validator_pq_public_keys;
+use crate::base_types::{AuthorityName, ObjectID, SequenceNumber};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
 use crate::dynamic_field::{
@@ -12,7 +13,7 @@ use crate::dynamic_field::{
 use crate::error::{SuiError, SuiErrorKind};
 use crate::gas::GasCostSummary;
 use crate::object::{MoveObject, Object};
-use crate::storage::ObjectStore;
+use crate::storage::{ObjectStore, RuntimeObjectResolver};
 use crate::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use crate::sui_system_state::sui_system_state_inner_v2::SuiSystemStateInnerV2;
 use crate::versioned::Versioned;
@@ -22,6 +23,7 @@ use enum_dispatch::enum_dispatch;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::StructTag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 
@@ -229,11 +231,54 @@ impl SuiSystemState {
     pub fn version(&self) -> u64 {
         self.system_state_version()
     }
+
+    /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds
+    /// the post-quantum public keys of the committee. The keys are dynamic fields under the Sui
+    /// system state object, so this state does not hold them and they are read from
+    /// `object_resolver`.
+    ///
+    /// The keys are read as of `system_state_object_version`, the version of the Sui system
+    /// state object that this state was read from, so that they belong to the same epoch as
+    /// this state. `get_sui_system_state_and_object_version` returns both.
+    pub fn into_epoch_start_state_with_pq_pubkeys(
+        self,
+        object_resolver: &dyn RuntimeObjectResolver,
+        system_state_object_version: SequenceNumber,
+    ) -> Result<EpochStartSystemState, SuiError> {
+        let validators = match &self {
+            Self::V1(state) => state.validators.active_validators.as_slice(),
+            Self::V2(state) => state.validators.active_validators.as_slice(),
+            // The simtest system states come from framework packages without post-quantum
+            // public keys.
+            #[cfg(msim)]
+            _ => &[],
+        };
+        let mut validator_pq_pubkeys = BTreeMap::new();
+        for validator in validators {
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            for (role, pubkey) in get_validator_pq_public_keys(
+                object_resolver,
+                &validator.metadata,
+                system_state_object_version,
+            )? {
+                validator_pq_pubkeys.insert((authority, role), pubkey);
+            }
+        }
+        Ok(self
+            .into_epoch_start_state()
+            .with_validator_pq_pubkeys(validator_pq_pubkeys))
+    }
 }
 
 pub fn get_sui_system_state_wrapper(
     object_store: &dyn ObjectStore,
 ) -> Result<SuiSystemStateWrapper, SuiError> {
+    get_sui_system_state_wrapper_and_object_version(object_store).map(|(wrapper, _)| wrapper)
+}
+
+fn get_sui_system_state_wrapper_and_object_version(
+    object_store: &dyn ObjectStore,
+) -> Result<(SuiSystemStateWrapper, SequenceNumber), SuiError> {
     let wrapper = object_store
         .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
         // Don't panic here on None because object_store is a generic store.
@@ -249,7 +294,7 @@ pub fn get_sui_system_state_wrapper(
     })?;
     let result = bcs::from_bytes::<SuiSystemStateWrapper>(move_object.contents())
         .map_err(|err| SuiErrorKind::SuiSystemStateReadError(err.to_string()))?;
-    Ok(result)
+    Ok((result, wrapper.version()))
 }
 
 /// The ID of the system state's inner object for `version`: the dynamic field of the
@@ -264,7 +309,25 @@ pub fn sui_system_state_inner_id(version: u64) -> ObjectID {
 }
 
 pub fn get_sui_system_state(object_store: &dyn ObjectStore) -> Result<SuiSystemState, SuiError> {
-    let wrapper = get_sui_system_state_wrapper(object_store)?;
+    get_sui_system_state_and_object_version(object_store).map(|(system_state, _)| system_state)
+}
+
+/// Reads the Sui system state and the version of the Sui system state object that it was read
+/// from. A read of a child object of the system state that is bounded by this version is
+/// consistent with the system state, if no transaction writes the system state between the
+/// read of the Sui system state object and the read of its inner object.
+pub fn get_sui_system_state_and_object_version(
+    object_store: &dyn ObjectStore,
+) -> Result<(SuiSystemState, SequenceNumber), SuiError> {
+    let (wrapper, object_version) = get_sui_system_state_wrapper_and_object_version(object_store)?;
+    let system_state = get_sui_system_state_inner(object_store, &wrapper)?;
+    Ok((system_state, object_version))
+}
+
+fn get_sui_system_state_inner(
+    object_store: &dyn ObjectStore,
+    wrapper: &SuiSystemStateWrapper,
+) -> Result<SuiSystemState, SuiError> {
     let id = wrapper.id.id.bytes;
     match wrapper.version {
         1 => {

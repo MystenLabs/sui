@@ -405,6 +405,13 @@ pub trait ObjectCacheRead: Send + Sync {
 
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState>;
 
+    /// Reads the Sui system state like `get_sui_system_state_object_unsafe`, and returns it
+    /// with the version of the Sui system state object that it was read from. The two are
+    /// consistent only if no transaction writes the system state during the call.
+    fn get_sui_system_state_object_and_version_unsafe(
+        &self,
+    ) -> SuiResult<(SuiSystemState, SequenceNumber)>;
+
     fn get_bridge_object_unsafe(&self) -> SuiResult<Bridge>;
 
     // Marker methods
@@ -792,22 +799,11 @@ macro_rules! implement_storage_traits {
                 child: &ObjectID,
                 child_version_upper_bound: SequenceNumber,
             ) -> SuiResult<Option<Object>> {
-                let Some(child_object) =
-                    self.find_object_lt_or_eq_version(*child, child_version_upper_bound)
-                else {
-                    return Ok(None);
-                };
-
-                let parent = *parent;
-                if child_object.owner != Owner::ObjectOwner(parent.into()) {
-                    return Err(SuiErrorKind::InvalidChildObjectAccess {
-                        object: *child,
-                        given_parent: parent,
-                        actual_owner: child_object.owner.clone(),
-                    }
-                    .into());
-                }
-                Ok(Some(child_object))
+                self.find_object_lt_or_eq_version(*child, child_version_upper_bound)
+                    .map(|child_object| {
+                        sui_types::storage::check_child_object_owner(parent, child_object)
+                    })
+                    .transpose()
             }
 
             fn get_object_received_at_version(

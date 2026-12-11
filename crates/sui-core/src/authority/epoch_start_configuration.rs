@@ -7,16 +7,18 @@ use std::collections::BTreeMap;
 use sui_config::NodeConfig;
 
 use std::fmt;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::bridge::is_bridge_committee_initiated;
 use sui_types::epoch_data::EpochData;
 use sui_types::error::SuiResult;
 use sui_types::messages_checkpoint::{CheckpointDigest, CheckpointTimestamp};
 use sui_types::object::Owner;
-use sui_types::storage::ObjectStore;
+use sui_types::storage::{ObjectStore, RuntimeObjectResolver};
 use sui_types::sui_system_state::epoch_start_sui_system_state::{
     EpochStartSystemState, EpochStartSystemStateTrait,
 };
+use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait};
 use sui_types::{
     SUI_ACCUMULATOR_ROOT_OBJECT_ID, SUI_ADDRESS_ALIAS_STATE_OBJECT_ID,
     SUI_AUTHENTICATOR_STATE_OBJECT_ID, SUI_BRIDGE_OBJECT_ID, SUI_COIN_REGISTRY_OBJECT_ID,
@@ -24,6 +26,32 @@ use sui_types::{
     SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, SUI_FREEZE_LIST_OBJECT_ID,
     SUI_RANDOMNESS_STATE_OBJECT_ID,
 };
+
+/// Builds the epoch start state of the epoch that `system_state` starts.
+/// `system_state_object_version` is the version of the Sui system state object that
+/// `system_state` was read from.
+///
+/// The state holds the post-quantum public keys of the committee if the protocol version of
+/// the epoch enables them on `chain` and a validator of the committee has one.
+pub fn new_epoch_start_system_state(
+    system_state: SuiSystemState,
+    system_state_object_version: SequenceNumber,
+    chain: Chain,
+    object_resolver: &dyn RuntimeObjectResolver,
+) -> SuiResult<EpochStartSystemState> {
+    // The state of a protocol version that this binary does not support has no keys. The caller
+    // must not let a node run the epoch with it: a node shuts down when it starts the epoch,
+    // and the snapshot restore rejects the snapshot.
+    let validator_pq_pubkeys =
+        ProtocolConfig::get_for_version_if_supported(system_state.protocol_version().into(), chain)
+            .is_some_and(|protocol_config| protocol_config.validator_pq_pubkeys());
+    if validator_pq_pubkeys {
+        system_state
+            .into_epoch_start_state_with_pq_pubkeys(object_resolver, system_state_object_version)
+    } else {
+        Ok(system_state.into_epoch_start_state())
+    }
+}
 
 /// Well-known shared system objects whose initial shared version is recorded in
 /// the epoch start configuration. To make a new system object's initial shared
@@ -846,5 +874,74 @@ impl EpochStartConfigTrait for EpochStartConfigurationV11 {
 
     fn system_object_initial_shared_version(&self, object_id: ObjectID) -> Option<SequenceNumber> {
         self.system_object_versions.get(&object_id).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use fastcrypto::traits::{KeyPair, ToFromBytes};
+    use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+    use sui_types::base_types::AuthorityName;
+    use sui_types::crypto::SignatureScheme;
+    use sui_types::in_memory_storage::InMemoryStorage;
+    use sui_types::sui_system_state::validator_pq_pubkey::{
+        ValidatorPqPubkeyRole, pq_public_key_field_for_testing,
+    };
+
+    // The committee has a post-quantum public key on chain. The epoch start state holds it only
+    // if the protocol config of the epoch enables the keys on the chain.
+    #[tokio::test]
+    async fn test_epoch_start_state_has_pq_pubkeys_only_if_enabled() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let system_state = || {
+            let mut system_state = state.get_sui_system_state_object_for_testing().unwrap();
+            let validator = match &mut system_state {
+                SuiSystemState::V1(inner) => &mut inner.validators.active_validators[0],
+                SuiSystemState::V2(inner) => &mut inner.validators.active_validators[0],
+                #[cfg(msim)]
+                _ => unreachable!(),
+            };
+            validator.metadata.extra_fields.size = 1;
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            let extra_fields = validator.metadata.extra_fields.id.id.bytes;
+            (system_state, authority, extra_fields)
+        };
+        let (_, authority, extra_fields) = system_state();
+        let role = ValidatorPqPubkeyRole::Network;
+        let keypair = MLDSA65KeyPair::from_bytes(&[1; 32]).unwrap();
+        let pubkey_bytes = [
+            &[SignatureScheme::MLDSA65.flag()],
+            keypair.public().as_ref(),
+        ]
+        .concat();
+        let version = SequenceNumber::from_u64(5);
+        let store = InMemoryStorage::new(vec![pq_public_key_field_for_testing(
+            extra_fields,
+            role,
+            version,
+            pubkey_bytes.clone(),
+        )]);
+        let epoch_start_state = |chain| {
+            let (system_state, _, _) = system_state();
+            assert_eq!(system_state.protocol_version(), 147);
+            new_epoch_start_system_state(system_state, version, chain, &store).unwrap()
+        };
+
+        let enabled = epoch_start_state(Chain::Unknown);
+        assert!(matches!(enabled, EpochStartSystemState::V2(_)));
+        assert_eq!(
+            enabled
+                .get_pq_public_key(&authority, role)
+                .map(|pubkey| pubkey.to_bytes()),
+            Some(pubkey_bytes)
+        );
+
+        for chain in [Chain::Mainnet, Chain::Testnet] {
+            let disabled = epoch_start_state(chain);
+            assert!(matches!(disabled, EpochStartSystemState::V1(_)));
+            assert_eq!(disabled.get_pq_public_key(&authority, role), None);
+        }
     }
 }

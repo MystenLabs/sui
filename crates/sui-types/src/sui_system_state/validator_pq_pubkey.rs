@@ -12,7 +12,7 @@ use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{SequenceNumber, SuiAddress};
 use crate::crypto::{DefaultHash, SignatureScheme};
 use crate::dynamic_field::DynamicFieldKey;
-use crate::error::{SuiErrorKind, SuiResult};
+use crate::error::SuiResult;
 use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
@@ -22,15 +22,16 @@ use fastcrypto_pq::mldsa65::{MLDSA65KeyPair, MLDSA65PublicKey, MLDSA65Signature}
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use tracing::error;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
 
 /// What a validator uses a post-quantum public key for. The values are the role constants of
 /// `sui_system::validator`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ValidatorPqPubkeyRole {
     /// Signs on behalf of the validator, for example checkpoints.
@@ -39,6 +40,28 @@ pub enum ValidatorPqPubkeyRole {
     Network = 1,
     /// Signs the consensus blocks of the validator.
     Worker = 2,
+}
+
+impl ValidatorPqPubkeyRole {
+    pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
+}
+
+// The serialized role is the value of its Move constant, so that stored data does not depend on
+// the order of the variants.
+impl Serialize for ValidatorPqPubkeyRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (*self as u8).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatorPqPubkeyRole {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|role| *role as u8 == value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown role {value}")))
+    }
 }
 
 /// A post-quantum public key of a validator. Its byte encoding is
@@ -91,6 +114,19 @@ impl ValidatorPqPublicKey {
                 key.verify(&digest, &MLDSA65Signature::from_bytes(proof_of_possession)?)
             }
         }
+    }
+}
+
+impl Serialize for ValidatorPqPublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_bytes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatorPqPublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::from_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
 
@@ -165,15 +201,50 @@ impl MoveTypeTagTrait for PqPubkeyKey {
     }
 }
 
-/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
+/// Reads the post-quantum public keys that the validator with `metadata` uses, for every role
+/// that it has a key for.
 ///
-/// The key is read as of `system_state_object_version`, a version of the Sui system state object
-/// (not the version of its inner type). The epoch change replaces the current key with the staged
-/// key, so the latest key can belong to a later epoch than the system state that the caller
-/// holds. The node must still hold the objects of that version: the result is not defined for a
-/// version that the pruner removed.
-// TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
-// once at the start of the epoch, and the node reads them from there.
+/// The keys are read as of `system_state_object_version`, a version of the Sui system state
+/// object (not the version of its inner type). The epoch change replaces the current key with
+/// the staged key, so the latest key can belong to a later epoch than the system state that the
+/// caller holds. The node must still hold the objects of that version: the result is not
+/// defined for a version that the pruner removed.
+///
+/// A node reads the keys of the committee once for each epoch, when it builds the
+/// `EpochStartSystemState` of the epoch. Code that needs a key during the epoch reads it from
+/// that state.
+///
+/// An error means that the caller does not know the keys of the validator: the store could not
+/// be read, or it holds a key field that this validator's bag does not own or that does not
+/// decode.
+pub(crate) fn get_validator_pq_public_keys(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_object_version: SequenceNumber,
+) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
+    let mut pubkeys = vec![];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // lookups for that validator.
+    if metadata.extra_fields.size == 0 {
+        return Ok(pubkeys);
+    }
+    for role in ValidatorPqPubkeyRole::ALL {
+        if let Some(pubkey) = read_pq_public_key(
+            object_resolver,
+            metadata,
+            system_state_object_version,
+            role,
+            false,
+        )? {
+            pubkeys.push((role, pubkey));
+        }
+    }
+    Ok(pubkeys)
+}
+
+/// Reads the post-quantum public key that the validator with `metadata` uses for `role`, as of
+/// `system_state_object_version`.
+#[cfg(feature = "testing")]
 pub fn get_validator_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -207,6 +278,10 @@ pub fn get_validator_next_epoch_pq_public_key(
     )
 }
 
+/// Reads one key. A key whose stored bytes this binary cannot parse reads as no key, for
+/// example a key of a scheme that the binary does not know. An error means that the store
+/// could not be read, or that it holds a key field that the bag does not own or that does not
+/// decode.
 fn read_pq_public_key(
     object_resolver: &dyn RuntimeObjectResolver,
     metadata: &ValidatorMetadataV1,
@@ -214,6 +289,34 @@ fn read_pq_public_key(
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
+    let Some(bytes) = read_pq_public_key_bytes(
+        object_resolver,
+        metadata,
+        system_state_object_version,
+        role,
+        next_epoch,
+    )?
+    else {
+        return Ok(None);
+    };
+    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).ok();
+    if pubkey.is_none() {
+        error!(
+            "Validator {} has an unsupported post-quantum public key for role {:?}",
+            metadata.sui_address, role
+        );
+    }
+    Ok(pubkey)
+}
+
+/// Reads the stored bytes of a post-quantum public key: the flag of its scheme and the key.
+fn read_pq_public_key_bytes(
+    object_resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_object_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+) -> SuiResult<Option<Vec<u8>>> {
     let key = PqPubkeyKey {
         role: role as u8,
         next_epoch,
@@ -228,13 +331,49 @@ fn read_pq_public_key(
     else {
         return Ok(None);
     };
-    let bytes: Vec<u8> = field.load_value()?;
-    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).map_err(|_| {
-        SuiErrorKind::SuiSystemStateReadError(format!(
-            "Unsupported post-quantum public key of role {role:?}"
-        ))
-    })?;
-    Ok(Some(pubkey))
+    field.load_value().map(Some)
+}
+
+/// The dynamic field of the bag `extra_fields` that holds `pubkey_bytes` as the key that a
+/// validator uses for `role`, written at `version`.
+#[cfg(any(test, feature = "testing"))]
+pub fn pq_public_key_field_for_testing(
+    extra_fields: crate::base_types::ObjectID,
+    role: ValidatorPqPubkeyRole,
+    version: SequenceNumber,
+    pubkey_bytes: Vec<u8>,
+) -> crate::object::Object {
+    use crate::base_types::{MoveObjectType, TransactionDigest};
+    use crate::dynamic_field::DynamicFieldInfo;
+    use crate::object::{MoveObject, Object, Owner};
+
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch: false,
+    };
+    let field = DynamicFieldKey(extra_fields, key, PqPubkeyKey::get_type_tag())
+        .into_field(pubkey_bytes)
+        .unwrap()
+        .into_inner();
+    let type_ = MoveObjectType::from(DynamicFieldInfo::dynamic_field_type(
+        PqPubkeyKey::get_type_tag(),
+        Vec::<u8>::get_type_tag(),
+    ));
+    let move_object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            type_,
+            false,
+            version,
+            bcs::to_bytes(&field).unwrap(),
+            u64::MAX,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        move_object,
+        Owner::ObjectOwner(extra_fields.into()),
+        TransactionDigest::genesis_marker(),
+    )
 }
 
 #[cfg(test)]
