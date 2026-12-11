@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 147;
+const MAX_PROTOCOL_VERSION: u64 = 148;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -457,7 +457,8 @@ const MAINNET_USDB: &str =
 //              Charge a MIST-denominated amount for configured mutable system-object inputs.
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
-// Version 147: Let validators register post-quantum public keys in their metadata on devnet.
+// Version 147:
+// Version 148: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
 //              Add the ML-DSA-65 signature verification native function and enable it on devnet
@@ -5280,7 +5281,8 @@ impl ProtocolConfig {
                     cfg.mutable_system_object_input_charge = Some(250_000_000);
                     cfg.checkpoint_queue_max_undrained_ms = Some(1_000);
                 }
-                147 => {
+                147 => {}
+                148 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                     }
