@@ -51,13 +51,12 @@ pub struct VerifyParams {
     pub strict_multisig_signature_count: bool,
 }
 
-/// For verifiers with no protocol config, like keytool. Every bool flag is on, plus
-/// ML-DSA-65, except `secp256r1_strict_public_keys` and `strict_multisig_signature_count`,
-/// which stay off so that signatures accepted before those flags still verify. A pass
-/// therefore does not mean that a network accepts the signature: the scheme may be
-/// disabled, and a multisig may carry signatures that its bitmap does not mark and that
-/// go unverified. A zkLogin proof still cannot verify with these alone, since the JWK map
-/// is empty. Validators take the flags from the protocol config.
+/// For verifiers with no protocol config, like keytool. Every bool flag is on except
+/// `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
+/// mean that a network accepts the signature: the scheme may be disabled, and a multisig
+/// may carry signatures that its bitmap does not mark and that go unverified. A zkLogin
+/// proof still cannot verify with these alone, since the JWK map is empty. Validators take
+/// the flags from the protocol config.
 impl Default for VerifyParams {
     fn default() -> Self {
         Self {

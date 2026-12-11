@@ -1296,7 +1296,9 @@ fn test_multisig_signature_count_check_is_off_by_default() {
 // `debug_fatal` panics only when debug assertions are on.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "zip_debug_eq")]
+#[should_panic(
+    expected = "zip_debug_eq: second iterator shorter than first (created at crates/sui-types/src/multisig.rs"
+)]
 fn test_multisig_signature_count_unchecked_with_flag_off() {
     let CountTestMultiSig {
         multisig_pk,
