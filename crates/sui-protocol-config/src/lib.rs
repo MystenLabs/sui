@@ -1479,6 +1479,15 @@ struct FeatureFlags {
     // for as long as it runs.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_auth: bool,
+
+    // If true, consensus and the consensus address prober also refuse the certificate of every
+    // validator's network key. A validator then gets in only on the certificate of the key on
+    // record for it, and one without a key on record is left out of consensus. For once Ed25519
+    // can't be trusted: turn it on only when validators without a key on record hold less than
+    // a third of the stake, or consensus stops. Observers and validator gRPC stay on the network
+    // keys. Read every epoch. Not used without `tls_pq_auth`.
+    #[serde(skip_serializing_if = "is_false")]
+    tls_pq_auth_only: bool,
 }
 
 fn is_false(b: &bool) -> bool {
