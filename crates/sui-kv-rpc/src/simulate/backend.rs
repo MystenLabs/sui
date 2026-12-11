@@ -140,6 +140,7 @@ impl SimulationBackend for KvSimulationBackend<'_> {
         allow_mock_gas_coin: bool,
     ) -> Result<SimulateTransactionResult, SuiError> {
         self.snapshot.ensure_unpoisoned()?;
+        self.snapshot.count_execution();
         self.simulator.simulate_transaction(
             self.snapshot,
             self.epoch,

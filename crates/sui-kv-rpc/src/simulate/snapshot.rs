@@ -53,9 +53,12 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -123,13 +126,22 @@ pub(crate) struct SnapshotStore {
     inner: Arc<Inner>,
 }
 
-/// How many BigTable reads a snapshot has made, by the stage of the request that made them. A
-/// multi-get counts as one read.
+/// What a request did through its snapshot: the BigTable reads it made, by the stage of the
+/// request that made them, how the simulation used the prefetch, how long it blocked, and how
+/// many times it executed the transaction. A multi-get counts as one read.
 #[derive(Debug, Default)]
-pub(crate) struct ReadCounts {
+pub(crate) struct RequestCounts {
     prefetch: AtomicU64,
     prefetch_failures: AtomicU64,
+    /// The objects whose version the prefetch read, and which the simulation has not looked up.
+    prefetched: Mutex<HashSet<ObjectID>>,
+    prefetch_hits: AtomicU64,
+    prefetch_misses: AtomicU64,
     blocking: AtomicU64,
+    blocked_nanos: AtomicU64,
+    executions: AtomicU64,
+    /// The kind of the failure that poisoned the store, if one did.
+    failure: OnceLock<&'static str>,
 }
 
 /// A read failed, and the store is poisoned. The store records the failure itself.
@@ -150,7 +162,7 @@ struct Inner {
     limits: ReadLimits,
     /// Becomes `true` when the request is cancelled.
     cancelled: watch::Sender<bool>,
-    reads: Arc<ReadCounts>,
+    counts: Arc<RequestCounts>,
     /// Set at the first failed read and never cleared. Each read checks it without the lock on
     /// `failure`.
     poisoned: AtomicBool,
@@ -193,6 +205,19 @@ enum SnapshotFailure {
     Inconsistent(String),
 }
 
+impl SnapshotFailure {
+    /// The kind of the failure, as the metrics label it.
+    fn kind(&self) -> &'static str {
+        match self {
+            SnapshotFailure::Read { .. } => "read_error",
+            SnapshotFailure::TimedOut { .. } => "read_timeout",
+            SnapshotFailure::DeadlineExceeded { .. } => "deadline",
+            SnapshotFailure::Cancelled => "cancelled",
+            SnapshotFailure::Inconsistent(_) => "inconsistent",
+        }
+    }
+}
+
 /// Sets a store's cancellation flag when dropped.
 struct CancelOnDrop(Arc<Inner>);
 
@@ -211,7 +236,7 @@ impl SnapshotStore {
                 packages,
                 limits,
                 cancelled: watch::Sender::new(false),
-                reads: Arc::new(ReadCounts::default()),
+                counts: Arc::new(RequestCounts::default()),
                 poisoned: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 versions: Mutex::new(HashMap::new()),
@@ -221,10 +246,10 @@ impl SnapshotStore {
         }
     }
 
-    /// The counts of this store's reads, which stay readable after [`Self::run_blocking`]
-    /// consumes the store.
-    pub(crate) fn reads(&self) -> Arc<ReadCounts> {
-        self.inner.reads.clone()
+    /// The counts of what the request did through this store, which stay readable after
+    /// [`Self::run_blocking`] consumes the store.
+    pub(crate) fn counts(&self) -> Arc<RequestCounts> {
+        self.inner.counts.clone()
     }
 
     /// Read into the request's caches, before the request runs, the versions at C of `ids` and
@@ -283,7 +308,7 @@ impl SnapshotStore {
         }
         let read_timeout = inner.limits.read_timeout;
         let read_versions = unversioned.iter().map(|id| {
-            inner.reads.prefetch.fetch_add(1, Ordering::Relaxed);
+            inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
             let read = inner
                 .client
                 .get_object_version_at_checkpoint(*id, checkpoint);
@@ -292,16 +317,24 @@ impl SnapshotStore {
         for (id, version) in join_all(read_versions).await {
             match version {
                 Ok(version) => {
-                    inner
+                    if let Entry::Vacant(entry) = inner
                         .versions
                         .lock()
                         .expect("versions lock poisoned")
                         .entry(id)
-                        .or_insert(version);
+                    {
+                        entry.insert(version);
+                        inner
+                            .counts
+                            .prefetched
+                            .lock()
+                            .expect("prefetched lock poisoned")
+                            .insert(id);
+                    }
                 }
                 Err(error) => {
                     inner
-                        .reads
+                        .counts
                         .prefetch_failures
                         .fetch_add(1, Ordering::Relaxed);
                     debug!(%id, checkpoint, "prefetching a version failed: {error}");
@@ -334,7 +367,7 @@ impl SnapshotStore {
         if unread.is_empty() {
             return found;
         }
-        inner.reads.prefetch.fetch_add(1, Ordering::Relaxed);
+        inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
         // Each row is cached as it arrives, so the rows before a row that does not decode, or
         // before `until`, stay cached.
         let read_rows = async {
@@ -358,7 +391,7 @@ impl SnapshotStore {
                     }
                     Err(error) => {
                         inner
-                            .reads
+                            .counts
                             .prefetch_failures
                             .fetch_add(1, Ordering::Relaxed);
                         debug!(
@@ -372,7 +405,7 @@ impl SnapshotStore {
         };
         if let Err(error) = read_until(read_rows, read_timeout, until).await {
             inner
-                .reads
+                .counts
                 .prefetch_failures
                 .fetch_add(1, Ordering::Relaxed);
             debug!(checkpoint, "prefetching objects rows failed: {error}");
@@ -428,7 +461,7 @@ impl SnapshotStore {
     }
 }
 
-impl ReadCounts {
+impl RequestCounts {
     /// The reads that [`SnapshotStore::prefetch`] made, before the request ran.
     pub(crate) fn prefetch(&self) -> u64 {
         self.prefetch.load(Ordering::Relaxed)
@@ -440,9 +473,44 @@ impl ReadCounts {
         self.prefetch_failures.load(Ordering::Relaxed)
     }
 
+    /// The objects whose version the prefetch read and the simulation then looked up.
+    pub(crate) fn prefetch_hits(&self) -> u64 {
+        self.prefetch_hits.load(Ordering::Relaxed)
+    }
+
+    /// The objects whose version the simulation read itself, with a blocking read, because the
+    /// prefetch had not read it.
+    pub(crate) fn prefetch_misses(&self) -> u64 {
+        self.prefetch_misses.load(Ordering::Relaxed)
+    }
+
+    /// The objects whose version the prefetch read and the simulation has not looked up.
+    pub(crate) fn prefetch_unused(&self) -> u64 {
+        self.prefetched
+            .lock()
+            .expect("prefetched lock poisoned")
+            .len() as u64
+    }
+
     /// The reads that blocked the request's thread while it ran, each for a BigTable round trip.
     pub(crate) fn blocking(&self) -> u64 {
         self.blocking.load(Ordering::Relaxed)
+    }
+
+    /// The time that the request's thread spent blocked on BigTable reads.
+    pub(crate) fn blocked(&self) -> Duration {
+        Duration::from_nanos(self.blocked_nanos.load(Ordering::Relaxed))
+    }
+
+    /// The executions of the transaction that the simulation ran.
+    pub(crate) fn executions(&self) -> u64 {
+        self.executions.load(Ordering::Relaxed)
+    }
+
+    /// The kind of the failure that poisoned the store, if one did: `read_error`,
+    /// `read_timeout`, `deadline`, `cancelled`, or `inconsistent`.
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        self.failure.get().copied()
     }
 }
 
@@ -457,6 +525,9 @@ impl Inner {
     fn poison(&self, failure: SnapshotFailure) -> Poisoned {
         let mut recorded = self.failure.lock().expect("snapshot failure lock poisoned");
         if recorded.is_none() {
+            // `run_blocking` takes the recorded failure before the request's metrics record it,
+            // so the counts keep its kind.
+            let _ = self.counts.failure.set(failure.kind());
             *recorded = Some(failure);
         }
         self.poisoned.store(true, Ordering::Release);
@@ -562,12 +633,20 @@ impl BlockingSnapshot<'_> {
         }
         let read_deadline = (now + limits.read_timeout).min(limits.deadline);
         let mut cancelled = inner.cancelled.subscribe();
-        inner.reads.blocking.fetch_add(1, Ordering::Relaxed);
+        inner.counts.blocking.fetch_add(1, Ordering::Relaxed);
         let outcome = self.handle.block_on(async {
             tokio::select! {
                 biased;
                 // The sender lives in `inner`, so `wait_for` ends only when the flag is set.
-                _ = cancelled.wait_for(|cancelled| *cancelled) => Err(SnapshotFailure::Cancelled),
+                // The service ends a request at its deadline on the same timer tick as the read's
+                // own timer, and either can be first.
+                _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                    if Instant::now() >= limits.deadline {
+                        Err(SnapshotFailure::DeadlineExceeded { read: describe() })
+                    } else {
+                        Err(SnapshotFailure::Cancelled)
+                    }
+                }
                 result = tokio::time::timeout_at(read_deadline, read) => match result {
                     Ok(Ok(value)) => Ok(value),
                     Ok(Err(error)) => Err(SnapshotFailure::Read { read: describe(), error }),
@@ -581,6 +660,11 @@ impl BlockingSnapshot<'_> {
                 },
             }
         });
+        let blocked = u64::try_from(now.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        inner
+            .counts
+            .blocked_nanos
+            .fetch_add(blocked, Ordering::Relaxed);
         outcome.map_err(|failure| inner.poison(failure))
     }
 
@@ -592,9 +676,20 @@ impl BlockingSnapshot<'_> {
             .lock()
             .expect("versions lock poisoned")
             .get(&id)
+            .copied()
         {
-            return Ok(*version);
+            if inner
+                .counts
+                .prefetched
+                .lock()
+                .expect("prefetched lock poisoned")
+                .remove(&id)
+            {
+                inner.counts.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(version);
         }
+        inner.counts.prefetch_misses.fetch_add(1, Ordering::Relaxed);
         let checkpoint = inner.checkpoint;
         let version = self.block_on(
             || format!("the version of {id} at checkpoint {checkpoint}"),
@@ -694,6 +789,11 @@ impl BlockingSnapshot<'_> {
                 self.inner.checkpoint
             ))),
         }
+    }
+
+    /// Count an execution of the transaction against this snapshot.
+    pub(crate) fn count_execution(&self) {
+        self.inner.counts.executions.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `Err` if a read of the store has failed. A read through a trait that cannot carry the error
