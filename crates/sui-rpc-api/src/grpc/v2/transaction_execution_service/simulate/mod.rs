@@ -6,8 +6,8 @@
 //! [`simulate`] resolves a request's transaction, estimates its budget, selects its gas payment,
 //! and simulates it, reading and executing through a [`SimulationBackend`]. It returns the
 //! transaction and the simulation's result unrendered, so each server renders the response from
-//! its own data. The fullnode's handler, [`simulate_transaction`], runs it over
-//! [`RpcServiceBackend`] and renders the response from the node's store.
+//! its own data. The fullnode's handler, `simulate_transaction`, runs it over
+//! `RpcServiceBackend` and renders the response from the node's store.
 
 use crate::ErrorReason;
 use crate::Result;
