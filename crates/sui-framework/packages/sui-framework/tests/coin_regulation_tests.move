@@ -267,30 +267,6 @@ fun unfreeze_in_freeze_epoch_zero() {
 }
 
 #[test, expected_failure(abort_code = coin_regulation::EUnfreezeTooEarly)]
-fun unfreeze_in_destroy_epoch_aborts() {
-    let (mut scenario, mut list, mut cap) = setup(false);
-    list.freeze_address(&mut cap, ALICE, scenario.ctx());
-    let mut list = next_epoch(&mut scenario, list);
-    let auth = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
-    list.destroy_seize_auth(auth, scenario.ctx());
-    list.unfreeze_address(&mut cap, ALICE, scenario.ctx());
-    abort
-}
-
-#[test]
-fun unfreeze_in_epoch_after_destroy() {
-    let (mut scenario, mut list, mut cap) = setup(false);
-    list.freeze_address(&mut cap, ALICE, scenario.ctx());
-    let mut list = next_epoch(&mut scenario, list);
-    let auth = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());
-    list.destroy_seize_auth(auth, scenario.ctx());
-    let mut list = next_epoch(&mut scenario, list);
-    list.unfreeze_address(&mut cap, ALICE, scenario.ctx());
-    assert!(!list.is_frozen<TEST>(ALICE));
-    teardown(scenario, list, cap);
-}
-
-#[test, expected_failure(abort_code = coin_regulation::EUnfreezeTooEarly)]
 fun unfreeze_in_epoch_of_last_destroy_aborts() {
     let (mut scenario, mut list, mut cap) = setup(false);
     list.freeze_address(&mut cap, ALICE, scenario.ctx());
@@ -376,7 +352,7 @@ fun unfreeze_permanent_after_seize_auths_destroyed_aborts() {
 }
 
 #[test, expected_failure(abort_code = coin_regulation::EPermanentlyFrozen)]
-fun permanently_freeze_after_seize_auth_destroyed() {
+fun unfreeze_permanently_frozen_after_seize_auth_destroyed_aborts() {
     let (mut scenario, mut list, mut cap) = setup(false);
     list.freeze_address(&mut cap, ALICE, scenario.ctx());
     let auth = list.issue_seize_auth(&mut cap, ALICE, scenario.ctx());

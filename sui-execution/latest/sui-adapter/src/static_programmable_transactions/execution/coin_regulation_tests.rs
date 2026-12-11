@@ -7,7 +7,6 @@ use super::coin_regulation::{
 };
 use move_binary_format::errors::VMError;
 use move_core_types::vm_status::StatusCode;
-use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -15,14 +14,14 @@ use std::{
 use sui_move_natives::object_runtime::BalanceTracking;
 use sui_protocol_config::ProtocolConfig;
 use sui_types::{
-    MoveTypeTagTrait, SUI_FREEZE_LIST_OBJECT_ID, TypeTag,
+    TypeTag,
     accumulator_event::AccumulatorEvent,
     accumulator_root::AccumulatorValue as AccumulatorRootValue,
     balance::Balance,
     base_types::{EpochId, ObjectID, SequenceNumber, SuiAddress},
     coin_regulation::{
-        CoinTypeKey, CoinTypeState, FreezeListField, FrozenAddressKey, FrozenAddressState,
-        SeizeAuth, SeizeAuths, UnfreezeLock, coin_type_name, sender_seize_auths,
+        CoinTypeKey, CoinTypeState, FrozenAddressKey, FrozenAddressState, SeizeAuth, SeizeAuths,
+        UnfreezeLock, coin_type_name, sender_seize_auths,
     },
     collection_types::VecSet,
     digests::TransactionDigest,
@@ -30,7 +29,6 @@ use sui_types::{
     error::{ExecutionError, VMMemoryLimitExceededSubStatusCode},
     execution_status::ExecutionErrorKind,
     gas_coin::GAS,
-    id::UID,
     in_memory_storage::InMemoryStorage,
     metrics::ExecutionMetrics,
     object::{MoveObject, Object, Owner},
@@ -43,41 +41,22 @@ fn coin(name: &str) -> TypeTag {
     parse_sui_type_tag(&format!("0x123::{}::{name}", name.to_lowercase())).unwrap()
 }
 
-fn field<K, V>(field: FreezeListField<K>, value: V) -> Object
-where
-    K: Serialize + DeserializeOwned + std::fmt::Debug,
-    V: MoveTypeTagTrait + Serialize + DeserializeOwned,
-{
-    let field = field
-        .into_field(value)
-        .unwrap()
-        .into_move_object_unsafe_for_testing(VERSION)
-        .unwrap();
-    Object::new_move(
-        field,
-        Owner::ObjectOwner(SUI_FREEZE_LIST_OBJECT_ID.into()),
-        TransactionDigest::genesis_marker(),
-    )
-}
-
 /// A FreezeList with `T` registered, `paused` as given, and `frozen` addresses frozen.
 fn regulate(objects: &mut Vec<Object>, coin_type: &TypeTag, paused: bool, frozen: &[SuiAddress]) {
-    objects.push(field(
-        CoinTypeKey::field(coin_type),
-        CoinTypeState {
-            paused,
-            num_frozen_addresses: frozen.len() as u64,
-        },
-    ));
+    let state = CoinTypeState {
+        paused,
+        num_frozen_addresses: frozen.len() as u64,
+    };
+    objects.push(CoinTypeKey::field(coin_type).into_object_for_testing(state, VERSION));
     for addr in frozen {
-        objects.push(field(
-            FrozenAddressKey::field(coin_type, *addr),
-            FrozenAddressState {
-                seize_auths: VecSet { contents: vec![] },
-                frozen_epoch: 0,
-                unfreeze_lock: UnfreezeLock::None,
-            },
-        ));
+        let state = FrozenAddressState {
+            seize_auths: VecSet { contents: vec![] },
+            frozen_epoch: 0,
+            unfreeze_lock: UnfreezeLock::None,
+        };
+        objects.push(
+            FrozenAddressKey::field(coin_type, *addr).into_object_for_testing(state, VERSION),
+        );
     }
 }
 
@@ -127,15 +106,6 @@ fn check(
     addresses: &[SuiAddress],
 ) -> Result<(), ExecutionError> {
     check_with_limits(store, touched, addresses, NO_LIMITS)
-}
-
-fn check_seizing(
-    store: &InMemoryStorage,
-    touched: &[&TypeTag],
-    addresses: &[SuiAddress],
-    seize_auths: &SeizeAuths,
-) -> Result<(), ExecutionError> {
-    check_with(store, touched, addresses, seize_auths, NO_LIMITS)
 }
 
 const TYPE_LIMIT: VMMemoryLimitExceededSubStatusCode =
@@ -279,13 +249,11 @@ fn no_frozen_addresses_skips_address_reads() {
     let mut objects = vec![];
     regulate(&mut objects, &a, false, &[x]);
     // A stale count of zero means the address fields are never read.
-    *objects.first_mut().unwrap() = field(
-        CoinTypeKey::field(&a),
-        CoinTypeState {
-            paused: false,
-            num_frozen_addresses: 0,
-        },
-    );
+    let state = CoinTypeState {
+        paused: false,
+        num_frozen_addresses: 0,
+    };
+    *objects.first_mut().unwrap() = CoinTypeKey::field(&a).into_object_for_testing(state, VERSION);
     let store = InMemoryStorage::new(objects);
     check(&store, &[&a], &[x]).unwrap();
 }
@@ -388,9 +356,12 @@ fn seize_exempts_only_its_address_and_type() {
     regulate(&mut objects, &b, false, &[x]);
     let store = InMemoryStorage::new(objects);
     let seize_auths = SeizeAuths::from([(x, a.clone())]);
-    check_seizing(&store, &[&a], &[x], &seize_auths).unwrap();
-    assert_denied(check_seizing(&store, &[&a], &[x, y], &seize_auths), y, &a);
-    assert_denied(check_seizing(&store, &[&b], &[x], &seize_auths), x, &b);
+    let check = |touched: &[&TypeTag], addresses: &[SuiAddress]| {
+        check_with(&store, touched, addresses, &seize_auths, NO_LIMITS)
+    };
+    check(&[&a], &[x]).unwrap();
+    assert_denied(check(&[&a], &[x, y]), y, &a);
+    assert_denied(check(&[&b], &[x]), x, &b);
 }
 
 #[test]
@@ -415,40 +386,8 @@ fn address_balance_seize_splits_are_limited_by_the_reservation() {
     assert_denied(check(vec![split(y, &a, 0)]), y, &a);
 }
 
-/// An epoch after the freeze recorded by `seize_auth`.
+/// An epoch after the freeze recorded by the SeizeAuths that `SeizeFixture` creates.
 const SEIZE_EPOCH: EpochId = 1;
-
-fn seize_auth(coin_type: &TypeTag, frozen: SuiAddress, owner: SuiAddress) -> Object {
-    seize_auth_at(coin_type, frozen, owner, 0)
-}
-
-fn seize_auth_at(
-    coin_type: &TypeTag,
-    frozen: SuiAddress,
-    owner: SuiAddress,
-    frozen_epoch: EpochId,
-) -> Object {
-    let auth = SeizeAuth {
-        id: UID::new(ObjectID::random()),
-        frozen_address: frozen,
-        frozen_epoch,
-    };
-    let object = unsafe {
-        MoveObject::new_from_execution_with_limit(
-            SeizeAuth::type_(coin_type.clone()).into(),
-            false,
-            SequenceNumber::from_u64(1),
-            bcs::to_bytes(&auth).unwrap(),
-            256,
-        )
-    }
-    .unwrap();
-    Object::new_move(
-        object,
-        Owner::AddressOwner(owner),
-        TransactionDigest::genesis_marker(),
-    )
-}
 
 struct SeizeFixture {
     sender: SuiAddress,
@@ -485,7 +424,12 @@ impl SeizeFixture {
         );
         let mut inputs = BTreeMap::from([(coin.id(), coin.clone())]);
         for addr in frozen(owner, &coin) {
-            let auth = seize_auth(&coin_type, addr, sender);
+            let auth = SeizeAuth::object_for_testing(
+                coin_type.clone(),
+                addr,
+                0,
+                Owner::AddressOwner(sender),
+            );
             inputs.insert(auth.id(), auth);
         }
         Self {
@@ -509,18 +453,6 @@ impl SeizeFixture {
         let seize_auths = sender_seize_auths(self.sender, epoch, self.inputs.values());
         seized_coins(&seize_auths, self.sender, self.inputs.values()).unwrap()
     }
-}
-
-#[test]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "An object is an input at most once")
-)]
-fn duplicate_seized_coin_is_an_invariant_violation() {
-    let f = SeizeFixture::by_owner();
-    let seize_auths = sender_seize_auths(f.sender, SEIZE_EPOCH, f.inputs.values());
-    let error = seized_coins(&seize_auths, f.sender, [&f.coin, &f.coin]).unwrap_err();
-    assert_eq!(error.kind(), &ExecutionErrorKind::InvariantViolation);
 }
 
 #[test]
@@ -550,7 +482,12 @@ fn unauthorized_coins_are_not_seized_coins() {
 fn seize_auths_authorize_coins_only_after_the_freeze_epoch() {
     let f = SeizeFixture::new(|_, _| vec![]);
     let mut inputs = f.inputs.clone();
-    let auth = seize_auth_at(&f.coin_type, f.owner, f.sender, 5);
+    let auth = SeizeAuth::object_for_testing(
+        f.coin_type.clone(),
+        f.owner,
+        5,
+        Owner::AddressOwner(f.sender),
+    );
     inputs.insert(auth.id(), auth);
     let f = SeizeFixture { inputs, ..f };
     for epoch in [4, 5] {

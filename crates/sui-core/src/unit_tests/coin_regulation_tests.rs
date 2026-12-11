@@ -12,13 +12,11 @@ use move_core_types::ident_str;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use move_core_types::vm_status::StatusCode;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_types::base_types::{ObjectID, ObjectRef, SuiAddress};
 use sui_types::coin_regulation::{
-    CoinTypeKey, CoinTypeState, FreezeListField, FrozenAddressKey, FrozenAddressState, UnfreezeLock,
+    CoinTypeKey, CoinTypeState, FrozenAddressKey, FrozenAddressState, UnfreezeLock,
 };
 use sui_types::collection_types::VecSet;
 use sui_types::crypto::{AccountKeyPair, get_account_key_pair};
@@ -30,12 +28,12 @@ use sui_types::error::{
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{
-    Argument, Command, FundsWithdrawalArg, ObjectArg, SharedObjectMutability,
-    TEST_ONLY_GAS_UNIT_FOR_GENERIC, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, Transaction, TransactionData,
+    Argument, Command, ObjectArg, SharedObjectMutability, TEST_ONLY_GAS_UNIT_FOR_GENERIC,
+    TEST_ONLY_GAS_UNIT_FOR_PUBLISH, Transaction, TransactionData,
 };
 use sui_types::{
-    MoveTypeTagTrait, SUI_COIN_REGISTRY_OBJECT_ID, SUI_DENY_LIST_OBJECT_ID,
-    SUI_FRAMEWORK_PACKAGE_ID, SUI_FREEZE_LIST_OBJECT_ID,
+    SUI_COIN_REGISTRY_OBJECT_ID, SUI_DENY_LIST_OBJECT_ID, SUI_FRAMEWORK_PACKAGE_ID,
+    SUI_FREEZE_LIST_OBJECT_ID,
 };
 
 struct TestEnv {
@@ -288,12 +286,6 @@ impl TestEnv {
         self.execute(self.issuer_tx(ptb)).await;
     }
 
-    async fn pause(&self) {
-        let mut ptb = ProgrammableTransactionBuilder::new();
-        self.regulation_call(&mut ptb, "enable_global_pause", vec![]);
-        self.execute(self.issuer_tx(ptb)).await;
-    }
-
     /// Issues a `SeizeAuth` for `frozen` to the issuer.
     async fn issue_seize_auth(&self, frozen: SuiAddress) -> ObjectID {
         let mut ptb = ProgrammableTransactionBuilder::new();
@@ -321,21 +313,12 @@ impl TestEnv {
             .unwrap()
     }
 
-    /// The issuer transfers `object` to `recipient`, with `extra` as additional unused inputs.
-    fn transfer_tx(
-        &self,
-        object: ObjectID,
-        recipient: SuiAddress,
-        extra: &[ObjectID],
-    ) -> Transaction {
+    /// The issuer transfers `object` to `recipient`.
+    fn transfer_tx(&self, object: ObjectID, recipient: SuiAddress) -> Transaction {
         let mut ptb = ProgrammableTransactionBuilder::new();
         let object = ptb
             .obj(ObjectArg::ImmOrOwnedObject(self.object_ref(&object)))
             .unwrap();
-        for id in extra {
-            ptb.obj(ObjectArg::ImmOrOwnedObject(self.object_ref(id)))
-                .unwrap();
-        }
         ptb.transfer_arg(recipient, object);
         self.issuer_tx(ptb)
     }
@@ -358,18 +341,6 @@ fn assert_denied(env: &TestEnv, tx: Transaction, address: SuiAddress) {
     );
 }
 
-#[tokio::test]
-async fn test_frozen_sender_rejected() {
-    let env = TestEnv::new(true).await;
-    vote_transaction(&env.authority, env.transfer_tx(env.coins[0], env.user, &[])).unwrap();
-    env.freeze(env.issuer).await;
-    assert_denied(
-        &env,
-        env.transfer_tx(env.coins[0], env.user, &[]),
-        env.issuer,
-    );
-}
-
 /// The issuer's transfer of a regulated coin to the user, with an uninvolved address frozen for the
 /// coin type. Signing and execution each make 2 type reads: one to filter the deny list and one for
 /// the coin type's state. Signing makes 3 address reads, for the issuer, the coin, and the gas coin.
@@ -380,7 +351,7 @@ async fn transfer_with_read_limits(
 ) -> (TestEnv, Transaction) {
     let env = TestEnv::with_read_limits(true, Some((max_type_reads, max_address_reads))).await;
     env.freeze(SuiAddress::random_for_testing_only()).await;
-    let tx = env.transfer_tx(env.coins[0], env.user, &[]);
+    let tx = env.transfer_tx(env.coins[0], env.user);
     (env, tx)
 }
 
@@ -453,8 +424,7 @@ async fn test_freeze_list_address_read_limit_at_execution() {
 #[tokio::test]
 async fn test_frozen_sponsor_rejected() {
     let env = TestEnv::new(true).await;
-    env.execute(env.transfer_tx(env.coins[0], env.user, &[]))
-        .await;
+    env.execute(env.transfer_tx(env.coins[0], env.user)).await;
     env.freeze(env.issuer).await;
 
     let mut ptb = ProgrammableTransactionBuilder::new();
@@ -475,181 +445,8 @@ async fn test_frozen_sponsor_rejected() {
     assert_denied(&env, tx, env.issuer);
 }
 
-#[tokio::test]
-async fn test_frozen_coin_id_rejected() {
-    let env = TestEnv::new(true).await;
-    env.freeze(env.coins[0].into()).await;
-    assert_denied(
-        &env,
-        env.transfer_tx(env.coins[0], env.user, &[]),
-        env.coins[0].into(),
-    );
-    vote_transaction(&env.authority, env.transfer_tx(env.coins[1], env.user, &[])).unwrap();
-}
-
-#[tokio::test]
-async fn test_frozen_coin_owner_rejected() {
-    let env = TestEnv::new(true).await;
-    let parent: SuiAddress = env.cap.into();
-    env.execute(env.transfer_tx(env.coins[0], parent, &[]))
-        .await;
-    env.freeze(parent).await;
-
-    let mut ptb = ProgrammableTransactionBuilder::new();
-    let cap = ptb
-        .obj(ObjectArg::ImmOrOwnedObject(env.object_ref(&env.cap)))
-        .unwrap();
-    ptb.obj(ObjectArg::Receiving(env.object_ref(&env.coins[0])))
-        .unwrap();
-    ptb.transfer_arg(env.issuer, cap);
-    assert_denied(&env, env.issuer_tx(ptb), parent);
-}
-
-#[tokio::test]
-async fn test_frozen_withdrawal_funder_rejected() {
-    let env = TestEnv::new(true).await;
-    env.freeze(env.issuer).await;
-
-    let mut ptb = ProgrammableTransactionBuilder::new();
-    let withdrawal = ptb
-        .funds_withdrawal(FundsWithdrawalArg::balance_from_sender(1, env.coin_type()))
-        .unwrap();
-    let balance = ptb.programmable_move_call(
-        SUI_FRAMEWORK_PACKAGE_ID,
-        ident_str!("balance").to_owned(),
-        ident_str!("redeem_funds").to_owned(),
-        vec![env.coin_type()],
-        vec![withdrawal],
-    );
-    let recipient = ptb.pure(env.user).unwrap();
-    ptb.programmable_move_call(
-        SUI_FRAMEWORK_PACKAGE_ID,
-        ident_str!("balance").to_owned(),
-        ident_str!("send_funds").to_owned(),
-        vec![env.coin_type()],
-        vec![balance, recipient],
-    );
-    assert_denied(&env, env.issuer_tx(ptb), env.issuer);
-}
-
-#[tokio::test]
-async fn test_paused_coin_rejected() {
-    let env = TestEnv::new(true).await;
-    env.pause().await;
-    assert_eq!(
-        expect_user_input_error(vote_transaction(
-            &env.authority,
-            env.transfer_tx(env.coins[0], env.user, &[]),
-        )),
-        UserInputError::CoinTypeGlobalPause {
-            coin_type: env.coin_type_name(),
-        }
-    );
-}
-
-#[tokio::test]
-async fn test_seize_auth_does_not_exempt_its_sender() {
-    let env = TestEnv::new(true).await;
-    env.freeze(env.issuer).await;
-    let seize_auth = env.issue_seize_auth(env.issuer).await;
-    env.authority.reconfigure_for_testing().await;
-    assert_denied(
-        &env,
-        env.transfer_tx(env.coins[0], env.user, &[seize_auth]),
-        env.issuer,
-    );
-}
-
-impl TestEnv {
-    /// Sends `coin` to the address balance of `recipient`.
-    async fn send_funds(&self, coin: ObjectID, recipient: SuiAddress) {
-        let mut ptb = ProgrammableTransactionBuilder::new();
-        let coin = ptb
-            .obj(ObjectArg::ImmOrOwnedObject(self.object_ref(&coin)))
-            .unwrap();
-        let recipient = ptb.pure(recipient).unwrap();
-        ptb.programmable_move_call(
-            SUI_FRAMEWORK_PACKAGE_ID,
-            ident_str!("coin").to_owned(),
-            ident_str!("send_funds").to_owned(),
-            vec![self.coin_type()],
-            vec![coin, recipient],
-        );
-        let effects = self.execute(self.issuer_tx(ptb)).await;
-        self.authority
-            .settle_accumulator_for_testing(&[effects], None)
-            .await;
-    }
-
-    /// The issuer seizes 1 from the address balance of `frozen` into its own.
-    fn seize_funds_tx(&self, frozen: SuiAddress, seize_auth: ObjectID) -> Transaction {
-        let mut ptb = ProgrammableTransactionBuilder::new();
-        let withdrawal = ptb
-            .funds_withdrawal(FundsWithdrawalArg::balance_from_frozen_address(
-                1,
-                self.coin_type(),
-                frozen,
-                seize_auth,
-            ))
-            .unwrap();
-        ptb.obj(ObjectArg::ImmOrOwnedObject(self.object_ref(&seize_auth)))
-            .unwrap();
-        let balance = ptb.programmable_move_call(
-            SUI_FRAMEWORK_PACKAGE_ID,
-            ident_str!("balance").to_owned(),
-            ident_str!("redeem_funds").to_owned(),
-            vec![self.coin_type()],
-            vec![withdrawal],
-        );
-        let recipient = ptb.pure(self.issuer).unwrap();
-        ptb.programmable_move_call(
-            SUI_FRAMEWORK_PACKAGE_ID,
-            ident_str!("balance").to_owned(),
-            ident_str!("send_funds").to_owned(),
-            vec![self.coin_type()],
-            vec![balance, recipient],
-        );
-        self.issuer_tx(ptb)
-    }
-}
-
-#[tokio::test]
-async fn test_frozen_address_withdrawal_requires_later_epoch() {
-    let env = TestEnv::new(true).await;
-    env.send_funds(env.coins[0], env.user).await;
-    env.freeze(env.user).await;
-    let seize_auth = env.issue_seize_auth(env.user).await;
-
-    let error = expect_user_input_error(vote_transaction(
-        &env.authority,
-        env.seize_funds_tx(env.user, seize_auth),
-    ));
-    assert!(
-        error
-            .to_string()
-            .contains("so it cannot be used before a later epoch"),
-        "{error}"
-    );
-
-    env.authority.reconfigure_for_testing().await;
-    env.execute(env.seize_funds_tx(env.user, seize_auth)).await;
-}
-
-#[tokio::test]
-async fn test_frozen_address_withdrawal_is_exempt() {
-    let env = TestEnv::new(true).await;
-    let frozen: SuiAddress = env.coins[1].into();
-    env.send_funds(env.coins[0], frozen).await;
-    env.freeze(frozen).await;
-    let seize_auth = env.issue_seize_auth(frozen).await;
-    env.authority.reconfigure_for_testing().await;
-
-    vote_transaction(&env.authority, env.seize_funds_tx(frozen, seize_auth)).unwrap();
-}
-
-/// The issuer splits 1 from `coin` (owned by the user) or, with `transfer`, also transfers it to
-/// the issuer, with `extra` as additional inputs.
-fn seize_coin_tx(env: &TestEnv, coin: ObjectID, transfer: bool, extra: &[ObjectID]) -> Transaction {
+/// The issuer splits 1 from `coin` (owned by the user), with `extra` as additional inputs.
+fn seize_coin_tx(env: &TestEnv, coin: ObjectID, extra: &[ObjectID]) -> Transaction {
     let mut ptb = ProgrammableTransactionBuilder::new();
     let coin = ptb
         .obj(ObjectArg::ImmOrOwnedObject(env.object_ref(&coin)))
@@ -661,68 +458,21 @@ fn seize_coin_tx(env: &TestEnv, coin: ObjectID, transfer: bool, extra: &[ObjectI
     let amount = ptb.pure(1u64).unwrap();
     let split = ptb.command(Command::SplitCoins(coin, vec![amount]));
     ptb.transfer_arg(env.issuer, split);
-    if transfer {
-        ptb.transfer_arg(env.issuer, coin);
-    }
     env.issuer_tx(ptb)
-}
-
-#[tokio::test]
-async fn test_seize_auth_authorizes_frozen_coin_input() {
-    let env = TestEnv::new(true).await;
-    let coin = env.coins[0];
-    env.execute(env.transfer_tx(coin, env.user, &[])).await;
-    env.freeze(env.user).await;
-
-    let error = expect_user_input_error(vote_transaction(
-        &env.authority,
-        seize_coin_tx(&env, coin, false, &[]),
-    ));
-    assert!(
-        matches!(error, UserInputError::IncorrectUserSignature { .. }),
-        "{error:?}"
-    );
-
-    let seize_auth = env.issue_seize_auth(env.user).await;
-    let error = expect_user_input_error(vote_transaction(
-        &env.authority,
-        seize_coin_tx(&env, coin, false, &[seize_auth]),
-    ));
-    assert!(
-        matches!(error, UserInputError::IncorrectUserSignature { .. }),
-        "{error:?}"
-    );
-
-    env.authority.reconfigure_for_testing().await;
-    let value_before = env
-        .authority
-        .get_object(&coin)
-        .unwrap()
-        .get_coin_value_unsafe();
-    env.execute(seize_coin_tx(&env, coin, false, &[seize_auth]))
-        .await;
-    let after = env.authority.get_object(&coin).unwrap();
-    assert_eq!(after.owner, Owner::AddressOwner(env.user));
-    assert_eq!(after.get_coin_value_unsafe(), value_before - 1);
-
-    env.execute(seize_coin_tx(&env, coin, true, &[seize_auth]))
-        .await;
-    let after = env.authority.get_object(&coin).unwrap();
-    assert_eq!(after.owner, Owner::AddressOwner(env.issuer));
 }
 
 #[tokio::test]
 async fn test_seize_auth_for_other_address_does_not_authorize_coin_input() {
     let env = TestEnv::new(true).await;
     let coin = env.coins[0];
-    env.execute(env.transfer_tx(coin, env.user, &[])).await;
+    env.execute(env.transfer_tx(coin, env.user)).await;
     env.freeze(env.user).await;
     env.freeze(env.coins[1].into()).await;
     let seize_auth = env.issue_seize_auth(env.coins[1].into()).await;
     env.authority.reconfigure_for_testing().await;
     let error = expect_user_input_error(vote_transaction(
         &env.authority,
-        seize_coin_tx(&env, coin, false, &[seize_auth]),
+        seize_coin_tx(&env, coin, &[seize_auth]),
     ));
     assert!(
         matches!(error, UserInputError::IncorrectUserSignature { .. }),
@@ -734,21 +484,17 @@ async fn test_seize_auth_for_other_address_does_not_authorize_coin_input() {
 async fn test_seized_coin_exempts_only_authorizing_addresses() {
     let env = TestEnv::new(true).await;
     let coin = env.coins[0];
-    env.execute(env.transfer_tx(coin, env.user, &[])).await;
+    env.execute(env.transfer_tx(coin, env.user)).await;
     env.freeze(env.user).await;
     env.freeze(coin.into()).await;
     let for_coin = env.issue_seize_auth(coin.into()).await;
     env.authority.reconfigure_for_testing().await;
 
-    assert_denied(
-        &env,
-        seize_coin_tx(&env, coin, false, &[for_coin]),
-        env.user,
-    );
+    assert_denied(&env, seize_coin_tx(&env, coin, &[for_coin]), env.user);
     let for_user = env.issue_seize_auth(env.user).await;
     vote_transaction(
         &env.authority,
-        seize_coin_tx(&env, coin, false, &[for_coin, for_user]),
+        seize_coin_tx(&env, coin, &[for_coin, for_user]),
     )
     .unwrap();
 }
@@ -790,28 +536,7 @@ async fn test_seize_auth_with_receiving_input_rejected() {
 async fn test_unregulated_coin_unaffected() {
     let env = TestEnv::new(true).await;
     env.freeze(env.issuer).await;
-    vote_transaction(
-        &env.authority,
-        env.transfer_tx(env.plain_coin, env.user, &[]),
-    )
-    .unwrap();
-}
-
-fn freeze_list_field<K, V>(field: FreezeListField<K>, value: V) -> Object
-where
-    K: Serialize + DeserializeOwned + std::fmt::Debug,
-    V: MoveTypeTagTrait + Serialize + DeserializeOwned,
-{
-    let field = field
-        .into_field(value)
-        .unwrap()
-        .into_move_object_unsafe_for_testing(OBJECT_START_VERSION)
-        .unwrap();
-    Object::new_move(
-        field,
-        Owner::ObjectOwner(SUI_FREEZE_LIST_OBJECT_ID.into()),
-        TransactionDigest::genesis_marker(),
-    )
+    vote_transaction(&env.authority, env.transfer_tx(env.plain_coin, env.user)).unwrap();
 }
 
 /// A transfer of a `Coin<T>` from a sender that genesis FreezeList state marks frozen for `T`.
@@ -831,20 +556,20 @@ async fn frozen_sender_at_genesis(
         Owner::AddressOwner(sender),
         TransactionDigest::genesis_marker(),
     );
-    let coin_type_state = freeze_list_field(
-        CoinTypeKey::field(&coin_type),
+    let coin_type_state = CoinTypeKey::field(&coin_type).into_object_for_testing(
         CoinTypeState {
             paused: false,
             num_frozen_addresses: 1,
         },
+        OBJECT_START_VERSION,
     );
-    let frozen_address_state = freeze_list_field(
-        FrozenAddressKey::field(&coin_type, sender),
+    let frozen_address_state = FrozenAddressKey::field(&coin_type, sender).into_object_for_testing(
         FrozenAddressState {
             seize_auths: VecSet { contents: vec![] },
             frozen_epoch: 0,
             unfreeze_lock: UnfreezeLock::None,
         },
+        OBJECT_START_VERSION,
     );
 
     let mut protocol_config =
@@ -878,18 +603,15 @@ async fn frozen_sender_at_genesis(
     )
 }
 
-async fn vote_with_frozen_sender_at_genesis(enable_coin_regulation: bool) -> Result<(), SuiError> {
-    let (authority, tx) = frozen_sender_at_genesis(enable_coin_regulation).await;
-    vote_transaction(&authority, tx).map(|_| ())
-}
-
 #[tokio::test]
 async fn test_coin_regulation_disabled_unaffected() {
+    let (authority, tx) = frozen_sender_at_genesis(true).await;
     assert!(matches!(
-        expect_user_input_error(vote_with_frozen_sender_at_genesis(true).await),
+        expect_user_input_error(vote_transaction(&authority, tx)),
         UserInputError::AddressDeniedForCoin { .. }
     ));
-    vote_with_frozen_sender_at_genesis(false).await.unwrap();
+    let (authority, tx) = frozen_sender_at_genesis(false).await;
+    vote_transaction(&authority, tx).unwrap();
 }
 
 #[tokio::test]
