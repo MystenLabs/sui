@@ -1388,10 +1388,6 @@ impl ConnectionsInfo {
             pq_auth && !ed25519,
             "consensus takes a validator's ML-DSA-44 cert"
         );
-        antithesis_sdk::assert_sometimes!(
-            pq_auth && ed25519 && !on_record,
-            "consensus takes the Ed25519 cert of a validator without a key on record"
-        );
     }
 }
 
