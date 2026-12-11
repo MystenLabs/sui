@@ -46,6 +46,11 @@ use parking_lot::RwLock;
 use std::sync::LazyLock;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, thread};
 
+fn assert_u64_return(values: Vec<Value>, expected: u64) {
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_u64(), Some(expected));
+}
+
 const ADDR2: AccountAddress = {
     let mut address = [0u8; AccountAddress::LENGTH];
     address[AccountAddress::LENGTH - 1] = 2u8;
@@ -1132,12 +1137,12 @@ fn relink() {
         .with_linkage(BTreeMap::from([(ADDR2, ADDR2), (ADDR3, ADDR3)]), vec![])
         .publish_package(b0_modules);
 
-    assert!(matches!(
+    assert_u64_return(
         adapter
-            .with_linkage(BTreeMap::from([(ADDR2, ADDR2), (ADDR3, ADDR3),]), vec![],)
-            .call_function(&b0, ident_str!("b")).as_slice(),
-        [Value::U64(out)] if *out == 42 + 1,
-    ));
+            .with_linkage(BTreeMap::from([(ADDR2, ADDR2), (ADDR3, ADDR3)]), vec![])
+            .call_function(&b0, ident_str!("b")),
+        42 + 1,
+    );
 
     let mut adapter = adapter.with_linkage(
         /* linkage */ BTreeMap::from_iter([(ADDR2, ADDR5)]),
@@ -1157,10 +1162,7 @@ fn relink() {
     );
     adapter.publish_package(a0_modules);
 
-    assert!(matches!(
-        adapter.call_function(&a0, ident_str!("a")).as_slice(),
-        [Value::U64(out)] if *out == 44 + 43 + 1,
-    ));
+    assert_u64_return(adapter.call_function(&a0, ident_str!("a")), 44 + 43 + 1);
 }
 
 #[test]
@@ -1213,10 +1215,7 @@ fn relink_load_err() {
     );
     adapter.publish_package(b0_modules);
 
-    assert!(matches!(
-        adapter.call_function(&b0, ident_str!("b")).as_slice(),
-        [Value::U64(out)] if *out == 42 + 1,
-    ));
+    assert_u64_return(adapter.call_function(&b0, ident_str!("b")), 42 + 1);
 
     adapter
         .with_linkage(
@@ -1246,10 +1245,7 @@ fn relink_load_err() {
     );
     adapter.publish_package(b1_modules);
 
-    assert!(matches!(
-        adapter.call_function(&b0, ident_str!("b")).as_slice(),
-        [Value::U64(out)] if *out == 44 * 43,
-    ));
+    assert_u64_return(adapter.call_function(&b0, ident_str!("b")), 44 * 43);
 
     // But B v1 *does not* work with C v0
     adapter
@@ -1491,10 +1487,7 @@ fn publish_bundle_and_load() {
     );
     adapter.publish_package(a0_modules);
 
-    assert!(matches!(
-        adapter.call_function(&a0, ident_str!("a")).as_slice(),
-        [Value::U64(out)] if *out == 44 + 43 + 1,
-    ));
+    assert_u64_return(adapter.call_function(&a0, ident_str!("a")), 44 + 43 + 1);
 }
 
 #[test]
@@ -1539,10 +1532,7 @@ fn publish_bundle_with_err_retry() {
     // will not leave behind modules in the loader).
     adapter.publish_package(a0_modules);
 
-    assert!(matches!(
-        adapter.call_function(&a0, ident_str!("a")).as_slice(),
-        [Value::U64(out)] if *out == 44 + 43 + 1,
-    ));
+    assert_u64_return(adapter.call_function(&a0, ident_str!("a")), 44 + 43 + 1);
 }
 
 #[test]

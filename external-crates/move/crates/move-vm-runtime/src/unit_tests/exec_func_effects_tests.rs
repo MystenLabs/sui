@@ -10,7 +10,6 @@ use crate::{
         vm_arguments::ValueFrame,
         vm_test_adapter::VMTestAdapter,
     },
-    execution::values::Value,
     shared::gas::UnmeteredGasMeter,
 };
 use move_binary_format::errors::VMResult;
@@ -63,7 +62,7 @@ fn mutref_output_success() {
     assert!(ret_values.heap_mut_refs.len() == 1);
     let id = *ret_values.heap_mut_refs.iter().next().unwrap().1;
     let v = ret_values.heap.take_loc(id).unwrap();
-    assert!(matches!(v, Value::U64(EXPECT_MUTREF_OUT_VALUE)));
+    assert_eq!(v.as_u64(), Some(EXPECT_MUTREF_OUT_VALUE));
 }
 
 // TODO - how can we cause serialization errors in values returned from Move ?

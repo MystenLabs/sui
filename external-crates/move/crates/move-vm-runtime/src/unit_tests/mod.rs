@@ -35,6 +35,7 @@ mod subst_formula_tests;
 mod system_packages_tests;
 mod telemetry_tests;
 mod value_tests;
+mod value_tracing_tests;
 mod vector_native_tests;
 mod vtable_key_tests;
 
