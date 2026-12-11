@@ -327,6 +327,9 @@ pub struct KvRpcServer {
     /// Checks the user signatures and the validity of the transactions `ExecuteTransaction`
     /// submits.
     transaction_checks: Arc<transaction_checks::TransactionChecker>,
+    /// Simulates the transactions of `SimulateTransaction`, once [`KvRpcServer::start_service`]
+    /// starts it. Without it, `SimulateTransaction` refuses as `disabled_by_config`.
+    simulation: Option<Arc<simulate::SimulationService>>,
 }
 
 /// Answers whether a replica is ready for traffic, for its `/health` endpoint.
@@ -363,6 +366,9 @@ pub struct ServerConfig {
     /// epoch in the `epochs` table, which follows each later epoch this replica serves. See
     /// [`KvRpcConfig::enable_execute_transaction`].
     pub execute_transaction: Option<ExecuteTransactionConfig>,
+    /// Serve `SimulateTransaction` against BigTable at each request's served checkpoint. See
+    /// [`KvRpcConfig::enable_simulate_transaction`].
+    pub simulate_transaction: Option<SimulateTransactionConfig>,
 }
 
 /// How [`KvRpcServer::start_service`] serves `ExecuteTransaction`.
@@ -371,6 +377,22 @@ pub struct ExecuteTransactionConfig {
     /// How long a transaction may take to reach finality. See
     /// [`KvRpcConfig::execute_transaction_finality_timeout_ms`].
     pub finality_timeout: Duration,
+}
+
+/// How [`KvRpcServer::start_service`] serves `SimulateTransaction`.
+#[derive(Clone, Copy, Debug)]
+pub struct SimulateTransactionConfig {
+    /// How many requests may run at once. See
+    /// [`KvRpcConfig::simulate_transaction_max_concurrency`].
+    pub max_concurrency: usize,
+    /// How long a request may take. See [`KvRpcConfig::simulate_transaction_timeout_ms`].
+    pub timeout: Duration,
+    /// How long one BigTable read may take. See
+    /// [`KvRpcConfig::simulate_transaction_read_timeout_ms`].
+    pub read_timeout: Duration,
+    /// The size of the package cache. See
+    /// [`KvRpcConfig::simulate_transaction_package_cache_bytes`].
+    pub package_cache_bytes: u64,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>
@@ -617,6 +639,7 @@ impl KvRpcServer {
             alpha_features,
             transaction_submitter: None,
             transaction_checks: Arc::new(transaction_checks::TransactionChecker::new(chain_id)),
+            simulation: None,
         };
 
         if server.watermark_source == WatermarkSource::Bigtable {
@@ -666,8 +689,9 @@ impl KvRpcServer {
     }
 
     /// Start this server as a tonic gRPC service on the given address, start following the indexer
-    /// watermark streams if `watermark_source` names them, and start a transaction driver that
-    /// serves `ExecuteTransaction` if `config.execute_transaction` is set.
+    /// watermark streams if `watermark_source` names them, start a transaction driver that serves
+    /// `ExecuteTransaction` if `config.execute_transaction` is set, and serve
+    /// `SimulateTransaction` if `config.simulate_transaction` is set.
     /// Returns a `Service` handle for lifecycle management.
     pub async fn start_service(
         mut self,
@@ -718,6 +742,13 @@ impl KvRpcServer {
                 driver,
                 finality_timeout: execute.finality_timeout,
             }));
+        }
+        // Built before `self` is cloned for the second listener, so that both listeners share its
+        // concurrency limit and caches.
+        if let Some(simulate) = config.simulate_transaction {
+            let service = simulate::SimulationService::new(self.chain_id, simulate, &registry)
+                .context("invalid SimulateTransaction config")?;
+            self.simulation = Some(Arc::new(service));
         }
         let request_log_layer =
             mysten_network::request_log::GrpcRequestLogLayer::from_encoded_file_descriptor_sets(

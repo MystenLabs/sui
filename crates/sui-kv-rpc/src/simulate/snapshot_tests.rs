@@ -184,7 +184,11 @@ pub(super) async fn insert_live(mock: &MockBigtableServer, checkpoint: u64, obje
 
 /// Write a version index row for `id` at `checkpoint` that cannot be decoded, so that reading
 /// `id`'s version at any later checkpoint fails.
-async fn insert_undecodable_version(mock: &MockBigtableServer, id: ObjectID, checkpoint: u64) {
+pub(super) async fn insert_undecodable_version(
+    mock: &MockBigtableServer,
+    id: ObjectID,
+    checkpoint: u64,
+) {
     mock.insert_row(
         object_versions_by_checkpoint::NAME,
         object_versions_by_checkpoint::encode_key(&id, checkpoint),

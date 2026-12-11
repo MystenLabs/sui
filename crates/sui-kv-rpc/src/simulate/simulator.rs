@@ -70,6 +70,10 @@ impl Simulator {
         }
     }
 
+    pub(crate) fn chain_identifier(&self) -> ChainIdentifier {
+        self.chain_identifier
+    }
+
     /// A new request's snapshot at the checkpoint of `height`, which reads through `client`, the
     /// request's BigTable client, within `limits`, with the context of the epoch of `height`. The
     /// request's transactions run in that context. See [`EpochContexts::get`] for its errors.

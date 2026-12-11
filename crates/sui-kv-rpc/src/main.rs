@@ -15,6 +15,7 @@ use sui_kv_rpc::Health;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::KvRpcServer;
 use sui_kv_rpc::ServerConfig;
+use sui_kv_rpc::SimulateTransactionConfig;
 use sui_rpc_api::ServerVersion;
 use telemetry_subscribers::TelemetryConfig;
 
@@ -244,6 +245,14 @@ async fn main() -> Result<()> {
         execute_transaction: config.enable_execute_transaction().then(|| {
             ExecuteTransactionConfig {
                 finality_timeout: config.execute_transaction_finality_timeout(),
+            }
+        }),
+        simulate_transaction: config.enable_simulate_transaction().then(|| {
+            SimulateTransactionConfig {
+                max_concurrency: config.simulate_transaction_max_concurrency(),
+                timeout: config.simulate_transaction_timeout(),
+                read_timeout: config.simulate_transaction_read_timeout(),
+                package_cache_bytes: config.simulate_transaction_package_cache_bytes(),
             }
         }),
     };

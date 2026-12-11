@@ -76,6 +76,21 @@ const SYSTEM_PACKAGES: &[Pipeline] = &[SystemPackages, Packages];
 /// rows that locate the system package versions a clever error resolves against.
 const EXECUTE_TRANSACTION: &[Pipeline] = &[EpochStart, Objects, Packages];
 
+/// `SimulateTransaction`: the served epoch's system state, whose protocol version and reference
+/// gas price set the rules of the simulation, and whose protocol version decides how a clever
+/// error is resolved; the version index, which locates each object the simulation reads at the
+/// served checkpoint; that version's `objects` row, or the tombstone of an object removed there;
+/// from the `objects` table, the packages that render the JSON of events, objects, and command
+/// outputs, and the clever errors of ordinary packages; and the `packages` rows that locate the
+/// system package versions a clever error resolves against.
+const SIMULATE_TRANSACTION: &[Pipeline] = &[
+    EpochStart,
+    Objects,
+    ObjectTombstones,
+    ObjectVersionsByCheckpoint,
+    Packages,
+];
+
 /// Every method of the services kv-rpc mounts, with the pipelines it reads.
 const METHODS: &[(&str, &[Pipeline])] = &[
     // `GetServiceInfo` reports the height every method can serve.
@@ -118,10 +133,9 @@ const METHODS: &[(&str, &[Pipeline])] = &[
         "/sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
         EXECUTE_TRANSACTION,
     ),
-    // Refused without reads until kv-rpc simulates transactions.
     (
         "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
-        EVERY,
+        SIMULATE_TRANSACTION,
     ),
 ];
 
