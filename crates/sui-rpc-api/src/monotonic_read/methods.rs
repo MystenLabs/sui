@@ -47,18 +47,20 @@ impl MethodGroup {
 pub struct MethodEntry {
     pub group: MethodGroup,
     /// The method cannot answer any request without the rpc indexes, so a node without them
-    /// refuses its opted-in requests with `NOT_SERVED_HERE` (`no_rpc_indexes`) instead of waiting.
+    /// refuses its requests with `NOT_SERVED_HERE` (`no_rpc_indexes`).
     pub needs_rpc_indexes: bool,
+    /// The method needs the transaction-to-checkpoint index (`executed_transactions_to_checkpoint`),
+    /// which fullnodes populate even without rpc indexes, and validators do not keep.
+    pub needs_tx_checkpoint_index: bool,
     /// The method answers with a listing stream whose items are read after its response headers
     /// are sent, so the wait layer stamps the checkpoint its handler capped the listing at
-    /// (`ListingHeight`), or the floor if that is higher, instead of the execution watermark.
+    /// (`ListingHeight`), or the floor if that is higher, instead of the committed height.
     pub stream: bool,
-    /// The method's answers can describe the live epoch, or its protocol config, as the
+    /// The method's answers can describe the current epoch, or its protocol config, as the
     /// current one, or judge a request against it (`VerifySignature` checks a zkLogin
-    /// signature's `max_epoch` against the live epoch). At an epoch's last checkpoint the
-    /// change-epoch transaction may already have put live state in the next epoch, so such an
-    /// answer is stamped with the next epoch's first checkpoint. Set by method, whatever the
-    /// request names.
+    /// signature's `max_epoch` against the current epoch). At an epoch's last checkpoint X the
+    /// change-epoch transaction in X has put committed `0x5` in the next epoch, so such an answer
+    /// is stamped with X + 1. Set by method, whatever the request names.
     pub reports_current_epoch: bool,
 }
 
@@ -66,6 +68,17 @@ const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntr
     Some(MethodEntry {
         group,
         needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
+        stream: false,
+        reports_current_epoch: false,
+    })
+}
+
+const fn tx_checkpoint_entry(group: MethodGroup) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes: false,
+        needs_tx_checkpoint_index: true,
         stream: false,
         reports_current_epoch: false,
     })
@@ -76,22 +89,23 @@ const fn stream_entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<Met
     Some(MethodEntry {
         group,
         needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
         stream: true,
         reports_current_epoch: false,
     })
 }
 
-/// The entry of a method whose answers can describe the live epoch as the current one, or
+/// The entry of a method whose answers can describe the current epoch as the current one, or
 /// judge a request against it.
 const fn current_epoch_entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
     Some(MethodEntry {
         group,
         needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
         stream: false,
         reports_current_epoch: true,
     })
 }
-
 use MethodGroup::*;
 
 /// Every `sui.rpc` method the fullnode mounts, with `None` for a method that ignores the floor.
@@ -106,11 +120,11 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     ("/sui.rpc.v2.LedgerService/GetCheckpoint", entry(Tip, false)),
     (
         "/sui.rpc.v2.LedgerService/GetTransaction",
-        entry(Tip, false),
+        tx_checkpoint_entry(Tip),
     ),
     (
         "/sui.rpc.v2.LedgerService/BatchGetTransactions",
-        entry(Tip, false),
+        tx_checkpoint_entry(Tip),
     ),
     ("/sui.rpc.v2.LedgerService/GetObject", entry(Tip, false)),
     (
@@ -268,7 +282,7 @@ mod tests {
     }
 
     /// A listing that streams its answer must be entered with `stream_entry`, and only such a
-    /// listing: the execution watermark read when a stream's headers are sent does not bound the
+    /// listing: the committed height read when a stream's headers are sent does not bound the
     /// items it reads afterwards. Subscriptions stream too, and carry no stamp.
     #[test]
     fn stream_entries_are_the_server_streaming_listings() {

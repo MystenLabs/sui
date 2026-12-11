@@ -200,10 +200,9 @@ impl RpcService {
         });
     }
 
-    /// Serves from a validator. Its live state includes checkpoints whose
-    /// transactions are still executing, and it keeps no rpc indexes and no
-    /// replaced object versions, so each request is served only at the
-    /// finality levels and for the methods the `finality` module describes.
+    /// Serves from a validator. Certified reads observe checkpoint-committed state via
+    /// `CommittedCache`, while locally built subscriptions require `x-sui-finality-level:
+    /// executed`. Validators keep no rpc indexes and no transaction-to-checkpoint index.
     pub fn with_validator_role(&mut self) {
         self.validator_role = true;
     }
@@ -266,6 +265,11 @@ impl RpcService {
     }
 
     pub async fn into_router(mut self) -> axum::Router {
+        debug_assert!(
+            !self.validator_role || self.honors_min_checkpoint,
+            "validator RPC must call `with_monotonic_reads` so finality and capability admission \
+             run"
+        );
         let metrics = self.metrics.clone();
         let client_id_source = self.client_id_source.clone();
         let extra_routes = std::mem::take(&mut self.extra_routes);
@@ -293,12 +297,12 @@ impl RpcService {
                 heights,
                 Arc::new(monotonic_read::FullnodeStore(self.reader.inner().clone())),
                 self.reader.inner().indexes().is_some(),
+                self.validator_role,
                 self.config.monotonic_read_wait_timeout(),
                 self.config.monotonic_read_max_lag_checkpoints(),
                 metrics,
             )
         });
-
         // Single source of truth for every encoded FileDescriptorSet that
         // backs a gRPC service mounted below. Consumed by the reflection
         // services, the metrics allowlist, and the request-log layer so they
@@ -475,24 +479,12 @@ impl RpcService {
             .route("/health", axum::routing::get(service::health::health))
             .with_state(self.clone());
 
-        let validator_requests = self
-            .validator_role
-            .then(|| finality::ValidatorRequestLayer::new(grpc_method_allowlist.clone()));
         router
             .merge(health_endpoint)
             .layer(axum::middleware::map_response_with_state(
                 self,
                 response::append_info_headers,
             ))
-            .pipe(|router| {
-                // Outside `append_info_headers`, so it can drop the checkpoint
-                // height that layer adds.
-                if let Some(layer) = validator_requests {
-                    router.layer(layer)
-                } else {
-                    router
-                }
-            })
             .pipe(|router| {
                 if let Some(metrics) = metrics {
                     router.layer(CallbackLayer::new(

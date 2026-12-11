@@ -39,8 +39,11 @@ use crate::RpcError;
 use crate::proto::google::rpc::ErrorInfo;
 use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
+use crate::finality::FinalityLevel;
+use crate::finality::X_SUI_FINALITY_LEVEL;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
+use crate::reader::not_served_here;
 use crate::response::insert_checkpoint_headers;
 
 /// What the wait layer reads from the node's stores.
@@ -66,47 +69,33 @@ pub(crate) struct StampSummary {
     pub ends_epoch: bool,
 }
 
-/// Holds each opted-in request until the height of its method's group reaches the request's
-/// floor, and refuses it when the group is not ready, the height is more than `max_lag` below
-/// the floor (not counting the checkpoints the node has started executing), or the height does
-/// not reach the floor within the wait. A request without the header is neither held nor
-/// refused, and methods outside the table, `ExecuteTransaction` included, pass straight through.
-/// On a server without the rpc indexes (`has_rpc_indexes` false), opted-in requests for methods
-/// that need them are refused with `NOT_SERVED_HERE` (`no_rpc_indexes`). An opted-in request it
-/// admits reaches the handler with its floor and the History height in `AdmittedFloor`.
-/// The response to a request it held carries how long in [`MonotonicReadWait`].
+/// Admits each `/sui.rpc.*` request for finality level, node capability, and monotonic-read floor,
+/// and stamps each `certified` answer once the handler returns.
 ///
-/// Once the handler returns, each unary answer (`OK`, `NOT_FOUND`, and `RESOURCE_EXHAUSTED` from
-/// `NameService`) to a request for a method in the table, with or without the header, is stamped
-/// in `x-sui-checkpoint-height` with the execution watermark read then, and with that
-/// checkpoint's epoch and timestamps. Every checkpoint the node executes raises the watermark
-/// before any of its transactions runs, and the rpc indexes trail execution, so live state and
-/// the indexes hold nothing above the watermark read after the handler. State sync stores ledger
-/// data above it, but ledger point reads answer `NOT_FOUND` for checkpoints and transactions
-/// above the executed checkpoint, which is never above the watermark. A listing stream
-/// (`MethodEntry::stream`) reads its items after its response headers are sent, so it is stamped
-/// with the checkpoint its handler capped it at (`ListingHeight`), or with the request's floor if
-/// that is higher. A listing whose stream fails after its headers are sent, in its first chunk
-/// or later, keeps its stamp and carries its error in the trailers. Subscriptions, refusals and
-/// handler errors carry no height.
-///
-/// On a node that runs consensus, no checkpoint bounds its state, because the node executes
-/// transactions before any checkpoint certifies them. An opted-in unary request there is refused
-/// before the wait with `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), and an
-/// answer is replaced with that refusal if the node's role changed while the handler ran, unless
-/// the request asks for `x-sui-finality-level: executed`, which accepts uncertified data and gets
-/// the answer without a stamp. A unary answer to a request without the header carries no stamp
-/// there. `SimulateTransaction` is outside finality levels and is answered without a stamp at any
-/// level. A listing stream is stamped there as on any fullnode.
-///
-/// At an epoch's last checkpoint, an answer of a method that can call the next epoch the current
-/// one, or judge a request against it (`MethodEntry::reports_current_epoch`), is stamped with the
-/// next epoch's first checkpoint and the next epoch, with the timestamps of the last checkpoint,
-/// the newest one that has them. Every other answer keeps the last checkpoint.
-///
-/// The wait does not look at the request's deadline: `GrpcTimeout` and the client enforce it, so a
-/// client deadline that ends during the wait ends the request with `DEADLINE_EXCEEDED`.
-/// `RpcConfig::validate` keeps the server's own timeout longer than the wait.
+/// 1. Requests outside `/sui.rpc.*` (gRPC health, reflection, custom routes) pass straight through.
+/// 2. `x-sui-finality-level` is parsed strictly (`certified` when absent, `INVALID_ARGUMENT` when
+///    unknown or repeated) before method lookup, covering `ExecuteTransaction` and unknown paths.
+/// 3. Methods outside the table (`ExecuteTransaction` and unknown routes) pass through. On a
+///    validator (`validator_role`), `Simulation` methods also pass through to the router for bare
+///    `UNIMPLEMENTED` (`TransactionExecutionService` is not mounted).
+/// 4. Methods whose indexes this node does not keep (`needs_rpc_indexes && !has_rpc_indexes`, or
+///    `needs_tx_checkpoint_index && validator_role`) are refused unconditionally with
+///    `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`no_rpc_indexes`). On validators, `Streams`
+///    (`SubscriptionService`) at `certified` finality are refused with `UNIMPLEMENTED` /
+///    `NOT_SERVED_HERE` (`uncertified_live_state`) because validator subscriptions stream locally
+///    built checkpoints and transactions before certification.
+/// 5. If `x-sui-min-checkpoint` is present, the request waits until its method group's height
+///    reaches the floor, or is refused when the group is not ready, `floor - current > max_lag`,
+///    or the wait times out. Both `certified` and `executed` requests may carry
+///    `x-sui-min-checkpoint`.
+/// 6. Once the handler returns, each `certified` unary answer (`OK`, `NOT_FOUND`, and
+///    `RESOURCE_EXHAUSTED` from `NameService`) is stamped in `x-sui-checkpoint-height` with the
+///    committed checkpoint height (`H_commit`) read after the handler, and with that checkpoint's
+///    epoch and timestamps. At an epoch's last checkpoint X, methods with
+///    `MethodEntry::reports_current_epoch` are stamped X + 1 in epoch E + 1 with X's timestamp.
+///    Listing streams (`MethodEntry::stream`) at `certified` finality are stamped with
+///    `max(ListingHeight, floor)`. `executed` answers, subscriptions, refusals, and handler errors
+///    carry no stamp.
 #[derive(Clone)]
 pub struct MonotonicReadLayer {
     admission: Arc<Admission>,
@@ -116,6 +105,7 @@ struct Admission {
     heights: GroupHeights,
     store: Arc<dyn MonotonicReadStore>,
     has_rpc_indexes: bool,
+    validator_role: bool,
     wait_timeout: Duration,
     max_lag: u64,
     metrics: Option<Arc<MonotonicReadMetrics>>,
@@ -126,6 +116,7 @@ impl MonotonicReadLayer {
         heights: GroupHeights,
         store: Arc<dyn MonotonicReadStore>,
         has_rpc_indexes: bool,
+        validator_role: bool,
         wait_timeout: Duration,
         max_lag: u64,
         metrics: Option<Arc<MonotonicReadMetrics>>,
@@ -135,6 +126,7 @@ impl MonotonicReadLayer {
                 heights,
                 store,
                 has_rpc_indexes,
+                validator_role,
                 wait_timeout,
                 max_lag,
                 metrics,
@@ -185,15 +177,35 @@ where
         let admission = self.admission.clone();
 
         Box::pin(async move {
-            let path = request.uri().path();
-            let Some(entry) = method_entry(path) else {
+            let path = request.uri().path().to_owned();
+            if !path.starts_with("/sui.rpc.") {
+                return ready_inner.call(request).await;
+            }
+            let finality = match FinalityLevel::from_headers(request.headers()) {
+                Ok(finality) => finality,
+                Err(error) => {
+                    if request.headers().contains_key(super::X_SUI_MIN_CHECKPOINT)
+                        && let Some(entry) = method_entry(&path)
+                    {
+                        admission.count(entry.group, "invalid_header", "");
+                    }
+                    return Ok(tonic::Status::from(error).into_http());
+                }
+            };
+            let Some(entry) = method_entry(&path) else {
                 return ready_inner.call(request).await;
             };
+            // Validators do not mount `TransactionExecutionService`; let the router return bare
+            // `UNIMPLEMENTED`.
+            if admission.validator_role && entry.group == MethodGroup::Simulation {
+                return ready_inner.call(request).await;
+            }
             let name_service = path.starts_with(NAME_SERVICE_PREFIX);
-            let finality = crate::finality::FinalityLevel::from_headers(request.headers())
-                .unwrap_or(crate::finality::FinalityLevel::Certified);
             let mut waited = None;
-            let admitted = match admission.admit(entry, request.headers(), &mut waited).await {
+            let admitted = match admission
+                .admit(&path, entry, finality, request.headers(), &mut waited)
+                .await
+            {
                 Ok(admitted) => admitted,
                 Err(error) => {
                     let mut response = tonic::Status::from(error).into_http();
@@ -210,7 +222,7 @@ where
             }
             let mut response = ready_inner.call(request).await?;
             let answered = is_answer(response.status(), response.headers(), name_service);
-            if answered && finality == crate::finality::FinalityLevel::Certified {
+            if answered && finality == FinalityLevel::Certified {
                 if entry.stream {
                     if let Some(&ListingHeight(height)) = response.extensions().get() {
                         let height = floor.map_or(height, |floor| height.max(floor));
@@ -333,28 +345,64 @@ impl Admission {
     /// counted once the handler returns, by its response.
     async fn admit(
         &self,
+        path: &str,
         entry: MethodEntry,
+        finality: FinalityLevel,
         headers: &HeaderMap,
         waited: &mut Option<Duration>,
     ) -> Result<Option<AdmittedFloor>, RpcError> {
         let group = entry.group;
         let floor = match min_checkpoint_from_headers(headers) {
-            Ok(None) => return Ok(None),
-            Ok(Some(floor)) => floor,
+            Ok(floor) => floor,
             Err(error) => {
                 self.count(group, "invalid_header", "");
                 return Err(error);
             }
         };
 
-        if entry.needs_rpc_indexes && !self.has_rpc_indexes {
-            self.count(
-                group,
-                "not_served_here",
-                NotServedHereCause::NoRpcIndexes.as_str(),
-            );
-            return Err(indexes_disabled());
+        if (entry.needs_rpc_indexes && !self.has_rpc_indexes)
+            || (entry.needs_tx_checkpoint_index && self.validator_role)
+        {
+            if floor.is_some() {
+                self.count(
+                    group,
+                    "not_served_here",
+                    NotServedHereCause::NoRpcIndexes.as_str(),
+                );
+            }
+            return Err(if self.validator_role {
+                not_served_here(
+                    NotServedHereCause::NoRpcIndexes,
+                    format!("validators do not keep the rpc indexes {path} needs"),
+                )
+            } else {
+                indexes_disabled()
+            });
         }
+        if self.validator_role
+            && group == MethodGroup::Streams
+            && finality > FinalityLevel::Executed
+        {
+            let cause = NotServedHereCause::UncertifiedLiveState;
+            if floor.is_some() {
+                self.count(group, "not_served_here", cause.as_str());
+            }
+            return Err(not_served_here(
+                cause,
+                format!(
+                    "validators serve {path} at finality level {served}, not {requested}: their \
+                     locally built streams include data the network has not certified yet; send \
+                     `{X_SUI_FINALITY_LEVEL}: {served}`",
+                    served = FinalityLevel::Executed.header_value(),
+                    requested = finality.header_value(),
+                ),
+            ));
+        }
+
+        let Some(floor) = floor else {
+            return Ok(None);
+        };
+
         let mut height = self.heights.get(group).clone();
         let current = match *height.borrow_and_update() {
             GroupHeight::Ready(current) => current,
@@ -363,12 +411,9 @@ impl Admission {
         if current >= floor {
             return Ok(Some(self.admitted(floor)));
         }
-        // A maximum lag of 0 never waits, so it gets no allowance for checkpoints in execution.
-        let max_lag = match self.max_lag {
-            0 => 0,
-            max_lag => max_lag.saturating_add(self.checkpoints_in_execution()),
-        };
-        if floor - current > max_lag && !self.stores_within_lag(group, floor, current, max_lag) {
+        if floor - current > self.max_lag
+            && !self.stores_within_lag(group, floor, current, self.max_lag)
+        {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
         }
 
@@ -389,24 +434,6 @@ impl Admission {
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
         }
     }
-
-    /// How many checkpoints the node has started executing and not finished: the execution
-    /// watermark W minus the executed checkpoint A, the NonLedger group's height. A group's
-    /// height trails W by these checkpoints and the indexing behind them, and the node reaches a
-    /// floor among them once they finish, so they do not count toward the maximum lag. A client
-    /// that raises its floor from a stamp, which can be W, waits for them instead of being
-    /// refused. 0 when no checkpoint bounds the node's state or A is not published yet.
-    fn checkpoints_in_execution(&self) -> u64 {
-        let GroupHeight::Ready(executed) = *self.heights.get(MethodGroup::NonLedger).borrow()
-        else {
-            return 0;
-        };
-        match self.store.highest_committed_checkpoint() {
-            Ok(committed) => committed.saturating_sub(executed),
-            Err(_) => 0,
-        }
-    }
-
     /// Whether `group`'s height read from the stores now is within `max_lag` of `floor`,
     /// though its published height `published` is not. The heights task publishes each height
     /// after it reads the stores, so a published height can trail them for a moment; a request
@@ -734,8 +761,8 @@ mod tests {
         headers: &[(&str, &str)],
         handler: impl Fn(&AdmittedFloor) -> tonic::Code + Clone + Send + 'static,
     ) -> http::Response<()> {
-        let layer = MonotonicReadLayer::new(heights.into(), store, has_rpc_indexes, WAIT, 1, None);
-        // The service echoes what the layer admitted the request at.
+        let layer =
+            MonotonicReadLayer::new(heights.into(), store, has_rpc_indexes, false, WAIT, 1, None);
         let service = layer.layer(service_fn(move |request: http::Request<()>| {
             let handler = handler.clone();
             async move {
@@ -882,18 +909,18 @@ mod tests {
         assert_eq!(start.elapsed(), WAIT);
     }
 
-    /// A floor more than the maximum lag above the height is refused at once, unless the gap is
-    /// covered by the checkpoints the node is executing (W - A) and the maximum lag: those
-    /// requests wait. A maximum lag of 0 never waits.
+    /// A floor more than `max_lag` above the published group height is refused at once, even if
+    /// `H_commit` sits higher (for example after an unclean restart). A maximum lag of 0 never
+    /// waits.
     #[tokio::test(start_paused = true)]
     async fn height_more_than_max_lag_below_the_floor_is_refused_at_once() {
-        // Every group, the executed checkpoint A included, is at 4.
         let heights = &heights(Some(4));
-        let request = |watermark: u64, max_lag: u64, floor: &'static str| async move {
+        let request = |committed: u64, max_lag: u64, floor: &'static str| async move {
             let layer = MonotonicReadLayer::new(
                 heights.into(),
-                store_at_watermark(watermark),
+                store_at_watermark(committed),
                 true,
+                false,
                 WAIT,
                 max_lag,
                 None,
@@ -913,18 +940,18 @@ mod tests {
             (status, start.elapsed())
         };
 
-        // No checkpoint in execution: 2 above the height is past a maximum lag of 1.
-        let (status, elapsed) = request(4, 1, "6").await;
-        assert_floor_not_reached(&status.unwrap(), 6, 5);
-        assert_eq!(elapsed, Duration::ZERO);
+        // 2 above the height is past a maximum lag of 1, even when `H_commit` is ahead (e.g.
+        // after an unclean restart).
+        for committed in [4, 9] {
+            let (status, elapsed) = request(committed, 1, "6").await;
+            assert_floor_not_reached(&status.unwrap(), 6, 5);
+            assert_eq!(elapsed, Duration::ZERO, "committed={committed}");
+        }
 
-        // Checkpoints 5 to 9 in execution: a floor up to 10 waits, and 11 is refused at once.
-        let (status, elapsed) = request(9, 1, "10").await;
-        assert_floor_not_reached(&status.unwrap(), 10, 5);
+        // 1 above the height waits.
+        let (status, elapsed) = request(4, 1, "5").await;
+        assert_floor_not_reached(&status.unwrap(), 5, 5);
         assert_eq!(elapsed, WAIT);
-        let (status, elapsed) = request(9, 1, "11").await;
-        assert_floor_not_reached(&status.unwrap(), 11, 5);
-        assert_eq!(elapsed, Duration::ZERO);
 
         // A maximum lag of 0 refuses any floor above the height at once.
         let (status, elapsed) = request(9, 0, "5").await;
@@ -1201,6 +1228,7 @@ mod tests {
                 (&heights(Some(4))).into(),
                 store_at_watermark_9(),
                 true,
+                false,
                 WAIT,
                 1,
                 Some(metrics.clone()),
@@ -1294,6 +1322,7 @@ mod tests {
                 (&heights).into(),
                 store_at_watermark_9(),
                 true,
+                false,
                 WAIT,
                 1,
                 None,
@@ -1364,15 +1393,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn node_without_indexes_refuses_index_backed_methods() {
         let heights = heights(Some(4));
-        let status = call(
+        for headers in [&[(X_SUI_MIN_CHECKPOINT, "0")][..], &[]] {
+            let status = call(&heights, false, LIST_TRANSACTIONS, headers)
+                .await
+                .unwrap_err();
+            assert_status_not_served_here(&status, NotServedHereCause::NoRpcIndexes);
+        }
+        // `GetTransaction` uses `executed_transactions_to_checkpoint`, so an indexless fullnode
+        // still serves it.
+        call(
             &heights,
             false,
-            LIST_TRANSACTIONS,
-            &[(X_SUI_MIN_CHECKPOINT, "0")],
+            "/sui.rpc.v2.LedgerService/GetTransaction",
+            &[(X_SUI_MIN_CHECKPOINT, "4")],
         )
         .await
-        .unwrap_err();
-        assert_status_not_served_here(&status, NotServedHereCause::NoRpcIndexes);
+        .unwrap();
         call(
             &heights,
             false,
@@ -1381,8 +1417,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Without the header, nothing changes.
-        call(&heights, false, LIST_TRANSACTIONS, &[]).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1437,6 +1471,7 @@ mod tests {
             (&heights).into(),
             store_at_watermark_9(),
             true,
+            false,
             WAIT,
             1,
             Some(metrics.clone()),
@@ -1462,5 +1497,159 @@ mod tests {
         let histogram = gaps.metric();
         let last_finite_bucket = histogram.get_histogram().get_bucket().last().unwrap();
         assert_eq!(last_finite_bucket.cumulative_count(), 1);
+    }
+
+    /// Validator admission through `MonotonicReadLayer`: committed reads are served and stamped
+    /// at `certified` finality, `executed` reads are served unstamped (including with
+    /// `x-sui-min-checkpoint`), `Streams` require `executed`, `GetTransaction` and indexed
+    /// methods are refused `no_rpc_indexes`, `SimulateTransaction` passes through to the router,
+    /// and malformed/duplicate `x-sui-finality-level` is rejected on every `/sui.rpc.*` path
+    /// (including `ExecuteTransaction`) while ignored outside `/sui.rpc.*`.
+    #[tokio::test(start_paused = true)]
+    async fn validator_admission_and_strict_finality_parsing() {
+        let heights = heights(Some(4));
+        let streams = watch::Sender::new(GroupHeight::Ready(105));
+        let validator_heights = GroupHeights {
+            streams: streams.subscribe(),
+            ..GroupHeights::from(&heights)
+        };
+        let store = store_at_watermark(100);
+        let run = |path: &'static str, headers: &[(&str, &str)]| {
+            let layer = MonotonicReadLayer::new(
+                validator_heights.clone(),
+                store.clone(),
+                false,
+                true,
+                WAIT,
+                3,
+                None,
+            );
+            let service = layer.layer(service_fn(|req: http::Request<()>| async move {
+                let finality = req.extensions().get::<FinalityLevel>().copied();
+                let mut resp = http::Response::new(());
+                if let Some(f) = finality {
+                    resp.extensions_mut().insert(f);
+                }
+                Ok::<_, Infallible>(resp)
+            }));
+            let mut builder = http::Request::builder().uri(path);
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            async move { service.oneshot(builder.body(()).unwrap()).await.unwrap() }
+        };
+        let status_of = |resp: &http::Response<()>| {
+            tonic::Status::from_header_map(resp.headers())
+                .map(|s| <Status as prost::Message>::decode(s.details()).unwrap())
+        };
+
+        // Certified point reads on validator succeed and carry H_commit stamp.
+        for path in [GET_CHECKPOINT, GET_OBJECT, GET_EPOCH, VERIFY_SIGNATURE] {
+            let resp = run(path, &[(X_SUI_MIN_CHECKPOINT, "4")]).await;
+            assert!(status_of(&resp).is_none(), "{path}");
+            assert_eq!(stamp(&resp), Some(100), "{path}");
+            assert_eq!(
+                resp.extensions().get::<FinalityLevel>(),
+                Some(&FinalityLevel::Certified)
+            );
+        }
+
+        // Executed point read with floor succeeds, passes Executed finality, omits stamp.
+        let resp = run(
+            GET_OBJECT,
+            &[
+                (X_SUI_MIN_CHECKPOINT, "4"),
+                (X_SUI_FINALITY_LEVEL, "executed"),
+            ],
+        )
+        .await;
+        assert!(status_of(&resp).is_none());
+        assert_eq!(stamp(&resp), None);
+        assert_eq!(
+            resp.extensions().get::<FinalityLevel>(),
+            Some(&FinalityLevel::Executed)
+        );
+
+        // Streams on validator refuse `certified`, allow `executed` + floor (including when
+        // delivered_height > H_commit and floor - delivered_height <= max_lag).
+        for headers in [&[][..], &[(X_SUI_FINALITY_LEVEL, "certified")]] {
+            let resp = run(SUBSCRIBE, headers).await;
+            assert_status_not_served_here(
+                &status_of(&resp).unwrap(),
+                NotServedHereCause::UncertifiedLiveState,
+            );
+            assert_eq!(stamp(&resp), None);
+        }
+        let resp = run(
+            SUBSCRIBE,
+            &[
+                (X_SUI_MIN_CHECKPOINT, "105"),
+                (X_SUI_FINALITY_LEVEL, "executed"),
+            ],
+        )
+        .await;
+        assert!(status_of(&resp).is_none());
+        assert_eq!(stamp(&resp), None);
+        // Floor 107 is 2 above delivered_height 105 (<= max_lag 3): waits instead of refusing.
+        let start = tokio::time::Instant::now();
+        let resp = run(
+            SUBSCRIBE,
+            &[
+                (X_SUI_MIN_CHECKPOINT, "107"),
+                (X_SUI_FINALITY_LEVEL, "executed"),
+            ],
+        )
+        .await;
+        assert_floor_not_reached(&status_of(&resp).unwrap(), 107, 106);
+        assert_eq!(start.elapsed(), WAIT);
+
+        // `GetTransaction` and indexed methods are refused `no_rpc_indexes` on validators, with
+        // or without `x-sui-min-checkpoint`.
+        for path in [
+            "/sui.rpc.v2.LedgerService/GetTransaction",
+            "/sui.rpc.v2.LedgerService/BatchGetTransactions",
+            LIST_TRANSACTIONS,
+            "/sui.rpc.v2.StateService/ListOwnedObjects",
+        ] {
+            for headers in [&[][..], &[(X_SUI_FINALITY_LEVEL, "executed")]] {
+                let resp = run(path, headers).await;
+                assert_status_not_served_here(
+                    &status_of(&resp).unwrap(),
+                    NotServedHereCause::NoRpcIndexes,
+                );
+            }
+        }
+
+        // `SimulateTransaction` passes straight through to the router on validators.
+        let resp = run(SIMULATE, &[(X_SUI_MIN_CHECKPOINT, "1000")]).await;
+        assert!(status_of(&resp).is_none());
+        assert_eq!(resp.extensions().get::<FinalityLevel>(), None);
+
+        // Invalid or duplicate `x-sui-finality-level` is rejected on every `/sui.rpc.*` path
+        // (including `ExecuteTransaction` and unknown methods), but ignored on `/grpc.health.*`.
+        for path in [GET_CHECKPOINT, EXECUTE, "/sui.rpc.v2.LedgerService/NoSuchMethod"] {
+            for bad in [
+                &[(X_SUI_FINALITY_LEVEL, "final")][..],
+                &[
+                    (X_SUI_FINALITY_LEVEL, "certified"),
+                    (X_SUI_FINALITY_LEVEL, "executed"),
+                ],
+            ] {
+                let resp = run(path, bad).await;
+                assert_eq!(
+                    tonic::Status::from_header_map(resp.headers())
+                        .unwrap()
+                        .code(),
+                    tonic::Code::InvalidArgument,
+                    "{path} {bad:?}"
+                );
+            }
+        }
+        let resp = run(
+            "/grpc.health.v1.Health/Check",
+            &[(X_SUI_FINALITY_LEVEL, "final")],
+        )
+        .await;
+        assert!(status_of(&resp).is_none());
     }
 }

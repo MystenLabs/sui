@@ -3285,6 +3285,9 @@ async fn build_validator_rpc_router(
         prometheus_registry,
     ));
 
+    let executed_checkpoint = state
+        .get_checkpoint_store()
+        .subscribe_highest_executed_checkpoint();
     let committed_store = store.with_committed_reads();
     let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(
         state.clone(),
@@ -3294,10 +3297,23 @@ async fn build_validator_rpc_router(
     rpc_service.with_server_version(server_version);
     rpc_service.with_config(rpc_config);
     rpc_service.with_metrics(prometheus_registry);
+    rpc_service.with_client_id_source(
+        config
+            .policy_config
+            .as_ref()
+            .map(|policy| policy.client_id_source.clone())
+            .unwrap_or_default(),
+    );
     rpc_service.with_subscription_service(subscription_service_handle);
+    rpc_service.with_monotonic_reads(sui_rpc_api::monotonic_read::HeightChanges {
+        executed_checkpoint,
+        index_progress: None,
+        live_index_commits: Vec::new(),
+    });
     rpc_service.with_validator_role();
 
-    Ok((rpc_service.into_router().await, channels.checkpoint_sender))
+    let router = on_rpc_runtime(rpc_runtime, || tokio::spawn(rpc_service.into_router())).await?;
+    Ok((router, channels.checkpoint_sender))
 }
 
 fn with_rpc_http_layers(router: axum::Router) -> axum::Router {
