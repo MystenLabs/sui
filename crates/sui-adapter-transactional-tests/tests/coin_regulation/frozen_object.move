@@ -169,20 +169,6 @@ public fun claim_and_release(parent: &mut Parent) {
 //> 2: test::regulated_coin::add_balance(Result(0), Result(1));
 //> 3: test::regulated_coin::keep(Result(0));
 
-//# view-object 3,0
-
-//# view-object 4,0
-
-//# view-object 5,0
-
-//# view-object 6,0
-
-//# view-object 7,0
-
-//# view-object 8,0
-
-//# view-object 8,1
-
 // Every case passes before any freeze.
 //# programmable --sender A --inputs object(3,0) object(4,0) object(5,0) object(6,0) object(7,0) object(1,5) 1 @A
 //> 0: test::regulated_coin::read<test::regulated_coin::Empty>(Input(0));

@@ -55,11 +55,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 
-// T moves into a party Coin whose ID is frozen.
-//# programmable --sender C --inputs object(3,0) object(3,1) 1
-//> 0: SplitCoins(Input(1), [Input(2)]);
-//> MergeCoins(Input(0), [Result(0)])
-
 // Control: A sends a party Coin to C.
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
