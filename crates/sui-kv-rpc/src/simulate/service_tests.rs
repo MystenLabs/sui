@@ -833,11 +833,14 @@ async fn backend_reads_fail_once_the_snapshot_is_poisoned() {
 /// answers `Unavailable`, which a client retries on another replica.
 #[tokio::test]
 async fn a_request_that_gets_no_permit_in_time_answers_unavailable() {
+    // The first request waits out the whole timeout. The second runs a cold simulation within
+    // it, which loads and verifies the framework packages, and which took over 2 s while the rest
+    // of the suite ran alongside.
     let fixture = Fixture::new(
         OBJECT_AT_CHECKPOINT,
         Some(SimulateTransactionConfig {
             max_concurrency: 1,
-            timeout: Duration::from_millis(200),
+            timeout: Duration::from_secs(10),
             ..config()
         }),
     )
