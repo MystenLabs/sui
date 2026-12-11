@@ -6,6 +6,7 @@ use super::{
     workload::{MAX_GAS_FOR_TESTING, Workload, WorkloadBuilder},
 };
 use crate::ProgrammableTransactionBuilder;
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::in_memory_wallet::move_call_pt_impl;
@@ -33,7 +34,7 @@ use sui_types::gas_coin::MIST_PER_SUI;
 use sui_types::transaction::Command;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
 use sui_types::{base_types::ObjectID, object::Owner};
-use sui_types::{base_types::SuiAddress, crypto::get_key_pair, transaction::Transaction};
+use sui_types::{base_types::SuiAddress, transaction::Transaction};
 use sui_types::{transaction::TransactionData, utils::to_sender_signed_transaction};
 use tracing::debug;
 
@@ -353,6 +354,7 @@ impl AdversarialTestPayload {
 
 #[derive(Debug)]
 pub struct AdversarialWorkloadBuilder {
+    accounts: AccountKeys,
     num_payloads: u64,
     adversarial_payload_cfg: AdversarialPayloadCfg,
 }
@@ -361,7 +363,7 @@ pub struct AdversarialWorkloadBuilder {
 impl WorkloadBuilder<dyn Payload> for AdversarialWorkloadBuilder {
     async fn generate_coin_config_for_init(&self) -> Vec<GasCoinConfig> {
         // Gas coin for publishing adversarial package
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
         vec![GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -373,7 +375,7 @@ impl WorkloadBuilder<dyn Payload> for AdversarialWorkloadBuilder {
         let mut configs = vec![];
         // Gas coins for running workload
         for _i in 0..self.num_payloads {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
             configs.push(GasCoinConfig {
                 amount: ADVERSARIAL_PAYLOAD_GAS,
                 address,
@@ -434,6 +436,7 @@ impl AdversarialWorkloadBuilder {
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                 AdversarialWorkloadBuilder {
+                    accounts: AccountKeys::new("adversarial", group),
                     num_payloads: max_ops,
                     adversarial_payload_cfg,
                 },

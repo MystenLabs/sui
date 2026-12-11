@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::util::publish_basics_package;
@@ -96,6 +97,13 @@ fn generate_random_transaction_config(
         num_shared_inputs,
         num_commands: std::cmp::min(rand::thread_rng().gen_range(0..=3), num_shared_inputs),
     }
+}
+
+/// Init creates one owned object per payload gas coin, in gas coin order, and each payload
+/// holds `concurrency` coins of one account. Payload `i` uses the object created by its own
+/// first coin, so that the object belongs to the payload's account.
+fn payload_owned_object(owned_objects: &[ObjectRef], i: usize, concurrency: usize) -> ObjectRef {
+    owned_objects[i * concurrency]
 }
 
 /// Type of move call to generate.
@@ -430,6 +438,7 @@ impl Payload for RandomizedTransactionPayload {
 
 #[derive(Debug)]
 pub struct RandomizedTransactionWorkloadBuilder {
+    accounts: AccountKeys,
     num_payloads: u64,
     rgp: u64,
     concurrency: u64,
@@ -463,6 +472,7 @@ impl RandomizedTransactionWorkloadBuilder {
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                 RandomizedTransactionWorkloadBuilder {
+                    accounts: AccountKeys::new("randomized_transaction", group),
                     num_payloads: max_ops,
                     rgp: reference_gas_price,
                     concurrency,
@@ -482,7 +492,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         let mut configs = vec![];
 
         // Gas coin for publishing package
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -491,7 +501,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
 
         // Gas coins for creating counters
         for _i in 0..NUM_COUNTERS {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
             configs.push(GasCoinConfig {
                 amount: MAX_GAS_FOR_TESTING,
                 address,
@@ -500,7 +510,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         }
 
         // Gas coin for creating and freezing immutable object
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -519,7 +529,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         // Gas coins for running workload
         // Each payload needs `concurrency` gas objects for concurrent transactions
         for _i in 0..self.num_payloads {
-            let (address, keypair): (SuiAddress, AccountKeyPair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
             let keypair = Arc::new(keypair);
             for _j in 0..self.concurrency {
                 configs.push(GasCoinConfig {
@@ -747,7 +757,7 @@ impl Workload<dyn Payload> for RandomizedTransactionWorkload {
             payloads.push(Box::new(RandomizedTransactionPayload {
                 package_id: self.basics_package_id.unwrap(),
                 shared_objects: self.shared_objects.clone(),
-                owned_object: self.owned_objects[i],
+                owned_object: payload_owned_object(&self.owned_objects, i, concurrency),
                 immutable_object,
                 randomness_initial_shared_version: self.randomness_initial_shared_version.unwrap(),
                 transfer_to: self.transfer_to.unwrap(),
@@ -765,5 +775,29 @@ impl Workload<dyn Payload> for RandomizedTransactionWorkload {
 
     fn name(&self) -> &str {
         "RandomizedTransaction"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui_types::base_types::random_object_ref;
+
+    #[test]
+    fn each_payload_gets_an_object_of_its_own_account() {
+        let concurrency = 4;
+        let num_payloads = 3;
+        let owners: Vec<SuiAddress> = (0..num_payloads)
+            .flat_map(|_| {
+                let owner = SuiAddress::random_for_testing_only();
+                std::iter::repeat_n(owner, concurrency)
+            })
+            .collect();
+        let owned_objects: Vec<ObjectRef> = owners.iter().map(|_| random_object_ref()).collect();
+        for (i, chunk) in owners.chunks(concurrency).enumerate() {
+            let object = payload_owned_object(&owned_objects, i, concurrency);
+            let index = owned_objects.iter().position(|o| *o == object).unwrap();
+            assert_eq!(owners[index], chunk[0]);
+        }
     }
 }

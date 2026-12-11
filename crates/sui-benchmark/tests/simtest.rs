@@ -11,7 +11,7 @@ mod test {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use sui_benchmark::BenchmarkProxyMetrics;
@@ -56,9 +56,11 @@ mod test {
     use sui_types::base_types::{
         AuthorityName, ConciseableName, ObjectID, SequenceNumber, SuiAddress,
     };
+    use sui_types::crypto::Signature;
     use sui_types::digests::TransactionDigest;
     use sui_types::effects::TransactionEffectsAPI;
     use sui_types::messages_checkpoint::VerifiedCheckpoint;
+    use sui_types::signature::GenericSignature;
     use sui_types::supported_protocol_versions::SupportedProtocolVersions;
     use sui_types::traffic_control::{FreqThresholdConfig, PolicyConfig, PolicyType};
     use sui_types::transaction::{TransactionDataAPI, TransactionKind};
@@ -199,6 +201,181 @@ mod test {
             .with_restart_delay_secs(1, 10);
         node_restarter.run();
         test_simulated_load(test_cluster, 60).await;
+    }
+
+    #[sim_test(config = "test_config()")]
+    async fn test_simulated_load_pq_accounts() {
+        sui_protocol_config::ProtocolConfig::poison_get_for_min_version();
+        // Gasless txs in the composite workload send SUI, which no chain allows by default.
+        let _gasless_guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_gasless_allowed_token_types_for_testing(vec![(
+                "0x2::sui::SUI".to_string(),
+                0,
+            )]);
+            config
+        });
+        sui_benchmark::account_key::set_pq_account_fraction(0.5);
+        let test_cluster = build_test_cluster(4, 10_000, 1).await;
+
+        let mut composite_config = CompositeWorkloadConfig::balanced();
+        composite_config.gasless_probability = 0.5;
+        let mut simulated_load_config = SimulatedLoadConfig::default();
+        simulated_load_config.remote_env = false;
+        simulated_load_config.large_transaction_weight = 2;
+        // Larger than the maximum transaction size, so the workload clamps each transaction to
+        // the size limit minus the envelope headroom.
+        simulated_load_config.large_transaction_size_bytes = 10_000_000;
+        simulated_load_config.composite_config = Some(composite_config);
+        // Gasless transactions come only from the composite workload, so it gets a larger share
+        // of the load to make successful gasless ML-DSA-65 transactions likely on every seed.
+        simulated_load_config.composite_weight = 6;
+        // With 3 accounts, the transfer rotation differs from alternating between two.
+        simulated_load_config.num_transfer_accounts = 3;
+        // Setup transactions are signed by ML-DSA-65 accounts too, so only checkpoints after
+        // setup count. The hook runs after setup and before load starts, and waits for setup
+        // transactions to reach the fullnode's checkpoints.
+        let load_start_checkpoint = Arc::new(AtomicU64::new(0));
+        let load_start = load_start_checkpoint.clone();
+        test_simulated_load_with_test_config(
+            test_cluster.clone(),
+            30,
+            simulated_load_config,
+            None,
+            None,
+            Some(move |cluster: Arc<TestCluster>| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let highest = cluster.fullnode_handle.sui_node.with(|node| {
+                    node.state()
+                        .get_checkpoint_store()
+                        .get_highest_executed_checkpoint_seq_number()
+                        .expect("checkpoint store read failed")
+                        .expect("no executed checkpoints")
+                });
+                load_start.store(highest, Ordering::Relaxed);
+            }),
+            true,
+        )
+        .await;
+
+        let counts = count_successful_transactions_by_sender_scheme(
+            &test_cluster,
+            load_start_checkpoint.load(Ordering::Relaxed) + 1,
+        );
+        info!("successful transactions sent by benchmark accounts: {counts:?}");
+        let (mldsa65, ed25519) = counts
+            .by_workload
+            .values()
+            .fold((0, 0), |(m, e), c| (m + c.mldsa65, e + c.ed25519));
+        let total = mldsa65 + ed25519;
+        assert!(
+            total > 0,
+            "no benchmark account transaction was checkpointed"
+        );
+        let mldsa65_share = mldsa65 as f64 / total as f64;
+        assert!(
+            (0.25..=0.75).contains(&mldsa65_share),
+            "ML-DSA-65 share of benchmark account transactions is {mldsa65_share}, expected about 0.5"
+        );
+        for workload in [
+            "shared_counter",
+            "transfer_object",
+            "batch_payment",
+            "delegation",
+            "slow",
+            "shared_object_deletion",
+            "randomness",
+            "randomized_transaction",
+            "large_transaction",
+            "composite",
+            "gas_double_spend",
+        ] {
+            let counts = counts
+                .by_workload
+                .get(workload)
+                .copied()
+                .unwrap_or_default();
+            assert!(
+                counts.mldsa65 > 0,
+                "{workload} checkpointed no successful ML-DSA-65 transaction: {counts:?}"
+            );
+        }
+        assert!(
+            counts.gasless_mldsa65 > 0,
+            "no successful gasless ML-DSA-65 transaction was checkpointed"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct SchemeCounts {
+        mldsa65: usize,
+        ed25519: usize,
+    }
+
+    #[derive(Debug, Default)]
+    struct SenderSchemeCounts {
+        by_workload: BTreeMap<&'static str, SchemeCounts>,
+        gasless_mldsa65: usize,
+    }
+
+    /// Counts successful transactions in checkpoints from `first_checkpoint` on by the workload
+    /// and the signature scheme of their sender. Senders that are not benchmark accounts, such as
+    /// the cluster wallet, are left out.
+    fn count_successful_transactions_by_sender_scheme(
+        test_cluster: &Arc<TestCluster>,
+        first_checkpoint: u64,
+    ) -> SenderSchemeCounts {
+        test_cluster.fullnode_handle.sui_node.with(|node| {
+            let state = node.state();
+            let checkpoint_store = state.get_checkpoint_store();
+            let highest = checkpoint_store
+                .get_highest_executed_checkpoint_seq_number()
+                .expect("checkpoint store read failed")
+                .expect("no executed checkpoints");
+
+            let mut counts = SenderSchemeCounts::default();
+            for seq in first_checkpoint..=highest {
+                let Some(contents) = checkpoint_store
+                    .get_full_checkpoint_contents_by_sequence_number(seq)
+                    .expect("checkpoint contents read failed")
+                else {
+                    continue;
+                };
+                for exec_data in contents.iter() {
+                    if !exec_data.effects.status().is_ok() {
+                        continue;
+                    }
+                    let tx_data = exec_data.transaction.data().transaction_data();
+                    let sender = tx_data.sender();
+                    let Some(workload) = sui_benchmark::account_key::workload_of(&sender) else {
+                        continue;
+                    };
+                    let sender_signature =
+                        exec_data
+                            .transaction
+                            .tx_signatures()
+                            .iter()
+                            .find(|signature| {
+                                signature
+                                    .to_public_key()
+                                    .is_ok_and(|key| SuiAddress::from(&key) == sender)
+                            });
+                    let workload_counts = counts.by_workload.entry(workload).or_default();
+                    match sender_signature {
+                        Some(GenericSignature::Signature(Signature::MLDSA65SuiSignature(_))) => {
+                            workload_counts.mldsa65 += 1;
+                            if tx_data.gas_price() == 0 {
+                                counts.gasless_mldsa65 += 1;
+                            }
+                        }
+                        Some(GenericSignature::Signature(Signature::Ed25519SuiSignature(_))) => {
+                            workload_counts.ed25519 += 1
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            counts
+        })
     }
 
     /// Runs the large-transaction workload in isolation and asserts it generates load.
@@ -1618,7 +1795,8 @@ mod test {
             workload_config,
             system_state_observer.clone(),
         )
-        .await;
+        .await
+        .unwrap();
 
         // Duplicate/amplified validator submissions are only supported by the
         // LocalValidatorAggregatorProxy, which is used when remote_env is false.
