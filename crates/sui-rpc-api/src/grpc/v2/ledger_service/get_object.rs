@@ -389,8 +389,9 @@ fn resolve_missing_versions(
     )
 }
 
-/// The object's latest version, live or a deletion or wrap, read through the execution cache, so
-/// it sees changes not committed to the store yet. The live object is read first: that read
+/// The object's latest version, live or a deletion or wrap, read through the request's state
+/// reader (committed state on `certified` reads, live execution cache on `executed` reads). The
+/// live object is read first: that read
 /// caches the absence of an object with no version, so the newest-entry read after it, and both
 /// reads of a later request for the same object, find it in the cache. A store that keeps no
 /// tombstones reads none, and gives the latest live version.
@@ -455,7 +456,8 @@ fn answer_missing_versions(
 ///   newest version at or below `max_version`. The read gets here, without the removal described,
 ///   only when the store's tombstone lookup refused that tombstone as possibly below the object
 ///   lower bound; a failed lookup fails the read instead (see [`read_object`]). The latest version
-///   is read through the execution cache, so it includes versions not committed to the store yet.
+///   is read through the request's state reader (committed state on `certified` reads, live
+///   execution cache on `executed` reads).
 /// - Otherwise `OUT_OF_RANGE` / `BELOW_EARLIEST_AVAILABLE` with `objects_lower_bound` as the
 ///   lowest available checkpoint, since the version may have been pruned. That includes a
 ///   `max_version` read that finds no live version at or below `max_version`, an object with no

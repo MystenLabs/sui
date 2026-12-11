@@ -485,8 +485,8 @@ impl CheckpointExecutor {
         })
         .await?;
 
-        finish_stage!(pipeline_handle, CommitTransactionOutputs);
         fail_point_async!("checkpoint-executor-after-commit");
+        finish_stage!(pipeline_handle, CommitTransactionOutputs);
         if let Some(outputs) = congestion_outputs {
             self.state
                 .congestion_tracker

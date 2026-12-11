@@ -70,7 +70,16 @@ pub async fn append_info_headers(
         headers.insert(X_SUI_CHAIN, chain);
     }
 
+    let skip_without_height = matches!(
+        latest_checkpoint_headers,
+        LatestCheckpointHeaders::WithoutHeight
+    ) && (response.status() != axum::http::StatusCode::OK
+        || response
+            .headers()
+            .get("grpc-status")
+            .is_some_and(|code| code.as_bytes() != b"0"));
     if !matches!(latest_checkpoint_headers, LatestCheckpointHeaders::None)
+        && !skip_without_height
         && let Ok(latest_checkpoint) = state.reader.inner().get_latest_checkpoint()
     {
         let (epoch, timestamp_ms) = (latest_checkpoint.epoch(), latest_checkpoint.timestamp_ms);

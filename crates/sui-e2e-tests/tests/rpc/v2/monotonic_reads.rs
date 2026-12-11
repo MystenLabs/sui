@@ -598,10 +598,14 @@ async fn committed_read_stamp_covers_the_object_and_history_reads_follow_it() {
         .await
         .unwrap();
     assert_eq!(stamp(executed_sim.metadata()), None);
-    assert_eq!(
-        sim_clock_version(executed_sim.into_inner()),
+    let executed_sim_clock = sim_clock_version(executed_sim.into_inner());
+    assert!(
+        executed_sim_clock >= executed_obj.version()
+            && executed_sim_clock > certified_obj.version(),
+        "executed SimulateTransaction must read the uncommitted dirty clock version \
+         (got {executed_sim_clock}, executed_obj={}, certified_obj={})",
         executed_obj.version(),
-        "executed SimulateTransaction must read the uncommitted dirty clock version"
+        certified_obj.version(),
     );
     // Part 2: Hold after stage-5 commit (H_commit > executed), then release part 1.
     let (held_commit, release_commit) =

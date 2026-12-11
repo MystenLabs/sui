@@ -89,6 +89,7 @@ fn read_checkpoint(
 ) -> (Option<u64>, Result<Checkpoint, RpcError>) {
     let store = service.reader.inner();
     let mut named_digest = None;
+    let is_explicit_checkpoint = checkpoint_id.is_some();
     let verified_summary = match checkpoint_id {
         Some(CheckpointId::SequenceNumber(s)) => match store.get_checkpoint_by_sequence_number(s) {
             Some(summary) => summary,
@@ -130,16 +131,18 @@ fn read_checkpoint(
     // A checkpoint that is synced but not executed yet is not found. One looked up by digest is
     // not found by that digest: naming its sequence number can reveal a checkpoint above the
     // committed height that a certified answer is stamped with.
-    let latest_executed = match store.get_latest_checkpoint() {
-        Ok(summary) => summary.sequence_number,
-        Err(error) => return (Some(sequence_number), Err(error.into())),
-    };
-    if sequence_number > latest_executed {
-        let not_found = match named_digest {
-            Some(digest) => CheckpointNotFoundError::digest(digest),
-            None => CheckpointNotFoundError::sequence_number(sequence_number),
+    if is_explicit_checkpoint {
+        let latest_executed = match store.get_latest_checkpoint() {
+            Ok(summary) => summary.sequence_number,
+            Err(error) => return (Some(sequence_number), Err(error.into())),
         };
-        return (Some(sequence_number), Err(not_found.into()));
+        if sequence_number > latest_executed {
+            let not_found = match named_digest {
+                Some(digest) => CheckpointNotFoundError::digest(digest),
+                None => CheckpointNotFoundError::sequence_number(sequence_number),
+            };
+            return (Some(sequence_number), Err(not_found.into()));
+        }
     }
     (
         Some(sequence_number),
