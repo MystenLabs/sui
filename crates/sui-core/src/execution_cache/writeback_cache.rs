@@ -237,6 +237,12 @@ impl IsNewer for PackageObject {
 
 type MarkerKey = (EpochId, FullObjectID);
 
+enum CommittedSharedLookup<V> {
+    Hit(V),
+    ColdMiss,
+    Bypass,
+}
+
 /// UncommittedData stores execution outputs that are not yet written to the db. Entries in this
 /// struct can only be purged after they are committed.
 struct UncommittedData {
@@ -828,12 +834,67 @@ impl WritebackCache {
         }
     }
 
-    fn get_object_by_key_cache_only(
+    /// Reads `cache[object_id]` for a committed reader, returning `Hit` only when no revert is
+    /// running or ran (`revert_generation == g1`, even) and `object_id` has no dirty versions.
+    /// Distinguishes `ColdMiss` (key absent from `cache`, safe to warm) from `Bypass` (revert in
+    /// progress, dirty key, or concurrent revert, where the slow path must not warm `cache`).
+    fn read_committed_shared_cache<V: IsNewer + Clone + Send + Sync + 'static>(
         &self,
+        cache: &MonotonicCache<ObjectID, V>,
         object_id: &ObjectID,
-        version: SequenceNumber,
-    ) -> CacheResult<Object> {
-        self.get_object_by_key_cache_only_impl::<false>(object_id, version)
+        g1: u64,
+    ) -> CommittedSharedLookup<V> {
+        if g1 & 1 != 0 {
+            return CommittedSharedLookup::Bypass;
+        }
+        let Some(entry) = cache.get(object_id) else {
+            return CommittedSharedLookup::ColdMiss;
+        };
+        let cached = entry.lock().clone();
+        if !self.dirty.objects.contains_key(object_id)
+            && self
+                .revert_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == g1
+        {
+            CommittedSharedLookup::Hit(cached)
+        } else {
+            CommittedSharedLookup::Bypass
+        }
+    }
+
+    /// Looks up `object_id` in `object_by_id_cache` for a committed reader and returns the cache
+    /// outcome together with whether the key was absent from `object_by_id_cache` (a cold miss).
+    fn get_object_entry_by_id_cache_only_committed(
+        &self,
+        request_type: &'static str,
+        object_id: &ObjectID,
+        g1: u64,
+    ) -> (CacheResult<(SequenceNumber, ObjectEntry)>, bool) {
+        self.metrics
+            .record_cache_request(request_type, "object_by_id");
+        match self.read_committed_shared_cache(&self.object_by_id_cache, object_id, g1) {
+            CommittedSharedLookup::Hit(LatestObjectCacheEntry::Object(
+                latest_version,
+                latest_object,
+            )) => {
+                self.metrics.record_cache_hit(request_type, "object_by_id");
+                (CacheResult::Hit((latest_version, latest_object)), false)
+            }
+            CommittedSharedLookup::Hit(LatestObjectCacheEntry::NonExistent) => {
+                self.metrics
+                    .record_cache_negative_hit(request_type, "object_by_id");
+                (CacheResult::NegativeHit, false)
+            }
+            CommittedSharedLookup::ColdMiss => {
+                self.metrics.record_cache_miss(request_type, "object_by_id");
+                (CacheResult::Miss, true)
+            }
+            CommittedSharedLookup::Bypass => {
+                self.metrics.record_cache_miss(request_type, "object_by_id");
+                (CacheResult::Miss, false)
+            }
+        }
     }
 
     fn get_object_entry_by_id_cache_only_impl<const COMMITTED: bool>(
@@ -845,34 +906,9 @@ impl WritebackCache {
             let g1 = self
                 .revert_generation
                 .load(std::sync::atomic::Ordering::Acquire);
-            if g1 & 1 != 0 {
-                return CacheResult::Miss;
-            }
-            self.metrics
-                .record_cache_request(request_type, "object_by_id");
-            if let Some(entry) = self.object_by_id_cache.get(object_id) {
-                let cached = entry.lock().clone();
-                if !self.dirty.objects.contains_key(object_id)
-                    && self
-                        .revert_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == g1
-                {
-                    return match cached {
-                        LatestObjectCacheEntry::Object(latest_version, latest_object) => {
-                            self.metrics.record_cache_hit(request_type, "object_by_id");
-                            CacheResult::Hit((latest_version, latest_object))
-                        }
-                        LatestObjectCacheEntry::NonExistent => {
-                            self.metrics
-                                .record_cache_negative_hit(request_type, "object_by_id");
-                            CacheResult::NegativeHit
-                        }
-                    };
-                }
-            }
-            self.metrics.record_cache_miss(request_type, "object_by_id");
-            return CacheResult::Miss;
+            return self
+                .get_object_entry_by_id_cache_only_committed(request_type, object_id, g1)
+                .0;
         }
 
         self.metrics
@@ -963,26 +999,11 @@ impl WritebackCache {
         )
     }
 
-    fn get_marker_value_cache_only_impl<const COMMITTED: bool>(
+    fn get_marker_value_cache_only(
         &self,
         object_key: FullObjectKey,
         epoch_id: EpochId,
     ) -> CacheResult<MarkerValue> {
-        if COMMITTED {
-            self.metrics
-                .record_cache_request("marker_by_version", "committed");
-            if let Some(cached_entry) = self.cached.marker_cache.get(&(epoch_id, object_key.id()))
-                && let Some(entry) = cached_entry.lock().get(&object_key.version()).copied()
-            {
-                self.metrics
-                    .record_cache_hit("marker_by_version", "committed");
-                return CacheResult::Hit(entry);
-            }
-            self.metrics
-                .record_cache_miss("marker_by_version", "committed");
-            return CacheResult::Miss;
-        }
-
         Self::with_locked_cache_entries(
             &self.dirty.markers,
             &self.cached.marker_cache,
@@ -1036,18 +1057,27 @@ impl WritebackCache {
             0
         };
         let ticket = self.object_by_id_cache.get_ticket_for_read(id);
-        match self.get_object_entry_by_id_cache_only_impl::<COMMITTED>(request_type, id) {
+        let (cache_result, is_cold_miss) = if COMMITTED {
+            self.get_object_entry_by_id_cache_only_committed(request_type, id, g1)
+        } else {
+            (
+                self.get_object_entry_by_id_cache_only_impl::<false>(request_type, id),
+                true,
+            )
+        };
+        match cache_result {
             CacheResult::Hit((_, entry)) => match entry {
                 ObjectEntry::Object(object) => Some(object),
                 ObjectEntry::Deleted | ObjectEntry::Wrapped => None,
             },
             CacheResult::NegativeHit => None,
             CacheResult::Miss => {
-                // Committed slow-path reads warm `object_by_id_cache` only on clean cold misses
-                // (not dirty and not across an end-of-epoch revert), so a committed read never
-                // overwrites or races with a newer dirty entry.
+                // Committed slow-path reads warm `object_by_id_cache` only on genuine cold misses
+                // (absent from `object_by_id_cache`, not dirty, and not across an end-of-epoch
+                // revert), so a committed read never races a dirty write or overwrites a cached
+                // tombstone with `NonExistent` after pruning.
                 let can_cache = if COMMITTED {
-                    g1 & 1 == 0 && !self.dirty.objects.contains_key(id)
+                    is_cold_miss && !self.dirty.objects.contains_key(id)
                 } else {
                     true
                 };
@@ -1098,21 +1128,19 @@ impl WritebackCache {
         } else {
             0
         };
-        if (!COMMITTED || g1 & 1 == 0)
-            && let Some(entry) = self.packages.get(package_id)
-        {
-            let p = entry.lock().clone();
-            if COMMITTED {
-                if !self.dirty.objects.contains_key(package_id)
-                    && self
-                        .revert_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == g1
-                {
+        let ticket = self.packages.get_ticket_for_read(package_id);
+        let is_cold_miss = if COMMITTED {
+            match self.read_committed_shared_cache(&self.packages, package_id, g1) {
+                CommittedSharedLookup::Hit(p) => {
                     self.metrics.record_cache_hit("package", "package_cache");
                     return Ok(Some(p));
                 }
-            } else {
+                CommittedSharedLookup::ColdMiss => true,
+                CommittedSharedLookup::Bypass => false,
+            }
+        } else {
+            if let Some(entry) = self.packages.get(package_id) {
+                let p = entry.lock().clone();
                 if cfg!(debug_assertions) && g1 & 1 == 0 {
                     let canonical_package = self
                         .dirty
@@ -1141,38 +1169,29 @@ impl WritebackCache {
                 self.metrics.record_cache_hit("package", "package_cache");
                 return Ok(Some(p));
             }
-        }
-        self.metrics.record_cache_miss("package", "package_cache");
-
-        let ticket = self.packages.get_ticket_for_read(package_id);
-        if !COMMITTED && let Some(dirty_entry) = self.dirty.objects.get(package_id) {
-            // Return dirty packages directly without inserting via a read ticket so a
-            // concurrent end-of-epoch revert cannot be raced by a stale package cache fill.
-            let highest = dirty_entry.get_highest().map(|(_, o)| o.clone());
-            drop(dirty_entry);
-            return match highest {
-                Some(ObjectEntry::Object(p)) => {
-                    if p.is_package() {
-                        Ok(Some(PackageObject::new(p)))
-                    } else {
-                        Err(SuiErrorKind::UserInputError {
-                            error: UserInputError::MoveObjectAsPackage {
-                                object_id: *package_id,
-                            },
-                        }
-                        .into())
-                    }
-                }
-                _ => Ok(None),
-            };
-        }
-
-        let can_cache = if COMMITTED {
-            g1 & 1 == 0 && !self.dirty.objects.contains_key(package_id)
-        } else {
             true
         };
-        if let Some(p) = self.record_db_get("package").get_object(package_id) {
+        self.metrics.record_cache_miss("package", "package_cache");
+
+        // Live reads serve dirty packages directly without inserting via a read ticket so a
+        // concurrent end-of-epoch revert cannot be raced by a stale package cache fill.
+        let dirty_highest = if !COMMITTED {
+            self.dirty
+                .objects
+                .get(package_id)
+                .map(|dirty_entry| dirty_entry.get_highest().map(|(_, o)| o.clone()))
+        } else {
+            None
+        };
+        let can_cache = dirty_highest.is_none()
+            && (!COMMITTED || (is_cold_miss && !self.dirty.objects.contains_key(package_id)));
+        let object = match dirty_highest {
+            Some(Some(ObjectEntry::Object(p))) => Some(p),
+            Some(_) => None,
+            None => self.record_db_get("package").get_object(package_id),
+        };
+
+        if let Some(p) = object {
             if p.is_package() {
                 let p = PackageObject::new(p);
                 let should_cache = can_cache
@@ -1329,258 +1348,6 @@ impl WritebackCache {
                 .record_db_get("latest_object_or_tombstone")
                 .get_latest_object_or_tombstone(object_id)
                 .expect("db error"),
-        }
-    }
-
-    fn get_marker_value_impl<const COMMITTED: bool>(
-        &self,
-        object_key: FullObjectKey,
-        epoch_id: EpochId,
-    ) -> Option<MarkerValue> {
-        match self.get_marker_value_cache_only_impl::<COMMITTED>(object_key, epoch_id) {
-            CacheResult::Hit(marker) => Some(marker),
-            CacheResult::NegativeHit => None,
-            CacheResult::Miss => self
-                .record_db_get("marker_by_version")
-                .get_marker_value(object_key, epoch_id)
-                .expect("db error"),
-        }
-    }
-
-    fn find_object_lt_or_eq_version_impl<const COMMITTED: bool>(
-        &self,
-        object_id: ObjectID,
-        version_bound: SequenceNumber,
-    ) -> Option<Object> {
-        if COMMITTED {
-            let g1 = self
-                .revert_generation
-                .load(std::sync::atomic::Ordering::Acquire);
-            if g1 & 1 == 0 {
-                self.metrics
-                    .record_cache_request("object_lt_or_eq_version", "object_by_id");
-                if let Some(latest) = self.object_by_id_cache.get(&object_id) {
-                    let latest = latest.lock().clone();
-                    if !self.dirty.objects.contains_key(&object_id)
-                        && self
-                            .revert_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            == g1
-                    {
-                        match latest {
-                            LatestObjectCacheEntry::Object(latest_version, object) => {
-                                if latest_version <= version_bound {
-                                    if let ObjectEntry::Object(object) = object {
-                                        self.metrics.record_cache_hit(
-                                            "object_lt_or_eq_version",
-                                            "object_by_id",
-                                        );
-                                        return Some(object);
-                                    } else {
-                                        self.metrics.record_cache_negative_hit(
-                                            "object_lt_or_eq_version",
-                                            "object_by_id",
-                                        );
-                                        return None;
-                                    }
-                                }
-                            }
-                            LatestObjectCacheEntry::NonExistent => {
-                                self.metrics.record_cache_negative_hit(
-                                    "object_lt_or_eq_version",
-                                    "object_by_id",
-                                );
-                                return None;
-                            }
-                        }
-                    }
-                }
-                self.metrics
-                    .record_cache_miss("object_lt_or_eq_version", "object_by_id");
-            }
-            return self
-                .record_db_get("object_lt_or_eq_version_scan")
-                .find_object_lt_or_eq_version(object_id, version_bound)
-                .expect("db error");
-        }
-
-        macro_rules! check_cache_entry {
-            ($level: expr, $objects: expr) => {
-                self.metrics
-                    .record_cache_request("object_lt_or_eq_version", $level);
-                if let Some(objects) = $objects {
-                    if let Some((_, object)) = objects
-                        .all_versions_lt_or_eq_descending(&version_bound)
-                        .next()
-                    {
-                        if let ObjectEntry::Object(object) = object {
-                            self.metrics
-                                .record_cache_hit("object_lt_or_eq_version", $level);
-                            return Some(object.clone());
-                        } else {
-                            // if we find a tombstone, the object does not exist
-                            self.metrics
-                                .record_cache_negative_hit("object_lt_or_eq_version", $level);
-                            return None;
-                        }
-                    } else {
-                        self.metrics
-                            .record_cache_miss("object_lt_or_eq_version", $level);
-                    }
-                }
-            };
-        }
-
-        // if we have the latest version cached, and it is within the bound, we are done
-        let g1 = self
-            .revert_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        self.metrics
-            .record_cache_request("object_lt_or_eq_version", "object_by_id");
-        let latest_cache_entry = self.object_by_id_cache.get(&object_id);
-        if let Some(latest) = &latest_cache_entry {
-            let latest = latest.lock();
-            match &*latest {
-                LatestObjectCacheEntry::Object(latest_version, object) => {
-                    if *latest_version <= version_bound {
-                        if let ObjectEntry::Object(object) = object {
-                            self.metrics
-                                .record_cache_hit("object_lt_or_eq_version", "object_by_id");
-                            return Some(object.clone());
-                        } else {
-                            // object is a tombstone, but is still within the version bound
-                            self.metrics.record_cache_negative_hit(
-                                "object_lt_or_eq_version",
-                                "object_by_id",
-                            );
-                            return None;
-                        }
-                    }
-                    // latest object is not within the version bound. fall through.
-                }
-                // No object by this ID exists at all
-                LatestObjectCacheEntry::NonExistent => {
-                    self.metrics
-                        .record_cache_negative_hit("object_lt_or_eq_version", "object_by_id");
-                    return None;
-                }
-            }
-        }
-        self.metrics
-            .record_cache_miss("object_lt_or_eq_version", "object_by_id");
-
-        Self::with_locked_cache_entries(
-            &self.dirty.objects,
-            &self.cached.object_cache,
-            &object_id,
-            |dirty_entry, cached_entry| {
-                check_cache_entry!("committed", dirty_entry);
-                check_cache_entry!("uncommitted", cached_entry);
-
-                let latest: Option<(SequenceNumber, ObjectEntry)> =
-                    if let Some(dirty_set) = dirty_entry {
-                        dirty_set
-                            .get_highest()
-                            .cloned()
-                            .tap_none(|| panic!("dirty set cannot be empty"))
-                    } else {
-                        self.record_db_get("object_lt_or_eq_version_latest")
-                            .get_latest_object_or_tombstone(object_id)
-                            .expect("db error")
-                            .map(|(ObjectKey(_, version), obj_or_tombstone)| {
-                                (version, ObjectEntry::from(obj_or_tombstone))
-                            })
-                    };
-
-                if let Some((obj_version, obj_entry)) = latest {
-                    // Warm `object_by_id_cache` only for committed entries read from the store;
-                    // dirty entries are already written to `object_by_id_cache` on write, and
-                    // re-inserting them with a read ticket would race with end-of-epoch revert.
-                    if dirty_entry.is_none() {
-                        self.cache_latest_object_by_id(
-                            &object_id,
-                            LatestObjectCacheEntry::Object(obj_version, obj_entry.clone()),
-                            self.object_by_id_cache.get_ticket_for_read(&object_id),
-                        );
-                    }
-
-                    if obj_version <= version_bound {
-                        match obj_entry {
-                            ObjectEntry::Object(object) => Some(object),
-                            ObjectEntry::Deleted | ObjectEntry::Wrapped => None,
-                        }
-                    } else {
-                        self.record_db_get("object_lt_or_eq_version_scan")
-                            .find_object_lt_or_eq_version(object_id, version_bound)
-                            .expect("db error")
-                    }
-                } else if let Some(latest_cache_entry) = latest_cache_entry {
-                    // Skip assertion if an end-of-epoch revert ran concurrently and reverted
-                    // the dirty entry `latest_cache_entry` captured before `dirty.clear()`.
-                    if g1 & 1 == 0
-                        && self
-                            .revert_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            == g1
-                    {
-                        assert!(!latest_cache_entry.lock().is_alive());
-                    }
-                    None
-                } else {
-                    let highest = cached_entry.and_then(|c| c.get_highest());
-                    assert!(highest.is_none() || highest.unwrap().1.is_tombstone());
-                    self.cache_object_not_found(
-                        &object_id,
-                        self.object_by_id_cache.get_ticket_for_read(&object_id),
-                    );
-                    None
-                }
-            },
-        )
-    }
-
-    fn find_object_or_tombstone_lt_or_eq_version_unlocked_impl<const COMMITTED: bool>(
-        &self,
-        object_id: ObjectID,
-        version_bound: SequenceNumber,
-    ) -> Option<FoundObjectOrTombstone> {
-        let uncommitted = if COMMITTED {
-            None
-        } else {
-            // Copied out under the shard's read lock, which is released at the end of the
-            // statement, before the store read.
-            self.dirty.objects.get(&object_id).and_then(|versions| {
-                versions
-                    .all_versions_lt_or_eq_descending(&version_bound)
-                    .next()
-                    .map(|(version, entry)| (*version, entry.clone()))
-            })
-        };
-        // `commit_transaction_outputs` writes a version to the store before
-        // `flush_objects_from_dirty_to_cached` removes it from the dirty set, so a version that
-        // left the dirty set after the read above is in the store now.
-        let committed = self
-            .record_db_get("object_or_tombstone_lt_or_eq_version_unlocked")
-            .perpetual_tables
-            .find_object_or_tombstone_lt_or_eq_version(object_id, version_bound)
-            .expect("db error");
-        let committed_version = committed.as_ref().map(|committed| match committed {
-            ObjectOrTombstone::Object(object) => object.version(),
-            ObjectOrTombstone::Tombstone((_, version, _)) => *version,
-        });
-        match uncommitted {
-            Some((version, entry))
-                if committed_version.is_none_or(|committed| committed < version) =>
-            {
-                Some(FoundObjectOrTombstone {
-                    entry: entry.into_object_or_tombstone(object_id, version),
-                    committed: false,
-                })
-            }
-            _ => committed.map(|entry| FoundObjectOrTombstone {
-                entry,
-                committed: true,
-            }),
         }
     }
 
@@ -2050,17 +1817,6 @@ impl WritebackCache {
                 "clearing state for transaction {:?}",
                 outputs.transaction.digest()
             );
-            for (object_id, object) in outputs.written.iter() {
-                if object.is_package() {
-                    info!("removing non-finalized package from cache: {:?}", object_id);
-                    dirty_packages.insert(*object_id);
-                }
-                dirty_objects.insert(*object_id);
-            }
-
-            for ObjectKey(object_id, _) in outputs.deleted.iter().chain(outputs.wrapped.iter()) {
-                dirty_objects.insert(*object_id);
-            }
         }
         for entry in self.dirty.objects.iter() {
             let object_id = *entry.key();
@@ -2069,6 +1825,7 @@ impl WritebackCache {
                 .get_highest()
                 .is_some_and(|(_, e)| matches!(e, ObjectEntry::Object(obj) if obj.is_package()))
             {
+                info!("removing non-finalized package from cache: {:?}", object_id);
                 dirty_packages.insert(object_id);
             }
             dirty_objects.insert(object_id);
@@ -2229,10 +1986,17 @@ impl ExecutionCacheCommit for WritebackCache {
         batch: &mut Batch,
         checkpoint: CheckpointSequenceNumber,
     ) {
-        batch.2 = Some(checkpoint);
+        // After an unclean stop, the executor replays checkpoints from the one after its highest
+        // executed checkpoint, below outputs the store already holds. Keep the persisted watermark
+        // at or above the atomic watermark seeded from disk on startup.
+        let highest = checkpoint.max(
+            self.highest_committed_checkpoint
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        batch.2 = Some(highest);
         self.store
             .perpetual_tables
-            .set_highest_committed_checkpoint(&mut batch.1, checkpoint)
+            .set_highest_committed_checkpoint(&mut batch.1, highest)
             .expect("db error");
     }
 
@@ -2312,7 +2076,9 @@ impl ObjectCacheRead for WritebackCache {
                         // See multi_input_objects_available: a consensus input is not satisfied
                         // by an object at the same version on a different stream.
                         InputKey::VersionedObject { id, version } => {
-                            match self.get_object_by_key_cache_only(&id.id(), *version) {
+                            match self
+                                .get_object_by_key_cache_only_impl::<false>(&id.id(), *version)
+                            {
                                 CacheResult::Hit(object) => {
                                     !matches!(id, FullObjectID::Consensus(_))
                                         || object.full_id() == *id
@@ -2333,7 +2099,180 @@ impl ObjectCacheRead for WritebackCache {
         object_id: ObjectID,
         version_bound: SequenceNumber,
     ) -> Option<Object> {
-        self.find_object_lt_or_eq_version_impl::<false>(object_id, version_bound)
+        macro_rules! check_cache_entry {
+            ($level: expr, $objects: expr) => {
+                self.metrics
+                    .record_cache_request("object_lt_or_eq_version", $level);
+                if let Some(objects) = $objects {
+                    if let Some((_, object)) = objects
+                        .all_versions_lt_or_eq_descending(&version_bound)
+                        .next()
+                    {
+                        if let ObjectEntry::Object(object) = object {
+                            self.metrics
+                                .record_cache_hit("object_lt_or_eq_version", $level);
+                            return Some(object.clone());
+                        } else {
+                            // if we find a tombstone, the object does not exist
+                            self.metrics
+                                .record_cache_negative_hit("object_lt_or_eq_version", $level);
+                            return None;
+                        }
+                    } else {
+                        self.metrics
+                            .record_cache_miss("object_lt_or_eq_version", $level);
+                    }
+                }
+            };
+        }
+
+        // if we have the latest version cached, and it is within the bound, we are done
+        let g1 = self
+            .revert_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.metrics
+            .record_cache_request("object_lt_or_eq_version", "object_by_id");
+        let latest_cache_entry = self.object_by_id_cache.get(&object_id);
+        if let Some(latest) = &latest_cache_entry {
+            let latest = latest.lock();
+            match &*latest {
+                LatestObjectCacheEntry::Object(latest_version, object) => {
+                    if *latest_version <= version_bound {
+                        if let ObjectEntry::Object(object) = object {
+                            self.metrics
+                                .record_cache_hit("object_lt_or_eq_version", "object_by_id");
+                            return Some(object.clone());
+                        } else {
+                            // object is a tombstone, but is still within the version bound
+                            self.metrics.record_cache_negative_hit(
+                                "object_lt_or_eq_version",
+                                "object_by_id",
+                            );
+                            return None;
+                        }
+                    }
+                    // latest object is not within the version bound. fall through.
+                }
+                // No object by this ID exists at all
+                LatestObjectCacheEntry::NonExistent => {
+                    self.metrics
+                        .record_cache_negative_hit("object_lt_or_eq_version", "object_by_id");
+                    return None;
+                }
+            }
+        }
+        self.metrics
+            .record_cache_miss("object_lt_or_eq_version", "object_by_id");
+
+        Self::with_locked_cache_entries(
+            &self.dirty.objects,
+            &self.cached.object_cache,
+            &object_id,
+            |dirty_entry, cached_entry| {
+                check_cache_entry!("committed", dirty_entry);
+                check_cache_entry!("uncommitted", cached_entry);
+
+                // Much of the time, the query will be for the very latest object version, so
+                // try that first. But we have to be careful:
+                // 1. We must load the tombstone if it is present, because its version may exceed
+                //    the version_bound, in which case we must do a scan.
+                // 2. You might think we could just call `self.store.get_latest_object_or_tombstone` here.
+                //    But we cannot, because there may be a more recent version in the dirty set, which
+                //    we skipped over in check_cache_entry! because of the version bound. However, if we
+                //    skipped it above, we will skip it here as well, again due to the version bound.
+                // 3. Despite that, we really want to warm the cache here. Why? Because if the object is
+                //    cold (not being written to), then we will very soon be able to start serving reads
+                //    of it from the object_by_id cache, IF we can warm the cache. If we don't warm the
+                //    the cache here, and no writes to the object occur, then we will always have to go
+                //    to the db for the object.
+                //
+                // Lastly, it is important to understand the rationale for all this: If the object is
+                // write-hot, we will serve almost all reads to it from the dirty set (or possibly the
+                // cached set if it is only written to once every few checkpoints). If the object is
+                // write-cold (or non-existent) and read-hot, then we will serve almost all reads to it
+                // from the object_by_id cache check above.  Most of the apparently wasteful code here
+                // exists only to ensure correctness in all the edge cases.
+                let latest: Option<(SequenceNumber, ObjectEntry)> =
+                    if let Some(dirty_set) = dirty_entry {
+                        dirty_set
+                            .get_highest()
+                            .cloned()
+                            .tap_none(|| panic!("dirty set cannot be empty"))
+                    } else {
+                        // TODO: we should try not to read from the db while holding the locks.
+                        self.record_db_get("object_lt_or_eq_version_latest")
+                            .get_latest_object_or_tombstone(object_id)
+                            .expect("db error")
+                            .map(|(ObjectKey(_, version), obj_or_tombstone)| {
+                                (version, ObjectEntry::from(obj_or_tombstone))
+                            })
+                    };
+
+                if let Some((obj_version, obj_entry)) = latest {
+                    // We can cache the latest committed object (or tombstone) read from the db,
+                    // even if it is not within the version_bound. This warms the cache when a
+                    // sequence of transactions all read the same child object without writing to
+                    // it. Skip caching when `dirty_entry` is present: dirty entries are already
+                    // written to `object_by_id_cache` on write, and re-inserting them with a read
+                    // ticket would race with end-of-epoch revert.
+                    if dirty_entry.is_none() {
+                        // Note: no need to call with_object_by_id_cache_update here, because we are
+                        // holding the lock on the dirty cache entry, and `latest` cannot become
+                        // out-of-date while we hold that lock.
+                        self.cache_latest_object_by_id(
+                            &object_id,
+                            LatestObjectCacheEntry::Object(obj_version, obj_entry.clone()),
+                            // We can get a ticket at the last second, because we are holding the
+                            // lock on dirty, so there cannot be any concurrent writes.
+                            self.object_by_id_cache.get_ticket_for_read(&object_id),
+                        );
+                    }
+
+                    if obj_version <= version_bound {
+                        match obj_entry {
+                            ObjectEntry::Object(object) => Some(object),
+                            ObjectEntry::Deleted | ObjectEntry::Wrapped => None,
+                        }
+                    } else {
+                        // The latest object exceeded the bound, so now we have to do a scan
+                        // But we already know there is no dirty entry within the bound,
+                        // so we go to the db.
+                        self.record_db_get("object_lt_or_eq_version_scan")
+                            .find_object_lt_or_eq_version(object_id, version_bound)
+                            .expect("db error")
+                    }
+
+                // no object found in dirty set or db, object does not exist
+                // When this is called from a read api (i.e. not the execution path) it is
+                // possible that the object has been deleted and pruned. In this case,
+                // there would be no entry at all on disk, but we may have a tombstone in the
+                // cache
+                } else if let Some(latest_cache_entry) = latest_cache_entry {
+                    // If there is a latest cache entry, it had better not be a live object
+                    // (unless an end-of-epoch revert ran concurrently and reverted the dirty entry
+                    // `latest_cache_entry` captured before `dirty.clear()`).
+                    if g1 & 1 == 0
+                        && self
+                            .revert_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == g1
+                    {
+                        assert!(!latest_cache_entry.lock().is_alive());
+                    }
+                    None
+                } else {
+                    // If there is no latest cache entry, we can insert one.
+                    let highest = cached_entry.and_then(|c| c.get_highest());
+                    assert!(highest.is_none() || highest.unwrap().1.is_tombstone());
+                    self.cache_object_not_found(
+                        &object_id,
+                        // okay to get ticket at last second - see above
+                        self.object_by_id_cache.get_ticket_for_read(&object_id),
+                    );
+                    None
+                }
+            },
+        )
     }
 
     fn find_object_or_tombstone_lt_or_eq_version_unlocked(
@@ -2341,10 +2280,40 @@ impl ObjectCacheRead for WritebackCache {
         object_id: ObjectID,
         version_bound: SequenceNumber,
     ) -> Option<FoundObjectOrTombstone> {
-        self.find_object_or_tombstone_lt_or_eq_version_unlocked_impl::<false>(
-            object_id,
-            version_bound,
-        )
+        // Copied out under the shard's read lock, which is released at the end of the statement,
+        // before the store read.
+        let uncommitted = self.dirty.objects.get(&object_id).and_then(|versions| {
+            versions
+                .all_versions_lt_or_eq_descending(&version_bound)
+                .next()
+                .map(|(version, entry)| (*version, entry.clone()))
+        });
+        // `commit_transaction_outputs` writes a version to the store before
+        // `flush_objects_from_dirty_to_cached` removes it from the dirty set, so a version that
+        // left the dirty set after the read above is in the store now.
+        let committed = self
+            .record_db_get("object_or_tombstone_lt_or_eq_version_unlocked")
+            .perpetual_tables
+            .find_object_or_tombstone_lt_or_eq_version(object_id, version_bound)
+            .expect("db error");
+        let committed_version = committed.as_ref().map(|committed| match committed {
+            ObjectOrTombstone::Object(object) => object.version(),
+            ObjectOrTombstone::Tombstone((_, version, _)) => *version,
+        });
+        match uncommitted {
+            Some((version, entry))
+                if committed_version.is_none_or(|committed| committed < version) =>
+            {
+                Some(FoundObjectOrTombstone {
+                    entry: entry.into_object_or_tombstone(object_id, version),
+                    committed: false,
+                })
+            }
+            _ => committed.map(|entry| FoundObjectOrTombstone {
+                entry,
+                committed: true,
+            }),
+        }
     }
 
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState> {
@@ -2360,7 +2329,14 @@ impl ObjectCacheRead for WritebackCache {
         object_key: FullObjectKey,
         epoch_id: EpochId,
     ) -> Option<MarkerValue> {
-        self.get_marker_value_impl::<false>(object_key, epoch_id)
+        match self.get_marker_value_cache_only(object_key, epoch_id) {
+            CacheResult::Hit(marker) => Some(marker),
+            CacheResult::NegativeHit => None,
+            CacheResult::Miss => self
+                .record_db_get("marker_by_version")
+                .get_marker_value(object_key, epoch_id)
+                .expect("db error"),
+        }
     }
 
     fn get_latest_marker(
@@ -2540,8 +2516,50 @@ impl ObjectCacheRead for CommittedCache {
         object_id: ObjectID,
         version_bound: SequenceNumber,
     ) -> Option<Object> {
+        let g1 = self
+            .0
+            .revert_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         self.0
-            .find_object_lt_or_eq_version_impl::<true>(object_id, version_bound)
+            .metrics
+            .record_cache_request("object_lt_or_eq_version", "object_by_id");
+        match self
+            .0
+            .read_committed_shared_cache(&self.0.object_by_id_cache, &object_id, g1)
+        {
+            CommittedSharedLookup::Hit(LatestObjectCacheEntry::Object(latest_version, object))
+                if latest_version <= version_bound =>
+            {
+                return match object {
+                    ObjectEntry::Object(object) => {
+                        self.0
+                            .metrics
+                            .record_cache_hit("object_lt_or_eq_version", "object_by_id");
+                        Some(object)
+                    }
+                    ObjectEntry::Deleted | ObjectEntry::Wrapped => {
+                        self.0
+                            .metrics
+                            .record_cache_negative_hit("object_lt_or_eq_version", "object_by_id");
+                        None
+                    }
+                };
+            }
+            CommittedSharedLookup::Hit(LatestObjectCacheEntry::NonExistent) => {
+                self.0
+                    .metrics
+                    .record_cache_negative_hit("object_lt_or_eq_version", "object_by_id");
+                return None;
+            }
+            _ => {}
+        }
+        self.0
+            .metrics
+            .record_cache_miss("object_lt_or_eq_version", "object_by_id");
+        self.0
+            .record_db_get("object_lt_or_eq_version_scan")
+            .find_object_lt_or_eq_version(object_id, version_bound)
+            .expect("db error")
     }
 
     fn find_object_or_tombstone_lt_or_eq_version_unlocked(
@@ -2550,10 +2568,14 @@ impl ObjectCacheRead for CommittedCache {
         version_bound: SequenceNumber,
     ) -> Option<FoundObjectOrTombstone> {
         self.0
-            .find_object_or_tombstone_lt_or_eq_version_unlocked_impl::<true>(
-                object_id,
-                version_bound,
-            )
+            .record_db_get("object_or_tombstone_lt_or_eq_version_unlocked")
+            .perpetual_tables
+            .find_object_or_tombstone_lt_or_eq_version(object_id, version_bound)
+            .expect("db error")
+            .map(|entry| FoundObjectOrTombstone {
+                entry,
+                committed: true,
+            })
     }
 
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState> {
@@ -2569,7 +2591,10 @@ impl ObjectCacheRead for CommittedCache {
         object_key: FullObjectKey,
         epoch_id: EpochId,
     ) -> Option<MarkerValue> {
-        self.0.get_marker_value_impl::<true>(object_key, epoch_id)
+        self.0
+            .record_db_get("marker_by_version")
+            .get_marker_value(object_key, epoch_id)
+            .expect("db error")
     }
 
     fn get_latest_marker(

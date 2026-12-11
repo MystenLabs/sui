@@ -21,8 +21,8 @@
 use futures::{StreamExt, TryStreamExt};
 use mysten_common::{ZipDebugEqIteratorExt, debug_fatal, fatal, izip_debug_eq};
 use parking_lot::Mutex;
-use std::{collections::HashMap, sync::Arc, time::Instant};
-use sui_types::base_types::{ObjectID, SequenceNumber};
+use std::{sync::Arc, time::Instant};
+use sui_types::base_types::SequenceNumber;
 use sui_types::crypto::RandomnessRound;
 use sui_types::messages_checkpoint::{CheckpointContents, CheckpointSequenceNumber};
 use sui_types::transaction::{TransactionDataAPI, TransactionKind};
@@ -51,7 +51,6 @@ use tracing::{debug, info, instrument};
 use crate::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use crate::authority::backpressure::BackpressureManager;
 use crate::authority::{AuthorityState, ExecutionEnv, ExpectedEffectsDigest};
-use crate::congestion_tracker::CongestionInfo;
 use crate::execution_scheduler::ExecutionScheduler;
 use crate::execution_scheduler::execution_scheduler_impl::BarrierDependencyBuilder;
 use crate::global_state_hasher::GlobalStateHasher;
@@ -157,7 +156,6 @@ pub(crate) struct CheckpointExecutionState {
 
     state_hasher: Option<GlobalStateHash>,
     full_data: Option<Checkpoint>,
-    congestion_info: Option<HashMap<ObjectID, CongestionInfo>>,
 }
 
 impl CheckpointExecutionState {
@@ -166,7 +164,6 @@ impl CheckpointExecutionState {
             data,
             state_hasher: None,
             full_data: None,
-            congestion_info: None,
         }
     }
 
@@ -178,7 +175,6 @@ impl CheckpointExecutionState {
             data,
             state_hasher: Some(hasher),
             full_data: None,
-            congestion_info: None,
         }
     }
 }
@@ -469,6 +465,10 @@ impl CheckpointExecutor {
             .unsettled_object_withdrawals
             .commit_accumulator_versions(committed_accumulator_versions);
 
+        let congestion_outputs = self
+            .state
+            .is_fullnode(&self.epoch_store)
+            .then(|| batch.0.clone());
         let mut ckpt_state = tokio::task::spawn_blocking({
             let this = self.clone();
             move || {
@@ -487,10 +487,10 @@ impl CheckpointExecutor {
 
         finish_stage!(pipeline_handle, CommitTransactionOutputs);
         fail_point_async!("checkpoint-executor-after-commit");
-        if let Some(congestion_info) = ckpt_state.congestion_info.take() {
+        if let Some(outputs) = congestion_outputs {
             self.state
                 .congestion_tracker
-                .apply_checkpoint_congestion(congestion_info);
+                .process_checkpoint_outputs(&ckpt_state.data.checkpoint, &outputs);
         }
 
         self.epoch_store
@@ -703,15 +703,6 @@ impl CheckpointExecutor {
         let sequence_number = ckpt_state.data.checkpoint.sequence_number;
 
         let _scope = mysten_metrics::monitored_scope("CheckpointExecutor::finalize_checkpoint");
-
-        if self.state.is_fullnode(&self.epoch_store) {
-            ckpt_state.congestion_info =
-                Some(self.state.congestion_tracker.compute_checkpoint_congestion(
-                    &*self.transaction_cache_reader,
-                    &ckpt_state.data.checkpoint,
-                    &tx_data.effects,
-                ));
-        }
 
         self.insert_finalized_transactions(&ckpt_state.data.tx_digests, sequence_number);
 

@@ -149,7 +149,9 @@ use sui_types::storage::{
 };
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
-use sui_types::sui_system_state::{SuiSystemState, get_sui_system_state};
+use sui_types::sui_system_state::{
+    SuiSystemState, get_sui_system_state, get_sui_system_state_wrapper, sui_system_state_inner_id,
+};
 use sui_types::supported_protocol_versions::{ProtocolConfig, SupportedProtocolVersions};
 use sui_types::{
     SUI_SYSTEM_ADDRESS,
@@ -1117,6 +1119,8 @@ pub struct AuthorityState {
     chain_identifier: ChainIdentifier,
 
     pub(crate) congestion_tracker: Arc<CongestionTracker>,
+    /// Cached `(inner_system_state_id, inner_version) -> epoch` for fast simulation epoch checks.
+    system_state_epoch_cache: Mutex<Option<((ObjectID, SequenceNumber), EpochId)>>,
 
     /// Consumed by gasless tx rate limiter.
     pub(crate) consensus_gasless_counter: Arc<ConsensusGaslessCounter>,
@@ -2782,22 +2786,21 @@ impl AuthorityState {
             .congestion_tracker
             .get_suggested_gas_prices(&transaction);
 
+        let check_epoch_matches = |store: &dyn ObjectStore| -> SuiResult {
+            let store_epoch = self.read_system_state_epoch(store)?;
+            if store_epoch != epoch_store.epoch() {
+                return Err(SuiErrorKind::WrongEpoch {
+                    expected_epoch: epoch_store.epoch(),
+                    actual_epoch: store_epoch,
+                }
+                .into());
+            }
+            Ok(())
+        };
+
         if committed {
             let committed_cache = &self.execution_cache_trait_pointers.committed_cache;
-            let check_epoch_matches = || -> SuiResult {
-                let committed_epoch = committed_cache
-                    .get_sui_system_state_object_unsafe()?
-                    .epoch();
-                if committed_epoch != epoch_store.epoch() {
-                    return Err(SuiErrorKind::WrongEpoch {
-                        expected_epoch: epoch_store.epoch(),
-                        actual_epoch: committed_epoch,
-                    }
-                    .into());
-                }
-                Ok(())
-            };
-            check_epoch_matches()?;
+            check_epoch_matches(committed_cache.as_ref())?;
             let input_loader = TransactionInputLoader::new(committed_cache.clone());
             let coin_reservation_resolver =
                 sui_types::coin_reservation::BorrowedCoinReservationResolver::new(
@@ -2824,11 +2827,13 @@ impl AuthorityState {
                 &self.metrics.bytecode_verifier_metrics,
                 &self.metrics.execution_metrics,
             );
-            check_epoch_matches()?;
+            check_epoch_matches(committed_cache.as_ref())?;
             return result;
         }
 
-        crate::transaction_simulation::simulate_transaction(
+        let live_store = self.get_backing_store();
+        check_epoch_matches(live_store.as_ref())?;
+        let result = crate::transaction_simulation::simulate_transaction(
             transaction,
             checks,
             allow_mock_gas_coin,
@@ -2840,7 +2845,7 @@ impl AuthorityState {
             transaction_deny_config.as_ref(),
             self.config.certificate_deny_config.certificate_deny_set(),
             &self.input_loader,
-            self.get_backing_store().as_ref(),
+            live_store.as_ref(),
             self.get_backing_package_store().as_ref(),
             epoch_store.simulate_executor().as_ref(),
             self.coin_reservation_resolver.as_ref(),
@@ -2848,7 +2853,32 @@ impl AuthorityState {
             &self.config.verifier_signing_config,
             &self.metrics.bytecode_verifier_metrics,
             &self.metrics.execution_metrics,
-        )
+        );
+        check_epoch_matches(live_store.as_ref())?;
+        result
+    }
+
+    /// Reads the epoch from `0x5` in `store`, reusing the cached epoch when the inner system-state
+    /// dynamic field object is at the same `(ObjectID, SequenceNumber)`.
+    fn read_system_state_epoch(&self, store: &dyn ObjectStore) -> SuiResult<EpochId> {
+        let wrapper = get_sui_system_state_wrapper(store)?;
+        let inner_id = sui_system_state_inner_id(wrapper.version);
+        let key = store.get_object(&inner_id).map(|o| (inner_id, o.version()));
+        if let Some(key) = key
+            && let Some((cached_key, cached_epoch)) = *self.system_state_epoch_cache.lock()
+            && cached_key == key
+        {
+            return Ok(cached_epoch);
+        }
+        let epoch = get_sui_system_state(store)?.epoch();
+        if let Some(key) = key
+            && store
+                .get_object(&inner_id)
+                .is_some_and(|o| o.version() == key.1)
+        {
+            *self.system_state_epoch_cache.lock() = Some((key, epoch));
+        }
+        Ok(epoch)
     }
 
     // Only used for testing because of how epoch store is loaded.
@@ -3233,6 +3263,7 @@ impl AuthorityState {
             overload_info: AuthorityOverloadInfo::default(),
             chain_identifier,
             congestion_tracker: Arc::new(CongestionTracker::new()),
+            system_state_epoch_cache: Mutex::new(None),
             consensus_gasless_counter: Arc::new(ConsensusGaslessCounter::default()),
             traffic_controller,
             fork_recovery_state,

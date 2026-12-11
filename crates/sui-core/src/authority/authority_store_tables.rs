@@ -722,21 +722,18 @@ impl AuthorityPerpetualTables {
         self.highest_committed_checkpoint.get(&())
     }
 
-    /// Stage the highest-committed-checkpoint watermark into `wb`: the higher of
-    /// `checkpoint_number` and the stored value. Must be called on the same batch that commits
-    /// the checkpoint's transaction outputs so the watermark and the outputs land atomically.
-    /// After an unclean stop, the executor commits checkpoints again from the one after its
-    /// highest executed checkpoint, below outputs the store already holds, so the watermark keeps
-    /// the highest checkpoint whose outputs the store holds.
+    /// Stage the highest-committed-checkpoint watermark into `wb`. Must be called on the same
+    /// batch that commits the checkpoint's transaction outputs so the watermark and the outputs
+    /// land atomically.
     pub fn set_highest_committed_checkpoint(
         &self,
         wb: &mut DBBatch,
         checkpoint_number: CheckpointSequenceNumber,
     ) -> SuiResult {
-        let highest = self
-            .get_highest_committed_checkpoint()?
-            .map_or(checkpoint_number, |stored| stored.max(checkpoint_number));
-        wb.insert_batch(&self.highest_committed_checkpoint, [((), highest)])?;
+        wb.insert_batch(
+            &self.highest_committed_checkpoint,
+            [((), checkpoint_number)],
+        )?;
         Ok(())
     }
 
@@ -1096,26 +1093,6 @@ pub(crate) mod tests {
         assert_eq!(enabled(true, 2), cfg!(tidehunter));
         // Full nodes that retain old object versions keep the object pruner.
         assert!(!enabled(false, 2));
-    }
-
-    /// Committing a checkpoint below the stored highest committed checkpoint, as after an
-    /// unclean stop, leaves the watermark where it was; a higher one raises it.
-    #[tokio::test]
-    async fn highest_committed_checkpoint_never_falls() {
-        let dir = tempfile::tempdir().unwrap();
-        let tables = AuthorityPerpetualTables::open(dir.path(), None, None);
-        let commit = |checkpoint| {
-            let mut batch = tables.highest_committed_checkpoint.batch();
-            tables
-                .set_highest_committed_checkpoint(&mut batch, checkpoint)
-                .unwrap();
-            batch.write().unwrap();
-            tables.get_highest_committed_checkpoint().unwrap()
-        };
-
-        assert_eq!(commit(10), Some(10));
-        assert_eq!(commit(7), Some(10));
-        assert_eq!(commit(11), Some(11));
     }
 
     /// Version `version` of `id`, written by `previous_transaction`.

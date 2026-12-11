@@ -1765,14 +1765,15 @@ async fn test_committed_cache_end_of_epoch_revert_and_live_race() {
     let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
 
     // Commit obj 1 (v1); `SUI_FRAMEWORK_PACKAGE_ID` is already committed in genesis.
-    s.with_created(&[1]);
+    s.with_created(&[1, 5]);
     let tx1 = s.do_tx().await;
     s.commit(tx1).await.unwrap();
 
     let id1 = s.obj_id(1);
+    let id5 = s.obj_id(5);
     let pkg2 = sui_types::SUI_FRAMEWORK_PACKAGE_ID;
     let v1 = s.cache.get_object(&id1).unwrap().version();
-
+    let v5 = s.cache.get_object(&id5).unwrap().version();
     // Dirty writes to be reverted at end of epoch: obj 1 -> v2, new obj 3, new pkg 4.
     s.with_mutated(&[1]);
     s.with_created(&[3]);
@@ -1780,7 +1781,6 @@ async fn test_committed_cache_end_of_epoch_revert_and_live_race() {
     let _tx2 = s.do_tx().await;
     let id3 = s.obj_id(3);
     let pkg4 = s.obj_id(4);
-    let v2 = v1.next();
 
     // Evict shared caches to exercise the miss paths on dirty entries.
     s.cache.object_by_id_cache.invalidate(&id1);
@@ -1800,34 +1800,51 @@ async fn test_committed_cache_end_of_epoch_revert_and_live_race() {
     assert!(s.cache.get_package_object(&pkg4).unwrap().is_some());
     assert!(!s.cache.packages.contains_key(&pkg4));
 
-    // Re-populate shared caches with dirty entries, then simulate an in-flight revert (odd
-    // generation) while `dirty.objects` is cleared: `CommittedCache` must bypass shared caches
-    // and read committed state from `store`.
+    // Plant entries in shared caches for keys absent from `dirty.objects`, then simulate an
+    // in-flight revert (odd `revert_generation`): `CommittedCache` must bypass both
+    // `object_by_id_cache` and `packages` and read committed state from `store`.
     let committed = CommittedCache::new(s.cache.clone());
     let committed_read: &dyn ObjectCacheRead = &committed;
+    assert!(!s.cache.dirty.objects.contains_key(&id5));
+    assert!(!s.cache.dirty.objects.contains_key(&pkg2));
     s.cache
         .object_by_id_cache
         .insert(
-            &id1,
-            LatestObjectCacheEntry::Object(v2, ObjectEntry::Deleted),
+            &id5,
+            LatestObjectCacheEntry::Object(v5.next(), ObjectEntry::Deleted),
             Ticket::Write,
         )
+        .ok();
+    let dirty_pkg4_obj = s.cache.get_package_object(&pkg4).unwrap().unwrap();
+    s.cache
+        .packages
+        .insert(&pkg2, dirty_pkg4_obj, Ticket::Write)
         .ok();
     s.cache
         .revert_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(committed_read.get_object(&id1).unwrap().version(), v1);
+    assert_eq!(committed_read.get_object(&id5).unwrap().version(), v5);
     assert_eq!(
         committed_read
-            .find_object_lt_or_eq_version(id1, v2)
+            .find_object_lt_or_eq_version(id5, v5.next())
             .unwrap()
             .version(),
-        v1
+        v5
+    );
+    assert_eq!(
+        committed_read
+            .get_package_object(&pkg2)
+            .unwrap()
+            .unwrap()
+            .object()
+            .id(),
+        pkg2
     );
     s.cache
         .revert_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
+    s.cache.object_by_id_cache.invalidate(&id5);
+    s.cache.packages.invalidate(&pkg2);
     // End-of-epoch clear reverts dirty state and invalidates shared caches cleanly.
     s.clear_state_end_of_epoch();
     assert_eq!(
@@ -1872,6 +1889,61 @@ async fn test_committed_cache_cold_miss_warms_caches() {
     assert!(committed_read.get_package_object(&pkg2).unwrap().is_some());
     assert!(s.cache.object_by_id_cache.contains_key(&id1));
     assert!(s.cache.packages.contains_key(&pkg2));
+}
+
+#[tokio::test]
+async fn test_committed_cache_dirty_tombstone_bypass_then_prune_does_not_fatal() {
+    use typed_store::Map;
+
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+
+    s.with_created(&[1]);
+    let tx1 = s.do_tx().await;
+    s.commit(tx1).await.unwrap();
+
+    let id1 = s.obj_id(1);
+    let v1 = s.cache.get_object(&id1).unwrap().version();
+
+    // Write a dirty deletion at v2, populating both `dirty.objects` and `object_by_id_cache`.
+    s.with_deleted(&[1]);
+    let tx2 = s.do_tx().await;
+    let v2 = v1.next();
+    assert!(s.cache.dirty.objects.contains_key(&id1));
+    assert!(s.cache.object_by_id_cache.contains_key(&id1));
+
+    // Capture generation and ticket while `id1` has a dirty tombstone in `object_by_id_cache`,
+    // then commit `tx2` (flushing `dirty.objects` while leaving the tombstone in
+    // `object_by_id_cache`) and prune all versions of `id1` from `perpetual_tables`.
+    let g1 = s
+        .cache
+        .revert_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    let (cache_result, is_cold_miss) =
+        s.cache
+            .get_object_entry_by_id_cache_only_committed("object_latest", &id1, g1);
+    assert!(matches!(cache_result, CacheResult::Miss));
+    assert!(
+        !is_cold_miss,
+        "bypassing an existing dirty entry must not be classified as a cold miss"
+    );
+
+    s.commit(tx2).await.unwrap();
+    s.store
+        .perpetual_tables
+        .objects
+        .remove(&ObjectKey(id1, v1))
+        .unwrap();
+    s.store
+        .perpetual_tables
+        .objects
+        .remove(&ObjectKey(id1, v2))
+        .unwrap();
+
+    // Committed read after commit + prune still sees the cached tombstone (not `NonExistent`) and
+    // does not overwrite it or trip `debug_fatal!("entry is newer than value")`.
+    let committed = CommittedCache::new(s.cache.clone());
+    assert!(ObjectCacheRead::get_object(&committed, &id1).is_none());
 }
 
 #[tokio::test]

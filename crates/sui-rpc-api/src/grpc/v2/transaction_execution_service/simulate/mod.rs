@@ -124,6 +124,18 @@ pub fn simulate_transaction(
     };
 
     let committed = !service.use_live_state;
+    let run_simulation = |tx, checks, allow_mock_gas_coin| -> Result<SimulateTransactionResult> {
+        let result = executor
+            .simulate_transaction(tx, checks, allow_mock_gas_coin, committed)
+            .map_err(simulation_error_to_rpc_error)?;
+        if result.effects.executed_epoch() != resolved_epoch {
+            return Err(not_ready(
+                NotReadyCause::EpochTransition,
+                "node is completing an epoch transition; retry simulation",
+            ));
+        }
+        Ok(result)
+    };
     let perform_gas_selection = request.do_gas_selection() && checks.enabled();
     let simulation_result = 'simulate: {
         // BCS transactions that are already in gasless shape (price=0, no payment) are simulated
@@ -151,11 +163,9 @@ pub fn simulate_transaction(
                     resolved_epoch,
                     offer_allowed_proposers,
                     &mut gasless_tx,
-                )?;
+                );
 
-                let simulation_result = executor
-                    .simulate_transaction(gasless_tx.clone(), checks, false, committed)
-                    .map_err(simulation_error_to_rpc_error)?;
+                let simulation_result = run_simulation(gasless_tx.clone(), checks, false)?;
 
                 if !is_gasless_post_execution_failure(simulation_result.effects.status()) {
                     transaction = gasless_tx;
@@ -186,14 +196,11 @@ pub fn simulate_transaction(
                 estimation_transaction.gas_data_mut().payment = Vec::new();
                 estimation_transaction.gas_data_mut().budget = protocol_config.max_tx_gas();
 
-                let simulation_result = executor
-                    .simulate_transaction(
-                        estimation_transaction,
-                        TransactionChecks::Enabled,
-                        true, /* allow mock gas coin */
-                        committed,
-                    )
-                    .map_err(simulation_error_to_rpc_error)?;
+                let simulation_result = run_simulation(
+                    estimation_transaction,
+                    TransactionChecks::Enabled,
+                    true, /* allow mock gas coin */
+                )?;
 
                 let estimate = estimate_gas_budget_from_gas_cost(
                     simulation_result.effects.gas_cost_summary(),
@@ -259,7 +266,7 @@ pub fn simulate_transaction(
                 resolved_epoch,
                 offer_allowed_proposers,
                 &mut transaction,
-            )?;
+            );
         }
 
         // With gas selection off, a transaction without gas payment is simulated with a mock gas
@@ -269,17 +276,8 @@ pub fn simulate_transaction(
         let allow_mock_gas_coin = !(perform_gas_selection
             || (checks.enabled()
                 && address_balance_pays_gas(service, &protocol_config, &transaction)));
-        executor
-            .simulate_transaction(transaction.clone(), checks, allow_mock_gas_coin, committed)
-            .map_err(simulation_error_to_rpc_error)?
+        run_simulation(transaction.clone(), checks, allow_mock_gas_coin)?
     };
-
-    if committed && simulation_result.effects.executed_epoch() != resolved_epoch {
-        return Err(not_ready(
-            NotReadyCause::EpochTransition,
-            "node is completing an epoch transition; retry simulation",
-        ));
-    }
     let SimulateTransactionResult {
         effects,
         events,
@@ -552,13 +550,13 @@ fn configure_transaction_validity(
     current_epoch: u64,
     offer_allowed_proposers: bool,
     transaction: &mut sui_types::transaction::TransactionData,
-) -> Result<()> {
+) {
     // Early return if the caller already chose an expiration with a validity window.
     if matches!(
         transaction.expiration(),
         TransactionExpiration::ValidDuring { .. } | TransactionExpiration::Validity { .. }
     ) {
-        return Ok(());
+        return;
     }
 
     let min_epoch = Some(current_epoch);
@@ -585,7 +583,6 @@ fn configure_transaction_validity(
                 nonce,
             },
         };
-    Ok(())
 }
 
 /// Restrict the transaction to the validators this node would submit to, even though its gas
@@ -599,15 +596,15 @@ fn restrict_transaction_proposers(
     current_epoch: u64,
     offer_allowed_proposers: bool,
     transaction: &mut sui_types::transaction::TransactionData,
-) -> Result<()> {
+) {
     if !matches!(transaction.expiration(), TransactionExpiration::None) {
-        return Ok(());
+        return;
     }
 
     let Some(allowed_proposers) =
         select_allowed_proposers(service, offer_allowed_proposers, current_epoch)
     else {
-        return Ok(());
+        return;
     };
     *transaction.expiration_mut() = TransactionExpiration::Validity {
         min_epoch: Some(current_epoch),
@@ -618,7 +615,6 @@ fn restrict_transaction_proposers(
         nonce: rand::random(),
         allowed_proposers: Some(allowed_proposers),
     };
-    Ok(())
 }
 
 /// The first protocol version at which every binary defines `TransactionExpiration::Validity`.
@@ -711,7 +707,7 @@ fn select_gas(
                 current_epoch,
                 offer_allowed_proposers,
                 transaction,
-            )?;
+            );
         }
 
         (budget, 0)
@@ -798,7 +794,7 @@ fn select_gas(
                     current_epoch,
                     offer_allowed_proposers,
                     transaction,
-                )?;
+                );
             }
         }
 

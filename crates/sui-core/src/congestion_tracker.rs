@@ -5,14 +5,14 @@ use moka::ops::compute::Op;
 use moka::sync::Cache;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use sui_types::base_types::ObjectID;
-use sui_types::effects::{InputConsensusObject, TransactionEffects, TransactionEffectsAPI};
+use sui_types::effects::{InputConsensusObject, TransactionEffectsAPI};
 use sui_types::execution_status::CongestedObjects;
 use sui_types::messages_checkpoint::{CheckpointTimestamp, VerifiedCheckpoint};
 use sui_types::transaction::{TransactionData, TransactionDataAPI};
 
-use crate::execution_cache::TransactionCacheRead;
-
+use crate::transaction_outputs::TransactionOutputs;
 #[derive(Clone, Copy, Debug)]
 pub struct CongestionInfo {
     pub last_cancellation_time: CheckpointTimestamp,
@@ -71,33 +71,30 @@ impl CongestionTracker {
         }
     }
 
-    /// Computes per-checkpoint congestion updates from executed effects without mutating tracker
-    /// state. Callers apply the returned map with [`Self::apply_checkpoint_congestion`] after the
-    /// checkpoint's outputs are committed so `SimulateTransaction` does not observe congestion
-    /// prices ahead of the committed checkpoint watermark.
-    pub fn compute_checkpoint_congestion(
+    /// Updates congestion clearing prices from a checkpoint's committed transaction outputs.
+    ///
+    /// Callers must invoke this in checkpoint sequence order after the checkpoint's outputs are
+    /// committed so `SimulateTransaction` does not observe congestion prices ahead of the
+    /// committed checkpoint watermark and clearing events see all prior checkpoints' state.
+    pub fn process_checkpoint_outputs(
         &self,
-        transaction_cache_reader: &dyn TransactionCacheRead,
         checkpoint: &VerifiedCheckpoint,
-        effects: &[TransactionEffects],
-    ) -> HashMap<ObjectID, CongestionInfo> {
-        let mut congestion_events = Vec::with_capacity(effects.len());
-        let mut cleared_events = Vec::with_capacity(effects.len());
+        outputs: &[Arc<TransactionOutputs>],
+    ) {
+        let mut congestion_events = Vec::with_capacity(outputs.len());
+        let mut cleared_events = Vec::with_capacity(outputs.len());
 
-        for effect in effects {
-            let gas_price = transaction_cache_reader
-                .get_transaction_block(effect.transaction_digest())
-                .unwrap()
-                .transaction_data()
-                .gas_price();
+        for tx_outputs in outputs {
+            let gas_price = tx_outputs.transaction.transaction_data().gas_price();
             if let Some(CongestedObjects(congested_objects)) =
-                effect.status().get_congested_objects()
+                tx_outputs.effects.status().get_congested_objects()
             {
                 congestion_events.push((gas_price, congested_objects.clone()));
             } else {
                 cleared_events.push((
                     gas_price,
-                    effect
+                    tx_outputs
+                        .effects
                         .accessed_consensus_objects()
                         .into_iter()
                         .filter_map(|object| match object {
@@ -112,19 +109,11 @@ impl CongestionTracker {
             }
         }
 
-        self.compute_per_checkpoint_congestion_info(
+        self.process_per_checkpoint_events(
             checkpoint.timestamp_ms,
             &congestion_events,
             &cleared_events,
-        )
-    }
-
-    /// Applies congestion updates previously computed by [`Self::compute_checkpoint_congestion`].
-    pub fn apply_checkpoint_congestion(
-        &self,
-        congestion_info_map: HashMap<ObjectID, CongestionInfo>,
-    ) {
-        self.process_checkpoint_congestion(congestion_info_map);
+        );
     }
 
     /// For all the mutable shared inputs, get the highest minimum clearing price (if any exists)
@@ -141,7 +130,6 @@ impl CongestionTracker {
 }
 
 impl CongestionTracker {
-    #[cfg(test)]
     fn process_per_checkpoint_events(
         &self,
         now: CheckpointTimestamp,
@@ -341,6 +329,115 @@ mod tests {
         assert_eq!(
             tracker.get_suggested_gas_price_for_objects(vec![obj1, obj2].into_iter()),
             Some(150)
+        );
+    }
+
+    #[test]
+    fn test_process_checkpoint_outputs_clears_congestion_in_next_checkpoint() {
+        use sui_types::base_types::{ObjectDigest, SequenceNumber, SuiAddress};
+        use sui_types::crypto::AuthorityStrongQuorumSignInfo;
+        use sui_types::effects::{TestEffectsBuilder, TransactionEvents};
+        use sui_types::execution_status::{ExecutionErrorKind, ExecutionFailure, ExecutionStatus};
+        use sui_types::messages_checkpoint::{
+            CertifiedCheckpointSummary, CheckpointContents, CheckpointSummary,
+        };
+        use sui_types::transaction::{
+            CallArg, Command, ObjectArg, ProgrammableTransaction, SharedObjectMutability,
+            TransactionData, VerifiedTransaction,
+        };
+
+        let make_checkpoint = |seq: u64, timestamp_ms: u64| {
+            let summary = CheckpointSummary::new(
+                &sui_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE(),
+                0,
+                seq,
+                0,
+                &CheckpointContents::new_with_digests_only_for_tests(vec![]),
+                None,
+                Default::default(),
+                None,
+                timestamp_ms,
+                vec![],
+                vec![],
+            );
+            VerifiedCheckpoint::new_unchecked(CertifiedCheckpointSummary::new_from_data_and_sig(
+                summary,
+                AuthorityStrongQuorumSignInfo {
+                    epoch: 0,
+                    signature: Default::default(),
+                    signers_map: Default::default(),
+                },
+            ))
+        };
+
+        let make_output = |gas_price: u64, status: ExecutionStatus, obj: ObjectID| {
+            let tx = VerifiedTransaction::new_unchecked(
+                sui_types::transaction::Transaction::from_data_and_signer(
+                    TransactionData::new_programmable(
+                        SuiAddress::ZERO,
+                        vec![(
+                            ObjectID::random(),
+                            SequenceNumber::from_u64(1),
+                            ObjectDigest::MIN,
+                        )],
+                        ProgrammableTransaction {
+                            inputs: vec![CallArg::Object(ObjectArg::SharedObject {
+                                id: obj,
+                                initial_shared_version: SequenceNumber::from_u64(1),
+                                mutability: SharedObjectMutability::Mutable,
+                            })],
+                            commands: Vec::<Command>::new(),
+                        },
+                        10_000,
+                        gas_price,
+                    ),
+                    vec![],
+                ),
+            );
+            let effects = TestEffectsBuilder::new(tx.data())
+                .with_status(status)
+                .build();
+            Arc::new(TransactionOutputs {
+                transaction: Arc::new(tx),
+                effects,
+                events: TransactionEvents::default(),
+                unchanged_loaded_runtime_objects: vec![],
+                accumulator_events: parking_lot::Mutex::new(None),
+                markers: vec![],
+                wrapped: vec![],
+                deleted: vec![],
+                written: Default::default(),
+            })
+        };
+        let tracker = CongestionTracker::new();
+        let obj = ObjectID::random();
+
+        // Checkpoint 1 cancels a transaction due to congestion on a fresh object.
+        let cp1 = make_checkpoint(1, 1000);
+        let cancelled = make_output(
+            250,
+            ExecutionStatus::Failure(ExecutionFailure {
+                error: ExecutionErrorKind::ExecutionCancelledDueToSharedObjectCongestion {
+                    congested_objects: CongestedObjects(vec![obj]),
+                },
+                command: None,
+            }),
+            obj,
+        );
+        tracker.process_checkpoint_outputs(&cp1, &[cancelled]);
+        assert_eq!(
+            tracker.get_suggested_gas_price_for_objects(std::iter::once(obj)),
+            Some(250)
+        );
+
+        // Checkpoint 2 mutates `obj` without cancellation; processing sequentially after cp1 clears
+        // the congestion suggestion.
+        let cp2 = make_checkpoint(2, 2000);
+        let succeeded = make_output(300, ExecutionStatus::Success, obj);
+        tracker.process_checkpoint_outputs(&cp2, &[succeeded]);
+        assert_eq!(
+            tracker.get_suggested_gas_price_for_objects(std::iter::once(obj)),
+            None
         );
     }
 }
