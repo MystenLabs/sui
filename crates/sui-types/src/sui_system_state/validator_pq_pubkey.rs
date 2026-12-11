@@ -3,7 +3,7 @@
 
 //! Post-quantum public keys of validators.
 //!
-//! A post-quantum public key is about 2 KB. The system state object holds the metadata of every
+//! A post-quantum public key is 1 KB to 2 KB. The system state object holds the metadata of every
 //! active validator and every staking transaction writes it, so these keys are not stored in it.
 //! Each key is a dynamic field of the `extra_fields` bag of the validator's metadata.
 
@@ -17,8 +17,9 @@ use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
-use fastcrypto::traits::{Signer, ToFromBytes, VerifyingKey};
-use fastcrypto_pq::mldsa65::{MLDSA65KeyPair, MLDSA65PublicKey, MLDSA65Signature};
+use fastcrypto::traits::{KeyPair, ToFromBytes, VerifyingKey};
+use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
+use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
@@ -41,39 +42,47 @@ pub enum ValidatorPqPubkeyRole {
     Worker = 2,
 }
 
-/// A post-quantum public key of a validator. Its byte encoding is
-/// `SignatureScheme::flag() || public key bytes`, so that validators can move to another scheme
-/// one at a time.
-// TODO(CORE-207): Accept ML-DSA-44 keys for the network role. The TLS certificates of the nodes
-// use ML-DSA-44.
+/// The flag of ML-DSA-44 in the byte encoding of `ValidatorPqPublicKey`. ML-DSA-44 is not a
+/// signature scheme of accounts, so `SignatureScheme` does not have it.
+const MLDSA44_FLAG: u8 = 0x08;
+
+/// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
+/// that validators can move to another scheme one at a time. The flag of ML-DSA-65 is
+/// `SignatureScheme::MLDSA65.flag()`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
-    MLDSA65(MLDSA65PublicKey),
+    MLDSA65(Box<MLDSA65PublicKey>),
+    MLDSA44(Box<MLDSA44PublicKey>),
 }
 
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
         if *flag == SignatureScheme::MLDSA65.flag() {
-            MLDSA65PublicKey::from_bytes(key_bytes).map(Self::MLDSA65)
+            MLDSA65PublicKey::from_bytes(key_bytes).map(Self::from)
+        } else if *flag == MLDSA44_FLAG {
+            MLDSA44PublicKey::from_bytes(key_bytes).map(Self::from)
         } else {
             Err(FastCryptoError::InvalidInput)
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        match self {
-            Self::MLDSA65(key) => {
-                let mut bytes = vec![SignatureScheme::MLDSA65.flag()];
-                bytes.extend_from_slice(key.as_ref());
-                bytes
-            }
-        }
+        let (flag, key_bytes) = match self {
+            Self::MLDSA65(key) => (SignatureScheme::MLDSA65.flag(), key.as_bytes()),
+            Self::MLDSA44(key) => (MLDSA44_FLAG, key.as_bytes()),
+        };
+        let mut bytes = vec![flag];
+        bytes.extend_from_slice(key_bytes);
+        bytes
     }
 
-    pub fn scheme(&self) -> SignatureScheme {
+    /// Whether a validator can register this key for `role`. Every role accepts ML-DSA-65. The
+    /// network role also accepts ML-DSA-44, which makes a TLS handshake smaller.
+    fn is_accepted_for_role(&self, role: u8) -> bool {
         match self {
-            Self::MLDSA65(_) => SignatureScheme::MLDSA65,
+            Self::MLDSA65(_) => true,
+            Self::MLDSA44(_) => role == ValidatorPqPubkeyRole::Network as u8,
         }
     }
 
@@ -90,7 +99,22 @@ impl ValidatorPqPublicKey {
             Self::MLDSA65(key) => {
                 key.verify(&digest, &MLDSA65Signature::from_bytes(proof_of_possession)?)
             }
+            Self::MLDSA44(key) => {
+                key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
+            }
         }
+    }
+}
+
+impl From<MLDSA65PublicKey> for ValidatorPqPublicKey {
+    fn from(key: MLDSA65PublicKey) -> Self {
+        Self::MLDSA65(Box::new(key))
+    }
+}
+
+impl From<MLDSA44PublicKey> for ValidatorPqPublicKey {
+    fn from(key: MLDSA44PublicKey) -> Self {
+        Self::MLDSA44(Box::new(key))
     }
 }
 
@@ -111,13 +135,15 @@ fn proof_of_possession_digest(role: u8, pubkey_bytes: &[u8], sui_address: SuiAdd
 
 /// Creates the proof that the validator with address `sui_address` holds `keypair`, which it
 /// registers for `role`.
-pub fn generate_pq_proof_of_possession(
-    keypair: &MLDSA65KeyPair,
+pub fn generate_pq_proof_of_possession<K: KeyPair>(
+    keypair: &K,
     role: ValidatorPqPubkeyRole,
     sui_address: SuiAddress,
-) -> MLDSA65Signature {
-    use fastcrypto::traits::KeyPair as _;
-    let pubkey = ValidatorPqPublicKey::MLDSA65(keypair.public().clone());
+) -> K::Sig
+where
+    ValidatorPqPublicKey: From<K::PubKey>,
+{
+    let pubkey = ValidatorPqPublicKey::from(keypair.public().clone());
     keypair.sign(&proof_of_possession_digest(
         role as u8,
         &pubkey.to_bytes(),
@@ -140,7 +166,9 @@ pub fn verify_pq_pubkey_registration(
     sui_address: SuiAddress,
 ) -> Result<ValidatorPqPublicKey, PqPubkeyRegistrationError> {
     let pubkey = ValidatorPqPublicKey::from_bytes(pubkey)
-        .map_err(|_| PqPubkeyRegistrationError::InvalidPubkey)?;
+        .ok()
+        .filter(|pubkey| pubkey.is_accepted_for_role(role))
+        .ok_or(PqPubkeyRegistrationError::InvalidPubkey)?;
     pubkey
         .verify_proof_of_possession(role, sui_address, proof_of_possession)
         .map_err(|_| PqPubkeyRegistrationError::InvalidProofOfPossession)?;

@@ -127,7 +127,8 @@ public struct ValidatorMetadata has store {
 
 /// The key in `ValidatorMetadata.extra_fields` of one post-quantum public key of the validator.
 ///
-/// The value is a `vector<u8>`: the flag of the signature scheme, then the public key bytes.
+/// The value is a `vector<u8>`: the flag of the signature scheme (0x07 for ML-DSA-65, 0x08 for
+/// ML-DSA-44), then the public key bytes.
 /// The key is stored in the bag because of its size. The system state object holds the metadata
 /// of all active validators, and transactions write that object.
 public struct PqPubkeyKey has copy, drop, store {
@@ -982,8 +983,8 @@ fun replace_pq_pubkey(
 }
 
 /// Aborts unless the protocol version supports post-quantum public keys, `pubkey` is a
-/// post-quantum public key of a supported signature scheme, and `proof_of_possession` is its
-/// signature over `role`, `pubkey` and `sui_address`.
+/// post-quantum public key of a signature scheme that `role` accepts, and `proof_of_possession`
+/// is its signature over `role`, `pubkey` and `sui_address`.
 native fun validate_pq_pubkey(
     role: u8,
     pubkey: vector<u8>,
