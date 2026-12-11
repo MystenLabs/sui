@@ -875,6 +875,15 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulate_transaction_package_cache_bytes: Option<u64>,
 
+    /// Whether a `SimulateTransaction` request reads the objects and packages that it names
+    /// concurrently, before its simulation runs, instead of one at a time as the simulation needs
+    /// them. Turning it off changes no answer, only how long a request takes and which BigTable
+    /// reads it makes.
+    ///
+    /// Defaults to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_prefetch: Option<bool>,
+
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_history: Option<LedgerHistoryConfig>,
@@ -1034,6 +1043,10 @@ impl KvRpcConfig {
             .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_PACKAGE_CACHE_BYTES)
     }
 
+    pub fn simulate_transaction_prefetch(&self) -> bool {
+        self.simulate_transaction_prefetch.unwrap_or(true)
+    }
+
     /// How [`crate::KvRpcServer::start_service`] serves `SimulateTransaction`, or `None` if this
     /// replica does not serve it.
     pub fn simulate_transaction_config(&self) -> Option<SimulateTransactionConfig> {
@@ -1043,6 +1056,7 @@ impl KvRpcConfig {
                 timeout: self.simulate_transaction_timeout(),
                 read_timeout: self.simulate_transaction_read_timeout(),
                 package_cache_bytes: self.simulate_transaction_package_cache_bytes(),
+                prefetch: self.simulate_transaction_prefetch(),
             })
     }
 
@@ -1745,6 +1759,7 @@ render-ahead = 3
             Duration::from_secs(5)
         );
         assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 128 << 20);
+        assert!(cfg.simulate_transaction_prefetch());
         assert_eq!(cfg.simulate_transaction_config(), None);
 
         let cfg: KvRpcConfig = toml::from_str(
@@ -1753,7 +1768,8 @@ render-ahead = 3
              simulate-transaction-max-concurrency = 3\n\
              simulate-transaction-timeout-ms = 2500\n\
              simulate-transaction-read-timeout-ms = 250\n\
-             simulate-transaction-package-cache-bytes = 1024\n",
+             simulate-transaction-package-cache-bytes = 1024\n\
+             simulate-transaction-prefetch = false\n",
         )
         .unwrap();
         assert!(cfg.enable_simulate_transaction());
@@ -1767,6 +1783,7 @@ render-ahead = 3
             Duration::from_millis(250)
         );
         assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 1024);
+        assert!(!cfg.simulate_transaction_prefetch());
         assert_eq!(
             cfg.simulate_transaction_config(),
             Some(SimulateTransactionConfig {
@@ -1774,6 +1791,7 @@ render-ahead = 3
                 timeout: Duration::from_millis(2_500),
                 read_timeout: Duration::from_millis(250),
                 package_cache_bytes: 1024,
+                prefetch: false,
             })
         );
         cfg.validate().unwrap();

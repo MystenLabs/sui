@@ -37,6 +37,12 @@
 //! `run_blocking` future cancels the read in flight and every later one. The kvstore client already
 //! retries a failed `ReadRows` attempt on other channels, so the store does not retry.
 //!
+//! Before the request runs, [`SnapshotStore::prefetch`] can read objects that the request names
+//! into the same caches, concurrently, so that the request does not block on them one at a time.
+//! It reads at C too, so a prefetched object is the object a blocking read would return. A
+//! prefetch read that fails records nothing, and the request reads the object again if it needs
+//! it, so the prefetch never changes what a request decides.
+//!
 //! Two kinds of state that a fullnode keeps per epoch are not in BigTable: the markers of objects
 //! already received, and the markers of consensus streams that ended. A receiving input is read at
 //! its version at C, so an object already received at the version the transaction names has moved
@@ -45,15 +51,19 @@
 //! fullnode in the same epoch reads it as previously received and runs the transaction. A shared
 //! input whose consensus stream ended is not found.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::join_all;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
@@ -93,6 +103,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::Code;
+use tracing::debug;
 use tracing::warn;
 
 use super::package_cache::PackageCache;
@@ -110,6 +121,15 @@ pub(crate) struct ReadLimits {
 /// A request's snapshot at checkpoint C. See the module documentation.
 pub(crate) struct SnapshotStore {
     inner: Arc<Inner>,
+}
+
+/// How many BigTable reads a snapshot has made, by the stage of the request that made them. A
+/// multi-get counts as one read.
+#[derive(Debug, Default)]
+pub(crate) struct ReadCounts {
+    prefetch: AtomicU64,
+    prefetch_failures: AtomicU64,
+    blocking: AtomicU64,
 }
 
 /// A read failed, and the store is poisoned. The store records the failure itself.
@@ -130,6 +150,7 @@ struct Inner {
     limits: ReadLimits,
     /// Becomes `true` when the request is cancelled.
     cancelled: watch::Sender<bool>,
+    reads: Arc<ReadCounts>,
     /// Set at the first failed read and never cleared. Each read checks it without the lock on
     /// `failure`.
     poisoned: AtomicBool,
@@ -190,6 +211,7 @@ impl SnapshotStore {
                 packages,
                 limits,
                 cancelled: watch::Sender::new(false),
+                reads: Arc::new(ReadCounts::default()),
                 poisoned: AtomicBool::new(false),
                 failure: Mutex::new(None),
                 versions: Mutex::new(HashMap::new()),
@@ -197,6 +219,165 @@ impl SnapshotStore {
                 newest_rows: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// The counts of this store's reads, which stay readable after [`Self::run_blocking`]
+    /// consumes the store.
+    pub(crate) fn reads(&self) -> Arc<ReadCounts> {
+        self.inner.reads.clone()
+    }
+
+    /// Read into the request's caches, before the request runs, the versions at C of `ids` and
+    /// the rows of those that were live at C, with every read ending by `until`. Returns the
+    /// objects among `ids` that were live at C and that the request's caches now hold.
+    ///
+    /// The version reads run concurrently, and then one multi-get reads the rows. An ID whose
+    /// version the caches hold is not read again. A user package that the process-wide cache
+    /// serves at C is not read at all, and a system package that it holds at its version at C is
+    /// read only for that version. Either goes into the request's caches from there, so that a
+    /// read of it as an object, as the core reads a package that it resolves, does not block.
+    ///
+    /// A read that fails, times out, or returns a row that does not decode leaves its objects out
+    /// of the caches, and the store records no failure, only its count. A row that does not decode
+    /// ends the multi-get, which leaves out the rows after it as well. A request that needs one of
+    /// the objects reads it again, and fails as it would have without the prefetch if that read
+    /// fails too.
+    pub(crate) async fn prefetch(
+        &self,
+        ids: impl IntoIterator<Item = ObjectID>,
+        until: Instant,
+    ) -> Vec<Object> {
+        let inner = &self.inner;
+        let checkpoint = inner.checkpoint;
+        let until = until.min(inner.limits.deadline);
+        let ids: BTreeSet<ObjectID> = ids.into_iter().collect();
+        let mut found = Vec::new();
+        if inner.poisoned.load(Ordering::Acquire) || Instant::now() >= until {
+            return found;
+        }
+
+        let mut pending = Vec::new();
+        let mut unversioned = Vec::new();
+        {
+            let mut versions = inner.versions.lock().expect("versions lock poisoned");
+            let mut rows = inner.rows.lock().expect("rows lock poisoned");
+            for id in ids {
+                // A user package has one version, which no transaction removes, and the cache
+                // serves it only at or above a checkpoint where it existed.
+                if let Some(package) = inner.packages.user(id, checkpoint) {
+                    let object = Object::from(package);
+                    let version = object.version();
+                    versions
+                        .entry(id)
+                        .or_insert(Some((version, ObjectStatus::Live)));
+                    rows.entry(ObjectKey(id, version))
+                        .or_insert_with(|| Some(Row::Live(object.clone())));
+                    found.push(object);
+                    continue;
+                }
+                pending.push(id);
+                if !versions.contains_key(&id) {
+                    unversioned.push(id);
+                }
+            }
+        }
+        let read_timeout = inner.limits.read_timeout;
+        let read_versions = unversioned.iter().map(|id| {
+            inner.reads.prefetch.fetch_add(1, Ordering::Relaxed);
+            let read = inner
+                .client
+                .get_object_version_at_checkpoint(*id, checkpoint);
+            async move { (*id, read_until(read, read_timeout, until).await) }
+        });
+        for (id, version) in join_all(read_versions).await {
+            match version {
+                Ok(version) => {
+                    inner
+                        .versions
+                        .lock()
+                        .expect("versions lock poisoned")
+                        .entry(id)
+                        .or_insert(version);
+                }
+                Err(error) => {
+                    inner
+                        .reads
+                        .prefetch_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!(%id, checkpoint, "prefetching a version failed: {error}");
+                }
+            }
+        }
+
+        let mut unread = Vec::new();
+        {
+            let versions = inner.versions.lock().expect("versions lock poisoned");
+            let mut rows = inner.rows.lock().expect("rows lock poisoned");
+            for id in pending {
+                let Some(Some((version, ObjectStatus::Live))) = versions.get(&id) else {
+                    continue;
+                };
+                let key = ObjectKey(id, *version);
+                if let Some(row) = rows.get(&key) {
+                    found.extend(row.clone().and_then(Row::into_live));
+                } else if is_system_package(id)
+                    && let Some(package) = inner.packages.system(id, *version)
+                {
+                    let object = Object::from(package);
+                    rows.insert(key, Some(Row::Live(object.clone())));
+                    found.push(object);
+                } else {
+                    unread.push(key);
+                }
+            }
+        }
+        if unread.is_empty() {
+            return found;
+        }
+        inner.reads.prefetch.fetch_add(1, Ordering::Relaxed);
+        // Each row is cached as it arrives, so the rows before a row that does not decode, or
+        // before `until`, stay cached.
+        let read_rows = async {
+            let mut rows = inner.client.get_object_rows_stream(unread, true).await?;
+            while let Some(row) = rows.next().await {
+                let decoded = row
+                    .map_err(|error| error.to_string())
+                    .and_then(|(key, row)| match Row::from_read(row) {
+                        Ok(row) => Ok((key, row)),
+                        Err(error) => Err(format!("{}@{}: {error}", key.0, key.1)),
+                    });
+                match decoded {
+                    Ok((key, row)) => {
+                        found.extend(row.clone().into_live());
+                        inner
+                            .rows
+                            .lock()
+                            .expect("rows lock poisoned")
+                            .entry(key)
+                            .or_insert(Some(row));
+                    }
+                    Err(error) => {
+                        inner
+                            .reads
+                            .prefetch_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            checkpoint,
+                            "reading a prefetched objects row failed: {error}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = read_until(read_rows, read_timeout, until).await {
+            inner
+                .reads
+                .prefetch_failures
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(checkpoint, "prefetching objects rows failed: {error}");
+        }
+        found
     }
 
     /// Run `f` on tokio's blocking pool with this store's [`BlockingSnapshot`], and return its
@@ -244,6 +425,24 @@ impl SnapshotStore {
             Some(failure) => Err(failure.into()),
             None => Ok(result),
         }
+    }
+}
+
+impl ReadCounts {
+    /// The reads that [`SnapshotStore::prefetch`] made, before the request ran.
+    pub(crate) fn prefetch(&self) -> u64 {
+        self.prefetch.load(Ordering::Relaxed)
+    }
+
+    /// The prefetch's reads that failed or timed out, and the rows they returned that do not
+    /// decode.
+    pub(crate) fn prefetch_failures(&self) -> u64 {
+        self.prefetch_failures.load(Ordering::Relaxed)
+    }
+
+    /// The reads that blocked the request's thread while it ran, each for a BigTable round trip.
+    pub(crate) fn blocking(&self) -> u64 {
+        self.blocking.load(Ordering::Relaxed)
     }
 }
 
@@ -363,6 +562,7 @@ impl BlockingSnapshot<'_> {
         }
         let read_deadline = (now + limits.read_timeout).min(limits.deadline);
         let mut cancelled = inner.cancelled.subscribe();
+        inner.reads.blocking.fetch_add(1, Ordering::Relaxed);
         let outcome = self.handle.block_on(async {
             tokio::select! {
                 biased;
@@ -702,6 +902,26 @@ impl BlockingSnapshot<'_> {
 }
 
 /// `object`, read as the package `id`. A fullnode returns the same error for a Move object.
+/// `read`, bounded by `read_timeout` and by `until`, as [`SnapshotStore::prefetch`] reads. A read
+/// that would start at or after `until` is not started.
+pub(super) async fn read_until<T>(
+    read: impl Future<Output = Result<T, RpcError>>,
+    read_timeout: Duration,
+    until: Instant,
+) -> Result<T, String> {
+    let now = Instant::now();
+    // `timeout_at` polls the read once before it checks its deadline, which would start a read
+    // after `until`.
+    if now >= until {
+        return Err("the prefetch ran out of time before the read".to_string());
+    }
+    match tokio::time::timeout_at((now + read_timeout).min(until), read).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("the read timed out".to_string()),
+    }
+}
+
 fn as_package(id: ObjectID, object: Object) -> SuiResult<PackageObject> {
     if !object.is_package() {
         return Err(UserInputError::MoveObjectAsPackage { object_id: id }.into());

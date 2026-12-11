@@ -11,6 +11,12 @@
 //! permit until it returns, even after the request times out, so the permits also bound the
 //! threads of tokio's blocking pool that simulations hold.
 //!
+//! With its permit, a request reads what it names into its snapshot concurrently, unless the
+//! prefetch is off (see [`super::prefetch`]), and then runs the core on a blocking thread, which
+//! blocks on each read that the prefetch did not make. The prefetch runs under the permit, so
+//! that requests waiting for one add no BigTable reads, and ends within one read timeout, so that
+//! a slow read of an object that the request may not need delays it by at most that much.
+//!
 //! kv-rpc refuses coin selection, because it has no index of the coins that an address owns. A
 //! request that asks for gas selection without a budget is refused only after the run that
 //! estimates its budget, when the core turns to the sender's coins.
@@ -50,7 +56,10 @@ use tokio::time::Instant;
 use tonic::Code;
 
 use super::backend::KvSimulationBackend;
+use super::metrics::SimulationMetrics;
+use super::prefetch::prefetch;
 use super::simulator::Simulator;
+use super::snapshot::ReadCounts;
 use super::snapshot::ReadLimits;
 use crate::SimulateTransactionConfig;
 use crate::bigtable_client::BigTableClient;
@@ -68,11 +77,13 @@ pub(crate) struct SimulationService {
     permits: Arc<Semaphore>,
     timeout: Duration,
     read_timeout: Duration,
+    prefetch: bool,
+    metrics: SimulationMetrics,
 }
 
 impl SimulationService {
-    /// A service of the chain `chain_identifier` names, under `config`, whose execution metrics
-    /// are registered in `registry`. Fails if `config` allows no request to run, or more than a
+    /// A service of the chain `chain_identifier` names, under `config`, whose metrics are
+    /// registered in `registry`. Fails if `config` allows no request to run, or more than a
     /// tokio semaphore can count.
     pub(crate) fn new(
         chain_identifier: ChainIdentifier,
@@ -102,6 +113,8 @@ impl SimulationService {
             permits: Arc::new(Semaphore::new(config.max_concurrency)),
             timeout: config.timeout,
             read_timeout: config.read_timeout,
+            prefetch: config.prefetch,
+            metrics: SimulationMetrics::new(registry),
         })
     }
 
@@ -188,6 +201,21 @@ impl SimulationService {
             deadline,
         };
         let (store, epoch) = self.simulator.snapshot(client, served, limits).await?;
+        let _observe_reads = ObserveReads {
+            metrics: &self.metrics,
+            reads: store.reads(),
+        };
+        if self.prefetch {
+            let until = (Instant::now() + self.read_timeout).min(deadline);
+            prefetch(
+                &store,
+                &request,
+                self.simulator.chain_identifier(),
+                epoch.protocol_config(),
+                until,
+            )
+            .await;
+        }
         let simulator = self.simulator.clone();
         store
             .run_blocking(move |snapshot| {
@@ -203,6 +231,19 @@ impl SimulationService {
                 simulate(&backend, &request, client_protocol_version)
             })
             .await
+    }
+}
+
+/// Records a request's reads when dropped, so that a request counts when it ends, including one
+/// that runs past its timeout or whose client goes away.
+struct ObserveReads<'a> {
+    metrics: &'a SimulationMetrics,
+    reads: Arc<ReadCounts>,
+}
+
+impl Drop for ObserveReads<'_> {
+    fn drop(&mut self) {
+        self.metrics.observe_reads(&self.reads);
     }
 }
 

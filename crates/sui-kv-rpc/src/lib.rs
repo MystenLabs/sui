@@ -393,6 +393,9 @@ pub struct SimulateTransactionConfig {
     /// The size of the package cache. See
     /// [`KvRpcConfig::simulate_transaction_package_cache_bytes`].
     pub package_cache_bytes: u64,
+    /// Whether a request reads what it names before its simulation runs. See
+    /// [`KvRpcConfig::simulate_transaction_prefetch`].
+    pub prefetch: bool,
 }
 
 fn ledger_service_with_response_compression<T>(service: T) -> LedgerServiceServer<T>

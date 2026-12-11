@@ -15355,6 +15355,7 @@ dependencies = [
  "sui-protocol-config",
  "sui-rpc",
  "sui-rpc-api",
+ "sui-sdk-types",
  "sui-swarm-config",
  "sui-types",
  "telemetry-subscribers",
