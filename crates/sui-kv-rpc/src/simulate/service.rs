@@ -59,8 +59,8 @@ use super::backend::KvSimulationBackend;
 use super::metrics::SimulationMetrics;
 use super::prefetch::prefetch;
 use super::simulator::Simulator;
-use super::snapshot::ReadCounts;
 use super::snapshot::ReadLimits;
+use super::snapshot::RequestCounts;
 use crate::SimulateTransactionConfig;
 use crate::bigtable_client::BigTableClient;
 use crate::clever_error::CleverErrorResolver;
@@ -78,7 +78,7 @@ pub(crate) struct SimulationService {
     timeout: Duration,
     read_timeout: Duration,
     prefetch: bool,
-    metrics: SimulationMetrics,
+    metrics: Arc<SimulationMetrics>,
 }
 
 impl SimulationService {
@@ -114,7 +114,7 @@ impl SimulationService {
             timeout: config.timeout,
             read_timeout: config.read_timeout,
             prefetch: config.prefetch,
-            metrics: SimulationMetrics::new(registry),
+            metrics: Arc::new(SimulationMetrics::new(registry)),
         })
     }
 
@@ -183,6 +183,7 @@ impl SimulationService {
     ) -> Result<Result<SimulatedTransaction, SimulationError>, RpcError> {
         // The caller's timeout has the same deadline, and polls this future before its own timer,
         // so a request that is still waiting at the deadline answers this error.
+        let waiting = self.metrics.wait_for_permit();
         let permit = tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned())
             .await
             .map_err(|_| {
@@ -196,17 +197,20 @@ impl SimulationService {
                 )
             })?
             .map_err(|_| RpcError::new(Code::Internal, "the simulation permits were closed"))?;
+        drop(waiting);
+        let permit = self.metrics.hold(permit);
         let limits = ReadLimits {
             read_timeout: self.read_timeout,
             deadline,
         };
         let (store, epoch) = self.simulator.snapshot(client, served, limits).await?;
-        let _observe_reads = ObserveReads {
-            metrics: &self.metrics,
-            reads: store.reads(),
+        let observe = ObserveRequest {
+            metrics: self.metrics.clone(),
+            counts: store.counts(),
         };
         if self.prefetch {
-            let until = (Instant::now() + self.read_timeout).min(deadline);
+            let started = Instant::now();
+            let until = (started + self.read_timeout).min(deadline);
             prefetch(
                 &store,
                 &request,
@@ -215,11 +219,15 @@ impl SimulationService {
                 until,
             )
             .await;
+            self.metrics.observe_prefetch(started.elapsed());
         }
         let simulator = self.simulator.clone();
         store
             .run_blocking(move |snapshot| {
                 let _permit = permit;
+                // Declared after the permit, so that it is dropped first, and a request that no
+                // longer counts as running has been recorded.
+                let _observe = observe;
                 // The core drops an implicitly read system object that it cannot read, and the
                 // adapter then reports an invariant violation, which also counts in a metric.
                 // Reading them first stops the request at such a failure before the core runs,
@@ -234,16 +242,19 @@ impl SimulationService {
     }
 }
 
-/// Records a request's reads when dropped, so that a request counts when it ends, including one
-/// that runs past its timeout or whose client goes away.
-struct ObserveReads<'a> {
-    metrics: &'a SimulationMetrics,
-    reads: Arc<ReadCounts>,
+/// Records what a request did through its snapshot when dropped. The request's simulation owns it,
+/// so a request counts when its simulation returns, which is after the request ends if the request
+/// runs past its timeout or its client goes away. The counts then include the reads and the
+/// failure that end the simulation. A request that ends before its simulation starts counts when it
+/// ends.
+struct ObserveRequest {
+    metrics: Arc<SimulationMetrics>,
+    counts: Arc<RequestCounts>,
 }
 
-impl Drop for ObserveReads<'_> {
+impl Drop for ObserveRequest {
     fn drop(&mut self) {
-        self.metrics.observe_reads(&self.reads);
+        self.metrics.observe_request(&self.counts);
     }
 }
 

@@ -633,7 +633,7 @@ async fn the_second_round_reads_linked_packages_and_the_packages_of_types() {
         builder.finish(),
     ));
     let store = fixture.store();
-    let reads = store.reads();
+    let reads = store.counts();
 
     prefetch(&store, &request, chain(), &protocol_config(), later()).await;
 

@@ -49,6 +49,7 @@ use tokio::time::Instant;
 use super::package_cache::PackageCache;
 use super::snapshot::BlockingSnapshot;
 use super::snapshot::ReadLimits;
+use super::snapshot::RequestCounts;
 use super::snapshot::SnapshotStore;
 use super::snapshot::read_until;
 use crate::bigtable_client::BigTableClient;
@@ -858,7 +859,9 @@ async fn a_failed_read_poisons_the_store_and_fails_the_request() {
     let unread = ObjectID::random();
     insert_history(&fixture.mock, unread, &[(1, 1, ObjectStatus::Live)]).await;
 
-    let (found, error) = run_poisoned(fixture.store(), move |snapshot| {
+    let store = fixture.store();
+    let counts = store.counts();
+    let (found, error) = run_poisoned(store, move |snapshot| {
         [healthy, broken, healthy, unread].map(|id| snapshot.get_object(&id).is_some())
     })
     .await;
@@ -877,6 +880,10 @@ async fn a_failed_read_poisons_the_store_and_fails_the_request() {
     assert_eq!(error.code(), tonic::Code::Internal);
     let message = error.to_string();
     assert!(message.contains(&broken.to_string()), "{message}");
+    assert_eq!(counts.failure(), Some("read_error"));
+    assert!(counts.blocked() > Duration::ZERO);
+    // Each look-up that no cache answers is a miss, also one that fails without a read.
+    assert_eq!((counts.prefetch_misses(), counts.blocking()), (3, 3));
 }
 
 /// Each read path answers a failed read of its own as if the object did not exist, so that the
@@ -1027,11 +1034,12 @@ async fn a_version_index_that_disagrees_with_objects_fails_the_request_as_intern
     insert_version_only(&fixture.mock, with_tombstone, 2, 2).await;
 
     for id in [without_row, with_tombstone] {
-        let (absent, error) = run_poisoned(fixture.store(), move |snapshot| {
-            snapshot.get_object(&id).is_none()
-        })
-        .await;
+        let store = fixture.store();
+        let counts = store.counts();
+        let (absent, error) =
+            run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
         assert!(absent);
+        assert_eq!(counts.failure(), Some("inconsistent"));
         assert_eq!(error.code(), tonic::Code::Internal);
         assert!(
             error.to_string().contains("object_versions_by_checkpoint"),
@@ -1057,6 +1065,8 @@ async fn a_slow_read_times_out_as_unavailable() {
         },
     );
 
+    let counts = store.counts();
+
     let started = Instant::now();
     let (absent, error) =
         run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
@@ -1064,6 +1074,46 @@ async fn a_slow_read_times_out_as_unavailable() {
     assert!(absent);
     assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(counts.failure(), Some("read_timeout"));
+    // The read blocked the thread until it timed out.
+    assert!(counts.blocked() >= Duration::from_millis(100));
+}
+
+/// A read in flight when the request ends at its deadline fails as `deadline`, whether the read's
+/// own timer or the request's end stops it first.
+#[tokio::test]
+async fn a_request_that_ends_at_its_deadline_fails_its_read_as_deadline() {
+    let fixture = Fixture::new().await;
+    let id = ObjectID::random();
+    insert_history(&fixture.mock, id, &[(1, 1, ObjectStatus::Live)]).await;
+    fixture
+        .mock
+        .set_read_rows_latency(Duration::from_secs(30))
+        .await;
+
+    // The two end on the same timer tick, so each attempt may take either order.
+    for attempt in 0..4 {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let store = fixture.store_with(
+            CHECKPOINT,
+            ReadLimits {
+                read_timeout: Duration::from_secs(60),
+                deadline,
+            },
+        );
+        let counts = store.counts();
+        let run = store.run_blocking(move |snapshot| snapshot.get_object(&id).is_none());
+        // The service ends a request at its deadline in the same way.
+        let _ = tokio::time::timeout_at(deadline, run).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while counts.failure().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the read fails");
+        assert_eq!(counts.failure(), Some("deadline"), "attempt {attempt}");
+    }
 }
 
 #[tokio::test]
@@ -1091,9 +1141,11 @@ async fn the_deadline_bounds_every_read() {
     );
 
     for (name, store) in [("in flight", in_flight), ("already passed", passed)] {
+        let counts = store.counts();
         let (absent, error) =
             run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
         assert!(absent, "{name}");
+        assert_eq!(counts.failure(), Some("deadline"), "{name}");
         assert_eq!(
             error.code(),
             tonic::Code::DeadlineExceeded,
@@ -1219,7 +1271,7 @@ async fn prefetched_objects_are_read_without_blocking() {
     )
     .await;
     let store = fixture.store();
-    let reads = store.reads();
+    let reads = store.counts();
     let versions = |found: Vec<Object>| {
         let mut versions: Vec<_> = found
             .iter()
@@ -1242,6 +1294,14 @@ async fn prefetched_objects_are_read_without_blocking() {
         [index, index, index, index, objects::NAME]
     );
     assert_eq!((reads.prefetch(), reads.prefetch_failures()), (5, 0));
+    let used = |reads: &RequestCounts| {
+        (
+            reads.prefetch_hits(),
+            reads.prefetch_misses(),
+            reads.prefetch_unused(),
+        )
+    };
+    assert_eq!(used(&reads), (0, 0, 4));
 
     // A second prefetch of what the caches hold reads nothing.
     let found = store.prefetch([live, removed], later()).await;
@@ -1250,14 +1310,18 @@ async fn prefetched_objects_are_read_without_blocking() {
 
     let read = store
         .run_blocking(move |snapshot| {
-            [live, updated, removed, missing]
+            [live, updated, removed, missing, live]
                 .map(|id| snapshot.get_object(&id).map(|object| object.version()))
         })
         .await
         .unwrap();
-    assert_eq!(read, [Some(version(1)), Some(version(1)), None, None]);
+    let one = Some(version(1));
+    assert_eq!(read, [one, one, None, None, one]);
     assert_eq!(reads.blocking(), 0);
+    assert_eq!(reads.blocked(), Duration::ZERO);
     assert!(fixture.tables_read().await.is_empty());
+    // Each object whose version the prefetch read counts as a hit at its first look-up only.
+    assert_eq!(used(&reads), (4, 0, 0));
 }
 
 /// A prefetch read that fails records nothing. The request reads the object again, and succeeds
@@ -1279,7 +1343,7 @@ async fn a_failed_prefetch_read_records_nothing() {
         .set_read_rows_latency(Duration::from_secs(30))
         .await;
     let slow = fixture.store_with(CHECKPOINT, limits);
-    let reads = slow.reads();
+    let reads = slow.counts();
     assert!(slow.prefetch([id], later()).await.is_empty());
     fixture.mock.set_read_rows_latency(Duration::ZERO).await;
     let found = slow
@@ -1295,9 +1359,10 @@ async fn a_failed_prefetch_read_records_nothing() {
         ),
         (1, 1, 2)
     );
+    assert_eq!((reads.prefetch_hits(), reads.prefetch_misses()), (0, 1));
 
     let broken_store = fixture.store_with(CHECKPOINT, limits);
-    let broken_reads = broken_store.reads();
+    let broken_reads = broken_store.counts();
     assert!(broken_store.prefetch([broken], later()).await.is_empty());
     assert_eq!(broken_reads.prefetch_failures(), 1);
     let (absent, error) = run_poisoned(broken_store, move |snapshot| {
@@ -1333,7 +1398,7 @@ async fn the_prefetch_does_not_read_cached_packages() {
     fixture.tables_read().await;
 
     let store = fixture.store();
-    let reads = store.reads();
+    let reads = store.counts();
 
     let mut found: Vec<_> = store
         .prefetch([user, framework], later())
@@ -1379,7 +1444,7 @@ async fn the_prefetch_takes_no_package_from_the_cache_below_where_it_was_found()
         .expect("read the package at the checkpoint");
     fixture.tables_read().await;
     let before = fixture.store_at(5);
-    let reads = before.reads();
+    let reads = before.counts();
 
     assert!(before.prefetch([user], later()).await.is_empty());
 
@@ -1411,7 +1476,7 @@ async fn a_prefetched_row_that_does_not_decode_records_nothing() {
         insert_version_only(&fixture.mock, broken, 1, 1).await;
         insert_undecodable_row(&fixture.mock, broken, 1).await;
         let store = fixture.store();
-        let reads = store.reads();
+        let reads = store.counts();
 
         let found: Vec<_> = store
             .prefetch([good, broken], later())
@@ -1482,7 +1547,7 @@ async fn the_prefetch_reads_nothing_past_the_deadline() {
         let store = fixture.store_with(CHECKPOINT, limits(deadline));
         assert!(store.prefetch([id], until).await.is_empty(), "{case}");
         assert!(fixture.tables_read().await.is_empty(), "{case}");
-        assert_eq!(store.reads().prefetch(), 0, "{case}");
+        assert_eq!(store.counts().prefetch(), 0, "{case}");
     }
 
     fixture
@@ -1501,8 +1566,9 @@ async fn the_prefetch_reads_nothing_past_the_deadline() {
         assert!(store.prefetch([id], until).await.is_empty(), "{case}");
         // The read timeout would end the read after ten seconds.
         assert!(started.elapsed() < Duration::from_secs(5), "{case}");
+        let counts = store.counts();
         assert_eq!(
-            (store.reads().prefetch(), store.reads().prefetch_failures()),
+            (counts.prefetch(), counts.prefetch_failures()),
             (1, 1),
             "{case}"
         );

@@ -134,14 +134,21 @@ struct Fixture {
     registry: Registry,
 }
 
-/// The sums of a simulation service's per-request read metrics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The sums of a simulation service's per-request metrics.
+#[derive(Clone, Copy, Debug)]
 struct Reads {
     /// The requests that took a snapshot.
     requests: u64,
+    /// The requests whose prefetch finished.
+    prefetches: u64,
     prefetch: u64,
     failures: u64,
+    hits: u64,
+    misses: u64,
+    unused: u64,
     blocking: u64,
+    blocked_ms: f64,
+    executions: u64,
 }
 
 impl Fixture {
@@ -184,30 +191,73 @@ impl Fixture {
         ));
     }
 
+    /// The series of the simulation service's metric `name`, none if it has none yet.
+    fn series(&self, name: &str) -> Vec<prometheus::proto::Metric> {
+        self.registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == name)
+            .map(|family| family.get_metric().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The only series of the simulation service's metric `name`.
+    fn metric(&self, name: &str) -> prometheus::proto::Metric {
+        let series = self.series(name);
+        let [metric] = series.as_slice() else {
+            panic!("{name} has {} series", series.len());
+        };
+        metric.clone()
+    }
+
     /// The reads of every request that the simulation service has run so far.
     fn reads(&self) -> Reads {
-        let families = self.registry.gather();
-        let metric = |name: &str| {
-            let family = families
-                .iter()
-                .find(|family| family.name() == name)
-                .unwrap_or_else(|| panic!("metric family {name} not registered"));
-            let [metric] = family.get_metric() else {
-                panic!("{name} has unexpected series");
-            };
-            metric.clone()
-        };
-        let sum = |name: &str| metric(name).get_histogram().get_sample_sum() as u64;
+        let sum = |name: &str| self.metric(name).get_histogram().get_sample_sum();
         Reads {
-            requests: metric("kv_rpc_simulate_blocking_reads")
+            requests: self
+                .metric("kv_rpc_simulate_blocking_reads")
                 .get_histogram()
                 .get_sample_count(),
-            prefetch: sum("kv_rpc_simulate_prefetch_reads"),
-            failures: metric("kv_rpc_simulate_prefetch_failures")
+            prefetches: self
+                .metric("kv_rpc_simulate_prefetch_ms")
+                .get_histogram()
+                .get_sample_count(),
+            prefetch: sum("kv_rpc_simulate_prefetch_reads") as u64,
+            failures: self
+                .metric("kv_rpc_simulate_prefetch_failures_total")
                 .get_counter()
                 .value() as u64,
-            blocking: sum("kv_rpc_simulate_blocking_reads"),
+            hits: sum("kv_rpc_simulate_prefetch_hits") as u64,
+            misses: sum("kv_rpc_simulate_prefetch_misses") as u64,
+            unused: sum("kv_rpc_simulate_prefetch_unused") as u64,
+            blocking: sum("kv_rpc_simulate_blocking_reads") as u64,
+            blocked_ms: sum("kv_rpc_simulate_blocked_ms"),
+            executions: sum("kv_rpc_simulate_executions") as u64,
         }
+    }
+
+    /// The requests that a failed read of kind `kind` stopped.
+    fn snapshot_failures(&self, kind: &str) -> u64 {
+        self.series("kv_rpc_simulate_snapshot_failures_total")
+            .iter()
+            .find(|metric| metric.get_label().iter().any(|label| label.value() == kind))
+            .map_or(0, |metric| metric.get_counter().value() as u64)
+    }
+
+    /// The value of the simulation service's gauge `name`.
+    fn gauge(&self, name: &str) -> i64 {
+        self.metric(name).get_gauge().value() as i64
+    }
+
+    /// Wait until the simulation service's gauge `name` is `value`.
+    async fn until_gauge(&self, name: &str, value: i64) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.gauge(name) != value {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not reach {value}"));
     }
 
     async fn simulating() -> Self {
@@ -268,9 +318,15 @@ impl Reads {
     fn since(self, before: Reads) -> Reads {
         Reads {
             requests: self.requests - before.requests,
+            prefetches: self.prefetches - before.prefetches,
             prefetch: self.prefetch - before.prefetch,
             failures: self.failures - before.failures,
+            hits: self.hits - before.hits,
+            misses: self.misses - before.misses,
+            unused: self.unused - before.unused,
             blocking: self.blocking - before.blocking,
+            blocked_ms: self.blocked_ms - before.blocked_ms,
+            executions: self.executions - before.executions,
         }
     }
 }
@@ -920,11 +976,22 @@ async fn a_request_that_gets_no_permit_in_time_answers_unavailable() {
         .acquire()
         .await
         .expect("acquire the only permit");
-    let status = fixture
-        .simulate(request(transaction.clone()))
-        .await
-        .unwrap_err();
+    let mut simulate = Box::pin(fixture.simulate(request(transaction.clone())));
+    tokio::select! {
+        answer = &mut simulate => panic!("the request answered without a permit: {answer:?}"),
+        () = fixture.until_gauge("kv_rpc_simulate_waiting_requests", 1) => {}
+    }
+    let status = simulate.await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(fixture.gauge("kv_rpc_simulate_waiting_requests"), 0);
+    let waits = fixture
+        .metric("kv_rpc_simulate_permit_wait_ms")
+        .get_histogram()
+        .clone();
+    assert_eq!(waits.get_sample_count(), 1);
+    assert!(waits.get_sample_sum() >= 9_000.0, "{waits:?}");
+    // Nothing that took a snapshot ran.
+    assert_eq!(fixture.reads().requests, 0);
     assert!(
         status.message().contains("no simulation could start"),
         "{status:?}"
@@ -962,8 +1029,8 @@ async fn a_request_that_runs_past_its_timeout_answers_deadline_exceeded() {
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 
-/// A request records its reads when it ends, also when it ends before its simulation answers,
-/// as a request that runs past its timeout or whose client goes away does.
+/// A request that ends before its simulation starts, as one whose client goes away during its
+/// prefetch does, records its reads when it ends.
 #[tokio::test]
 async fn a_request_that_ends_early_records_its_reads() {
     let fixture = Fixture::simulating().await;
@@ -983,15 +1050,65 @@ async fn a_request_that_ends_early_records_its_reads() {
         .await;
     let before = fixture.reads();
 
-    let ended = tokio::time::timeout(
-        Duration::from_millis(500),
-        fixture.simulate(request(transaction)),
+    let mut simulate = Box::pin(fixture.simulate(request(transaction)));
+    tokio::select! {
+        answer = &mut simulate => panic!("the request answered before its reads: {answer:?}"),
+        () = fixture.until_gauge("kv_rpc_simulate_running_requests", 1) => {}
+    }
+    assert_eq!(fixture.reads().since(before).requests, 0);
+    drop(simulate);
+
+    assert_eq!(fixture.gauge("kv_rpc_simulate_running_requests"), 0);
+    let reads = fixture.reads().since(before);
+    assert!(
+        (reads.requests, reads.prefetches) == (1, 0) && reads.prefetch > 0,
+        "{reads:?}"
+    );
+}
+
+/// A request that ends while its simulation blocks on a read counts when the simulation returns,
+/// with the read and the failure that the request's end causes.
+#[tokio::test]
+async fn a_simulation_that_outlives_its_request_records_its_failure() {
+    let fixture = Fixture::new(
+        OBJECT_AT_CHECKPOINT,
+        Some(SimulateTransactionConfig {
+            prefetch: false,
+            ..config()
+        }),
     )
     .await;
+    let transaction = fixture.transfer(
+        SuiAddress::random_for_testing_only(),
+        vec![fixture.gas_coin().clone()],
+    );
+    // A first request builds the epoch's context, so that the next one takes its snapshot
+    // without a read, and its simulation starts at once.
+    fixture
+        .simulate(request(transaction.clone()))
+        .await
+        .expect("the transfer simulates");
+    fixture
+        .mock
+        .set_read_rows_latency(Duration::from_secs(30))
+        .await;
+    let before = fixture.reads();
 
-    assert!(ended.is_err(), "the request ends before its reads do");
+    let mut simulate = Box::pin(fixture.simulate(request(transaction)));
+    tokio::select! {
+        answer = &mut simulate => panic!("the request answered before its reads: {answer:?}"),
+        () = fixture.until_gauge("kv_rpc_simulate_running_requests", 1) => {}
+    }
+    drop(simulate);
+
+    // The simulation records the request before it releases its permit.
+    fixture
+        .until_gauge("kv_rpc_simulate_running_requests", 0)
+        .await;
     let reads = fixture.reads().since(before);
-    assert!(reads.requests == 1 && reads.prefetch > 0, "{reads:?}");
+    assert!(reads.requests == 1 && reads.executions == 0, "{reads:?}");
+    assert_eq!((reads.blocking, reads.misses), (1, 1), "{reads:?}");
+    assert_eq!(fixture.snapshot_failures("cancelled"), 1);
 }
 
 /// `start_service` refuses a simulation config that allows no request to run.
@@ -1054,6 +1171,7 @@ async fn a_failed_read_fails_the_request() {
             "{prefetch}: {status:?}"
         );
         assert_eq!(fixture.reads().failures, u64::from(prefetch));
+        assert_eq!(fixture.snapshot_failures("read_error"), 1, "{prefetch}");
     }
 }
 
@@ -1093,10 +1211,11 @@ async fn a_failed_read_of_a_system_object_stops_the_request_before_the_core_runs
         );
         let reads = fixture.reads();
         assert_eq!(
-            (reads.blocking, reads.failures),
-            (1, u64::from(prefetch)),
+            (reads.blocking, reads.failures, reads.executions),
+            (1, u64::from(prefetch), 0),
             "{prefetch}"
         );
+        assert_eq!(fixture.snapshot_failures("read_error"), 1, "{prefetch}");
         if !prefetch {
             let object_reads: Vec<String> = fixture
                 .mock
@@ -1274,8 +1393,8 @@ async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread(
     };
 
     // A fixed validity window, because the core draws a random nonce for one it sets.
-    let mut from_address_balance = transfer_coin(vec![]);
-    *from_address_balance.expiration_mut() = TransactionExpiration::ValidDuring {
+    let mut balance_gas = transfer_coin(vec![]);
+    *balance_gas.expiration_mut() = TransactionExpiration::ValidDuring {
         min_epoch: Some(0),
         max_epoch: Some(1),
         min_timestamp: None,
@@ -1307,34 +1426,40 @@ async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread(
     );
     let call_framework = builder.finish();
     let missing_gas = Object::with_id_owner_for_testing(ObjectID::random(), fixture.sender);
-    // Each request, and whether the core answers it with a response.
+    // Each request, whether the core answers it with a response, and how many times the core
+    // runs its transaction: twice for one whose budget it estimates.
     let requests = [
         (
             "a transfer",
             request(fixture.transfer(recipient, vec![gas.clone()])),
             true,
+            1,
         ),
-        ("address balance gas", request(from_address_balance), true),
-        ("resolution", resolved(transfer_coin(vec![])), true),
+        ("address balance gas", request(balance_gas), true, 1),
+        ("resolution", resolved(transfer_coin(vec![])), true, 2),
         (
             "a clever abort",
             request(programmable(call_package.clone(), vec![gas.clone()])),
             true,
+            1,
         ),
         (
             "a resolved call into a user package",
             resolved(programmable(call_package, vec![])),
             true,
+            2,
         ),
         (
             "a resolved call into the framework",
             resolved(programmable(call_framework, vec![])),
             true,
+            2,
         ),
         (
             "a missing gas coin",
             request(fixture.transfer(recipient, vec![missing_gas])),
             false,
+            1,
         ),
     ];
 
@@ -1345,7 +1470,7 @@ async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread(
             ..config()
         });
         let mut run = Vec::new();
-        for (_, request, _) in &requests {
+        for (_, request, _, _) in &requests {
             let before = fixture.reads();
             let answer = fixture
                 .simulate(request.clone())
@@ -1359,27 +1484,40 @@ async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread(
     let [with_prefetch, without_prefetch] = runs.as_slice() else {
         unreachable!("one run with the prefetch and one without");
     };
-    for (
-        index,
-        (((case, _, answers), (with_answer, with_reads)), (without_answer, without_reads)),
-    ) in requests
+    let cases = requests
         .iter()
         .zip_debug_eq(with_prefetch)
-        .zip_debug_eq(without_prefetch)
-        .enumerate()
-    {
+        .zip_debug_eq(without_prefetch);
+    for (index, (((case, _, answers, executions), with), without)) in cases.enumerate() {
+        let (with_answer, with_reads) = with;
+        let (without_answer, without_reads) = without;
         assert_eq!(with_answer, without_answer, "{case}");
         assert_eq!(with_answer.is_ok(), *answers, "{case}: {with_answer:?}");
         // The first simulation of the service's epoch loads the Sui system package, which the
         // prefetch does not name, and blocks on its version and its row.
-        let blocking = if index == 0 { 2 } else { 0 };
+        let (blocking, misses) = if index == 0 { (2, 1) } else { (0, 0) };
         assert!(
-            with_reads.prefetch > 0 && with_reads.failures == 0 && with_reads.blocking == blocking,
+            (with_reads.requests, with_reads.prefetches) == (1, 1)
+                && with_reads.prefetch > 0
+                && with_reads.failures == 0
+                && with_reads.hits > 0
+                && (with_reads.blocking, with_reads.misses) == (blocking, misses)
+                && (blocking > 0 || with_reads.blocked_ms == 0.0),
             "{case}: {with_reads:?} with the prefetch"
         );
         assert!(
-            without_reads.prefetch == 0 && without_reads.blocking > blocking,
+            (without_reads.requests, without_reads.prefetches) == (1, 0)
+                && without_reads.prefetch == 0
+                && (without_reads.hits, without_reads.unused) == (0, 0)
+                && without_reads.blocking > blocking
+                && without_reads.misses > misses
+                && without_reads.blocked_ms > 0.0,
             "{case}: {without_reads:?} without the prefetch"
+        );
+        assert_eq!(
+            (with_reads.executions, without_reads.executions),
+            (*executions, *executions),
+            "{case}"
         );
     }
 }
