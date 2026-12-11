@@ -10,6 +10,7 @@ use crate::validator_client_monitor_config::ValidatorClientMonitorConfig;
 use crate::verifier_signing_config::VerifierSigningConfig;
 use anyhow::Result;
 use consensus_config::Parameters as ConsensusParameters;
+use fastcrypto::encoding::{Base64, Encoding};
 use mysten_common::fatal;
 use nonzero_ext::nonzero;
 use once_cell::sync::OnceCell;
@@ -67,6 +68,12 @@ pub struct NodeConfig {
     pub account_key_pair: KeyPairWithPath,
     #[serde(default = "default_key_pair")]
     pub network_key_pair: KeyPairWithPath,
+    /// Post-quantum key that goes with `network-key-pair`. Keep it as safe as that key: with it,
+    /// anyone who has seen this node's post-quantum cert can connect as this node wherever that
+    /// cert is taken. Until peers record this key, replacing it doesn't revoke the old one:
+    /// rotating `network-key-pair` on chain does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_network_key: Option<PqNetworkKeyWithPath>,
 
     pub db_path: PathBuf,
     #[serde(default = "default_grpc_address")]
@@ -1074,6 +1081,14 @@ impl NodeConfig {
         }
     }
 
+    pub fn pq_network_key(&self) -> Option<consensus_config::PqNetworkKey> {
+        self.pq_network_key.as_ref().map(|key| match key {
+            PqNetworkKeyWithPath::MlDsa44(seed) => {
+                consensus_config::PqNetworkKey::MlDsa44(seed.seed())
+            }
+        })
+    }
+
     pub fn protocol_public_key(&self) -> AuthorityPublicKeyBytes {
         self.protocol_key_pair().public().into()
     }
@@ -1909,6 +1924,72 @@ impl AuthorityKeyPairWithPath {
     }
 }
 
+/// The variant names the scheme.
+// ML-DSA-44 is the one scheme for now. Another one is a new variant here, in
+// `consensus_config::PqNetworkKey` and in `sui_tls::AuthPrivateKey`.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum PqNetworkKeyWithPath {
+    /// Base64 of the 32-byte ML-DSA-44 (FIPS 204) seed, in place or in a file.
+    #[serde(rename = "ml-dsa-44")]
+    MlDsa44(SeedWithPath),
+}
+
+// By hand so the seed never gets printed: the admin endpoint returns the node config's Debug.
+impl std::fmt::Debug for PqNetworkKeyWithPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MlDsa44(_) => f.write_str("MlDsa44(..)"),
+        }
+    }
+}
+
+/// A 32-byte seed as base64, either in place (`value`) or in a file (`path`).
+#[derive(Clone, Deserialize, Serialize)]
+pub struct SeedWithPath {
+    #[serde(flatten)]
+    location: SeedLocation,
+
+    #[serde(skip)]
+    seed: OnceCell<[u8; 32]>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum SeedLocation {
+    InPlace { value: String },
+    File { path: PathBuf },
+}
+
+impl SeedWithPath {
+    pub fn new(seed: [u8; 32]) -> Self {
+        Self {
+            location: SeedLocation::InPlace {
+                value: Base64::encode(seed),
+            },
+            seed: OnceCell::with_value(seed),
+        }
+    }
+
+    pub fn seed(&self) -> [u8; 32] {
+        // Keep the value out of the panic messages.
+        *self.seed.get_or_init(|| match &self.location {
+            SeedLocation::InPlace { value } => {
+                decode_seed(value).unwrap_or_else(|e| panic!("Invalid seed: {e}"))
+            }
+            SeedLocation::File { path } => std::fs::read_to_string(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|contents| decode_seed(&contents))
+                .unwrap_or_else(|e| panic!("Invalid seed file at path {:?}: {e}", path)),
+        })
+    }
+}
+
+fn decode_seed(base64: &str) -> Result<[u8; 32]> {
+    let bytes = Base64::decode(base64.trim()).map_err(|e| anyhow::anyhow!(e))?;
+    <[u8; 32]>::try_from(bytes)
+        .map_err(|bytes| anyhow::anyhow!("expected 32 bytes, got {}", bytes.len()))
+}
+
 /// Configurations which determine how we dump state debug info.
 /// Debug info is dumped when a node forks.
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
@@ -1975,6 +2056,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use consensus_config::PqNetworkKey;
     use fastcrypto::traits::KeyPair;
     use rand::{SeedableRng, rngs::StdRng};
     use sui_keys::keypair_file::{write_authority_keypair_to_file, write_keypair_to_file};
@@ -1984,7 +2066,8 @@ mod tests {
     use super::{
         AuthorityStorePruningConfig, ConsensusTransactionPoolConfig,
         DEFAULT_MAX_PENDING_USER_BYTES, DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
-        ExecutionTimeObserverConfig, Genesis, StateArchiveConfig,
+        ExecutionTimeObserverConfig, Genesis, PqNetworkKeyWithPath, SeedWithPath,
+        StateArchiveConfig,
     };
     use crate::NodeConfig;
 
@@ -2205,6 +2288,65 @@ mod tests {
             template.worker_key_pair().public(),
             worker_key_pair.public()
         );
+    }
+
+    // Base64 of [7; 32].
+    const PQ_SEED: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    fn fullnode_template_with(yaml: &str) -> NodeConfig {
+        const TEMPLATE: &str = include_str!("../data/fullnode-template.yaml");
+        serde_yaml::from_str(&format!("{TEMPLATE}\n{yaml}")).unwrap()
+    }
+
+    fn pq_seed(config: &NodeConfig) -> Option<[u8; 32]> {
+        config
+            .pq_network_key()
+            .map(|PqNetworkKey::MlDsa44(seed)| seed)
+    }
+
+    #[test]
+    fn pq_network_key_yaml() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{PQ_SEED}\n")).unwrap();
+
+        for location in [
+            format!("value: {PQ_SEED}"),
+            format!("path: {}", file.path().display()),
+        ] {
+            let config =
+                fullnode_template_with(&format!("pq-network-key:\n  ml-dsa-44:\n    {location}\n"));
+            assert_eq!(pq_seed(&config), Some([7; 32]), "{location}");
+        }
+    }
+
+    #[test]
+    fn pq_network_key_from_a_seed_round_trips() {
+        let mut config = fullnode_template_with("");
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new([7; 32])));
+
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains(&format!(
+            "pq-network-key:\n  ml-dsa-44:\n    value: {PQ_SEED}\n"
+        )));
+        let loaded: NodeConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(pq_seed(&loaded), Some([7; 32]));
+    }
+
+    #[test]
+    fn absent_pq_network_key_is_none_and_is_not_serialized() {
+        let config = fullnode_template_with("");
+        assert_eq!(pq_seed(&config), None);
+        assert!(
+            !serde_yaml::to_string(&config)
+                .unwrap()
+                .contains("pq-network-key")
+        );
+    }
+
+    #[test]
+    fn pq_network_key_debug_hides_the_seed() {
+        let key = PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new([7; 32]));
+        assert_eq!(format!("{:#?}", key), "MlDsa44(..)");
     }
 
     #[test]
