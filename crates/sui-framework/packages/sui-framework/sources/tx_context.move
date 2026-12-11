@@ -88,6 +88,14 @@ const TX_HASH_LENGTH: u64 = 32;
 /// Expected an tx hash of length 32, but found a different length
 const EBadTxHashLength: u64 = 0;
 
+#[test_only, allow(unused_const)]
+/// No object IDs have been created. Raised by the native function `last_created_id`.
+const ENoIDsCreated: u64 = 1;
+
+#[test_only, error(code = 100)]
+const EDuplicateTxHash: vector<u8> =
+    b"A `TxContext` was already created with this `tx_hash` in this test, which would create duplicate object IDs. Use `tx_context::dummy` or `tx_context::new_from_hint`, or get a `tx_hash` from `tx_context::unique_tx_hash_with_hint`";
+
 #[allow(unused_field)]
 /// Information about the transaction currently being executed.
 /// This cannot be constructed by a transaction--it is a privileged object created by
@@ -179,6 +187,7 @@ native fun native_gas_budget(): u64;
 
 #[test_only]
 /// Create a `TxContext` for testing. All fields can be provided.
+/// Aborts with `EDuplicateTxHash` if `tx_hash` was already used for a `TxContext` in this test.
 public fun create(
     sender: address,
     tx_hash: vector<u8>,
@@ -191,6 +200,7 @@ public fun create(
     sponsor: Option<address>,
 ): TxContext {
     assert!(tx_hash.length() == TX_HASH_LENGTH, EBadTxHashLength);
+    assert!(register_tx_hash(tx_hash), EDuplicateTxHash);
     replace(
         sender,
         tx_hash,
@@ -213,6 +223,7 @@ public fun create(
 
 #[test_only]
 /// Create a `TxContext` for testing
+/// Aborts with `EDuplicateTxHash` if `tx_hash` was already used for a `TxContext` in this test.
 public fun new(
     sender: address,
     tx_hash: vector<u8>,
@@ -236,6 +247,8 @@ public fun new(
 
 #[test_only]
 /// Create a `TxContext` for testing, with a potentially non-zero epoch number.
+/// The digest is `dummy_tx_hash_with_hint(hint)` the first time `hint` is used in a test, and a
+/// new unique digest after that.
 public fun new_from_hint(
     addr: address,
     hint: u64,
@@ -243,23 +256,29 @@ public fun new_from_hint(
     epoch_timestamp_ms: u64,
     ids_created: u64,
 ): TxContext {
-    new(addr, dummy_tx_hash_with_hint(hint), epoch, epoch_timestamp_ms, ids_created)
+    new(addr, unique_tx_hash_with_hint(hint), epoch, epoch_timestamp_ms, ids_created)
 }
 
 #[test_only]
-/// Create a dummy `TxContext` for testing
+/// Create a dummy `TxContext` for testing. Each call in a test uses a different digest.
 public fun dummy(): TxContext {
     let tx_hash = x"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532";
-    new(@0x0, tx_hash, 0, 0, 0)
+    new(@0x0, unique_tx_hash(tx_hash), 0, 0, 0)
 }
 
 #[test_only]
-/// Utility for creating 256 unique input hashes.
-/// These hashes are guaranteed to be unique given a unique `hint: u64`
+/// Utility for creating input hashes. The same `hint` always gives the same hash, so using a
+/// `hint` twice in a test with `new` or `create` aborts with `EDuplicateTxHash`.
 public fun dummy_tx_hash_with_hint(hint: u64): vector<u8> {
-    let mut tx_hash = std::bcs::to_bytes(&hint);
-    while (tx_hash.length() < TX_HASH_LENGTH) tx_hash.push_back(0);
-    tx_hash
+    // The BCS bytes of a `u256` have length `TX_HASH_LENGTH`
+    std::bcs::to_bytes(&(hint as u256))
+}
+
+#[test_only]
+/// Utility for creating unique input hashes for `new` and `create`. Each call in a test returns a
+/// different hash, which is `dummy_tx_hash_with_hint(hint)` if it is available.
+public fun unique_tx_hash_with_hint(hint: u64): vector<u8> {
+    unique_tx_hash(dummy_tx_hash_with_hint(hint))
 }
 
 #[test_only]
@@ -325,6 +344,15 @@ native fun replace(
     gas_budget: u64,
     sponsor: vector<address>,
 );
+
+#[test_only]
+/// Record `tx_hash` as used in this test. Returns false if it was already used.
+native fun register_tx_hash(tx_hash: vector<u8>): bool;
+
+#[test_only]
+/// Return `tx_hash` if it is not registered and was not returned by an earlier call, and a new
+/// unique hash otherwise. Does not register the result, so that `create` can.
+native fun unique_tx_hash(tx_hash: vector<u8>): vector<u8>;
 
 #[allow(unused_function)]
 /// Native function for deriving an ID via hash(tx_hash || ids_created)

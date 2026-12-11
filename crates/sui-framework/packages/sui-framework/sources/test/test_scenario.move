@@ -274,7 +274,7 @@ public fun begin(sender: address): Scenario {
 public fun begin_with_context(ctx_builder: TxContextBuilder): Scenario {
     let txn_number = 0;
     assert!(ctx_builder.rgp.is_some());
-    let hash = tx_context::dummy_tx_hash_with_hint(txn_number);
+    let hash = tx_context::unique_tx_hash_with_hint(txn_number);
     let clock_timestamp_ms = ctx_builder.clock_timestamp_ms;
     let ctx = (move ctx_builder).make_tx_context(hash);
     if (clock_timestamp_ms.is_some()) advance_clock(clock_timestamp_ms);
@@ -726,7 +726,7 @@ native fun deallocate_receiving_ticket_for_object(object_id: ID);
 
 fun start_tx(scenario: &mut Scenario, ctx_builder: TxContextBuilder) {
     scenario.txn_number = scenario.txn_number + 1;
-    let hash = tx_context::dummy_tx_hash_with_hint(scenario.txn_number);
+    let hash = tx_context::unique_tx_hash_with_hint(scenario.txn_number);
     scenario.ctx = ctx_builder.make_tx_context(hash);
 }
 
