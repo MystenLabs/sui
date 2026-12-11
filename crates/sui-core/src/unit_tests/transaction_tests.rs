@@ -1349,6 +1349,103 @@ async fn zk_multisig_test() {
     execute_transaction_assert_err(authority_state, transfer_transaction, vec![object_id]).await;
 }
 
+/// Builds a validator, and a function that builds a transfer from a 2-of-3 multisig over
+/// `keys()` given the indices of the signing members and the bitmap.
+async fn multisig_count_test_setup(
+    protocol_config: ProtocolConfig,
+) -> (Arc<AuthorityState>, impl Fn(&[usize], u16) -> Transaction) {
+    let keys = sui_types::utils::keys();
+    let multisig_pk = MultiSigPublicKey::new(
+        keys.iter().map(|kp| kp.public()).collect(),
+        vec![1, 1, 1],
+        2,
+    )
+    .unwrap();
+    let sender = SuiAddress::from(&multisig_pk);
+    let object_id = ObjectID::random();
+    let gas_object_id = ObjectID::random();
+    let authority_state = TestAuthorityBuilder::new()
+        .with_protocol_config(protocol_config)
+        .build()
+        .await;
+    for id in [object_id, gas_object_id] {
+        authority_state.insert_genesis_object(Object::with_id_owner_for_testing(id, sender));
+    }
+    let rgp = authority_state.reference_gas_price_for_testing().unwrap();
+    let object = authority_state.get_object(&object_id).unwrap();
+    let gas_object = authority_state.get_object(&gas_object_id).unwrap();
+    let data = TransactionData::new_transfer(
+        dbg_addr(2),
+        object.compute_full_object_reference(),
+        sender,
+        gas_object.compute_object_reference(),
+        rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        rgp,
+    );
+    let intent_message = IntentMessage::new(Intent::sui_transaction(), data.clone());
+    let sigs: Vec<_> = keys
+        .iter()
+        .map(|kp| {
+            GenericSignature::from(Signature::new_secure(&intent_message, kp))
+                .to_compressed()
+                .unwrap()
+        })
+        .collect();
+    let transaction = move |members: &[usize], bitmap| {
+        Transaction::from_generic_sig_data(
+            data.clone(),
+            vec![GenericSignature::MultiSig(MultiSig::insecure_new(
+                members.iter().map(|i| sigs[*i].clone()).collect(),
+                bitmap,
+                multisig_pk.clone(),
+            ))],
+        )
+    };
+    (authority_state, transaction)
+}
+
+#[sim_test]
+async fn test_multisig_signature_count_must_match_bitmap() {
+    let (authority_state, transaction) = multisig_count_test_setup(
+        ProtocolConfig::get_for_version(ProtocolVersion::new(147), Chain::Mainnet),
+    )
+    .await;
+
+    // The bitmap marks two members, and a third signature follows theirs.
+    let err =
+        handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multisig signature count 3 does not match bitmap member count 2"),
+        "{err}"
+    );
+    // The bitmap marks two members, and only one of them signed.
+    let err = handle_transaction_for_test(&authority_state, transaction(&[0], 0b011)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multisig signature count 1 does not match bitmap member count 2"),
+        "{err}"
+    );
+
+    handle_transaction_for_test(&authority_state, transaction(&[0, 1], 0b011)).unwrap();
+}
+
+/// Before the flag, verification pairs signatures with bitmap members as it always did, and
+/// reports the mismatch through `debug_fatal`, which panics in tests.
+// `debug_fatal` panics only when debug assertions are on.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(
+    expected = "zip_debug_eq: second iterator shorter than first (created at crates/sui-types/src/multisig.rs"
+)]
+async fn test_multisig_signature_count_unchecked_before_protocol_version_147() {
+    let (authority_state, transaction) = multisig_count_test_setup(
+        ProtocolConfig::get_for_version(ProtocolVersion::new(146), Chain::Unknown),
+    )
+    .await;
+    let _ = handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011));
+}
+
 async fn execute_transaction_assert_err(
     authority_state: Arc<AuthorityState>,
     txn: Transaction,

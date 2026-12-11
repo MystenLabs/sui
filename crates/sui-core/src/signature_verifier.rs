@@ -83,6 +83,9 @@ struct ZkLoginParams {
     pub validate_zklogin_public_identifier: bool,
     /// Flag to determine whether secp256r1 public keys in the SEC1 compact encoding are rejected.
     pub secp256r1_strict_public_keys: bool,
+    /// Flag to determine whether a multisig whose signature count differs from its bitmap is
+    /// rejected.
+    pub strict_multisig_signature_count: bool,
 }
 
 impl SignatureVerifier {
@@ -101,6 +104,7 @@ impl SignatureVerifier {
         additional_multisig_checks: bool,
         validate_zklogin_public_identifier: bool,
         secp256r1_strict_public_keys: bool,
+        strict_multisig_signature_count: bool,
         enable_address_aliases: bool,
     ) -> Self {
         Self {
@@ -131,6 +135,7 @@ impl SignatureVerifier {
                 additional_multisig_checks,
                 validate_zklogin_public_identifier,
                 secp256r1_strict_public_keys,
+                strict_multisig_signature_count,
             },
         }
     }
@@ -247,7 +252,8 @@ impl SignatureVerifier {
             self.zk_login_params.validate_zklogin_public_identifier,
         )
         .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
-        .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys);
+        .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys)
+        .with_strict_multisig_signature_count(self.zk_login_params.strict_multisig_signature_count);
         let indices = verify_sender_signed_data_message_signatures(
             signed_tx,
             self.committee.epoch(),

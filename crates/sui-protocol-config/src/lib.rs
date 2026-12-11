@@ -459,6 +459,7 @@ const MAINNET_USDB: &str =
 //              second of commit time.
 // Version 147: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
+//              Reject a multisig whose signature count differs from its bitmap.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -888,6 +889,10 @@ struct FeatureFlags {
     // in `ecdsa_r1::secp256r1_verify`.
     #[serde(skip_serializing_if = "is_false")]
     secp256r1_strict_public_keys: bool,
+
+    // Reject a multisig whose signature count differs from the number of members its bitmap marks.
+    #[serde(skip_serializing_if = "is_false")]
+    strict_multisig_signature_count: bool,
 
     // Use the refined transaction effects size estimate.
     #[serde(skip_serializing_if = "is_false")]
@@ -5243,6 +5248,7 @@ impl ProtocolConfig {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                     }
                     cfg.feature_flags.share_transaction_deny_config_v2 = true;
+                    cfg.feature_flags.strict_multisig_signature_count = true;
                 }
                 // Use this template when making changes:
                 //

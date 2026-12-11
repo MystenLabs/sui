@@ -48,13 +48,15 @@ pub struct VerifyParams {
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
     pub secp256r1_strict_public_keys: bool,
+    pub strict_multisig_signature_count: bool,
 }
 
-/// For verifiers with no protocol config, like keytool. Every bool flag but
-/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65, so a
-/// pass means the signature is valid, not that a network accepts the scheme.
-/// A zkLogin proof still cannot verify with these alone, since the JWK map is
-/// empty. Validators take the flags from the protocol config.
+/// For verifiers with no protocol config, like keytool. Every bool flag is on except
+/// `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
+/// mean that a network accepts the signature: the scheme may be disabled, and a multisig
+/// may carry signatures that its bitmap does not mark and that go unverified. A zkLogin
+/// proof still cannot verify with these alone, since the JWK map is empty. Validators take
+/// the flags from the protocol config.
 impl Default for VerifyParams {
     fn default() -> Self {
         Self {
@@ -70,8 +72,9 @@ impl Default for VerifyParams {
             zklogin_max_epoch_upper_bound_delta: None,
             additional_multisig_checks: true,
             validate_zklogin_public_identifier: true,
-            // Off: keys accepted before the flag must still verify.
+            // Off: signatures accepted before these flags must still verify.
             secp256r1_strict_public_keys: false,
+            strict_multisig_signature_count: false,
         }
     }
 }
@@ -102,6 +105,7 @@ impl VerifyParams {
             additional_multisig_checks,
             validate_zklogin_public_identifier,
             secp256r1_strict_public_keys: false,
+            strict_multisig_signature_count: false,
         }
     }
 
@@ -116,6 +120,13 @@ impl VerifyParams {
     /// `secp256r1_strict_public_keys` protocol flag.
     pub fn with_secp256r1_strict_public_keys(mut self, strict: bool) -> Self {
         self.secp256r1_strict_public_keys = strict;
+        self
+    }
+
+    /// Whether a multisig whose signature count differs from the number of members its bitmap
+    /// marks is rejected. Set from the `strict_multisig_signature_count` protocol flag.
+    pub fn with_strict_multisig_signature_count(mut self, strict: bool) -> Self {
+        self.strict_multisig_signature_count = strict;
         self
     }
 
@@ -243,8 +254,9 @@ fn multisig_denied_schemes(
     if is_denied(SignatureScheme::MultiSig) {
         return Ok(BTreeSet::from([SignatureScheme::MultiSig]));
     }
-    // Verification ignores signatures beyond the bitmap, so an unverified extra signature
-    // that uses an enabled scheme must not clear the denial.
+    // Without `strict_multisig_signature_count`, verification ignores signatures beyond the
+    // bitmap, so an unverified extra signature that uses an enabled scheme must not clear the
+    // denial.
     if member_sigs.len() != bitmap_len {
         return Err(SuiErrorKind::InvalidSignature {
             error: "Multisig bitmap does not match the number of signatures".to_string(),

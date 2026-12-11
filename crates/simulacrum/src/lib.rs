@@ -303,6 +303,7 @@ impl<R, S: store::SimulatorStore> Simulacrum<R, S> {
             additional_multisig_checks: config.additional_multisig_checks(),
             validate_zklogin_public_identifier: config.validate_zklogin_public_identifier(),
             secp256r1_strict_public_keys: config.secp256r1_strict_public_keys(),
+            strict_multisig_signature_count: config.strict_multisig_signature_count(),
             ..Default::default()
         }
     }
