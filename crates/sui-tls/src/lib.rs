@@ -108,6 +108,9 @@ pub struct TlsOptions {
     /// Take the cert of a key that is not the peer's Ed25519 one. It names no Ed25519 key, so it
     /// stands for the peer that has that key on record.
     pub auth_keys: bool,
+    /// Take only those: refuse every Ed25519 cert, so a peer without a key on record can't get
+    /// in. For once Ed25519 can't be trusted. Not used unless `auth_keys`.
+    pub auth_keys_only: bool,
     /// Our key of that kind. Its cert goes to peers that list the scheme, and they refuse it
     /// unless they have it on record for us. Not used unless `auth_keys`.
     pub auth_private_key: Option<AuthPrivateKey>,
@@ -151,8 +154,9 @@ impl TlsOptions {
             );
         }
 
-        let verifier =
-            ClientCertVerifier::new(allower, server_name.clone()).auth_keys(self.auth_keys);
+        let verifier = ClientCertVerifier::new(allower, server_name.clone())
+            .auth_keys(self.auth_keys)
+            .auth_keys_only(self.auth_keys_only);
         let provider = provider();
         let certs = self.certified_keys(private_key, &server_name, &provider);
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
@@ -180,7 +184,8 @@ impl TlsOptions {
         }
 
         let verifier = ServerCertVerifier::new(target_public_key, server_name.clone())
-            .auth_keys(self.auth_keys, target_auth_public_key);
+            .auth_keys(self.auth_keys, target_auth_public_key)
+            .auth_keys_only(self.auth_keys_only);
         let provider = provider();
         let tls_config = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -539,6 +544,7 @@ mod tests {
         rand::thread_rng().fill_bytes(&mut seed);
         TlsOptions {
             auth_keys,
+            auth_keys_only: false,
             auth_private_key: key.then_some(AuthPrivateKey::MlDsa44(seed)),
         }
     }
@@ -1127,6 +1133,12 @@ mod tests {
         rustls::Error::General("invalid certificate: not the key recorded for this peer".into())
     }
 
+    fn ed25519_refused() -> rustls::Error {
+        rustls::Error::General(
+            "invalid certificate: only the cert of a key on record is taken".into(),
+        )
+    }
+
     #[test]
     fn recorded_key_has_to_be_shown() {
         let keyed = Node::new(Some(with_key()));
@@ -1154,6 +1166,34 @@ mod tests {
             for no_auth in [TlsOptions::default(), options(false, true)] {
                 assert_eq!(checks(no_auth, &without_key, key.clone()), Ok(None));
             }
+        }
+    }
+
+    #[test]
+    fn auth_keys_only_refuses_every_ed25519_cert() {
+        let keyed = Node::new(Some(with_key()));
+        let without_key = Node::new(Some(auth_on()));
+        let old = Node::old();
+        let key = keyed.auth_public_key();
+        let only = |auth_keys| TlsOptions {
+            auth_keys_only: true,
+            ..options(auth_keys, false)
+        };
+
+        for checks in [client_checks as fn(_, &_, _) -> _, server_checks] {
+            assert_eq!(checks(only(true), &keyed, key.clone()), Ok(key.clone()));
+            assert_eq!(
+                checks(only(true), &keyed, None),
+                Err(not_the_recorded_key())
+            );
+            // With a record or without one, the cert of an Ed25519 key no longer gets a peer in.
+            for peer in [&without_key, &old] {
+                for recorded in [None, key.clone()] {
+                    assert_eq!(checks(only(true), peer, recorded), Err(ed25519_refused()));
+                }
+            }
+
+            assert_eq!(checks(only(false), &without_key, None), Ok(None));
         }
     }
 

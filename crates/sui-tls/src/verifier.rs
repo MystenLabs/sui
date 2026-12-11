@@ -138,6 +138,7 @@ pub struct ClientCertVerifier<A> {
     allower: A,
     name: String,
     auth_keys: bool,
+    auth_keys_only: bool,
 }
 
 impl<A> ClientCertVerifier<A> {
@@ -146,6 +147,7 @@ impl<A> ClientCertVerifier<A> {
             allower,
             name,
             auth_keys: false,
+            auth_keys_only: false,
         }
     }
 
@@ -153,6 +155,12 @@ impl<A> ClientCertVerifier<A> {
     /// Ed25519 for it.
     pub(crate) fn auth_keys(mut self, on: bool) -> Self {
         self.auth_keys = on;
+        self
+    }
+
+    /// With `on`, refuses the cert of every client's Ed25519 key. Not used unless `auth_keys`.
+    pub(crate) fn auth_keys_only(mut self, on: bool) -> Self {
+        self.auth_keys_only = on;
         self
     }
 }
@@ -200,6 +208,9 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
         // Step 1: Check this matches the key we expect
         let public_key = match cert_key(end_entity, self.auth_keys)? {
+            CertKey::Ed25519(_) if self.auth_keys && self.auth_keys_only => {
+                return Err(ed25519_refused());
+            }
             // A peer with a recorded key has to show it, or its Ed25519 key alone would still
             // get it in.
             CertKey::Ed25519(public_key)
@@ -262,6 +273,7 @@ pub struct ServerCertVerifier {
     public_key: Ed25519PublicKey,
     name: String,
     auth_keys: bool,
+    auth_keys_only: bool,
     /// Recorded for the server. If set, the server has to show it.
     auth_public_key: Option<AuthPublicKey>,
 }
@@ -272,6 +284,7 @@ impl ServerCertVerifier {
             public_key,
             name,
             auth_keys: false,
+            auth_keys_only: false,
             auth_public_key: None,
         }
     }
@@ -282,6 +295,12 @@ impl ServerCertVerifier {
     pub(crate) fn auth_keys(mut self, on: bool, recorded: Option<AuthPublicKey>) -> Self {
         self.auth_keys = on;
         self.auth_public_key = recorded.filter(|_| on);
+        self
+    }
+
+    /// With `on`, refuses the cert of the server's Ed25519 key. Not used unless `auth_keys`.
+    pub(crate) fn auth_keys_only(mut self, on: bool) -> Self {
+        self.auth_keys_only = on;
         self
     }
 
@@ -320,6 +339,9 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let shown = match cert_key(end_entity, self.auth_keys)? {
+            CertKey::Ed25519(_) if self.auth_keys && self.auth_keys_only => {
+                return Err(ed25519_refused());
+            }
             CertKey::Ed25519(public_key) if public_key != self.public_key => {
                 return Err(rustls::Error::General(format!(
                     "invalid certificate: {:?} is not the expected server public key",
@@ -448,6 +470,10 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
 
 fn not_the_recorded_key() -> rustls::Error {
     rustls::Error::General("invalid certificate: not the key recorded for this peer".into())
+}
+
+fn ed25519_refused() -> rustls::Error {
+    rustls::Error::General("invalid certificate: only the cert of a key on record is taken".into())
 }
 
 /// Extracts the public key from a certificate. A cert of a separate key names no Ed25519 key,
