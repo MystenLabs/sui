@@ -8,6 +8,7 @@ use super::{
     WorkloadBuilderInfo, WorkloadParams,
     workload::{MAX_GAS_FOR_TESTING, Workload, WorkloadBuilder},
 };
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::system_state_observer::SystemStateObserver;
@@ -18,7 +19,6 @@ use async_trait::async_trait;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::sync::Arc;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::get_key_pair;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{Command, Transaction, TransactionData};
 use sui_types::type_input::TypeInput;
@@ -133,7 +133,7 @@ impl WorkloadBuilder<dyn Payload> for LargeTransactionWorkloadBuilder {
     async fn generate_coin_config_for_payloads(&self) -> Vec<GasCoinConfig> {
         (0..self.num_payloads)
             .map(|_| {
-                let (address, keypair) = get_key_pair();
+                let (address, keypair) = new_account_key_pair();
                 GasCoinConfig {
                     amount: MAX_GAS_FOR_TESTING,
                     address,

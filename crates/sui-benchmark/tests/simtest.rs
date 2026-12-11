@@ -56,9 +56,11 @@ mod test {
     use sui_types::base_types::{
         AuthorityName, ConciseableName, ObjectID, SequenceNumber, SuiAddress,
     };
+    use sui_types::crypto::Signature;
     use sui_types::digests::TransactionDigest;
     use sui_types::effects::TransactionEffectsAPI;
     use sui_types::messages_checkpoint::VerifiedCheckpoint;
+    use sui_types::signature::GenericSignature;
     use sui_types::supported_protocol_versions::SupportedProtocolVersions;
     use sui_types::traffic_control::{FreqThresholdConfig, PolicyConfig, PolicyType};
     use sui_types::transaction::{TransactionDataAPI, TransactionKind};
@@ -199,6 +201,62 @@ mod test {
             .with_restart_delay_secs(1, 10);
         node_restarter.run();
         test_simulated_load(test_cluster, 60).await;
+    }
+
+    /// Runs the default load with half of the benchmark accounts signing with ML-DSA-65.
+    #[sim_test(config = "test_config()")]
+    async fn test_simulated_load_pq_accounts() {
+        sui_protocol_config::ProtocolConfig::poison_get_for_min_version();
+        sui_benchmark::account_key::set_pq_account_fraction(0.5);
+        let test_cluster = build_test_cluster(4, 0, 1).await;
+        test_simulated_load(test_cluster.clone(), 30).await;
+
+        let (mldsa65, ed25519) = count_checkpointed_signatures_by_scheme(&test_cluster);
+        info!("checkpointed user signatures: {mldsa65} ML-DSA-65, {ed25519} Ed25519");
+        assert!(
+            mldsa65 > 0,
+            "no ML-DSA-65 signed transaction was checkpointed"
+        );
+        assert!(
+            ed25519 > 0,
+            "no Ed25519 signed transaction was checkpointed"
+        );
+    }
+
+    fn count_checkpointed_signatures_by_scheme(test_cluster: &Arc<TestCluster>) -> (usize, usize) {
+        test_cluster.fullnode_handle.sui_node.with(|node| {
+            let state = node.state();
+            let checkpoint_store = state.get_checkpoint_store();
+            let highest = checkpoint_store
+                .get_highest_executed_checkpoint_seq_number()
+                .expect("checkpoint store read failed")
+                .expect("no executed checkpoints");
+
+            let mut mldsa65 = 0;
+            let mut ed25519 = 0;
+            for seq in 0..=highest {
+                let Some(contents) = checkpoint_store
+                    .get_full_checkpoint_contents_by_sequence_number(seq)
+                    .expect("checkpoint contents read failed")
+                else {
+                    continue;
+                };
+                for exec_data in contents.iter() {
+                    for signature in exec_data.transaction.tx_signatures() {
+                        match signature {
+                            GenericSignature::Signature(Signature::MLDSA65SuiSignature(_)) => {
+                                mldsa65 += 1
+                            }
+                            GenericSignature::Signature(Signature::Ed25519SuiSignature(_)) => {
+                                ed25519 += 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (mldsa65, ed25519)
+        })
     }
 
     /// Runs the large-transaction workload in isolation and asserts it generates load.

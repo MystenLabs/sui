@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::util::publish_basics_package;
@@ -14,7 +15,6 @@ use crate::{ExecutionEffects, ValidatorProxy};
 use async_trait::async_trait;
 use std::sync::Arc;
 use sui_test_transaction_builder::TestTransactionBuilder;
-use sui_types::crypto::{AccountKeyPair, get_key_pair};
 use sui_types::object::Owner;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
 use sui_types::{Identifier, SUI_RANDOMNESS_STATE_OBJECT_ID};
@@ -145,7 +145,7 @@ impl RandomnessWorkloadBuilder {
 #[async_trait]
 impl WorkloadBuilder<dyn Payload> for RandomnessWorkloadBuilder {
     async fn generate_coin_config_for_init(&self) -> Vec<GasCoinConfig> {
-        let (address, keypair) = get_key_pair::<AccountKeyPair>();
+        let (address, keypair) = new_account_key_pair();
         let keypair = Arc::new(keypair);
         vec![
             GasCoinConfig {
@@ -165,7 +165,7 @@ impl WorkloadBuilder<dyn Payload> for RandomnessWorkloadBuilder {
         let amount = MAX_GAS_IN_UNIT * self.rgp + ESTIMATED_COMPUTATION_COST;
         // Gas coins for running workload
         for _i in 0..self.num_payloads {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = new_account_key_pair();
             configs.push(GasCoinConfig {
                 amount,
                 address,

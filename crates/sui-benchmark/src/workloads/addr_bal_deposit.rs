@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::workloads::payload::{BatchExecutionResults, BatchedTransactionStatus, Payload};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::{AccountKeyPair, get_key_pair};
+use sui_types::crypto::SuiKeyPair;
 use sui_types::digests::ChainIdentifier;
 use sui_types::gas_coin::GAS;
 use sui_types::transaction::{Argument, Command, FundsWithdrawalArg, Transaction};
@@ -111,7 +112,7 @@ impl WorkloadBuilder<dyn Payload> for AddrBalDepositWorkloadBuilder {
         let amount = self.config.seed_amount + GAS_BUDGET + ESTIMATED_COMPUTATION_COST;
         (0..self.num_workers)
             .map(|_| {
-                let (address, keypair) = get_key_pair::<AccountKeyPair>();
+                let (address, keypair) = new_account_key_pair();
                 GasCoinConfig {
                     amount,
                     address,
@@ -269,7 +270,7 @@ pub struct AddrBalDepositPayload {
     target_addresses: Vec<SuiAddress>,
     deposit_amount: u64,
     sender: SuiAddress,
-    keypair: Arc<AccountKeyPair>,
+    keypair: Arc<SuiKeyPair>,
     chain_identifier: ChainIdentifier,
     system_state_observer: Arc<SystemStateObserver>,
     nonce_counter: Arc<AtomicU32>,

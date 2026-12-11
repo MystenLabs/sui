@@ -112,6 +112,11 @@ pub struct Opts {
     /// achieved TPS is below this threshold.
     #[clap(long, global = true)]
     pub min_tps: Option<f64>,
+
+    /// Fraction of the benchmark accounts that sign their transactions with ML-DSA-65. The
+    /// other accounts sign with Ed25519.
+    #[clap(long, default_value = "0.0", global = true, value_parser = parse_fraction)]
+    pub pq_account_fraction: f64,
 }
 
 #[derive(Debug, Clone, Parser, PartialEq, EnumString)]
@@ -304,6 +309,15 @@ pub enum RunSpec {
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [Interval::from_str("unbounded").unwrap()])]
         duration: Vec<Interval>,
     },
+}
+
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    let fraction: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&fraction) {
+        Ok(fraction)
+    } else {
+        Err(format!("fraction must be in [0, 1], got {s}"))
+    }
 }
 
 fn parse_gas_price_multiplier(s: &str) -> Result<f64, String> {

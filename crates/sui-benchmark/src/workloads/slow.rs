@@ -5,6 +5,7 @@ use super::{
     WorkloadBuilderInfo, WorkloadParams,
     workload::{MAX_GAS_FOR_TESTING, Workload, WorkloadBuilder},
 };
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::system_state_observer::{SystemState, SystemStateObserver};
@@ -22,7 +23,7 @@ use sui_types::{
     base_types::{ObjectRef, random_object_ref},
 };
 use sui_types::{base_types::ObjectID, object::Owner};
-use sui_types::{base_types::SuiAddress, crypto::get_key_pair, transaction::Transaction};
+use sui_types::{base_types::SuiAddress, transaction::Transaction};
 
 #[derive(Debug)]
 pub struct SlowTestPayload {
@@ -112,7 +113,7 @@ pub struct SlowWorkloadBuilder {
 impl WorkloadBuilder<dyn Payload> for SlowWorkloadBuilder {
     async fn generate_coin_config_for_init(&self) -> Vec<GasCoinConfig> {
         // Gas coin for publishing package
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = new_account_key_pair();
         vec![GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -124,7 +125,7 @@ impl WorkloadBuilder<dyn Payload> for SlowWorkloadBuilder {
         let mut configs = vec![];
         // Gas coins for running workload
         for _i in 0..self.num_payloads {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = new_account_key_pair();
             configs.push(GasCoinConfig {
                 amount: MAX_GAS_FOR_TESTING,
                 address,

@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::util::publish_basics_package;
@@ -482,7 +483,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         let mut configs = vec![];
 
         // Gas coin for publishing package
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = new_account_key_pair();
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -491,7 +492,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
 
         // Gas coins for creating counters
         for _i in 0..NUM_COUNTERS {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = new_account_key_pair();
             configs.push(GasCoinConfig {
                 amount: MAX_GAS_FOR_TESTING,
                 address,
@@ -500,7 +501,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         }
 
         // Gas coin for creating and freezing immutable object
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = new_account_key_pair();
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -519,7 +520,7 @@ impl WorkloadBuilder<dyn Payload> for RandomizedTransactionWorkloadBuilder {
         // Gas coins for running workload
         // Each payload needs `concurrency` gas objects for concurrent transactions
         for _i in 0..self.num_payloads {
-            let (address, keypair): (SuiAddress, AccountKeyPair) = get_key_pair();
+            let (address, keypair) = new_account_key_pair();
             let keypair = Arc::new(keypair);
             for _j in 0..self.concurrency {
                 configs.push(GasCoinConfig {

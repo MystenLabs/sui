@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::new_account_key_pair;
 use async_trait::async_trait;
 use mysten_common::ZipDebugEqIteratorExt;
 use rand::seq::IteratorRandom;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_transfer_object_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::WorkloadBuilder;
 use crate::workloads::workload::{
@@ -19,10 +21,9 @@ use crate::workloads::workload::{
 };
 use crate::workloads::{Gas, GasCoinConfig, WorkloadBuilderInfo, WorkloadParams};
 use crate::{ExecutionEffects, ValidatorProxy};
-use sui_core::test_utils::make_transfer_object_transaction;
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
-    crypto::{AccountKeyPair, get_key_pair},
+    crypto::SuiKeyPair,
     transaction::Transaction,
 };
 
@@ -152,8 +153,8 @@ impl WorkloadBuilder<dyn Payload> for TransferObjectWorkloadBuilder {
         // gas for payloads
         let mut payload_configs = vec![];
         for _i in 0..self.num_transfer_accounts {
-            let (address, keypair) = get_key_pair();
-            let cloned_keypair: Arc<AccountKeyPair> = Arc::new(keypair);
+            let (address, keypair) = new_account_key_pair();
+            let cloned_keypair: Arc<SuiKeyPair> = Arc::new(keypair);
             address_map.insert(address, cloned_keypair.clone());
             for _j in 0..self.num_payloads {
                 payload_configs.push(GasCoinConfig {

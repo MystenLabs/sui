@@ -54,6 +54,7 @@ use tokio::sync::Barrier;
 #[tokio::main]
 async fn main() -> Result<()> {
     let opts: Opts = Opts::parse();
+    sui_benchmark::account_key::set_pq_account_fraction(opts.pq_account_fraction);
     let min_tps = opts.min_tps;
 
     // TODO: query the network for the current protocol version.

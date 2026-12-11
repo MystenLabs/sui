@@ -3,8 +3,10 @@
 
 use crate::ExecutionEffects;
 use crate::ValidatorProxy;
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_transfer_object_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::{
     ESTIMATED_COMPUTATION_COST, ExpectedFailureType, MAX_GAS_FOR_TESTING, STORAGE_COST_PER_COIN,
@@ -17,11 +19,11 @@ use rand::seq::IteratorRandom;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use sui_core::test_utils::make_transfer_object_transaction;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::{AccountKeyPair, Ed25519SuiSignature};
+use sui_types::crypto::Ed25519SuiSignature;
+use sui_types::crypto::SuiKeyPair;
 use sui_types::signature::GenericSignature;
-use sui_types::{base_types::ObjectRef, crypto::get_key_pair, transaction::Transaction};
+use sui_types::{base_types::ObjectRef, transaction::Transaction};
 use tracing::debug;
 
 #[derive(Debug, Clone)]
@@ -159,8 +161,8 @@ impl WorkloadBuilder<dyn Payload> for ExpectedFailureWorkloadBuilder {
         // gas for payloads
         let mut payload_configs = vec![];
         for _i in 0..self.num_transfer_accounts {
-            let (address, keypair) = get_key_pair();
-            let cloned_keypair: Arc<AccountKeyPair> = Arc::new(keypair);
+            let (address, keypair) = new_account_key_pair();
+            let cloned_keypair: Arc<SuiKeyPair> = Arc::new(keypair);
             address_map.insert(address, cloned_keypair.clone());
             for _j in 0..self.num_payloads {
                 payload_configs.push(GasCoinConfig {

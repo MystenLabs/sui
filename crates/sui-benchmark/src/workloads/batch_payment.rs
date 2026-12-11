@@ -1,9 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::new_account_key_pair;
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_pay_sui_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::{ESTIMATED_COMPUTATION_COST, WorkloadBuilder};
 use crate::workloads::workload::{ExpectedFailureType, STORAGE_COST_PER_COIN, Workload};
@@ -12,14 +14,12 @@ use crate::{ExecutionEffects, ValidatorProxy};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use sui_core::test_utils::make_pay_sui_transaction;
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::digests::ObjectDigest;
 use sui_types::gas_coin::MIST_PER_SUI;
 use sui_types::object::Owner;
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
-    crypto::get_key_pair,
     transaction::Transaction,
 };
 use tracing::{debug, error};
@@ -183,7 +183,7 @@ impl WorkloadBuilder<dyn Payload> for BatchPaymentWorkloadBuilder {
         );
         (0..self.num_payloads)
             .map(|_| {
-                let (address, keypair) = get_key_pair();
+                let (address, keypair) = new_account_key_pair();
                 GasCoinConfig {
                     amount,
                     address,
@@ -259,7 +259,7 @@ impl Workload<dyn Payload> for BatchPaymentWorkload {
             state.add_account(addr, key, gas_coin, objs);
             // add empty accounts for `addr` to transfer to
             for _ in 0..self.batch_size - 1 {
-                let (a, key) = get_key_pair();
+                let (a, key) = new_account_key_pair();
                 // we'll replace this after the first send
                 let gas = DUMMY_GAS;
                 state.add_account(a, Arc::new(key), gas, Vec::new());
