@@ -17,6 +17,7 @@ use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
 use sui_types::traffic_control::ClientIdSource;
 
+use crate::SimulateTransactionConfig;
 use crate::WatermarkSource;
 
 const DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS: u64 = 30_000;
@@ -1033,6 +1034,18 @@ impl KvRpcConfig {
             .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_PACKAGE_CACHE_BYTES)
     }
 
+    /// How [`crate::KvRpcServer::start_service`] serves `SimulateTransaction`, or `None` if this
+    /// replica does not serve it.
+    pub fn simulate_transaction_config(&self) -> Option<SimulateTransactionConfig> {
+        self.enable_simulate_transaction()
+            .then(|| SimulateTransactionConfig {
+                max_concurrency: self.simulate_transaction_max_concurrency(),
+                timeout: self.simulate_transaction_timeout(),
+                read_timeout: self.simulate_transaction_read_timeout(),
+                package_cache_bytes: self.simulate_transaction_package_cache_bytes(),
+            })
+    }
+
     /// TLS identity, when both cert and key are set and non-empty.
     pub fn tls_identity(&self) -> anyhow::Result<Option<tonic::transport::Identity>> {
         let (Some(cert), Some(key)) = (self.tls_cert.as_deref(), self.tls_key.as_deref()) else {
@@ -1732,6 +1745,7 @@ render-ahead = 3
             Duration::from_secs(5)
         );
         assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 128 << 20);
+        assert_eq!(cfg.simulate_transaction_config(), None);
 
         let cfg: KvRpcConfig = toml::from_str(
             "enable-simulate-transaction = true\n\
@@ -1753,6 +1767,15 @@ render-ahead = 3
             Duration::from_millis(250)
         );
         assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 1024);
+        assert_eq!(
+            cfg.simulate_transaction_config(),
+            Some(SimulateTransactionConfig {
+                max_concurrency: 3,
+                timeout: Duration::from_millis(2_500),
+                read_timeout: Duration::from_millis(250),
+                package_cache_bytes: 1024,
+            })
+        );
         cfg.validate().unwrap();
     }
 

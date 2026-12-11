@@ -376,7 +376,8 @@ mod tests {
         (client, server)
     }
 
-    /// A checker for a chain whose identifier is the default, as a test chain's is.
+    /// A checker for the chain whose identifier is the default, which each valid expiration in
+    /// these tests names.
     fn checker() -> TransactionChecker {
         TransactionChecker::new(ChainIdentifier::default())
     }

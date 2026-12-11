@@ -380,7 +380,7 @@ pub struct ExecuteTransactionConfig {
 }
 
 /// How [`KvRpcServer::start_service`] serves `SimulateTransaction`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimulateTransactionConfig {
     /// How many requests may run at once. See
     /// [`KvRpcConfig::simulate_transaction_max_concurrency`].
@@ -569,13 +569,15 @@ impl KvRpcServer {
         )
     }
 
-    /// Construct a KvRpcServer backed by a local BigTable emulator with explicit
-    /// ledger-history and per-stage configuration. Tests use this to exercise
-    /// scan-budget / read-size behaviour (e.g. small `tx_seq_digest` reads)
-    /// against a modest synthetic dataset.
+    /// Construct a KvRpcServer backed by a local BigTable emulator with explicit ledger-history and
+    /// per-stage configuration. Tests use this to exercise scan-budget / read-size behavior (e.g.
+    /// small `tx_seq_digest` reads) against a modest synthetic dataset. `chain_id` names the chain
+    /// whose data the emulator holds: the remote constructor reads it from the genesis checkpoint,
+    /// which a synthetic dataset may not have.
     pub async fn new_local_with_config(
         host: String,
         instance_id: String,
+        chain_id: ChainIdentifier,
         server_version: Option<ServerVersion>,
         ledger_history: LedgerHistoryConfig,
         request_bigtable_concurrency: usize,
@@ -590,7 +592,7 @@ impl KvRpcServer {
         let metrics = KvRpcMetrics::new(&Registry::default());
         Self::init(
             client,
-            ChainIdentifier::from(sui_types::digests::CheckpointDigest::default()),
+            chain_id,
             server_version,
             alpha_features,
             metrics,
@@ -869,6 +871,7 @@ mod tests {
         KvRpcServer::new_local_with_config(
             bigtable.to_string(),
             "test".to_string(),
+            ChainIdentifier::default(),
             None,
             v2_ledger_history(),
             KvRpcConfig::default().request_bigtable_concurrency(),
