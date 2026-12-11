@@ -27,7 +27,6 @@ use crate::ledger_history::query_options::{
 pub struct StateReader {
     inner: Arc<dyn RpcStateReader>,
     package_cache: PackageCache,
-    trust_immutable_package_cache: bool,
 }
 
 impl StateReader {
@@ -35,18 +34,6 @@ impl StateReader {
         Self {
             inner,
             package_cache: PackageCache::new(),
-            trust_immutable_package_cache: true,
-        }
-    }
-
-    /// Constructs a live-state reader whose [`PackageCache`] always re-checks the backing store
-    /// before reusing parsed non-system packages, so an end-of-epoch revert of an uncommitted
-    /// package cannot leave a stale entry cached.
-    pub fn new_live(inner: Arc<dyn RpcStateReader>) -> Self {
-        Self {
-            inner,
-            package_cache: PackageCache::new(),
-            trust_immutable_package_cache: false,
         }
     }
 
@@ -58,9 +45,6 @@ impl StateReader {
         &self.package_cache
     }
 
-    pub(crate) fn trust_immutable_package_cache(&self) -> bool {
-        self.trust_immutable_package_cache
-    }
     #[tracing::instrument(skip(self))]
     pub fn get_committee(&self, epoch: EpochId) -> Option<ValidatorCommittee> {
         self.inner
@@ -525,8 +509,8 @@ pub enum NotServedHereCause {
     NoRpcIndexes,
     /// A kv-rpc `enable-*` flag the request needs is off.
     DisabledByConfig,
-    /// The node's live state includes data the network has not certified yet, and the request
-    /// asks for certified data: a validator's live-state read at the `certified` finality level.
+    /// The node streams data the network has not certified yet, and the request asks for certified
+    /// data: a validator subscription at the `certified` finality level.
     UncertifiedLiveState,
 }
 

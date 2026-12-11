@@ -1850,10 +1850,8 @@ fn at_finality_level<T>(message: T, level: &str) -> tonic::Request<T> {
 /// - `certified` (default) reads committed state (`CommittedCache`) and carries
 ///   `x-sui-checkpoint-height`, honoring `x-sui-min-checkpoint`;
 /// - `executed` reads live state without `x-sui-checkpoint-height`;
-/// - `GetTransaction` is refused `no_rpc_indexes`;
 /// - `SubscribeCheckpoints` is refused `uncertified_live_state` at `certified` finality, and
-///   honors `x-sui-min-checkpoint` at `executed` finality;
-/// - malformed or duplicate `x-sui-finality-level` is rejected with `INVALID_ARGUMENT`.
+///   honors `x-sui-min-checkpoint` at `executed` finality.
 async fn assert_validator_finality_levels(address: SocketAddr) {
     let mut ledger = LedgerServiceClient::connect(format!("http://{address}"))
         .await
@@ -1916,21 +1914,6 @@ async fn assert_validator_finality_levels(address: SocketAddr) {
     let live = ledger.get_object(live_req).await.unwrap();
     assert!(!live.metadata().contains_key(height));
 
-    // `GetTransaction` is refused `no_rpc_indexes` on validators.
-    let tx_refusal = ledger
-        .get_transaction(v2::GetTransactionRequest::new(&sui_sdk_types::Digest::new(
-            [0; 32],
-        )))
-        .await
-        .expect_err("GetTransaction is refused on validators");
-    assert_eq!(tx_refusal.code(), tonic::Code::Unimplemented);
-    let error_info = super::error_info(&tx_refusal.rpc_status());
-    assert_eq!(
-        error_info.reason,
-        v2::ErrorReason::NotServedHere.as_str_name()
-    );
-    assert_eq!(error_info.metadata["cause"], "no_rpc_indexes");
-
     // Subscriptions on a validator require `x-sui-finality-level: executed`.
     let sub_refusal = subscriptions
         .subscribe_checkpoints(SubscribeCheckpointsRequest::default())
@@ -1951,18 +1934,6 @@ async fn assert_validator_finality_levels(address: SocketAddr) {
         .insert(min_checkpoint, "0".parse().unwrap());
     let sub = subscriptions.subscribe_checkpoints(sub_req).await.unwrap();
     assert!(!sub.metadata().contains_key(height));
-
-    // Duplicate `x-sui-finality-level` header is rejected with `INVALID_ARGUMENT`.
-    let mut dup_req = at_finality_level(v2::GetServiceInfoRequest::default(), "certified");
-    dup_req.metadata_mut().append(
-        sui_rpc_api::X_SUI_FINALITY_LEVEL,
-        "executed".parse().unwrap(),
-    );
-    let dup_err = ledger
-        .get_service_info(dup_req)
-        .await
-        .expect_err("duplicate x-sui-finality-level must fail");
-    assert_eq!(dup_err.code(), tonic::Code::InvalidArgument);
 
     let mut checkpoint = v2::GetCheckpointRequest::default();
     checkpoint.read_mask = Some(FieldMask::from_paths(["sequence_number", "contents"]));

@@ -108,7 +108,7 @@ pub struct RpcService {
     /// Set by [`RpcService::with_monotonic_reads`].
     height_changes: Option<monotonic_read::HeightChanges>,
     /// Set by [`RpcService::with_monotonic_reads`]: the router honors `x-sui-min-checkpoint`,
-    /// and its wait layer stamps the answers to requests that carry it.
+    /// and its wait layer stamps every `certified` answer, with or without the header.
     honors_min_checkpoint: bool,
     /// Set by [`RpcService::with_metrics`]. The monotonic-read metrics are registered in it only
     /// when the router honors `x-sui-min-checkpoint`, so a server that ignores the header does not
@@ -145,7 +145,7 @@ impl RpcService {
     /// Registers the live-state reader used for `x-sui-finality-level: executed` requests,
     /// `ExecuteTransaction`, and validator subscriptions. Without this, all reads use `reader`.
     pub fn with_live_reader(&mut self, reader: Arc<dyn RpcStateReader>) {
-        self.live_reader = Some(StateReader::new_live(reader));
+        self.live_reader = Some(StateReader::new(reader));
     }
 
     /// Returns a clone whose `reader` serves live (dirty + committed) state and whose

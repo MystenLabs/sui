@@ -21,10 +21,11 @@ pub enum MethodGroup {
     /// subscription service has delivered the floor, since a new subscription starts after the
     /// last checkpoint delivered.
     Streams,
-    /// `SimulateTransaction`: runs against the node's live state, and its gas selection reads the
-    /// owned-object index.
+    /// `SimulateTransaction`: runs against the node's committed state (live state at `executed`
+    /// finality), and its gas selection reads the owned-object index.
     Simulation,
-    /// `SignatureVerificationService`: reads only the node's live state.
+    /// `SignatureVerificationService`: reads only the node's current state: committed state, or
+    /// live state at `executed` finality.
     NonLedger,
 }
 

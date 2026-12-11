@@ -409,9 +409,7 @@ impl Admission {
         if current >= floor {
             return Ok(Some(self.admitted(floor)));
         }
-        if floor - current > self.max_lag
-            && !self.stores_within_lag(group, floor, current, self.max_lag)
-        {
+        if floor - current > self.max_lag && !self.stores_within_lag(group, floor, current) {
             return Err(self.refuse_floor(group, "behind_max_lag", floor, current));
         }
 
@@ -432,26 +430,20 @@ impl Admission {
             GroupHeight::NotReady(cause) => Err(self.refuse_not_ready(group, cause)),
         }
     }
-    /// Whether `group`'s height read from the stores now is within `max_lag` of `floor`,
+    /// Whether `group`'s height read from the stores now is within `self.max_lag` of `floor`,
     /// though its published height `published` is not. The heights task publishes each height
     /// after it reads the stores, so a published height can trail them for a moment; a request
     /// that only this delay puts out of reach waits for the next publish instead of being
-    /// refused. A gap of more than twice `max_lag` is the replica being behind, and is not worth
-    /// the reads.
-    fn stores_within_lag(
-        &self,
-        group: MethodGroup,
-        floor: u64,
-        published: u64,
-        max_lag: u64,
-    ) -> bool {
-        if floor - published > max_lag.saturating_mul(2) {
+    /// refused. A gap of more than twice `self.max_lag` is the replica being behind, and is not
+    /// worth the reads.
+    fn stores_within_lag(&self, group: MethodGroup, floor: u64, published: u64) -> bool {
+        if floor - published > self.max_lag.saturating_mul(2) {
             return false;
         }
         let Some(GroupHeight::Ready(now)) = self.store.group_height_now(group) else {
             return false;
         };
-        let within = floor.saturating_sub(now) <= max_lag;
+        let within = floor.saturating_sub(now) <= self.max_lag;
         if within && let Some(metrics) = &self.metrics {
             metrics
                 .stale_published_heights
@@ -469,16 +461,15 @@ impl Admission {
         }
     }
 
-    /// Stamps an answer to a request for the method with `entry` with `watermark`, the execution
-    /// watermark read after the answer, and its epoch and timestamps.
+    /// Stamps an answer to a request for the method with `entry` with `committed`, the committed
+    /// checkpoint height read after the handler, and its epoch and timestamps.
     ///
-    /// When the watermark is the last checkpoint X of epoch E, the change-epoch transaction in X
-    /// may already have put live state in epoch E + 1. Data at X can describe epoch E + 1, so
-    /// most answers keep X. An answer of a method that can call epoch E + 1 or its protocol
-    /// config the current one, or judge a request against it
-    /// (`MethodEntry::reports_current_epoch`), is stamped X + 1: a client that raises its floor
-    /// from it waits for the node to start epoch E + 1. The node may not hold X + 1's summary
-    /// yet, so the headers carry epoch E + 1 and X's timestamp.
+    /// When `committed` is the last checkpoint X of epoch E, the change-epoch transaction in X has
+    /// put committed state in epoch E + 1. Data at X can describe epoch E + 1, so most answers
+    /// keep X. An answer of a method that can call epoch E + 1 or its protocol config the current
+    /// one, or judge a request against it (`MethodEntry::reports_current_epoch`), is stamped
+    /// X + 1: a client that raises its floor from it waits for the node to start epoch E + 1. The
+    /// node may not hold X + 1's summary yet, so the headers carry epoch E + 1 and X's timestamp.
     fn stamp(&self, entry: MethodEntry, committed: u64, headers: &mut HeaderMap) {
         let group = entry.group;
         let summary = self.store.checkpoint_summary(committed);
@@ -586,9 +577,9 @@ impl MonotonicReadMetrics {
                  the floor to wait), not_ready and not_served_here (with their cause), and \
                  invalid_header. After the handler: handler_floor_not_reached, \
                  handler_not_ready and handler_not_served_here (with their cause) for refusals \
-                 the handler returns, not_served_here for an answer the layer replaces with a \
-                 refusal, and served_without_wait or served_after_wait for every other response, \
-                 including other errors. Outcomes after the handler are counted when it returns, \
+                 the handler returns, and served_without_wait or served_after_wait for every \
+                 other response, including other errors. Outcomes after the handler are counted \
+                 when it returns, \
                  so a request whose deadline or client ends it while it is held or while its \
                  handler runs is not counted.",
                 &["group", "outcome", "cause"],
@@ -661,7 +652,7 @@ impl MonotonicReadMetrics {
     }
 }
 
-/// Buckets, in checkpoints, of the histograms of how far the execution watermark leads the
+/// Buckets, in checkpoints, of the histograms of how far the committed checkpoint height leads the
 /// History height.
 const LEAD_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 50.0, 100.0, 1000.0,
@@ -788,18 +779,18 @@ mod tests {
     }
 
     /// A store whose highest committed checkpoint is `committed`.
-    fn store_at_watermark(committed: u64) -> Arc<TestStore> {
+    fn store_committed_at(committed: u64) -> Arc<TestStore> {
         let store = TestStore::default();
         *store.highest_committed_checkpoint.lock().unwrap() = committed;
         Arc::new(store)
     }
 
-    /// A store whose execution watermark is 9.
-    fn store_at_watermark_9() -> Arc<TestStore> {
-        store_at_watermark(9)
+    /// A store whose highest committed checkpoint is 9.
+    fn store_committed_at_9() -> Arc<TestStore> {
+        store_committed_at(9)
     }
 
-    /// [`respond_with`] over a store at watermark 9 and a service that answers `OK` and reads
+    /// [`respond_with`] over a store committed through 9 and a service that answers `OK` and reads
     /// nothing.
     async fn respond(
         heights: impl Into<GroupHeights>,
@@ -809,7 +800,7 @@ mod tests {
     ) -> http::Response<()> {
         respond_with(
             heights,
-            store_at_watermark_9(),
+            store_committed_at_9(),
             has_rpc_indexes,
             path,
             headers,
@@ -854,11 +845,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn response_records_how_long_the_request_was_held() {
         let heights = &heights(Some(4));
-        // The watermark is at the executed checkpoint: no checkpoint is in execution.
         let held = |floor: &'static str| async move {
             respond_with(
                 heights,
-                store_at_watermark(4),
+                store_committed_at(4),
                 true,
                 GET_CHECKPOINT,
                 &[(X_SUI_MIN_CHECKPOINT, floor)],
@@ -916,7 +906,7 @@ mod tests {
         let request = |committed: u64, max_lag: u64, floor: &'static str| async move {
             let layer = MonotonicReadLayer::new(
                 heights.into(),
-                store_at_watermark(committed),
+                store_committed_at(committed),
                 true,
                 false,
                 WAIT,
@@ -962,7 +952,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn published_height_behind_the_stores_waits_instead_of_refusing() {
         let heights = &heights(Some(4));
-        let store = store_at_watermark(4);
+        let store = store_committed_at(4);
         let request = |store: &Arc<TestStore>| {
             respond_with(
                 heights,
@@ -1032,14 +1022,14 @@ mod tests {
         assert_eq!(admitted(&response), None);
     }
 
-    /// Each unary answer is stamped with the execution watermark, and each listing stream with
-    /// the checkpoint its handler capped it at or the floor, whichever is higher, with or without
-    /// the header. Refusals and subscriptions carry no stamp.
+    /// Each certified unary answer is stamped with the committed checkpoint height, and each
+    /// listing stream with the checkpoint its handler capped it at or the floor, whichever is
+    /// higher, with or without the header. Refusals and subscriptions carry no stamp.
     #[tokio::test(start_paused = true)]
     async fn answers_are_stamped_and_refusals_are_not() {
         let heights_at_9 = &heights(Some(9));
         let heights = &heights(Some(4));
-        let store = store_at_watermark_9();
+        let store = store_committed_at_9();
         let respond = |path: &'static str, handler: Handler| {
             respond_with(
                 heights,
@@ -1139,8 +1129,9 @@ mod tests {
         assert_eq!(stamp(&response), None);
         assert_eq!(stamp(&respond(SUBSCRIBE, |_| tonic::Code::Ok).await), None);
 
-        // A request without the header is stamped as an opted-in one: a unary answer with the
-        // watermark, a listing with its listing height. A subscription carries no stamp.
+        // A request without the header is stamped as an opted-in one: a certified unary answer
+        // with the committed height, a listing with its listing height. A subscription carries no
+        // stamp.
         let plain = |path: &'static str| {
             respond_with(heights, store.clone(), true, path, &[], |_| tonic::Code::Ok)
         };
@@ -1152,11 +1143,11 @@ mod tests {
         assert_eq!(stamp(&plain(SUBSCRIBE).await), None);
     }
 
-    /// The execution watermark that stamps an answer is read after the handler returns, so it
-    /// covers every read the handler made.
+    /// The committed checkpoint height that stamps an answer is read after the handler returns, so
+    /// it covers every read the handler made.
     #[tokio::test(start_paused = true)]
-    async fn answers_are_stamped_with_the_watermark_read_after_the_handler() {
-        let store = store_at_watermark_9();
+    async fn answers_are_stamped_with_the_committed_height_read_after_the_handler() {
+        let store = store_committed_at_9();
         let handler = {
             let store = store.clone();
             move |_: &AdmittedFloor| {
@@ -1224,7 +1215,7 @@ mod tests {
             let metrics = Arc::new(MonotonicReadMetrics::new(&Registry::new()));
             let layer = MonotonicReadLayer::new(
                 (&heights(Some(4))).into(),
-                store_at_watermark_9(),
+                store_committed_at_9(),
                 true,
                 false,
                 WAIT,
@@ -1268,9 +1259,9 @@ mod tests {
             .collect()
     }
 
-    /// While the watermark is the last checkpoint of epoch 0 (9) and the node holds no summary
-    /// above it, an answer is stamped 9, in epoch 0, unless its method can call epoch 1 the
-    /// current one or judge a request against it: `GetEpoch`, `GetProtocolConfig`,
+    /// While the committed height is the last checkpoint of epoch 0 (9) and the node holds no
+    /// summary above it, an answer is stamped 9, in epoch 0, unless its method can call epoch 1
+    /// the current one or judge a request against it: `GetEpoch`, `GetProtocolConfig`,
     /// `SimulateTransaction` and `VerifySignature` answers are stamped with epoch 1's first
     /// checkpoint (10), with epoch 1 and checkpoint 9's timestamp.
     #[tokio::test(start_paused = true)]
@@ -1318,7 +1309,7 @@ mod tests {
         for status in [200, 404, 405, 415, 429, 503] {
             let layer = MonotonicReadLayer::new(
                 (&heights).into(),
-                store_at_watermark_9(),
+                store_committed_at_9(),
                 true,
                 false,
                 WAIT,
@@ -1467,7 +1458,7 @@ mod tests {
         let heights = heights(Some(4));
         let layer = MonotonicReadLayer::new(
             (&heights).into(),
-            store_at_watermark_9(),
+            store_committed_at_9(),
             true,
             false,
             WAIT,
@@ -1511,7 +1502,7 @@ mod tests {
             streams: streams.subscribe(),
             ..GroupHeights::from(&heights)
         };
-        let store = store_at_watermark(100);
+        let store = store_committed_at(100);
         let run = |path: &'static str, headers: &[(&str, &str)]| {
             let layer = MonotonicReadLayer::new(
                 validator_heights.clone(),

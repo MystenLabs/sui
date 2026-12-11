@@ -129,7 +129,7 @@ fn read_checkpoint(
     }
     // A checkpoint that is synced but not executed yet is not found. One looked up by digest is
     // not found by that digest: naming its sequence number can reveal a checkpoint above the
-    // execution watermark that an opted-in answer is stamped with.
+    // committed height that a certified answer is stamped with.
     let latest_executed = match store.get_latest_checkpoint() {
         Ok(summary) => summary.sequence_number,
         Err(error) => return (Some(sequence_number), Err(error.into())),

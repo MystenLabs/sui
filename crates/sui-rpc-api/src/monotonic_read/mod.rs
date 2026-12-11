@@ -63,10 +63,10 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonotonicReadWait(pub Duration);
 
-/// What the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
-/// extensions. The layer admits a request once its method group's height reaches the floor; a
-/// handler whose answers can depend on data that trails that height checks them against
-/// `history`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
+/// What [`MonotonicReadLayer`] admitted a request at, in the request's extensions. The layer
+/// admits a request once its method group's height reaches the floor; a handler whose answers can
+/// depend on data that trails that height checks them against `history`. Servers without the layer
+/// (`sui-fork`, `Simulacrum`) never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedFloor {
     pub floor: u64,

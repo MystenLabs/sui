@@ -151,24 +151,28 @@ pub struct RpcConfig {
     /// `http-address` unset or bind it to `127.0.0.1`.
     ///
     /// A request names the least settled data it accepts in the
-    /// `x-sui-finality-level` header. Served today:
+    /// `x-sui-finality-level` header:
     ///
-    /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` for
-    ///   checkpoints above the object pruning watermark.
-    /// - `executed`: also `SubscribeCheckpoints` (which streams each
-    ///   checkpoint once this validator has executed it, usually before
-    ///   certification), `SubscribeTransactions` and `SubscribeEvents` (which
-    ///   stream each transaction and its events as soon as this validator
-    ///   executes it, in causal completion order, with checkpoint-boundary
-    ///   watermarks), and reads of live state (`GetObject`, `BatchGetObjects`,
-    ///   `GetEpoch`, `GetProtocolConfig`, `GetPackage`, `GetDatatype`,
-    ///   `GetFunction`, `LookupName`, `ReverseLookupName`, `VerifySignature`).
+    /// - `certified` (the default): reads of checkpoint-committed state,
+    ///   stamped with `x-sui-checkpoint-height`: `GetServiceInfo`,
+    ///   `GetCheckpoint` for checkpoints above the object pruning watermark,
+    ///   `GetObject`, `BatchGetObjects`, `GetEpoch`, `GetProtocolConfig`,
+    ///   `GetPackage`, `GetDatatype`, `GetFunction`, `LookupName`,
+    ///   `ReverseLookupName` and `VerifySignature`.
+    /// - `executed`: the same reads of live state, which includes outputs the
+    ///   network has not certified yet, without `x-sui-checkpoint-height`; and
+    ///   `SubscribeCheckpoints` (which streams each checkpoint once this
+    ///   validator has executed it, usually before certification),
+    ///   `SubscribeTransactions` and `SubscribeEvents` (which stream each
+    ///   transaction and its events as soon as this validator executes it, in
+    ///   causal completion order, with checkpoint-boundary watermarks).
     ///
-    /// A method requested at a level it is not served at is refused with
-    /// `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), and
-    /// every other `sui.rpc` method with `UNIMPLEMENTED` / `NOT_SERVED_HERE`
-    /// (`no_rpc_indexes`). `TransactionExecutionService` is not mounted, so
-    /// its methods get a bare `UNIMPLEMENTED`.
+    /// A subscription at `certified` is refused with `UNIMPLEMENTED` /
+    /// `NOT_SERVED_HERE` (`uncertified_live_state`). `GetTransaction`,
+    /// `BatchGetTransactions` and every method that needs the rpc indexes are
+    /// refused with `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`no_rpc_indexes`).
+    /// `TransactionExecutionService` is not mounted, so its methods get a bare
+    /// `UNIMPLEMENTED`.
     ///
     /// The full design adds `ordered` streams of transactions as soon as
     /// consensus assigns them a checkpoint, before execution, and certified

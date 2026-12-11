@@ -3141,9 +3141,6 @@ async fn build_http_servers(
                 .get_checkpoint_store()
                 .subscribe_highest_executed_checkpoint(),
             index_progress: embedded_rpc_store.map(|embedded| embedded.index_progress()),
-            live_index_commits: embedded_rpc_store
-                .map(|embedded| embedded.live_index_commits())
-                .unwrap_or_default(),
         });
 
         if let Some(transaction_orchestrator) = transaction_orchestrator {
@@ -3264,9 +3261,13 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
-    let highest_committed_checkpoint = perpetual_tables
-        .get_highest_committed_checkpoint()?
-        .or_else(|| initial_subscription_tip.map(|tip| tip.checkpoint));
+    let highest_committed_checkpoint = match (
+        perpetual_tables.get_highest_committed_checkpoint()?,
+        initial_subscription_tip.map(|tip| tip.checkpoint),
+    ) {
+        (Some(committed), Some(executed)) => Some(committed.max(executed)),
+        (committed, executed) => committed.or(executed),
+    };
     let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
         SubscriptionService::build_for_locally_built_checkpoints(
             prometheus_registry,
@@ -3306,7 +3307,6 @@ async fn build_validator_rpc_router(
     rpc_service.with_monotonic_reads(sui_rpc_api::monotonic_read::HeightChanges {
         executed_checkpoint,
         index_progress: None,
-        live_index_commits: Vec::new(),
     });
     rpc_service.with_validator_role();
 
