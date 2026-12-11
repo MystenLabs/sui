@@ -1439,6 +1439,16 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
         ),
         ("tx_context", "replace", make_native!(tx_context::replace)),
         (
+            "tx_context",
+            "register_tx_hash",
+            make_native!(tx_context::register_tx_hash),
+        ),
+        (
+            "tx_context",
+            "unique_tx_hash",
+            make_native!(tx_context::unique_tx_hash),
+        ),
+        (
             "types",
             "is_one_time_witness",
             make_native!(types::is_one_time_witness),

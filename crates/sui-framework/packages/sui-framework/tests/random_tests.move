@@ -6,6 +6,7 @@ module sui::random_tests;
 
 use std::unit_test::assert_eq;
 use sui::bcs;
+use sui::hmac::hmac_sha3_256;
 use sui::random::{Self, Random};
 use sui::test_scenario;
 
@@ -32,6 +33,11 @@ fun random_test_basic_flow() {
     scenario.end();
 }
 
+// The seed of a generator that was just created with `ctx`
+fun expected_seed(random_bytes: vector<u8>, ctx: &TxContext): vector<u8> {
+    hmac_sha3_256(&random_bytes, &ctx.last_created_object_id().to_bytes())
+}
+
 #[test]
 fun test_new_generator() {
     let global_random1 = x"1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F";
@@ -52,6 +58,7 @@ fun test_new_generator() {
     );
     scenario.next_tx(@0x0);
     let gen1 = random_state.new_generator(scenario.ctx());
+    let seed1 = expected_seed(global_random1, scenario.ctx());
     test_scenario::return_shared(random_state);
     scenario.end();
 
@@ -65,6 +72,7 @@ fun test_new_generator() {
     );
     scenario.next_tx(@0x0);
     let gen2 = random_state.new_generator(scenario.ctx());
+    let seed2 = expected_seed(global_random1, scenario.ctx());
     test_scenario::return_shared(random_state);
     scenario.end();
 
@@ -78,13 +86,16 @@ fun test_new_generator() {
     );
     scenario.next_tx(@0x0);
     let gen3 = random_state.new_generator(scenario.ctx());
+    let seed3 = expected_seed(global_random2, scenario.ctx());
     let gen4 = random_state.new_generator(scenario.ctx());
     test_scenario::return_shared(random_state);
     scenario.end();
 
     assert!(gen1.generator_counter() == 0);
     assert!(gen1.generator_buffer().is_empty());
-    assert!(gen1.generator_seed() == gen2.generator_seed());
+    assert!(gen1.generator_seed() == &seed1);
+    assert!(gen2.generator_seed() == &seed2);
+    assert!(gen3.generator_seed() == &seed3);
     assert!(gen1.generator_seed() != gen3.generator_seed());
     assert!(gen3.generator_seed() != gen4.generator_seed());
 }
