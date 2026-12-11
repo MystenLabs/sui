@@ -512,6 +512,8 @@ impl SuiNode {
             prober_config.validate()?;
         }
         config.consensus_transaction_pool.validate()?;
+        // Reads the seed, so a bad one panics here and not when the node joins the committee.
+        let _ = config.pq_network_key();
 
         let mut config = config.clone();
         if config.supported_protocol_versions.is_none() {
@@ -649,6 +651,11 @@ impl SuiNode {
             backpressure_manager.clone(),
         );
 
+        let chain = match config.chain_override_for_testing {
+            Some(chain) => chain,
+            None => ChainIdentifier::from(*genesis.checkpoint().digest()).chain(),
+        };
+
         let auth_agg = {
             let safe_client_metrics_base = SafeClientMetricsBase::new(&prometheus_registry);
             Arc::new(ArcSwap::new(Arc::new(
@@ -660,15 +667,12 @@ impl SuiNode {
                         name: config.protocol_public_key(),
                         version: env!("CARGO_PKG_VERSION"),
                     },
+                    Some(chain),
                 ),
             )))
         };
 
         let chain_id = ChainIdentifier::from(*genesis.checkpoint().digest());
-        let chain = match config.chain_override_for_testing {
-            Some(chain) => chain,
-            None => ChainIdentifier::from(*genesis.checkpoint().digest()).chain(),
-        };
 
         let highest_executed_checkpoint = checkpoint_store
             .get_highest_executed_checkpoint_seq_number()
@@ -1076,6 +1080,7 @@ impl SuiNode {
                     epoch_store.epoch(),
                     epoch_store.epoch_start_state().get_consensus_committee(),
                     components.consensus_manager.clone(),
+                    tls_options(&config, epoch_store.protocol_config()),
                 );
             }
             Some(handle)
@@ -1593,6 +1598,7 @@ impl SuiNode {
                 epoch_store.epoch(),
                 epoch_store.epoch_start_state().get_consensus_committee(),
                 consensus_manager.clone(),
+                tls_options(&self.config, epoch_store.protocol_config()),
             );
         }
     }
@@ -1840,6 +1846,10 @@ impl SuiNode {
         inflight_slot_freed_notify: Arc<tokio::sync::Notify>,
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
     ) -> Result<(ValidatorGrpcServer, Option<AdmissionQueueContext>)> {
+        // Not re-read every epoch: the server is kept while the node stays a validator. Without
+        // our post-quantum key: clients of this server have no record of it, so they would
+        // refuse its cert.
+        let tls = sui_core::authority_client::tls_options(epoch_store.protocol_config());
         let overload_config = &config.authority_overload_config;
         let admission_queue =
             if transaction_pool_context.is_none() && overload_config.admission_queue_enabled {
@@ -1880,7 +1890,7 @@ impl SuiNode {
 
         server_builder = server_builder.add_service(ValidatorServer::new(validator_service));
 
-        let tls_config = sui_tls::create_rustls_server_config(
+        let tls_config = tls.server_config(
             config.network_key_pair().copy().private(),
             SUI_TLS_SERVER_NAME.to_string(),
         );
@@ -2962,6 +2972,17 @@ impl ValidatorGrpcServer {
                 ),
             }
         }
+    }
+}
+
+/// The address prober's TLS options. It drops the post-quantum key unless that's the key on
+/// record for us.
+fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
+    sui_tls::TlsOptions {
+        auth_private_key: config.pq_network_key().map(|pq_key| match pq_key {
+            consensus_config::PqNetworkKey::MlDsa44(seed) => sui_tls::AuthPrivateKey::MlDsa44(seed),
+        }),
+        ..sui_core::authority_client::tls_options(protocol_config)
     }
 }
 

@@ -4,14 +4,17 @@
 use fastcrypto::traits::KeyPair as _;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use rand::rngs::OsRng;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath};
 use sui_macros::sim_test;
 use sui_node::SuiNodeHandle;
 use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_swarm_config::genesis_config::{
     AccountConfig, DEFAULT_GAS_AMOUNT, ValidatorGenesisConfig, ValidatorGenesisConfigBuilder,
 };
+use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
@@ -131,6 +134,35 @@ async fn basic_reconfig_end_to_end_test() {
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(4)
         .build()
+        .await;
+    test_cluster.trigger_reconfiguration().await;
+}
+
+/// Liveness when only some validators have a `pq-network-key`, none of them on record: a
+/// transaction sent through the full node executes and every node reaches the next epoch.
+/// Doesn't see which certs were shown.
+#[sim_test]
+async fn validators_with_and_without_pq_keys_reach_the_next_epoch() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_tls_pq_auth_for_testing(true);
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    for (i, config) in network_config.validator_configs[..2].iter_mut().enumerate() {
+        let seed = SeedWithPath::new([i as u8 + 1; 32]);
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
         .await;
     test_cluster.trigger_reconfiguration().await;
 }

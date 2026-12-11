@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     fmt::{Display, Formatter},
     ops::{Index, IndexMut},
 };
@@ -9,7 +10,7 @@ use std::{
 use mysten_network::Multiaddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{AuthorityName, NetworkPublicKey, ProtocolPublicKey};
+use crate::{AuthorityName, NetworkPublicKey, PqNetworkPublicKey, ProtocolPublicKey};
 
 /// Committee of the consensus protocol is updated each epoch.
 pub type Epoch = u64;
@@ -181,6 +182,17 @@ impl Committee {
         &self.authorities[authority_index]
     }
 
+    /// Records the post-quantum network key of each authority in `keys`, by its network key.
+    pub fn with_pq_network_keys(
+        mut self,
+        keys: &BTreeMap<NetworkPublicKey, PqNetworkPublicKey>,
+    ) -> Self {
+        for authority in &mut self.authorities {
+            authority.pq_network_key = keys.get(&authority.network_key).cloned();
+        }
+        self
+    }
+
     pub fn authorities(&self) -> impl Iterator<Item = (AuthorityIndex, &Authority)> {
         self.authorities
             .iter()
@@ -247,6 +259,10 @@ pub struct Authority {
     pub protocol_key: ProtocolPublicKey,
     /// The authority's public key for TLS and as network identity.
     pub network_key: NetworkPublicKey,
+    /// The authority's post-quantum TLS key on record, if any. With `tls_pq_auth` on, peers take
+    /// only this key's cert from the authority, or only the cert of `network_key` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_network_key: Option<PqNetworkPublicKey>,
 }
 
 /// Each authority is uniquely identified by its AuthorityIndex in the Committee.
