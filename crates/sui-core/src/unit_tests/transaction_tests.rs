@@ -1407,7 +1407,7 @@ async fn multisig_count_test_setup(
 #[sim_test]
 async fn test_multisig_signature_count_must_match_bitmap() {
     let (authority_state, transaction) = multisig_count_test_setup(
-        ProtocolConfig::get_for_version(ProtocolVersion::new(147), Chain::Mainnet),
+        ProtocolConfig::get_for_version(ProtocolVersion::new(148), Chain::Mainnet),
     )
     .await;
 
@@ -1438,9 +1438,9 @@ async fn test_multisig_signature_count_must_match_bitmap() {
 #[should_panic(
     expected = "zip_debug_eq: second iterator shorter than first (created at crates/sui-types/src/multisig.rs"
 )]
-async fn test_multisig_signature_count_unchecked_before_protocol_version_147() {
+async fn test_multisig_signature_count_unchecked_before_protocol_version_148() {
     let (authority_state, transaction) = multisig_count_test_setup(
-        ProtocolConfig::get_for_version(ProtocolVersion::new(146), Chain::Unknown),
+        ProtocolConfig::get_for_version(ProtocolVersion::new(147), Chain::Unknown),
     )
     .await;
     let _ = handle_transaction_for_test(&authority_state, transaction(&[0, 1, 2], 0b011));

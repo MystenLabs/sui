@@ -3,7 +3,7 @@ source: crates/sui-swarm-config/tests/snapshot_tests.rs
 expression: genesis.sui_system_object().into_genesis_version_for_tooling()
 ---
 epoch: 0
-protocol_version: 147
+protocol_version: 148
 system_state_version: 1
 validators:
   total_stake: 20000000000000000
@@ -240,13 +240,13 @@ validators:
         next_epoch_worker_address: ~
         extra_fields:
           id:
-            id: "0x94afd44036ed04b25ad1c34762dbc1847e2fae6669bee925e5a419d1c179f9ce"
+            id: "0x7f83fee13ac67f62ed3b11d83ef21e64e6e4be4bd2ff3f52b5ba427c7dbaee26"
           size: 0
       voting_power: 10000
-      operation_cap_id: "0x8242737c8a46ef0b0d2c7bac8509852c83786f5c18e02cd576ba0f200e06b751"
+      operation_cap_id: "0x9ae7bfe4d6d37949930150d30965b2dd31c56cecf3b436a69015ea15bb29d73d"
       gas_price: 1000
       staking_pool:
-        id: "0xf2024d0fbe68a9a8b5efd26591a5b123c700783ffe4ba983c6258c9534e764b5"
+        id: "0xb0e240e4595bbd0310fee41dc0c01c342c315ae80b17103b4a3a713a878470c7"
         activation_epoch: 0
         deactivation_epoch: ~
         sui_balance: 20000000000000000
@@ -254,14 +254,14 @@ validators:
           value: 0
         pool_token_balance: 20000000000000000
         exchange_rates:
-          id: "0x0da9febc643bd55fefa7b87e648d94ec0d87fba762618d61e0523e72ebe251d8"
+          id: "0x069ce4b69e7521507b1be1f01dc084d2c4f5a80e3547ddeb9721311133e8f8e0"
           size: 1
         pending_stake: 0
         pending_total_sui_withdraw: 0
         pending_pool_token_withdraw: 0
         extra_fields:
           id:
-            id: "0x03dd992280fce59abf447f2d0c16366f13dd578f24ef04169a3e95c0b175cae1"
+            id: "0x80d9739af486546d544b5b9316a3860bc844e629a7f61e3ef0b6935e3d342faa"
           size: 0
       commission_rate: 200
       next_epoch_stake: 20000000000000000
@@ -269,27 +269,27 @@ validators:
       next_epoch_commission_rate: 200
       extra_fields:
         id:
-          id: "0xf3297d54b6571c0243186042d95ffbb577b023aec92ad2c177ffc364c781da4b"
+          id: "0x2836ab7895aaccaf539756781194d5428145082b93ed01fcb2aeefc6b7af1ada"
         size: 0
   pending_active_validators:
     contents:
-      id: "0x2ca5e39524e3da8d31d697157e0b3d9ab9a2c1cc120987b9ac569a8591141019"
+      id: "0xfd75f4f8ecba1091bee81f829259df24c3bb1d122048e8596a0f8722bb7b25b6"
       size: 0
   pending_removals: []
   staking_pool_mappings:
-    id: "0xfbe3c2bb09cf7e4eb93b97050ef8117cd3cb5834f748883ae774d6f6a94106de"
+    id: "0xeacd48c1ac590d4fc6c52e640dc9af770851c1b3deba4c8f9cb2dadff23a5758"
     size: 1
   inactive_validators:
-    id: "0x8845eefdb5e1a8a732ab46d0fdd98efdcd60c5abd31662fea3e11ca9c510273b"
+    id: "0x9c7ae5247efc443d7e3fff6ca25d2a9ce1949a2cd73caca73e8e3f699afb655d"
     size: 0
   validator_candidates:
-    id: "0xaeda78b1b17384b4e40fb1abb7c4c46ed26d185da5aca8bc0143cd428d8dbb42"
+    id: "0x9cd07c91eed1a0d35f6fcc9da6e46e092c035745ff56b15849df0d4f5cb7366a"
     size: 0
   at_risk_validators:
     contents: []
   extra_fields:
     id:
-      id: "0x7a3ce02774b3c84bd0f1158bace3b7448715bc8a36e38abd721edcbef067e76d"
+      id: "0x585768880a47107e993032bf3648002e7dfba27237084bbfa5ab2679fe4433e9"
     size: 0
 storage_fund:
   total_object_storage_rebates:
@@ -306,7 +306,7 @@ parameters:
   validator_low_stake_grace_period: 7
   extra_fields:
     id:
-      id: "0xa5d9cdc7e4ed5781d6c73552ec7dba2b6907dfc657e9d715d72ffddaeb13a9d0"
+      id: "0x78073b44d2656df1a722b2862a0d8d9e48d8a0f43dfd464eb97d32d41d2b76d9"
     size: 0
 reference_gas_price: 1000
 validator_report_records:
@@ -320,7 +320,7 @@ stake_subsidy:
   stake_subsidy_decrease_rate: 1000
   extra_fields:
     id:
-      id: "0x46c63cb634f66b48c0b48a250eec82eb53a68289694a43c091eebdeebd85b147"
+      id: "0xed804c3440d8ccb5b5931163dffa5e8caad35faed2871afac832cd54e909ab42"
     size: 0
 safe_mode: false
 safe_mode_storage_rewards:
@@ -332,5 +332,5 @@ safe_mode_non_refundable_storage_fee: 0
 epoch_start_timestamp_ms: 10
 extra_fields:
   id:
-    id: "0xf6a811fd9b8f9de116328e495d34cb8e394cc993e248e9d07f022240b65438bb"
+    id: "0x6c81cd31dd4a8a158ad0dfb85e3f8c756696f9f899473aa4a0ed03ca36300289"
   size: 0
