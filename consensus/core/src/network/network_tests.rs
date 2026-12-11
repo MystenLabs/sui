@@ -188,6 +188,55 @@ async fn send_and_receive_blocks_with_auth(
     );
 }
 
+/// With `tls_pq_auth_only`, validators with a key on record still reach each other, and one
+/// without a key on record reaches no one and no one reaches it.
+#[tokio::test]
+async fn pq_auth_only_leaves_out_validators_without_a_key() {
+    let (mut context, keys) = Context::new_for_test(4);
+    context.protocol_config.set_tls_pq_auth_for_testing(true);
+    context
+        .protocol_config
+        .set_tls_pq_auth_only_for_testing(true);
+    // Authorities 0 and 1 have their ML-DSA keys on record, 2 has none.
+    let seeds = [[7; 32], [8; 32]];
+    let recorded = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let sui_tls::AuthPublicKey::MlDsa44(public_key) =
+                sui_tls::AuthPrivateKey::MlDsa44(*seed).public_key();
+            (keys[i].0.public(), PqNetworkPublicKey::MlDsa44(public_key))
+        })
+        .collect();
+    context.committee = context.committee.clone().with_pq_network_keys(&recorded);
+
+    // The managers only hold the services weakly, so these keep them up.
+    let (mut clients, mut managers, mut services) = (vec![], vec![], vec![]);
+    for (i, (network_keypair, _)) in keys.iter().take(3).enumerate() {
+        let index = context.committee.to_authority_index(i).unwrap();
+        let pq_key = seeds.get(i).map(|seed| PqNetworkKey::MlDsa44(*seed));
+        let mut manager = TonicManager::new(
+            Arc::new(context.clone().with_authority_index(index)),
+            network_keypair.clone().with_pq_key(pq_key),
+        );
+        let service = service_with_own_blocks();
+        clients.push(manager.validator_client());
+        manager.start_validator_server(service.clone()).await;
+        managers.push(manager);
+        services.push(service);
+    }
+
+    let block = VerifiedBlock::new_for_test(TestBlock::new(9, 0).build());
+    let send = |from: usize, to: usize| {
+        let to = context.committee.to_authority_index(to).unwrap();
+        clients[from].send_block(to, &block, Duration::from_secs(5))
+    };
+    send(0, 1).await.unwrap();
+    send(1, 0).await.unwrap();
+    send(2, 0).await.unwrap_err();
+    send(0, 2).await.unwrap_err();
+}
+
 #[rstest]
 #[tokio::test]
 async fn subscribe_and_receive_blocks(

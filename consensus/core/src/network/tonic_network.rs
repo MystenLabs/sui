@@ -51,7 +51,7 @@ use crate::{
             consensus_service_server::ConsensusServiceServer,
             observer_service_server::ObserverServiceServer,
         },
-        tonic_tls::{auth_public_key, certificate_server_name, tls_options},
+        tonic_tls::{auth_public_key, certificate_server_name, tls_options, validator_tls_options},
     },
 };
 
@@ -502,7 +502,7 @@ impl ChannelPool {
         let address = format!("https://{address}");
         let config = &self.context.parameters.tonic;
         let buffer_size = config.connection_buffer_size;
-        let tls = tls_options(&self.context, &network_keypair);
+        let tls = validator_tls_options(&self.context, &network_keypair);
         let client_tls_config = tls.client_config(
             self.context
                 .committee
@@ -1035,7 +1035,7 @@ impl TonicManager {
             .into_axum_router()
             .route_layer(layers);
 
-        let tls = tls_options(&self.context, &self.network_keypair);
+        let tls = validator_tls_options(&self.context, &self.network_keypair);
         let tls_server_config = tls.server_config_with_client_verifier(
             self.network_keypair.clone().private_key().into_inner(),
             certificate_server_name(&self.context),

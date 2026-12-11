@@ -2982,6 +2982,7 @@ fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls
         auth_private_key: config.pq_network_key().map(|pq_key| match pq_key {
             consensus_config::PqNetworkKey::MlDsa44(seed) => sui_tls::AuthPrivateKey::MlDsa44(seed),
         }),
+        auth_keys_only: protocol_config.tls_pq_auth_only(),
         ..sui_core::authority_client::tls_options(protocol_config)
     }
 }

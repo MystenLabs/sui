@@ -24,6 +24,18 @@ pub(crate) fn tls_options(context: &Context, network_keypair: &NetworkKeyPair) -
     }
 }
 
+/// For a connection with a validator. With `tls_pq_auth_only` it only gets in on the cert of
+/// its key on record. Observers have no record, so they keep `tls_options`.
+pub(crate) fn validator_tls_options(
+    context: &Context,
+    network_keypair: &NetworkKeyPair,
+) -> TlsOptions {
+    TlsOptions {
+        auth_keys_only: context.protocol_config.tls_pq_auth_only(),
+        ..tls_options(context, network_keypair)
+    }
+}
+
 /// The post-quantum network key on record for `authority`, if any.
 pub(crate) fn auth_public_key(
     context: &Context,
