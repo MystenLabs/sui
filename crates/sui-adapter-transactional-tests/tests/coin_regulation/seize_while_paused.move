@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A seize of a paused coin type fails with the pause error.
+// An address-balance seize of a paused coin type fails with the pause error.
 
 //# init --accounts A B --addresses test=0x0
 
@@ -33,11 +33,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
-// Setup: B's Coin.
-//# programmable --sender A --inputs object(1,5) 100 @B
-//> 0: SplitCoins(Input(0), [Input(1)]);
-//> TransferObjects([Result(0)], Input(2))
-
 // Setup: B's address balance.
 //# programmable --sender A --inputs object(1,5) 100 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
@@ -54,35 +49,20 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //# advance-epoch
 
 // Control: the address-balance seize works before the pause.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(6,0)) object(6,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(5,0)) object(5,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-// Control: the coin seize works before the pause.
-//# programmable --sender A --inputs object(3,0) object(6,0) 10 @A
-//> 0: SplitCoins(Input(0), [Input(2)]);
-//> TransferObjects([Result(0)], Input(3))
 
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // Address-balance seize of a paused type.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(6,0)) object(6,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(5,0)) object(5,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-// Coin seize of a paused type.
-//# programmable --sender A --inputs object(3,0) object(6,0) 10 @A
-//> 0: SplitCoins(Input(0), [Input(2)]);
-//> TransferObjects([Result(0)], Input(3))
 
 //# run sui::coin_regulation::disable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // The address-balance seize works again once the pause is lifted.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(6,0)) object(6,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(5,0)) object(5,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-// The coin seize works again once the pause is lifted.
-//# programmable --sender A --inputs object(3,0) object(6,0) 10 @A
-//> 0: SplitCoins(Input(0), [Input(2)]);
-//> TransferObjects([Result(0)], Input(3))

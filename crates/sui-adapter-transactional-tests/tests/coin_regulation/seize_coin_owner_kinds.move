@@ -49,14 +49,6 @@ public fun child_address(parent: &Parent): address {
     object::id_address(dof::borrow<u64, Coin<REGULATED_COIN>>(&parent.id, 0))
 }
 
-public fun take(parent: &mut Parent, amount: u64, ctx: &mut TxContext): Coin<REGULATED_COIN> {
-    dof::borrow_mut<u64, Coin<REGULATED_COIN>>(&mut parent.id, 0).split(amount, ctx)
-}
-
-public fun put(parent: &mut Parent, coin: Coin<REGULATED_COIN>) {
-    dof::borrow_mut<u64, Coin<REGULATED_COIN>>(&mut parent.id, 0).join(coin);
-}
-
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // Setup: a party Coin owned by C.
