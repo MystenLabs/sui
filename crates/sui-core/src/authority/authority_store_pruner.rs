@@ -77,6 +77,10 @@ pub struct PrunerWatermarks {
 
 static MIN_PRUNING_TICK_DURATION_MS: u64 = 10 * 1000;
 
+/// How many sequence numbers one pass of the summary pruner covers. A node that has kept every
+/// summary deletes its backlog in steps of this many checkpoints, one step per pruning tick.
+const MAX_CHECKPOINT_SUMMARIES_PER_PASS: u64 = 100_000;
+
 pub struct AuthorityStorePruningMetrics {
     pub last_pruned_checkpoint: IntGauge,
     pub num_pruned_objects: IntCounter,
@@ -85,6 +89,7 @@ pub struct AuthorityStorePruningMetrics {
     pub num_epochs_to_retain_for_objects: IntGauge,
     pub num_epochs_to_retain_for_checkpoints: IntGauge,
     pub last_pruned_executed_tx_digests_epoch: IntGauge,
+    pub checkpoint_summaries_pruned_below: IntGauge,
 }
 
 impl AuthorityStorePruningMetrics {
@@ -129,6 +134,12 @@ impl AuthorityStorePruningMetrics {
             last_pruned_executed_tx_digests_epoch: register_int_gauge_with_registry!(
                 "last_pruned_executed_tx_digests_epoch",
                 "Highest epoch whose executed_transaction_digests entries have been pruned",
+                registry
+            )
+            .unwrap(),
+            checkpoint_summaries_pruned_below: register_int_gauge_with_registry!(
+                "checkpoint_summaries_pruned_below",
+                "Sequence number below which only genesis and end-of-epoch checkpoint summaries remain",
                 registry
             )
             .unwrap(),
@@ -581,6 +592,33 @@ impl AuthorityStorePruner {
                 false,
             )?;
         }
+        Self::prune_checkpoint_summaries(checkpoint_store, &metrics)
+    }
+
+    /// Deletes the checkpoint summaries below `HighestPruned`, other than genesis and the last
+    /// checkpoint of each epoch (see [`CheckpointStore::prune_checkpoint_summaries`]).
+    ///
+    /// The summary at `HighestPruned` is kept: RPC reads the first transaction of the lowest
+    /// available checkpoint from it. Both pruners walk the summaries upward from their own
+    /// watermark, and neither watermark is below `HighestPruned` while that pruner runs: the
+    /// checkpoint pruner starts at `HighestPruned`, and its eligible range is capped at the
+    /// objects watermark whenever the objects pruner runs.
+    fn prune_checkpoint_summaries(
+        checkpoint_store: &Arc<CheckpointStore>,
+        metrics: &AuthorityStorePruningMetrics,
+    ) -> anyhow::Result<()> {
+        let Some(highest_pruned) = checkpoint_store.get_highest_pruned_checkpoint_seq_number()?
+        else {
+            return Ok(());
+        };
+        if let Some(pruned_below) = checkpoint_store
+            .prune_checkpoint_summaries(highest_pruned, MAX_CHECKPOINT_SUMMARIES_PER_PASS)?
+        {
+            info!("Pruned checkpoint summaries below {pruned_below}");
+            metrics
+                .checkpoint_summaries_pruned_below
+                .set(pruned_below as i64);
+        }
         Ok(())
     }
 
@@ -617,11 +655,22 @@ impl AuthorityStorePruner {
         // directly instead of summing checkpoint content sizes.
         let mut pruned_tx_seq_exclusive = 0u64;
 
-        while let Some(ckpt) = checkpoint_store
-            .tables
-            .certified_checkpoints
-            .get(&(checkpoint_number + 1))?
-        {
+        loop {
+            let next = checkpoint_number + 1;
+            let Some(ckpt) = checkpoint_store.tables.certified_checkpoints.get(&next)? else {
+                // Every summary from `HighestPruned` up to the highest executed checkpoint is
+                // kept, and the highest executed checkpoint bounds `max_eligible_checkpoint`. A
+                // summary missing below that bound means this walk started below
+                // `HighestPruned`, where summaries are deleted, and it cannot cross the gap.
+                if next < max_eligible_checkpoint {
+                    return Err(anyhow!(
+                        "{mode:?} pruning stopped at checkpoint {checkpoint_number}: the summary \
+                         of checkpoint {next} is missing below the max eligible checkpoint \
+                         {max_eligible_checkpoint}"
+                    ));
+                }
+                break;
+            };
             let checkpoint = ckpt.into_inner();
             // Skipping because  checkpoint's epoch or checkpoint number is too new.
             // We have to respect the highest executed checkpoint watermark (including the watermark itself)
@@ -858,6 +907,7 @@ impl AuthorityStorePruner {
         num_epochs_to_retain: u64,
         pruning_watermark: Arc<PrunerWatermarks>,
         objects_compactor_active: bool,
+        metrics: &AuthorityStorePruningMetrics,
     ) -> anyhow::Result<()> {
         let watermark_updated = Self::update_pruning_watermarks(
             perpetual_db,
@@ -866,12 +916,41 @@ impl AuthorityStorePruner {
             &pruning_watermark,
             objects_compactor_active,
         )?;
-        if !watermark_updated {
+        if watermark_updated {
+            perpetual_db.objects.db.start_relocation()?;
+            checkpoint_store.tables.watermarks.db.start_relocation()?;
+        } else {
             info!("skip relocation. Watermark hasn't changed");
+        }
+        Self::raise_highest_pruned_to_relocation_watermark(checkpoint_store, &pruning_watermark)?;
+        Self::prune_checkpoint_summaries(checkpoint_store, metrics)
+    }
+
+    /// Raises `HighestPruned` to the relocation checkpoint watermark, so that peers and RPC
+    /// readers see the floor relocation enforces. Relocation removes the contents of checkpoints
+    /// below the watermark, and the transactions and effects of the epochs below the epoch
+    /// watermark, which can include the watermark checkpoint itself. `HighestPruned` therefore
+    /// takes the watermark checkpoint too. Data stays readable until relocation reaches it, so
+    /// the floor may rise before the data is gone, but never after.
+    #[cfg(tidehunter)]
+    fn raise_highest_pruned_to_relocation_watermark(
+        checkpoint_store: &Arc<CheckpointStore>,
+        pruning_watermark: &PrunerWatermarks,
+    ) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let relocation_watermark = pruning_watermark.checkpoint_id.load(Ordering::Relaxed);
+        if relocation_watermark == 0
+            || checkpoint_store
+                .get_highest_pruned_checkpoint_seq_number()?
+                .is_some_and(|highest_pruned| highest_pruned >= relocation_watermark)
+        {
             return Ok(());
         }
-        perpetual_db.objects.db.start_relocation()?;
-        checkpoint_store.tables.watermarks.db.start_relocation()?;
+        info!("relocation: setting highest pruned checkpoint to {relocation_watermark}");
+        checkpoint_store.tables.watermarks.insert(
+            &CheckpointWatermark::HighestPruned,
+            &(relocation_watermark, CheckpointDigest::random()),
+        )?;
         Ok(())
     }
 
@@ -1016,7 +1095,7 @@ impl AuthorityStorePruner {
                         },
                         _ = checkpoints_prune_interval.tick(), if checkpoint_retention.is_some() => {
                             let Some(num_epochs_to_retain) = checkpoint_retention else { continue };
-                            if let Err(err) = Self::prune_th(&perpetual_db, &checkpoint_store, num_epochs_to_retain, pruner_watermarks.clone(), !prune_objects) {
+                            if let Err(err) = Self::prune_th(&perpetual_db, &checkpoint_store, num_epochs_to_retain, pruner_watermarks.clone(), !prune_objects, &metrics) {
                                 error!("Failed to prune checkpoints: {:?}", err);
                             }
                         },
@@ -1659,6 +1738,203 @@ mod tests {
         assert_eq!(
             reader.get_lowest_available_checkpoint().unwrap(),
             pruned_checkpoint + 1,
+        );
+    }
+
+    /// Checkpoint `s` is in epoch `s / CHECKPOINTS_PER_EPOCH`, and the last one of each epoch
+    /// ends it.
+    #[cfg(not(tidehunter))]
+    const CHECKPOINTS_PER_EPOCH: u64 = 5;
+
+    /// Inserts the summaries and contents of `sequence_numbers` and marks the last one executed.
+    #[cfg(not(tidehunter))]
+    fn insert_executed_checkpoints(
+        checkpoint_store: &crate::checkpoints::CheckpointStore,
+        sequence_numbers: std::ops::RangeInclusive<u64>,
+    ) {
+        use crate::checkpoints::certified_checkpoint_for_testing;
+        use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
+        use sui_types::base_types::ExecutionDigests;
+        use sui_types::digests::{TransactionDigest, TransactionEffectsDigest};
+        use sui_types::gas::GasCostSummary;
+        use sui_types::messages_checkpoint::{
+            CheckpointContents, CheckpointSummary, EndOfEpochData,
+        };
+
+        let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+        let mut last = None;
+        for sequence_number in sequence_numbers {
+            let contents =
+                CheckpointContents::new_with_digests_only_for_tests([ExecutionDigests::new(
+                    TransactionDigest::random(),
+                    TransactionEffectsDigest::ZERO,
+                )]);
+            let end_of_epoch_data = (sequence_number % CHECKPOINTS_PER_EPOCH
+                == CHECKPOINTS_PER_EPOCH - 1)
+                .then(|| EndOfEpochData {
+                    next_epoch_committee: Vec::new(),
+                    next_epoch_protocol_version: ProtocolVersion::MIN,
+                    epoch_commitments: Vec::new(),
+                });
+            let checkpoint = certified_checkpoint_for_testing(CheckpointSummary::new(
+                &protocol_config,
+                sequence_number / CHECKPOINTS_PER_EPOCH,
+                sequence_number,
+                sequence_number,
+                &contents,
+                None,
+                GasCostSummary::default(),
+                end_of_epoch_data,
+                0,
+                Vec::new(),
+                Vec::new(),
+            ));
+            checkpoint_store
+                .insert_checkpoint_contents(contents)
+                .unwrap();
+            checkpoint_store
+                .insert_verified_checkpoint(&checkpoint)
+                .unwrap();
+            last = Some(checkpoint);
+        }
+        checkpoint_store
+            .set_highest_executed_checkpoint_subtle(&last.unwrap())
+            .unwrap();
+    }
+
+    #[cfg(not(tidehunter))]
+    fn stored_summaries(checkpoint_store: &crate::checkpoints::CheckpointStore) -> Vec<u64> {
+        checkpoint_store
+            .tables
+            .certified_checkpoints
+            .safe_iter()
+            .map(|entry| entry.unwrap().0)
+            .collect()
+    }
+
+    /// The checkpoint pruner deletes the summaries below `HighestPruned` other than genesis and
+    /// the end-of-epoch ones. It keeps the summary just below the lowest available checkpoint,
+    /// and both pruners keep advancing over the summaries that remain. A pruner whose watermark
+    /// is below the deleted summaries reports the gap instead of stopping silently.
+    #[cfg(not(tidehunter))]
+    #[tokio::test]
+    async fn pruners_advance_after_pruning_checkpoint_summaries() {
+        use crate::authority::test_authority_builder::TestAuthorityBuilder;
+        use crate::checkpoints::CheckpointStore;
+        use crate::execution_cache::build_execution_cache_from_env;
+        use crate::storage::RocksDbStore;
+        use sui_config::node::AuthorityStorePruningConfig;
+        use sui_types::storage::ReadStore;
+
+        use super::{EPOCH_DURATION_MS_FOR_TESTING, PrunerWatermarks};
+
+        async fn prune_objects(
+            perpetual_db: &Arc<AuthorityPerpetualTables>,
+            checkpoint_store: &Arc<CheckpointStore>,
+            config: &AuthorityStorePruningConfig,
+        ) -> anyhow::Result<()> {
+            AuthorityStorePruner::prune_objects_for_eligible_epochs(
+                perpetual_db,
+                checkpoint_store,
+                None,
+                &mut RetractionCursors::default(),
+                config.clone(),
+                AuthorityStorePruningMetrics::new_for_test(),
+                EPOCH_DURATION_MS_FOR_TESTING,
+            )
+            .await
+        }
+
+        async fn prune_checkpoints(
+            perpetual_db: &Arc<AuthorityPerpetualTables>,
+            checkpoint_store: &Arc<CheckpointStore>,
+            config: &AuthorityStorePruningConfig,
+        ) {
+            AuthorityStorePruner::prune_checkpoints_for_eligible_epochs(
+                perpetual_db,
+                checkpoint_store,
+                None,
+                config.clone(),
+                AuthorityStorePruningMetrics::new_for_test(),
+                EPOCH_DURATION_MS_FOR_TESTING,
+                &Arc::new(PrunerWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        }
+
+        let state = TestAuthorityBuilder::new().build().await;
+        let store = state.database_for_testing();
+        let perpetual_db = store.perpetual_tables.clone();
+        let checkpoint_store = state.get_checkpoint_store().clone();
+        let reader = RocksDbStore::new(
+            build_execution_cache_from_env(&Registry::new(), &store),
+            state.committee_store().clone(),
+            checkpoint_store.clone(),
+        );
+        let config = AuthorityStorePruningConfig {
+            num_epochs_to_retain: 0,
+            num_epochs_to_retain_for_checkpoints: Some(2),
+            smooth: false,
+            ..Default::default()
+        };
+
+        // Epochs 0 to 5 end at checkpoints 4, 9, ..., 29, and epoch 6 is under way, so
+        // checkpoints of epochs 0 to 4 are eligible for pruning.
+        insert_executed_checkpoints(&checkpoint_store, 0..=32);
+        prune_objects(&perpetual_db, &checkpoint_store, &config)
+            .await
+            .unwrap();
+        prune_checkpoints(&perpetual_db, &checkpoint_store, &config).await;
+        assert_eq!(
+            perpetual_db.get_highest_pruned_checkpoint().unwrap(),
+            Some(31)
+        );
+        assert_eq!(
+            checkpoint_store
+                .get_highest_pruned_checkpoint_seq_number()
+                .unwrap(),
+            Some(24)
+        );
+        let expected: Vec<_> = [0, 4, 9, 14, 19].into_iter().chain(24..=32).collect();
+        assert_eq!(stored_summaries(&checkpoint_store), expected);
+
+        // The summary at `HighestPruned`, kept above, resolves the first transaction of the
+        // lowest available checkpoint.
+        assert_eq!(reader.get_lowest_available_checkpoint().unwrap(), 25);
+        assert!(reader.get_committee(0).is_some());
+
+        // Epoch 6 ends at 34 and epoch 7 is under way: both pruners advance, and the summaries
+        // of epoch 5 below the new floor go.
+        insert_executed_checkpoints(&checkpoint_store, 33..=37);
+        prune_objects(&perpetual_db, &checkpoint_store, &config)
+            .await
+            .unwrap();
+        prune_checkpoints(&perpetual_db, &checkpoint_store, &config).await;
+        assert_eq!(
+            perpetual_db.get_highest_pruned_checkpoint().unwrap(),
+            Some(36)
+        );
+        assert_eq!(
+            checkpoint_store
+                .get_highest_pruned_checkpoint_seq_number()
+                .unwrap(),
+            Some(29)
+        );
+        let expected: Vec<_> = [0, 4, 9, 14, 19, 24].into_iter().chain(29..=37).collect();
+        assert_eq!(stored_summaries(&checkpoint_store), expected);
+
+        perpetual_db
+            .set_highest_pruned_checkpoint_without_wb(2)
+            .unwrap();
+        let error = prune_objects(&perpetual_db, &checkpoint_store, &config)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the summary of checkpoint 3 is missing"),
+            "{error}"
         );
     }
 }

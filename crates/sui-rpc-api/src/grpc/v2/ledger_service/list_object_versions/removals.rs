@@ -64,8 +64,8 @@ pub(super) struct FoundRemoval {
 ///   first tombstone it looks up in a run.
 ///
 /// `None` when the transaction that wrote the item above is not indexed, when a candidate's
-/// rpc-index row or effects are pruned or it is at or below `floor_checkpoint`, or when the
-/// search or the walk finds no removal at `version`.
+/// rpc-index row, effects or checkpoint summary are pruned or it is at or below
+/// `floor_checkpoint`, or when the search or the walk finds no removal at `version`.
 pub(super) fn removal_transaction(
     reader: &StateReader,
     object_id: ObjectID,
@@ -88,10 +88,10 @@ pub(super) fn removal_transaction(
     };
     let above = match first_item_after(reader, object_id, version, tip)? {
         None => {
-            return walk_back_from(
-                reader.transactions_end(tip.upper_bound.highest_indexed())?,
-                after_floor,
-            );
+            let Some(before) = reader.transactions_end(tip.upper_bound.highest_indexed())? else {
+                return Ok(None);
+            };
+            return walk_back_from(before, after_floor);
         }
         Some(ObjectOrTombstone::Object(object)) => {
             return match reader.transaction_sequence(&object.previous_transaction)? {
@@ -135,7 +135,10 @@ pub(super) fn removal_transaction(
     else {
         return Ok(None);
     };
-    walk_back_from(reader.transactions_end(checkpoint)?, checkpoint)
+    let Some(before) = reader.transactions_end(checkpoint)? else {
+        return Ok(None);
+    };
+    walk_back_from(before, checkpoint)
 }
 
 /// The transaction that removed `object_id` at `version`: the first of the object's

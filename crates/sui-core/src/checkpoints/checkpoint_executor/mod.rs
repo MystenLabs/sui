@@ -1105,23 +1105,25 @@ impl CheckpointExecutor {
         const NUM_SAVED_FULL_CHECKPOINT_CONTENTS: u64 = 5_000;
         if seq >= NUM_SAVED_FULL_CHECKPOINT_CONTENTS {
             let prune_seq = seq - NUM_SAVED_FULL_CHECKPOINT_CONTENTS;
+            self.checkpoint_store
+                .delete_full_checkpoint_contents(prune_seq)
+                .expect("Failed to delete full checkpoint contents");
+            // The contents digest mapping is keyed by a digest that only the summary holds. The
+            // summary is missing when the checkpoint pruner has deleted it, along with the
+            // mapping, or for the first `NUM_SAVED_FULL_CHECKPOINT_CONTENTS` checkpoints after a
+            // formal snapshot restore, which stores only genesis and end-of-epoch summaries below
+            // the restore point.
             if let Some(prune_checkpoint) = self
                 .checkpoint_store
                 .get_checkpoint_by_sequence_number(prune_seq)
                 .expect("Failed to fetch checkpoint")
             {
                 self.checkpoint_store
-                    .delete_full_checkpoint_contents(prune_seq)
-                    .expect("Failed to delete full checkpoint contents");
-                self.checkpoint_store
                     .delete_contents_digest_sequence_number_mapping(
                         &prune_checkpoint.content_digest,
                     )
                     .expect("Failed to delete contents digest -> sequence number mapping");
             } else {
-                // If this is directly after a snapshot restore with skiplisting,
-                // this is expected for the first `NUM_SAVED_FULL_CHECKPOINT_CONTENTS`
-                // checkpoints.
                 debug!(
                     "Failed to fetch checkpoint with sequence number {:?}",
                     prune_seq

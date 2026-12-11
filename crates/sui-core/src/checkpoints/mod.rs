@@ -59,6 +59,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -96,11 +97,16 @@ use typed_store::DBMapUtils;
 use typed_store::Map;
 use typed_store::{
     TypedStoreError,
-    rocks::{DBMap, MetricConf},
+    rocks::{DBBatch, DBMap, MetricConf},
 };
 
 const TRANSACTION_FORK_DETECTED_KEY: u8 = 0;
 const CHECKPOINT_FORK_DETECTED_KEY: u8 = 0;
+
+/// Ranges of at least this many summaries are deleted from `certified_checkpoints` with one
+/// range tombstone rather than a tombstone per summary.
+#[cfg(not(tidehunter))]
+const MIN_SUMMARIES_FOR_RANGE_DELETE: u64 = 1024;
 
 pub type CheckpointHeight = u64;
 
@@ -197,7 +203,10 @@ pub struct CheckpointStoreTables {
     // deprecate this table (and remove when possible).
     full_checkpoint_content: DBMap<CheckpointSequenceNumber, FullCheckpointContents>,
 
-    /// Stores certified checkpoints
+    /// Stores certified checkpoints. Below the checkpoint pruning floor only genesis, the last
+    /// checkpoint of each epoch and the checkpoint at `HighestPruned` remain (see
+    /// `CheckpointStore::prune_checkpoint_summaries`).
+    #[default_options_override_fn = "certified_checkpoints_table_default_config"]
     pub(crate) certified_checkpoints: DBMap<CheckpointSequenceNumber, TrustedCheckpoint>,
     /// Map from checkpoint digest to certified checkpoint
     pub(crate) checkpoint_by_digest: DBMap<CheckpointDigest, TrustedCheckpoint>,
@@ -234,6 +243,16 @@ fn full_checkpoint_content_table_default_config() -> DBOptions {
         // so we enable value hash logging to help with debugging.
         // TODO: remove this once we have a better understanding of the root cause.
         rw_options: ReadWriteOptions::default().set_log_value_hash(true),
+    }
+}
+
+/// The summary pruner deletes ranges of `certified_checkpoints` with range tombstones, so reads
+/// must honor them; otherwise a deleted summary stays readable until compaction drops it.
+#[cfg(not(tidehunter))]
+fn certified_checkpoints_table_default_config() -> DBOptions {
+    DBOptions {
+        options: default_db_options().options,
+        rw_options: ReadWriteOptions::default().set_ignore_range_deletions(false),
     }
 }
 
@@ -302,6 +321,10 @@ impl CheckpointStoreTables {
                     true,
                 )),
             ),
+            // No relocation filter: WAL-based relocation drops every entry of a filtered key
+            // space below its cutoff whatever the filter decides, which would also drop the
+            // genesis and end-of-epoch summaries that must be kept. The summary pruner deletes
+            // this table's entries explicitly instead.
             ("certified_checkpoints", config_u64.clone()),
             (
                 "checkpoint_by_digest",
@@ -695,6 +718,115 @@ impl CheckpointStore {
             .watermarks
             .get(&CheckpointWatermark::HighestPruned)
             .map(|watermark| watermark.map(|w| w.0))
+    }
+
+    /// Deletes summaries below `retained_from` from `certified_checkpoints`, keeping genesis and
+    /// the last checkpoint of each epoch. This is the layout a node restored from a formal
+    /// snapshot has below its restore point. Below the pruning floor, readers need only those
+    /// summaries: the chain-identity check reads genesis, and epoch lookups read end-of-epoch
+    /// summaries.
+    ///
+    /// A pass covers at most `max_checkpoints_per_pass` sequence numbers, starting where the
+    /// previous pass stopped, so a node that has kept every summary works through that backlog
+    /// in bounded steps. Returns the sequence number below which summaries are now pruned, or
+    /// `None` if there was nothing to prune.
+    pub fn prune_checkpoint_summaries(
+        &self,
+        retained_from: CheckpointSequenceNumber,
+        max_checkpoints_per_pass: u64,
+    ) -> Result<Option<CheckpointSequenceNumber>, TypedStoreError> {
+        let start = match self
+            .tables
+            .watermarks
+            .get(&CheckpointWatermark::SummariesPrunedBelow)?
+        {
+            Some((pruned_below, _)) if pruned_below >= retained_from => return Ok(None),
+            Some((pruned_below, _)) => pruned_below,
+            // The first pass starts at the first summary that neither is genesis nor ends an
+            // epoch. A node restored from a formal snapshot stores no such summary below its
+            // restore point, so its first pass skips that range instead of sweeping it.
+            None => self
+                .first_summary_not_ending_an_epoch(retained_from)?
+                .unwrap_or(retained_from),
+        };
+        let end = retained_from.min(start.saturating_add(max_checkpoints_per_pass));
+        let mut batch = self.tables.certified_checkpoints.batch();
+        let mut delete_from = start;
+        for kept in self
+            .epoch_last_checkpoints_in(start..end)?
+            .into_iter()
+            .chain([end])
+        {
+            self.delete_summaries(&mut batch, delete_from..kept)?;
+            delete_from = kept + 1;
+        }
+        batch.insert_batch(
+            &self.tables.watermarks,
+            [(
+                &CheckpointWatermark::SummariesPrunedBelow,
+                &(end, CheckpointDigest::default()),
+            )],
+        )?;
+        batch.write()?;
+        Ok(Some(end))
+    }
+
+    /// The first summary in `1..below` that does not end an epoch.
+    fn first_summary_not_ending_an_epoch(
+        &self,
+        below: CheckpointSequenceNumber,
+    ) -> Result<Option<CheckpointSequenceNumber>, TypedStoreError> {
+        for entry in self
+            .tables
+            .certified_checkpoints
+            .safe_iter_with_bounds(Some(1), Some(below))
+        {
+            let (sequence_number, checkpoint) = entry?;
+            if checkpoint.inner().end_of_epoch_data.is_none() {
+                return Ok(Some(sequence_number));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The last checkpoints of the epochs that end in `range`, in ascending order. An end-of-epoch
+    /// summary and its `epoch_last_checkpoint_map` entry are written in one batch, so the map
+    /// names every stored end-of-epoch checkpoint.
+    fn epoch_last_checkpoints_in(
+        &self,
+        range: Range<CheckpointSequenceNumber>,
+    ) -> Result<Vec<CheckpointSequenceNumber>, TypedStoreError> {
+        let mut last_checkpoints = Vec::new();
+        for entry in self.tables.epoch_last_checkpoint_map.safe_iter() {
+            let (_, last_checkpoint) = entry?;
+            if last_checkpoint >= range.end {
+                break;
+            }
+            if last_checkpoint >= range.start {
+                last_checkpoints.push(last_checkpoint);
+            }
+        }
+        Ok(last_checkpoints)
+    }
+
+    fn delete_summaries(
+        &self,
+        batch: &mut DBBatch,
+        range: Range<CheckpointSequenceNumber>,
+    ) -> Result<(), TypedStoreError> {
+        // A range delete writes one tombstone however many summaries it covers, which keeps
+        // the passes over a node's backlog cheap. Small ranges, such as the few checkpoints a
+        // steady-state pass covers, use point deletes, so reads do not pile up many small range
+        // tombstones. Tidehunter has no range deletes.
+        #[cfg(not(tidehunter))]
+        if range.end - range.start >= MIN_SUMMARIES_FOR_RANGE_DELETE {
+            return batch.schedule_delete_range(
+                &self.tables.certified_checkpoints,
+                &range.start,
+                &range.end,
+            );
+        }
+        batch.delete_batch(&self.tables.certified_checkpoints, range)
     }
 
     pub fn get_checkpoint_contents(
@@ -1413,6 +1545,23 @@ pub enum CheckpointWatermark {
     /// Retired: checkpoint fork markers now live in the `checkpoint_fork_detected` table. Kept
     /// because existing databases may hold this key.
     CheckpointForkDetected,
+    /// Every summary below this sequence number, other than genesis and the last checkpoint of
+    /// each epoch, is deleted from `certified_checkpoints`.
+    SummariesPrunedBelow,
+}
+
+/// `summary` with an empty certificate, for tests that store summaries without verifying them.
+#[cfg(test)]
+pub(crate) fn certified_checkpoint_for_testing(summary: CheckpointSummary) -> VerifiedCheckpoint {
+    let epoch = summary.epoch;
+    VerifiedCheckpoint::new_unchecked(CertifiedCheckpointSummary::new_from_data_and_sig(
+        summary,
+        AuthorityStrongQuorumSignInfo {
+            epoch,
+            signature: Default::default(),
+            signers_map: Default::default(),
+        },
+    ))
 }
 
 struct CheckpointStateHasher {
@@ -3399,6 +3548,114 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// Summaries for epochs that end at each of `epoch_ends`, then `open_epoch_length` more in the
+    /// next epoch, inserted into `store` from checkpoint 0 on.
+    fn insert_summaries(
+        store: &CheckpointStore,
+        epoch_ends: &[CheckpointSequenceNumber],
+        open_epoch_length: u64,
+    ) -> CheckpointSequenceNumber {
+        let last = epoch_ends.last().copied().unwrap_or(0) + open_epoch_length;
+        let mut epoch = 0;
+        for sequence_number in 0..=last {
+            let end_of_epoch = epoch_ends.contains(&sequence_number);
+            let summary = CheckpointSummary {
+                epoch,
+                sequence_number,
+                network_total_transactions: sequence_number,
+                content_digest: CheckpointContentsDigest::random(),
+                previous_digest: None,
+                epoch_rolling_gas_cost_summary: GasCostSummary::default(),
+                end_of_epoch_data: end_of_epoch.then(|| EndOfEpochData {
+                    next_epoch_committee: Vec::new(),
+                    next_epoch_protocol_version: ProtocolVersion::MIN,
+                    epoch_commitments: Vec::new(),
+                }),
+                timestamp_ms: 0,
+                version_specific_data: Vec::new(),
+                checkpoint_commitments: Vec::new(),
+            };
+            store
+                .insert_certified_checkpoint(&certified_checkpoint_for_testing(summary))
+                .unwrap();
+            if end_of_epoch {
+                epoch += 1;
+            }
+        }
+        last
+    }
+
+    fn stored_summaries(store: &CheckpointStore) -> Vec<CheckpointSequenceNumber> {
+        store
+            .tables
+            .certified_checkpoints
+            .safe_iter()
+            .map(|entry| entry.unwrap().0)
+            .collect()
+    }
+
+    /// Pruning below a floor keeps genesis, every end-of-epoch summary and everything from the
+    /// floor up. Passes are bounded and resume where the previous one stopped, a range long
+    /// enough for a range delete is pruned like a short one, and epoch lookups still resolve.
+    #[tokio::test]
+    async fn prune_checkpoint_summaries_keeps_genesis_end_of_epoch_and_floor() {
+        let store = CheckpointStore::new_for_tests();
+        // Epoch 1 spans 2000 checkpoints, more than one range delete covers.
+        let last = insert_summaries(&store, &[4, 2004, 2009], 10);
+
+        assert_eq!(
+            store.prune_checkpoint_summaries(2007, 1500).unwrap(),
+            Some(1501)
+        );
+        assert_eq!(
+            store.prune_checkpoint_summaries(2007, 1500).unwrap(),
+            Some(2007)
+        );
+        assert_eq!(store.prune_checkpoint_summaries(2007, 1500).unwrap(), None);
+        let expected: Vec<_> = [0, 4, 2004].into_iter().chain(2007..=last).collect();
+        assert_eq!(stored_summaries(&store), expected);
+
+        // A later floor also deletes the summary that was kept just below the previous one.
+        assert_eq!(
+            store.prune_checkpoint_summaries(2012, 1500).unwrap(),
+            Some(2012)
+        );
+        let expected: Vec<_> = [0, 4, 2004, 2009].into_iter().chain(2012..=last).collect();
+        assert_eq!(stored_summaries(&store), expected);
+
+        for (epoch, last_checkpoint) in [(0, 4), (1, 2004), (2, 2009)] {
+            assert_eq!(
+                *store
+                    .get_epoch_last_checkpoint(epoch)
+                    .unwrap()
+                    .unwrap()
+                    .sequence_number(),
+                last_checkpoint
+            );
+            assert!(store.get_epoch_state_commitments(epoch).unwrap().is_some());
+        }
+    }
+
+    /// On a node restored from a formal snapshot, only genesis and end-of-epoch summaries lie
+    /// below the restore point, so the first pass starts above it rather than at checkpoint 1.
+    #[tokio::test]
+    async fn first_summary_pruning_pass_skips_a_restored_nodes_gap() {
+        let store = CheckpointStore::new_for_tests();
+        let last = insert_summaries(&store, &[4, 9, 14], 10);
+        // Restore point 9: the restore stored genesis and the end-of-epoch summaries below it.
+        for sequence_number in [1, 2, 3, 5, 6, 7, 8] {
+            store
+                .tables
+                .certified_checkpoints
+                .remove(&sequence_number)
+                .unwrap();
+        }
+
+        assert_eq!(store.prune_checkpoint_summaries(12, 2).unwrap(), Some(12));
+        let expected: Vec<_> = [0, 4, 9].into_iter().chain(12..=last).collect();
+        assert_eq!(stored_summaries(&store), expected);
     }
 
     #[tokio::test]

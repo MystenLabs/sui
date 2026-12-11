@@ -355,13 +355,13 @@ pub(super) fn first_retained_version_after_removal(
 }
 
 /// The versions at which `object_id`'s transactions in `checkpoint` removed it, walking the
-/// transaction bitmap back from the checkpoint's last transaction. Stops early at a transaction
-/// whose rpc-index row or effects are pruned. A node that prunes checkpoints sooner than objects
-/// can have pruned the effects of `checkpoint` while the objects after the floor are retained;
-/// a removal it then misses is treated as written at or before the floor, so the object is
-/// listed from a later item. Taking such a removal as retained instead could start the listing
-/// at a leftover written at or before the floor, followed by pruned items, and list history with
-/// a gap in it.
+/// transaction bitmap back from the checkpoint's last transaction. Finds none if the summary of
+/// `checkpoint` is pruned, and stops early at a transaction whose rpc-index row or effects are
+/// pruned. A node that prunes checkpoints sooner than objects can have pruned the effects of
+/// `checkpoint` while the objects after the floor are retained; a removal it then misses is
+/// treated as written at or before the floor, so the object is listed from a later item. Taking
+/// such a removal as retained instead could start the listing at a leftover written at or before
+/// the floor, followed by pruned items, and list history with a gap in it.
 fn removals_in_checkpoint(
     reader: &StateReader,
     object_id: ObjectID,
@@ -369,7 +369,9 @@ fn removals_in_checkpoint(
     cancel: &CancellationToken,
 ) -> Result<Vec<SequenceNumber>> {
     let mut removed = Vec::new();
-    let mut before = reader.transactions_end(checkpoint)?;
+    let Some(mut before) = reader.transactions_end(checkpoint)? else {
+        return Ok(removed);
+    };
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled());
