@@ -17,6 +17,11 @@ const ENotSupported: u64 = 0; // Operation is not supported by the network.
 /// Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
 /// with an empty context string.
 ///
+/// A Sui ML-DSA-65 account signature is serialized as
+/// `0x07 || signature (3309 bytes) || public_key (1952 bytes)`, so split it before calling this.
+/// It signs `blake2b256(intent || bcs(value))`, not the raw value, so pass that digest as `msg`;
+/// for a personal message, `intent` is `x"030000"`.
+///
 /// ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
 /// same key and message. Do not use signature bytes as an identifier or a replay key.
 ///

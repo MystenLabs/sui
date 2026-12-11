@@ -41,6 +41,11 @@ If the signature is a valid ML-DSA-65 signature of the message and public key, r
 Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
 with an empty context string.
 
+A Sui ML-DSA-65 account signature is serialized as
+<code>0x07 || signature (3309 bytes) || public_key (1952 bytes)</code>, so split it before calling this.
+It signs <code>blake2b256(intent || <a href="../sui/bcs.md#sui_bcs">bcs</a>(value))</code>, not the raw value, so pass that digest as <code>msg</code>;
+for a personal message, <code>intent</code> is <code>x"030000"</code>.
+
 ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
 same key and message. Do not use signature bytes as an identifier or a replay key.
 
