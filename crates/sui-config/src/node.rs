@@ -1082,10 +1082,19 @@ impl NodeConfig {
     }
 
     pub fn pq_network_key(&self) -> Option<consensus_config::PqNetworkKey> {
-        self.pq_network_key.as_ref().map(|key| match key {
+        let configured = self.pq_network_key.as_ref().map(|key| match key {
             PqNetworkKeyWithPath::MlDsa44(seed) => {
                 consensus_config::PqNetworkKey::MlDsa44(seed.seed())
             }
+        });
+        // Antithesis test branches only: every node holds its test key, and the records in
+        // `sui_core::antithesis_pq` decide who is on record with it.
+        configured.or_else(|| {
+            let network_key =
+                consensus_config::NetworkPublicKey::new(self.network_key_pair().public().clone());
+            Some(consensus_config::PqNetworkKey::MlDsa44(
+                consensus_config::antithesis_test_pq_seed(&network_key, b"own"),
+            ))
         })
     }
 

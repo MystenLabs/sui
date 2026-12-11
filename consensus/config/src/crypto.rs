@@ -44,6 +44,16 @@ pub enum PqNetworkPublicKey {
     MlDsa44(Vec<u8>),
 }
 
+/// Antithesis test branches only, never merge. An ML-DSA-44 seed anyone can work out from a
+/// network key, so every node agrees on the keys on record without a genesis or config change.
+pub fn antithesis_test_pq_seed(network_key: &NetworkPublicKey, tag: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake2b256::default();
+    hasher.update(b"antithesis-pq-test-key");
+    hasher.update(tag);
+    hasher.update(network_key.to_bytes());
+    hasher.finalize().digest
+}
+
 impl NetworkPublicKey {
     pub fn new(key: ed25519::Ed25519PublicKey) -> Self {
         Self(key)

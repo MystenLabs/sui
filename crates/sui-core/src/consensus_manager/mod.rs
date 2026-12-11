@@ -281,6 +281,7 @@ impl ConsensusManager {
         } else {
             system_state.get_consensus_committee()
         };
+        let committee = crate::antithesis_pq::with_test_records(committee);
 
         // Ensure start() is not called twice.
         let start_time = Instant::now();

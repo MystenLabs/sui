@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 147;
+const MAX_PROTOCOL_VERSION: u64 = 148;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -5264,6 +5264,12 @@ impl ProtocolConfig {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                     }
                     cfg.feature_flags.share_transaction_deny_config_v2 = true;
+                }
+                // Antithesis test branches only, never merge.
+                148 => {
+                    if chain != Chain::Mainnet && chain != Chain::Testnet {
+                        cfg.feature_flags.tls_pq_auth = true;
+                    }
                 }
                 // Use this template when making changes:
                 //

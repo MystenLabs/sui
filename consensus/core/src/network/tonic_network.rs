@@ -1225,6 +1225,7 @@ fn peer_info_from_certs(
         error!("Failed to find the authority with public key {client_public_key:?}");
         return None;
     };
+    connections_info.check_cert(authority_index, &certs[0]);
     Some(PeerInfo { authority_index })
 }
 
@@ -1342,6 +1343,7 @@ struct ConnectionsInfo {
     /// What the TLS server takes. The cert of a post-quantum key names no network key, so the
     /// records in here tell whose it is.
     allower: AllowPublicKeys,
+    context: Arc<Context>,
 }
 
 impl ConnectionsInfo {
@@ -1354,11 +1356,42 @@ impl ConnectionsInfo {
         Self {
             authority_key_to_index,
             allower,
+            context,
         }
     }
 
     fn authority_index(&self, key: &NetworkPublicKey) -> Option<AuthorityIndex> {
         self.authority_key_to_index.get(key).copied()
+    }
+
+    /// Antithesis test branches only, never merge. Checks the cert the TLS server took from a
+    /// validator against the records and the flags.
+    fn check_cert(&self, authority: AuthorityIndex, cert: &rustls::pki_types::CertificateDer) {
+        let pq_auth = self.context.protocol_config.tls_pq_auth();
+        let pq_auth_only = pq_auth && self.context.protocol_config.tls_pq_auth_only();
+        let ed25519 = sui_tls::public_key_from_certificate(cert).is_ok();
+        let on_record = self
+            .context
+            .committee
+            .authority(authority)
+            .pq_network_key
+            .is_some();
+        antithesis_sdk::assert_always!(
+            !(pq_auth && ed25519 && on_record),
+            "consensus never takes the Ed25519 cert of a validator with a key on record"
+        );
+        antithesis_sdk::assert_always!(
+            !(pq_auth_only && ed25519),
+            "with tls_pq_auth_only consensus never takes a validator's Ed25519 cert"
+        );
+        antithesis_sdk::assert_sometimes!(
+            pq_auth && !ed25519,
+            "consensus takes a validator's ML-DSA-44 cert"
+        );
+        antithesis_sdk::assert_sometimes!(
+            pq_auth && ed25519 && !on_record,
+            "consensus takes the Ed25519 cert of a validator without a key on record"
+        );
     }
 }
 

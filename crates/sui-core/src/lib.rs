@@ -5,6 +5,7 @@
 extern crate core;
 
 pub mod accumulators;
+pub mod antithesis_pq;
 pub mod admission_queue;
 pub mod authority;
 pub mod authority_aggregator;

@@ -1078,7 +1078,9 @@ impl SuiNode {
             {
                 handle.update_epoch(
                     epoch_store.epoch(),
-                    epoch_store.epoch_start_state().get_consensus_committee(),
+                    sui_core::antithesis_pq::with_test_records(
+                        epoch_store.epoch_start_state().get_consensus_committee(),
+                    ),
                     components.consensus_manager.clone(),
                     tls_options(&config, epoch_store.protocol_config()),
                 );
@@ -1596,7 +1598,9 @@ impl SuiNode {
         if let Some(handle) = &self.address_prober {
             handle.update_epoch(
                 epoch_store.epoch(),
-                epoch_store.epoch_start_state().get_consensus_committee(),
+                sui_core::antithesis_pq::with_test_records(
+                    epoch_store.epoch_start_state().get_consensus_committee(),
+                ),
                 consensus_manager.clone(),
                 tls_options(&self.config, epoch_store.protocol_config()),
             );

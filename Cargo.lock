@@ -3709,6 +3709,7 @@ dependencies = [
 name = "consensus-core"
 version = "0.1.0"
 dependencies = [
+ "antithesis_sdk",
  "anyhow",
  "arc-swap",
  "async-trait",
