@@ -2745,9 +2745,10 @@ impl AuthorityState {
         )
     }
 
-    /// Simulates `transaction`. When `committed` is `true`, reads only checkpoint-committed state
-    /// via [`crate::execution_cache::CommittedCache`] and rejects epoch-boundary split-brain
-    /// between committed `0x5` and `AuthorityPerEpochStore` with [`SuiErrorKind::WrongEpoch`].
+    /// Simulates `transaction`, rejecting epoch-boundary split-brain between `0x5` (in the
+    /// committed or live store) and `AuthorityPerEpochStore` with [`SuiErrorKind::WrongEpoch`].
+    /// When `committed` is `true`, reads only checkpoint-committed state via
+    /// [`crate::execution_cache::CommittedCache`].
     pub fn simulate_transaction_with_committed_state(
         &self,
         transaction: TransactionData,

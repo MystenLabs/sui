@@ -186,6 +186,7 @@ where
                 Err(error) => {
                     if request.headers().contains_key(super::X_SUI_MIN_CHECKPOINT)
                         && let Some(entry) = method_entry(&path)
+                        && !(admission.validator_role && entry.group == MethodGroup::Simulation)
                     {
                         admission.count(entry.group, "invalid_header", "");
                     }

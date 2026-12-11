@@ -265,7 +265,7 @@ impl RpcService {
     }
 
     pub async fn into_router(mut self) -> axum::Router {
-        debug_assert!(
+        assert!(
             !self.validator_role || self.honors_min_checkpoint,
             "validator RPC must call `with_monotonic_reads` so finality and capability admission \
              run"

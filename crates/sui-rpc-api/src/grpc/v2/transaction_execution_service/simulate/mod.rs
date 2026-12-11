@@ -125,9 +125,24 @@ pub fn simulate_transaction(
 
     let committed = !service.use_live_state;
     let run_simulation = |tx, checks, allow_mock_gas_coin| -> Result<SimulateTransactionResult> {
-        let result = executor
-            .simulate_transaction(tx, checks, allow_mock_gas_coin, committed)
-            .map_err(simulation_error_to_rpc_error)?;
+        let result = match executor.simulate_transaction(tx, checks, allow_mock_gas_coin, committed)
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if !matches!(err.as_inner(), SuiErrorKind::WrongEpoch { .. })
+                    && service
+                        .reader
+                        .get_system_state_summary()
+                        .is_ok_and(|state| state.epoch != resolved_epoch)
+                {
+                    return Err(not_ready(
+                        NotReadyCause::EpochTransition,
+                        "node is completing an epoch transition; retry simulation",
+                    ));
+                }
+                return Err(simulation_error_to_rpc_error(err));
+            }
+        };
         if result.effects.executed_epoch() != resolved_epoch {
             return Err(not_ready(
                 NotReadyCause::EpochTransition,

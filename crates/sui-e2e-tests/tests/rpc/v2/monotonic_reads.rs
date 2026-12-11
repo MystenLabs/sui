@@ -464,13 +464,12 @@ async fn committed_read_stamp_covers_the_object_and_history_reads_follow_it() {
     use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
     use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
     use sui_rpc::proto::sui::rpc::v2::Input;
+    use sui_rpc::proto::sui::rpc::v2::MoveCall;
     use sui_rpc::proto::sui::rpc::v2::ProgrammableTransaction;
     use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
     use sui_rpc::proto::sui::rpc::v2::Transaction;
     use sui_rpc::proto::sui::rpc::v2::TransactionKind;
-    use sui_rpc::proto::sui::rpc::v2::TransferObjects;
     use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
-    use sui_types::base_types::SuiAddress;
     const WAIT: Duration = Duration::from_secs(30);
     let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
@@ -534,43 +533,61 @@ async fn committed_read_stamp_covers_the_object_and_history_reads_follow_it() {
         certified_obj.version(),
     );
 
-    // `SimulateTransaction`: stamped at `certified`, unstamped at `executed`.
-    let (sender, mut gas) = cluster.wallet.get_one_account().await.unwrap();
-    gas.sort_by_key(|object_ref| object_ref.0);
-    let obj_to_send = gas.first().unwrap().0;
-    let recipient = SuiAddress::random_for_testing_only();
+    // `SimulateTransaction`: `certified` reads the committed clock and stamps `H_commit`, while
+    // `executed` reads the dirty uncommitted clock and omits the stamp.
+    let (sender, _) = cluster.wallet.get_one_account().await.unwrap();
     let build_sim = || {
         let mut tx = Transaction::default();
         tx.kind = Some(TransactionKind::from({
             let mut ptb = ProgrammableTransaction::default();
-            ptb.inputs = vec![
-                {
-                    let mut input = Input::default();
-                    input.object_id = Some(obj_to_send.to_canonical_string(true));
-                    input
-                },
-                {
-                    let mut input = Input::default();
-                    input.literal = Some(Box::new(recipient.to_string().into()));
-                    input
-                },
-            ];
+            ptb.inputs = vec![{
+                let mut input = Input::default();
+                input.object_id = Some("0x6".to_owned());
+                input
+            }];
             ptb.commands = vec![Command::from({
-                let mut transfer = TransferObjects::default();
-                transfer.objects = vec![Argument::new_input(0)];
-                transfer.address = Some(Argument::new_input(1));
-                transfer
+                let mut call = MoveCall::default();
+                call.package = Some("0x2".to_owned());
+                call.module = Some("clock".to_owned());
+                call.function = Some("timestamp_ms".to_owned());
+                call.arguments = vec![Argument::new_input(0)];
+                call
             })];
             ptb
         }));
         tx.sender = Some(sender.to_string());
-        SimulateTransactionRequest::new(tx).with_do_gas_selection(true)
+        SimulateTransactionRequest::new(tx)
+            .with_do_gas_selection(true)
+            .with_read_mask(FieldMask::from_paths([
+                "transaction.effects.unchanged_consensus_objects",
+            ]))
     };
+    let sim_clock_version =
+        |response: sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse| {
+            let clock_id: sui_sdk_types::Address = "0x6".parse().unwrap();
+            response
+                .transaction
+                .unwrap()
+                .effects
+                .unwrap()
+                .unchanged_consensus_objects
+                .into_iter()
+                .find(|obj| {
+                    obj.object_id().parse::<sui_sdk_types::Address>().ok() == Some(clock_id)
+                })
+                .expect("simulation effects record 0x6 in unchanged_consensus_objects")
+                .version()
+        };
     let certified_sim = exec_client
         .simulate_transaction(at_floor(build_sim(), "0"))
         .await
         .unwrap();
     assert!(stamp(certified_sim.metadata()).is_some());
+    assert_eq!(
+        sim_clock_version(certified_sim.into_inner()),
+        certified_obj.version(),
+        "certified SimulateTransaction must read the committed clock version"
+    );
     let mut executed_sim_req = at_floor(build_sim(), "0");
     executed_sim_req.metadata_mut().insert(
         sui_rpc_api::X_SUI_FINALITY_LEVEL,
@@ -581,7 +598,11 @@ async fn committed_read_stamp_covers_the_object_and_history_reads_follow_it() {
         .await
         .unwrap();
     assert_eq!(stamp(executed_sim.metadata()), None);
-
+    assert_eq!(
+        sim_clock_version(executed_sim.into_inner()),
+        executed_obj.version(),
+        "executed SimulateTransaction must read the uncommitted dirty clock version"
+    );
     // Part 2: Hold after stage-5 commit (H_commit > executed), then release part 1.
     let (held_commit, release_commit) =
         hold_fullnode_once("checkpoint-executor-after-commit", fullnode, || true);
