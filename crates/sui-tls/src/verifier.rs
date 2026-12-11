@@ -11,8 +11,10 @@ use rustls::pki_types::ServerName;
 use rustls::pki_types::SignatureVerificationAlgorithm;
 use rustls::pki_types::TrustAnchor;
 use rustls::pki_types::UnixTime;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+use crate::auth::AuthPublicKey;
 
 static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[webpki::ring::ED25519];
 
@@ -21,6 +23,28 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     mapping: &[(rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS)],
 };
 
+/// The above plus ML-DSA-44, which webpki has for aws-lc-rs only.
+static AUTH_KEY_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ED25519, webpki::aws_lc_rs::ML_DSA_44],
+    mapping: &[
+        (rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS),
+        (
+            rustls::SignatureScheme::ML_DSA_44,
+            &[webpki::aws_lc_rs::ML_DSA_44],
+        ),
+    ],
+};
+
+/// What a verifier lists in the handshake and takes from a peer. A peer only shows the cert of
+/// its separate key if the scheme of that key is listed.
+fn algorithms(auth_keys: bool) -> &'static WebPkiSupportedAlgorithms {
+    if auth_keys {
+        &AUTH_KEY_ALGORITHMS
+    } else {
+        &SUPPORTED_ALGORITHMS
+    }
+}
+
 /// The Allower trait provides an interface for callers to inject decsions whether
 /// to allow a cert to be verified or not.  This does not prform actual cert validation
 /// it only acts as a gatekeeper to decide if we should even try.  For example, we may want
@@ -28,6 +52,21 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
 pub trait Allower: std::fmt::Debug + Send + Sync {
     // TODO: change allower interface to use raw key bytes.
     fn allowed(&self, key: &Ed25519PublicKey) -> bool;
+
+    /// The key recorded for this peer next to its Ed25519 one, if any. A peer with one has to
+    /// show it. Only asked by a verifier with `auth_keys` on, and only on a full handshake:
+    /// rustls does not check the client's cert again when a session is resumed, and a
+    /// `TlsOptions` config with `auth_keys` never resumes.
+    fn auth_public_key(&self, _key: &Ed25519PublicKey) -> Option<AuthPublicKey> {
+        None
+    }
+
+    /// The Ed25519 key of the one peer that has `key` on record, or `None` if none or several
+    /// do. The cert of a separate key names no Ed25519 key, so this is the peer it stands for.
+    /// Asked under the same conditions as `auth_public_key`.
+    fn public_key_for(&self, _key: &AuthPublicKey) -> Option<Ed25519PublicKey> {
+        None
+    }
 }
 
 /// AllowAll will allow all public certificates to be validated, it fails open
@@ -45,13 +84,25 @@ impl Allower for AllowAll {
 #[derive(Debug, Clone, Default)]
 pub struct AllowPublicKeys {
     inner: Arc<ArcSwap<BTreeSet<Ed25519PublicKey>>>,
+    auth_public_keys: Arc<BTreeMap<Ed25519PublicKey, AuthPublicKey>>,
 }
 
 impl AllowPublicKeys {
     pub fn new(allowed: BTreeSet<Ed25519PublicKey>) -> Self {
         Self {
             inner: Arc::new(ArcSwap::from_pointee(allowed)),
+            auth_public_keys: Default::default(),
         }
+    }
+
+    /// With these keys on record, see [`Allower::auth_public_key`]. `update` leaves them as
+    /// they are.
+    pub fn with_auth_public_keys(
+        mut self,
+        auth_public_keys: BTreeMap<Ed25519PublicKey, AuthPublicKey>,
+    ) -> Self {
+        self.auth_public_keys = Arc::new(auth_public_keys);
+        self
     }
 
     pub fn update(&self, new_allowed: BTreeSet<Ed25519PublicKey>) {
@@ -63,6 +114,21 @@ impl Allower for AllowPublicKeys {
     fn allowed(&self, key: &Ed25519PublicKey) -> bool {
         self.inner.load().contains(key)
     }
+
+    fn auth_public_key(&self, key: &Ed25519PublicKey) -> Option<AuthPublicKey> {
+        self.auth_public_keys.get(key).cloned()
+    }
+
+    fn public_key_for(&self, key: &AuthPublicKey) -> Option<Ed25519PublicKey> {
+        let mut peers = self
+            .auth_public_keys
+            .iter()
+            .filter(|(_, recorded)| *recorded == key);
+        match (peers.next(), peers.next()) {
+            (Some((public_key, _)), None) => Some(public_key.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A `rustls::server::ClientCertVerifier` that will ensure that every client provides a valid,
@@ -71,11 +137,31 @@ impl Allower for AllowPublicKeys {
 pub struct ClientCertVerifier<A> {
     allower: A,
     name: String,
+    auth_keys: bool,
+    auth_keys_only: bool,
 }
 
 impl<A> ClientCertVerifier<A> {
     pub fn new(allower: A, name: String) -> Self {
-        Self { allower, name }
+        Self {
+            allower,
+            name,
+            auth_keys: false,
+            auth_keys_only: false,
+        }
+    }
+
+    /// With `on`, takes the cert of a separate key from a client and lists ML-DSA-44 next to
+    /// Ed25519 for it.
+    pub(crate) fn auth_keys(mut self, on: bool) -> Self {
+        self.auth_keys = on;
+        self
+    }
+
+    /// With `on`, refuses the cert of every client's Ed25519 key. Not used unless `auth_keys`.
+    pub(crate) fn auth_keys_only(mut self, on: bool) -> Self {
+        self.auth_keys_only = on;
+        self
     }
 }
 
@@ -110,7 +196,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         &[]
     }
 
-    // Verifies this is a valid ed25519 self-signed certificate
+    // Verifies this is a valid ed25519 self-signed certificate, or an ML-DSA-44 one with `auth_keys`
     // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
     //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
     // 2. we call webpki's certificate verification
@@ -121,7 +207,23 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         now: UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
         // Step 1: Check this matches the key we expect
-        let public_key = public_key_from_certificate(end_entity)?;
+        let public_key = match cert_key(end_entity, self.auth_keys)? {
+            CertKey::Ed25519(_) if self.auth_keys && self.auth_keys_only => {
+                return Err(ed25519_refused());
+            }
+            // A peer with a recorded key has to show it, or its Ed25519 key alone would still
+            // get it in.
+            CertKey::Ed25519(public_key)
+                if self.auth_keys && self.allower.auth_public_key(&public_key).is_some() =>
+            {
+                return Err(not_the_recorded_key());
+            }
+            CertKey::Ed25519(public_key) => public_key,
+            CertKey::Auth(key) => self
+                .allower
+                .public_key_for(&key)
+                .ok_or_else(not_the_recorded_key)?,
+        };
         if !self.allower.allowed(&public_key) {
             return Err(rustls::Error::General(format!(
                 "invalid certificate: {:?} is not in the validator set",
@@ -136,6 +238,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
             webpki::KeyUsage::client_auth(),
             &self.name,
             now,
+            algorithms(self.auth_keys).all,
         )
         .map(|_| rustls::server::danger::ClientCertVerified::assertion())
     }
@@ -146,7 +249,7 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn verify_tls13_signature(
@@ -155,11 +258,11 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        algorithms(self.auth_keys).supported_schemes()
     }
 }
 
@@ -169,11 +272,36 @@ impl<A: Allower> rustls::server::danger::ClientCertVerifier for ClientCertVerifi
 pub struct ServerCertVerifier {
     public_key: Ed25519PublicKey,
     name: String,
+    auth_keys: bool,
+    auth_keys_only: bool,
+    /// Recorded for the server. If set, the server has to show it.
+    auth_public_key: Option<AuthPublicKey>,
 }
 
 impl ServerCertVerifier {
     pub fn new(public_key: Ed25519PublicKey, name: String) -> Self {
-        Self { public_key, name }
+        Self {
+            public_key,
+            name,
+            auth_keys: false,
+            auth_keys_only: false,
+            auth_public_key: None,
+        }
+    }
+
+    /// With `on`, takes the cert of a separate key from the server and lists ML-DSA-44 next to
+    /// Ed25519 for it. `recorded` is the key recorded for the server next to its Ed25519 one,
+    /// if any. Not used unless `on`.
+    pub(crate) fn auth_keys(mut self, on: bool, recorded: Option<AuthPublicKey>) -> Self {
+        self.auth_keys = on;
+        self.auth_public_key = recorded.filter(|_| on);
+        self
+    }
+
+    /// With `on`, refuses the cert of the server's Ed25519 key. Not used unless `auth_keys`.
+    pub(crate) fn auth_keys_only(mut self, on: bool) -> Self {
+        self.auth_keys_only = on;
+        self
     }
 
     pub fn rustls_client_config_with_client_auth(
@@ -210,12 +338,23 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let public_key = public_key_from_certificate(end_entity)?;
-        if public_key != self.public_key {
-            return Err(rustls::Error::General(format!(
-                "invalid certificate: {:?} is not the expected server public key",
-                public_key,
-            )));
+        let shown = match cert_key(end_entity, self.auth_keys)? {
+            CertKey::Ed25519(_) if self.auth_keys && self.auth_keys_only => {
+                return Err(ed25519_refused());
+            }
+            CertKey::Ed25519(public_key) if public_key != self.public_key => {
+                return Err(rustls::Error::General(format!(
+                    "invalid certificate: {:?} is not the expected server public key",
+                    public_key,
+                )));
+            }
+            CertKey::Ed25519(_) => None,
+            CertKey::Auth(key) => Some(key),
+        };
+        // A server with a recorded key has to show it, and the cert of a separate key only
+        // stands for the server if its key is the one recorded for it.
+        if shown != self.auth_public_key {
+            return Err(not_the_recorded_key());
         }
 
         verify_self_signed_cert(
@@ -224,6 +363,7 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
             webpki::KeyUsage::server_auth(),
             &self.name,
             now,
+            algorithms(self.auth_keys).all,
         )
         .map(|_| rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -234,7 +374,7 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn verify_tls13_signature(
@@ -243,15 +383,15 @@ impl rustls::client::danger::ServerCertVerifier for ServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &SUPPORTED_ALGORITHMS)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms(self.auth_keys))
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SUPPORTED_ALGORITHMS.supported_schemes()
+        algorithms(self.auth_keys).supported_schemes()
     }
 }
 
-// Verifies this is a valid ed25519 self-signed certificate
+// Verifies this is a valid self-signed certificate signed with one of `supported_sig_algs`
 // 1. we prepare arguments for webpki's certificate verification (following the rustls implementation)
 //    placing the public key at the root of the certificate chain (as it should be for a self-signed certificate)
 // 2. we call webpki's certificate verification
@@ -261,6 +401,7 @@ fn verify_self_signed_cert(
     usage: webpki::KeyUsage,
     name: &str,
     now: UnixTime,
+    supported_sig_algs: &[&dyn SignatureVerificationAlgorithm],
 ) -> Result<(), rustls::Error> {
     // Check we're receiving correctly signed data with the expected key
     // Step 1: prepare arguments
@@ -269,7 +410,7 @@ fn verify_self_signed_cert(
     // Step 2: call verification from webpki
     let verified_cert = cert
         .verify_for_usage(
-            SUPPORTED_SIG_ALGS,
+            supported_sig_algs,
             &trustroots,
             chain,
             now,
@@ -327,20 +468,72 @@ fn pki_error(error: webpki::Error) -> rustls::Error {
     }
 }
 
-/// Extracts the public key from a certificate.
+fn not_the_recorded_key() -> rustls::Error {
+    rustls::Error::General("invalid certificate: not the key recorded for this peer".into())
+}
+
+fn ed25519_refused() -> rustls::Error {
+    rustls::Error::General("invalid certificate: only the cert of a key on record is taken".into())
+}
+
+/// Extracts the public key from a certificate. A cert of a separate key names no Ed25519 key,
+/// see [`public_key_from_certificate_with`].
 pub fn public_key_from_certificate(
     certificate: &CertificateDer,
 ) -> Result<Ed25519PublicKey, rustls::Error> {
+    public_key_from_certificate_with(certificate, &AllowAll)
+}
+
+/// Extracts the public key from a certificate. For the cert of a separate key that is the
+/// Ed25519 key of the peer `allower` has that key on record for.
+///
+/// Only for a cert one of the verifiers here took in a handshake: the cert's own signature is
+/// not checked.
+pub fn public_key_from_certificate_with(
+    certificate: &CertificateDer,
+    allower: &impl Allower,
+) -> Result<Ed25519PublicKey, rustls::Error> {
+    match cert_key(certificate, true)? {
+        CertKey::Ed25519(public_key) => Ok(public_key),
+        CertKey::Auth(key) => allower
+            .public_key_for(&key)
+            .ok_or_else(not_the_recorded_key),
+    }
+}
+
+/// The key of a peer's cert.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CertKey {
+    /// Its Ed25519 network key.
+    Ed25519(Ed25519PublicKey),
+    /// A separate key. The cert names no Ed25519 key, so it stands for the one peer that has
+    /// this key on record.
+    Auth(AuthPublicKey),
+}
+
+/// The cert of a separate key only passes with `auth_keys`.
+pub(crate) fn cert_key(
+    certificate: &CertificateDer,
+    auth_keys: bool,
+) -> Result<CertKey, rustls::Error> {
     use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
     let cert = X509Certificate::from_der(certificate.as_ref())
         .map_err(|e| rustls::Error::General(e.to_string()))?;
     let spki = cert.1.public_key();
+    if let Some(auth_public_key) = AuthPublicKey::from_spki(spki) {
+        if !auth_keys {
+            return Err(rustls::Error::General(
+                "invalid certificate: not for the Ed25519 key".into(),
+            ));
+        }
+        return Ok(CertKey::Auth(auth_public_key));
+    }
     let public_key_bytes =
         <ed25519::pkcs8::PublicKeyBytes as pkcs8::DecodePublicKey>::from_public_key_der(spki.raw)
             .map_err(|e| rustls::Error::General(format!("invalid ed25519 public key: {e}")))?;
 
     let public_key = Ed25519PublicKey::from_bytes(public_key_bytes.as_ref())
         .map_err(|e| rustls::Error::General(format!("invalid ed25519 public key: {e}")))?;
-    Ok(public_key)
+    Ok(CertKey::Ed25519(public_key))
 }
