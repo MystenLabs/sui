@@ -1389,3 +1389,44 @@ fun next_with_context_returns_the_effects_of_the_ended_transaction() {
 
     scenario.end();
 }
+
+// Asserts that the digest of the active `TxContext` is not in `digests`, then adds it
+fun check_unique_digest(digests: &mut vector<vector<u8>>, ctx: &TxContext) {
+    let digest = *ctx.digest();
+    assert!(!digests.contains(&digest));
+    digests.push_back(digest);
+}
+
+// Asserts that the digests of a new scenario's transactions are unique and not in `digests`, then
+// adds them
+fun check_unique_scenario_digests(digests: &mut vector<vector<u8>>) {
+    let mut scenario = test_scenario::begin(@0x1);
+    check_unique_digest(digests, scenario.ctx());
+    scenario.next_tx(@0x1);
+    check_unique_digest(digests, scenario.ctx());
+    scenario.end();
+}
+
+// Asserts that the digests from `dummy` and `new_from_hint` are unique and not in `digests`, then
+// adds them
+fun check_unique_tx_context_digests(digests: &mut vector<vector<u8>>) {
+    check_unique_digest(digests, &tx_context::dummy());
+    // Includes the hints that a scenario uses for its first transactions
+    10u64.do!(|hint| check_unique_digest(digests, &tx_context::new_from_hint(@0x1, hint, 0, 0, 0)));
+}
+
+#[test]
+fun digests_are_unique_when_scenario_is_first() {
+    let mut digests = vector[];
+    check_unique_scenario_digests(&mut digests);
+    check_unique_tx_context_digests(&mut digests);
+    check_unique_scenario_digests(&mut digests);
+}
+
+#[test]
+fun digests_are_unique_when_tx_context_is_first() {
+    let mut digests = vector[];
+    check_unique_tx_context_digests(&mut digests);
+    check_unique_scenario_digests(&mut digests);
+    check_unique_tx_context_digests(&mut digests);
+}
