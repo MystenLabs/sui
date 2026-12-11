@@ -49,6 +49,7 @@ use self::{
     validator::ValidatorValidateMetadataBcsCostParams,
 };
 use crate::crypto::group_ops::GroupOpsCostParams;
+use crate::crypto::mldsa::{self, MldsaVerifyCostParams};
 use crate::crypto::poseidon::PoseidonBN254CostParams;
 use crate::crypto::rangeproofs::{self, BulletproofsCostParams};
 use crate::crypto::zklogin;
@@ -234,6 +235,9 @@ pub struct NativesCostTable {
 
     // bulletproofs range proofs
     pub bulletproofs_cost_params: BulletproofsCostParams,
+
+    // mldsa
+    pub mldsa_verify_cost_params: MldsaVerifyCostParams,
 }
 
 impl NativeExtensionMarker<'_> for NativesCostTable {}
@@ -894,6 +898,17 @@ impl NativesCostTable {
                     .verify_bulletproofs_ristretto255_cost_per_bit_and_commitment_as_option()
                     .map(Into::into),
             },
+            mldsa_verify_cost_params: MldsaVerifyCostParams {
+                mldsa_mldsa65_verify_cost_base: protocol_config
+                    .mldsa_mldsa65_verify_cost_base_as_option()
+                    .map(Into::into),
+                mldsa_mldsa65_verify_msg_cost_per_byte: protocol_config
+                    .mldsa_mldsa65_verify_msg_cost_per_byte_as_option()
+                    .map(Into::into),
+                mldsa_mldsa65_verify_msg_cost_per_block: protocol_config
+                    .mldsa_mldsa65_verify_msg_cost_per_block_as_option()
+                    .map(Into::into),
+            },
         }
     }
 }
@@ -1495,6 +1510,11 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             "rangeproofs",
             "verify_bulletproofs_with_dst_ristretto255_internal",
             make_native!(rangeproofs::verify_bulletproofs_with_dst_ristretto255),
+        ),
+        (
+            "mldsa",
+            "mldsa65_verify",
+            make_native!(mldsa::mldsa65_verify),
         ),
     ];
     let sui_framework_natives_iter =

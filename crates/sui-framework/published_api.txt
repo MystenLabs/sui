@@ -3220,6 +3220,9 @@ sqrt_u128
 divide_and_round_up
 	public fun
 	0x2::math
+mldsa65_verify
+	public fun
+	0x2::mldsa
 PCREntry
 	public struct
 	0x2::nitro_attestation
