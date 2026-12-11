@@ -3289,10 +3289,8 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .subscribe_highest_executed_checkpoint();
     let committed_store = store.with_committed_reads();
-    let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(
-        state.clone(),
-        committed_store,
-    )));
+    let mut rpc_service =
+        sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state.clone(), committed_store)));
     rpc_service.with_live_reader(Arc::new(RestReadStore::new(state, store)));
     rpc_service.with_server_version(server_version);
     rpc_service.with_config(rpc_config);

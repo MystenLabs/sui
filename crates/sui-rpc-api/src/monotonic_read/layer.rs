@@ -36,11 +36,11 @@ use super::method_entry;
 use super::min_checkpoint_from_headers;
 use crate::ErrorReason;
 use crate::RpcError;
+use crate::finality::FinalityLevel;
+use crate::finality::X_SUI_FINALITY_LEVEL;
 use crate::proto::google::rpc::ErrorInfo;
 use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
-use crate::finality::FinalityLevel;
-use crate::finality::X_SUI_FINALITY_LEVEL;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
 use crate::reader::not_served_here;
@@ -245,9 +245,7 @@ where
                 }
             }
             if floor.is_some() {
-                if !answered
-                    && let Some((outcome, cause)) = handler_refusal(response.headers())
-                {
+                if !answered && let Some((outcome, cause)) = handler_refusal(response.headers()) {
                     admission.count(entry.group, outcome, &cause);
                 } else {
                     let outcome = match waited {
@@ -1627,7 +1625,11 @@ mod tests {
 
         // Invalid or duplicate `x-sui-finality-level` is rejected on every `/sui.rpc.*` path
         // (including `ExecuteTransaction` and unknown methods), but ignored on `/grpc.health.*`.
-        for path in [GET_CHECKPOINT, EXECUTE, "/sui.rpc.v2.LedgerService/NoSuchMethod"] {
+        for path in [
+            GET_CHECKPOINT,
+            EXECUTE,
+            "/sui.rpc.v2.LedgerService/NoSuchMethod",
+        ] {
             for bad in [
                 &[(X_SUI_FINALITY_LEVEL, "final")][..],
                 &[

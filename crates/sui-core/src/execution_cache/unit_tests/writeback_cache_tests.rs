@@ -1452,7 +1452,8 @@ async fn test_committed_cache_ignores_dirty_writes() {
     assert!(s.cache.get_object(&id4).is_some());
     assert!(s.cache.get_package_object(&pkg5).unwrap().is_some());
     assert_eq!(
-        s.cache.get_marker_value(FullObjectKey::new(full_id1, v2), 1),
+        s.cache
+            .get_marker_value(FullObjectKey::new(full_id1, v2), 1),
         Some(MarkerValue::Received)
     );
 
@@ -1461,7 +1462,10 @@ async fn test_committed_cache_ignores_dirty_writes() {
     assert_eq!(committed_read.get_object(&id2).unwrap().version(), v1);
     assert!(committed_read.get_object(&id4).is_none());
     assert_eq!(
-        committed_read.get_object_by_key(&id1, v1).unwrap().version(),
+        committed_read
+            .get_object_by_key(&id1, v1)
+            .unwrap()
+            .version(),
         v1
     );
     assert!(committed_read.get_object_by_key(&id1, v2).is_none());
@@ -1488,13 +1492,23 @@ async fn test_committed_cache_ignores_dirty_writes() {
         committed_read.get_latest_object_ref_or_tombstone(id2),
         Some(committed_obj2.compute_object_reference())
     );
-    assert!(committed_read.get_latest_object_ref_or_tombstone(id4).is_none());
+    assert!(
+        committed_read
+            .get_latest_object_ref_or_tombstone(id4)
+            .is_none()
+    );
     assert_eq!(
-        committed_read.get_latest_object_or_tombstone(id1).unwrap().0,
+        committed_read
+            .get_latest_object_or_tombstone(id1)
+            .unwrap()
+            .0,
         ObjectKey(id1, v1)
     );
     assert_eq!(
-        committed_read.get_latest_object_or_tombstone(id2).unwrap().0,
+        committed_read
+            .get_latest_object_or_tombstone(id2)
+            .unwrap()
+            .0,
         ObjectKey(id2, v1)
     );
     assert!(committed_read.get_latest_object_or_tombstone(id4).is_none());
@@ -1512,7 +1526,11 @@ async fn test_committed_cache_ignores_dirty_writes() {
             .version(),
         v1
     );
-    assert!(committed_read.find_object_lt_or_eq_version(id4, v2).is_none());
+    assert!(
+        committed_read
+            .find_object_lt_or_eq_version(id4, v2)
+            .is_none()
+    );
     let found1 = committed_read
         .find_object_or_tombstone_lt_or_eq_version_unlocked(id1, v2)
         .unwrap();
@@ -1581,7 +1599,10 @@ async fn test_committed_cache_ignores_dirty_writes() {
             .is_none()
     );
     // Clean up synthetic dirty clock entry before committing tx2.
-    s.cache.dirty.objects.remove(&sui_types::SUI_CLOCK_OBJECT_ID);
+    s.cache
+        .dirty
+        .objects
+        .remove(&sui_types::SUI_CLOCK_OBJECT_ID);
     s.cache
         .object_by_id_cache
         .invalidate(&sui_types::SUI_CLOCK_OBJECT_ID);
@@ -1633,8 +1654,7 @@ async fn test_committed_cache_account_funds_ignores_dirty_settlement() {
     );
     let (owner, _) = deterministic_random_account_key();
     let balance_type_tag: sui_types::TypeTag = Balance::type_(GAS::type_tag()).into();
-    let account_v10 =
-        AccumulatorValue::create_for_testing(owner, balance_type_tag.clone(), 1_000);
+    let account_v10 = AccumulatorValue::create_for_testing(owner, balance_type_tag.clone(), 1_000);
     let account_id = AccumulatorValue::get_field_id(owner, &balance_type_tag).unwrap();
     let mut account_inner = account_v10.into_inner();
     account_inner
@@ -1708,7 +1728,10 @@ async fn test_committed_cache_stage5_torn_flush_reads_store() {
     assert_eq!(committed_read.get_object(&parent_id).unwrap().version(), v2);
     assert_eq!(committed_read.get_object(&child_id).unwrap().version(), v2);
     assert_eq!(
-        committed_read.get_object_by_key(&child_id, v2).unwrap().version(),
+        committed_read
+            .get_object_by_key(&child_id, v2)
+            .unwrap()
+            .version(),
         v2
     );
     assert!(committed_read.object_exists_by_key(&child_id, v2));
@@ -1728,7 +1751,10 @@ async fn test_committed_cache_stage5_torn_flush_reads_store() {
     );
     // Exact hit for committed v1 still works from `cached.object_cache`.
     assert_eq!(
-        committed_read.get_object_by_key(&child_id, v1).unwrap().version(),
+        committed_read
+            .get_object_by_key(&child_id, v1)
+            .unwrap()
+            .version(),
         v1
     );
 }
@@ -1764,7 +1790,10 @@ async fn test_committed_cache_end_of_epoch_revert_and_live_race() {
     // Live `find_object_lt_or_eq_version` and `get_package_object` must serve dirty entries
     // WITHOUT re-inserting them into `object_by_id_cache` or `packages` via read tickets.
     assert_eq!(
-        s.cache.find_object_lt_or_eq_version(id1, v1).unwrap().version(),
+        s.cache
+            .find_object_lt_or_eq_version(id1, v1)
+            .unwrap()
+            .version(),
         v1
     );
     assert!(!s.cache.object_by_id_cache.contains_key(&id1));
@@ -1843,4 +1872,99 @@ async fn test_committed_cache_cold_miss_warms_caches() {
     assert!(committed_read.get_package_object(&pkg2).unwrap().is_some());
     assert!(s.cache.object_by_id_cache.contains_key(&id1));
     assert!(s.cache.packages.contains_key(&pkg2));
+}
+
+#[tokio::test]
+async fn test_highest_committed_checkpoint_monotonic_on_restart_and_snapshot_floor() {
+    use crate::checkpoints::CheckpointStore;
+    use crate::epoch::committee_store::CommitteeStore;
+    use crate::execution_cache::ExecutionCacheTraitPointers;
+    use crate::storage::RocksDbStore;
+
+    telemetry_subscribers::init_for_testing();
+    let mut s = Scenario::new(None, Arc::new(AtomicU32::new(0))).await;
+    let checkpoint_store = CheckpointStore::new_for_tests();
+    let (committee, _) = sui_types::committee::Committee::new_simple_test_committee_of_size(1);
+    let committee_store = Arc::new(CommitteeStore::new_for_testing(&committee));
+
+    // Formal snapshot restore / legacy DB: `highest_committed_checkpoint` is `None` in
+    // `perpetual_tables`, while `CheckpointStore` has `highest_executed = 5`. `RocksDbStore`
+    // must floor at the in-memory `highest_executed` rather than returning 0.
+    assert!(
+        s.store
+            .perpetual_tables
+            .get_highest_committed_checkpoint()
+            .unwrap()
+            .is_none()
+    );
+    let genesis_summary = sui_types::messages_checkpoint::CheckpointSummary::new(
+        &sui_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE(),
+        0,
+        5,
+        0,
+        &sui_types::messages_checkpoint::CheckpointContents::new_with_digests_only_for_tests(
+            vec![],
+        ),
+        None,
+        Default::default(),
+        None,
+        0,
+        vec![],
+        vec![],
+    );
+    let verified_cp5 = sui_types::messages_checkpoint::VerifiedCheckpoint::new_unchecked(
+        sui_types::messages_checkpoint::CertifiedCheckpointSummary::new_from_data_and_sig(
+            genesis_summary,
+            sui_types::crypto::AuthorityStrongQuorumSignInfo {
+                epoch: 0,
+                signature: Default::default(),
+                signers_map: Default::default(),
+            },
+        ),
+    );
+    checkpoint_store
+        .update_highest_executed_checkpoint(&verified_cp5)
+        .unwrap();
+    let pointers = ExecutionCacheTraitPointers::new(s.cache.clone());
+    let rocks = RocksDbStore::new(pointers, committee_store.clone(), checkpoint_store.clone());
+    assert_eq!(s.cache.highest_committed_checkpoint(), 0);
+    assert_eq!(rocks.get_highest_committed_checkpoint(), 5);
+
+    // Commit checkpoint 10 via `set_highest_committed_checkpoint_in_batch` +
+    // `commit_transaction_outputs`: raises in-memory and persisted `H_commit` to 10.
+    s.with_created(&[1]);
+    let tx1 = s.do_tx().await;
+    let mut batch = s.cache().build_db_batch(1, &[tx1]);
+    s.cache()
+        .set_highest_committed_checkpoint_in_batch(&mut batch, 10);
+    s.cache().commit_transaction_outputs(1, batch, &[tx1]);
+    assert_eq!(s.cache.highest_committed_checkpoint(), 10);
+    assert_eq!(rocks.get_highest_committed_checkpoint(), 10);
+
+    // Simulate unclean restart (`A = 5 < H_commit = 10`): freshly constructed `WritebackCache`
+    // seeds `H_commit` from `perpetual_tables` (10), and re-executing checkpoint 8 never lowers
+    // `H_commit`.
+    let restarted_cache = Arc::new(WritebackCache::new_for_tests(s.store.clone()));
+    assert_eq!(restarted_cache.highest_committed_checkpoint(), 10);
+    let restarted_rocks = RocksDbStore::new(
+        ExecutionCacheTraitPointers::new(restarted_cache.clone()),
+        committee_store,
+        checkpoint_store,
+    );
+    assert_eq!(restarted_rocks.get_highest_committed_checkpoint(), 10);
+
+    s.cache = restarted_cache.clone();
+    s.with_created(&[2]);
+    let tx2 = s.do_tx().await;
+    let mut replay_batch = restarted_cache.build_db_batch(1, &[tx2]);
+    restarted_cache.set_highest_committed_checkpoint_in_batch(&mut replay_batch, 8);
+    restarted_cache.commit_transaction_outputs(1, replay_batch, &[tx2]);
+    assert_eq!(restarted_cache.highest_committed_checkpoint(), 10);
+    assert_eq!(
+        s.store
+            .perpetual_tables
+            .get_highest_committed_checkpoint()
+            .unwrap(),
+        Some(10)
+    );
 }

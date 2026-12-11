@@ -705,15 +705,12 @@ impl CheckpointExecutor {
         let _scope = mysten_metrics::monitored_scope("CheckpointExecutor::finalize_checkpoint");
 
         if self.state.is_fullnode(&self.epoch_store) {
-            ckpt_state.congestion_info = Some(
-                self.state
-                    .congestion_tracker
-                    .compute_checkpoint_congestion(
-                        &*self.transaction_cache_reader,
-                        &ckpt_state.data.checkpoint,
-                        &tx_data.effects,
-                    ),
-            );
+            ckpt_state.congestion_info =
+                Some(self.state.congestion_tracker.compute_checkpoint_congestion(
+                    &*self.transaction_cache_reader,
+                    &ckpt_state.data.checkpoint,
+                    &tx_data.effects,
+                ));
         }
 
         self.insert_finalized_transactions(&ckpt_state.data.tx_digests, sequence_number);

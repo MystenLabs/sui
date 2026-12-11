@@ -1846,14 +1846,23 @@ fn at_finality_level<T>(message: T, level: &str) -> tonic::Request<T> {
     request
 }
 
-/// Checks what the validator serving `address` answers: live state only to
-/// requests that accept `executed` data, without a checkpoint height, and
-/// certified checkpoints by default.
+/// Checks what the validator serving `address` answers:
+/// - `certified` (default) reads committed state (`CommittedCache`) and carries
+///   `x-sui-checkpoint-height`, honoring `x-sui-min-checkpoint`;
+/// - `executed` reads live state without `x-sui-checkpoint-height`;
+/// - `GetTransaction` is refused `no_rpc_indexes`;
+/// - `SubscribeCheckpoints` is refused `uncertified_live_state` at `certified` finality, and
+///   honors `x-sui-min-checkpoint` at `executed` finality;
+/// - malformed or duplicate `x-sui-finality-level` is rejected with `INVALID_ARGUMENT`.
 async fn assert_validator_finality_levels(address: SocketAddr) {
     let mut ledger = LedgerServiceClient::connect(format!("http://{address}"))
         .await
         .unwrap();
+    let mut subscriptions = SubscriptionServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
     let height = sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+    let min_checkpoint = sui_rpc_api::monotonic_read::X_SUI_MIN_CHECKPOINT;
 
     let service_info = ledger
         .get_service_info(v2::GetServiceInfoRequest::default())
@@ -1866,22 +1875,94 @@ async fn assert_validator_finality_levels(address: SocketAddr) {
         request.object_id = Some("0x5".to_owned());
         request
     };
-    let refusal = ledger
-        .get_object(system_state())
+    // Certified `GetObject` succeeds on a validator (reads `CommittedCache`) and stamps `H_commit`.
+    let mut certified_req = tonic::Request::new(system_state());
+    certified_req
+        .metadata_mut()
+        .insert(min_checkpoint, "0".parse().unwrap());
+    let certified = ledger.get_object(certified_req).await.unwrap();
+    let stamped: u64 = certified
+        .metadata()
+        .get(height)
+        .expect("certified validator GetObject carries x-sui-checkpoint-height")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Validator honors `x-sui-min-checkpoint`: an unreachable floor is refused as retryable.
+    let mut unreachable_req = tonic::Request::new(system_state());
+    unreachable_req.metadata_mut().insert(
+        min_checkpoint,
+        (stamped + 1_000).to_string().parse().unwrap(),
+    );
+    let refused = ledger
+        .get_object(unreachable_req)
         .await
-        .expect_err("live state is refused at certified");
-    assert_eq!(refusal.code(), tonic::Code::Unimplemented);
-    let error_info = super::error_info(&refusal.rpc_status());
+        .expect_err("unreachable floor refused on validator");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    let error_info = super::error_info(&refused.rpc_status());
+    assert_eq!(
+        error_info.reason,
+        v2::ErrorReason::AboveLatestAvailable.as_str_name()
+    );
+    assert_eq!(error_info.metadata["bound"], "min_checkpoint");
+
+    // Executed `GetObject` succeeds (with or without `x-sui-min-checkpoint`) and omits the stamp.
+    let mut live_req = at_finality_level(system_state(), "executed");
+    live_req
+        .metadata_mut()
+        .insert(min_checkpoint, "0".parse().unwrap());
+    let live = ledger.get_object(live_req).await.unwrap();
+    assert!(!live.metadata().contains_key(height));
+
+    // `GetTransaction` is refused `no_rpc_indexes` on validators.
+    let tx_refusal = ledger
+        .get_transaction(v2::GetTransactionRequest::new(&sui_sdk_types::Digest::new(
+            [0; 32],
+        )))
+        .await
+        .expect_err("GetTransaction is refused on validators");
+    assert_eq!(tx_refusal.code(), tonic::Code::Unimplemented);
+    let error_info = super::error_info(&tx_refusal.rpc_status());
+    assert_eq!(
+        error_info.reason,
+        v2::ErrorReason::NotServedHere.as_str_name()
+    );
+    assert_eq!(error_info.metadata["cause"], "no_rpc_indexes");
+
+    // Subscriptions on a validator require `x-sui-finality-level: executed`.
+    let sub_refusal = subscriptions
+        .subscribe_checkpoints(SubscribeCheckpointsRequest::default())
+        .await
+        .expect_err("certified subscription is refused on validator");
+    assert_eq!(sub_refusal.code(), tonic::Code::Unimplemented);
+    let error_info = super::error_info(&sub_refusal.rpc_status());
     assert_eq!(
         error_info.reason,
         v2::ErrorReason::NotServedHere.as_str_name()
     );
     assert_eq!(error_info.metadata["cause"], "uncertified_live_state");
-    let live = ledger
-        .get_object(at_finality_level(system_state(), "executed"))
+
+    // Executed subscription with `x-sui-min-checkpoint` succeeds and carries no height header.
+    let mut sub_req = at_finality_level(SubscribeCheckpointsRequest::default(), "executed");
+    sub_req
+        .metadata_mut()
+        .insert(min_checkpoint, "0".parse().unwrap());
+    let sub = subscriptions.subscribe_checkpoints(sub_req).await.unwrap();
+    assert!(!sub.metadata().contains_key(height));
+
+    // Duplicate `x-sui-finality-level` header is rejected with `INVALID_ARGUMENT`.
+    let mut dup_req = at_finality_level(v2::GetServiceInfoRequest::default(), "certified");
+    dup_req.metadata_mut().append(
+        sui_rpc_api::X_SUI_FINALITY_LEVEL,
+        "executed".parse().unwrap(),
+    );
+    let dup_err = ledger
+        .get_service_info(dup_req)
         .await
-        .unwrap();
-    assert!(!live.metadata().contains_key(height));
+        .expect_err("duplicate x-sui-finality-level must fail");
+    assert_eq!(dup_err.code(), tonic::Code::InvalidArgument);
 
     let mut checkpoint = v2::GetCheckpointRequest::default();
     checkpoint.read_mask = Some(FieldMask::from_paths(["sequence_number", "contents"]));

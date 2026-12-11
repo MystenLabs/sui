@@ -1145,9 +1145,7 @@ impl WritebackCache {
         self.metrics.record_cache_miss("package", "package_cache");
 
         let ticket = self.packages.get_ticket_for_read(package_id);
-        if !COMMITTED
-            && let Some(dirty_entry) = self.dirty.objects.get(package_id)
-        {
+        if !COMMITTED && let Some(dirty_entry) = self.dirty.objects.get(package_id) {
             // Return dirty packages directly without inserting via a read ticket so a
             // concurrent end-of-epoch revert cannot be raced by a stale package cache fill.
             let highest = dirty_entry.get_highest().map(|(_, o)| o.clone());
@@ -2066,9 +2064,11 @@ impl WritebackCache {
         }
         for entry in self.dirty.objects.iter() {
             let object_id = *entry.key();
-            if entry.value().get_highest().is_some_and(|(_, e)| {
-                matches!(e, ObjectEntry::Object(obj) if obj.is_package())
-            }) {
+            if entry
+                .value()
+                .get_highest()
+                .is_some_and(|(_, e)| matches!(e, ObjectEntry::Object(obj) if obj.is_package()))
+            {
                 dirty_packages.insert(object_id);
             }
             dirty_objects.insert(object_id);
@@ -2416,12 +2416,12 @@ impl ObjectCacheRead for WritebackCache {
     }
 
     fn _get_live_objref(&self, object_id: ObjectID) -> SuiResult<ObjectRef> {
-        let obj = self.get_object_impl::<false>("live_objref", &object_id).ok_or(
-            UserInputError::ObjectNotFound {
+        let obj = self
+            .get_object_impl::<false>("live_objref", &object_id)
+            .ok_or(UserInputError::ObjectNotFound {
                 object_id,
                 version: None,
-            },
-        )?;
+            })?;
         Ok(obj.compute_object_reference())
     }
 
@@ -2586,7 +2586,11 @@ impl ObjectCacheRead for CommittedCache {
     }
 
     #[cfg(test)]
-    fn get_lock(&self, _obj_ref: ObjectRef, _epoch_store: &AuthorityPerEpochStore) -> SuiLockResult {
+    fn get_lock(
+        &self,
+        _obj_ref: ObjectRef,
+        _epoch_store: &AuthorityPerEpochStore,
+    ) -> SuiLockResult {
         unreachable!("CommittedCache is for committed reads only")
     }
 
@@ -2607,8 +2611,7 @@ impl ObjectCacheRead for CommittedCache {
         versions: std::ops::RangeInclusive<SequenceNumber>,
         descending: bool,
     ) -> SuiResult<Box<dyn Iterator<Item = SuiResult<ObjectOrTombstone>> + '_>> {
-        self.0
-            .object_versions_iter(object_id, versions, descending)
+        self.0.object_versions_iter(object_id, versions, descending)
     }
 
     fn get_highest_pruned_checkpoint(&self) -> Option<CheckpointSequenceNumber> {

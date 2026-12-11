@@ -404,49 +404,72 @@ async fn opted_in_answers_are_stamped_with_their_bound() {
     assert!(response.metadata().get("x-sui-epoch").is_some());
 }
 
-/// A latest object read is stamped with the execution watermark, read after the object, which can
-/// be above the executed checkpoint. While the fullnode holds a checkpoint after executing its
-/// transactions and before finalizing it, the clock's newest version comes from a checkpoint
-/// above the executed one, and at or below the stamp, with or without the header. Requests whose
-/// floor a client raised to the stamp wait for the History indexes on the same replica instead
-/// of being refused.
+/// Committed-only `certified` reads vs live `executed` reads, and `H_commit` stamping across
+/// pipeline stages:
+///
+/// 1. While the fullnode holds a checkpoint after stage-1 transaction execution and before
+///    stage-5 commit (`checkpoint-executor-after-transactions-executed`):
+///    - `certified` `GetObject("0x6")` reads committed state only (does not observe the
+///      uncommitted clock version) and stamps `H_commit` (`<= executed`).
+///    - `executed` `GetObject("0x6")` observes the newer uncommitted clock version and omits
+///      `x-sui-checkpoint-height`.
+///    - `certified` `SimulateTransaction` carries an `x-sui-checkpoint-height` stamp, while
+///      `executed` `SimulateTransaction` omits it.
+/// 2. While the fullnode holds the next checkpoint after stage-5 commit and before stage-8
+///    `BumpHighestExecutedCheckpoint` (`checkpoint-executor-after-commit`):
+///    - `certified` `GetObject("0x6")` observes the newly committed clock (`written_at > executed`)
+///      and stamps `H_commit == written_at`, with or without `x-sui-min-checkpoint`.
+///    - Follow-up `GetTransaction` and `ListTransactions` with floor `H_commit` wait while the
+///      History indexes trail `H_commit` and succeed once released.
 #[cfg(msim)]
 #[sim_test]
-async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
+async fn committed_read_stamp_covers_the_object_and_history_reads_follow_it() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use sui_macros::register_fail_point_async;
+    use sui_rpc::proto::sui::rpc::v2::Argument;
+    use sui_rpc::proto::sui::rpc::v2::Command;
     use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
     use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
+    use sui_rpc::proto::sui::rpc::v2::Input;
+    use sui_rpc::proto::sui::rpc::v2::ProgrammableTransaction;
+    use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
+    use sui_rpc::proto::sui::rpc::v2::Transaction;
+    use sui_rpc::proto::sui::rpc::v2::TransactionKind;
+    use sui_rpc::proto::sui::rpc::v2::TransferObjects;
+    use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_client::TransactionExecutionServiceClient;
+    use sui_types::base_types::SuiAddress;
     use tokio::sync::Notify;
 
     const WAIT: Duration = Duration::from_secs(30);
     let (cluster, mut client) = cluster(sui_config::RpcConfig {
         enable_indexing: Some(true),
         monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
-        // The execution watermark that stamps a live read can run ahead of the history indexes
-        // by more than the default lag while they catch up.
         monotonic_read_max_lag_checkpoints: Some(10),
         ..Default::default()
     })
     .await;
+    let mut exec_client = TransactionExecutionServiceClient::connect(cluster.rpc_url().to_owned())
+        .await
+        .unwrap();
 
-    // Holds the next checkpoint the fullnode executes once its transactions have run.
     let fullnode = cluster
         .fullnode_handle
         .sui_node
         .with(|node| node.get_sim_node_id());
-    let armed = Arc::new(AtomicBool::new(true));
-    let held = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+
+    // Part 1: Hold a checkpoint after stage-1 execution (dirty written, uncommitted).
+    let armed_exec = Arc::new(AtomicBool::new(true));
+    let held_exec = Arc::new(Notify::new());
+    let release_exec = Arc::new(Notify::new());
     {
-        let (held, release) = (held.clone(), release.clone());
+        let (held, release) = (held_exec.clone(), release_exec.clone());
         register_fail_point_async(
             "checkpoint-executor-after-transactions-executed",
             move || {
                 let hold = sui_simulator::current_simnode_id() == fullnode
-                    && armed.swap(false, Ordering::SeqCst);
+                    && armed_exec.swap(false, Ordering::SeqCst);
                 let (held, release) = (held.clone(), release.clone());
                 async move {
                     if hold {
@@ -457,9 +480,108 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
             },
         );
     }
-    tokio::time::timeout(WAIT, held.notified())
+    tokio::time::timeout(WAIT, held_exec.notified())
         .await
-        .expect("the fullnode holds a checkpoint");
+        .expect("the fullnode holds a checkpoint after stage-1 execution");
+
+    let clock_req = || {
+        GetObjectRequest::new(&"0x6".parse().unwrap())
+            .with_read_mask(FieldMask::from_paths(["version", "previous_transaction"]))
+    };
+    let certified_clock = client.get_object(at_floor(clock_req(), "0")).await.unwrap();
+    let certified_stamp = stamp(certified_clock.metadata()).expect("certified GetObject stamped");
+    let certified_obj = certified_clock.into_inner().object.unwrap();
+
+    let mut executed_req = at_floor(clock_req(), "0");
+    executed_req.metadata_mut().insert(
+        sui_rpc_api::X_SUI_FINALITY_LEVEL,
+        "executed".parse().unwrap(),
+    );
+    let executed_clock = client.get_object(executed_req).await.unwrap();
+    assert_eq!(
+        stamp(executed_clock.metadata()),
+        None,
+        "executed GetObject carries no checkpoint-height stamp"
+    );
+    let executed_obj = executed_clock.into_inner().object.unwrap();
+    assert!(
+        executed_obj.version() > certified_obj.version(),
+        "executed read sees uncommitted clock ({}) ahead of certified committed clock ({}, \
+         stamp {certified_stamp})",
+        executed_obj.version(),
+        certified_obj.version(),
+    );
+
+    // `SimulateTransaction`: stamped at `certified`, unstamped at `executed`.
+    let (sender, mut gas) = cluster.wallet.get_one_account().await.unwrap();
+    gas.sort_by_key(|object_ref| object_ref.0);
+    let obj_to_send = gas.first().unwrap().0;
+    let recipient = SuiAddress::random_for_testing_only();
+    let build_sim = || {
+        let mut tx = Transaction::default();
+        tx.kind = Some(TransactionKind::from({
+            let mut ptb = ProgrammableTransaction::default();
+            ptb.inputs = vec![
+                {
+                    let mut input = Input::default();
+                    input.object_id = Some(obj_to_send.to_canonical_string(true));
+                    input
+                },
+                {
+                    let mut input = Input::default();
+                    input.literal = Some(Box::new(recipient.to_string().into()));
+                    input
+                },
+            ];
+            ptb.commands = vec![Command::from({
+                let mut transfer = TransferObjects::default();
+                transfer.objects = vec![Argument::new_input(0)];
+                transfer.address = Some(Argument::new_input(1));
+                transfer
+            })];
+            ptb
+        }));
+        tx.sender = Some(sender.to_string());
+        SimulateTransactionRequest::new(tx).with_do_gas_selection(true)
+    };
+    let certified_sim = exec_client
+        .simulate_transaction(at_floor(build_sim(), "0"))
+        .await
+        .unwrap();
+    assert!(stamp(certified_sim.metadata()).is_some());
+    let mut executed_sim_req = at_floor(build_sim(), "0");
+    executed_sim_req.metadata_mut().insert(
+        sui_rpc_api::X_SUI_FINALITY_LEVEL,
+        "executed".parse().unwrap(),
+    );
+    let executed_sim = exec_client
+        .simulate_transaction(executed_sim_req)
+        .await
+        .unwrap();
+    assert_eq!(stamp(executed_sim.metadata()), None);
+
+    // Part 2: Hold after stage-5 commit (H_commit > executed), then release part 1.
+    let armed_commit = Arc::new(AtomicBool::new(true));
+    let held_commit = Arc::new(Notify::new());
+    let release_commit = Arc::new(Notify::new());
+    {
+        let (held, release) = (held_commit.clone(), release_commit.clone());
+        register_fail_point_async("checkpoint-executor-after-commit", move || {
+            let hold = sui_simulator::current_simnode_id() == fullnode
+                && armed_commit.swap(false, Ordering::SeqCst);
+            let (held, release) = (held.clone(), release.clone());
+            async move {
+                if hold {
+                    held.notify_one();
+                    release.notified().await;
+                }
+            }
+        });
+    }
+    release_exec.notify_one();
+    tokio::time::timeout(WAIT, held_commit.notified())
+        .await
+        .expect("the fullnode holds a checkpoint after stage-5 commit");
 
     // Read before the executed checkpoint, which can only rise while the node holds.
     let unopted_height = stamp(
@@ -477,15 +599,9 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
             .unwrap()
             .into_inner(),
     );
-    // The consensus commit prologue of every checkpoint writes the clock.
-    let response = client
-        .get_object(at_floor(
-            GetObjectRequest::new(&"0x6".parse().unwrap())
-                .with_read_mask(FieldMask::from_paths(["previous_transaction"])),
-            "0",
-        ))
-        .await
-        .unwrap();
+    // The consensus commit prologue of every checkpoint writes the clock; at stage 5 it is
+    // committed and visible to `certified` reads while `executed` still lags by 1.
+    let response = client.get_object(at_floor(clock_req(), "0")).await.unwrap();
     let height = stamp(response.metadata()).expect("an answer is stamped");
     let previous_transaction = response
         .into_inner()
@@ -494,7 +610,7 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
         .previous_transaction
         .unwrap();
 
-    // Sent while the History indexes trail the stamp, so both requests wait for them.
+    // Sent while the History indexes trail `H_commit`, so both requests wait for them.
     let transaction = tokio::spawn({
         let mut client = client.clone();
         let floor = height.to_string();
@@ -520,10 +636,10 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         !transaction.is_finished() && !listing.is_finished(),
-        "requests at the stamp wait while the History indexes trail it: executed {executed}, \
+        "requests at H_commit wait while the History indexes trail it: executed {executed}, \
          stamped {height}"
     );
-    release.notify_one();
+    release_commit.notify_one();
 
     let written_at = transaction
         .await
@@ -542,14 +658,14 @@ async fn live_read_stamp_covers_the_object_and_history_reads_follow_it() {
     listing
         .await
         .unwrap()
-        .expect("a History read at a floor raised by a live read waits instead of refusing");
+        .expect("a History read at a floor raised by a committed read waits instead of refusing");
 }
 
-/// The change-epoch transaction in an epoch's last checkpoint X puts live state in the next
-/// epoch. While the fullnode holds the next epoch's first checkpoint before raising its
-/// execution watermark from X, a `GetEpoch` answer, which reports epoch 1, is stamped X + 1 in
-/// epoch 1 with X's timestamp, with or without the header, and a checkpoint read keeps X in
-/// epoch 0.
+/// The change-epoch transaction in an epoch's last checkpoint X commits `0x5` in the next epoch.
+/// While the fullnode holds epoch 1's first checkpoint before stage-5 commit (so `H_commit == X`),
+/// a `GetEpoch` answer reporting epoch 1 is stamped X + 1 in epoch 1 with X's timestamp, with or
+/// without `x-sui-min-checkpoint`, a checkpoint read keeps X in epoch 0, and a follow-up explicit
+/// `GetEpoch(1)` at floor X + 1 waits instead of returning `NOT_FOUND`.
 #[cfg(msim)]
 #[sim_test]
 async fn epoch_answer_at_an_epochs_last_checkpoint_is_stamped_with_the_next() {
@@ -560,9 +676,16 @@ async fn epoch_answer_at_an_epochs_last_checkpoint_is_stamped_with_the_next() {
     use sui_rpc::proto::sui::rpc::v2::GetEpochRequest;
     use tokio::sync::Notify;
 
-    let (cluster, mut client) = cluster(Default::default()).await;
+    const WAIT: Duration = Duration::from_secs(30);
+    let (cluster, mut client) = cluster(sui_config::RpcConfig {
+        enable_indexing: Some(true),
+        monotonic_read_wait_timeout_ms: Some(WAIT.as_millis() as u64),
+        ..Default::default()
+    })
+    .await;
 
-    // Holds the fullnode's first checkpoint of epoch 1 before it raises the watermark.
+    // Holds the fullnode's first checkpoint of epoch 1 after stage-1 execution and before stage-5
+    // commit, so `H_commit` remains at X (the last checkpoint of epoch 0).
     let (fullnode, state) = cluster
         .fullnode_handle
         .sui_node
@@ -573,7 +696,7 @@ async fn epoch_answer_at_an_epochs_last_checkpoint_is_stamped_with_the_next() {
     {
         let (held, release) = (held.clone(), release.clone());
         register_fail_point_async(
-            "checkpoint-executor-before-raise-execution-watermark",
+            "checkpoint-executor-after-transactions-executed",
             move || {
                 let hold = sui_simulator::current_simnode_id() == fullnode
                     && state.epoch_store_for_testing().epoch() == 1
@@ -589,7 +712,7 @@ async fn epoch_answer_at_an_epochs_last_checkpoint_is_stamped_with_the_next() {
         );
     }
     cluster.trigger_reconfiguration().await;
-    tokio::time::timeout(Duration::from_secs(30), held.notified())
+    tokio::time::timeout(WAIT, held.notified())
         .await
         .expect("the fullnode holds the first checkpoint of epoch 1");
 
@@ -620,5 +743,107 @@ async fn epoch_answer_at_an_epochs_last_checkpoint_is_stamped_with_the_next() {
     let response = client.get_epoch(request()).await.unwrap();
     assert_eq!(stamp(response.metadata()), Some(last + 1));
     assert_eq!(response.metadata().get("x-sui-epoch").unwrap(), "1");
+
+    // An explicit `GetEpoch(1)` at floor `last + 1` waits until epoch 1 starts instead of
+    // returning `NOT_FOUND`.
+    let explicit = tokio::spawn({
+        let mut client = client.clone();
+        let floor = (last + 1).to_string();
+        async move {
+            let mut req = GetEpochRequest::new(1);
+            req.read_mask = Some(FieldMask::from_paths(["epoch"]));
+            client.get_epoch(at_floor(req, &floor)).await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !explicit.is_finished(),
+        "explicit GetEpoch(1) waits at floor {}",
+        last + 1
+    );
     release.notify_one();
+    let explicit = explicit
+        .await
+        .unwrap()
+        .expect("explicit GetEpoch(1) served");
+    assert_eq!(explicit.into_inner().epoch.unwrap().epoch, Some(1));
+}
+
+/// Concurrent `certified` and `executed` reads (`GetObject`, `GetEpoch`) across reconfiguration
+/// must stay panic-free and cache-coherent: `certified` answers carry stamps and `executed`
+/// answers omit stamps.
+#[cfg(msim)]
+#[sim_test]
+async fn concurrent_certified_and_executed_reads_across_reconfiguration() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use sui_rpc::proto::sui::rpc::v2::GetEpochRequest;
+    use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
+
+    let (cluster, client) = cluster(sui_config::RpcConfig {
+        enable_indexing: Some(true),
+        ..Default::default()
+    })
+    .await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let certified_task = tokio::spawn({
+        let mut client = client.clone();
+        let stop = stop.clone();
+        async move {
+            let mut count = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let obj = client
+                    .get_object(at_floor(
+                        GetObjectRequest::new(&"0x5".parse().unwrap())
+                            .with_read_mask(FieldMask::from_paths(["version"])),
+                        "0",
+                    ))
+                    .await
+                    .unwrap();
+                assert!(stamp(obj.metadata()).is_some());
+                let epoch = client
+                    .get_epoch(at_floor(
+                        GetEpochRequest::latest().with_read_mask(FieldMask::from_paths(["epoch"])),
+                        "0",
+                    ))
+                    .await
+                    .unwrap();
+                assert!(stamp(epoch.metadata()).is_some());
+                count += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            count
+        }
+    });
+    let executed_task = tokio::spawn({
+        let mut client = client.clone();
+        let stop = stop.clone();
+        async move {
+            let mut count = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let mut req = at_floor(
+                    GetObjectRequest::new(&"0x6".parse().unwrap())
+                        .with_read_mask(FieldMask::from_paths(["version"])),
+                    "0",
+                );
+                req.metadata_mut().insert(
+                    sui_rpc_api::X_SUI_FINALITY_LEVEL,
+                    "executed".parse().unwrap(),
+                );
+                let obj = client.get_object(req).await.unwrap();
+                assert_eq!(stamp(obj.metadata()), None);
+                count += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            count
+        }
+    });
+
+    cluster.trigger_reconfiguration().await;
+    cluster.trigger_reconfiguration().await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(certified_task.await.unwrap() > 0);
+    assert!(executed_task.await.unwrap() > 0);
 }

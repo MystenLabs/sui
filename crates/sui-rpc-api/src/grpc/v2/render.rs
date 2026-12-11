@@ -885,8 +885,13 @@ mod tests {
         overlay: Option<&ObjectSet>,
         type_tag: &str,
     ) -> sui_package_resolver::Result<MoveTypeLayout> {
-        SyncResolver::new(RenderPackageStore::new(overlay, Box::new(store), cache, true))
-            .type_layout(type_tag.parse().unwrap())
+        SyncResolver::new(RenderPackageStore::new(
+            overlay,
+            Box::new(store),
+            cache,
+            true,
+        ))
+        .type_layout(type_tag.parse().unwrap())
     }
 
     #[test]
