@@ -16565,6 +16565,7 @@ dependencies = [
 name = "sui-sql-macro"
 version = "1.87.0"
 dependencies = [
+ "proc-macro2",
  "quote",
  "syn 1.0.107",
  "thiserror 1.0.69",
