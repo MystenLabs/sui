@@ -218,12 +218,15 @@ mod tests {
         }
     }
 
-    /// A watermark for every pipeline a replica serving every alpha feature reads, at the
-    /// checkpoint `checkpoint` picks for it.
+    /// A watermark for every pipeline a replica reads, with or without the alpha features, at
+    /// the checkpoint `checkpoint` picks for it.
     fn served_watermarks(checkpoint: impl Fn(&str) -> u64) -> HashMap<String, CommitterWatermark> {
-        service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::all())
-            .iter()
-            .map(|&pipeline| (pipeline.to_string(), watermark(checkpoint(pipeline))))
+        [AlphaFeatures::default(), AlphaFeatures::all()]
+            .into_iter()
+            .flat_map(|alpha_features| {
+                service_info_watermark_pipelines(BitmapSchema::V2, alpha_features)
+            })
+            .map(|pipeline| (pipeline.to_string(), watermark(checkpoint(pipeline))))
             .collect()
     }
 

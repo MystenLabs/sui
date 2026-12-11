@@ -20,6 +20,7 @@ use sui_kvstore::EPOCH_END_PIPELINE;
 use sui_kvstore::EPOCH_START_PIPELINE;
 use sui_kvstore::KeyValueStoreReader;
 use sui_kvstore::OBJECTS_PIPELINE;
+use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::PACKAGES_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PACKAGES_BY_ID_PIPELINE;
 use sui_kvstore::PACKAGES_PIPELINE;
@@ -299,12 +300,13 @@ pub struct KvRpcServer {
     pub(crate) request_bigtable_concurrency: usize,
     pub(crate) monotonic_read_wait_timeout: Duration,
     pub(crate) stages: StagesConfig,
-    /// The alpha-pipeline features this instance serves. Without `object_at_checkpoint`, it
-    /// rejects `at_checkpoint` and `max_version` object reads, every `ListObjectVersions` request
-    /// and the running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
+    /// The alpha-pipeline features this instance serves. Without `objects_v2`, it rejects object
+    /// reads bounded by a checkpoint or a version, every `ListObjectVersions` request and the
+    /// running epoch's `GetEpoch.system_state`; without `protocol_configs_v2`, it rejects
     /// `GetProtocolConfig` and computes `GetEpoch`'s `protocol_config` from the configs compiled
     /// into this binary. Each refusal is `Unimplemented` (`NOT_SERVED_HERE`, cause
-    /// `disabled_by_config`).
+    /// `disabled_by_config`). With `objects_v2`, every object any method reads, packages
+    /// included, comes from the `objects_v2` table, and the `objects` table is not read.
     alpha_features: AlphaFeatures,
 }
 
@@ -542,7 +544,7 @@ impl KvRpcServer {
         let cache = Arc::new(watch::Sender::new(None));
 
         let package_store: Arc<dyn PackageStore> = Arc::new(PackageStoreWithLruCache::new(
-            BigTablePackageStore::new(client.clone()),
+            BigTablePackageStore::new(client.clone(), alpha_features.objects_v2),
         ));
         let package_resolver = Arc::new(Resolver::new(package_store));
 
@@ -691,19 +693,26 @@ impl KvRpcServer {
 
 /// Pipelines whose watermarks bound the checkpoint height reported by `GetServiceInfo`, so an
 /// instance does not advertise a height it cannot serve. They include the packages pipelines, so
-/// a package lookup bounded by the served height sees every package published by then, and the
-/// pipelines of the enabled `alpha_features`.
+/// a package lookup bounded by the served height sees every package published by then, the
+/// pipeline of the objects table the instance reads (`kvstore_objects_v2` with
+/// `alpha_features.objects_v2`, else `kvstore_objects`), and the pipelines of the enabled
+/// `alpha_features`.
 pub fn service_info_watermark_pipelines(
     bitmap_schema: BitmapSchema,
     alpha_features: AlphaFeatures,
 ) -> Vec<&'static str> {
     let [transaction_bitmap, event_bitmap] = sui_kvstore::bitmap_index_pipelines(bitmap_schema);
+    let objects = if alpha_features.objects_v2 {
+        OBJECTS_V2_PIPELINE
+    } else {
+        OBJECTS_PIPELINE
+    };
     let mut pipelines = vec![
         // Point lookups.
         CHECKPOINTS_PIPELINE,
         CHECKPOINTS_BY_DIGEST_PIPELINE,
         TRANSACTIONS_PIPELINE,
-        OBJECTS_PIPELINE,
+        objects,
         EPOCH_START_PIPELINE,
         EPOCH_END_PIPELINE,
         PACKAGES_PIPELINE,
@@ -917,15 +926,17 @@ mod tests {
         let mut client = BigTableClient::new_local(addr.to_string(), "test".to_string())
             .await
             .expect("connect to mock BigTable");
-        let pipelines = service_info_watermark_pipelines(BitmapSchema::V2, AlphaFeatures::all());
-        seed_watermarks(&mut client, &pipelines, |pipeline| {
-            if pipeline == PROTOCOL_CONFIGS_V2_PIPELINE {
-                20
-            } else {
-                25
-            }
-        })
-        .await;
+        for alpha_features in [AlphaFeatures::default(), AlphaFeatures::all()] {
+            let pipelines = service_info_watermark_pipelines(BitmapSchema::V2, alpha_features);
+            seed_watermarks(&mut client, &pipelines, |pipeline| {
+                if pipeline == PROTOCOL_CONFIGS_V2_PIPELINE {
+                    20
+                } else {
+                    25
+                }
+            })
+            .await;
+        }
 
         for (alpha_features, served_checkpoint) in
             [(AlphaFeatures::default(), 25), (AlphaFeatures::all(), 20)]
