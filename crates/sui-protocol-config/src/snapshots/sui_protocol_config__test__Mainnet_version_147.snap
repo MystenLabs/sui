@@ -203,6 +203,7 @@ feature_flags:
   disable_id_leak_verifier: true
   create_freeze_list: true
   enable_coin_regulation: true
+  zero_tx_context_digest: true
 max_tx_size_bytes: 131072
 max_input_objects: 2048
 max_size_written_objects: 5000000
@@ -371,6 +372,7 @@ transfer_receive_object_type_cost_per_byte: 2
 tx_context_derive_id_cost_base: 52
 tx_context_fresh_id_cost_base: 52
 tx_context_sender_cost_base: 30
+tx_context_digest_cost_base: 30
 tx_context_epoch_cost_base: 30
 tx_context_epoch_timestamp_ms_cost_base: 30
 tx_context_sponsor_cost_base: 30

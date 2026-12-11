@@ -126,6 +126,35 @@ pub fn sender(
 }
 
 #[derive(Clone)]
+pub struct TxContextDigestCostParams {
+    pub tx_context_digest_cost_base: Option<InternalGas>,
+}
+/***************************************************************************************************
+ * native fun native_digest
+ * Implementation of the Move native function `fun native_digest(): &vector<u8>`
+ **************************************************************************************************/
+pub fn digest(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    safe_assert!(ty_args.is_empty());
+    safe_assert!(args.is_empty());
+
+    let tx_context_digest_cost_base = safe_unwrap!(
+        get_extension!(context, NativesCostTable)?
+            .tx_context_digest_cost_params
+            .tx_context_digest_cost_base
+    );
+    native_charge_gas_early_exit!(context, tx_context_digest_cost_base);
+
+    let transaction_context: &mut TransactionContext = get_extension_mut!(context)?;
+    let digest_ref = transaction_context.borrow_digest()?;
+
+    Ok(NativeResult::ok(context.gas_used(), smallvec![digest_ref]))
+}
+
+#[derive(Clone)]
 pub struct TxContextEpochCostParams {
     pub tx_context_epoch_cost_base: InternalGas,
 }

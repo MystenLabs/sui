@@ -305,8 +305,8 @@ impl Value {
     }
 
     /// Should be called once at the start of a transaction to populate the location with the
-    /// transaction context.
-    pub fn new_tx_context(digest: TransactionDigest) -> Result<Self, ExecutionError> {
+    /// transaction context. `digest` is `None` when the framework reads it through a native.
+    pub fn new_tx_context(digest: Option<TransactionDigest>) -> Result<Self, ExecutionError> {
         // public struct TxContext has drop {
         //     sender: address,
         //     tx_hash: vector<u8>,
@@ -314,9 +314,10 @@ impl Value {
         //     epoch_timestamp_ms: u64,
         //     ids_created: u64,
         // }
+        let tx_hash = digest.map_or_else(Vec::new, |digest| digest.into_inner().to_vec());
         Ok(Self(VMValue::struct_(Struct::pack([
             VMValue::address(AccountAddress::ZERO),
-            VMValue::vector_u8(digest.inner().iter().copied()),
+            VMValue::vector_u8(tx_hash),
             VMValue::u64(0),
             VMValue::u64(0),
             VMValue::u64(0),

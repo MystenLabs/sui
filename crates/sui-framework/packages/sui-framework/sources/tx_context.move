@@ -115,9 +115,10 @@ native fun native_sender(): address;
 
 /// Return the transaction digest (hash of transaction inputs).
 /// Please do not use as a source of randomness.
-public fun digest(self: &TxContext): &vector<u8> {
-    &self.tx_hash
+public fun digest(_self: &TxContext): &vector<u8> {
+    native_digest()
 }
+native fun native_digest(): &vector<u8>;
 
 /// Return the current epoch
 public fun epoch(_self: &TxContext): u64 {
@@ -203,7 +204,7 @@ public fun create(
     );
     TxContext {
         sender: @0x0,
-        tx_hash,
+        tx_hash: vector[],
         epoch: 0,
         epoch_timestamp_ms: 0,
         ids_created: 0,
@@ -279,7 +280,7 @@ public fun increment_epoch_number(self: &mut TxContext) {
     let epoch = self.epoch() + 1;
     replace(
         native_sender(),
-        self.tx_hash,
+        *self.digest(),
         epoch,
         native_epoch_timestamp_ms(),
         native_ids_created(),
@@ -295,7 +296,7 @@ public fun increment_epoch_timestamp(self: &mut TxContext, delta_ms: u64) {
     let epoch_timestamp_ms = self.epoch_timestamp_ms() + delta_ms;
     replace(
         native_sender(),
-        self.tx_hash,
+        *self.digest(),
         native_epoch(),
         epoch_timestamp_ms,
         native_ids_created(),
