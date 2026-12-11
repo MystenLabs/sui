@@ -1,12 +1,14 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use std::{fmt, num::NonZeroUsize, str::FromStr, sync::Arc};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
 use tracing::{debug, warn};
 
+use crate::util::make_transfer_sui_transaction;
 use crate::{
     ExecutionEffects, ValidatorProxy,
     drivers::Interval,
@@ -17,12 +19,7 @@ use crate::{
         workload::{ESTIMATED_COMPUTATION_COST, MAX_GAS_FOR_TESTING, WorkloadBuilder},
     },
 };
-use sui_core::test_utils::make_transfer_sui_transaction;
-use sui_types::{
-    base_types::SuiAddress,
-    crypto::{AccountKeyPair, get_key_pair},
-    transaction::Transaction,
-};
+use sui_types::{base_types::SuiAddress, transaction::Transaction};
 
 /// How the conflicting copies of a double-spend op are submitted to validators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,6 +216,7 @@ impl fmt::Display for GasDoubleSpendPayload {
 /// coin, so at most one can succeed and the rest are expected to hit lock conflicts.
 #[derive(Debug)]
 pub struct GasDoubleSpendWorkloadBuilder {
+    accounts: AccountKeys,
     num_payloads: u64,
     copies_per_object: usize,
     reference_gas_price: u64,
@@ -258,6 +256,7 @@ impl GasDoubleSpendWorkloadBuilder {
                 },
                 workload_builder: Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                     GasDoubleSpendWorkloadBuilder {
+                        accounts: AccountKeys::new("gas_double_spend", group),
                         num_payloads: max_ops,
                         copies_per_object,
                         reference_gas_price,
@@ -284,7 +283,7 @@ impl WorkloadBuilder<dyn Payload> for GasDoubleSpendWorkloadBuilder {
         // payload's copies contend only with each other and never across payloads.
         let mut configs = vec![];
         for _ in 0..self.num_payloads {
-            let (address, keypair): (SuiAddress, AccountKeyPair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
             configs.push(GasCoinConfig {
                 amount,
                 address,

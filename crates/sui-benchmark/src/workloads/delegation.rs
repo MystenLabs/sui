@@ -1,8 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_transfer_sui_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::{
     ESTIMATED_COMPUTATION_COST, MAX_GAS_FOR_TESTING, STORAGE_COST_PER_COIN,
@@ -14,10 +16,9 @@ use async_trait::async_trait;
 use rand::seq::IteratorRandom;
 use std::sync::Arc;
 use std::time::Duration;
-use sui_core::test_utils::make_transfer_sui_transaction;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::{ObjectRef, SuiAddress};
-use sui_types::crypto::{AccountKeyPair, get_key_pair};
+use sui_types::crypto::SuiKeyPair;
 use sui_types::gas_coin::MIST_PER_SUI;
 use sui_types::transaction::Transaction;
 use tracing::{error, warn};
@@ -28,7 +29,7 @@ pub struct DelegationTestPayload {
     gas: ObjectRef,
     validator: SuiAddress,
     sender: SuiAddress,
-    keypair: Arc<AccountKeyPair>,
+    keypair: Arc<SuiKeyPair>,
     system_state_observer: Arc<SystemStateObserver>,
 }
 
@@ -90,6 +91,7 @@ impl Payload for DelegationTestPayload {
 
 #[derive(Debug)]
 pub struct DelegationWorkloadBuilder {
+    accounts: AccountKeys,
     count: u64,
 }
 
@@ -116,7 +118,10 @@ impl DelegationWorkloadBuilder {
                 group,
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
-                DelegationWorkloadBuilder { count: max_ops },
+                DelegationWorkloadBuilder {
+                    accounts: AccountKeys::new("delegation", group),
+                    count: max_ops,
+                },
             ));
             let builder_info = WorkloadBuilderInfo {
                 workload_params,
@@ -136,7 +141,7 @@ impl WorkloadBuilder<dyn Payload> for DelegationWorkloadBuilder {
         let amount = MAX_GAS_FOR_TESTING + ESTIMATED_COMPUTATION_COST + STORAGE_COST_PER_COIN;
         (0..self.count)
             .map(|_| {
-                let (address, keypair) = get_key_pair();
+                let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
                 GasCoinConfig {
                     amount,
                     address,
