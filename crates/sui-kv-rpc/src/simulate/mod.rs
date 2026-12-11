@@ -6,7 +6,11 @@
 
 mod backend;
 mod epoch;
+mod metrics;
 mod package_cache;
+mod prefetch;
+#[cfg(test)]
+mod prefetch_tests;
 mod service;
 #[cfg(test)]
 mod service_tests;

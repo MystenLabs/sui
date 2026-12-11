@@ -15,6 +15,7 @@ use move_binary_format::file_format::SignatureToken;
 use move_binary_format::file_format::Visibility;
 use move_binary_format::file_format::basic_test_module;
 use move_core_types::account_address::AccountAddress;
+use mysten_common::ZipDebugEqIteratorExt;
 use prometheus::Registry;
 use sui_kvstore::tables::object_versions_by_checkpoint;
 use sui_kvstore::tables::objects;
@@ -28,7 +29,9 @@ use sui_rpc::proto::google::rpc::BadRequest;
 use sui_rpc::proto::google::rpc::ErrorInfo;
 use sui_rpc::proto::sui::rpc::v2::BalanceChange as ProtoBalanceChange;
 use sui_rpc::proto::sui::rpc::v2::ExecutionError as ProtoExecutionError;
+use sui_rpc::proto::sui::rpc::v2::GasPayment;
 use sui_rpc::proto::sui::rpc::v2::Input;
+use sui_rpc::proto::sui::rpc::v2::ObjectReference;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
 use sui_rpc::proto::sui::rpc::v2::Transaction as ProtoTransaction;
@@ -41,6 +44,7 @@ use sui_rpc_api::RpcError;
 use sui_rpc_api::grpc::v2::transaction_execution_service::simulate::SimulationBackend;
 use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_types::IMPLICITLY_READ_SYSTEM_OBJECTS;
+use sui_types::SUI_FRAMEWORK_PACKAGE_ID;
 use sui_types::TypeTag;
 use sui_types::accumulator_root::AccumulatorValue;
 use sui_types::balance::Balance;
@@ -63,6 +67,7 @@ use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::storage::ObjectKey;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::transaction::InputObjectKind;
+use sui_types::transaction::ObjectArg;
 use sui_types::transaction::TransactionData;
 use sui_types::transaction::TransactionDataAPI;
 use sui_types::transaction::TransactionExpiration;
@@ -110,6 +115,7 @@ fn config() -> SimulateTransactionConfig {
         timeout: Duration::from_secs(60),
         read_timeout: Duration::from_secs(10),
         package_cache_bytes: 1 << 26,
+        prefetch: true,
     }
 }
 
@@ -124,6 +130,18 @@ struct Fixture {
     objects: Vec<Object>,
     sender: SuiAddress,
     reference_gas_price: u64,
+    /// The registry of the simulation service's metrics.
+    registry: Registry,
+}
+
+/// The sums of a simulation service's per-request read metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reads {
+    /// The requests that took a snapshot.
+    requests: u64,
+    prefetch: u64,
+    failures: u64,
+    blocking: u64,
 }
 
 impl Fixture {
@@ -139,15 +157,9 @@ impl Fixture {
         let state = network.genesis.sui_system_object();
         insert_epoch(&mock, 0, &state).await;
         let (addr, bigtable) = mock.start().await.expect("start mock BigTable");
-        let mut server = start_kv_rpc(addr, StagesConfig::default(), alpha_features).await;
+        let server = start_kv_rpc(addr, StagesConfig::default(), alpha_features).await;
         let chain_identifier = ChainIdentifier::from(*network.genesis.checkpoint().digest());
-        server.simulation = config.map(|config| {
-            Arc::new(
-                SimulationService::new(chain_identifier, config, &Registry::new())
-                    .expect("a valid simulation config"),
-            )
-        });
-        Self {
+        let mut fixture = Self {
             mock,
             bigtable,
             server,
@@ -155,6 +167,46 @@ impl Fixture {
             objects: network.genesis.objects().to_vec(),
             sender: network.account_keys[0].public().into(),
             reference_gas_price: state.reference_gas_price(),
+            registry: Registry::new(),
+        };
+        if let Some(config) = config {
+            fixture.serve_under(config);
+        }
+        fixture
+    }
+
+    /// Serve simulations under `config` from now on, with new caches and metrics.
+    fn serve_under(&mut self, config: SimulateTransactionConfig) {
+        self.registry = Registry::new();
+        self.server.simulation = Some(Arc::new(
+            SimulationService::new(self.chain_identifier, config, &self.registry)
+                .expect("a valid simulation config"),
+        ));
+    }
+
+    /// The reads of every request that the simulation service has run so far.
+    fn reads(&self) -> Reads {
+        let families = self.registry.gather();
+        let metric = |name: &str| {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("metric family {name} not registered"));
+            let [metric] = family.get_metric() else {
+                panic!("{name} has unexpected series");
+            };
+            metric.clone()
+        };
+        let sum = |name: &str| metric(name).get_histogram().get_sample_sum() as u64;
+        Reads {
+            requests: metric("kv_rpc_simulate_blocking_reads")
+                .get_histogram()
+                .get_sample_count(),
+            prefetch: sum("kv_rpc_simulate_prefetch_reads"),
+            failures: metric("kv_rpc_simulate_prefetch_failures")
+                .get_counter()
+                .value() as u64,
+            blocking: sum("kv_rpc_simulate_blocking_reads"),
         }
     }
 
@@ -211,13 +263,25 @@ impl Fixture {
     }
 }
 
+impl Reads {
+    /// The reads since `before`.
+    fn since(self, before: Reads) -> Reads {
+        Reads {
+            requests: self.requests - before.requests,
+            prefetch: self.prefetch - before.prefetch,
+            failures: self.failures - before.failures,
+            blocking: self.blocking - before.blocking,
+        }
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.bigtable.abort();
     }
 }
 
-fn request(transaction: TransactionData) -> SimulateTransactionRequest {
+pub(super) fn request(transaction: TransactionData) -> SimulateTransactionRequest {
     let mut request = SimulateTransactionRequest::default();
     request.transaction = Some(ProtoTransaction::from(transaction));
     request
@@ -225,7 +289,7 @@ fn request(transaction: TransactionData) -> SimulateTransactionRequest {
 
 /// A request for `transaction` as an SDK sends one to be resolved: its kind and sender, with each
 /// object input named by its ID alone, and no BCS, gas payment, or expiration.
-fn unresolved_request(transaction: TransactionData) -> SimulateTransactionRequest {
+pub(super) fn unresolved_request(transaction: TransactionData) -> SimulateTransactionRequest {
     let mut proto = ProtoTransaction::merge_from(
         &transaction,
         &FieldMaskTree::from(FieldMask::from_paths(["kind", "sender"])),
@@ -898,6 +962,38 @@ async fn a_request_that_runs_past_its_timeout_answers_deadline_exceeded() {
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
 }
 
+/// A request records its reads when it ends, also when it ends before its simulation answers,
+/// as a request that runs past its timeout or whose client goes away does.
+#[tokio::test]
+async fn a_request_that_ends_early_records_its_reads() {
+    let fixture = Fixture::simulating().await;
+    let transaction = fixture.transfer(
+        SuiAddress::random_for_testing_only(),
+        vec![fixture.gas_coin().clone()],
+    );
+    // A first request builds the epoch's context, so that the next one takes its snapshot
+    // without a read.
+    fixture
+        .simulate(request(transaction.clone()))
+        .await
+        .expect("the transfer simulates");
+    fixture
+        .mock
+        .set_read_rows_latency(Duration::from_secs(30))
+        .await;
+    let before = fixture.reads();
+
+    let ended = tokio::time::timeout(
+        Duration::from_millis(500),
+        fixture.simulate(request(transaction)),
+    )
+    .await;
+
+    assert!(ended.is_err(), "the request ends before its reads do");
+    let reads = fixture.reads().since(before);
+    assert!(reads.requests == 1 && reads.prefetch > 0, "{reads:?}");
+}
+
 /// `start_service` refuses a simulation config that allows no request to run.
 #[tokio::test]
 async fn start_service_refuses_an_invalid_simulation_config() {
@@ -928,52 +1024,93 @@ async fn start_service_refuses_an_invalid_simulation_config() {
 }
 
 /// A failed read of the snapshot fails the request with the read's error, whatever the
-/// simulation made of the missing object.
+/// simulation made of the missing object. With the prefetch, the prefetch's read of the object
+/// fails first, and the request reads it again.
 #[tokio::test]
 async fn a_failed_read_fails_the_request() {
-    let fixture = Fixture::simulating().await;
+    let mut fixture = Fixture::simulating().await;
     let gas = fixture.gas_coin().clone();
     insert_undecodable_version(&fixture.mock, gas.id(), SERVED_CHECKPOINT).await;
     let transaction = fixture.transfer(SuiAddress::random_for_testing_only(), vec![gas.clone()]);
 
-    let status = fixture.simulate(request(transaction)).await.unwrap_err();
+    for prefetch in [true, false] {
+        fixture.serve_under(SimulateTransactionConfig {
+            prefetch,
+            ..config()
+        });
 
-    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
-    assert!(
-        status.message().contains(&gas.id().to_string()),
-        "{status:?}"
-    );
+        let status = fixture
+            .simulate(request(transaction.clone()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            status.code(),
+            tonic::Code::Internal,
+            "{prefetch}: {status:?}"
+        );
+        assert!(
+            status.message().contains(&gas.id().to_string()),
+            "{prefetch}: {status:?}"
+        );
+        assert_eq!(fixture.reads().failures, u64::from(prefetch));
+    }
 }
 
 /// A failed read of an implicitly read system object stops the request before the core reads
-/// the transaction's inputs, so the adapter never finds the object missing.
+/// the transaction's inputs, so the adapter never finds the object missing. The request blocks
+/// on that one read, with the prefetch or without it.
 #[tokio::test]
 async fn a_failed_read_of_a_system_object_stops_the_request_before_the_core_runs() {
-    let fixture = Fixture::simulating().await;
+    let mut fixture = Fixture::simulating().await;
     let system_object = IMPLICITLY_READ_SYSTEM_OBJECTS[0];
     insert_undecodable_version(&fixture.mock, system_object, SERVED_CHECKPOINT).await;
     let transaction = fixture.transfer(
         SuiAddress::random_for_testing_only(),
         vec![fixture.gas_coin().clone()],
     );
-    fixture.mock.clear_read_rows_calls().await;
 
-    let status = fixture.simulate(request(transaction)).await.unwrap_err();
+    for prefetch in [true, false] {
+        fixture.serve_under(SimulateTransactionConfig {
+            prefetch,
+            ..config()
+        });
+        fixture.mock.clear_read_rows_calls().await;
 
-    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
-    assert!(
-        status.message().contains(&system_object.to_string()),
-        "{status:?}"
-    );
-    let object_reads: Vec<String> = fixture
-        .mock
-        .read_rows_calls()
-        .await
-        .into_iter()
-        .map(|call| call.table)
-        .filter(|table| table == objects::NAME || table == object_versions_by_checkpoint::NAME)
-        .collect();
-    assert_eq!(object_reads, [object_versions_by_checkpoint::NAME]);
+        let status = fixture
+            .simulate(request(transaction.clone()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            status.code(),
+            tonic::Code::Internal,
+            "{prefetch}: {status:?}"
+        );
+        assert!(
+            status.message().contains(&system_object.to_string()),
+            "{prefetch}: {status:?}"
+        );
+        let reads = fixture.reads();
+        assert_eq!(
+            (reads.blocking, reads.failures),
+            (1, u64::from(prefetch)),
+            "{prefetch}"
+        );
+        if !prefetch {
+            let object_reads: Vec<String> = fixture
+                .mock
+                .read_rows_calls()
+                .await
+                .into_iter()
+                .map(|call| call.table)
+                .filter(|table| {
+                    table == objects::NAME || table == object_versions_by_checkpoint::NAME
+                })
+                .collect();
+            assert_eq!(object_reads, [object_versions_by_checkpoint::NAME]);
+        }
+    }
 }
 
 /// A transaction that fails in the run that estimates its budget answers with the failure, and
@@ -1074,5 +1211,175 @@ async fn start_service_serves_simulations_on_both_listeners() {
             .unwrap_or_else(|status| panic!("simulate through {address}: {status:?}"))
             .into_inner();
         assert!(response.transaction.is_some());
+    }
+}
+
+/// The prefetch changes no answer, and each request blocks on fewer reads with it than without
+/// it: a transfer paid with a coin, one paid from the address balance, one whose input and
+/// budget the core resolves, a clever abort, calls into a user package and into the framework
+/// that the core resolves, and a missing gas coin. With the prefetch, a request blocks on no read
+/// but the Sui system package, which the first simulation of an epoch loads.
+#[tokio::test]
+async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread() {
+    let mut fixture = Fixture::simulating().await;
+    let balance = AccumulatorValue::create_for_testing(
+        fixture.sender,
+        Balance::type_tag(GAS::type_tag()),
+        1_000_000_000_000,
+    );
+    insert_live(&fixture.mock, 1, &balance).await;
+    let package = aborting_package(ObjectID::random(), "EAborted", 7);
+    insert_live(&fixture.mock, 1, &package).await;
+    let recipient = SuiAddress::random_for_testing_only();
+    let gas = fixture.gas_coin().clone();
+    let coin = fixture
+        .gas_coins()
+        .nth(1)
+        .expect("the sender owns two gas coins")
+        .clone();
+    let programmable = |kind, payment: Vec<Object>| {
+        TransactionData::new_programmable(
+            fixture.sender,
+            payment
+                .iter()
+                .map(|object| object.compute_object_reference())
+                .collect(),
+            kind,
+            GAS_BUDGET,
+            fixture.reference_gas_price,
+        )
+    };
+    let transfer_coin = |payment: Vec<Object>| {
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder
+            .transfer_object(recipient, coin.compute_full_object_reference())
+            .expect("transfer the coin");
+        programmable(builder.finish(), payment)
+    };
+    // The core resolves the inputs of these requests, and estimates their budgets, with `gas`
+    // paying for gas.
+    let resolved = |transaction: TransactionData| {
+        let mut request = unresolved_request(transaction);
+        let mut reference = ObjectReference::default();
+        let (id, version, digest) = gas.compute_object_reference();
+        reference.object_id = Some(id.to_canonical_string(true));
+        reference.version = Some(version.value());
+        reference.digest = Some(digest.to_string());
+        let mut payment = GasPayment::default();
+        payment.objects = vec![reference];
+        payment.owner = Some(fixture.sender.to_string());
+        request.transaction.as_mut().unwrap().gas_payment = Some(payment);
+        request.do_gas_selection = Some(true);
+        request
+    };
+
+    // A fixed validity window, because the core draws a random nonce for one it sets.
+    let mut from_address_balance = transfer_coin(vec![]);
+    *from_address_balance.expiration_mut() = TransactionExpiration::ValidDuring {
+        min_epoch: Some(0),
+        max_epoch: Some(1),
+        min_timestamp: None,
+        max_timestamp: None,
+        chain: fixture.chain_identifier,
+        nonce: 7,
+    };
+    let mut builder = ProgrammableTransactionBuilder::new();
+    builder
+        .move_call(
+            package.id(),
+            "DUMMY".parse().unwrap(),
+            "foo".parse().unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let call_package = builder.finish();
+    let mut builder = ProgrammableTransactionBuilder::new();
+    let coin_argument = builder
+        .obj(ObjectArg::ImmOrOwnedObject(coin.compute_object_reference()))
+        .unwrap();
+    builder.programmable_move_call(
+        SUI_FRAMEWORK_PACKAGE_ID,
+        "coin".parse().unwrap(),
+        "value".parse().unwrap(),
+        vec![GAS::type_tag()],
+        vec![coin_argument],
+    );
+    let call_framework = builder.finish();
+    let missing_gas = Object::with_id_owner_for_testing(ObjectID::random(), fixture.sender);
+    // Each request, and whether the core answers it with a response.
+    let requests = [
+        (
+            "a transfer",
+            request(fixture.transfer(recipient, vec![gas.clone()])),
+            true,
+        ),
+        ("address balance gas", request(from_address_balance), true),
+        ("resolution", resolved(transfer_coin(vec![])), true),
+        (
+            "a clever abort",
+            request(programmable(call_package.clone(), vec![gas.clone()])),
+            true,
+        ),
+        (
+            "a resolved call into a user package",
+            resolved(programmable(call_package, vec![])),
+            true,
+        ),
+        (
+            "a resolved call into the framework",
+            resolved(programmable(call_framework, vec![])),
+            true,
+        ),
+        (
+            "a missing gas coin",
+            request(fixture.transfer(recipient, vec![missing_gas])),
+            false,
+        ),
+    ];
+
+    let mut runs = Vec::new();
+    for prefetch in [true, false] {
+        fixture.serve_under(SimulateTransactionConfig {
+            prefetch,
+            ..config()
+        });
+        let mut run = Vec::new();
+        for (_, request, _) in &requests {
+            let before = fixture.reads();
+            let answer = fixture
+                .simulate(request.clone())
+                .await
+                .map_err(|status| (status.code(), status.message().to_owned()));
+            run.push((answer, fixture.reads().since(before)));
+        }
+        runs.push(run);
+    }
+
+    let [with_prefetch, without_prefetch] = runs.as_slice() else {
+        unreachable!("one run with the prefetch and one without");
+    };
+    for (
+        index,
+        (((case, _, answers), (with_answer, with_reads)), (without_answer, without_reads)),
+    ) in requests
+        .iter()
+        .zip_debug_eq(with_prefetch)
+        .zip_debug_eq(without_prefetch)
+        .enumerate()
+    {
+        assert_eq!(with_answer, without_answer, "{case}");
+        assert_eq!(with_answer.is_ok(), *answers, "{case}: {with_answer:?}");
+        // The first simulation of the service's epoch loads the Sui system package, which the
+        // prefetch does not name, and blocks on its version and its row.
+        let blocking = if index == 0 { 2 } else { 0 };
+        assert!(
+            with_reads.prefetch > 0 && with_reads.failures == 0 && with_reads.blocking == blocking,
+            "{case}: {with_reads:?} with the prefetch"
+        );
+        assert!(
+            without_reads.prefetch == 0 && without_reads.blocking > blocking,
+            "{case}: {without_reads:?} without the prefetch"
+        );
     }
 }
