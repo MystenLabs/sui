@@ -33,9 +33,9 @@ It is only available on devnet and testnet.
 
 ## Function `mldsa65_verify`
 
-@param signature: The 3309-byte ML-DSA-65 signature, encoded as in FIPS 204.
-@param public_key: The 1952-byte ML-DSA-65 public key, encoded as in FIPS 204.
-@param msg: The message that we test the signature against.
+- <code>signature</code>: The 3309-byte ML-DSA-65 signature, encoded as in FIPS 204.
+- <code>public_key</code>: The 1952-byte ML-DSA-65 public key, encoded as in FIPS 204.
+- <code>msg</code>: The message that we test the signature against.
 
 If the signature is a valid ML-DSA-65 signature of the message and public key, return true.
 Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)

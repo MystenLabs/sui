@@ -9,9 +9,9 @@ module sui::mldsa;
 #[allow(unused_const)]
 const ENotSupported: u64 = 0; // Operation is not supported by the network.
 
-/// @param signature: The 3309-byte ML-DSA-65 signature, encoded as in FIPS 204.
-/// @param public_key: The 1952-byte ML-DSA-65 public key, encoded as in FIPS 204.
-/// @param msg: The message that we test the signature against.
+/// - `signature`: The 3309-byte ML-DSA-65 signature, encoded as in FIPS 204.
+/// - `public_key`: The 1952-byte ML-DSA-65 public key, encoded as in FIPS 204.
+/// - `msg`: The message that we test the signature against.
 ///
 /// If the signature is a valid ML-DSA-65 signature of the message and public key, return true.
 /// Otherwise, return false. This is pure ML-DSA verification (FIPS 204 Algorithm 3, ML-DSA.Verify)
