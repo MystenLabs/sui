@@ -19,7 +19,11 @@
 //! epoch the replica has not reached, or one resubmitted from an earlier epoch, keeps only its raw
 //! abort code.
 //!
-//! `SimulateTransaction` always refuses the same way.
+//! `SimulateTransaction` runs the simulate core against a snapshot of BigTable at the request's
+//! served checkpoint (see [`crate::simulate`]), when [`crate::KvRpcServer::start_service`] starts
+//! its service with `enable-simulate-transaction` on. The snapshot reads each object at that
+//! checkpoint through the version index, so the method also needs `enable-object-at-checkpoint`.
+//! Without either, it refuses as `ExecuteTransaction` does without a driver.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,13 +91,36 @@ impl TransactionExecutionService for KvRpcServer {
 
     async fn simulate_transaction(
         &self,
-        _request: tonic::Request<SimulateTransactionRequest>,
+        request: tonic::Request<SimulateTransactionRequest>,
     ) -> Result<tonic::Response<SimulateTransactionResponse>, tonic::Status> {
-        Err(not_served_here(
-            NotServedHereCause::DisabledByConfig,
-            "SimulateTransaction is not enabled on this instance",
-        )
-        .into())
+        let Some(simulation) = &self.simulation else {
+            return Err(not_served_here(
+                NotServedHereCause::DisabledByConfig,
+                "SimulateTransaction is not enabled on this instance",
+            )
+            .into());
+        };
+        if !self.alpha_features.object_at_checkpoint {
+            return Err(not_served_here(
+                NotServedHereCause::DisabledByConfig,
+                "SimulateTransaction needs enable-object-at-checkpoint, which is not enabled on \
+                 this instance",
+            )
+            .into());
+        }
+        let served = ServedHeight::of(&request);
+        let client_protocol_version = sui_rpc_api::client_protocol_version(request.metadata());
+        simulation
+            .simulate(
+                served,
+                self.limited_client("SimulateTransaction"),
+                self.package_resolver.package_store().clone(),
+                client_protocol_version,
+                request.into_inner(),
+            )
+            .await
+            .map(tonic::Response::new)
+            .map_err(Into::into)
     }
 }
 
@@ -349,8 +376,8 @@ mod tests {
         (path.to_owned(), status.to_owned())
     }
 
-    /// Both methods refuse on an instance without a transaction driver, even one that serves every
-    /// alpha feature.
+    /// Both methods refuse on an instance without a transaction driver or a simulation service,
+    /// even one that serves every alpha feature.
     #[tokio::test]
     async fn both_methods_refuse_as_disabled_by_config() {
         let mock = MockBigtableServer::new();
