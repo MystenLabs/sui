@@ -100,6 +100,23 @@ Fix trivial test failures (assertion message changes, snapshot updates, etc.) an
 After simtest runs, ALWAYS revert Cargo.lock with `git checkout Cargo.lock` — simtest patches tokio locally which contaminates the lockfile with `real_tokio` entries that must never be committed.
 If tests fail non-trivially, stop and report.
 
+### Split-cluster test
+
+DERP runs only on macOS, so this test runs only on macOS on arm64 with Homebrew. On any other platform, skip this test and say so in the test plan.
+
+Run a split-cluster test when the branch does any of these:
+- changes `crates/sui-protocol-config/`;
+- adds or changes code that a protocol feature flag or config value gates;
+- changes what validators compute from the same inputs: transaction execution, effects, checkpoint contents, consensus output or commit order, without a protocol gate. Such code may need a gate, and the split run shows whether it does.
+
+`scripts/derp/run.sh` runs a local cluster under DERP in which some validators run this branch and the rest run another commit. A divergence between the two halves halts the network or crashes a node, and the run then exits non-zero. run.sh uses Homebrew to install DERP.
+
+Run these one after the other, in the background, each with its own `SCRATCH` directory:
+1. `SCRATCH=<dir> scripts/derp/run.sh --split-release`. The other half runs the newest release branch, at that release's protocol version. This is the mixed-version network of a rollout: this branch must behave exactly as the release does at the release's version.
+2. `SCRATCH=<dir> scripts/derp/run.sh --split-merge-base`. The other half runs the branch's merge base with origin/main. run.sh refuses this when the branch changes the protocol config of main's unreleased version. That refusal is expected for such a branch; report it and do not count it as a failure.
+
+Each run builds two release binaries and simulates about 10 minutes of cluster time, which takes 30 to 60 minutes. Do not wait for them before pushing. When a run finishes, treat a non-zero exit status, or a `panicked` or `debug_fatal` line in `<dir>/stderr.*`, as a failure: report it to the author with the run's command and seed (`--seed`, default 1), and do not call the PR ready. A failing seed reproduces with the same command.
+
 ## Step 6 — Clippy
 
 Run `cargo xclippy -- -D warnings`. Fix all warnings and errors. Stage changes but do not commit yet — they will be amended in Step 9.
@@ -166,6 +183,7 @@ Only state what a reviewer genuinely needs in order to trust the change. Do NOT 
 - If new tests were added, say which behavior they cover (one line).
 - If you verified something manually or by a non-obvious command, give the steps so a reviewer could repeat them.
 - If the change is covered entirely by existing automated tests and there is nothing else to convey, write a single short line saying so (e.g. "Covered by existing tests in `<area>`.") rather than a paragraph of boilerplate.
+- If Step 5 called for a split-cluster test, give each run's result: passed, failed (with the command and seed), refused by run.sh and why, still running, or skipped because the platform cannot run it. Update the line when a running test finishes.
 - End the test plan with the review tag defined in `/review-author` Step 4. Its `<sha>` is the full hash of the head commit pushed in Step 11. The tag records a check CI does not run, and `/review-approver` relies on the hash to skip a second review. If Step 4 skipped the gate because the diff changes no code, omit the tag.
 
 ### Release notes
