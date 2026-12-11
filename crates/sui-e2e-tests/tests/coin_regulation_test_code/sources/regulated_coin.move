@@ -37,10 +37,6 @@ public fun new_vault(ctx: &mut TxContext) {
     transfer::transfer(Vault { id: object::new(ctx) }, ctx.sender());
 }
 
-public fun new_shared_vault(ctx: &mut TxContext) {
-    transfer::share_object(Vault { id: object::new(ctx) });
-}
-
 public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
     let withdrawal = balance::withdraw_funds_from_object<REGULATED_COIN>(&mut vault.id, amount);
     balance::redeem_funds(withdrawal).send_funds(recipient);
