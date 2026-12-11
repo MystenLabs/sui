@@ -131,6 +131,7 @@ mod tests {
     use sui_rpc::proto::google::rpc::ErrorInfo;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
     use sui_rpc_api::ErrorReason;
+    use sui_types::digests::ChainIdentifier;
 
     use super::*;
     use crate::v2::test_utils::{insert_epoch_protocol_version, insert_protocol_configs_v2_row};
@@ -357,6 +358,7 @@ mod tests {
         let server = KvRpcServer::new_local_with_config(
             addr.to_string(),
             "test".to_string(),
+            ChainIdentifier::default(),
             None,
             LedgerHistoryConfig::default(),
             KvRpcConfig::default().request_bigtable_concurrency(),

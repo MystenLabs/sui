@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::SimulationBackend;
 use crate::ErrorReason;
 use crate::Result;
 use crate::RpcError;
-use crate::RpcService;
 use crate::error::ObjectNotFoundError;
 use bytes::Bytes;
 use move_binary_format::normalized;
@@ -37,7 +37,7 @@ use tap::Pipe;
 mod literal;
 
 pub fn resolve_transaction(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     unresolved_transaction: &Transaction,
     reference_gas_price: u64,
     protocol_config: &ProtocolConfig,
@@ -71,9 +71,9 @@ pub fn resolve_transaction(
     // per-input scan, package fetch, or normalization runs.
     enforce_ptb_structural_limits(protocol_config, &ptb.inputs, &commands)?;
 
-    let mut called_packages = called_packages(service, protocol_config, &commands)?;
+    let mut called_packages = called_packages(backend, protocol_config, &commands)?;
     resolve_unresolved_transaction(
-        service,
+        backend,
         &mut called_packages,
         reference_gas_price,
         protocol_config.max_tx_gas(),
@@ -157,7 +157,7 @@ struct NormalizedPackage {
 }
 
 pub(super) fn called_packages(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     protocol_config: &ProtocolConfig,
     commands: &[Command],
 ) -> Result<NormalizedPackages> {
@@ -180,10 +180,8 @@ pub(super) fn called_packages(
             continue;
         }
 
-        let package = service
-            .reader
-            .inner()
-            .get_object(&(move_call.package.into()))
+        let package = backend
+            .get_object(&(move_call.package.into()))?
             .ok_or_else(|| ObjectNotFoundError::new(move_call.package))?
             .data
             .try_as_package()
@@ -221,7 +219,7 @@ pub(super) fn called_packages(
 }
 
 fn resolve_unresolved_transaction(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     called_packages: &mut NormalizedPackages,
     reference_gas_price: u64,
     max_gas_budget: u64,
@@ -235,7 +233,7 @@ fn resolve_unresolved_transaction(
         let gas_coins = unresolved_gas_payment
             .objects
             .iter()
-            .map(|unresolved| resolve_gas_object_reference(service, unresolved.try_into()?))
+            .map(|unresolved| resolve_gas_object_reference(backend, unresolved.try_into()?))
             .collect::<Result<Vec<_>>>()?;
         let payment = gas_coins.iter().map(|(r, _)| *r).collect::<Vec<_>>();
         let max_gas_budget = if payment.is_empty() {
@@ -275,7 +273,7 @@ fn resolve_unresolved_transaction(
                 .with_reason(ErrorReason::FieldInvalid)
         })?
         .unwrap_or(sui_types::transaction::TransactionExpiration::None);
-    let ptb = resolve_ptb(service, called_packages, unresolved_inputs, commands)?;
+    let ptb = resolve_ptb(backend, called_packages, unresolved_inputs, commands)?;
     Ok(TransactionData::V1(
         sui_types::transaction::TransactionDataV1 {
             kind: sui_types::transaction::TransactionKind::ProgrammableTransaction(ptb),
@@ -296,7 +294,7 @@ fn resolve_unresolved_transaction(
 /// unresolved reference (which `ParsedObjectRefWithdrawal` does not store).
 fn try_parse_coin_reservation(
     unresolved: &UnresolvedObjectReference,
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
 ) -> Option<(
     ParsedObjectRefWithdrawal,
     sui_types::base_types::SequenceNumber,
@@ -312,29 +310,27 @@ fn try_parse_coin_reservation(
     let object_id: sui_types::base_types::ObjectID = unresolved.object_id.into();
     let version = sui_types::base_types::SequenceNumber::from_u64(unresolved.version.unwrap_or(0));
     let obj_ref = (object_id, version, object_digest);
-    let parsed = ParsedObjectRefWithdrawal::parse(&obj_ref, service.chain_id)?;
+    let parsed = ParsedObjectRefWithdrawal::parse(&obj_ref, backend.chain_identifier())?;
     Some((parsed, version))
 }
 
 fn resolve_gas_object_reference(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     unresolved_object_reference: UnresolvedObjectReference,
 ) -> Result<(ObjectRef, u64)> {
     // Coin reservation ObjectRefs don't exist in storage; pass them through
     // as-is when the digest identifies one.
     if let Some((parsed, version)) =
-        try_parse_coin_reservation(&unresolved_object_reference, service)
+        try_parse_coin_reservation(&unresolved_object_reference, backend)
     {
         return Ok((
-            parsed.encode(version, service.chain_id),
+            parsed.encode(version, backend.chain_identifier()),
             parsed.reservation_amount(),
         ));
     }
 
-    let object = service
-        .reader
-        .inner()
-        .get_object(&(unresolved_object_reference.object_id.into()))
+    let object = backend
+        .get_object(&(unresolved_object_reference.object_id.into()))?
         .ok_or_else(|| ObjectNotFoundError::new(unresolved_object_reference.object_id))?;
 
     let Ok(gas_coin) = sui_types::gas_coin::GasCoin::try_from(&object) else {
@@ -349,21 +345,19 @@ fn resolve_gas_object_reference(
 }
 
 fn resolve_object_reference(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     unresolved_object_reference: UnresolvedObjectReference,
 ) -> Result<ObjectRef> {
     // Coin reservation ObjectRefs don't exist in storage; pass them through
     // as-is when the digest identifies one.
     if let Some((parsed, version)) =
-        try_parse_coin_reservation(&unresolved_object_reference, service)
+        try_parse_coin_reservation(&unresolved_object_reference, backend)
     {
-        return Ok(parsed.encode(version, service.chain_id));
+        return Ok(parsed.encode(version, backend.chain_identifier()));
     }
 
-    let object = service
-        .reader
-        .inner()
-        .get_object(&(unresolved_object_reference.object_id.into()))
+    let object = backend
+        .get_object(&(unresolved_object_reference.object_id.into()))?
         .ok_or_else(|| ObjectNotFoundError::new(unresolved_object_reference.object_id))?;
     resolve_object_reference_with_object(&object, unresolved_object_reference)
 }
@@ -426,7 +420,7 @@ fn resolve_object_reference_with_object(
 }
 
 pub(super) fn resolve_ptb(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     called_packages: &mut NormalizedPackages,
     unresolved_inputs: &[sui_rpc::proto::sui::rpc::v2::Input],
     commands: Vec<Command>,
@@ -439,7 +433,7 @@ pub(super) fn resolve_ptb(
     let inputs = unresolved_inputs
         .iter()
         .enumerate()
-        .map(|(arg_idx, arg)| resolve_arg(service, called_packages, &arg_uses, arg, arg_idx))
+        .map(|(arg_idx, arg)| resolve_arg(backend, called_packages, &arg_uses, arg, arg_idx))
         .collect::<Result<_>>()?;
 
     ProgrammableTransaction {
@@ -450,7 +444,7 @@ pub(super) fn resolve_ptb(
 }
 
 fn resolve_arg(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     called_packages: &mut NormalizedPackages,
     arg_uses: &ArgUses,
     arg: &sui_rpc::proto::sui::rpc::v2::Input,
@@ -492,7 +486,7 @@ fn resolve_arg(
             funds_withdrawal: None,
             literal: None,
         } => CallArg::Object(ObjectArg::ImmOrOwnedObject(resolve_object_reference(
-            service,
+            backend,
             UnresolvedObjectReference {
                 object_id,
                 version,
@@ -511,7 +505,7 @@ fn resolve_arg(
             funds_withdrawal: None,
             literal: None,
         } => CallArg::Object(resolve_shared_input(
-            service,
+            backend,
             called_packages,
             arg_uses,
             arg_idx,
@@ -530,7 +524,7 @@ fn resolve_arg(
             funds_withdrawal: None,
             literal: None,
         } => CallArg::Object(ObjectArg::Receiving(resolve_object_reference(
-            service,
+            backend,
             UnresolvedObjectReference {
                 object_id,
                 version,
@@ -549,7 +543,7 @@ fn resolve_arg(
             funds_withdrawal: None,
             literal: None,
         } => CallArg::Object(resolve_object(
-            service,
+            backend,
             called_packages,
             arg_uses,
             arg_idx,
@@ -609,7 +603,7 @@ fn resolve_arg(
 }
 
 fn resolve_object(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     called_packages: &NormalizedPackages,
     arg_uses: &ArgUses,
     arg_idx: usize,
@@ -625,17 +619,15 @@ fn resolve_object(
         version,
         digest,
     };
-    if let Some((parsed, ver)) = try_parse_coin_reservation(&unresolved, service) {
+    if let Some((parsed, ver)) = try_parse_coin_reservation(&unresolved, backend) {
         return Ok(ObjectArg::ImmOrOwnedObject(
-            parsed.encode(ver, service.chain_id),
+            parsed.encode(ver, backend.chain_identifier()),
         ));
     }
 
     let id = object_id.into();
-    let object = service
-        .reader
-        .inner()
-        .get_object(&id)
+    let object = backend
+        .get_object(&id)?
         .ok_or_else(|| ObjectNotFoundError::new(object_id))?;
 
     match object.owner() {
@@ -698,7 +690,7 @@ fn mutability_from_bool(mutable: bool) -> SharedObjectMutability {
 }
 
 fn resolve_shared_input(
-    service: &RpcService,
+    backend: &dyn SimulationBackend,
     called_packages: &NormalizedPackages,
     arg_uses: &ArgUses,
     arg_idx: usize,
@@ -706,10 +698,8 @@ fn resolve_shared_input(
     stated_mutability: Option<SharedObjectMutability>,
 ) -> Result<ObjectArg> {
     let id = object_id.into();
-    let object = service
-        .reader
-        .inner()
-        .get_object(&id)
+    let object = backend
+        .get_object(&id)?
         .ok_or_else(|| ObjectNotFoundError::new(object_id))?;
     resolve_shared_input_with_object(
         called_packages,

@@ -281,6 +281,7 @@ pub(crate) mod test_utils {
     use sui_types::balance_change::derive_balance_changes_2;
     use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
     use sui_types::collection_types::VecSet;
+    use sui_types::digests::ChainIdentifier;
     use sui_types::digests::TransactionDigest;
     use sui_types::full_checkpoint_content::Checkpoint;
     use sui_types::id::UID;
@@ -567,6 +568,7 @@ pub(crate) mod test_utils {
         let kv_rpc = KvRpcServer::new_local_with_config(
             addr.to_string(),
             "test".to_string(),
+            ChainIdentifier::default(),
             None,
             LedgerHistoryConfig::default(),
             request_bigtable_concurrency,
@@ -896,6 +898,7 @@ mod tests {
     use sui_rpc::field::FieldMask;
     use sui_rpc::field::FieldMaskUtil;
     use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
+    use sui_types::digests::ChainIdentifier;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
     use super::*;
@@ -936,6 +939,7 @@ mod tests {
             let server = KvRpcServer::new_local_with_config(
                 addr.to_string(),
                 "test".to_string(),
+                ChainIdentifier::default(),
                 None,
                 LedgerHistoryConfig::default(),
                 KvRpcConfig::default().request_bigtable_concurrency(),

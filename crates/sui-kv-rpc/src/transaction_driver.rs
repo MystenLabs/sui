@@ -363,6 +363,16 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// Write the `epochs` row of each `(epoch, protocol_version)` of `rows`, whose system state
+    /// has the reference gas price and the two-validator committee of [`genesis_system_state`].
+    pub(crate) async fn insert_epochs(mock: &MockBigtableServer, rows: &[(EpochId, u64)]) {
+        let genesis = genesis_system_state();
+        for (epoch, protocol_version) in rows {
+            let state = system_state_running(&genesis, *epoch, *protocol_version);
+            insert_epoch(mock, *epoch, &state).await;
+        }
+    }
+
     async fn client(mock: &MockBigtableServer) -> (BigTableClient, tokio::task::JoinHandle<()>) {
         let (addr, server) = mock.start().await.expect("start mock BigTable");
         let client = BigTableClient::new_local(addr.to_string(), "test".to_string())

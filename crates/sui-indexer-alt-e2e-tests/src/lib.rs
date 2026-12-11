@@ -57,6 +57,7 @@ use sui_kvstore::IndexerConfig as BtIndexerConfig;
 use sui_kvstore::IngestionConfig as BtIngestionConfig;
 use sui_kvstore::KeyValueStoreReader;
 use sui_kvstore::PipelineLayer;
+use sui_kvstore::tables::checkpoints;
 use sui_kvstore::tables::epochs;
 use sui_kvstore::testing::BigTableEmulator;
 use sui_kvstore::testing::INSTANCE_ID;
@@ -73,9 +74,11 @@ use sui_rpc::proto::sui::rpc;
 use sui_types::base_types::ObjectRef;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::AccountKeyPair;
+use sui_types::digests::ChainIdentifier;
 use sui_types::effects::TransactionEffects;
 use sui_types::error::ExecutionError;
 use sui_types::full_checkpoint_content::Checkpoint;
+use sui_types::message_envelope::Message as _;
 use sui_types::messages_checkpoint::VerifiedCheckpoint;
 use sui_types::transaction::Transaction;
 use tempfile::TempDir;
@@ -90,9 +93,10 @@ pub mod graphql;
 pub mod move_helpers;
 pub mod transaction;
 
-/// How long [`OffchainCluster::new`] waits, when kv-rpc serves `ExecuteTransaction`, for the
-/// indexer to write the genesis `epochs` row that kv-rpc's transaction driver starts from, and then
-/// for kv-rpc to serve a checkpoint.
+/// How long [`OffchainCluster::new`] waits for each step of starting a kv-rpc that serves
+/// `ExecuteTransaction` or `SimulateTransaction`: for the indexer to write the genesis checkpoint,
+/// which names the chain, then for it to write the genesis `epochs` row that the transaction
+/// driver starts from, and then for kv-rpc to serve a checkpoint.
 const KV_RPC_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A simulation of the network, accompanied by off-chain services (database, indexer, RPC),
@@ -111,8 +115,9 @@ pub struct FullCluster {
 }
 
 /// A collection of the off-chain services (an indexer, a database, and a GraphQL server that reads
-/// from that database), grouped together to simplify set-up and tear-down for tests. The included
-/// RPC servers do not support transaction dry run and execution.
+/// from that database), grouped together to simplify set-up and tear-down for tests. Of the
+/// included RPC servers, only kv-rpc simulates and executes transactions, and only when
+/// `OffchainClusterConfig::kv_rpc_config` enables it.
 ///
 /// The database is temporary, and will be cleaned up when the cluster is dropped, and the RPCs are
 /// set-up to listen on a random, available port, to avoid conflicts when multiple instances are
@@ -917,8 +922,9 @@ pub async fn write_checkpoint(path: &Path, checkpoint: Checkpoint) -> anyhow::Re
 }
 
 /// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc. If
-/// `kv_rpc_config` enables `ExecuteTransaction`, kv-rpc starts once the indexer has written the
-/// genesis epoch, and this returns once kv-rpc serves a checkpoint.
+/// `kv_rpc_config` enables `ExecuteTransaction` or `SimulateTransaction`, kv-rpc starts once the
+/// indexer has written the genesis checkpoint (and the genesis epoch, for `ExecuteTransaction`),
+/// and this returns once kv-rpc serves a checkpoint.
 async fn start_archival(
     client_args: ClientArgs,
     kv_rpc_address: SocketAddr,
@@ -969,12 +975,29 @@ async fn start_archival(
         .await
         .context("Failed to start BigTable indexer")?;
 
+    // Executing and simulating need the chain's identifier: transaction checks compare it with a
+    // `ValidDuring` expiration's chain, and coin reservations encode it. Other tests may index no
+    // genesis checkpoint, so only these wait for one.
+    let serves_transactions =
+        kv_rpc_config.enable_execute_transaction() || kv_rpc_config.enable_simulate_transaction();
+    let chain_id = if serves_transactions {
+        tokio::time::timeout(
+            KV_RPC_READY_TIMEOUT,
+            wait_for_chain_id(bigtable_client.clone()),
+        )
+        .await
+        .context("the indexer did not write the genesis checkpoint, which names the chain")??
+    } else {
+        ChainIdentifier::default()
+    };
+
     // The indexer writes both bitmap schemas; kv-rpc reads the v2 tables.
     let mut ledger_history = kv_rpc_config.ledger_history();
     ledger_history.bitmap_schema = Some(BitmapSchema::V2);
     let kv_rpc_server = KvRpcServer::new_local_with_config(
         emulator.host().to_string(),
         INSTANCE_ID.to_string(),
+        chain_id,
         None,
         ledger_history,
         kv_rpc_config.request_bigtable_concurrency(),
@@ -1004,6 +1027,7 @@ async fn start_archival(
     } else {
         None
     };
+    let simulate_transaction = kv_rpc_config.simulate_transaction_config();
 
     let health = kv_rpc_server.health();
     let kv_rpc_service = kv_rpc_server
@@ -1012,15 +1036,16 @@ async fn start_archival(
             sui_kv_rpc::ServerConfig {
                 plaintext_address: kv_rpc_plaintext_address,
                 execute_transaction,
+                simulate_transaction,
                 ..Default::default()
             },
         )
         .await
         .context("Failed to start kv-rpc server")?;
 
-    // `ExecuteTransaction` is refused until kv-rpc has a served height, so tests can execute as
-    // soon as the cluster is returned.
-    if kv_rpc_config.enable_execute_transaction() {
+    // `ExecuteTransaction` and `SimulateTransaction` are refused until kv-rpc has a served height,
+    // so this waits for one, and tests can send either as soon as the cluster is returned.
+    if serves_transactions {
         tokio::time::timeout(KV_RPC_READY_TIMEOUT, async {
             let mut interval = interval(Duration::from_millis(100));
             while !health.is_ready() {
@@ -1033,6 +1058,22 @@ async fn start_archival(
 
     let service = bt_indexer_service.merge(kv_rpc_service);
     Ok((bigtable_client, emulator, service))
+}
+
+/// Waits until `client`'s `checkpoints` table has the genesis checkpoint's summary, and returns
+/// the identifier of the chain it starts.
+async fn wait_for_chain_id(mut client: BigTableClient) -> anyhow::Result<ChainIdentifier> {
+    let mut interval = interval(Duration::from_millis(100));
+    loop {
+        let rows = client
+            .get_checkpoints_filtered(&[0], Some(&[checkpoints::col::SUMMARY]))
+            .await
+            .context("failed to read the genesis checkpoints row")?;
+        if let Some(summary) = rows.into_iter().find_map(|row| row.summary) {
+            return Ok(ChainIdentifier::from(summary.digest()));
+        }
+        interval.tick().await;
+    }
 }
 
 /// Waits until `client`'s `epochs` table has a genesis row with its system state.

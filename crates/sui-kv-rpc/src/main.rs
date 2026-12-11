@@ -246,6 +246,7 @@ async fn main() -> Result<()> {
                 finality_timeout: config.execute_transaction_finality_timeout(),
             }
         }),
+        simulate_transaction: config.simulate_transaction_config(),
     };
 
     let health = server.health();

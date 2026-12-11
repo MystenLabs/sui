@@ -17,6 +17,7 @@ use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
 use sui_types::traffic_control::ClientIdSource;
 
+use crate::SimulateTransactionConfig;
 use crate::WatermarkSource;
 
 const DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS: u64 = 30_000;
@@ -33,6 +34,16 @@ const DEFAULT_MONOTONIC_READ_WAIT_TIMEOUT_MS: u64 = 100;
 // The fullnode's default wait for finality, so that a transaction gets as long on kv-rpc as on a
 // fullnode.
 const DEFAULT_EXECUTE_TRANSACTION_FINALITY_TIMEOUT_MS: u64 = 90_000;
+// Each simulation holds a thread of tokio's blocking pool while it runs, and the pool has 512
+// threads by default. This leaves most of the pool to other blocking work.
+const DEFAULT_SIMULATE_TRANSACTION_MAX_CONCURRENCY: usize = 64;
+// It matches the timeout of the ledger-history methods.
+const DEFAULT_SIMULATE_TRANSACTION_TIMEOUT_MS: u64 = 30_000;
+// A simulation's reads are point reads and short scans, which take milliseconds. One that takes
+// seconds is stuck, and the request fails rather than wait for the whole simulate timeout.
+const DEFAULT_SIMULATE_TRANSACTION_READ_TIMEOUT_MS: u64 = 5_000;
+// It holds the system packages of a few epochs and a few thousand user packages.
+const DEFAULT_SIMULATE_TRANSACTION_PACKAGE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const DEFAULT_BITMAP_DRAIN_PROBE_ROWS: u32 = 50;
 const DEFAULT_WATERMARK_BEACON_BUCKETS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 const DEFAULT_REQUEST_BIGTABLE_CONCURRENCY: usize = 50;
@@ -821,6 +832,58 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_transaction_finality_timeout_ms: Option<u64>,
 
+    /// Serve `SimulateTransaction`, which runs each transaction in the Move VM against the objects
+    /// in BigTable at the request's served checkpoint. It also needs `enable-object-at-checkpoint`,
+    /// whose version index locates each object at that checkpoint. Gas selection from owned coins
+    /// is not served: a request that needs it answers `Unimplemented` (`NOT_SERVED_HERE`, cause
+    /// `no_rpc_indexes`). This binary must support the protocol version of the served epoch. A
+    /// config that turns it on without `enable-object-at-checkpoint` fails validation.
+    ///
+    /// When off, `SimulateTransaction` answers `Unimplemented` (`NOT_SERVED_HERE`, cause
+    /// `disabled_by_config`). Defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_simulate_transaction: Option<bool>,
+
+    /// How many `SimulateTransaction` requests may run at once. Each holds a thread of tokio's
+    /// blocking pool while it runs, and later requests wait for one to finish. Must be greater
+    /// than zero and at most `usize::MAX >> 3`, the most permits a tokio semaphore holds.
+    ///
+    /// Defaults to `64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_max_concurrency: Option<usize>,
+
+    /// How long a `SimulateTransaction` request may take, from the time it starts to wait for its
+    /// turn to run. A request that does not start in that time answers `Unavailable`, and one that
+    /// runs past it answers `DeadlineExceeded`. Must be greater than zero.
+    ///
+    /// Defaults to `30000` (30 seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_timeout_ms: Option<u64>,
+
+    /// How long one BigTable read of a simulation may take before the request answers
+    /// `Unavailable`. Must be greater than zero.
+    ///
+    /// Defaults to `5000` (5 seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_read_timeout_ms: Option<u64>,
+
+    /// The size, in bytes of module bytecode, of the cache of the packages that simulations load,
+    /// which every request shares. A package that does not fit is read again by each request
+    /// that needs it.
+    ///
+    /// Defaults to `134217728` (128 MiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_package_cache_bytes: Option<u64>,
+
+    /// Whether a `SimulateTransaction` request reads the objects and packages that it names
+    /// concurrently, before its simulation runs, instead of one at a time as the simulation needs
+    /// them. Turning it off changes no answer, only how long a request takes and which BigTable
+    /// reads it makes.
+    ///
+    /// Defaults to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_prefetch: Option<bool>,
+
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_history: Option<LedgerHistoryConfig>,
@@ -951,6 +1014,52 @@ impl KvRpcConfig {
         )
     }
 
+    /// Whether to serve `SimulateTransaction` (see `enable-simulate-transaction`).
+    pub fn enable_simulate_transaction(&self) -> bool {
+        self.enable_simulate_transaction.unwrap_or(false)
+    }
+
+    pub fn simulate_transaction_max_concurrency(&self) -> usize {
+        self.simulate_transaction_max_concurrency
+            .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_MAX_CONCURRENCY)
+    }
+
+    pub fn simulate_transaction_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.simulate_transaction_timeout_ms
+                .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_TIMEOUT_MS),
+        )
+    }
+
+    pub fn simulate_transaction_read_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.simulate_transaction_read_timeout_ms
+                .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_READ_TIMEOUT_MS),
+        )
+    }
+
+    pub fn simulate_transaction_package_cache_bytes(&self) -> u64 {
+        self.simulate_transaction_package_cache_bytes
+            .unwrap_or(DEFAULT_SIMULATE_TRANSACTION_PACKAGE_CACHE_BYTES)
+    }
+
+    pub fn simulate_transaction_prefetch(&self) -> bool {
+        self.simulate_transaction_prefetch.unwrap_or(true)
+    }
+
+    /// How [`crate::KvRpcServer::start_service`] serves `SimulateTransaction`, or `None` if this
+    /// replica does not serve it.
+    pub fn simulate_transaction_config(&self) -> Option<SimulateTransactionConfig> {
+        self.enable_simulate_transaction()
+            .then(|| SimulateTransactionConfig {
+                max_concurrency: self.simulate_transaction_max_concurrency(),
+                timeout: self.simulate_transaction_timeout(),
+                read_timeout: self.simulate_transaction_read_timeout(),
+                package_cache_bytes: self.simulate_transaction_package_cache_bytes(),
+                prefetch: self.simulate_transaction_prefetch(),
+            })
+    }
+
     /// TLS identity, when both cert and key are set and non-empty.
     pub fn tls_identity(&self) -> anyhow::Result<Option<tonic::transport::Identity>> {
         let (Some(cert), Some(key)) = (self.tls_cert.as_deref(), self.tls_key.as_deref()) else {
@@ -1064,6 +1173,29 @@ impl KvRpcConfig {
         anyhow::ensure!(
             !self.execute_transaction_finality_timeout().is_zero(),
             "execute_transaction_finality_timeout_ms must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.simulate_transaction_max_concurrency() > 0,
+            "simulate_transaction_max_concurrency must be greater than zero",
+        );
+        // A tokio semaphore panics when it is given more permits.
+        anyhow::ensure!(
+            self.simulate_transaction_max_concurrency() <= tokio::sync::Semaphore::MAX_PERMITS,
+            "simulate_transaction_max_concurrency must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS,
+        );
+        anyhow::ensure!(
+            !self.simulate_transaction_timeout().is_zero(),
+            "simulate_transaction_timeout_ms must be greater than zero",
+        );
+        anyhow::ensure!(
+            !self.simulate_transaction_read_timeout().is_zero(),
+            "simulate_transaction_read_timeout_ms must be greater than zero",
+        );
+        anyhow::ensure!(
+            !self.enable_simulate_transaction() || self.alpha_features().object_at_checkpoint,
+            "enable_simulate_transaction requires enable_object_at_checkpoint, whose version index \
+             locates each object a simulation reads",
         );
         self.read_rows_retry().validate(self.channel_timeout())?;
         self.pool_config().validate()?;
@@ -1614,6 +1746,101 @@ render-ahead = 3
                 .contains("execute_transaction_finality_timeout_ms must be greater than zero"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn simulate_transaction_off_by_default_with_its_defaults() {
+        let cfg = KvRpcConfig::default();
+        assert!(!cfg.enable_simulate_transaction());
+        assert_eq!(cfg.simulate_transaction_max_concurrency(), 64);
+        assert_eq!(cfg.simulate_transaction_timeout(), Duration::from_secs(30));
+        assert_eq!(
+            cfg.simulate_transaction_read_timeout(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 128 << 20);
+        assert!(cfg.simulate_transaction_prefetch());
+        assert_eq!(cfg.simulate_transaction_config(), None);
+
+        let cfg: KvRpcConfig = toml::from_str(
+            "enable-simulate-transaction = true\n\
+             enable-object-at-checkpoint = true\n\
+             simulate-transaction-max-concurrency = 3\n\
+             simulate-transaction-timeout-ms = 2500\n\
+             simulate-transaction-read-timeout-ms = 250\n\
+             simulate-transaction-package-cache-bytes = 1024\n\
+             simulate-transaction-prefetch = false\n",
+        )
+        .unwrap();
+        assert!(cfg.enable_simulate_transaction());
+        assert_eq!(cfg.simulate_transaction_max_concurrency(), 3);
+        assert_eq!(
+            cfg.simulate_transaction_timeout(),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            cfg.simulate_transaction_read_timeout(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(cfg.simulate_transaction_package_cache_bytes(), 1024);
+        assert!(!cfg.simulate_transaction_prefetch());
+        assert_eq!(
+            cfg.simulate_transaction_config(),
+            Some(SimulateTransactionConfig {
+                max_concurrency: 3,
+                timeout: Duration::from_millis(2_500),
+                read_timeout: Duration::from_millis(250),
+                package_cache_bytes: 1024,
+                prefetch: false,
+            })
+        );
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_requires_object_at_checkpoint_for_simulate_transaction() {
+        let cfg: KvRpcConfig = toml::from_str("enable-simulate-transaction = true\n").unwrap();
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("enable_simulate_transaction requires enable_object_at_checkpoint"),
+            "{error:#}"
+        );
+
+        let cfg: KvRpcConfig = toml::from_str(
+            "enable-simulate-transaction = true\nenable-object-at-checkpoint = true\n",
+        )
+        .unwrap();
+        cfg.validate()
+            .expect("simulation with the version index is valid");
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_simulate_transaction_limits() {
+        let too_many = tokio::sync::Semaphore::MAX_PERMITS + 1;
+        for (setting, message) in [
+            (
+                "simulate-transaction-max-concurrency = 0\n".to_owned(),
+                "simulate_transaction_max_concurrency must be greater than zero",
+            ),
+            (
+                format!("simulate-transaction-max-concurrency = {too_many}\n"),
+                "simulate_transaction_max_concurrency must be at most",
+            ),
+            (
+                "simulate-transaction-timeout-ms = 0\n".to_owned(),
+                "simulate_transaction_timeout_ms must be greater than zero",
+            ),
+            (
+                "simulate-transaction-read-timeout-ms = 0\n".to_owned(),
+                "simulate_transaction_read_timeout_ms must be greater than zero",
+            ),
+        ] {
+            let cfg: KvRpcConfig = toml::from_str(&setting).unwrap();
+            let error = cfg.validate().unwrap_err();
+            assert!(error.to_string().contains(message), "{setting}: {error:#}");
+        }
     }
 
     #[test]

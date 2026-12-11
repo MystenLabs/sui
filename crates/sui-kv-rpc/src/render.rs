@@ -17,8 +17,9 @@ use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::MessageFields;
 use sui_rpc::merge::Merge;
 use sui_rpc::proto::sui::rpc::v2::{
-    Checkpoint, Event, ExecutedTransaction, Object as ProtoObject, ObjectSet as ProtoObjectSet,
-    Transaction, TransactionEffects, TransactionEvents, UserSignature,
+    Bcs, Checkpoint, CommandOutput, CommandResult, Event, ExecutedTransaction,
+    Object as ProtoObject, ObjectSet as ProtoObjectSet, Transaction, TransactionEffects,
+    TransactionEvents, UserSignature,
 };
 use sui_rpc_api::RpcError;
 use sui_rpc_api::proto::timestamp_ms_to_proto;
@@ -27,6 +28,8 @@ use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 use sui_types::effects::TransactionEffectsAPI;
+use sui_types::error::ExecutionError;
+use sui_types::execution::ExecutionResult;
 use sui_types::full_checkpoint_content::Checkpoint as FullCheckpoint;
 use sui_types::full_checkpoint_content::ExecutedTransaction as FullExecutedTransaction;
 use sui_types::full_checkpoint_content::ObjectSet;
@@ -34,6 +37,8 @@ use sui_types::messages_checkpoint::CertifiedCheckpointSummary;
 use sui_types::object::Object;
 use sui_types::object::rpc_visitor::proto::ProtoVisitor;
 use sui_types::storage::ObjectKey;
+use sui_types::transaction::Argument;
+use sui_types::transaction_executor::SimulateTransactionResult;
 use tracing::warn;
 
 use crate::PackageResolver;
@@ -50,7 +55,20 @@ pub(crate) async fn render_json(
     struct_tag: &StructTag,
     contents: &[u8],
 ) -> Option<prost_types::Value> {
-    let type_tag = TypeTag::Struct(Box::new(struct_tag.clone()));
+    render_value_json(
+        resolver,
+        TypeTag::Struct(Box::new(struct_tag.clone())),
+        contents,
+    )
+    .await
+}
+
+/// Render a Move value of type `type_tag` as JSON using the package resolver for its layout.
+async fn render_value_json(
+    resolver: &PackageResolver,
+    type_tag: TypeTag,
+    contents: &[u8],
+) -> Option<prost_types::Value> {
     let layout = resolver.type_layout(type_tag).await.ok()?;
     ProtoVisitor::new(MAX_JSON_MOVE_VALUE_SIZE)
         .deserialize_value(contents, &layout)
@@ -424,6 +442,108 @@ pub(crate) async fn unindexed_transaction_to_response(
         message.objects = Some(ProtoObjectSet::default().with_objects(rendered_objects));
     }
 
+    message
+}
+
+/// Render a transaction that `SimulateTransaction` simulated, as a fullnode renders it: from
+/// `transaction` and the `result` of its simulation, with no digest and no signatures. The
+/// response lists `result.objects` in (id, version) order, types the effects' entries from them
+/// alone, and derives its balance changes from them. `clever_errors` renders the clever error of a
+/// Move abort in the effects as of `executed_at`.
+pub(crate) async fn simulated_transaction_to_response(
+    transaction: &sui_types::transaction::TransactionData,
+    result: &SimulateTransactionResult,
+    mask: &FieldMaskTree,
+    resolver: &PackageResolver,
+    clever_errors: &CleverErrorResolver,
+    executed_at: ExecutedAt,
+) -> ExecutedTransaction {
+    let mut message = ExecutedTransaction::default();
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::TRANSACTION_FIELD.name) {
+        message.transaction = Some(Transaction::merge_from(transaction, &submask));
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD.name) {
+        let mut effects = effects_to_response(
+            &result.effects,
+            &result.unchanged_loaded_runtime_objects,
+            &submask,
+            |key| result.objects.get(key),
+        );
+        clever_errors
+            .render(&mut effects, &submask, executed_at)
+            .await;
+        message.effects = Some(effects);
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD.name)
+        && let Some(events) = &result.events
+    {
+        message.events = Some(events_to_response(events, &submask, resolver).await);
+    }
+
+    if mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD.name) {
+        message.balance_changes = derive_balance_changes_2(&result.effects, &result.objects)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+    }
+
+    if let Some(object_mask) = mask
+        .subtree(ExecutedTransaction::OBJECTS_FIELD.name)
+        .and_then(|object_set_mask| object_set_mask.subtree(ProtoObjectSet::OBJECTS_FIELD.name))
+    {
+        let mut rendered_objects = Vec::with_capacity(result.objects.len());
+        for object in result.objects.iter() {
+            rendered_objects.push(object_to_response(object, &object_mask, resolver).await);
+        }
+        message.objects = Some(ProtoObjectSet::default().with_objects(rendered_objects));
+    }
+
+    message
+}
+
+/// Render the values that a simulation's commands returned and mutated through references, as a
+/// fullnode renders them: each value's BCS, named by its type, and its JSON when `resolver` finds
+/// the type's layout. A transaction whose execution failed has none.
+pub(crate) async fn command_results_to_response(
+    execution_result: Result<Vec<ExecutionResult>, ExecutionError>,
+    resolver: &PackageResolver,
+) -> Vec<CommandResult> {
+    let Ok(results) = execution_result else {
+        return Vec::new();
+    };
+    let mut messages = Vec::with_capacity(results.len());
+    for (mutated_by_ref, return_values) in results {
+        let mut message = CommandResult::default();
+        for (value, type_tag) in return_values {
+            message
+                .return_values
+                .push(command_output_to_response(None, value, type_tag, resolver).await);
+        }
+        for (argument, value, type_tag) in mutated_by_ref {
+            message
+                .mutated_by_ref
+                .push(command_output_to_response(Some(argument), value, type_tag, resolver).await);
+        }
+        messages.push(message);
+    }
+    messages
+}
+
+async fn command_output_to_response(
+    argument: Option<Argument>,
+    value: Vec<u8>,
+    type_tag: TypeTag,
+    resolver: &PackageResolver,
+) -> CommandOutput {
+    let mut message = CommandOutput::default();
+    message.argument = argument.map(Into::into);
+    message.json = render_value_json(resolver, type_tag.clone(), &value)
+        .await
+        .map(Box::new);
+    message.value = Some(Bcs::from(value).with_name(type_tag.to_canonical_string(true)));
     message
 }
 
