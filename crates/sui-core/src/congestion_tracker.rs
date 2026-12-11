@@ -71,12 +71,16 @@ impl CongestionTracker {
         }
     }
 
-    pub fn process_checkpoint_effects(
+    /// Computes per-checkpoint congestion updates from executed effects without mutating tracker
+    /// state. Callers apply the returned map with [`Self::apply_checkpoint_congestion`] after the
+    /// checkpoint's outputs are committed so `SimulateTransaction` does not observe congestion
+    /// prices ahead of the committed checkpoint watermark.
+    pub fn compute_checkpoint_congestion(
         &self,
         transaction_cache_reader: &dyn TransactionCacheRead,
         checkpoint: &VerifiedCheckpoint,
         effects: &[TransactionEffects],
-    ) {
+    ) -> HashMap<ObjectID, CongestionInfo> {
         let mut congestion_events = Vec::with_capacity(effects.len());
         let mut cleared_events = Vec::with_capacity(effects.len());
 
@@ -108,11 +112,19 @@ impl CongestionTracker {
             }
         }
 
-        self.process_per_checkpoint_events(
+        self.compute_per_checkpoint_congestion_info(
             checkpoint.timestamp_ms,
             &congestion_events,
             &cleared_events,
-        );
+        )
+    }
+
+    /// Applies congestion updates previously computed by [`Self::compute_checkpoint_congestion`].
+    pub fn apply_checkpoint_congestion(
+        &self,
+        congestion_info_map: HashMap<ObjectID, CongestionInfo>,
+    ) {
+        self.process_checkpoint_congestion(congestion_info_map);
     }
 
     /// For all the mutable shared inputs, get the highest minimum clearing price (if any exists)
@@ -129,6 +141,7 @@ impl CongestionTracker {
 }
 
 impl CongestionTracker {
+    #[cfg(test)]
     fn process_per_checkpoint_events(
         &self,
         now: CheckpointTimestamp,

@@ -908,16 +908,13 @@ pub trait RpcStateReader: ReadStore + super::RuntimeObjectResolver + Send + Sync
         self.get_latest_checkpoint_sequence_number()
     }
 
-    /// The execution watermark: the highest checkpoint whose transactions may have started
-    /// running on this node. Live object state and live index rows come from checkpoints at or
-    /// below it. The rpc wait layer reads it after a handler returns and stamps it on the unary
-    /// answer to a request that carries `x-sui-min-checkpoint`. Never below
-    /// [`Self::get_highest_executed_checkpoint_seq_number`].
-    /// `None` when no checkpoint bounds live state: a node that runs consensus executes
-    /// transactions before any checkpoint holds them. Defaults to the executed checkpoint, for
-    /// backends whose live state never runs ahead of it.
-    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
-        self.get_highest_executed_checkpoint_seq_number().map(Some)
+    /// The highest checkpoint whose transaction outputs have been committed to the store.
+    /// Committed-only reads observe state at or below this checkpoint, so the RPC wait layer reads
+    /// it after a `certified` unary handler returns and stamps it on the answer. Never below
+    /// [`Self::get_highest_executed_checkpoint_seq_number`]. Defaults to the executed checkpoint
+    /// for backends whose committed state never runs ahead of it.
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        self.get_highest_executed_checkpoint_seq_number()
     }
 
     /// Returns the package source for layout resolution in RPC rendering. Renders keep parsed

@@ -96,10 +96,9 @@ enum NewestSnapshot {
 struct FullnodeSources {
     /// A: the highest executed checkpoint.
     executed: u64,
-    /// W: the execution watermark, read last, `None` when no checkpoint bounds live state. Not a
-    /// height any group waits on; the refresh records how far it leads the History height.
-    execution_watermark: Option<u64>,
-    /// `None` on a node without the rpc indexes.
+    /// H_commit: the highest checkpoint whose outputs are committed, read last. Not a height any
+    /// group waits on; the refresh records how far it leads the History height.
+    highest_committed: u64,
     indexes: Option<IndexSources>,
 }
 
@@ -144,10 +143,10 @@ impl FullnodeSources {
             })
             .transpose()?;
         let executed = reader.get_highest_executed_checkpoint_seq_number()?;
-        let execution_watermark = reader.get_execution_watermark()?;
+        let highest_committed = reader.get_highest_committed_checkpoint()?;
         Ok(Self {
             executed,
-            execution_watermark,
+            highest_committed,
             indexes,
         })
     }
@@ -206,8 +205,10 @@ impl FullnodeSources {
 pub(crate) struct FullnodeStore(pub Arc<dyn RpcStateReader>);
 
 impl super::layer::MonotonicReadStore for FullnodeStore {
-    fn execution_watermark(&self) -> Result<Option<u64>, String> {
-        self.0.get_execution_watermark().map_err(|e| e.to_string())
+    fn highest_committed_checkpoint(&self) -> Result<u64, String> {
+        self.0
+            .get_highest_committed_checkpoint()
+            .map_err(|e| e.to_string())
     }
 
     fn checkpoint_summary(&self, checkpoint: u64) -> Option<super::layer::StampSummary> {
@@ -330,11 +331,9 @@ fn spawn_heights_task(
                     }
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
-                        if let GroupHeight::Ready(history) = history
-                            && let Some(execution_watermark) = sources.execution_watermark
-                        {
-                            metrics.observe_execution_watermark_history_gap(
-                                execution_watermark.saturating_sub(history),
+                        if let GroupHeight::Ready(history) = history {
+                            metrics.observe_committed_history_gap(
+                                sources.highest_committed.saturating_sub(history),
                             );
                         }
                     }
@@ -431,7 +430,7 @@ mod tests {
     ) -> FullnodeSources {
         FullnodeSources {
             executed,
-            execution_watermark: Some(executed),
+            highest_committed: executed,
             indexes: Some(IndexSources {
                 live_indexed,
                 indexed,
@@ -527,7 +526,7 @@ mod tests {
     fn node_without_indexes_waits_on_the_executed_height() {
         let heights = FullnodeSources {
             executed: 7,
-            execution_watermark: Some(7),
+            highest_committed: 7,
             indexes: None,
         }
         .group_heights();

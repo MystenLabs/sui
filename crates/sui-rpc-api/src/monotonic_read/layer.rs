@@ -41,16 +41,13 @@ use crate::reader::NotReadyCause;
 use crate::reader::NotServedHereCause;
 use crate::reader::indexes_disabled;
 use crate::reader::not_ready;
-use crate::reader::not_served_here;
 use crate::response::insert_checkpoint_headers;
 
 /// What the wait layer reads from the node's stores.
 pub(crate) trait MonotonicReadStore: Send + Sync {
-    /// The execution watermark (see
-    /// [`sui_types::storage::RpcStateReader::get_execution_watermark`]), `None` when no
-    /// checkpoint bounds this node's live state.
-    fn execution_watermark(&self) -> Result<Option<u64>, String>;
-
+    /// The highest committed checkpoint (see
+    /// [`sui_types::storage::RpcStateReader::get_highest_committed_checkpoint`]).
+    fn highest_committed_checkpoint(&self) -> Result<u64, String>;
     /// The epoch, timestamp and end-of-epoch flag of `checkpoint`, if this node holds its
     /// summary.
     fn checkpoint_summary(&self, checkpoint: u64) -> Option<StampSummary>;
@@ -193,6 +190,8 @@ where
                 return ready_inner.call(request).await;
             };
             let name_service = path.starts_with(NAME_SERVICE_PREFIX);
+            let finality = crate::finality::FinalityLevel::from_headers(request.headers())
+                .unwrap_or(crate::finality::FinalityLevel::Certified);
             let mut waited = None;
             let admitted = match admission.admit(entry, request.headers(), &mut waited).await {
                 Ok(admitted) => admitted,
@@ -204,46 +203,37 @@ where
                     return Ok(response);
                 }
             };
-            // Only an opted-in request is refused when no checkpoint bounds the node's state; a
-            // request without the header gets its answer without a stamp.
             let floor = admitted.as_ref().map(|admitted| admitted.floor);
-            let needs_certified_state =
-                floor.is_some() && needs_certified_state(entry, request.headers());
+            request.extensions_mut().insert(finality);
             if let Some(admitted) = admitted {
                 request.extensions_mut().insert(admitted);
             }
             let mut response = ready_inner.call(request).await?;
             let answered = is_answer(response.status(), response.headers(), name_service);
-            let refused = if entry.stream {
-                if answered && let Some(&ListingHeight(height)) = response.extensions().get() {
-                    let height = floor.map_or(height, |floor| height.max(floor));
-                    admission.stamp_listing(height, response.headers_mut());
-                }
-                false
-            } else if answered && entry.group != MethodGroup::Streams {
-                // The watermark is read after the handler, so it bounds what it read.
-                match admission.store.execution_watermark() {
-                    Ok(Some(watermark)) => {
-                        admission.stamp(entry, watermark, response.headers_mut());
-                        false
+            if answered && finality == crate::finality::FinalityLevel::Certified {
+                if entry.stream {
+                    if let Some(&ListingHeight(height)) = response.extensions().get() {
+                        let height = floor.map_or(height, |floor| height.max(floor));
+                        admission.stamp_listing(height, response.headers_mut());
                     }
-                    Ok(None) => needs_certified_state,
-                    Err(e) => {
-                        tracing::warn!(
-                            "failed to read the execution watermark to stamp an answer: {e}"
-                        );
-                        false
+                } else if entry.group != MethodGroup::Streams {
+                    // `H_commit` is read after the handler, so it bounds every committed read the
+                    // handler made.
+                    match admission.store.highest_committed_checkpoint() {
+                        Ok(committed) => {
+                            admission.stamp(entry, committed, response.headers_mut());
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "failed to read the committed checkpoint height to stamp an \
+                                 answer: {e}"
+                            );
+                        }
                     }
                 }
-            } else {
-                false
-            };
+            }
             if floor.is_some() {
-                if refused {
-                    response =
-                        tonic::Status::from(admission.refuse_uncertified_live_state(entry.group))
-                            .into_http();
-                } else if !answered
+                if !answered
                     && let Some((outcome, cause)) = handler_refusal(response.headers())
                 {
                     admission.count(entry.group, outcome, &cause);
@@ -266,17 +256,6 @@ where
 /// The path prefix of `NameService` methods, whose `RESOURCE_EXHAUSTED` (an expired name) is an
 /// answer.
 const NAME_SERVICE_PREFIX: &str = "/sui.rpc.v2.NameService/";
-
-/// Whether an answer to an opted-in request for the method with `entry` and `headers` needs a
-/// checkpoint that bounds the node's state: every unary answer but a simulation's, or one to a
-/// request that accepts executed data. A listing stream is bounded by its indexes, and a
-/// subscription carries no stamp.
-fn needs_certified_state(entry: MethodEntry, headers: &HeaderMap) -> bool {
-    !entry.stream
-        && entry.group != MethodGroup::Streams
-        && entry.group != MethodGroup::Simulation
-        && !crate::finality::asks_for_executed(headers)
-}
 
 /// Whether the response with HTTP `status` and `headers` is an answer, which is stamped, rather
 /// than a refusal. Only a gRPC response, with HTTP status `200`, can be an answer: the router's
@@ -376,15 +355,6 @@ impl Admission {
             );
             return Err(indexes_disabled());
         }
-        // A node where no checkpoint bounds its state, a consensus observer, refuses the request
-        // before the wait and the handler, since it cannot stamp the answer. The layer checks again
-        // after the handler, because reconfiguration can change the node's role in between.
-        if needs_certified_state(entry, headers)
-            && matches!(self.store.execution_watermark(), Ok(None))
-        {
-            return Err(self.refuse_uncertified_live_state(group));
-        }
-
         let mut height = self.heights.get(group).clone();
         let current = match *height.borrow_and_update() {
             GroupHeight::Ready(current) => current,
@@ -431,9 +401,9 @@ impl Admission {
         else {
             return 0;
         };
-        match self.store.execution_watermark() {
-            Ok(Some(watermark)) => watermark.saturating_sub(executed),
-            _ => 0,
+        match self.store.highest_committed_checkpoint() {
+            Ok(committed) => committed.saturating_sub(executed),
+            Err(_) => 0,
         }
     }
 
@@ -484,15 +454,22 @@ impl Admission {
     /// (`MethodEntry::reports_current_epoch`), is stamped X + 1: a client that raises its floor
     /// from it waits for the node to start epoch E + 1. The node may not hold X + 1's summary
     /// yet, so the headers carry epoch E + 1 and X's timestamp.
-    fn stamp(&self, entry: MethodEntry, watermark: u64, headers: &mut HeaderMap) {
+    fn stamp(&self, entry: MethodEntry, committed: u64, headers: &mut HeaderMap) {
         let group = entry.group;
-        let (checkpoint, epoch_and_timestamp_ms) = match self.store.checkpoint_summary(watermark) {
+        let summary = self.store.checkpoint_summary(committed);
+        if summary.is_none() {
+            tracing::warn!(
+                committed,
+                "missing checkpoint summary when stamping monotonic-read response"
+            );
+        }
+        let (checkpoint, epoch_and_timestamp_ms) = match summary {
             Some(summary) if summary.ends_epoch && entry.reports_current_epoch => (
-                watermark + 1,
+                committed + 1,
                 Some((summary.epoch + 1, summary.timestamp_ms)),
             ),
             summary => (
-                watermark,
+                committed,
                 summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
             ),
         };
@@ -500,7 +477,7 @@ impl Admission {
             && let GroupHeight::Ready(history) = *self.heights.get(MethodGroup::History).borrow()
         {
             metrics
-                .execution_watermark_lead_checkpoints
+                .stamp_lead_checkpoints
                 .with_label_values(&[group.as_str()])
                 .observe(checkpoint.saturating_sub(history) as f64);
         }
@@ -517,19 +494,6 @@ impl Admission {
             height,
             summary.map(|summary| (summary.epoch, summary.timestamp_ms)),
         );
-    }
-
-    fn refuse_uncertified_live_state(&self, group: MethodGroup) -> RpcError {
-        let cause = NotServedHereCause::UncertifiedLiveState;
-        self.count(group, "not_served_here", cause.as_str());
-        not_served_here(
-            cause,
-            format!(
-                "this node runs consensus, so its live state includes data the network has not \
-                 certified yet; send `{}: executed`, or use a node whose live state is certified",
-                crate::finality::X_SUI_FINALITY_LEVEL,
-            ),
-        )
     }
 
     fn refuse_not_ready(&self, group: MethodGroup, cause: NotReadyCause) -> RpcError {
@@ -582,8 +546,8 @@ pub struct MonotonicReadMetrics {
     outcomes: IntCounterVec,
     refusal_gap_checkpoints: HistogramVec,
     stale_published_heights: IntCounterVec,
-    execution_watermark_lead_checkpoints: HistogramVec,
-    execution_watermark_history_gap_checkpoints: Histogram,
+    stamp_lead_checkpoints: HistogramVec,
+    committed_history_gap_checkpoints: Histogram,
     heights_refreshed_timestamp_ms: IntGauge,
 }
 
@@ -627,24 +591,24 @@ impl MonotonicReadMetrics {
                 registry,
             )
             .unwrap(),
-            execution_watermark_lead_checkpoints: register_histogram_vec_with_registry!(
-                "rpc_monotonic_read_execution_watermark_lead_checkpoints",
-                "For each answer stamped with the execution watermark, how many checkpoints the \
-                 stamp was above the published History height. A client that raises its floor to \
-                 the stamp waits that long on its next History read on the same replica, or is \
-                 refused when it exceeds the maximum lag.",
+            stamp_lead_checkpoints: register_histogram_vec_with_registry!(
+                "rpc_monotonic_read_stamp_lead_checkpoints",
+                "For each answer stamped with the committed checkpoint height, how many \
+                 checkpoints the stamp was above the published History height. A client that \
+                 raises its floor to the stamp waits that long on its next History read on the \
+                 same replica, or is refused when it exceeds the maximum lag.",
                 &["group"],
                 LEAD_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
-            execution_watermark_history_gap_checkpoints: register_histogram_with_registry!(
-                "rpc_monotonic_read_execution_watermark_history_gap_checkpoints",
-                "At each refresh of the published heights, how many checkpoints the execution \
-                 watermark was above the History height, whether or not any answer was stamped \
-                 with it. Unary answers to opted-in requests are stamped with the watermark, so \
-                 this is how far a floor they raise can run ahead of what History reads can be \
-                 answered at.",
+            committed_history_gap_checkpoints: register_histogram_with_registry!(
+                "rpc_monotonic_read_committed_history_gap_checkpoints",
+                "At each refresh of the published heights, how many checkpoints the committed \
+                 checkpoint height was above the History height, whether or not any answer was \
+                 stamped with it. Certified unary answers are stamped with the committed height, \
+                 so this is how far a floor they raise can run ahead of what History reads can \
+                 be answered at.",
                 LEAD_BUCKETS.to_vec(),
                 registry,
             )
@@ -667,9 +631,8 @@ impl MonotonicReadMetrics {
         self.heights_refreshed_timestamp_ms.set(now_ms);
     }
 
-    pub(crate) fn observe_execution_watermark_history_gap(&self, gap: u64) {
-        self.execution_watermark_history_gap_checkpoints
-            .observe(gap as f64);
+    pub(crate) fn observe_committed_history_gap(&self, gap: u64) {
+        self.committed_history_gap_checkpoints.observe(gap as f64);
     }
 }
 
@@ -679,14 +642,13 @@ const LEAD_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 50.0, 100.0, 1000.0,
 ];
 
-/// A store whose execution watermark and group heights a test sets. Checkpoint N is in epoch
-/// N / 10, at N * 1000 ms; it ends its epoch if it is `epoch_ends_at`, and the store holds its
-/// summary unless it is above `summaries_through`. While `execution_watermark` is `None`, no
-/// checkpoint bounds live state.
+/// A store whose committed checkpoint height and group heights a test sets. Checkpoint N is in
+/// epoch N / 10, at N * 1000 ms; it ends its epoch if it is `epoch_ends_at`, and the store holds
+/// its summary unless it is above `summaries_through`.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestStore {
-    pub execution_watermark: std::sync::Mutex<Option<u64>>,
+    pub highest_committed_checkpoint: std::sync::Mutex<u64>,
     pub group_height_now: std::sync::Mutex<Option<GroupHeight>>,
     pub epoch_ends_at: std::sync::Mutex<Option<u64>>,
     pub summaries_through: std::sync::Mutex<Option<u64>>,
@@ -694,10 +656,9 @@ pub(crate) struct TestStore {
 
 #[cfg(test)]
 impl MonotonicReadStore for TestStore {
-    fn execution_watermark(&self) -> Result<Option<u64>, String> {
-        Ok(*self.execution_watermark.lock().unwrap())
+    fn highest_committed_checkpoint(&self) -> Result<u64, String> {
+        Ok(*self.highest_committed_checkpoint.lock().unwrap())
     }
-
     fn checkpoint_summary(&self, checkpoint: u64) -> Option<StampSummary> {
         if self
             .summaries_through
@@ -801,10 +762,10 @@ mod tests {
         service.oneshot(request.body(()).unwrap()).await.unwrap()
     }
 
-    /// A store whose execution watermark is `watermark`.
-    fn store_at_watermark(watermark: u64) -> Arc<TestStore> {
+    /// A store whose highest committed checkpoint is `committed`.
+    fn store_at_watermark(committed: u64) -> Arc<TestStore> {
         let store = TestStore::default();
-        *store.execution_watermark.lock().unwrap() = Some(watermark);
+        *store.highest_committed_checkpoint.lock().unwrap() = committed;
         Arc::new(store)
     }
 
@@ -1002,7 +963,7 @@ mod tests {
             .await
             .expect_err("held until the height is published");
         heights.send_replace(GroupHeight::Ready(6));
-        *store.execution_watermark.lock().unwrap() = Some(9);
+        *store.highest_committed_checkpoint.lock().unwrap() = 9;
         let response = response.await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
         assert_eq!(stamp(&response), Some(9));
@@ -1093,61 +1054,27 @@ mod tests {
         let response = respond(LIST_TRANSACTIONS, |_| tonic::Code::Unavailable).await;
         assert_eq!(stamp(&response), None);
 
-        // On a node where no checkpoint bounds its state, an opted-in unary request is refused
-        // before its handler runs and whatever its floor, unless it accepts executed data, which
-        // is answered without a stamp. Simulation is answered without a stamp, a listing stream,
-        // which reads only what the indexes committed, keeps its listing height, and a request
-        // without the header is answered without a stamp.
-        *store.execution_watermark.lock().unwrap() = None;
-        for (path, floor) in [
-            (GET_CHECKPOINT, "3"),
-            (VERIFY_SIGNATURE, "3"),
-            (GET_CHECKPOINT, "100"),
-        ] {
+        // `x-sui-finality-level: executed` omits the stamp on both unary answers and listing
+        // streams, while `SimulateTransaction` at default (`certified`) finality is stamped.
+        for path in [GET_CHECKPOINT, LIST_TRANSACTIONS, SIMULATE] {
             let response = respond_with(
                 heights,
                 store.clone(),
                 true,
                 path,
-                &[(X_SUI_MIN_CHECKPOINT, floor)],
-                |_| unreachable!("refused before the handler runs"),
+                &[
+                    (X_SUI_MIN_CHECKPOINT, "3"),
+                    (crate::finality::X_SUI_FINALITY_LEVEL, "executed"),
+                ],
+                |_| tonic::Code::Ok,
             )
             .await;
-            let status = tonic::Status::from_header_map(response.headers()).expect("refused");
-            assert_status_not_served_here(
-                &<Status as prost::Message>::decode(status.details()).unwrap(),
-                NotServedHereCause::UncertifiedLiveState,
-            );
-            assert_eq!(stamp(&response), None);
+            assert!(tonic::Status::from_header_map(response.headers()).is_none());
+            assert_eq!(stamp(&response), None, "{path}");
         }
-        let response = respond_with(
-            heights,
-            store.clone(),
-            true,
-            GET_CHECKPOINT,
-            &[
-                (X_SUI_MIN_CHECKPOINT, "3"),
-                (crate::finality::X_SUI_FINALITY_LEVEL, "executed"),
-            ],
-            |_| tonic::Code::Ok,
-        )
-        .await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(stamp(&response), None);
         let response = respond(SIMULATE, |_| tonic::Code::Ok).await;
         assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(stamp(&response), None);
-        let response = respond(LIST_TRANSACTIONS, |_| tonic::Code::Ok).await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(stamp(&response), Some(6));
-        let response = respond_with(heights, store.clone(), true, GET_CHECKPOINT, &[], |_| {
-            tonic::Code::Ok
-        })
-        .await;
-        assert!(tonic::Status::from_header_map(response.headers()).is_none());
-        assert_eq!(stamp(&response), None);
-        *store.execution_watermark.lock().unwrap() = Some(9);
-
+        assert_eq!(stamp(&response), Some(9));
         // An expired name is an answer only from `NameService`.
         let response = respond(LOOKUP_NAME, |_| tonic::Code::ResourceExhausted).await;
         assert_eq!(stamp(&response), Some(9));
@@ -1208,7 +1135,7 @@ mod tests {
         let handler = {
             let store = store.clone();
             move |_: &AdmittedFloor| {
-                *store.execution_watermark.lock().unwrap() = Some(12);
+                *store.highest_committed_checkpoint.lock().unwrap() = 12;
                 tonic::Code::Ok
             }
         };
@@ -1222,44 +1149,6 @@ mod tests {
         )
         .await;
         assert_eq!(stamp(&response), Some(12));
-    }
-
-    /// A node whose role changes to running consensus while a handler runs has no checkpoint that
-    /// bounds its state once the handler returns: the answer is replaced by the
-    /// `uncertified_live_state` refusal and counted as that refusal only.
-    #[tokio::test(start_paused = true)]
-    async fn refused_answer_is_counted_only_as_a_refusal() {
-        let metrics = Arc::new(MonotonicReadMetrics::new(&Registry::new()));
-        let heights = heights(Some(4));
-        let store = store_at_watermark_9();
-        let layer = MonotonicReadLayer::new(
-            (&heights).into(),
-            store.clone(),
-            true,
-            WAIT,
-            1,
-            Some(metrics.clone()),
-        );
-        let service = layer.layer(service_fn(move |_: http::Request<()>| {
-            *store.execution_watermark.lock().unwrap() = None;
-            async { Ok::<_, Infallible>(http::Response::new(())) }
-        }));
-        let request = http::Request::builder()
-            .uri(GET_CHECKPOINT)
-            .header(X_SUI_MIN_CHECKPOINT, "3")
-            .body(())
-            .unwrap();
-        let response = service.oneshot(request).await.unwrap();
-        assert!(tonic::Status::from_header_map(response.headers()).is_some());
-        let count = |group: MethodGroup, outcome: &str, cause: &str| {
-            metrics
-                .outcomes
-                .with_label_values(&[group.as_str(), outcome, cause])
-                .get()
-        };
-        let uncertified = NotServedHereCause::UncertifiedLiveState.as_str();
-        assert_eq!(count(MethodGroup::Tip, "not_served_here", uncertified), 1);
-        assert_eq!(count(MethodGroup::Tip, "served_without_wait", ""), 0);
     }
 
     /// A refusal a handler returns for a request the layer admitted is counted under its own
@@ -1363,7 +1252,7 @@ mod tests {
      {
         let heights = &heights(Some(9));
         let store = Arc::new(TestStore::default());
-        *store.execution_watermark.lock().unwrap() = Some(9);
+        *store.highest_committed_checkpoint.lock().unwrap() = 9;
         *store.epoch_ends_at.lock().unwrap() = Some(9);
         *store.summaries_through.lock().unwrap() = Some(9);
         let request = |path: &'static str, floor: &'static str| {

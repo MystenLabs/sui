@@ -64,8 +64,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use sui_protocol_config::ProtocolVersion;
@@ -390,8 +388,6 @@ pub struct CheckpointStore {
     executed_checkpoint_notify_read: NotifyRead<CheckpointSequenceNumber, VerifiedCheckpoint>,
     highest_verified_checkpoint_tx: watch::Sender<CheckpointSequenceNumber>,
     highest_executed_checkpoint_tx: watch::Sender<CheckpointSequenceNumber>,
-    /// See [`Self::get_execution_watermark`].
-    execution_watermark: AtomicU64,
     /// The running binary's version, set once at node startup. Embedded in fork markers so
     /// recovery can refuse to clear a fork with the same binary version that produced it.
     binary_version: OnceLock<String>,
@@ -424,7 +420,6 @@ impl CheckpointStore {
             executed_checkpoint_notify_read: NotifyRead::new(),
             highest_verified_checkpoint_tx: watch::channel(highest_verified).0,
             highest_executed_checkpoint_tx: watch::channel(highest_executed).0,
-            execution_watermark: AtomicU64::new(highest_executed),
             binary_version: OnceLock::new(),
         })
     }
@@ -459,26 +454,10 @@ impl CheckpointStore {
         self.highest_executed_checkpoint_tx.subscribe()
     }
 
-    /// The execution watermark: the highest checkpoint whose transactions may have started
-    /// running on this node through checkpoint execution, so no live object state or live index
-    /// row written by checkpoint execution can come from a later checkpoint. Read it after
-    /// reading live state to bound what was read. A node that runs consensus also executes
-    /// transactions before any checkpoint holds them, which the watermark does not bound. It is
-    /// never below the highest executed checkpoint.
-    pub fn get_execution_watermark(&self) -> CheckpointSequenceNumber {
-        self.execution_watermark
-            .load(Ordering::SeqCst)
-            .max(*self.highest_executed_checkpoint_tx.borrow())
-    }
-
-    /// Raises [`Self::get_execution_watermark`] to `checkpoint`. Call it before any transaction of
-    /// `checkpoint` is scheduled, and at startup with the highest checkpoint whose outputs are
-    /// committed. After an unclean stop, that startup value can be above checkpoints the executor
-    /// schedules again, and the executor runs several checkpoints at once, so a call never lowers
-    /// the value.
-    pub fn raise_execution_watermark(&self, checkpoint: CheckpointSequenceNumber) {
-        self.execution_watermark
-            .fetch_max(checkpoint, Ordering::SeqCst);
+    /// Lock-free in-memory read of the highest executed checkpoint sequence number (0 before any
+    /// checkpoint executes).
+    pub fn get_highest_executed_checkpoint_in_memory(&self) -> CheckpointSequenceNumber {
+        *self.highest_executed_checkpoint_tx.borrow()
     }
 
     pub fn set_binary_version(&self, version: &str) {

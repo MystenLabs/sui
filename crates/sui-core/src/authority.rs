@@ -2733,6 +2733,24 @@ impl AuthorityState {
         checks: TransactionChecks,
         allow_mock_gas_coin: bool,
     ) -> SuiResult<SimulateTransactionResult> {
+        self.simulate_transaction_with_committed_state(
+            transaction,
+            checks,
+            allow_mock_gas_coin,
+            false,
+        )
+    }
+
+    /// Simulates `transaction`. When `committed` is `true`, reads only checkpoint-committed state
+    /// via [`crate::execution_cache::CommittedCache`] and rejects epoch-boundary split-brain
+    /// between committed `0x5` and `AuthorityPerEpochStore` with [`SuiErrorKind::WrongEpoch`].
+    pub fn simulate_transaction_with_committed_state(
+        &self,
+        transaction: TransactionData,
+        checks: TransactionChecks,
+        allow_mock_gas_coin: bool,
+        committed: bool,
+    ) -> SuiResult<SimulateTransactionResult> {
         if transaction.kind().is_system_tx() {
             return Err(SuiErrorKind::UnsupportedFeatureError {
                 error: "simulate does not support system transactions".to_string(),
@@ -2763,6 +2781,52 @@ impl AuthorityState {
         let suggested_gas_price = self
             .congestion_tracker
             .get_suggested_gas_prices(&transaction);
+
+        if committed {
+            let committed_cache = &self.execution_cache_trait_pointers.committed_cache;
+            let check_epoch_matches = || -> SuiResult {
+                let committed_epoch = committed_cache
+                    .get_sui_system_state_object_unsafe()?
+                    .epoch();
+                if committed_epoch != epoch_store.epoch() {
+                    return Err(SuiErrorKind::WrongEpoch {
+                        expected_epoch: epoch_store.epoch(),
+                        actual_epoch: committed_epoch,
+                    }
+                    .into());
+                }
+                Ok(())
+            };
+            check_epoch_matches()?;
+            let input_loader = TransactionInputLoader::new(committed_cache.clone());
+            let coin_reservation_resolver =
+                sui_types::coin_reservation::BorrowedCoinReservationResolver::new(
+                    committed_cache.as_ref(),
+                );
+            let result = crate::transaction_simulation::simulate_transaction(
+                transaction,
+                checks,
+                allow_mock_gas_coin,
+                suggested_gas_price,
+                epoch_store.tx_validity_check_context(),
+                epoch_data.epoch_id(),
+                epoch_data.epoch_start_timestamp(),
+                self.chain_identifier,
+                transaction_deny_config.as_ref(),
+                self.config.certificate_deny_config.certificate_deny_set(),
+                &input_loader,
+                committed_cache.as_ref(),
+                committed_cache.as_ref(),
+                epoch_store.simulate_executor().as_ref(),
+                &coin_reservation_resolver,
+                committed_cache.as_ref(),
+                &self.config.verifier_signing_config,
+                &self.metrics.bytecode_verifier_metrics,
+                &self.metrics.execution_metrics,
+            );
+            check_epoch_matches()?;
+            return result;
+        }
 
         crate::transaction_simulation::simulate_transaction(
             transaction,

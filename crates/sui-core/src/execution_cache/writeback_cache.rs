@@ -482,6 +482,12 @@ pub struct WritebackCache {
     // reads from shared caches (`object_by_id_cache`, `packages`) and fall back to `store`
     // if odd or changed.
     revert_generation: AtomicU64,
+
+    // Highest checkpoint whose transaction outputs have been committed to `store`. Raised with
+    // `Ordering::SeqCst` immediately before `db_batch.write()` in `commit_transaction_outputs`,
+    // so any committed write visible in `store` (including across parallel Tidehunter shards) is
+    // bounded by a subsequent `SeqCst` load.
+    highest_committed_checkpoint: AtomicU64,
     object_locks: ObjectLocks,
 
     executed_effects_digests_notify_read: NotifyRead<TransactionDigest, TransactionEffectsDigest>,
@@ -591,6 +597,11 @@ impl WritebackCache {
         let packages = MonotonicCache::new(randomize_cache_capacity_in_tests(
             config.package_cache_size(),
         ));
+        let highest_committed_checkpoint = store
+            .perpetual_tables
+            .get_highest_committed_checkpoint()
+            .expect("db error")
+            .unwrap_or(0);
         Self {
             dirty: UncommittedData::new(),
             cached: CachedCommittedData::new(config),
@@ -599,6 +610,7 @@ impl WritebackCache {
             )),
             packages,
             revert_generation: AtomicU64::new(0),
+            highest_committed_checkpoint: AtomicU64::new(highest_committed_checkpoint),
             object_locks: ObjectLocks::new(),
             executed_effects_digests_notify_read: NotifyRead::new(),
             object_notify_read: NotifyRead::new(),
@@ -1734,7 +1746,7 @@ impl WritebackCache {
             .store
             .build_db_batch(epoch, &all_outputs)
             .expect("db error");
-        (all_outputs, batch)
+        (all_outputs, batch, None)
     }
 
     // Commits dirty data for the given TransactionDigest to the db.
@@ -1742,7 +1754,7 @@ impl WritebackCache {
     fn commit_transaction_outputs(
         &self,
         epoch: EpochId,
-        (all_outputs, db_batch): Batch,
+        (all_outputs, db_batch, committed_checkpoint): Batch,
         digests: &[TransactionDigest],
     ) {
         let _metrics_guard =
@@ -1750,11 +1762,17 @@ impl WritebackCache {
         fail_point!("writeback-cache-commit");
         trace!(?digests);
 
+        // Raise `highest_committed_checkpoint` before `db_batch.write()` so any committed write
+        // becoming visible in `store` is already bounded by a subsequent `SeqCst` load.
+        if let Some(cp) = committed_checkpoint {
+            self.highest_committed_checkpoint
+                .fetch_max(cp, std::sync::atomic::Ordering::SeqCst);
+        }
+
         // Flush writes to disk before removing anything from dirty set. otherwise,
         // a cache eviction could cause a value to disappear briefly, even if we insert to the
         // cache before removing from the dirty set.
         db_batch.write().expect("db error");
-
         let _metrics_guard =
             mysten_metrics::monitored_scope("WritebackCache::commit_transaction_outputs::flush");
         // Parallel phase: tx-level metadata is keyed by unique tx_digest/effects_digest,
@@ -2211,6 +2229,7 @@ impl ExecutionCacheCommit for WritebackCache {
         batch: &mut Batch,
         checkpoint: CheckpointSequenceNumber,
     ) {
+        batch.2 = Some(checkpoint);
         self.store
             .perpetual_tables
             .set_highest_committed_checkpoint(&mut batch.1, checkpoint)
@@ -2232,6 +2251,11 @@ impl ExecutionCacheCommit for WritebackCache {
 
     fn approximate_pending_transaction_count(&self) -> u64 {
         WritebackCache::approximate_pending_transaction_count(self)
+    }
+
+    fn highest_committed_checkpoint(&self) -> CheckpointSequenceNumber {
+        self.highest_committed_checkpoint
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

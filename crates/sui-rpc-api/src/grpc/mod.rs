@@ -255,7 +255,7 @@ mod tests {
         for content_type in ["application/grpc", "application/grpc-web+proto"] {
             let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
             let store = crate::monotonic_read::TestStore::default();
-            *store.execution_watermark.lock().unwrap() = Some(1);
+            *store.highest_committed_checkpoint.lock().unwrap() = 1;
             let router = Services::new()
                 .monotonic_reads(Some(MonotonicReadLayer::new(
                     GroupHeights::from(&heights),
@@ -310,7 +310,7 @@ mod tests {
 
         let heights = tokio::sync::watch::Sender::new(GroupHeight::Ready(0));
         let store = crate::monotonic_read::TestStore::default();
-        *store.execution_watermark.lock().unwrap() = Some(1);
+        *store.highest_committed_checkpoint.lock().unwrap() = 1;
         let router = Services::new()
             .timeout(None)
             .monotonic_reads(Some(MonotonicReadLayer::new(

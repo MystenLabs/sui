@@ -109,6 +109,7 @@ struct RenderPackageStore<'a> {
     overlay: Option<&'a ObjectSet>,
     backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
     cache: &'a PackageCache,
+    trust_immutable_cache: bool,
     resolved: Mutex<HashMap<AccountAddress, Arc<Package>>>,
 }
 
@@ -117,11 +118,13 @@ impl<'a> RenderPackageStore<'a> {
         overlay: Option<&'a ObjectSet>,
         backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
         cache: &'a PackageCache,
+        trust_immutable_cache: bool,
     ) -> Self {
         Self {
             overlay,
             backing,
             cache,
+            trust_immutable_cache,
             resolved: Mutex::new(HashMap::new()),
         }
     }
@@ -139,7 +142,8 @@ impl<'a> RenderPackageStore<'a> {
         }
 
         let cached = self.cache.0.get(&id);
-        if let Some(cached) = &cached
+        if self.trust_immutable_cache
+            && let Some(cached) = &cached
             && !is_system_package(id)
         {
             return Ok(cached.package.clone());
@@ -211,6 +215,7 @@ impl<'a> RenderContext<'a> {
                 self.overlay,
                 self.reader.inner().layout_package_store(),
                 self.reader.package_cache(),
+                self.reader.trust_immutable_package_cache(),
             );
             SyncResolver::new_with_limits(store, resolver_limits())
         })
@@ -880,7 +885,7 @@ mod tests {
         overlay: Option<&ObjectSet>,
         type_tag: &str,
     ) -> sui_package_resolver::Result<MoveTypeLayout> {
-        SyncResolver::new(RenderPackageStore::new(overlay, Box::new(store), cache))
+        SyncResolver::new(RenderPackageStore::new(overlay, Box::new(store), cache, true))
             .type_layout(type_tag.parse().unwrap())
     }
 
@@ -902,7 +907,7 @@ mod tests {
         let cache = PackageCache::new();
         store.put(stdlib_package(1, &["a"]));
         let fetch = || {
-            RenderPackageStore::new(None, Box::new(&store), &cache)
+            RenderPackageStore::new(None, Box::new(&store), &cache, true)
                 .fetch(MOVE_STDLIB_ADDRESS)
                 .unwrap()
         };
@@ -919,6 +924,32 @@ mod tests {
         render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
         render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
         assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn live_render_rechecks_backing_store_and_reuses_parsed_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(user_package());
+
+        let fetch = || {
+            RenderPackageStore::new(None, Box::new(&store), &cache, false)
+                .fetch(AccountAddress::from_hex_literal("0x42").unwrap())
+                .unwrap()
+        };
+        let first = fetch();
+        let second = fetch();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+
+        // Removing the package (as an end-of-epoch revert does for uncommitted packages)
+        // immediately surfaces `PackageNotFound` instead of serving the cached entry.
+        store.packages.lock().unwrap().clear();
+        assert!(
+            RenderPackageStore::new(None, Box::new(&store), &cache, false)
+                .fetch(AccountAddress::from_hex_literal("0x42").unwrap())
+                .is_err()
+        );
     }
 
     #[test]

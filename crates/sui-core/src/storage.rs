@@ -118,9 +118,17 @@ impl RocksDbStore {
             .expect("db error")
     }
 
-    /// See [`CheckpointStore::get_execution_watermark`].
-    pub fn get_execution_watermark(&self) -> CheckpointSequenceNumber {
-        self.checkpoint_store.get_execution_watermark()
+    /// Highest checkpoint whose transaction outputs have been committed to the database, floored
+    /// at the highest executed checkpoint in memory so formal-snapshot restores and legacy DBs
+    /// without a persisted `highest_committed_checkpoint` still report at least their executed tip.
+    pub fn get_highest_committed_checkpoint(&self) -> CheckpointSequenceNumber {
+        self.cache_traits
+            .cache_commit
+            .highest_committed_checkpoint()
+            .max(
+                self.checkpoint_store
+                    .get_highest_executed_checkpoint_in_memory(),
+            )
     }
 }
 
@@ -550,22 +558,6 @@ fn executed_in_current_epoch(
     Some((epoch_store.epoch(), executed[0]))
 }
 
-/// [`RpcStateReader::get_execution_watermark`] for the node `state` runs on. A node whose role in
-/// the current epoch runs consensus (a validator or a consensus observer) executes transactions
-/// from consensus before any checkpoint holds them, so no checkpoint bounds its live state. The
-/// last checkpoint of an epoch is executed from the synced checkpoint on every node, so live
-/// state read in an earlier epoch is bounded by the watermark once the role changes.
-fn execution_watermark(
-    state: &AuthorityState,
-    rocks: &RocksDbStore,
-) -> Option<CheckpointSequenceNumber> {
-    let runs_consensus = state
-        .load_epoch_store_one_call_per_task()
-        .node_role()
-        .runs_consensus();
-    (!runs_consensus).then(|| rocks.get_execution_watermark())
-}
-
 /// [`RpcStateReader::get_latest_object_or_tombstone`] through `rocks`'s execution cache view
 /// (committed-only when constructed via [`RocksDbStore::with_committed_reads`], or live otherwise).
 fn latest_object_or_tombstone(
@@ -781,8 +773,8 @@ impl RpcStateReader for RestReadStore {
         Ok(self.state.get_chain_identifier())
     }
 
-    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
-        Ok(execution_watermark(&self.state, &self.rocks))
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_highest_committed_checkpoint())
     }
 
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
@@ -1303,8 +1295,8 @@ impl RpcStateReader for RpcStoreReadStore {
         Ok(*self.rocks.get_latest_checkpoint()?.sequence_number())
     }
 
-    fn get_execution_watermark(&self) -> Result<Option<CheckpointSequenceNumber>> {
-        Ok(execution_watermark(&self.state, &self.rocks))
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_highest_committed_checkpoint())
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {

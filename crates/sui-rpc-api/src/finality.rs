@@ -52,7 +52,7 @@ pub const X_SUI_FINALITY_LEVEL: &str = "x-sui-finality-level";
 /// How settled data must be for a request to accept it, from least to most
 /// settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FinalityLevel {
+pub(crate) enum FinalityLevel {
     /// Executed locally, before its checkpoint is certified. How much of the
     /// checkpoint has executed depends on the method: a checkpoint stream
     /// waits for all of it, a point read sees the node's live state.
@@ -70,7 +70,7 @@ impl FinalityLevel {
     }
 
     /// The level `headers` asks for: certified when the header is absent.
-    fn from_headers(headers: &HeaderMap) -> Result<Self, RpcError> {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Result<Self, RpcError> {
         let Some(value) = headers.get(X_SUI_FINALITY_LEVEL) else {
             return Ok(Self::Certified);
         };
@@ -87,15 +87,6 @@ impl FinalityLevel {
                 )
             })
     }
-}
-
-/// Whether a request with `headers` accepts executed data that is not certified yet: its
-/// `x-sui-finality-level` is `executed`. A missing or unknown level accepts only certified data.
-pub(crate) fn asks_for_executed(headers: &HeaderMap) -> bool {
-    matches!(
-        FinalityLevel::from_headers(headers),
-        Ok(FinalityLevel::Executed)
-    )
 }
 
 /// Every `sui.rpc` method a validator serves, with the most settled level it
@@ -255,7 +246,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<ReqBody>) -> Self::Future {
         let level = match admit_on_validator(
             request.uri().path(),
             request.headers(),
@@ -266,6 +257,9 @@ where
                 return Box::pin(async move { Ok(tonic::Status::from(error).into_http()) });
             }
         };
+        if let Ok(requested) = FinalityLevel::from_headers(request.headers()) {
+            request.extensions_mut().insert(requested);
+        }
 
         // Only the service `poll_ready` readied may be called, so move that one into the future
         // and leave a fresh clone behind to be readied for the next request. See

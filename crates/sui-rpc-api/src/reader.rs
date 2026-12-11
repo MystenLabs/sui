@@ -27,6 +27,7 @@ use crate::ledger_history::query_options::{
 pub struct StateReader {
     inner: Arc<dyn RpcStateReader>,
     package_cache: PackageCache,
+    trust_immutable_package_cache: bool,
 }
 
 impl StateReader {
@@ -34,6 +35,18 @@ impl StateReader {
         Self {
             inner,
             package_cache: PackageCache::new(),
+            trust_immutable_package_cache: true,
+        }
+    }
+
+    /// Constructs a live-state reader whose [`PackageCache`] always re-checks the backing store
+    /// before reusing parsed non-system packages, so an end-of-epoch revert of an uncommitted
+    /// package cannot leave a stale entry cached.
+    pub fn new_live(inner: Arc<dyn RpcStateReader>) -> Self {
+        Self {
+            inner,
+            package_cache: PackageCache::new(),
+            trust_immutable_package_cache: false,
         }
     }
 
@@ -45,6 +58,9 @@ impl StateReader {
         &self.package_cache
     }
 
+    pub(crate) fn trust_immutable_package_cache(&self) -> bool {
+        self.trust_immutable_package_cache
+    }
     #[tracing::instrument(skip(self))]
     pub fn get_committee(&self, epoch: EpochId) -> Option<ValidatorCommittee> {
         self.inner
@@ -543,6 +559,9 @@ pub enum NotReadyCause {
     CheckpointUnavailable,
     /// An indexed object version could not be loaded during a checkpoint-pinned state read.
     PruningRace,
+    /// Committed system state (`0x5`) has advanced to the next epoch while `AuthorityPerEpochStore`
+    /// is still completing reconfiguration.
+    EpochTransition,
 }
 
 impl NotReadyCause {
@@ -555,6 +574,7 @@ impl NotReadyCause {
             Self::HistoryCatchingUp => "history_catching_up",
             Self::CheckpointUnavailable => "checkpoint_unavailable",
             Self::PruningRace => "pruning_race",
+            Self::EpochTransition => "epoch_transition",
         }
     }
 }

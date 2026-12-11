@@ -164,7 +164,11 @@ pub fn build_execution_cache_from_env(
     )
 }
 
-pub type Batch = (Vec<Arc<TransactionOutputs>>, DBBatch);
+pub type Batch = (
+    Vec<Arc<TransactionOutputs>>,
+    DBBatch,
+    Option<CheckpointSequenceNumber>,
+);
 
 pub trait ExecutionCacheCommit: Send + Sync {
     /// Build a DBBatch containing the given transaction outputs.
@@ -199,6 +203,9 @@ pub trait ExecutionCacheCommit: Send + Sync {
 
     // Number of pending uncommitted transactions
     fn approximate_pending_transaction_count(&self) -> u64;
+
+    /// Highest checkpoint whose transaction outputs have been committed to the database.
+    fn highest_committed_checkpoint(&self) -> CheckpointSequenceNumber;
 }
 
 pub trait ObjectCacheRead: Send + Sync {

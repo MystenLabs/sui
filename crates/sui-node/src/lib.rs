@@ -3059,13 +3059,6 @@ async fn build_http_servers(
         rpc_config.validate()?;
     }
 
-    // After an unclean stop the store can hold the outputs of checkpoints committed above the
-    // highest executed one, so live state may already come from them.
-    if let Some(highest_committed) = perpetual_tables.get_highest_committed_checkpoint()? {
-        state
-            .get_checkpoint_store()
-            .raise_execution_watermark(highest_committed);
-    }
     info!("starting rpc service with config: {:?}", config.rpc);
 
     // When the embedded rpc-store is active, gate checkpoint delivery on the
@@ -3102,16 +3095,30 @@ async fn build_http_servers(
     let rpc_router = {
         // Serve the index read paths from the embedded rpc-store when it
         // is enabled. Raw chain data comes from the perpetual / checkpoint
-        // stores either way.
-        let reader: Arc<dyn RpcStateReader> = match embedded_rpc_store {
-            Some(embedded) => Arc::new(RpcStoreReadStore::new(
-                state.clone(),
-                store,
-                embedded.reader(),
-            )),
-            None => Arc::new(RestReadStore::new(state.clone(), store)),
-        };
-        let mut rpc_service = sui_rpc_api::RpcService::new(reader);
+        // stores either way: committed-only by default, with a live reader
+        // for `x-sui-finality-level: executed` and `ExecuteTransaction`.
+        let committed_store = store.with_committed_reads();
+        let (committed_reader, live_reader): (Arc<dyn RpcStateReader>, Arc<dyn RpcStateReader>) =
+            match embedded_rpc_store {
+                Some(embedded) => (
+                    Arc::new(RpcStoreReadStore::new(
+                        state.clone(),
+                        committed_store,
+                        embedded.reader(),
+                    )),
+                    Arc::new(RpcStoreReadStore::new(
+                        state.clone(),
+                        store,
+                        embedded.reader(),
+                    )),
+                ),
+                None => (
+                    Arc::new(RestReadStore::new(state.clone(), committed_store)),
+                    Arc::new(RestReadStore::new(state.clone(), store)),
+                ),
+            };
+        let mut rpc_service = sui_rpc_api::RpcService::new(committed_reader);
+        rpc_service.with_live_reader(live_reader);
         rpc_service.with_server_version(server_version);
 
         if let Some(config) = config.rpc.clone() {
@@ -3257,7 +3264,9 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
-    let highest_committed_checkpoint = perpetual_tables.get_highest_committed_checkpoint()?;
+    let highest_committed_checkpoint = perpetual_tables
+        .get_highest_committed_checkpoint()?
+        .or_else(|| initial_subscription_tip.map(|tip| tip.checkpoint));
     let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
         SubscriptionService::build_for_locally_built_checkpoints(
             prometheus_registry,
@@ -3276,7 +3285,12 @@ async fn build_validator_rpc_router(
         prometheus_registry,
     ));
 
-    let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
+    let committed_store = store.with_committed_reads();
+    let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(
+        state.clone(),
+        committed_store,
+    )));
+    rpc_service.with_live_reader(Arc::new(RestReadStore::new(state, store)));
     rpc_service.with_server_version(server_version);
     rpc_service.with_config(rpc_config);
     rpc_service.with_metrics(prometheus_registry);

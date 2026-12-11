@@ -85,6 +85,12 @@ pub(crate) struct SubscriptionServiceState {
 #[derive(Clone)]
 pub struct RpcService {
     reader: StateReader,
+    /// Optional live-state reader (including uncommitted outputs in `WritebackCache::dirty`) used
+    /// for `x-sui-finality-level: executed` requests, `ExecuteTransaction`, and validator
+    /// subscriptions. Default `reader` reads committed state only.
+    live_reader: Option<StateReader>,
+    /// Whether this service clone is serving a live (`executed`) view.
+    use_live_state: bool,
     executor: Option<Arc<dyn TransactionExecutor>>,
     proposer_selector: Option<Arc<dyn ProposerSelector>>,
     subscription_service: Option<SubscriptionServiceState>,
@@ -115,6 +121,8 @@ impl RpcService {
         let chain_id = reader.get_chain_identifier().unwrap();
         Self {
             reader: StateReader::new(reader),
+            live_reader: None,
+            use_live_state: false,
             executor: None,
             proposer_selector: None,
             subscription_service: None,
@@ -131,6 +139,35 @@ impl RpcService {
             height_changes: None,
             honors_min_checkpoint: false,
             metrics_registry: None,
+        }
+    }
+
+    /// Registers the live-state reader used for `x-sui-finality-level: executed` requests,
+    /// `ExecuteTransaction`, and validator subscriptions. Without this, all reads use `reader`.
+    pub fn with_live_reader(&mut self, reader: Arc<dyn RpcStateReader>) {
+        self.live_reader = Some(StateReader::new_live(reader));
+    }
+
+    /// Returns a clone whose `reader` serves live (dirty + committed) state and whose
+    /// `use_live_state` flag is set.
+    pub(crate) fn with_live_reader_active(&self) -> Self {
+        let mut service = self.clone();
+        if let Some(live_reader) = &self.live_reader {
+            service.reader = live_reader.clone();
+        }
+        service.use_live_state = true;
+        service
+    }
+
+    /// Selects the reader view for `request`: borrows `self` (committed) for `certified` requests,
+    /// and swaps to [`Self::with_live_reader_active`] when `request` asked for `executed` finality.
+    pub(crate) fn for_request<T>(&self, request: &tonic::Request<T>) -> std::borrow::Cow<'_, Self> {
+        if request.extensions().get::<finality::FinalityLevel>()
+            == Some(&finality::FinalityLevel::Executed)
+        {
+            std::borrow::Cow::Owned(self.with_live_reader_active())
+        } else {
+            std::borrow::Cow::Borrowed(self)
         }
     }
 
