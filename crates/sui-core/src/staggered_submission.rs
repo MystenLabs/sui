@@ -2301,6 +2301,7 @@ mod pool_tests {
             None,
             // 20% of capacity 10 gives a held quota of 2.
             20,
+            100,
             metrics.clone(),
             crate::consensus_adapter::ConsensusAdapterMetrics::new_test(),
         ));
@@ -2363,6 +2364,7 @@ mod pool_tests {
             None,
             Some(1),
             HELD_QUOTA_PERCENT,
+            100,
             metrics.clone(),
             ConsensusAdapterMetrics::new_test(),
         );
