@@ -101,6 +101,7 @@ vdf.json
 vec_map.json
 vec_set.json
 versioned.json
+zklogin_guardian.json
 zklogin_verified_id.json
 zklogin_verified_issuer.json
 address.json

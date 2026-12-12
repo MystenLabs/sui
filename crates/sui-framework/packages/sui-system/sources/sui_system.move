@@ -45,6 +45,7 @@ use sui::dynamic_field;
 use sui::sui::SUI;
 use sui::table::Table;
 use sui::vec_map::VecMap;
+use sui::zklogin_guardian;
 use sui_system::stake_subsidy::StakeSubsidy;
 use sui_system::staking_pool::{StakedSui, FungibleStakedSui, PoolTokenExchangeRate};
 use sui_system::sui_system_state_inner::{
@@ -104,6 +105,12 @@ public(package) fun create(
 }
 
 // ==== entry functions ====
+
+/// Creates the shared zkLogin guardian registry at its canonical derived address.
+/// Anyone can call this once.
+entry fun create_zklogin_guardian_state(wrapper: &mut SuiSystemState) {
+    zklogin_guardian::create(&mut wrapper.id);
+}
 
 #[allow(lint(public_entry))]
 /// Can be called by anyone who wishes to become a validator candidate and starts accruing delegated

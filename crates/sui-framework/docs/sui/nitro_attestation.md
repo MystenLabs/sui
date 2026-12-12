@@ -8,6 +8,7 @@ title: Module `sui::nitro_attestation`
 -  [Struct `NitroAttestationDocument`](#sui_nitro_attestation_NitroAttestationDocument)
 -  [Constants](#@Constants_0)
 -  [Function `load_nitro_attestation`](#sui_nitro_attestation_load_nitro_attestation)
+-  [Function `load_verified`](#sui_nitro_attestation_load_verified)
 -  [Function `module_id`](#sui_nitro_attestation_module_id)
 -  [Function `timestamp`](#sui_nitro_attestation_timestamp)
 -  [Function `digest`](#sui_nitro_attestation_digest)
@@ -201,6 +202,33 @@ may abort with errors described above.
 
 
 <pre><code><b>entry</b> <b>fun</b> <a href="../sui/nitro_attestation.md#sui_nitro_attestation_load_nitro_attestation">load_nitro_attestation</a>(attestation: vector&lt;u8&gt;, <a href="../sui/clock.md#sui_clock">clock</a>: &Clock): <a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">NitroAttestationDocument</a> {
+    <a href="../sui/nitro_attestation.md#sui_nitro_attestation_load_verified">load_verified</a>(attestation, <a href="../sui/clock.md#sui_clock">clock</a>)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_nitro_attestation_load_verified"></a>
+
+## Function `load_verified`
+
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/nitro_attestation.md#sui_nitro_attestation_load_verified">load_verified</a>(attestation: vector&lt;u8&gt;, <a href="../sui/clock.md#sui_clock">clock</a>: &<a href="../sui/clock.md#sui_clock_Clock">sui::clock::Clock</a>): <a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">sui::nitro_attestation::NitroAttestationDocument</a>
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/nitro_attestation.md#sui_nitro_attestation_load_verified">load_verified</a>(
+    attestation: vector&lt;u8&gt;,
+    <a href="../sui/clock.md#sui_clock">clock</a>: &Clock,
+): <a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">NitroAttestationDocument</a> {
     <a href="../sui/nitro_attestation.md#sui_nitro_attestation_load_nitro_attestation_internal">load_nitro_attestation_internal</a>(&attestation, <a href="../sui/clock.md#sui_clock_timestamp_ms">clock::timestamp_ms</a>(<a href="../sui/clock.md#sui_clock">clock</a>))
 }
 </code></pre>
