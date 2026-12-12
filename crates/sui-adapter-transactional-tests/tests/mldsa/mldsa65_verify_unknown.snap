@@ -1,0 +1,18 @@
+---
+source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
+---
+processed 3 tasks
+
+// `mldsa65_verify` is enabled on `unknown` (devnet/local) chains, so the native verifies the
+// signature and the call succeeds.
+
+task 1, lines 9-21:
+//# publish
+created: object(1,0)
+mutated: object(0,0)
+gas summary: computation_cost: 1031000000, storage_cost: 44665200,  storage_rebate: 0, non_refundable_storage_fee: 0
+
+task 2, line 23:
+//# run test::mldsa::verify
+mutated: object(0,0)
+gas summary: computation_cost: 1000000, storage_cost: 988000,  storage_rebate: 987901, non_refundable_storage_fee: 99

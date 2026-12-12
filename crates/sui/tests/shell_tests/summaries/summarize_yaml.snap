@@ -71,6 +71,7 @@ kiosk.yaml
 kiosk_extension.yaml
 linked_table.yaml
 math.yaml
+mldsa.yaml
 nitro_attestation.yaml
 object.yaml
 object_bag.yaml

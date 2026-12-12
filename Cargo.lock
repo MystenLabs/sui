@@ -15670,6 +15670,7 @@ dependencies = [
  "bcs",
  "better_any",
  "fastcrypto",
+ "fastcrypto-pq",
  "fastcrypto-vdf",
  "fastcrypto-zkp",
  "indexmap 2.8.0",

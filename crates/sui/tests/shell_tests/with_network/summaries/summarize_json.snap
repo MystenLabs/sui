@@ -63,6 +63,7 @@ kiosk.json
 kiosk_extension.json
 linked_table.json
 math.json
+mldsa.json
 nitro_attestation.json
 object.json
 object_bag.json

@@ -10,6 +10,7 @@ pub mod groth16;
 pub mod group_ops;
 pub mod hash;
 pub mod hmac;
+pub mod mldsa;
 pub mod nitro_attestation;
 pub mod poseidon;
 pub mod rangeproofs;
