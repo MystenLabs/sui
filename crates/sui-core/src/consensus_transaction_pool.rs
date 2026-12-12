@@ -8,7 +8,7 @@
 //! proposal time via the `consensus_core::TransactionPool` trait.
 //!
 //! Producers feed the pool from three directions: the validator gRPC service
-//! inserts user transactions ([`TransactionPoolContext::try_insert`]), the
+//! inserts user transactions (through [`TransactionPoolContext`]), the
 //! `ConsensusAdapter` submits system transactions and pings through
 //! [`TransactionPoolClient`], and each submission is resolved when the proposer
 //! includes it in a block (or with an error on eviction or epoch end).
@@ -17,6 +17,7 @@
 //! consensus start, publishes it through the process-lifetime
 //! [`TransactionPoolContext`], and closes it before stopping consensus.
 
+pub(crate) use crate::admission_queue::SubmissionPriority;
 use crate::admission_queue::{
     AdmissionQueueEntry, AdmissionQueueMetrics, DedupKey, PopAction, PriorityAdmissionQueue,
     gas_dedup_keys, owned_object_conflict_error,
@@ -48,9 +49,12 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
 #[cfg(test)]
+use sui_config::node::DEFAULT_FASTLANE_QUOTA_PERCENT;
+#[cfg(test)]
 use sui_config::node::DEFAULT_STAGGERED_HELD_QUOTA_PERCENT;
+use sui_config::node::PrioritySubmissionConfig;
 use sui_macros::fail_point_if;
-use sui_types::base_types::{EpochId, ObjectID, ObjectRef};
+use sui_types::base_types::{EpochId, ObjectID, ObjectRef, SuiAddress};
 use sui_types::digests::TransactionDigest;
 use sui_types::error::{SuiError, SuiErrorKind, SuiResult};
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
@@ -72,6 +76,27 @@ const SYSTEM_LANE_WARN_THRESHOLD: usize = 10_000;
 // proposer before the block is built. After a long proposal pause, the remaining
 // expired entries are resolved by later proposals.
 const MAX_EXPIRED_PER_PROPOSAL: usize = 1_000;
+
+/// What the pool did with an entry submitted with `SubmissionPriority::Fastlane`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastlaneOutcome {
+    /// Admitted with fastlane priority.
+    Admitted,
+    /// Shares a transaction with a queued entry, so it was queued with regular priority.
+    Duplicate,
+    /// Fastlane entries were at their quota, so it was queued with regular priority.
+    OverQuota,
+}
+
+impl FastlaneOutcome {
+    pub(crate) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Duplicate => "duplicate",
+            Self::OverQuota => "over_quota",
+        }
+    }
+}
 
 /// Resolves with the submission's final consensus positions once the proposer
 /// includes it in a block, or with an error on eviction or epoch end.
@@ -226,6 +251,7 @@ struct PoolEntry {
     dedup_keys: Vec<DedupKey>,
     total_bytes: usize,
     gas_price: u64,
+    priority: SubmissionPriority,
     tx_type: &'static str, // tx label for metrics
     /// See `proposers_metric_label`.
     proposers: &'static str,
@@ -269,6 +295,10 @@ fn all_processed(watches: &mut [ProcessedWatch]) -> Option<ProcessedMethod> {
 impl AdmissionQueueEntry for PoolEntry {
     fn gas_price(&self) -> u64 {
         self.gas_price
+    }
+
+    fn priority(&self) -> SubmissionPriority {
+        self.priority
     }
 
     fn transaction_keys(&self) -> impl Iterator<Item = ConsensusTransactionKey> {
@@ -418,8 +448,9 @@ enum Inner {
 
 /// A single epoch's transaction pool, drained by the consensus proposer through the
 /// `consensus_core::TransactionPool` impl below. `take()` drains pings (zero block
-/// space), then the system lane FIFO, then the user lane in gas-price order —
-/// user transactions never delay system ones.
+/// space), then the system lane FIFO, then the user lane in rank order (fastlane
+/// entries, then regular entries, each by gas price) — user transactions never delay
+/// system ones.
 ///
 /// Backpressure for user RPCs is provided solely by the capacity limit of the
 /// `user` priority queue; staggered (held) entries are additionally bounded by the
@@ -433,6 +464,8 @@ pub struct ConsensusTransactionPool {
     /// When set, user-lane entries queued for at least this long are resolved with a
     /// retriable error at proposal time.
     max_queue_age: Option<Duration>,
+    /// Percentage of the user lane's capacities that fastlane entries may occupy.
+    fastlane_quota_percent: u8,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -445,9 +478,12 @@ impl ConsensusTransactionPool {
         max_queue_age: Option<Duration>,
         max_pending_user_bytes: Option<u64>,
         staggered_held_quota_percent: u8,
+        fastlane_quota_percent: u8,
         metrics: Arc<AdmissionQueueMetrics>,
         adapter_metrics: ConsensusAdapterMetrics,
     ) -> Self {
+        // `ConsensusTransactionPoolConfig::validate` enforces this at startup.
+        assert!((1..=100).contains(&fastlane_quota_percent));
         assert!(
             max_pending_transactions > 0,
             "consensus transaction pool max_pending_transactions must be > 0"
@@ -499,6 +535,7 @@ impl ConsensusTransactionPool {
             metrics: metrics.clone(),
             adapter_metrics,
             max_queue_age,
+            fastlane_quota_percent,
             stagger_quota: StaggerQuota::new(
                 max_pending_transactions,
                 max_pending_user_bytes,
@@ -533,6 +570,7 @@ impl ConsensusTransactionPool {
             None,
             None,
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            DEFAULT_FASTLANE_QUOTA_PERCENT,
             metrics,
             ConsensusAdapterMetrics::new_test(),
         )
@@ -542,22 +580,45 @@ impl ConsensusTransactionPool {
         self.epoch_store.epoch()
     }
 
-    /// Inserts user transactions to the pool. Returns the receiver for their
-    /// eventual positions, and bool indicating whether all transactions in the
-    /// group were newly inserted.
-    /// Fails fast on epoch mismatch, a closed pool/user lane, block-limit
-    /// violations, when outbid by the eviction policy, or when a queued entry
-    /// holds the same owned gas object at an equal or higher price. A later
-    /// higher-priced entry on that gas object resolves the receiver with the
-    /// conflict error.
-    /// `gas_price` is the entry's priority in the user lane (proposed first, and
-    /// outbids lower prices when the lane is full).
-    pub fn try_insert(
+    /// Calls `try_insert_with_priority` with regular priority and drops the fastlane outcome.
+    #[cfg(test)]
+    pub(crate) fn try_insert(
         &self,
         caller_epoch: EpochId,
         gas_price: u64,
         transactions: Vec<ConsensusTransaction>,
     ) -> SuiResult<(PositionReceiver, bool)> {
+        self.try_insert_with_priority(
+            caller_epoch,
+            gas_price,
+            SubmissionPriority::Regular,
+            transactions,
+        )
+        .map(|(receiver, newly_inserted, _)| (receiver, newly_inserted))
+    }
+
+    /// Inserts user transactions to the pool. Returns the receiver for their eventual
+    /// positions, a bool indicating whether all transactions in the group were newly
+    /// inserted, and, for a `Fastlane` submission, whether it got fastlane priority.
+    /// Fails fast on epoch mismatch, a closed pool/user lane, block-limit violations, when
+    /// outbid by the eviction policy, or when a queued entry holds the same owned gas object
+    /// at an equal or higher rank. A later higher-ranked entry on that gas object resolves
+    /// the receiver with the conflict error.
+    /// Entries are ranked by `priority` and then by `gas_price` (higher ranks are proposed
+    /// first, and outbid lower ranks when the lane is full). A `Fastlane` entry falls to
+    /// `Regular` priority when it shares a transaction with a queued entry, so that it
+    /// cannot displace its copy, or when fastlane entries are at their quota. A copy taken by
+    /// the proposer is not checked here. While the original request is alive, the handler's
+    /// in-flight digest guard refuses the resubmission. After the original request is
+    /// cancelled, the guard refuses it only for the recent-submission dedup window, so a
+    /// later `Fastlane` copy can outrank a taken copy that returns from a dropped proposal.
+    pub(crate) fn try_insert_with_priority(
+        &self,
+        caller_epoch: EpochId,
+        gas_price: u64,
+        priority: SubmissionPriority,
+        transactions: Vec<ConsensusTransaction>,
+    ) -> SuiResult<(PositionReceiver, bool, Option<FastlaneOutcome>)> {
         // Check whether the transactions were already processed by consensus or
         // checkpoint execution.
         let keys = transactions
@@ -601,6 +662,7 @@ impl ConsensusTransactionPool {
             dedup_keys,
             total_bytes,
             gas_price,
+            priority,
             tx_type,
             proposers: proposers_metric_label(&transactions, &self.epoch_store),
             ack: PendingAck::new(EntryAck::User(sender), keys),
@@ -621,7 +683,25 @@ impl ConsensusTransactionPool {
                 return Err(error);
             }
         };
-        let outcome = user.try_insert(entry);
+        let (outcome, fastlane_outcome) = if priority == SubmissionPriority::Fastlane {
+            // A resubmission must not outrank its queued copy, so a bundle sharing any queued
+            // key falls to `Regular` priority. Copies out with the proposer are not checked.
+            let fastlane = if user.contains_any_key(entry.ack.keys.iter()) {
+                Err((entry, FastlaneOutcome::Duplicate))
+            } else {
+                user.try_insert_fastlane(entry, self.fastlane_quota_percent)
+                    .map_err(|entry| (entry, FastlaneOutcome::OverQuota))
+            };
+            match fastlane {
+                Ok(outcome) => (outcome, Some(FastlaneOutcome::Admitted)),
+                Err((mut entry, fastlane_outcome)) => {
+                    entry.priority = SubmissionPriority::Regular;
+                    (user.try_insert(entry), Some(fastlane_outcome))
+                }
+            }
+        } else {
+            (user.try_insert(entry), None)
+        };
         drop(inner);
 
         let newly_inserted = outcome.notify()?;
@@ -638,7 +718,7 @@ impl ConsensusTransactionPool {
             .pool_bytes
             .with_label_values(&["user"])
             .add(total_bytes as i64);
-        Ok((receiver, newly_inserted))
+        Ok((receiver, newly_inserted, fastlane_outcome))
     }
 
     /// Queues a submission from the `ConsensusAdapter` path. An empty slice is a
@@ -691,6 +771,7 @@ impl ConsensusTransactionPool {
             dedup_keys: Vec::new(),
             total_bytes,
             gas_price: 0,
+            priority: SubmissionPriority::Regular,
             tx_type: tx_type_label(transactions),
             proposers: "na",
             ack: PendingAck::new(
@@ -1011,8 +1092,8 @@ impl TakenEntry {
 /// position/inclusion ack, while dropping the guard uninvoked (failed proposal or
 /// shutdown) returns the entries to the front of their lanes in their original
 /// order. A returning entry that conflicts on an owned gas object with a newer,
-/// strictly higher-priced entry is resolved with the conflict error instead, and
-/// on an equal price it displaces the newer entry. All paths serialize on the
+/// strictly higher-ranked entry is resolved with the conflict error instead, and
+/// on an equal rank it displaces the newer entry. All paths serialize on the
 /// pool mutex, so they compose correctly with `close()` running in between.
 struct TakenTransactionsGuard {
     epoch: EpochId,
@@ -1584,6 +1665,7 @@ pub struct TransactionPoolContext {
     metrics: Arc<AdmissionQueueMetrics>,
     adapter_metrics: ConsensusAdapterMetrics,
     cache_writer: Arc<dyn ExecutionCacheWrite>,
+    priority_submission: PrioritySubmissionConfig,
 }
 
 impl TransactionPoolContext {
@@ -1591,6 +1673,7 @@ impl TransactionPoolContext {
         metrics: Arc<AdmissionQueueMetrics>,
         adapter_metrics: ConsensusAdapterMetrics,
         cache_writer: Arc<dyn ExecutionCacheWrite>,
+        priority_submission: PrioritySubmissionConfig,
     ) -> Self {
         let (state, _) = watch::channel(PoolState::Absent);
         Self {
@@ -1598,7 +1681,39 @@ impl TransactionPoolContext {
             metrics,
             adapter_metrics,
             cache_writer,
+            priority_submission,
         }
+    }
+
+    /// The priority a submission group receives: fastlane priority when every transaction in
+    /// the group is sent by an allowed sender, and regular priority otherwise. Callers must
+    /// pass transactions whose signatures are verified, since the signature is what
+    /// authenticates the sender.
+    pub(crate) fn submission_priority(
+        &self,
+        transactions: &[ConsensusTransaction],
+    ) -> SubmissionPriority {
+        let allowed = &self.priority_submission.allowed_senders;
+        let all_allowed = !transactions.is_empty()
+            && transactions
+                .iter()
+                .all(|transaction| match &transaction.kind {
+                    ConsensusTransactionKind::UserTransactionV2(tx) => {
+                        allowed.contains(&tx.tx().data().transaction_data().sender())
+                    }
+                    _ => false,
+                });
+        if all_allowed {
+            SubmissionPriority::Fastlane
+        } else {
+            SubmissionPriority::Regular
+        }
+    }
+
+    /// Whether `sender` is allowed fastlane priority, or `None` when no sender is.
+    pub(crate) fn is_fastlane_sender(&self, sender: &SuiAddress) -> Option<bool> {
+        let allowed = &self.priority_submission.allowed_senders;
+        (!allowed.is_empty()).then(|| allowed.contains(sender))
     }
 
     pub fn set_active(&self, epoch: EpochId, pool: Arc<ConsensusTransactionPool>) {
@@ -1615,15 +1730,19 @@ impl TransactionPoolContext {
         drop(self.state.send_replace(PoolState::Unavailable(epoch)));
     }
 
-    pub async fn try_insert(
+    pub(crate) async fn try_insert(
         &self,
         epoch: EpochId,
         gas_price: u64,
+        priority: SubmissionPriority,
         transactions: Vec<ConsensusTransaction>,
-    ) -> SuiResult<(PositionReceiver, bool)> {
-        self.wait_for_pool(epoch)
-            .await?
-            .try_insert(epoch, gas_price, transactions)
+    ) -> SuiResult<(PositionReceiver, bool, Option<FastlaneOutcome>)> {
+        self.wait_for_pool(epoch).await?.try_insert_with_priority(
+            epoch,
+            gas_price,
+            priority,
+            transactions,
+        )
     }
 
     /// Resolves the pool for `caller_epoch`. Waits while the state is absent or older
@@ -1710,7 +1829,21 @@ impl TransactionPoolContext {
         metrics: Arc<AdmissionQueueMetrics>,
         cache_writer: Arc<dyn ExecutionCacheWrite>,
     ) -> Self {
-        Self::new(metrics, ConsensusAdapterMetrics::new_test(), cache_writer)
+        Self::new(
+            metrics,
+            ConsensusAdapterMetrics::new_test(),
+            cache_writer,
+            PrioritySubmissionConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_priority_senders(
+        mut self,
+        senders: impl IntoIterator<Item = sui_types::base_types::SuiAddress>,
+    ) -> Self {
+        self.priority_submission.allowed_senders = senders.into_iter().collect();
+        self
     }
 }
 
@@ -1839,6 +1972,7 @@ mod tests {
             max_queue_age,
             None,
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            DEFAULT_FASTLANE_QUOTA_PERCENT,
             Arc::new(AdmissionQueueMetrics::new_for_tests()),
             ConsensusAdapterMetrics::new_test(),
         ));
@@ -1884,7 +2018,13 @@ mod tests {
 
     /// A user transaction paying with `gas_object_ref`, which need not exist.
     fn user_transaction_with_gas(gas_object_ref: ObjectRef) -> ConsensusTransaction {
-        let (sender, keypair) = get_key_pair::<AccountKeyPair>();
+        user_transaction_from(get_key_pair::<AccountKeyPair>(), gas_object_ref)
+    }
+
+    fn user_transaction_from(
+        (sender, keypair): (SuiAddress, AccountKeyPair),
+        gas_object_ref: ObjectRef,
+    ) -> ConsensusTransaction {
         let transaction = crate::test_utils::make_transfer_sui_transaction(
             gas_object_ref,
             sender,
@@ -1939,6 +2079,7 @@ mod tests {
             None,
             Some(1),
             DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            DEFAULT_FASTLANE_QUOTA_PERCENT,
             Arc::new(AdmissionQueueMetrics::new_for_tests()),
             ConsensusAdapterMetrics::new_test(),
         );
@@ -2100,6 +2241,7 @@ mod tests {
             dedup_keys: Vec::new(),
             total_bytes: serialized.len(),
             gas_price: 1,
+            priority: SubmissionPriority::Regular,
             tx_type: tx_type_label(std::slice::from_ref(&consensus_transaction)),
             proposers: "na",
             ack: PendingAck::new(EntryAck::User(sender), vec![consensus_transaction.key()]),
@@ -2564,6 +2706,417 @@ mod tests {
                 .as_inner(),
             SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion { min_gas_price: 10 }
         ));
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_entries_are_proposed_first_by_gas_price_then_fifo() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let insert = |gas_price, priority| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                priority,
+                vec![user_transaction(&state)],
+            )
+            .unwrap()
+            .0
+        };
+        let low = insert(1_000, SubmissionPriority::Regular);
+        let first_fastlane = insert(1, SubmissionPriority::Fastlane);
+        let second_fastlane = insert(1, SubmissionPriority::Fastlane);
+        let high = insert(2_000, SubmissionPriority::Regular);
+        let pricier_fastlane = insert(5, SubmissionPriority::Fastlane);
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 5);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [pricier_fastlane, first_fastlane, second_fastlane, high, low] {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2, 3, 4]);
+        pool.close();
+    }
+
+    fn pool_with_fastlane_quota(
+        state: &Arc<AuthorityState>,
+        capacity: usize,
+        fastlane_quota_percent: u8,
+    ) -> ConsensusTransactionPool {
+        ConsensusTransactionPool::new(
+            state.epoch_store_for_testing().clone(),
+            state.get_cache_writer().clone(),
+            capacity,
+            None,
+            None,
+            None,
+            DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+            fastlane_quota_percent,
+            Arc::new(AdmissionQueueMetrics::new_for_tests()),
+            ConsensusAdapterMetrics::new_test(),
+        )
+    }
+
+    #[sim_test]
+    async fn fastlane_over_quota_outbids_or_falls_to_regular_priority() {
+        let state = TestAuthorityBuilder::new().build().await;
+        // 50% of capacity 4 lets two fastlane entries in.
+        let pool = pool_with_fastlane_quota(&state, 4, 50);
+        let epoch = pool.epoch();
+        let fastlane = |gas_price| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                SubmissionPriority::Fastlane,
+                vec![user_transaction(&state)],
+            )
+            .unwrap()
+        };
+        let mut fastlanes = Vec::new();
+        for _ in 0..2 {
+            let (receiver, _, outcome) = fastlane(1);
+            assert_eq!(outcome, Some(FastlaneOutcome::Admitted));
+            fastlanes.push(receiver);
+        }
+        let (gas_priced, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        // A fastlane submission that outranks no fastlane entry falls to its gas price.
+        let (over_quota, _, outcome) = fastlane(1);
+        assert_eq!(outcome, Some(FastlaneOutcome::OverQuota));
+        // A higher-priced one evicts the oldest of the lowest fastlane entries and tells it
+        // the price that outbid it.
+        let (outbid, _, outcome) = fastlane(10);
+        assert_eq!(outcome, Some(FastlaneOutcome::Admitted));
+        let mut fastlanes = fastlanes.into_iter();
+        match fastlanes
+            .next()
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .into_inner()
+        {
+            SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion { min_gas_price } => {
+                assert_eq!(min_gas_price, 10)
+            }
+            other => panic!("expected an outbid error, got {other:?}"),
+        }
+
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [outbid]
+            .into_iter()
+            .chain(fastlanes)
+            .chain([gas_priced, over_quota])
+        {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_entries_evict_and_report_regular_gas_prices() {
+        let state = TestAuthorityBuilder::new().build().await;
+        // At 100% fastlane entries may fill the lane.
+        let pool = pool_with_fastlane_quota(&state, 2, 100);
+        let epoch = pool.epoch();
+        let min_gas_price =
+            |result: SuiResult<Vec<ConsensusPosition>>| match result.unwrap_err().into_inner() {
+                SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion {
+                    min_gas_price,
+                } => min_gas_price,
+                other => panic!("expected an outbid error, got {other:?}"),
+            };
+        let gas = |gas_price| pool.try_insert(epoch, gas_price, vec![user_transaction(&state)]);
+        let fastlane = || {
+            pool.try_insert_with_priority(
+                epoch,
+                1,
+                SubmissionPriority::Fastlane,
+                vec![user_transaction(&state)],
+            )
+        };
+
+        let (cheap, _) = gas(500).unwrap();
+        let (expensive, _) = gas(900).unwrap();
+        // The evicted entry is told the highest queued gas price, not the fastlane priority.
+        let (first_fastlane, _, _) = fastlane().unwrap();
+        assert_eq!(min_gas_price(cheap.await.unwrap()), 900);
+        // A refusal below the highest gas price still reports that price.
+        assert_eq!(min_gas_price(gas(600).map(|_| Vec::new())), 900);
+        // With no gas-priced entry left, the evicted entry is told its own gas price.
+        let (second_fastlane, _, _) = fastlane().unwrap();
+        assert_eq!(min_gas_price(expensive.await.unwrap()), 900);
+        // With only fastlane entries queued, a refused gas-priced entry is told its own gas price.
+        // A third fastlane submission at the same gas price ties with the queued fastlane entries
+        // and is refused at that gas price.
+        assert_eq!(
+            min_gas_price(gas(u64::MAX - 1).map(|_| Vec::new())),
+            u64::MAX - 1
+        );
+        assert_eq!(min_gas_price(fastlane().map(|_| Vec::new())), 1);
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 2);
+        ack(block(1));
+        assert_eq!(first_fastlane.await.unwrap().unwrap()[0].index, 0);
+        assert_eq!(second_fastlane.await.unwrap().unwrap()[0].index, 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_owned_gas_conflicts() {
+        let (_state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let gas_object_ref = random_object_ref();
+        let insert = |priority, gas_price, transaction: &ConsensusTransaction| {
+            pool.try_insert_with_priority(epoch, gas_price, priority, vec![transaction.clone()])
+        };
+        let is_conflict = |error: SuiError| {
+            matches!(
+                error.as_inner(),
+                SuiErrorKind::OwnedObjectConflict { object_id } if *object_id == gas_object_ref.0
+            )
+        };
+
+        // A fastlane entry replaces a gas-priced holder of its gas object.
+        let gas_priced = user_transaction_with_gas(gas_object_ref);
+        let (gas_priced_receiver, _, _) =
+            insert(SubmissionPriority::Regular, 2_000, &gas_priced).unwrap();
+        let fastlane = user_transaction_with_gas(gas_object_ref);
+        let (mut fastlane_receiver, _, outcome) =
+            insert(SubmissionPriority::Fastlane, 1_000, &fastlane).unwrap();
+        assert_eq!(outcome, Some(FastlaneOutcome::Admitted));
+        assert!(is_conflict(gas_priced_receiver.await.unwrap().unwrap_err()));
+
+        // A second fastlane entry at the same gas price ties with the holder and is refused.
+        let tie = user_transaction_with_gas(gas_object_ref);
+        assert!(is_conflict(
+            insert(SubmissionPriority::Fastlane, 1_000, &tie).unwrap_err()
+        ));
+        assert!(fastlane_receiver.try_recv().is_err());
+
+        // A fastlane re-bid at a higher gas price replaces the holder.
+        let rebid = user_transaction_with_gas(gas_object_ref);
+        let (_rebid_receiver, _, outcome) =
+            insert(SubmissionPriority::Fastlane, 1_001, &rebid).unwrap();
+        assert_eq!(outcome, Some(FastlaneOutcome::Admitted));
+        assert!(is_conflict(fastlane_receiver.await.unwrap().unwrap_err()));
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_rebid_at_full_quota_replaces_its_holder() {
+        let state = TestAuthorityBuilder::new().build().await;
+        // 50% of capacity 4 lets two fastlane entries in.
+        let pool = pool_with_fastlane_quota(&state, 4, 50);
+        let epoch = pool.epoch();
+        let gas_object_ref = random_object_ref();
+        let fastlane = |gas_price, transaction: ConsensusTransaction| {
+            pool.try_insert_with_priority(
+                epoch,
+                gas_price,
+                SubmissionPriority::Fastlane,
+                vec![transaction],
+            )
+        };
+        let (holder, _, _) = fastlane(1_000, user_transaction_with_gas(gas_object_ref)).unwrap();
+        let (mut other, _, _) = fastlane(1_000, user_transaction(&state)).unwrap();
+        let (_, _, outcome) = fastlane(1_000, user_transaction(&state)).unwrap();
+        assert_eq!(outcome, Some(FastlaneOutcome::OverQuota));
+
+        // The re-bid replaces its holder, so it does not add a fastlane entry or evict another.
+        let (_rebid, _, outcome) =
+            fastlane(1_001, user_transaction_with_gas(gas_object_ref)).unwrap();
+        assert_eq!(outcome, Some(FastlaneOutcome::Admitted));
+        assert!(matches!(
+            holder.await.unwrap().unwrap_err().as_inner(),
+            SuiErrorKind::OwnedObjectConflict { object_id } if *object_id == gas_object_ref.0
+        ));
+        assert!(other.try_recv().is_err());
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_resubmission_does_not_replace_queued_copy() {
+        let (_state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let transaction = user_transaction_with_gas(random_object_ref());
+        let (mut queued, _) = pool
+            .try_insert(epoch, 1_000, vec![transaction.clone()])
+            .unwrap();
+        let error = pool
+            .try_insert_with_priority(
+                epoch,
+                1_000,
+                SubmissionPriority::Fastlane,
+                vec![transaction],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.as_inner(),
+            SuiErrorKind::OwnedObjectConflict { .. }
+        ));
+        assert!(queued.try_recv().is_err());
+        assert_eq!(pool.queue_depth("user"), 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_resubmission_without_owned_gas_keeps_its_copy_rank() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        // `transaction()` has no owned gas, so a resubmission is queued beside its copy rather
+        // than conflicting with it. It must not outrank the copy.
+        let (copy, _) = pool.try_insert(epoch, 10, vec![transaction()]).unwrap();
+        let (higher, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        let (resubmission, newly_inserted, outcome) = pool
+            .try_insert_with_priority(epoch, 10, SubmissionPriority::Fastlane, vec![transaction()])
+            .unwrap();
+        assert!(!newly_inserted);
+        assert_eq!(outcome, Some(FastlaneOutcome::Duplicate));
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 3);
+        ack(block(1));
+        let mut indices = Vec::new();
+        for receiver in [higher, copy, resubmission] {
+            indices.push(receiver.await.unwrap().unwrap()[0].index);
+        }
+        assert_eq!(indices, vec![0, 1, 2]);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_bundle_sharing_a_queued_transaction_is_downgraded_whole() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        // `transaction()` has no owned gas, so the bundle does not conflict with its queued
+        // copy. Only the other member is new, yet the whole bundle keeps regular priority.
+        let (_copy, _) = pool.try_insert(epoch, 10, vec![transaction()]).unwrap();
+        let (higher, _) = pool
+            .try_insert(epoch, 20, vec![user_transaction(&state)])
+            .unwrap();
+        let (bundle, _, outcome) = pool
+            .try_insert_with_priority(
+                epoch,
+                10,
+                SubmissionPriority::Fastlane,
+                vec![user_transaction(&state), transaction()],
+            )
+            .unwrap();
+        assert_eq!(outcome, Some(FastlaneOutcome::Duplicate));
+
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        ack(block(1));
+        assert_eq!(higher.await.unwrap().unwrap()[0].index, 0);
+        assert!(bundle.await.unwrap().unwrap()[0].index > 0);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn reinserted_gas_priced_entry_loses_its_gas_to_a_fastlane_entry() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let (sender, _) = get_key_pair::<AccountKeyPair>();
+        let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let gas_object_ref = gas_object.compute_object_reference();
+        state.insert_genesis_object(gas_object);
+
+        let (gas_priced, _) = pool
+            .try_insert(
+                epoch,
+                1_000,
+                vec![user_transaction_with_gas(gas_object_ref)],
+            )
+            .unwrap();
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        let (fastlane, _, _) = pool
+            .try_insert_with_priority(
+                epoch,
+                1,
+                SubmissionPriority::Fastlane,
+                vec![user_transaction_with_gas(gas_object_ref)],
+            )
+            .unwrap();
+        // The dropped ack reinserts the gas-priced entry, which is outranked on its gas.
+        drop(ack);
+        assert!(matches!(
+            gas_priced.await.unwrap().unwrap_err().as_inner(),
+            SuiErrorKind::OwnedObjectConflict { object_id } if *object_id == gas_object_ref.0
+        ));
+
+        let (transactions, ack, _) = pool.take(usize::MAX, usize::MAX);
+        assert_eq!(transactions.len(), 1);
+        ack(block(1));
+        assert_eq!(fastlane.await.unwrap().unwrap()[0].index, 0);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn fastlane_entry_keeps_its_rank_after_dropped_ack() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let epoch = pool.epoch();
+        let (fastlane, _, _) = pool
+            .try_insert_with_priority(epoch, 1, SubmissionPriority::Fastlane, vec![transaction()])
+            .unwrap();
+        let (_, ack, _) = pool.take(usize::MAX, usize::MAX);
+        drop(ack);
+        let (mut gas_priced, _) = pool
+            .try_insert(epoch, 2_000, vec![user_transaction(&state)])
+            .unwrap();
+
+        let (_, ack, _) = pool.take(1, usize::MAX);
+        ack(block(1));
+        assert_eq!(fastlane.await.unwrap().unwrap()[0].index, 0);
+        assert!(gas_priced.try_recv().is_err());
+        assert_eq!(pool.queue_depth("user"), 1);
+        pool.close();
+    }
+
+    #[sim_test]
+    async fn submission_priority_requires_every_sender_to_be_allowed() {
+        let (state, pool) = test_state_and_pool(10).await;
+        let allowed_key = get_key_pair::<AccountKeyPair>();
+        let allowed_sender = allowed_key.0;
+        let allowed = user_transaction_from(allowed_key, random_object_ref());
+        let other = user_transaction_with_gas(random_object_ref());
+        let context = |senders: Vec<SuiAddress>| {
+            TransactionPoolContext::new_for_tests(
+                Arc::new(AdmissionQueueMetrics::new_for_tests()),
+                state.get_cache_writer().clone(),
+            )
+            .with_priority_senders(senders)
+        };
+
+        let empty = context(vec![]);
+        assert_eq!(
+            empty.submission_priority(std::slice::from_ref(&allowed)),
+            SubmissionPriority::Regular
+        );
+
+        let configured = context(vec![allowed_sender]);
+        let cases = [
+            (vec![allowed.clone()], SubmissionPriority::Fastlane),
+            (
+                vec![allowed.clone(), allowed.clone()],
+                SubmissionPriority::Fastlane,
+            ),
+            (vec![other.clone()], SubmissionPriority::Regular),
+            (vec![allowed.clone(), other], SubmissionPriority::Regular),
+            (vec![transaction()], SubmissionPriority::Regular),
+            (vec![], SubmissionPriority::Regular),
+        ];
+        for (i, (group, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(configured.submission_priority(&group), expected, "case {i}");
+        }
         pool.close();
     }
 
