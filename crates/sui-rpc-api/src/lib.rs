@@ -85,6 +85,12 @@ pub(crate) struct SubscriptionServiceState {
 #[derive(Clone)]
 pub struct RpcService {
     reader: StateReader,
+    /// Optional live-state reader (including uncommitted outputs in `WritebackCache::dirty`) used
+    /// for `x-sui-finality-level: executed` requests, `ExecuteTransaction`, and validator
+    /// subscriptions. Default `reader` reads committed state only.
+    live_reader: Option<StateReader>,
+    /// Whether this service clone is serving a live (`executed`) view.
+    use_live_state: bool,
     executor: Option<Arc<dyn TransactionExecutor>>,
     proposer_selector: Option<Arc<dyn ProposerSelector>>,
     subscription_service: Option<SubscriptionServiceState>,
@@ -101,6 +107,9 @@ pub struct RpcService {
     client_id_source: sui_types::traffic_control::ClientIdSource,
     /// Set by [`RpcService::with_monotonic_reads`].
     height_changes: Option<monotonic_read::HeightChanges>,
+    /// Set by [`RpcService::with_monotonic_reads`]: the router honors `x-sui-min-checkpoint`,
+    /// and its wait layer stamps every `certified` answer, with or without the header.
+    honors_min_checkpoint: bool,
     /// Set by [`RpcService::with_metrics`]. The monotonic-read metrics are registered in it only
     /// when the router honors `x-sui-min-checkpoint`, so a server that ignores the header does not
     /// export a heights gauge that never updates.
@@ -112,6 +121,8 @@ impl RpcService {
         let chain_id = reader.get_chain_identifier().unwrap();
         Self {
             reader: StateReader::new(reader),
+            live_reader: None,
+            use_live_state: false,
             executor: None,
             proposer_selector: None,
             subscription_service: None,
@@ -126,7 +137,37 @@ impl RpcService {
             validator_role: false,
             client_id_source: Default::default(),
             height_changes: None,
+            honors_min_checkpoint: false,
             metrics_registry: None,
+        }
+    }
+
+    /// Registers the live-state reader used for `x-sui-finality-level: executed` requests,
+    /// `ExecuteTransaction`, and validator subscriptions. Without this, all reads use `reader`.
+    pub fn with_live_reader(&mut self, reader: Arc<dyn RpcStateReader>) {
+        self.live_reader = Some(StateReader::new(reader));
+    }
+
+    /// Returns a clone whose `reader` serves live (dirty + committed) state and whose
+    /// `use_live_state` flag is set.
+    pub(crate) fn with_live_reader_active(&self) -> Self {
+        let mut service = self.clone();
+        if let Some(live_reader) = &self.live_reader {
+            service.reader = live_reader.clone();
+        }
+        service.use_live_state = true;
+        service
+    }
+
+    /// Selects the reader view for `request`: borrows `self` (committed) for `certified` requests,
+    /// and swaps to [`Self::with_live_reader_active`] when `request` asked for `executed` finality.
+    pub(crate) fn for_request<T>(&self, request: &tonic::Request<T>) -> std::borrow::Cow<'_, Self> {
+        if request.extensions().get::<finality::FinalityLevel>()
+            == Some(&finality::FinalityLevel::Executed)
+        {
+            std::borrow::Cow::Owned(self.with_live_reader_active())
+        } else {
+            std::borrow::Cow::Borrowed(self)
         }
     }
 
@@ -159,10 +200,9 @@ impl RpcService {
         });
     }
 
-    /// Serves from a validator. Its live state includes checkpoints whose
-    /// transactions are still executing, and it keeps no rpc indexes and no
-    /// replaced object versions, so each request is served only at the
-    /// finality levels and for the methods the `finality` module describes.
+    /// Serves from a validator. Certified reads observe checkpoint-committed state via
+    /// `CommittedCache`, while locally built subscriptions require `x-sui-finality-level:
+    /// executed`. Validators keep no rpc indexes and no transaction-to-checkpoint index.
     pub fn with_validator_role(&mut self) {
         self.validator_role = true;
     }
@@ -174,6 +214,7 @@ impl RpcService {
     /// Without this, the header is ignored.
     pub fn with_monotonic_reads(&mut self, changes: monotonic_read::HeightChanges) {
         self.height_changes = Some(changes);
+        self.honors_min_checkpoint = true;
     }
 
     pub fn with_metrics(&mut self, registry: &prometheus::Registry) {
@@ -224,6 +265,11 @@ impl RpcService {
     }
 
     pub async fn into_router(mut self) -> axum::Router {
+        assert!(
+            !self.validator_role || self.honors_min_checkpoint,
+            "validator RPC must call `with_monotonic_reads` so finality and capability admission \
+             run"
+        );
         let metrics = self.metrics.clone();
         let client_id_source = self.client_id_source.clone();
         let extra_routes = std::mem::take(&mut self.extra_routes);
@@ -249,13 +295,14 @@ impl RpcService {
             );
             monotonic_read::MonotonicReadLayer::new(
                 heights,
+                Arc::new(monotonic_read::FullnodeStore(self.reader.inner().clone())),
                 self.reader.inner().indexes().is_some(),
+                self.validator_role,
                 self.config.monotonic_read_wait_timeout(),
                 self.config.monotonic_read_max_lag_checkpoints(),
                 metrics,
             )
         });
-
         // Single source of truth for every encoded FileDescriptorSet that
         // backs a gRPC service mounted below. Consumed by the reflection
         // services, the metrics allowlist, and the request-log layer so they
@@ -432,24 +479,12 @@ impl RpcService {
             .route("/health", axum::routing::get(service::health::health))
             .with_state(self.clone());
 
-        let validator_requests = self
-            .validator_role
-            .then(|| finality::ValidatorRequestLayer::new(grpc_method_allowlist.clone()));
         router
             .merge(health_endpoint)
             .layer(axum::middleware::map_response_with_state(
                 self,
                 response::append_info_headers,
             ))
-            .pipe(|router| {
-                // Outside `append_info_headers`, so it can drop the checkpoint
-                // height that layer adds.
-                if let Some(layer) = validator_requests {
-                    router.layer(layer)
-                } else {
-                    router
-                }
-            })
             .pipe(|router| {
                 if let Some(metrics) = metrics {
                     router.layer(CallbackLayer::new(

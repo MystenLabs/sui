@@ -25,7 +25,8 @@ impl SignatureVerificationService for RpcService {
         &self,
         request: tonic::Request<VerifySignatureRequest>,
     ) -> Result<tonic::Response<VerifySignatureResponse>, tonic::Status> {
-        verify_signature(self, request.into_inner())
+        let service = self.for_request(&request);
+        verify_signature(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

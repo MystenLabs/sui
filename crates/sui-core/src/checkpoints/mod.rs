@@ -454,6 +454,12 @@ impl CheckpointStore {
         self.highest_executed_checkpoint_tx.subscribe()
     }
 
+    /// Lock-free in-memory read of the highest executed checkpoint sequence number (0 before any
+    /// checkpoint executes).
+    pub fn get_highest_executed_checkpoint_in_memory(&self) -> CheckpointSequenceNumber {
+        *self.highest_executed_checkpoint_tx.borrow()
+    }
+
     pub fn set_binary_version(&self, version: &str) {
         let _ = self.binary_version.set(version.to_string());
     }

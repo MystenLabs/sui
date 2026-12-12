@@ -24,7 +24,8 @@ impl NameService for RpcService {
         &self,
         request: tonic::Request<LookupNameRequest>,
     ) -> Result<tonic::Response<LookupNameResponse>, tonic::Status> {
-        lookup_name(self, request.into_inner())
+        let service = self.for_request(&request);
+        lookup_name(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -33,7 +34,8 @@ impl NameService for RpcService {
         &self,
         request: tonic::Request<ReverseLookupNameRequest>,
     ) -> Result<tonic::Response<ReverseLookupNameResponse>, tonic::Status> {
-        reverse_lookup_name(self, request.into_inner())
+        let service = self.for_request(&request);
+        reverse_lookup_name(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

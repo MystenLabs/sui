@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use crate::ledger_history::query_options::IntraTxCoordinate;
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_inverted_index::BitmapQuery;
 use sui_rpc::field::FieldMaskTree;
@@ -41,6 +40,7 @@ use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
 
+use super::ListingStream;
 use super::bitmap_scan::PendingBitmapBucket;
 use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
@@ -63,8 +63,6 @@ use crate::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
 
-pub(crate) type ListEventsStream = BoxStream<'static, Result<ListEventsResponse, RpcError>>;
-
 const METHOD: &str = "list_events";
 
 fn resolution(read_mask: &FieldMaskTree) -> &'static str {
@@ -75,10 +73,12 @@ fn resolution(read_mask: &FieldMaskTree) -> &'static str {
     }
 }
 
+/// Lists events up to the highest checkpoint the rpc indexes had committed when the listing was
+/// constructed, which is the listing's height.
 pub(crate) async fn list_events(
     service: RpcService,
     request: ListEventsRequest,
-) -> Result<ListEventsStream, RpcError> {
+) -> Result<ListingStream<ListEventsResponse>, RpcError> {
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
     let end_checkpoint = request.end_checkpoint;
@@ -115,15 +115,17 @@ pub(crate) async fn list_events(
         .map(|filter| event_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let hi_exclusive = checkpoint_hi_exclusive(&service)?;
     let initial_state = EventScanState::Init {
         start_checkpoint,
         end_checkpoint,
         positions,
         filter_query,
+        hi_exclusive,
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
-    Ok(async_stream::try_stream! {
+    let items = async_stream::try_stream! {
         let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
         let mut scan = ChunkedScan::new(
             initial_state,
@@ -215,7 +217,11 @@ pub(crate) async fn list_events(
             "list_events: done"
         );
     }
-    .boxed())
+    .boxed();
+    Ok(ListingStream {
+        items,
+        height: hi_exclusive - 1,
+    })
 }
 
 fn spawn_event_chunk(
@@ -255,6 +261,8 @@ enum EventScanState {
         end_checkpoint: Option<u64>,
         positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
+        /// One past the listing's height: the scan reads no checkpoint at or above it.
+        hi_exclusive: u64,
     },
     Unfiltered {
         bounds: IntraTxScanBounds,
@@ -300,11 +308,12 @@ fn next_event_chunk(
             end_checkpoint,
             positions,
             filter_query,
+            hi_exclusive,
         } => {
             let checkpoint_range = ResolvedCheckpointRange::from_request(
                 start_checkpoint,
                 end_checkpoint,
-                checkpoint_hi_exclusive(&service)?,
+                hi_exclusive,
                 &options,
             )?;
             let (event_range, range_end) = resolve_event_range(

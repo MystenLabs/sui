@@ -83,6 +83,18 @@ impl RocksDbStore {
         }
     }
 
+    /// Returns a view backed by [`crate::execution_cache::CommittedCache`] so object and package
+    /// reads see only checkpoint-committed state.
+    pub fn with_committed_reads(&self) -> Self {
+        Self {
+            cache_traits: self.cache_traits.with_committed_reads(),
+            committee_store: self.committee_store.clone(),
+            checkpoint_store: self.checkpoint_store.clone(),
+            highest_verified_checkpoint: self.highest_verified_checkpoint.clone(),
+            highest_synced_checkpoint: self.highest_synced_checkpoint.clone(),
+        }
+    }
+
     pub fn get_objects(&self, object_keys: &[ObjectKey]) -> Vec<Option<Object>> {
         self.cache_traits
             .object_cache_reader
@@ -104,6 +116,19 @@ impl RocksDbStore {
         self.checkpoint_store
             .get_highest_executed_checkpoint()
             .expect("db error")
+    }
+
+    /// Highest checkpoint whose transaction outputs have been committed to the database, floored
+    /// at the highest executed checkpoint in memory so formal-snapshot restores and legacy DBs
+    /// without a persisted `highest_committed_checkpoint` still report at least their executed tip.
+    pub fn get_highest_committed_checkpoint(&self) -> CheckpointSequenceNumber {
+        self.cache_traits
+            .cache_commit
+            .highest_committed_checkpoint()
+            .max(
+                self.checkpoint_store
+                    .get_highest_executed_checkpoint_in_memory(),
+            )
     }
 }
 
@@ -533,14 +558,15 @@ fn executed_in_current_epoch(
     Some((epoch_store.epoch(), executed[0]))
 }
 
-/// [`RpcStateReader::get_latest_object_or_tombstone`] through the execution cache, which also
-/// holds a removal not yet committed to the store.
+/// [`RpcStateReader::get_latest_object_or_tombstone`] through `rocks`'s execution cache view
+/// (committed-only when constructed via [`RocksDbStore::with_committed_reads`], or live otherwise).
 fn latest_object_or_tombstone(
-    state: &AuthorityState,
+    rocks: &RocksDbStore,
     object_id: &ObjectID,
 ) -> Option<ObjectOrTombstone> {
-    state
-        .get_object_cache_reader()
+    rocks
+        .cache_traits
+        .object_cache_reader
         .get_latest_object_or_tombstone(*object_id)
         .map(|(_, item)| item)
 }
@@ -747,6 +773,10 @@ impl RpcStateReader for RestReadStore {
         Ok(self.state.get_chain_identifier())
     }
 
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_highest_committed_checkpoint())
+    }
+
     fn indexes(&self) -> Option<&dyn RpcIndexes> {
         // The legacy `rpc-index` backend has been removed; a node serving
         // reads through `RestReadStore` exposes no index surface. Index
@@ -755,14 +785,14 @@ impl RpcStateReader for RestReadStore {
     }
 
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
-        Box::new(self.state.get_backing_package_store().as_ref())
+        Box::new(self.rocks.cache_traits.backing_package_store.as_ref())
     }
 
     fn get_latest_object_or_tombstone(
         &self,
         object_id: &ObjectID,
     ) -> Result<Option<ObjectOrTombstone>> {
-        Ok(latest_object_or_tombstone(&self.state, object_id))
+        Ok(latest_object_or_tombstone(&self.rocks, object_id))
     }
 
     /// Unchecked: without rpc indexes this node cannot tell a pruned entry apart (see the trait
@@ -1238,7 +1268,7 @@ impl RpcStateReader for RpcStoreReadStore {
         &self,
         object_id: &ObjectID,
     ) -> Result<Option<ObjectOrTombstone>> {
-        Ok(latest_object_or_tombstone(&self.state, object_id))
+        Ok(latest_object_or_tombstone(&self.rocks, object_id))
     }
 
     fn get_object_or_tombstone_lt_or_eq_version(
@@ -1265,8 +1295,12 @@ impl RpcStateReader for RpcStoreReadStore {
         Ok(*self.rocks.get_latest_checkpoint()?.sequence_number())
     }
 
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        Ok(self.rocks.get_highest_committed_checkpoint())
+    }
+
     fn layout_package_store(&self) -> Box<dyn BackingPackageStore + Send + Sync + '_> {
-        Box::new(self.state.get_backing_package_store().as_ref())
+        Box::new(self.rocks.cache_traits.backing_package_store.as_ref())
     }
 }
 

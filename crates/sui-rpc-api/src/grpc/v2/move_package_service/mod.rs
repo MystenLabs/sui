@@ -32,7 +32,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetPackageRequest>,
     ) -> Result<tonic::Response<GetPackageResponse>, tonic::Status> {
-        get_package::get_package(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_package::get_package(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -41,7 +42,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetDatatypeRequest>,
     ) -> Result<tonic::Response<GetDatatypeResponse>, tonic::Status> {
-        get_datatype::get_datatype(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_datatype::get_datatype(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -50,7 +52,8 @@ impl MovePackageService for RpcService {
         &self,
         request: tonic::Request<GetFunctionRequest>,
     ) -> Result<tonic::Response<GetFunctionResponse>, tonic::Status> {
-        get_function::get_function(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_function::get_function(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

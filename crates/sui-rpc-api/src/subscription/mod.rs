@@ -1609,6 +1609,15 @@ impl SubscriptionService {
                 )
                 .await;
             }
+            self.delivered_height.send_if_modified(|height| {
+                let next = match *height {
+                    GroupHeight::Ready(cur) => GroupHeight::Ready(cur.max(tip.checkpoint)),
+                    GroupHeight::NotReady(_) => GroupHeight::Ready(tip.checkpoint),
+                };
+                let modified = *height != next;
+                *height = next;
+                modified
+            });
         }
     }
 
@@ -1663,12 +1672,16 @@ impl SubscriptionService {
         // so subscribers admitted afterward immediately receive its start
         // frame, even when no subscribers were active for this checkpoint.
         self.last_checkpoint = Some(tip);
-        // Checkpoints are delivered in increasing order, a lag only skipping ahead, so the
-        // height never goes down.
-        self.delivered_height
-            .send_replace(GroupHeight::Ready(sequence_number));
-
         let per_tx_mode = self.is_per_tx_mode();
+        // In checkpoint-only mode, `delivered_height` advances as soon as the checkpoint clears
+        // the index gate. In per-tx mode (validators), `flush_completed_tx_checkpoints` advances
+        // `delivered_height` only after `completed_tx_tip` reaches `tip`, so an opted-in
+        // `SubscribeTransactions` / `SubscribeEvents` caller is never admitted ahead of its
+        // completed transaction stream.
+        if !per_tx_mode {
+            self.delivered_height
+                .send_replace(GroupHeight::Ready(sequence_number));
+        }
         let has_checkpoint_receivers = if per_tx_mode {
             self.counters.total_checkpoints.load(Ordering::Relaxed) > 0
         } else {
@@ -3710,6 +3723,9 @@ mod tests {
         service.executed_tx_mailbox = Some(executed_tx_mailbox);
         service.last_checkpoint = Some(VALIDATOR_START_TIP);
         service.completed_tx_tip = Some(VALIDATOR_START_TIP);
+        service
+            .delivered_height
+            .send_replace(GroupHeight::Ready(VALIDATOR_START_TIP.checkpoint));
         (service, shards)
     }
 
@@ -3943,9 +3959,13 @@ mod tests {
             .await;
         shards[0].drain();
 
-        // Watermark must not advance to checkpoint 6 until seq 1 arrives.
+        // Watermark and `delivered_height` must not advance to checkpoint 6 until seq 1 arrives.
         assert!(tx_rx.try_recv().is_err());
         assert_eq!(service.completed_tx_tip, Some(VALIDATOR_START_TIP));
+        assert_eq!(
+            *service.delivered_height.borrow(),
+            GroupHeight::Ready(VALIDATOR_START_TIP.checkpoint)
+        );
 
         // Seq 1 arrives, satisfying barrier=2 and releasing checkpoint 6 completion.
         service
@@ -3960,6 +3980,7 @@ mod tests {
                 network_total_transactions: 52,
             })
         );
+        assert_eq!(*service.delivered_height.borrow(), GroupHeight::Ready(6));
         assert!(matches!(
             tx_rx.try_recv().unwrap(),
             SubscriptionUpdate::WatermarkTick {

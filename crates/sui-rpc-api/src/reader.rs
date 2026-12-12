@@ -509,8 +509,8 @@ pub enum NotServedHereCause {
     NoRpcIndexes,
     /// A kv-rpc `enable-*` flag the request needs is off.
     DisabledByConfig,
-    /// The node's live state includes data the network has not certified yet, and the request
-    /// asks for certified data: a validator's live-state read at the `certified` finality level.
+    /// The node streams data the network has not certified yet, and the request asks for certified
+    /// data: a validator subscription at the `certified` finality level.
     UncertifiedLiveState,
 }
 
@@ -543,6 +543,9 @@ pub enum NotReadyCause {
     CheckpointUnavailable,
     /// An indexed object version could not be loaded during a checkpoint-pinned state read.
     PruningRace,
+    /// Committed system state (`0x5`) has advanced to the next epoch while `AuthorityPerEpochStore`
+    /// is still completing reconfiguration.
+    EpochTransition,
 }
 
 impl NotReadyCause {
@@ -555,6 +558,7 @@ impl NotReadyCause {
             Self::HistoryCatchingUp => "history_catching_up",
             Self::CheckpointUnavailable => "checkpoint_unavailable",
             Self::PruningRace => "pruning_race",
+            Self::EpochTransition => "epoch_transition",
         }
     }
 }

@@ -137,6 +137,7 @@ impl TransactionExecutor for ForkedTransactionExecutor {
         transaction: TransactionData,
         checks: TransactionChecks,
         allow_mock_gas_coin: bool,
+        _committed: bool,
     ) -> Result<SimulateTransactionResult, SuiError> {
         self.context
             .simulacrum()

@@ -722,9 +722,9 @@ impl AuthorityPerpetualTables {
         self.highest_committed_checkpoint.get(&())
     }
 
-    /// Stage the highest-committed-checkpoint watermark into `wb`. Must be
-    /// called on the same batch that commits the checkpoint's transaction
-    /// outputs so the watermark and the outputs land atomically.
+    /// Stage the highest-committed-checkpoint watermark into `wb`. Must be called on the same
+    /// batch that commits the checkpoint's transaction outputs so the watermark and the outputs
+    /// land atomically.
     pub fn set_highest_committed_checkpoint(
         &self,
         wb: &mut DBBatch,
@@ -734,6 +734,16 @@ impl AuthorityPerpetualTables {
             &self.highest_committed_checkpoint,
             [((), checkpoint_number)],
         )?;
+        Ok(())
+    }
+
+    pub fn set_highest_committed_checkpoint_without_wb(
+        &self,
+        checkpoint_number: CheckpointSequenceNumber,
+    ) -> SuiResult {
+        let mut wb = self.highest_committed_checkpoint.batch();
+        self.set_highest_committed_checkpoint(&mut wb, checkpoint_number)?;
+        wb.write()?;
         Ok(())
     }
 

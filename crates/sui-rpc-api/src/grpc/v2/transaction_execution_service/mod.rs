@@ -40,7 +40,8 @@ impl TransactionExecutionService for RpcService {
             .as_ref()
             .ok_or_else(|| tonic::Status::unimplemented("no transaction executor"))?;
 
-        execute_transaction(self, executor, request.into_inner())
+        let service = self.with_live_reader_active();
+        execute_transaction(&service, executor, request.into_inner())
             .await
             .map(tonic::Response::new)
             .map_err(Into::into)
@@ -50,7 +51,7 @@ impl TransactionExecutionService for RpcService {
         &self,
         request: tonic::Request<SimulateTransactionRequest>,
     ) -> Result<tonic::Response<SimulateTransactionResponse>, tonic::Status> {
-        let service = self.clone();
+        let service = self.for_request(&request).into_owned();
         if let Some(metrics) = &self.metrics {
             metrics.observe_simulate_client_protocol_version(
                 crate::client_protocol_version::client_protocol_version_for_metrics(

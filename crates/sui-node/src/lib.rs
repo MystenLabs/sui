@@ -3138,16 +3138,30 @@ async fn build_http_servers(
     let rpc_router = {
         // Serve the index read paths from the embedded rpc-store when it
         // is enabled. Raw chain data comes from the perpetual / checkpoint
-        // stores either way.
-        let reader: Arc<dyn RpcStateReader> = match embedded_rpc_store {
-            Some(embedded) => Arc::new(RpcStoreReadStore::new(
-                state.clone(),
-                store,
-                embedded.reader(),
-            )),
-            None => Arc::new(RestReadStore::new(state.clone(), store)),
-        };
-        let mut rpc_service = sui_rpc_api::RpcService::new(reader);
+        // stores either way: committed-only by default, with a live reader
+        // for `x-sui-finality-level: executed` and `ExecuteTransaction`.
+        let committed_store = store.with_committed_reads();
+        let (committed_reader, live_reader): (Arc<dyn RpcStateReader>, Arc<dyn RpcStateReader>) =
+            match embedded_rpc_store {
+                Some(embedded) => (
+                    Arc::new(RpcStoreReadStore::new(
+                        state.clone(),
+                        committed_store,
+                        embedded.reader(),
+                    )),
+                    Arc::new(RpcStoreReadStore::new(
+                        state.clone(),
+                        store,
+                        embedded.reader(),
+                    )),
+                ),
+                None => (
+                    Arc::new(RestReadStore::new(state.clone(), committed_store)),
+                    Arc::new(RestReadStore::new(state.clone(), store)),
+                ),
+            };
+        let mut rpc_service = sui_rpc_api::RpcService::new(committed_reader);
+        rpc_service.with_live_reader(live_reader);
         rpc_service.with_server_version(server_version);
 
         if let Some(config) = config.rpc.clone() {
@@ -3290,7 +3304,13 @@ async fn build_validator_rpc_router(
         .get_checkpoint_store()
         .get_highest_executed_checkpoint()?
         .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
-    let highest_committed_checkpoint = perpetual_tables.get_highest_committed_checkpoint()?;
+    let highest_committed_checkpoint = match (
+        perpetual_tables.get_highest_committed_checkpoint()?,
+        initial_subscription_tip.map(|tip| tip.checkpoint),
+    ) {
+        (Some(committed), Some(executed)) => Some(committed.max(executed)),
+        (committed, executed) => committed.or(executed),
+    };
     let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
         SubscriptionService::build_for_locally_built_checkpoints(
             prometheus_registry,
@@ -3309,14 +3329,32 @@ async fn build_validator_rpc_router(
         prometheus_registry,
     ));
 
-    let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
+    let executed_checkpoint = state
+        .get_checkpoint_store()
+        .subscribe_highest_executed_checkpoint();
+    let committed_store = store.with_committed_reads();
+    let mut rpc_service =
+        sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state.clone(), committed_store)));
+    rpc_service.with_live_reader(Arc::new(RestReadStore::new(state, store)));
     rpc_service.with_server_version(server_version);
     rpc_service.with_config(rpc_config);
     rpc_service.with_metrics(prometheus_registry);
+    rpc_service.with_client_id_source(
+        config
+            .policy_config
+            .as_ref()
+            .map(|policy| policy.client_id_source.clone())
+            .unwrap_or_default(),
+    );
     rpc_service.with_subscription_service(subscription_service_handle);
+    rpc_service.with_monotonic_reads(sui_rpc_api::monotonic_read::HeightChanges {
+        executed_checkpoint,
+        index_progress: None,
+    });
     rpc_service.with_validator_role();
 
-    Ok((rpc_service.into_router().await, channels.checkpoint_sender))
+    let router = on_rpc_runtime(rpc_runtime, || tokio::spawn(rpc_service.into_router())).await?;
+    Ok((router, channels.checkpoint_sender))
 }
 
 fn with_rpc_http_layers(router: axum::Router) -> axum::Router {

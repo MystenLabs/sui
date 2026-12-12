@@ -209,11 +209,10 @@ where
             request_type,
             ExecuteTransactionRequestType::WaitForLocalExecution
         ) {
-            // Always wait for the checkpoint containing this tx to be finalized,
-            // even when effects are already available locally. With batched index
-            // writes, index data is only committed at checkpoint boundaries, so
-            // callers relying on up-to-date index data after WaitForLocalExecution
-            // need the checkpoint to be processed.
+            // Always wait for the checkpoint containing this tx to reach checkpoint
+            // finalization, even when effects are already available locally. Callers
+            // needing committed checkpoint or rpc-index visibility wait for the
+            // checkpoint to commit and index separately.
             executed_locally = Inner::<A>::wait_for_finalized_tx_executed_locally_with_timeout(
                 &self.inner.validator_state,
                 tx_digest,
@@ -847,9 +846,9 @@ where
                     &[tx_digest],
                 )
                 .await;
-            // Wait for the checkpoint containing this tx to be finalized.
-            // Index data is committed before the checkpoint notification fires,
-            // so it is guaranteed to be available when this resolves.
+            // Wait for the checkpoint containing this tx to be finalized in the epoch
+            // store (stage 2). Note that DB commit (stage 5) and async rpc-store
+            // indexing (stage 7+) happen after this notification fires.
             let epoch_store = validator_state.load_epoch_store_one_call_per_task();
             epoch_store
                 .transactions_executed_in_checkpoint_notify(vec![tx_digest])
@@ -1173,10 +1172,16 @@ where
         transaction: TransactionData,
         checks: TransactionChecks,
         allow_mock_gas_coin: bool,
+        committed: bool,
     ) -> Result<SimulateTransactionResult, SuiError> {
         self.inner
             .validator_state
-            .simulate_transaction(transaction, checks, allow_mock_gas_coin)
+            .simulate_transaction_with_committed_state(
+                transaction,
+                checks,
+                allow_mock_gas_coin,
+                committed,
+            )
     }
 }
 

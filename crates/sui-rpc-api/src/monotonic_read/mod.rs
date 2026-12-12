@@ -6,7 +6,8 @@
 //! A client sends the highest checkpoint it has seen in [`X_SUI_MIN_CHECKPOINT`], its floor. The
 //! server holds an opted-in request until the height the method reads from reaches the floor,
 //! and refuses it with a retryable `UNAVAILABLE` when it does not get there in time, so the client
-//! retries on another replica instead of being answered from older data than it has already seen.
+//! retries with backoff, on any replica, instead of being answered from older data than it has
+//! already seen.
 //!
 //! - The method table ([`method_entry`]) maps every gRPC method the fullnode mounts to its
 //!   [`MethodGroup`], which names the height its requests wait for.
@@ -17,14 +18,25 @@
 //! - [`MonotonicReadLayer`] admits or refuses each request before its body is decoded, so it sees
 //!   only the method path and the headers, never read masks or selectors. It hands the handler
 //!   the floor it admitted a request at and the History height then (`AdmittedFloor`), for
-//!   answers that depend on data the method's group height does not cover.
+//!   answers that depend on data the method's group height does not cover. Once the handler
+//!   returns, it stamps answers with `x-sui-checkpoint-height`, a checkpoint that bounds what
+//!   the answer read, whether or not the request carried a floor; the floor decides only
+//!   whether a request waits or is refused. The [`MonotonicReadLayer`] documentation gives which
+//!   answers carry a stamp, the checkpoint each carries, and why it bounds the answer.
+//!
+//! A stamp bounds the ledger records and the state an answer holds. Display output is not part of
+//! them: every handler renders an object's Display with the newest template at render time, in
+//! unary answers, in each page and in each item of a stream alike, so a template edited during a
+//! stream or between pages shows on the items rendered after the edit.
 
 mod heights;
 mod layer;
 mod methods;
 
-pub(crate) use heights::spawn_fullnode_heights_task;
+pub(crate) use heights::{FullnodeStore, spawn_fullnode_heights_task};
 pub use heights::{GroupHeight, GroupHeights, HeightChanges};
+#[cfg(test)]
+pub(crate) use layer::TestStore;
 pub use layer::{MonotonicReadLayer, MonotonicReadMetrics};
 pub use methods::{MethodEntry, MethodGroup, method_entry};
 
@@ -51,10 +63,10 @@ pub const X_SUI_MIN_CHECKPOINT: &str = "x-sui-min-checkpoint";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonotonicReadWait(pub Duration);
 
-/// What the fullnode's [`MonotonicReadLayer`] admitted a request at, in the request's
-/// extensions. The layer admits a request once its method group's height reaches the floor; a
-/// handler whose answers can depend on data that trails that height checks them against
-/// `history`. Servers without the layer (validators, sui-fork, Simulacrum) never set it.
+/// What [`MonotonicReadLayer`] admitted a request at, in the request's extensions. The layer
+/// admits a request once its method group's height reaches the floor; a handler whose answers can
+/// depend on data that trails that height checks them against `history`. Servers without the layer
+/// (`sui-fork`, `Simulacrum`) never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedFloor {
     pub floor: u64,
@@ -64,6 +76,14 @@ pub(crate) struct AdmittedFloor {
     /// index has committed at least this checkpoint while the handler runs.
     pub history: GroupHeight,
 }
+
+/// The highest checkpoint any item of a listing stream comes from, in the extensions of the
+/// response that carries the stream. A listing's handler fixes it from its indexes before it
+/// returns the stream, and reads nothing above it, so it bounds items read after the response
+/// headers are sent. The fullnode's [`MonotonicReadLayer`] stamps it, or the request's floor if
+/// that is higher, on the answer to a listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListingHeight(pub u64);
 
 /// The floor `headers` asks for, or `None` when the request does not opt in. `INVALID_ARGUMENT`
 /// for a value that is not a checkpoint number, or for a header sent more than once.
@@ -100,15 +120,16 @@ pub fn min_checkpoint_from_headers(headers: &HeaderMap) -> Result<Option<u64>, R
 /// The refusal for a request whose floor `min_checkpoint` this replica did not reach in time, or
 /// is too far below to wait for: `UNAVAILABLE` with an `ABOVE_LATEST_AVAILABLE`
 /// [`ErrorInfo`](crate::proto::google::rpc::ErrorInfo) whose `bound` is `min_checkpoint`. The
-/// client saw that checkpoint elsewhere, so another replica has it and the client may retry at
-/// once. `height` is the replica's height for the method, `None` if it has none.
+/// client saw that checkpoint elsewhere, so the fleet reaches it: the client retries the same
+/// request with backoff, on any replica. `height` is the replica's height for the method, `None`
+/// if it has none.
 pub fn floor_not_reached(min_checkpoint: u64, height: Option<u64>) -> RpcError {
     let first_unavailable = height.map_or(0, |height| height.saturating_add(1));
     RpcError::new(
         tonic::Code::Unavailable,
         format!(
             "{X_SUI_MIN_CHECKPOINT} is {min_checkpoint}, and this replica serves only checkpoints \
-             below {first_unavailable}; retry, preferably on another replica"
+             below {first_unavailable}; retry with backoff"
         ),
     )
     .with_details(

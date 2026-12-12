@@ -236,7 +236,8 @@ pub fn batch_get_objects(
 }
 
 /// Reads every item of a validated request, one result per item, then applies
-/// [`refuse_out_of_range_below_floor`] if the wait layer admitted the request.
+/// [`refuse_out_of_range_below_floor`] if the wait layer admitted the request. An admitted
+/// request is refused before the reads by [`refuse_max_version_selected_below_floor`].
 fn read_objects(
     service: &RpcService,
     requests: &[(Address, ObjectSelector)],
@@ -244,6 +245,9 @@ fn read_objects(
     admitted: Option<AdmittedFloor>,
 ) -> Result<Vec<Result<Object, RpcError>>, RpcError> {
     let upper_bound = load_at_checkpoint_upper_bound(service, requests)?;
+    if let (Some(admitted), Some(upper_bound)) = (admitted, &upper_bound) {
+        refuse_max_version_selected_below_floor(requests, upper_bound, admitted.floor)?;
+    }
     let render_context = RenderContext::empty(&service.reader);
     let reads = requests
         .iter()
@@ -290,6 +294,34 @@ fn load_at_checkpoint_upper_bound(
         service.reader.require_rpc_index_history()?;
     }
     Ok(None)
+}
+
+/// Refuses an opted-in request with [`floor_not_reached`] if one of its items reads `max_version`
+/// with `at_checkpoint` while `upper_bound`, the checkpoint every rpc index has committed, is
+/// below the request's `floor`. Such a read selects the newest version at or below
+/// `max_version` among those written up to that bound, so its answer depends on every checkpoint
+/// up to the bound, not only on `at_checkpoint`. Below the floor, it could miss a version the
+/// client has already seen. The wait layer admits the request at the Tip height, which the rpc
+/// indexes can trail. A replica whose indexes have reached the floor answers the retry.
+fn refuse_max_version_selected_below_floor(
+    requests: &[(Address, ObjectSelector)],
+    upper_bound: &AtCheckpointUpperBound,
+    floor: u64,
+) -> Result<(), RpcError> {
+    let highest_indexed = upper_bound.highest_indexed();
+    let selects_up_to_the_bound = requests.iter().any(|(_, selector)| {
+        matches!(
+            selector,
+            ObjectSelector::MaxVersion {
+                at_checkpoint: Some(_),
+                ..
+            }
+        )
+    });
+    if selects_up_to_the_bound && highest_indexed < floor {
+        return Err(floor_not_reached(floor, Some(highest_indexed)));
+    }
+    Ok(())
 }
 
 /// Refuses the request if one of `results` is `OUT_OF_RANGE`, other than `VERSION_NOT_RETAINED`,
@@ -357,8 +389,9 @@ fn resolve_missing_versions(
     )
 }
 
-/// The object's latest version, live or a deletion or wrap, read through the execution cache, so
-/// it sees changes not committed to the store yet. The live object is read first: that read
+/// The object's latest version, live or a deletion or wrap, read through the request's state
+/// reader (committed state on `certified` reads, live execution cache on `executed` reads). The
+/// live object is read first: that read
 /// caches the absence of an object with no version, so the newest-entry read after it, and both
 /// reads of a later request for the same object, find it in the cache. A store that keeps no
 /// tombstones reads none, and gives the latest live version.
@@ -423,7 +456,8 @@ fn answer_missing_versions(
 ///   newest version at or below `max_version`. The read gets here, without the removal described,
 ///   only when the store's tombstone lookup refused that tombstone as possibly below the object
 ///   lower bound; a failed lookup fails the read instead (see [`read_object`]). The latest version
-///   is read through the execution cache, so it includes versions not committed to the store yet.
+///   is read through the request's state reader (committed state on `certified` reads, live
+///   execution cache on `executed` reads).
 /// - Otherwise `OUT_OF_RANGE` / `BELOW_EARLIEST_AVAILABLE` with `objects_lower_bound` as the
 ///   lowest available checkpoint, since the version may have been pruned. That includes a
 ///   `max_version` read that finds no live version at or below `max_version`, an object with no
@@ -2392,5 +2426,41 @@ mod admitted_floor_tests {
             restoring,
         )
         .unwrap();
+    }
+
+    /// An opted-in `max_version` read with `at_checkpoint` is refused as the floor not reached
+    /// while the rpc indexes are below the floor, and served once they reach it. Other reads at a
+    /// checkpoint are served below the floor.
+    #[test]
+    fn max_version_at_checkpoint_below_the_floor_is_refused_as_retryable() {
+        let id = Address::ZERO;
+        let max_version = ObjectSelector::MaxVersion {
+            max_version: 3,
+            at_checkpoint: Some(2),
+        };
+        let version = ObjectSelector::Version {
+            version: 3,
+            at_checkpoint: Some(2),
+        };
+        let refuse = |selectors: &[ObjectSelector], highest_indexed| {
+            let requests = selectors
+                .iter()
+                .map(|selector| (id, *selector))
+                .collect::<Vec<_>>();
+            refuse_max_version_selected_below_floor(
+                &requests,
+                &AtCheckpointUpperBound::new(highest_indexed),
+                7,
+            )
+        };
+
+        for highest_indexed in [5, 6] {
+            let status = refuse(&[version, max_version], highest_indexed)
+                .unwrap_err()
+                .into_status_proto();
+            assert_floor_not_reached(&status, 7, highest_indexed + 1);
+        }
+        refuse(&[version, max_version], 7).unwrap();
+        refuse(&[version, ObjectSelector::AtCheckpoint(2)], 5).unwrap();
     }
 }
