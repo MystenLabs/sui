@@ -4,9 +4,13 @@
 //! A Merkle tree that takes one leaf at a time.
 //!
 //! A [`fastcrypto::merkle::MerkleTree`] is built from all of its leaves at once. A
-//! [`MerkleAccumulator`] produces the same root and the same proofs for the same leaves, and hashes
-//! about two nodes for each leaf that it appends. It keeps every leaf and every inner node, so it
-//! proves any leaf against the current tree or against the tree at an earlier number of leaves.
+//! [`MerkleAccumulator`] produces the same root and the same proofs for the same leaves. It keeps
+//! every leaf and every complete inner node, so it proves any leaf against the current tree or
+//! against the tree at an earlier number of leaves.
+//!
+//! Appending a leaf hashes about two nodes on average. A root or a proof at `n` leaves also
+//! hashes the nodes on the right edge of the tree that are not complete, which are about lg(n)
+//! nodes. A caller that needs the root of one size many times should keep it.
 //!
 //! The layout of the tree: level 0 holds the leaf hashes, and a node of level `l + 1` is the hash
 //! of two nodes of level `l`. A level with an odd number of nodes pairs its last node with an
@@ -141,7 +145,7 @@ impl MerkleAccumulator {
     }
 
     /// The tree of the first `num_leaves` leaves. Returns `None` if `num_leaves` is zero or more
-    /// than the number of leaves so far.
+    /// than the number of leaves so far. It hashes about lg(`num_leaves`) nodes.
     pub fn signed_tree_at(&self, num_leaves: u64) -> Option<SignedTree> {
         if num_leaves == 0 || num_leaves > self.num_leaves() {
             return None;

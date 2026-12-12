@@ -235,3 +235,61 @@ fn stake_decides_the_certified_size() {
     tracker.observe(2, &signed(6), 6, &local);
     assert_eq!(tracker.certified_size(), 6);
 }
+
+/// The message of a signer whose tree is the local tree at `num_leaves`.
+fn signed_at(local: &MerkleAccumulator, num_leaves: u64) -> SignedInfos {
+    let tree = local.signed_tree_at(num_leaves).unwrap();
+    SignedInfos::new(1).with(CLASS, SignedInfo::MerkleTree(tree))
+}
+
+/// A tree with the first `num_leaves - 1` leaves of `tree_of` and a different last leaf.
+fn forked(num_leaves: u64) -> SignedInfos {
+    let mut other = tree_of(num_leaves - 1);
+    other.append(&SignedHash([0xFF; 32]));
+    SignedInfos::new(1).with(CLASS, other.signed_info())
+}
+
+#[test]
+fn signers_of_one_size_share_one_local_tree() {
+    let local = tree_of(10);
+    let mut tracker = TreeTracker::new(CLASS, vec![1; 100], 67);
+    for signer in 0..100 {
+        assert_eq!(
+            tracker.observe(signer, &signed(6), 6, &local),
+            Observation::Verified
+        );
+    }
+    assert_eq!(tracker.local_trees.len(), 1);
+    assert_eq!(tracker.certified_size(), 6);
+    // The kept local tree does not hide a different root of the same size.
+    assert!(matches!(
+        tracker.observe(0, &forked(6), 6, &local),
+        Observation::Mismatch { .. }
+    ));
+}
+
+#[test]
+fn the_tracker_keeps_a_bounded_number_of_local_trees() {
+    let num_leaves = CACHED_LOCAL_TREES as u64 + 10;
+    let local = tree_of(num_leaves);
+    let mut tracker = tracker();
+    for size in 1..=num_leaves {
+        assert_eq!(
+            tracker.observe(0, &signed_at(&local, size), size, &local),
+            Observation::Verified
+        );
+    }
+    // The trees of the 10 smallest sizes were dropped.
+    assert_eq!(tracker.local_trees.len(), CACHED_LOCAL_TREES);
+    assert_eq!(tracker.local_trees.first_key_value().unwrap().0, &11);
+    // A dropped size is computed again.
+    assert_eq!(
+        tracker.observe(1, &signed_at(&local, 1), 1, &local),
+        Observation::Verified
+    );
+    assert!(matches!(
+        tracker.observe(2, &forked(2), 2, &local),
+        Observation::Mismatch { .. }
+    ));
+    assert_eq!(tracker.local_trees.len(), CACHED_LOCAL_TREES);
+}

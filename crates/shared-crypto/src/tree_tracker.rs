@@ -20,6 +20,12 @@
 //!
 //! The verified entries of signers with a quorum of stake certify every leaf below the smallest
 //! of their sizes.
+//!
+//! Each check needs the root of the local tree at the signed size, and computing it hashes about
+//! lg(size) nodes. Honest signers sign the same few recent sizes, so the tracker keeps the local
+//! trees of the sizes it checked last and computes each root once, not once per signer.
+
+use std::collections::BTreeMap;
 
 use crate::merkle_accumulator::MerkleAccumulator;
 use crate::signed_info::{SignedClass, SignedInfos, SignedTree};
@@ -27,6 +33,10 @@ use crate::signed_info::{SignedClass, SignedInfos, SignedTree};
 #[cfg(test)]
 #[path = "unit_tests/tree_tracker_tests.rs"]
 mod tree_tracker_tests;
+
+/// The number of local trees that a tracker keeps. Signers that lag behind sign older sizes. At
+/// about 17 commits per second, 1,024 sizes cover a lag of about one minute.
+const CACHED_LOCAL_TREES: usize = 1024;
 
 /// What the tracker did with one signed entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +102,9 @@ pub struct TreeTracker<W> {
     stakes: Vec<u64>,
     quorum: u64,
     signers: Vec<SignerState<W>>,
+    /// The local trees at the sizes checked last, by number of leaves. The local tree only grows,
+    /// so the tree at a size never changes.
+    local_trees: BTreeMap<u64, SignedTree>,
 }
 
 impl<W: Clone> TreeTracker<W> {
@@ -104,6 +117,7 @@ impl<W: Clone> TreeTracker<W> {
             stakes,
             quorum,
             signers,
+            local_trees: BTreeMap::new(),
         }
     }
 
@@ -112,6 +126,7 @@ impl<W: Clone> TreeTracker<W> {
     }
 
     /// Checks the entry of the tracked class in `infos`, which `signer` signed, against `local`.
+    /// `local` must hold the same leaves in every call, and may only gain leaves between calls.
     /// The caller must have verified the signature. A tree without leaves covers no data, so it
     /// counts as [`Observation::Absent`]. Decoding [`SignedInfos`] rejects such trees.
     ///
@@ -183,9 +198,7 @@ impl<W: Clone> TreeTracker<W> {
     }
 
     fn check(&mut self, signer: usize, entry: Entry<W>, local: &MerkleAccumulator) -> Observation {
-        let local_tree = local
-            .signed_tree_at(entry.tree.num_leaves())
-            .expect("observe() skips trees without leaves, and the local tree has this many");
+        let local_tree = self.local_tree_at(entry.tree.num_leaves(), local);
         if local_tree != entry.tree {
             return Observation::Mismatch {
                 signed: entry.tree,
@@ -202,6 +215,22 @@ impl<W: Clone> TreeTracker<W> {
         }
         state.verified = Some(entry);
         Observation::Verified
+    }
+
+    /// The local tree at `num_leaves`, from the kept trees or computed. When the tracker keeps more
+    /// than [`CACHED_LOCAL_TREES`] trees, it drops the smallest.
+    fn local_tree_at(&mut self, num_leaves: u64, local: &MerkleAccumulator) -> SignedTree {
+        if let Some(tree) = self.local_trees.get(&num_leaves) {
+            return tree.clone();
+        }
+        let tree = local
+            .signed_tree_at(num_leaves)
+            .expect("observe() skips trees without leaves, and the local tree has this many");
+        self.local_trees.insert(num_leaves, tree.clone());
+        if self.local_trees.len() > CACHED_LOCAL_TREES {
+            self.local_trees.pop_first();
+        }
+        tree
     }
 
     /// The number of leaves of the verified entry of `signer`, or 0.
