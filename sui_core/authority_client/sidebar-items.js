@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["make_authority_clients_with_timeout_config","make_network_authority_clients_with_network_config","make_network_authority_clients_with_tls","tls_options"],"struct":["NetworkAuthorityClient"],"trait":["AuthorityAPI"],"type":["ValidatorGrpcClient"]};

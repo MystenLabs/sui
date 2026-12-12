@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CLIENT_SDK_TYPE_HEADER","CLIENT_SDK_VERSION_HEADER","LABEL_NONE","LABEL_OTHER"],"enum":["ClientType"],"fn":["client_type_label"],"struct":["ClientIdentity","ClientVersionLabeler"]};

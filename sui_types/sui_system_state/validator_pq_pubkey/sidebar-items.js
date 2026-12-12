@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PqPubkeyRegistrationError","ValidatorPqPubkeyRole","ValidatorPqPublicKey"],"fn":["generate_pq_proof_of_possession","get_validator_pq_public_key","verify_pq_pubkey_registration"]};

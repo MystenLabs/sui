@@ -1,0 +1,330 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/sui-network/src/client_identity.rs`."><title>client_identity.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-1ed95124.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="sui_network" data-themes="" data-resource-suffix="" data-rustdoc-version="1.98.1 (48a229cea 2026-09-01)" data-channel="1.98.1" data-search-js="search-9944d736.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">sui_network/</div>client_identity.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Copyright (c) Mysten Labs, Inc.
+<a href=#2 id=2 data-nosnippet>2</a>// SPDX-License-Identifier: Apache-2.0
+<a href=#3 id=3 data-nosnippet>3</a>
+<a href=#4 id=4 data-nosnippet>4</a></span><span class="doccomment">//! This module identifies the software that sends requests to the validator gRPC service.
+<a href=#5 id=5 data-nosnippet>5</a>//!
+<a href=#6 id=6 data-nosnippet>6</a>//! Clients send `client-sdk-type` and `client-sdk-version` request headers. The header names match
+<a href=#7 id=7 data-nosnippet>7</a>//! the ones that the Sui SDKs send to the GraphQL service. The server turns the header values into
+<a href=#8 id=8 data-nosnippet>8</a>//! Prometheus labels. The label functions here bound the set of possible label values, because any
+<a href=#9 id=9 data-nosnippet>9</a>//! client can put any value in these headers.
+<a href=#10 id=10 data-nosnippet>10</a>
+<a href=#11 id=11 data-nosnippet>11</a></span><span class="kw">use </span>http::HeaderMap;
+<a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>tonic::metadata::{AsciiMetadataValue, MetadataMap};
+<a href=#13 id=13 data-nosnippet>13</a>
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">pub const </span>CLIENT_SDK_TYPE_HEADER: <span class="kw-2">&amp;</span>str = <span class="string">"client-sdk-type"</span>;
+<a href=#15 id=15 data-nosnippet>15</a><span class="kw">pub const </span>CLIENT_SDK_VERSION_HEADER: <span class="kw-2">&amp;</span>str = <span class="string">"client-sdk-version"</span>;
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a><span class="doccomment">/// This label value is used when the request does not carry the header.
+<a href=#18 id=18 data-nosnippet>18</a></span><span class="kw">pub const </span>LABEL_NONE: <span class="kw-2">&amp;</span>str = <span class="string">"none"</span>;
+<a href=#19 id=19 data-nosnippet>19</a><span class="doccomment">/// This label value is used when the header value is not an accepted value.
+<a href=#20 id=20 data-nosnippet>20</a></span><span class="kw">pub const </span>LABEL_OTHER: <span class="kw-2">&amp;</span>str = <span class="string">"other"</span>;
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a><span class="doccomment">/// These client type values are accepted verbatim as a metric label. The SDK values are copied
+<a href=#23 id=23 data-nosnippet>23</a>/// from `SDK_TYPE_WHITELIST` in `sui-indexer-alt-graphql/src/extensions/logging.rs`. Nothing
+<a href=#24 id=24 data-nosnippet>24</a>/// enforces that the two lists match, so a new SDK must be added to both.
+<a href=#25 id=25 data-nosnippet>25</a></span><span class="kw">const </span>CLIENT_TYPE_ALLOWLIST: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str] = <span class="kw-2">&amp;</span>[
+<a href=#26 id=26 data-nosnippet>26</a>    ClientType::Fullnode.as_str(),
+<a href=#27 id=27 data-nosnippet>27</a>    ClientType::Validator.as_str(),
+<a href=#28 id=28 data-nosnippet>28</a>    ClientType::SuiCore.as_str(),
+<a href=#29 id=29 data-nosnippet>29</a>    <span class="string">"rust"</span>,
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="string">"typescript"</span>,
+<a href=#31 id=31 data-nosnippet>31</a>    <span class="string">"python"</span>,
+<a href=#32 id=32 data-nosnippet>32</a>];
+<a href=#33 id=33 data-nosnippet>33</a>
+<a href=#34 id=34 data-nosnippet>34</a><span class="doccomment">/// This constant is the number of minor versions older than the server's version that are
+<a href=#35 id=35 data-nosnippet>35</a>/// accepted as a label.
+<a href=#36 id=36 data-nosnippet>36</a>/// Operators upgrade full nodes on their own schedule, so the window covers several releases.
+<a href=#37 id=37 data-nosnippet>37</a></span><span class="kw">const </span>MAX_MINOR_VERSIONS_BEHIND: u64 = <span class="number">6</span>;
+<a href=#38 id=38 data-nosnippet>38</a><span class="doccomment">/// This constant is the number of minor versions newer than the server's version that are
+<a href=#39 id=39 data-nosnippet>39</a>/// accepted as a label.
+<a href=#40 id=40 data-nosnippet>40</a>/// A client can run a newer release than the validator during a rollout.
+<a href=#41 id=41 data-nosnippet>41</a></span><span class="kw">const </span>MAX_MINOR_VERSIONS_AHEAD: u64 = <span class="number">2</span>;
+<a href=#42 id=42 data-nosnippet>42</a>
+<a href=#43 id=43 data-nosnippet>43</a><span class="doccomment">/// A client type names the kind of Sui software that sends requests to a validator.
+<a href=#44 id=44 data-nosnippet>44</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+<a href=#45 id=45 data-nosnippet>45</a></span><span class="kw">pub enum </span>ClientType {
+<a href=#46 id=46 data-nosnippet>46</a>    <span class="doccomment">/// The client is a `sui-node` that runs as a full node.
+<a href=#47 id=47 data-nosnippet>47</a>    </span>Fullnode,
+<a href=#48 id=48 data-nosnippet>48</a>    <span class="doccomment">/// The client is a `sui-node` that runs as a validator.
+<a href=#49 id=49 data-nosnippet>49</a>    </span>Validator,
+<a href=#50 id=50 data-nosnippet>50</a>    <span class="doccomment">/// The client is any other program that uses the `sui-core` validator client. This type is
+<a href=#51 id=51 data-nosnippet>51</a>    /// the default, so callers outside `sui-node` are identified without any change on their side.
+<a href=#52 id=52 data-nosnippet>52</a>    </span>SuiCore,
+<a href=#53 id=53 data-nosnippet>53</a>}
+<a href=#54 id=54 data-nosnippet>54</a>
+<a href=#55 id=55 data-nosnippet>55</a><span class="kw">impl </span>ClientType {
+<a href=#56 id=56 data-nosnippet>56</a>    <span class="kw">pub const fn </span>as_str(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#57 id=57 data-nosnippet>57</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#58 id=58 data-nosnippet>58</a>            ClientType::Fullnode =&gt; <span class="string">"fullnode"</span>,
+<a href=#59 id=59 data-nosnippet>59</a>            ClientType::Validator =&gt; <span class="string">"validator"</span>,
+<a href=#60 id=60 data-nosnippet>60</a>            ClientType::SuiCore =&gt; <span class="string">"sui-core"</span>,
+<a href=#61 id=61 data-nosnippet>61</a>        }
+<a href=#62 id=62 data-nosnippet>62</a>    }
+<a href=#63 id=63 data-nosnippet>63</a>}
+<a href=#64 id=64 data-nosnippet>64</a>
+<a href=#65 id=65 data-nosnippet>65</a><span class="doccomment">/// A validator client attaches this identity to every request.
+<a href=#66 id=66 data-nosnippet>66</a></span><span class="attr">#[derive(Clone, Debug)]
+<a href=#67 id=67 data-nosnippet>67</a></span><span class="kw">pub struct </span>ClientIdentity {
+<a href=#68 id=68 data-nosnippet>68</a>    client_type: AsciiMetadataValue,
+<a href=#69 id=69 data-nosnippet>69</a>    version: <span class="prelude-ty">Option</span>&lt;AsciiMetadataValue&gt;,
+<a href=#70 id=70 data-nosnippet>70</a>}
+<a href=#71 id=71 data-nosnippet>71</a>
+<a href=#72 id=72 data-nosnippet>72</a><span class="kw">impl </span>ClientIdentity {
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// `version` is the release version of the client binary, e.g. `1.86.0`. Only its
+<a href=#74 id=74 data-nosnippet>74</a>    /// `major.minor` part is sent, because servers label requests with `major.minor` and the patch
+<a href=#75 id=75 data-nosnippet>75</a>    /// level is not disclosed. A version that cannot be parsed is not sent.
+<a href=#76 id=76 data-nosnippet>76</a>    </span><span class="kw">pub fn </span>new(client_type: ClientType, version: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; <span class="self">Self </span>{
+<a href=#77 id=77 data-nosnippet>77</a>        <span class="self">Self </span>{
+<a href=#78 id=78 data-nosnippet>78</a>            client_type: AsciiMetadataValue::from_static(client_type.as_str()),
+<a href=#79 id=79 data-nosnippet>79</a>            version: version
+<a href=#80 id=80 data-nosnippet>80</a>                .and_then(parse_major_minor)
+<a href=#81 id=81 data-nosnippet>81</a>                .and_then(|(major, minor)| <span class="macro">format!</span>(<span class="string">"{major}.{minor}"</span>).parse().ok()),
+<a href=#82 id=82 data-nosnippet>82</a>        }
+<a href=#83 id=83 data-nosnippet>83</a>    }
+<a href=#84 id=84 data-nosnippet>84</a>
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="kw">pub fn </span>insert_into(<span class="kw-2">&amp;</span><span class="self">self</span>, metadata: <span class="kw-2">&amp;mut </span>MetadataMap) {
+<a href=#86 id=86 data-nosnippet>86</a>        metadata.insert(CLIENT_SDK_TYPE_HEADER, <span class="self">self</span>.client_type.clone());
+<a href=#87 id=87 data-nosnippet>87</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(version) = <span class="kw-2">&amp;</span><span class="self">self</span>.version {
+<a href=#88 id=88 data-nosnippet>88</a>            metadata.insert(CLIENT_SDK_VERSION_HEADER, version.clone());
+<a href=#89 id=89 data-nosnippet>89</a>        }
+<a href=#90 id=90 data-nosnippet>90</a>    }
+<a href=#91 id=91 data-nosnippet>91</a>}
+<a href=#92 id=92 data-nosnippet>92</a>
+<a href=#93 id=93 data-nosnippet>93</a><span class="kw">impl </span>tonic::service::Interceptor <span class="kw">for </span>ClientIdentity {
+<a href=#94 id=94 data-nosnippet>94</a>    <span class="kw">fn </span>call(
+<a href=#95 id=95 data-nosnippet>95</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>,
+<a href=#96 id=96 data-nosnippet>96</a>        <span class="kw-2">mut </span>request: tonic::Request&lt;()&gt;,
+<a href=#97 id=97 data-nosnippet>97</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;tonic::Request&lt;()&gt;, tonic::Status&gt; {
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="self">self</span>.insert_into(request.metadata_mut());
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="prelude-val">Ok</span>(request)
+<a href=#100 id=100 data-nosnippet>100</a>    }
+<a href=#101 id=101 data-nosnippet>101</a>}
+<a href=#102 id=102 data-nosnippet>102</a>
+<a href=#103 id=103 data-nosnippet>103</a><span class="kw">impl </span>Default <span class="kw">for </span>ClientIdentity {
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#105 id=105 data-nosnippet>105</a>        <span class="self">Self</span>::new(ClientType::SuiCore, <span class="prelude-val">None</span>)
+<a href=#106 id=106 data-nosnippet>106</a>    }
+<a href=#107 id=107 data-nosnippet>107</a>}
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a><span class="doccomment">/// Converts the `client-sdk-type` header of a request into a label value from a fixed set.
+<a href=#110 id=110 data-nosnippet>110</a></span><span class="kw">pub fn </span>client_type_label(headers: <span class="kw-2">&amp;</span>HeaderMap) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#111 id=111 data-nosnippet>111</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(value) = headers.get(CLIENT_SDK_TYPE_HEADER) <span class="kw">else </span>{
+<a href=#112 id=112 data-nosnippet>112</a>        <span class="kw">return </span>LABEL_NONE;
+<a href=#113 id=113 data-nosnippet>113</a>    };
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="kw">let </span><span class="prelude-val">Ok</span>(value) = value.to_str() <span class="kw">else </span>{
+<a href=#115 id=115 data-nosnippet>115</a>        <span class="kw">return </span>LABEL_OTHER;
+<a href=#116 id=116 data-nosnippet>116</a>    };
+<a href=#117 id=117 data-nosnippet>117</a>    CLIENT_TYPE_ALLOWLIST
+<a href=#118 id=118 data-nosnippet>118</a>        .iter()
+<a href=#119 id=119 data-nosnippet>119</a>        .find(|allowed| <span class="kw-2">**</span>allowed == value)
+<a href=#120 id=120 data-nosnippet>120</a>        .copied()
+<a href=#121 id=121 data-nosnippet>121</a>        .unwrap_or(LABEL_OTHER)
+<a href=#122 id=122 data-nosnippet>122</a>}
+<a href=#123 id=123 data-nosnippet>123</a>
+<a href=#124 id=124 data-nosnippet>124</a><span class="doccomment">/// A labeler converts the `client-sdk-version` header of a request into a `major.minor` label
+<a href=#125 id=125 data-nosnippet>125</a>/// value.
+<a href=#126 id=126 data-nosnippet>126</a>///
+<a href=#127 id=127 data-nosnippet>127</a>/// A version is accepted only when its major version equals the server's major version and its
+<a href=#128 id=128 data-nosnippet>128</a>/// minor version lies within a window around the server's minor version. All other values become
+<a href=#129 id=129 data-nosnippet>129</a>/// `other`. The window moves with each server release, so the number of label values stays bounded
+<a href=#130 id=130 data-nosnippet>130</a>/// without a configured allowlist. SDK versions use a different numbering scheme and therefore
+<a href=#131 id=131 data-nosnippet>131</a>/// usually become `other`.
+<a href=#132 id=132 data-nosnippet>132</a></span><span class="kw">pub struct </span>ClientVersionLabeler {
+<a href=#133 id=133 data-nosnippet>133</a>    server_major: u64,
+<a href=#134 id=134 data-nosnippet>134</a>    lowest_minor: u64,
+<a href=#135 id=135 data-nosnippet>135</a>    <span class="doccomment">/// This vector holds the label value for each accepted minor version, starting at
+<a href=#136 id=136 data-nosnippet>136</a>    /// `lowest_minor`. The labels are built once so that labelling a request does not allocate.
+<a href=#137 id=137 data-nosnippet>137</a>    </span>labels: Vec&lt;String&gt;,
+<a href=#138 id=138 data-nosnippet>138</a>}
+<a href=#139 id=139 data-nosnippet>139</a>
+<a href=#140 id=140 data-nosnippet>140</a><span class="kw">impl </span>ClientVersionLabeler {
+<a href=#141 id=141 data-nosnippet>141</a>    <span class="doccomment">/// `server_version` is the release version of the server binary, e.g. `1.86.0`. If it cannot
+<a href=#142 id=142 data-nosnippet>142</a>    /// be parsed, every client version is labelled `other`.
+<a href=#143 id=143 data-nosnippet>143</a>    </span><span class="kw">pub fn </span>new(server_version: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#144 id=144 data-nosnippet>144</a>        <span class="kw">let </span><span class="prelude-val">Some</span>((server_major, server_minor)) = parse_major_minor(server_version) <span class="kw">else </span>{
+<a href=#145 id=145 data-nosnippet>145</a>            <span class="kw">return </span><span class="self">Self </span>{
+<a href=#146 id=146 data-nosnippet>146</a>                server_major: <span class="number">0</span>,
+<a href=#147 id=147 data-nosnippet>147</a>                lowest_minor: <span class="number">0</span>,
+<a href=#148 id=148 data-nosnippet>148</a>                labels: Vec::new(),
+<a href=#149 id=149 data-nosnippet>149</a>            };
+<a href=#150 id=150 data-nosnippet>150</a>        };
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="kw">let </span>lowest_minor = server_minor.saturating_sub(MAX_MINOR_VERSIONS_BEHIND);
+<a href=#152 id=152 data-nosnippet>152</a>        <span class="kw">let </span>highest_minor = server_minor.saturating_add(MAX_MINOR_VERSIONS_AHEAD);
+<a href=#153 id=153 data-nosnippet>153</a>        <span class="self">Self </span>{
+<a href=#154 id=154 data-nosnippet>154</a>            server_major,
+<a href=#155 id=155 data-nosnippet>155</a>            lowest_minor,
+<a href=#156 id=156 data-nosnippet>156</a>            labels: (lowest_minor..=highest_minor)
+<a href=#157 id=157 data-nosnippet>157</a>                .map(|minor| <span class="macro">format!</span>(<span class="string">"{server_major}.{minor}"</span>))
+<a href=#158 id=158 data-nosnippet>158</a>                .collect(),
+<a href=#159 id=159 data-nosnippet>159</a>        }
+<a href=#160 id=160 data-nosnippet>160</a>    }
+<a href=#161 id=161 data-nosnippet>161</a>
+<a href=#162 id=162 data-nosnippet>162</a>    <span class="kw">pub fn </span>label(<span class="kw-2">&amp;</span><span class="self">self</span>, headers: <span class="kw-2">&amp;</span>HeaderMap) -&gt; <span class="kw-2">&amp;</span>str {
+<a href=#163 id=163 data-nosnippet>163</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(value) = headers.get(CLIENT_SDK_VERSION_HEADER) <span class="kw">else </span>{
+<a href=#164 id=164 data-nosnippet>164</a>            <span class="kw">return </span>LABEL_NONE;
+<a href=#165 id=165 data-nosnippet>165</a>        };
+<a href=#166 id=166 data-nosnippet>166</a>        <span class="kw">let </span><span class="prelude-val">Some</span>((major, minor)) = value.to_str().ok().and_then(parse_major_minor) <span class="kw">else </span>{
+<a href=#167 id=167 data-nosnippet>167</a>            <span class="kw">return </span>LABEL_OTHER;
+<a href=#168 id=168 data-nosnippet>168</a>        };
+<a href=#169 id=169 data-nosnippet>169</a>        <span class="kw">if </span>major != <span class="self">self</span>.server_major {
+<a href=#170 id=170 data-nosnippet>170</a>            <span class="kw">return </span>LABEL_OTHER;
+<a href=#171 id=171 data-nosnippet>171</a>        }
+<a href=#172 id=172 data-nosnippet>172</a>        minor
+<a href=#173 id=173 data-nosnippet>173</a>            .checked_sub(<span class="self">self</span>.lowest_minor)
+<a href=#174 id=174 data-nosnippet>174</a>            .and_then(|offset| usize::try_from(offset).ok())
+<a href=#175 id=175 data-nosnippet>175</a>            .and_then(|offset| <span class="self">self</span>.labels.get(offset))
+<a href=#176 id=176 data-nosnippet>176</a>            .map_or(LABEL_OTHER, String::as_str)
+<a href=#177 id=177 data-nosnippet>177</a>    }
+<a href=#178 id=178 data-nosnippet>178</a>}
+<a href=#179 id=179 data-nosnippet>179</a>
+<a href=#180 id=180 data-nosnippet>180</a><span class="doccomment">/// Parses the leading `major.minor` of a version such as `1.86`, `1.86.0` or `1.86.0-abcdef`.
+<a href=#181 id=181 data-nosnippet>181</a>/// Each component must be a plain decimal number without a sign or leading zeros.
+<a href=#182 id=182 data-nosnippet>182</a></span><span class="kw">fn </span>parse_major_minor(version: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;(u64, u64)&gt; {
+<a href=#183 id=183 data-nosnippet>183</a>    <span class="kw">let </span>release = version
+<a href=#184 id=184 data-nosnippet>184</a>        .split_once(<span class="string">'-'</span>)
+<a href=#185 id=185 data-nosnippet>185</a>        .map_or(version, |(release, <span class="kw">_</span>)| release);
+<a href=#186 id=186 data-nosnippet>186</a>    <span class="kw">let </span><span class="kw-2">mut </span>parts = release.split(<span class="string">'.'</span>);
+<a href=#187 id=187 data-nosnippet>187</a>    <span class="kw">let </span>major = parse_version_component(parts.next()<span class="question-mark">?</span>)<span class="question-mark">?</span>;
+<a href=#188 id=188 data-nosnippet>188</a>    <span class="kw">let </span>minor = parse_version_component(parts.next()<span class="question-mark">?</span>)<span class="question-mark">?</span>;
+<a href=#189 id=189 data-nosnippet>189</a>    <span class="prelude-val">Some</span>((major, minor))
+<a href=#190 id=190 data-nosnippet>190</a>}
+<a href=#191 id=191 data-nosnippet>191</a>
+<a href=#192 id=192 data-nosnippet>192</a><span class="kw">fn </span>parse_version_component(component: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
+<a href=#193 id=193 data-nosnippet>193</a>    <span class="kw">let </span>is_canonical = !component.is_empty()
+<a href=#194 id=194 data-nosnippet>194</a>        &amp;&amp; component.bytes().all(|b| b.is_ascii_digit())
+<a href=#195 id=195 data-nosnippet>195</a>        &amp;&amp; (component == <span class="string">"0" </span>|| !component.starts_with(<span class="string">'0'</span>));
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="kw">if </span>is_canonical {
+<a href=#197 id=197 data-nosnippet>197</a>        component.parse().ok()
+<a href=#198 id=198 data-nosnippet>198</a>    } <span class="kw">else </span>{
+<a href=#199 id=199 data-nosnippet>199</a>        <span class="prelude-val">None
+<a href=#200 id=200 data-nosnippet>200</a>    </span>}
+<a href=#201 id=201 data-nosnippet>201</a>}
+<a href=#202 id=202 data-nosnippet>202</a>
+<a href=#203 id=203 data-nosnippet>203</a><span class="attr">#[cfg(test)]
+<a href=#204 id=204 data-nosnippet>204</a></span><span class="kw">mod </span>tests {
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#206 id=206 data-nosnippet>206</a>
+<a href=#207 id=207 data-nosnippet>207</a>    <span class="kw">fn </span>headers(client_type: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;, version: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; HeaderMap {
+<a href=#208 id=208 data-nosnippet>208</a>        <span class="kw">let </span><span class="kw-2">mut </span>headers = HeaderMap::new();
+<a href=#209 id=209 data-nosnippet>209</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(t) = client_type {
+<a href=#210 id=210 data-nosnippet>210</a>            headers.insert(CLIENT_SDK_TYPE_HEADER, t.parse().unwrap());
+<a href=#211 id=211 data-nosnippet>211</a>        }
+<a href=#212 id=212 data-nosnippet>212</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = version {
+<a href=#213 id=213 data-nosnippet>213</a>            headers.insert(CLIENT_SDK_VERSION_HEADER, v.parse().unwrap());
+<a href=#214 id=214 data-nosnippet>214</a>        }
+<a href=#215 id=215 data-nosnippet>215</a>        headers
+<a href=#216 id=216 data-nosnippet>216</a>    }
+<a href=#217 id=217 data-nosnippet>217</a>
+<a href=#218 id=218 data-nosnippet>218</a>    <span class="attr">#[test]
+<a href=#219 id=219 data-nosnippet>219</a>    </span><span class="kw">fn </span>client_type_label_is_bounded() {
+<a href=#220 id=220 data-nosnippet>220</a>        <span class="macro">assert_eq!</span>(client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">None</span>, <span class="prelude-val">None</span>)), LABEL_NONE);
+<a href=#221 id=221 data-nosnippet>221</a>        <span class="macro">assert_eq!</span>(
+<a href=#222 id=222 data-nosnippet>222</a>            client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">Some</span>(<span class="string">"fullnode"</span>), <span class="prelude-val">None</span>)),
+<a href=#223 id=223 data-nosnippet>223</a>            <span class="string">"fullnode"
+<a href=#224 id=224 data-nosnippet>224</a>        </span>);
+<a href=#225 id=225 data-nosnippet>225</a>        <span class="macro">assert_eq!</span>(
+<a href=#226 id=226 data-nosnippet>226</a>            client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">Some</span>(<span class="string">"sui-core"</span>), <span class="prelude-val">None</span>)),
+<a href=#227 id=227 data-nosnippet>227</a>            <span class="string">"sui-core"
+<a href=#228 id=228 data-nosnippet>228</a>        </span>);
+<a href=#229 id=229 data-nosnippet>229</a>        <span class="kw">for </span>allowed <span class="kw">in </span>CLIENT_TYPE_ALLOWLIST {
+<a href=#230 id=230 data-nosnippet>230</a>            <span class="macro">assert_eq!</span>(client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">Some</span>(allowed), <span class="prelude-val">None</span>)), <span class="kw-2">*</span>allowed);
+<a href=#231 id=231 data-nosnippet>231</a>        }
+<a href=#232 id=232 data-nosnippet>232</a>        <span class="macro">assert_eq!</span>(
+<a href=#233 id=233 data-nosnippet>233</a>            CLIENT_TYPE_ALLOWLIST,
+<a href=#234 id=234 data-nosnippet>234</a>            <span class="kw-2">&amp;</span>[
+<a href=#235 id=235 data-nosnippet>235</a>                <span class="string">"fullnode"</span>,
+<a href=#236 id=236 data-nosnippet>236</a>                <span class="string">"validator"</span>,
+<a href=#237 id=237 data-nosnippet>237</a>                <span class="string">"sui-core"</span>,
+<a href=#238 id=238 data-nosnippet>238</a>                <span class="string">"rust"</span>,
+<a href=#239 id=239 data-nosnippet>239</a>                <span class="string">"typescript"</span>,
+<a href=#240 id=240 data-nosnippet>240</a>                <span class="string">"python"
+<a href=#241 id=241 data-nosnippet>241</a>            </span>]
+<a href=#242 id=242 data-nosnippet>242</a>        );
+<a href=#243 id=243 data-nosnippet>243</a>        <span class="macro">assert_eq!</span>(
+<a href=#244 id=244 data-nosnippet>244</a>            client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">Some</span>(<span class="string">"Fullnode"</span>), <span class="prelude-val">None</span>)),
+<a href=#245 id=245 data-nosnippet>245</a>            LABEL_OTHER
+<a href=#246 id=246 data-nosnippet>246</a>        );
+<a href=#247 id=247 data-nosnippet>247</a>        <span class="macro">assert_eq!</span>(
+<a href=#248 id=248 data-nosnippet>248</a>            client_type_label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">Some</span>(<span class="string">"random-bot-12345"</span>), <span class="prelude-val">None</span>)),
+<a href=#249 id=249 data-nosnippet>249</a>            LABEL_OTHER
+<a href=#250 id=250 data-nosnippet>250</a>        );
+<a href=#251 id=251 data-nosnippet>251</a>    }
+<a href=#252 id=252 data-nosnippet>252</a>
+<a href=#253 id=253 data-nosnippet>253</a>    <span class="attr">#[test]
+<a href=#254 id=254 data-nosnippet>254</a>    </span><span class="kw">fn </span>client_version_label_is_bounded() {
+<a href=#255 id=255 data-nosnippet>255</a>        <span class="kw">let </span>labeler = ClientVersionLabeler::new(<span class="string">"1.86.0"</span>);
+<a href=#256 id=256 data-nosnippet>256</a>        <span class="kw">let </span>label = |v: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;| labeler.label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">None</span>, v)).to_string();
+<a href=#257 id=257 data-nosnippet>257</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">None</span>), LABEL_NONE);
+<a href=#258 id=258 data-nosnippet>258</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.86.0"</span>)), <span class="string">"1.86"</span>);
+<a href=#259 id=259 data-nosnippet>259</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.86.2-abcdef0"</span>)), <span class="string">"1.86"</span>);
+<a href=#260 id=260 data-nosnippet>260</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.80.1"</span>)), <span class="string">"1.80"</span>);
+<a href=#261 id=261 data-nosnippet>261</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.79.0"</span>)), LABEL_OTHER);
+<a href=#262 id=262 data-nosnippet>262</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.88.0"</span>)), <span class="string">"1.88"</span>);
+<a href=#263 id=263 data-nosnippet>263</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.89.0"</span>)), LABEL_OTHER);
+<a href=#264 id=264 data-nosnippet>264</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"2.86.0"</span>)), LABEL_OTHER);
+<a href=#265 id=265 data-nosnippet>265</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"garbage"</span>)), LABEL_OTHER);
+<a href=#266 id=266 data-nosnippet>266</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.999999999999999999999"</span>)), LABEL_OTHER);
+<a href=#267 id=267 data-nosnippet>267</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"+1.86.0"</span>)), LABEL_OTHER);
+<a href=#268 id=268 data-nosnippet>268</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.086.0"</span>)), LABEL_OTHER);
+<a href=#269 id=269 data-nosnippet>269</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1-86"</span>)), LABEL_OTHER);
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="macro">assert_eq!</span>(label(<span class="prelude-val">Some</span>(<span class="string">"1.86"</span>)), <span class="string">"1.86"</span>);
+<a href=#271 id=271 data-nosnippet>271</a>    }
+<a href=#272 id=272 data-nosnippet>272</a>
+<a href=#273 id=273 data-nosnippet>273</a>    <span class="attr">#[test]
+<a href=#274 id=274 data-nosnippet>274</a>    </span><span class="kw">fn </span>version_window_starts_at_zero_for_low_server_minor() {
+<a href=#275 id=275 data-nosnippet>275</a>        <span class="kw">let </span>labeler = ClientVersionLabeler::new(<span class="string">"2.3.0"</span>);
+<a href=#276 id=276 data-nosnippet>276</a>        <span class="kw">let </span>label = |v: <span class="kw-2">&amp;</span>str| labeler.label(<span class="kw-2">&amp;</span>headers(<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(v))).to_string();
+<a href=#277 id=277 data-nosnippet>277</a>        <span class="macro">assert_eq!</span>(label(<span class="string">"2.0.0"</span>), <span class="string">"2.0"</span>);
+<a href=#278 id=278 data-nosnippet>278</a>        <span class="macro">assert_eq!</span>(label(<span class="string">"2.3.1"</span>), <span class="string">"2.3"</span>);
+<a href=#279 id=279 data-nosnippet>279</a>        <span class="macro">assert_eq!</span>(label(<span class="string">"2.5.0"</span>), <span class="string">"2.5"</span>);
+<a href=#280 id=280 data-nosnippet>280</a>        <span class="macro">assert_eq!</span>(label(<span class="string">"2.6.0"</span>), LABEL_OTHER);
+<a href=#281 id=281 data-nosnippet>281</a>        <span class="macro">assert_eq!</span>(label(<span class="string">"1.99.0"</span>), LABEL_OTHER);
+<a href=#282 id=282 data-nosnippet>282</a>    }
+<a href=#283 id=283 data-nosnippet>283</a>
+<a href=#284 id=284 data-nosnippet>284</a>    <span class="attr">#[test]
+<a href=#285 id=285 data-nosnippet>285</a>    </span><span class="kw">fn </span>server_version_with_git_revision_is_parsed() {
+<a href=#286 id=286 data-nosnippet>286</a>        <span class="kw">let </span>headers = headers(<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="string">"1.86.1"</span>));
+<a href=#287 id=287 data-nosnippet>287</a>        <span class="macro">assert_eq!</span>(
+<a href=#288 id=288 data-nosnippet>288</a>            ClientVersionLabeler::new(<span class="string">"1.86.0-abcdef0"</span>).label(<span class="kw-2">&amp;</span>headers),
+<a href=#289 id=289 data-nosnippet>289</a>            <span class="string">"1.86"
+<a href=#290 id=290 data-nosnippet>290</a>        </span>);
+<a href=#291 id=291 data-nosnippet>291</a>        <span class="macro">assert_eq!</span>(
+<a href=#292 id=292 data-nosnippet>292</a>            ClientVersionLabeler::new(<span class="string">"unknown"</span>).label(<span class="kw-2">&amp;</span>headers),
+<a href=#293 id=293 data-nosnippet>293</a>            LABEL_OTHER
+<a href=#294 id=294 data-nosnippet>294</a>        );
+<a href=#295 id=295 data-nosnippet>295</a>    }
+<a href=#296 id=296 data-nosnippet>296</a>
+<a href=#297 id=297 data-nosnippet>297</a>    <span class="attr">#[test]
+<a href=#298 id=298 data-nosnippet>298</a>    </span><span class="kw">fn </span>identity_inserts_headers() {
+<a href=#299 id=299 data-nosnippet>299</a>        <span class="kw">let </span><span class="kw-2">mut </span>metadata = MetadataMap::new();
+<a href=#300 id=300 data-nosnippet>300</a>        ClientIdentity::new(ClientType::Fullnode, <span class="prelude-val">Some</span>(<span class="string">"1.86.0"</span>)).insert_into(<span class="kw-2">&amp;mut </span>metadata);
+<a href=#301 id=301 data-nosnippet>301</a>        <span class="macro">assert_eq!</span>(metadata.get(CLIENT_SDK_TYPE_HEADER).unwrap(), <span class="string">"fullnode"</span>);
+<a href=#302 id=302 data-nosnippet>302</a>        <span class="macro">assert_eq!</span>(metadata.get(CLIENT_SDK_VERSION_HEADER).unwrap(), <span class="string">"1.86"</span>);
+<a href=#303 id=303 data-nosnippet>303</a>
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="kw">let </span><span class="kw-2">mut </span>metadata = MetadataMap::new();
+<a href=#305 id=305 data-nosnippet>305</a>        ClientIdentity::new(ClientType::Fullnode, <span class="prelude-val">Some</span>(<span class="string">"not-a-version"</span>)).insert_into(<span class="kw-2">&amp;mut </span>metadata);
+<a href=#306 id=306 data-nosnippet>306</a>        <span class="macro">assert!</span>(metadata.get(CLIENT_SDK_VERSION_HEADER).is_none());
+<a href=#307 id=307 data-nosnippet>307</a>
+<a href=#308 id=308 data-nosnippet>308</a>        <span class="kw">let </span><span class="kw-2">mut </span>metadata = MetadataMap::new();
+<a href=#309 id=309 data-nosnippet>309</a>        ClientIdentity::default().insert_into(<span class="kw-2">&amp;mut </span>metadata);
+<a href=#310 id=310 data-nosnippet>310</a>        <span class="macro">assert_eq!</span>(metadata.get(CLIENT_SDK_TYPE_HEADER).unwrap(), <span class="string">"sui-core"</span>);
+<a href=#311 id=311 data-nosnippet>311</a>        <span class="macro">assert!</span>(metadata.get(CLIENT_SDK_VERSION_HEADER).is_none());
+<a href=#312 id=312 data-nosnippet>312</a>    }
+<a href=#313 id=313 data-nosnippet>313</a>
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="attr">#[test]
+<a href=#315 id=315 data-nosnippet>315</a>    </span><span class="kw">fn </span>interceptor_attaches_identity() {
+<a href=#316 id=316 data-nosnippet>316</a>        <span class="kw">use </span>tonic::service::Interceptor;
+<a href=#317 id=317 data-nosnippet>317</a>
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">let </span><span class="kw-2">mut </span>identity = ClientIdentity::new(ClientType::Validator, <span class="prelude-val">Some</span>(<span class="string">"1.86.0"</span>));
+<a href=#319 id=319 data-nosnippet>319</a>        <span class="kw">let </span>request = identity.call(tonic::Request::new(())).unwrap();
+<a href=#320 id=320 data-nosnippet>320</a>        <span class="macro">assert_eq!</span>(
+<a href=#321 id=321 data-nosnippet>321</a>            request.metadata().get(CLIENT_SDK_TYPE_HEADER).unwrap(),
+<a href=#322 id=322 data-nosnippet>322</a>            <span class="string">"validator"
+<a href=#323 id=323 data-nosnippet>323</a>        </span>);
+<a href=#324 id=324 data-nosnippet>324</a>        <span class="macro">assert_eq!</span>(
+<a href=#325 id=325 data-nosnippet>325</a>            request.metadata().get(CLIENT_SDK_VERSION_HEADER).unwrap(),
+<a href=#326 id=326 data-nosnippet>326</a>            <span class="string">"1.86"
+<a href=#327 id=327 data-nosnippet>327</a>        </span>);
+<a href=#328 id=328 data-nosnippet>328</a>    }
+<a href=#329 id=329 data-nosnippet>329</a>}
+</code></pre></div></section></main></body></html>
