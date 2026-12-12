@@ -856,6 +856,18 @@ struct FaucetResponse {
     error: Option<String>,
 }
 
+impl FaucetResponse {
+    fn check_status(self, status: StatusCode) -> anyhow::Result<()> {
+        if let Some(err) = self.error {
+            bail!("Faucet request was unsuccessful: {err}");
+        }
+        if !status.is_success() {
+            bail!("Faucet request was unsuccessful: {status}");
+        }
+        Ok(())
+    }
+}
+
 /// The protocol limits that bound how many coins a single transaction can drain.
 struct CoinLimits {
     /// Maximum number of objects a gas payment may contain.
@@ -3113,22 +3125,16 @@ async fn request_tokens_without_pow(address: SuiAddress, url: String) -> Result<
         .await?;
 
     match resp.status() {
-        StatusCode::ACCEPTED | StatusCode::CREATED | StatusCode::OK => {
+        status @ (StatusCode::ACCEPTED | StatusCode::CREATED | StatusCode::OK) => {
             let faucet_resp: FaucetResponse = resp.json().await?;
-
-            if let Some(err) = faucet_resp.error {
-                bail!("Faucet request was unsuccessful: {err}")
-            } else {
-                println!(
-                    "Request successful. It can take up to 1 minute to get the coin. Run sui client gas to check your gas coins."
-                );
-            }
+            faucet_resp.check_status(status)?;
+            println!(
+                "Request successful. It can take up to 1 minute to get the coin. Run sui client gas to check your gas coins."
+            );
         }
         StatusCode::BAD_REQUEST => {
             let faucet_resp: FaucetResponse = resp.json().await?;
-            if let Some(err) = faucet_resp.error {
-                bail!("Faucet request was unsuccessful. {err}");
-            }
+            faucet_resp.check_status(StatusCode::BAD_REQUEST)?;
         }
         StatusCode::TOO_MANY_REQUESTS => {
             bail!(
@@ -4578,6 +4584,34 @@ fn find_faucet_url(rpc: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faucet_bad_request_is_an_error_without_a_message() {
+        for body in ["{}", r#"{"error":null}"#] {
+            let response: FaucetResponse = serde_json::from_str(body).unwrap();
+            let error = response.check_status(StatusCode::BAD_REQUEST).unwrap_err();
+            assert!(error.to_string().contains("400 Bad Request"), "{error}");
+        }
+    }
+
+    #[test]
+    fn faucet_error_message_is_preserved() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::OK] {
+            let response: FaucetResponse =
+                serde_json::from_str(r#"{"error":"invalid recipient"}"#).unwrap();
+            let error = response.check_status(status).unwrap_err();
+            assert!(error.to_string().contains("invalid recipient"), "{error}");
+        }
+    }
+
+    #[test]
+    fn faucet_success_status_without_error_remains_successful() {
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::ACCEPTED] {
+            let response: FaucetResponse = serde_json::from_str("{}").unwrap();
+            assert!(response.check_status(status).is_ok());
+        }
+    }
+
 
     #[test]
     fn protocol_config_out_of_range_errors_instead_of_panicking() {
