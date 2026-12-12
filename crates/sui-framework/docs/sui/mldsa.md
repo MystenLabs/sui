@@ -45,6 +45,8 @@ A Sui ML-DSA-65 account signature is serialized as
 <code>0x07 || signature (3309 bytes) || public_key (1952 bytes)</code>, so split it before calling this.
 It signs <code>blake2b256(intent || <a href="../sui/bcs.md#sui_bcs">bcs</a>(value))</code>, not the raw value, so pass that digest as <code>msg</code>;
 for a personal message, <code>intent</code> is <code>x"030000"</code>.
+The account's address is <code>blake2b256(0x07 || public_key)</code>. Check that it is the address you
+expect, since anyone can make a valid signature with a key of their own.
 
 ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
 same key and message. Do not use signature bytes as an identifier or a replay key.

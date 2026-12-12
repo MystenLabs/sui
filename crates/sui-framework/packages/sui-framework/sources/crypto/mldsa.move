@@ -21,6 +21,8 @@ const ENotSupported: u64 = 0; // Operation is not supported by the network.
 /// `0x07 || signature (3309 bytes) || public_key (1952 bytes)`, so split it before calling this.
 /// It signs `blake2b256(intent || bcs(value))`, not the raw value, so pass that digest as `msg`;
 /// for a personal message, `intent` is `x"030000"`.
+/// The account's address is `blake2b256(0x07 || public_key)`. Check that it is the address you
+/// expect, since anyone can make a valid signature with a key of their own.
 ///
 /// ML-DSA signing is randomized by default, so a signer can produce many valid signatures for the
 /// same key and message. Do not use signature bytes as an identifier or a replay key.
