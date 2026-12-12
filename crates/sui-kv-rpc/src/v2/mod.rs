@@ -302,12 +302,11 @@ pub(crate) mod test_utils {
         epoch: u64::MAX,
     };
 
-    /// The alpha features of a replica that serves `at_checkpoint` and `max_version` object
-    /// reads, `ListObjectVersions` and the running epoch's `GetEpoch.system_state`, and nothing
-    /// else alpha.
-    pub(crate) const OBJECT_AT_CHECKPOINT: AlphaFeatures = AlphaFeatures {
-        object_at_checkpoint: true,
+    /// The alpha features of a replica that serves object reads from `objects_v2` and the version
+    /// index, and nothing else alpha.
+    pub(crate) const OBJECTS_V2: AlphaFeatures = AlphaFeatures {
         protocol_configs_v2: false,
+        objects_v2: true,
     };
 
     /// A package resolver with no packages, for tests that render no Move values.
@@ -584,9 +583,9 @@ pub(crate) mod test_utils {
         }
     }
 
-    /// Write `id`'s history, `(checkpoint, version, status)` for each change in order, to both
-    /// the `objects` table (a live row or a tombstone) and the `object_versions_by_checkpoint`
-    /// index.
+    /// Write `id`'s history, `(checkpoint, version, status)` for each change in order, to the
+    /// `objects` table (a live row or a tombstone), the `object_versions_by_checkpoint` index, and
+    /// the `objects_v2` table, with the row's cells timestamped by its checkpoint.
     pub(crate) async fn insert_history(
         mock: &MockBigtableServer,
         id: ObjectID,
@@ -611,6 +610,13 @@ pub(crate) mod test_utils {
                 .unwrap()[..1]
                     .to_vec(),
             };
+            mock.insert_row_at(
+                sui_kvstore::tables::objects_v2::NAME,
+                sui_kvstore::tables::objects_v2::encode_key(&ObjectKey(id, version)),
+                cells.clone(),
+                checkpoint_cell_timestamp_micros(checkpoint),
+            )
+            .await;
             mock.insert_row(
                 objects::NAME,
                 objects::encode_key(&ObjectKey(id, version)),
@@ -624,6 +630,12 @@ pub(crate) mod test_utils {
             )
             .await;
         }
+    }
+
+    /// The timestamp, in microseconds, of the cells the `objects_v2` pipeline writes in
+    /// `checkpoint`.
+    pub(crate) fn checkpoint_cell_timestamp_micros(checkpoint: u64) -> i64 {
+        sui_kvstore::tables::checkpoint_cell_timestamp_micros(checkpoint).unwrap()
     }
 
     pub(crate) fn ascending_options() -> QueryOptions {
@@ -699,7 +711,8 @@ pub(crate) mod test_utils {
         let metrics = KvRpcMetrics::new(&registry);
         let client =
             BigTableClient::new(inner.clone(), 2, metrics.bigtable_limiter.clone(), method);
-        let package_store: Arc<dyn PackageStore> = Arc::new(BigTablePackageStore::new(inner));
+        let package_store: Arc<dyn PackageStore> =
+            Arc::new(BigTablePackageStore::new(inner, false));
         let package_resolver = Arc::new(Resolver::new(package_store));
 
         let method_config = LedgerHistoryMethodConfig {

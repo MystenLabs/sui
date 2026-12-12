@@ -17,9 +17,9 @@ use sui_kvstore::CHECKPOINTS_BY_DIGEST_PIPELINE;
 use sui_kvstore::CHECKPOINTS_PIPELINE;
 use sui_kvstore::EPOCH_END_PIPELINE;
 use sui_kvstore::EPOCH_START_PIPELINE;
-use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
 use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::OBJECTS_PIPELINE;
+use sui_kvstore::OBJECTS_V2_PIPELINE;
 use sui_kvstore::PACKAGES_BY_CHECKPOINT_PIPELINE;
 use sui_kvstore::PACKAGES_BY_ID_PIPELINE;
 use sui_kvstore::PACKAGES_PIPELINE;
@@ -31,14 +31,15 @@ use sui_kvstore::TX_SEQ_DIGEST_PIPELINE;
 use crate::AlphaFeatures;
 
 /// A kvstore pipeline kv-rpc reads, named after the table it writes. `TransactionBitmap` and
-/// `EventBitmap` stand for the pipelines of the configured [`BitmapSchema`].
+/// `EventBitmap` stand for the pipelines of the configured [`BitmapSchema`], and `Objects` for the
+/// pipeline of the objects table the replica reads: `kvstore_objects_v2` with
+/// [`AlphaFeatures::objects_v2`], else `kvstore_objects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::VariantArray)]
 pub(crate) enum Pipeline {
     Checkpoints,
     CheckpointsByDigest,
     Transactions,
     Objects,
-    ObjectTombstones,
     ObjectVersionsByCheckpoint,
     EpochStart,
     EpochEnd,
@@ -66,17 +67,23 @@ impl Pipeline {
     ) -> Option<&'static str> {
         let [transaction_bitmap, event_bitmap] = sui_kvstore::bitmap_index_pipelines(bitmap_schema);
         let AlphaFeatures {
-            object_at_checkpoint,
             protocol_configs_v2,
+            objects_v2,
         } = alpha_features;
         let (name, served) = match self {
             Self::Checkpoints => (CHECKPOINTS_PIPELINE, true),
             Self::CheckpointsByDigest => (CHECKPOINTS_BY_DIGEST_PIPELINE, true),
             Self::Transactions => (TRANSACTIONS_PIPELINE, true),
-            Self::Objects => (OBJECTS_PIPELINE, true),
-            Self::ObjectTombstones => (OBJECT_TOMBSTONES_PIPELINE, object_at_checkpoint),
+            Self::Objects => {
+                let name = if objects_v2 {
+                    OBJECTS_V2_PIPELINE
+                } else {
+                    OBJECTS_PIPELINE
+                };
+                (name, true)
+            }
             Self::ObjectVersionsByCheckpoint => {
-                (OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, object_at_checkpoint)
+                (OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE, objects_v2)
             }
             Self::EpochStart => (EPOCH_START_PIPELINE, true),
             Self::EpochEnd => (EPOCH_END_PIPELINE, true),
@@ -268,7 +275,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let alpha = [
-            Pipeline::ObjectTombstones,
             Pipeline::ObjectVersionsByCheckpoint,
             Pipeline::ProtocolConfigsV2,
         ];
@@ -280,28 +286,38 @@ mod tests {
     }
 
     /// A snapshot needs a watermark for every served pipeline, and ignores pipelines the replica
-    /// does not serve.
+    /// does not serve: the objects table it does not read, and the alpha pipelines it does not
+    /// serve.
     #[test]
     fn watermarks_need_every_served_pipeline() {
-        let served = ServedPipelines::new(BitmapSchema::V1, AlphaFeatures::default());
         let at = |checkpoint| Watermark {
             checkpoint,
             epoch: 0,
             timestamp_ms: 0,
         };
-
+        let served = ServedPipelines::new(BitmapSchema::V1, AlphaFeatures::default());
         assert_eq!(
             served.watermarks(|name| (name != EPOCH_END_PIPELINE).then_some(at(5))),
             Err(vec![EPOCH_END_PIPELINE])
         );
-        let watermarks = served
-            .watermarks(|name| match name {
-                OBJECTS_PIPELINE => Some(at(3)),
-                OBJECT_TOMBSTONES_PIPELINE => panic!("unserved pipeline {name} was asked for"),
-                _ => Some(at(5)),
-            })
-            .expect("every served pipeline has a watermark");
-        assert_eq!(watermarks.len(), Pipeline::ALL.len() - 3);
+
+        for (alpha_features, unread, unserved) in [
+            (AlphaFeatures::default(), OBJECTS_V2_PIPELINE, 2),
+            (AlphaFeatures::all(), OBJECTS_PIPELINE, 0),
+        ] {
+            let served = ServedPipelines::new(BitmapSchema::V1, alpha_features);
+            let watermarks = served
+                .watermarks(|name| {
+                    assert_ne!(name, unread, "unserved pipeline {name} was asked for");
+                    Some(at(5))
+                })
+                .expect("every served pipeline has a watermark");
+            assert_eq!(
+                watermarks.len(),
+                Pipeline::ALL.len() - unserved,
+                "{alpha_features:?}"
+            );
+        }
     }
 
     /// A request is served at the lowest watermark of the pipelines it reads, counting only the
@@ -323,10 +339,10 @@ mod tests {
                 timestamp_ms: 52_000,
             }
         );
-        // The object tombstones pipeline is not served without `object_at_checkpoint`.
+        // The version index is not served without `objects_v2`.
         assert_eq!(
             watermarks
-                .watermark(&[Pipeline::Objects, Pipeline::ObjectTombstones])
+                .watermark(&[Pipeline::Objects, Pipeline::ObjectVersionsByCheckpoint])
                 .checkpoint,
             60
         );

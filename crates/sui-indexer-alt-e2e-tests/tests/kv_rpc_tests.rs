@@ -144,16 +144,16 @@ struct CheckpointsResult {
 fn request_ordering(options: Option<&QueryOptions>) -> Ordering {
     options.map(|o| o.ordering()).unwrap_or(Ordering::Ascending)
 }
-/// A cluster whose kv-rpc server serves the List APIs, and `at_checkpoint` and `max_version`
-/// object reads. The object reads are off by default, matching production, so every test in
-/// this file opts in.
+/// A cluster whose kv-rpc server serves the List APIs, and the object reads and listings of
+/// `objects_v2`. `objects_v2` is off by default, matching production, so every test in this file
+/// opts in.
 async fn list_api_cluster() -> FullCluster {
     list_api_cluster_with_config(KvRpcConfig::default()).await
 }
 
 /// [`list_api_cluster`] for tests that also need to tune the kv-rpc config.
 async fn list_api_cluster_with_config(mut kv_rpc_config: KvRpcConfig) -> FullCluster {
-    kv_rpc_config.enable_object_at_checkpoint = Some(true);
+    kv_rpc_config.enable_objects_v2 = Some(true);
     FullCluster::new_with_configs(
         Simulacrum::new(),
         OffchainClusterConfig {
@@ -1873,17 +1873,65 @@ async fn test_get_object_at_checkpoint() {
     );
 }
 
-/// `at_checkpoint` reads are off by default: kv-rpc refuses them as `Unimplemented` /
+/// Without `objects_v2`, which is off by default, kv-rpc serves latest and exact-version reads
+/// from the `objects` table, with a version-only read mask or one that needs the object, through
+/// `GetObject` and `BatchGetObjects`. It refuses `at_checkpoint` reads as `Unimplemented` /
 /// `NOT_SERVED_HERE` with cause `disabled_by_config`, failing a whole batch that contains one.
 #[tokio::test]
-async fn test_get_object_at_checkpoint_disabled_by_default() {
+async fn test_object_reads_without_objects_v2() {
     let mut cluster = FullCluster::new().await.unwrap();
     let (_, _, gas) = cluster.funded_account(DEFAULT_GAS_BUDGET).unwrap();
     let checkpoint = cluster.create_checkpoint().await.sequence_number;
+    wait_for_kv_checkpoint(&cluster, checkpoint).await;
 
     let mut client = LedgerServiceClient::connect(cluster.kv_rpc_url().to_string())
         .await
         .unwrap();
+
+    for paths in [
+        &["object_id", "version"][..],
+        &["object_id", "version", "digest"],
+    ] {
+        let expected_digest = (paths.len() == 3).then(|| gas.2.to_string());
+        let requests = [None, Some(gas.1.value())].map(|version| {
+            let mut req = object_request(gas.0, version, None);
+            req.read_mask = Some(FieldMask::from_paths(paths));
+            req
+        });
+        for req in &requests {
+            let object = client
+                .get_object(req.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .object
+                .unwrap();
+            assert_eq!(object.version, Some(gas.1.value()), "{req:?}");
+            assert_eq!(object.digest, expected_digest, "{req:?}");
+        }
+        let mut batch = batch_request(
+            requests
+                .iter()
+                .map(|req| {
+                    let mut req = req.clone();
+                    req.read_mask = None;
+                    req
+                })
+                .collect(),
+        );
+        batch.read_mask = Some(FieldMask::from_paths(paths));
+        let objects = client
+            .batch_get_objects(batch)
+            .await
+            .unwrap()
+            .into_inner()
+            .objects;
+        assert_eq!(objects.len(), 2);
+        for item in &objects {
+            assert_eq!(item.object().version, Some(gas.1.value()), "{item:?}");
+            assert_eq!(item.object().digest, expected_digest, "{item:?}");
+        }
+    }
 
     let err = client
         .get_object(object_request(gas.0, None, Some(checkpoint)))
@@ -8563,11 +8611,11 @@ async fn test_get_epoch_serves_the_running_epochs_system_state() {
     );
 }
 
-/// Without `at_checkpoint` object reads (off by default), the running epoch's `system_state` is
-/// `UNIMPLEMENTED` / `NOT_SERVED_HERE` with cause `disabled_by_config`. Its `committee` and the
-/// default read mask come from stored rows and are still served.
+/// Without `objects_v2` (off by default), the running epoch's `system_state` is `UNIMPLEMENTED` /
+/// `NOT_SERVED_HERE` with cause `disabled_by_config`. Its `committee` and the default read mask
+/// come from stored rows and are still served.
 #[tokio::test]
-async fn test_get_epoch_running_system_state_needs_object_at_checkpoint_reads() {
+async fn test_get_epoch_running_system_state_needs_objects_v2() {
     let mut cluster = FullCluster::new().await.expect("Failed to create cluster");
     cluster.advance_epoch();
     cluster.create_checkpoint().await;
@@ -8578,7 +8626,7 @@ async fn test_get_epoch_running_system_state_needs_object_at_checkpoint_reads() 
     let status = client
         .get_epoch(latest_epoch_request(&["system_state"]))
         .await
-        .expect_err("the running epoch's system_state needs at_checkpoint reads");
+        .expect_err("the running epoch's system_state needs objects_v2");
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
     let error_info = sui_rpc::proto::google::rpc::Status::decode(status.details())
         .unwrap()
@@ -8597,7 +8645,7 @@ async fn test_get_epoch_running_system_state_needs_object_at_checkpoint_reads() 
     let running = client
         .get_epoch(latest_epoch_request(&["epoch", "committee"]))
         .await
-        .expect("committee is served without at_checkpoint reads")
+        .expect("committee is served without objects_v2")
         .into_inner()
         .epoch
         .unwrap();
@@ -8606,5 +8654,5 @@ async fn test_get_epoch_running_system_state_needs_object_at_checkpoint_reads() 
     client
         .get_epoch(sui_rpc::proto::sui::rpc::v2::GetEpochRequest::latest())
         .await
-        .expect("the default read mask is served without at_checkpoint reads");
+        .expect("the default read mask is served without objects_v2");
 }
