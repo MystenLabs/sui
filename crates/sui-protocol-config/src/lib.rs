@@ -1467,6 +1467,27 @@ struct FeatureFlags {
     // shared input.
     #[serde(skip_serializing_if = "is_false")]
     enable_coin_regulation: bool,
+
+    // If true, consensus and the consensus address prober take the certificate of a key other
+    // than the network key from a validator with that key on record in the consensus committee,
+    // and nothing else from it. A validator with a `pq-network-key` (ML-DSA-44) shows its own
+    // while it's the key on record for it. Validator gRPC stays on the network keys. A peer
+    // without this still connects, on the certificates of the network keys.
+    // Nothing fills the committee's records yet, so with this on every node still shows the
+    // certificate of its network key. Consensus, the prober and a node's validator clients read
+    // this flag every epoch. The validator gRPC server reads it when it is built and keeps that
+    // for as long as it runs.
+    #[serde(skip_serializing_if = "is_false")]
+    tls_pq_auth: bool,
+
+    // If true, consensus and the consensus address prober also refuse the certificate of every
+    // validator's network key. A validator then gets in only on the certificate of the key on
+    // record for it, and one without a key on record is left out of consensus. For once Ed25519
+    // can't be trusted: turn it on only when validators without a key on record hold less than
+    // a third of the stake, or consensus stops. Observers and validator gRPC stay on the network
+    // keys. Read every epoch. Not used without `tls_pq_auth`.
+    #[serde(skip_serializing_if = "is_false")]
+    tls_pq_auth_only: bool,
 }
 
 fn is_false(b: &bool) -> bool {

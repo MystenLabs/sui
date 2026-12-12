@@ -25,7 +25,24 @@ use shared_crypto::intent::INTENT_PREFIX_LENGTH;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NetworkPublicKey(ed25519::Ed25519PublicKey);
 pub struct NetworkPrivateKey(ed25519::Ed25519PrivateKey);
-pub struct NetworkKeyPair(ed25519::Ed25519KeyPair);
+pub struct NetworkKeyPair(ed25519::Ed25519KeyPair, Option<PqNetworkKey>);
+
+/// Post-quantum key that goes with the network key. The variant names the scheme.
+// ML-DSA-44 is the one scheme for now. Another one is a new variant here, in the node config
+// and in `sui_tls::AuthPrivateKey`.
+// No Debug and no serde on purpose: this is a private key.
+#[derive(Clone)]
+pub enum PqNetworkKey {
+    /// ML-DSA-44 (FIPS 204) seed.
+    MlDsa44([u8; 32]),
+}
+
+/// Public key of a [`PqNetworkKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PqNetworkPublicKey {
+    /// ML-DSA-44 (FIPS 204) public key, the raw 1312 bytes.
+    MlDsa44(Vec<u8>),
+}
 
 impl NetworkPublicKey {
     pub fn new(key: ed25519::Ed25519PublicKey) -> Self {
@@ -49,11 +66,20 @@ impl NetworkPrivateKey {
 
 impl NetworkKeyPair {
     pub fn new(keypair: ed25519::Ed25519KeyPair) -> Self {
-        Self(keypair)
+        Self(keypair, None)
     }
 
     pub fn generate<R: rand::Rng + fastcrypto::traits::AllowedRng>(rng: &mut R) -> Self {
-        Self(ed25519::Ed25519KeyPair::generate(rng))
+        Self(ed25519::Ed25519KeyPair::generate(rng), None)
+    }
+
+    pub fn with_pq_key(mut self, pq_key: Option<PqNetworkKey>) -> Self {
+        self.1 = pq_key;
+        self
+    }
+
+    pub fn pq_key(&self) -> Option<&PqNetworkKey> {
+        self.1.as_ref()
     }
 
     pub fn public(&self) -> NetworkPublicKey {
@@ -71,7 +97,7 @@ impl NetworkKeyPair {
 
 impl Clone for NetworkKeyPair {
     fn clone(&self) -> Self {
-        Self(self.0.copy())
+        Self(self.0.copy(), self.1.clone())
     }
 }
 

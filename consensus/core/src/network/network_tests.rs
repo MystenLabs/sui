@@ -1,10 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use consensus_config::NetworkKeyPair;
+use consensus_config::{NetworkKeyPair, PqNetworkKey, PqNetworkPublicKey};
 use consensus_types::block::Round;
 use futures::StreamExt as _;
 use parking_lot::Mutex;
@@ -58,15 +58,34 @@ fn service_with_own_blocks() -> Arc<Mutex<TestService>> {
 #[tokio::test]
 async fn send_and_receive_blocks_with_auth(
     #[values(TonicManagerBuilder {})] manager_builder: impl ManagerBuilder,
+    #[values(false, true)] post_quantum: bool,
 ) {
-    let (context, keys) = Context::new_for_test(4);
+    let (mut context, keys) = Context::new_for_test(4);
+    context
+        .protocol_config
+        .set_tls_pq_auth_for_testing(post_quantum);
+    // Authorities 0 and 1 have an ML-DSA key. With `post_quantum` only 0's is on record, so 0
+    // shows an ML-DSA cert and 1 an Ed25519 one.
+    let (pq_key_0, pq_key_1) = (
+        PqNetworkKey::MlDsa44([7; 32]),
+        PqNetworkKey::MlDsa44([8; 32]),
+    );
+    let network_keypair_0 = keys[0].0.clone().with_pq_key(Some(pq_key_0));
+    let network_keypair_1 = keys[1].0.clone().with_pq_key(Some(pq_key_1));
+    if post_quantum {
+        let sui_tls::AuthPublicKey::MlDsa44(public_key) =
+            sui_tls::AuthPrivateKey::MlDsa44([7; 32]).public_key();
+        let recorded =
+            BTreeMap::from([(keys[0].0.public(), PqNetworkPublicKey::MlDsa44(public_key))]);
+        context.committee = context.committee.clone().with_pq_network_keys(&recorded);
+    }
 
     let context_0 = Arc::new(
         context
             .clone()
             .with_authority_index(context.committee.to_authority_index(0).unwrap()),
     );
-    let mut manager_0 = manager_builder.build(context_0.clone(), keys[0].0.clone());
+    let mut manager_0 = manager_builder.build(context_0.clone(), network_keypair_0);
     let client_0 = manager_0.validator_client();
     let service_0 = service_with_own_blocks();
     manager_0.start_validator_server(service_0.clone()).await;
@@ -76,7 +95,7 @@ async fn send_and_receive_blocks_with_auth(
             .clone()
             .with_authority_index(context.committee.to_authority_index(1).unwrap()),
     );
-    let mut manager_1 = manager_builder.build(context_1.clone(), keys[1].0.clone());
+    let mut manager_1 = manager_builder.build(context_1.clone(), network_keypair_1);
     let client_1 = manager_1.validator_client();
     let service_1 = service_with_own_blocks();
     manager_1.start_validator_server(service_1.clone()).await;
@@ -122,7 +141,10 @@ async fn send_and_receive_blocks_with_auth(
 
     // `Committee` is generated with the same random seed in Context::new_for_test(),
     // so the first 4 authorities are the same.
-    let (context_4, keys_4) = Context::new_for_test(5);
+    let (mut context_4, keys_4) = Context::new_for_test(5);
+    context_4
+        .protocol_config
+        .set_tls_pq_auth_for_testing(post_quantum);
     let context_4 = Arc::new(
         context_4
             .clone()
@@ -132,6 +154,13 @@ async fn send_and_receive_blocks_with_auth(
     let client_4 = manager_4.validator_client();
     let service_4 = service_with_own_blocks();
     manager_4.start_validator_server(service_4.clone()).await;
+
+    // context_4 picked fresh ports, so point client_4 at the servers started above.
+    for index in [0, 1] {
+        let index = context.committee.to_authority_index(index).unwrap();
+        let address = context.committee.authority(index).address.clone();
+        manager_4.update_peer_address(index, Some(address));
+    }
 
     // client_4 should not be able to reach service_0 or service_1, because of the
     // AllowedPeers filter.
@@ -157,6 +186,55 @@ async fn send_and_receive_blocks_with_auth(
             .await
             .is_err()
     );
+}
+
+/// With `tls_pq_auth_only`, validators with a key on record still reach each other, and one
+/// without a key on record reaches no one and no one reaches it.
+#[tokio::test]
+async fn pq_auth_only_leaves_out_validators_without_a_key() {
+    let (mut context, keys) = Context::new_for_test(4);
+    context.protocol_config.set_tls_pq_auth_for_testing(true);
+    context
+        .protocol_config
+        .set_tls_pq_auth_only_for_testing(true);
+    // Authorities 0 and 1 have their ML-DSA keys on record, 2 has none.
+    let seeds = [[7; 32], [8; 32]];
+    let recorded = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let sui_tls::AuthPublicKey::MlDsa44(public_key) =
+                sui_tls::AuthPrivateKey::MlDsa44(*seed).public_key();
+            (keys[i].0.public(), PqNetworkPublicKey::MlDsa44(public_key))
+        })
+        .collect();
+    context.committee = context.committee.clone().with_pq_network_keys(&recorded);
+
+    // The managers only hold the services weakly, so these keep them up.
+    let (mut clients, mut managers, mut services) = (vec![], vec![], vec![]);
+    for (i, (network_keypair, _)) in keys.iter().take(3).enumerate() {
+        let index = context.committee.to_authority_index(i).unwrap();
+        let pq_key = seeds.get(i).map(|seed| PqNetworkKey::MlDsa44(*seed));
+        let mut manager = TonicManager::new(
+            Arc::new(context.clone().with_authority_index(index)),
+            network_keypair.clone().with_pq_key(pq_key),
+        );
+        let service = service_with_own_blocks();
+        clients.push(manager.validator_client());
+        manager.start_validator_server(service.clone()).await;
+        managers.push(manager);
+        services.push(service);
+    }
+
+    let block = VerifiedBlock::new_for_test(TestBlock::new(9, 0).build());
+    let send = |from: usize, to: usize| {
+        let to = context.committee.to_authority_index(to).unwrap();
+        clients[from].send_block(to, &block, Duration::from_secs(5))
+    };
+    send(0, 1).await.unwrap();
+    send(1, 0).await.unwrap();
+    send(2, 0).await.unwrap_err();
+    send(0, 2).await.unwrap_err();
 }
 
 #[rstest]

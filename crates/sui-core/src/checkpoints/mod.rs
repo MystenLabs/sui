@@ -10,7 +10,7 @@ mod metrics;
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
 use crate::authority::AuthorityState;
 use crate::authority_client::{
-    AuthorityAPI, make_network_authority_clients_with_network_config, with_client_identity,
+    AuthorityAPI, make_network_authority_clients_with_tls, tls_options, with_client_identity,
 };
 use crate::checkpoints::causal_order::CausalOrder;
 use crate::checkpoints::checkpoint_output::CertifiedCheckpointOutput;
@@ -2774,7 +2774,11 @@ async fn diagnose_split_brain(
         ClientType::Fullnode
     };
     let network_clients = with_client_identity(
-        make_network_authority_clients_with_network_config(&committee, &network_config),
+        make_network_authority_clients_with_tls(
+            &committee,
+            &network_config,
+            tls_options(epoch_store.protocol_config()),
+        ),
         &ClientIdentity::new(client_type, None),
     );
 

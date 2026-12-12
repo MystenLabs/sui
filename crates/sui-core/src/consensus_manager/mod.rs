@@ -180,6 +180,8 @@ fn to_consensus_protocol_config(config: &ProtocolConfig) -> ConsensusProtocolCon
         /* leader_schedule_window_size */ 300,
         /* leader_schedule_update_interval */ 12,
         config.shuffle_consensus_commit_blocks(),
+        config.tls_pq_auth(),
+        config.tls_pq_auth_only(),
     )
 }
 
@@ -243,7 +245,8 @@ impl ConsensusManager {
         Self {
             consensus_config: consensus_config.clone(),
             protocol_keypair,
-            network_keypair: NetworkKeyPair::new(node_config.network_key_pair().copy()),
+            network_keypair: NetworkKeyPair::new(node_config.network_key_pair().copy())
+                .with_pq_key(node_config.pq_network_key()),
             storage_base_path: consensus_config.db_path().to_path_buf(),
             metrics,
             registry_service: registry_service.clone(),

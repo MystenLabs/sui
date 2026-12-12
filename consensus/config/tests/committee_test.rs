@@ -25,6 +25,7 @@ fn test_authorities(num_of_authorities: u64) -> Vec<Authority> {
             authority_name: AuthorityName::from_bytes(authority_keypair.public().as_bytes()),
             protocol_key: protocol_keypair.public(),
             network_key: network_keypair.public(),
+            pq_network_key: None,
         });
     }
     authorities

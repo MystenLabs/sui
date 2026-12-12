@@ -32,7 +32,7 @@ use crate::{
             Channel, MAX_FETCH_RESPONSE_BYTES, ReboxRequestFn, chunk_blocks,
             max_fetch_blocks_response_bytes, rebox_request,
         },
-        tonic_tls::certificate_server_name,
+        tonic_tls::{auth_public_key, certificate_server_name, tls_options, validator_tls_options},
     },
 };
 
@@ -175,8 +175,16 @@ impl ChannelPool {
         let address = format!("https://{address}");
         let config = &self.context.parameters.tonic;
         let buffer_size = config.connection_buffer_size;
-        let client_tls_config = sui_tls::create_rustls_client_config(
+        let (tls, peer_auth_public_key) = match &peer {
+            PeerId::Validator(authority) => (
+                validator_tls_options(&self.context, &network_keypair),
+                auth_public_key(&self.context, *authority),
+            ),
+            PeerId::Observer(_) => (tls_options(&self.context, &network_keypair), None),
+        };
+        let client_tls_config = tls.client_config(
             peer_network_key.into_inner().clone(),
+            peer_auth_public_key,
             certificate_server_name(&self.context),
             Some(network_keypair.private_key().into_inner()),
         );

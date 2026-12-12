@@ -37,6 +37,10 @@ pub struct ConsensusProtocolConfig {
     /// Whether the linearizer orders each committed sub-dag's blocks within a round by a hash
     /// seeded from the leader digest, instead of by authority index.
     shuffle_commit_blocks: bool,
+    /// Whether consensus TLS takes the certificate of a separate ML-DSA-44 key.
+    tls_pq_auth: bool,
+    /// Whether consensus TLS refuses the certificate of every validator's network key.
+    tls_pq_auth_only: bool,
 }
 
 impl Default for ConsensusProtocolConfig {
@@ -57,6 +61,8 @@ impl Default for ConsensusProtocolConfig {
             leader_schedule_update_interval: 60,
 
             shuffle_commit_blocks: false,
+            tls_pq_auth: false,
+            tls_pq_auth_only: false,
         }
     }
 }
@@ -77,6 +83,8 @@ impl ConsensusProtocolConfig {
         leader_schedule_window_size: u32,
         leader_schedule_update_interval: u32,
         shuffle_commit_blocks: bool,
+        tls_pq_auth: bool,
+        tls_pq_auth_only: bool,
     ) -> Self {
         Self {
             protocol_version,
@@ -93,6 +101,8 @@ impl ConsensusProtocolConfig {
             leader_schedule_window_size,
             leader_schedule_update_interval,
             shuffle_commit_blocks,
+            tls_pq_auth,
+            tls_pq_auth_only,
         }
     }
 
@@ -115,6 +125,9 @@ impl ConsensusProtocolConfig {
             leader_schedule_update_interval: 60,
 
             shuffle_commit_blocks: true,
+            tls_pq_auth: true,
+            // Test committees have no keys on record, so this would leave every validator out.
+            tls_pq_auth_only: false,
         }
     }
 
@@ -179,6 +192,14 @@ impl ConsensusProtocolConfig {
         self.shuffle_commit_blocks
     }
 
+    pub fn tls_pq_auth(&self) -> bool {
+        self.tls_pq_auth
+    }
+
+    pub fn tls_pq_auth_only(&self) -> bool {
+        self.tls_pq_auth_only
+    }
+
     // Test setter methods
 
     pub fn set_gc_depth_for_testing(&mut self, val: u32) {
@@ -227,5 +248,13 @@ impl ConsensusProtocolConfig {
 
     pub fn set_shuffle_commit_blocks_for_testing(&mut self, val: bool) {
         self.shuffle_commit_blocks = val;
+    }
+
+    pub fn set_tls_pq_auth_for_testing(&mut self, val: bool) {
+        self.tls_pq_auth = val;
+    }
+
+    pub fn set_tls_pq_auth_only_for_testing(&mut self, val: bool) {
+        self.tls_pq_auth_only = val;
     }
 }
