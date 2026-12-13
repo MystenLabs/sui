@@ -16,9 +16,11 @@
 //! strictly above the highest-executed watermark), so the effects removal in step 5 survives
 //! the restart.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use sui_macros::sim_test;
+use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_types::base_types::{AuthorityName, SuiAddress, TransactionDigest};
 use sui_types::crypto::get_account_key_pair;
 use sui_types::effects::TransactionEffectsAPI;
@@ -88,10 +90,20 @@ async fn test_resubmit_executed_transaction_after_restart_and_epoch_change() {
 
     // Single validator: the node we restart is the whole committee, so there is no peer to
     // re-sync from and nothing advances the chain while it is down (no catch-up race). A long
-    // epoch duration ensures only our explicit reconfiguration advances the epoch.
+    // epoch duration ensures only our explicit reconfiguration advances the epoch. Retain object
+    // versions on the validator so the background object pruner cannot delete the transaction's
+    // input objects before step 3 resubmits it after a cold-cache restart.
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(1).unwrap())
+        .with_epoch_duration(600_000)
+        .build();
+    for config in &mut network_config.validator_configs {
+        config
+            .authority_store_pruning_config
+            .set_num_epochs_to_retain(u64::MAX);
+    }
     let cluster = TestClusterBuilder::new()
-        .with_num_validators(1)
-        .with_epoch_duration_ms(600_000)
+        .set_network_config(network_config)
         .build()
         .await;
 
