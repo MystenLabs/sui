@@ -6,14 +6,20 @@ use std::str::FromStr;
 
 use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::EncodeDecodeBase64;
-use sui_keys::key_derive::generate_new_key;
+use fastcrypto::traits::VerifyingKey;
+use shared_crypto::intent::{Intent, IntentMessage};
+use sui_keys::key_derive::{derive_key_pair_from_path, generate_new_key};
 use tempfile::TempDir;
 
 use sui_keys::keystore::{
     ALIASES_FILE_EXTENSION, AccountKeystore, Alias, FileBasedKeystore, GenerateOptions,
     GeneratedKey, InMemKeystore, Keystore,
 };
-use sui_types::crypto::{DefaultHash, SignatureScheme, SuiSignatureInner};
+use sui_types::crypto::{
+    DefaultHash, Signature, SignatureScheme, SuiKeyPair, SuiSignature, SuiSignatureInner,
+    get_key_pair,
+};
+use sui_types::error::SuiErrorKind;
 use sui_types::{
     base_types::{SUI_ADDRESS_LENGTH, SuiAddress},
     crypto::Ed25519SuiSignature,
@@ -441,5 +447,67 @@ async fn mldsa65_mnemonic_derivation() -> Result<(), anyhow::Error> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn secp384r1_has_no_derivation() {
+    for path in [None, Some("m/44'/784'/0'/0'/0'".parse().unwrap())] {
+        let err =
+            derive_key_pair_from_path(&[1u8; 64], path, &SignatureScheme::Secp384r1).unwrap_err();
+        assert!(
+            matches!(err.as_inner(), SuiErrorKind::UnsupportedFeatureError { .. }),
+            "{err:?}"
+        );
+    }
+}
+
+/// Both keystores import a secp384r1 key, sign with it and export it unchanged, and the file
+/// keystore keeps it and its alias across a reload.
+#[tokio::test]
+async fn secp384r1_keystore_import_sign_export() -> Result<(), anyhow::Error> {
+    let temp_dir = TempDir::new()?;
+    let keystore_path = temp_dir.path().join("sui.keystore");
+    let (address, kp) = get_key_pair();
+    let kp = SuiKeyPair::Secp384r1(kp);
+    let keystores = [
+        Keystore::from(FileBasedKeystore::load_or_create(&keystore_path)?),
+        Keystore::from(InMemKeystore::new_insecure_for_tests(0)),
+    ];
+
+    for mut keystore in keystores {
+        keystore.import(Some("p384".to_string()), kp.copy()).await?;
+        assert_eq!(keystore.addresses(), vec![address]);
+        assert_eq!(keystore.get_alias(&address)?, "p384");
+        assert_eq!(keystore.entries()[0].scheme(), SignatureScheme::Secp384r1);
+        assert_eq!(keystore.export(&address)?, &kp);
+
+        let msg = IntentMessage::new(Intent::sui_transaction(), b"p384".to_vec());
+        let sig = keystore
+            .sign_secure(&address, &msg.value, msg.intent.clone())
+            .await?;
+        assert!(matches!(sig, Signature::Secp384r1SuiSignature(_)));
+        sig.verify_secure(&msg, address, SignatureScheme::Secp384r1)?;
+        assert!(
+            sig.verify_secure(&msg, SuiAddress::ZERO, SignatureScheme::Secp384r1)
+                .is_err()
+        );
+
+        // `sign_hashed` signs the given bytes as the message, with no intent and no Blake2b.
+        let digest = [7u8; 32];
+        let Signature::Secp384r1SuiSignature(sig) = keystore.sign_hashed(&address, &digest).await?
+        else {
+            panic!("expected a secp384r1 signature");
+        };
+        let (sig, pk) = sig.get_verification_inputs()?;
+        assert_eq!(SuiAddress::from(&pk), address);
+        pk.verify(&digest, &sig)?;
+        assert!(pk.verify(&[8u8; 32], &sig).is_err());
+    }
+
+    let reloaded = Keystore::from(FileBasedKeystore::load_or_create(&keystore_path)?);
+    assert_eq!(reloaded.addresses(), vec![address]);
+    assert_eq!(reloaded.get_alias(&address)?, "p384");
+    assert_eq!(reloaded.export(&address)?, &kp);
     Ok(())
 }

@@ -298,6 +298,7 @@ impl<R, S: store::SimulatorStore> Simulacrum<R, S> {
             accept_zklogin_in_multisig: config.accept_zklogin_in_multisig(),
             accept_passkey_in_multisig: config.accept_passkey_in_multisig(),
             accept_mldsa65_in_multisig: config.mldsa65_auth(),
+            accept_secp384r1: config.secp384r1_auth(),
             zklogin_max_epoch_upper_bound_delta: config.zklogin_max_epoch_upper_bound_delta(),
             additional_multisig_checks: config.additional_multisig_checks(),
             validate_zklogin_public_identifier: config.validate_zklogin_public_identifier(),
@@ -1190,21 +1191,43 @@ mod tests {
         };
     }
 
-    // Execution skips `validity_check`, so the verify params are the only ML-DSA-65 gate here.
     #[test]
     fn mldsa65_follows_the_protocol_config() {
         let mut key = vec![SignatureScheme::MLDSA65.flag()];
         key.extend([7; 32]);
-        let kp = SuiKeyPair::from_bytes(&key).unwrap();
+        assert_scheme_follows_the_protocol_config(
+            &key,
+            ProtocolConfig::set_mldsa65_auth_for_testing,
+            "ML-DSA-65 signatures not supported",
+        );
+    }
+
+    #[test]
+    fn secp384r1_follows_the_protocol_config() {
+        let mut key = vec![SignatureScheme::Secp384r1.flag()];
+        key.extend([7; 48]);
+        assert_scheme_follows_the_protocol_config(
+            &key,
+            ProtocolConfig::set_secp384r1_auth_for_testing,
+            "secp384r1 signatures not supported",
+        );
+    }
+
+    /// Execution skips `validity_check`, so the verify params are the only gate for a scheme here.
+    fn assert_scheme_follows_the_protocol_config(
+        key: &[u8],
+        set_flag: fn(&mut ProtocolConfig, bool),
+        expected_error: &str,
+    ) {
+        let kp = SuiKeyPair::from_bytes(key).unwrap();
         let sender = SuiAddress::from(&kp.public());
 
         for enabled in [true, false] {
             let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
-                config.set_mldsa65_auth_for_testing(enabled);
+                set_flag(&mut config, enabled);
                 config
             });
             let mut sim = Simulacrum::new();
-            assert_eq!(sim.protocol_config().mldsa65_auth(), enabled);
 
             let (fund, _) = sim.transfer_txn(sender);
             sim.execute_transaction(fund).unwrap();
@@ -1232,11 +1255,7 @@ mod tests {
                 assert!(res.unwrap().0.status().is_ok());
             } else {
                 let err = res.unwrap_err();
-                assert!(
-                    err.to_string()
-                        .contains("ML-DSA-65 signatures not supported"),
-                    "{err}"
-                );
+                assert!(err.to_string().contains(expected_error), "{err}");
             }
         }
     }

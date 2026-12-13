@@ -1775,6 +1775,7 @@ impl From<crate::crypto::SignatureScheme> for SignatureScheme {
             S::ZkLoginAuthenticator => Self::Zklogin,
             S::PasskeyAuthenticator => Self::Passkey,
             S::MLDSA65 => Self::Mldsa65,
+            S::Secp384r1 => Self::Secp384r1,
         }
     }
 }
@@ -1858,7 +1859,8 @@ impl Merge<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
             | crate::crypto::PublicKey::Secp256k1(_)
             | crate::crypto::PublicKey::Secp256r1(_)
             | crate::crypto::PublicKey::Passkey(_)
-            | crate::crypto::PublicKey::MLDSA65(_) => {
+            | crate::crypto::PublicKey::MLDSA65(_)
+            | crate::crypto::PublicKey::Secp384r1(_) => {
                 if mask.contains(Self::PUBLIC_KEY_FIELD) {
                     self.public_key = Some(source.as_ref().to_vec().into());
                 }
@@ -1963,6 +1965,7 @@ impl Merge<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
             C::ZkLogin(_) => (SignatureScheme::Zklogin, None),
             C::Passkey(_) => (SignatureScheme::Passkey, None),
             C::MLDSA65(b) => (SignatureScheme::Mldsa65, Some(&b.0[..])),
+            C::Secp384r1(b) => (SignatureScheme::Secp384r1, Some(&b.0[..])),
         };
 
         if mask.contains(Self::SIGNATURE_FIELD)
@@ -4250,6 +4253,7 @@ mod tests {
                 crate::crypto::SignatureScheme::Secp256k1 => proto::SignatureScheme::Secp256k1,
                 crate::crypto::SignatureScheme::Secp256r1 => proto::SignatureScheme::Secp256r1,
                 crate::crypto::SignatureScheme::MLDSA65 => proto::SignatureScheme::Mldsa65,
+                crate::crypto::SignatureScheme::Secp384r1 => proto::SignatureScheme::Secp384r1,
                 other => panic!("not a simple signature scheme: {other:?}"),
             });
             message.signature = Some(signature.signature_bytes().to_vec().into());
@@ -4594,6 +4598,56 @@ mod tests {
             assert!(signature.scheme.is_some());
             assert!(signature.signature.is_some());
             assert!(signature.public_key.is_some());
+        }
+
+        /// A secp384r1 signature, committee member and member signature render with their scheme,
+        /// and the rendered signature parses back into the same signature.
+        #[test]
+        fn secp384r1_renders_with_scheme() {
+            use fastcrypto::secp384r1::Secp384r1KeyPair;
+
+            let message = IntentMessage::new(
+                Intent::sui_transaction(),
+                PersonalMessage {
+                    message: b"hello".to_vec(),
+                },
+            );
+            let secp384r1_key =
+                SuiKeyPair::Secp384r1(Secp384r1KeyPair::generate(&mut rand::thread_rng()));
+            let signature = Signature::new_secure(&message, &secp384r1_key);
+            let public_key = secp384r1_key.public();
+
+            let generic = GenericSignature::Signature(signature.clone());
+            let expected = expected_user_signature(
+                &generic,
+                proto::SignatureScheme::Secp384r1,
+                Arm::Simple(expected_simple(&signature)),
+            );
+            assert_renders_every_field(&generic, "simple", &expected);
+
+            let mut expected_member_key = proto::MultisigMemberPublicKey::default();
+            expected_member_key.set_scheme(proto::SignatureScheme::Secp384r1);
+            expected_member_key.public_key = Some(public_key.as_ref().to_vec().into());
+            assert_eq!(
+                proto::MultisigMemberPublicKey::from(&public_key),
+                expected_member_key
+            );
+
+            let compressed = generic.to_compressed().unwrap();
+            let mut expected_member_signature = proto::MultisigMemberSignature::default();
+            expected_member_signature.set_scheme(proto::SignatureScheme::Secp384r1);
+            expected_member_signature.signature = Some(signature.signature_bytes().to_vec().into());
+            assert_eq!(
+                proto::MultisigMemberSignature::from(&compressed),
+                expected_member_signature
+            );
+
+            // The structured fields alone rebuild the signature, as the gRPC execution service
+            // does when a request carries no BCS.
+            let mut structured = expected.clone();
+            structured.bcs = None;
+            let parsed = sui_sdk_types::UserSignature::try_from(&structured).unwrap();
+            assert_eq!(GenericSignature::try_from(parsed).unwrap(), generic);
         }
     }
 }
