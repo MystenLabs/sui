@@ -2142,7 +2142,13 @@ async fn validator_streams_executed_transactions_and_events() {
     let mut submitted_digests_and_cps = Vec::new();
     let mut gas = gas_object(&cluster, sender).await;
 
-    for attempt in 0..6 {
+    for attempt in 0..12 {
+        if attempt > 0 && !(observed_tx_before_checkpoint && observed_ev_before_checkpoint) {
+            // Stagger retries so sequential submissions cannot phase-lock onto
+            // checkpoint-closing commits where checkpoint building finishes faster
+            // than gRPC frame delivery to the test client.
+            tokio::time::sleep(Duration::from_millis(175)).await;
+        }
         let submit_fut = submit_programmable_with_gas(&cluster, sender, gas, emit_two_events_ptb());
         let tx_recv_fut = async {
             loop {
