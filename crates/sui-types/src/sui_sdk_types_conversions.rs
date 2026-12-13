@@ -21,13 +21,14 @@ use sui_sdk_types::{
     MoveCall, MoveLocation, MovePackage, MultisigMemberPublicKey, MultisigMemberSignature,
     Mutability, Object, ObjectIn, ObjectOut, ObjectReference, Owner, PackageUpgradeError,
     PasskeyAuthenticator, PasskeyPublicKey, Publish, Secp256k1PublicKey, Secp256k1Signature,
-    Secp256r1PublicKey, Secp256r1Signature, SharedInput, SignatureScheme, SignedCheckpointSummary,
-    SignedTransaction, SimpleSignature, SplitCoins, StructTag, SystemPackage, Transaction,
-    TransactionEffects, TransactionEffectsV1, TransactionEffectsV2, TransactionEvents,
-    TransactionExpiration, TransactionKind, TransferObjects, TypeArgumentError, TypeParseError,
-    TypeTag, UnchangedConsensusKind, Upgrade, UserSignature, ValidatorAggregatedSignature,
-    ValidatorCommittee, ValidatorCommitteeMember, ValidatorExecutionTimeObservation,
-    VersionAssignment, VersionAssignmentV2, ZkLoginAuthenticator, ZkLoginPublicIdentifier,
+    Secp256r1PublicKey, Secp256r1Signature, Secp384r1PublicKey, Secp384r1Signature, SharedInput,
+    SignatureScheme, SignedCheckpointSummary, SignedTransaction, SimpleSignature, SplitCoins,
+    StructTag, SystemPackage, Transaction, TransactionEffects, TransactionEffectsV1,
+    TransactionEffectsV2, TransactionEvents, TransactionExpiration, TransactionKind,
+    TransferObjects, TypeArgumentError, TypeParseError, TypeTag, UnchangedConsensusKind, Upgrade,
+    UserSignature, ValidatorAggregatedSignature, ValidatorCommittee, ValidatorCommitteeMember,
+    ValidatorExecutionTimeObservation, VersionAssignment, VersionAssignmentV2,
+    ZkLoginAuthenticator, ZkLoginPublicIdentifier,
 };
 use tap::Pipe;
 
@@ -1202,10 +1203,6 @@ impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommit
     }
 }
 
-fn secp384r1_unsupported() -> SdkTypeConversionError {
-    SdkTypeConversionError("secp384r1 has no sui-sdk-types representation yet".to_string())
-}
-
 impl TryFrom<crate::crypto::PublicKey> for MultisigMemberPublicKey {
     type Error = SdkTypeConversionError;
 
@@ -1227,7 +1224,9 @@ impl TryFrom<crate::crypto::PublicKey> for MultisigMemberPublicKey {
             crate::crypto::PublicKey::MLDSA65(pk) => {
                 Self::MlDsa65(Box::new(MlDsa65PublicKey::from_bytes(&pk.0)?))
             }
-            crate::crypto::PublicKey::Secp384r1(_) => return Err(secp384r1_unsupported()),
+            crate::crypto::PublicKey::Secp384r1(bytes_representation) => {
+                Self::Secp384r1(Secp384r1PublicKey::new(bytes_representation.0))
+            }
         }
         .pipe(Ok)
     }
@@ -1254,7 +1253,9 @@ impl TryFrom<crate::crypto::CompressedSignature> for MultisigMemberSignature {
             crate::crypto::CompressedSignature::MLDSA65(s) => {
                 Self::MlDsa65(Box::new(MlDsa65Signature::from_bytes(&s.0)?))
             }
-            crate::crypto::CompressedSignature::Secp384r1(_) => return Err(secp384r1_unsupported()),
+            crate::crypto::CompressedSignature::Secp384r1(bytes_representation) => {
+                Self::Secp384r1(Secp384r1Signature::new(bytes_representation.0))
+            }
         }
         .pipe(Ok)
     }
@@ -1294,9 +1295,10 @@ impl TryFrom<crate::crypto::Signature> for SimpleSignature {
                 signature: Box::new(MlDsa65Signature::from_bytes(s.signature_bytes())?),
                 public_key: Box::new(MlDsa65PublicKey::from_bytes(s.public_key_bytes())?),
             },
-            crate::crypto::Signature::Secp384r1SuiSignature(_) => {
-                return Err(secp384r1_unsupported());
-            }
+            crate::crypto::Signature::Secp384r1SuiSignature(s) => Self::Secp384r1 {
+                signature: Secp384r1Signature::from_bytes(s.signature_bytes())?,
+                public_key: Secp384r1PublicKey::from_bytes(s.public_key_bytes())?,
+            },
         }
         .pipe(Ok)
     }
@@ -1315,7 +1317,7 @@ impl TryFrom<crate::crypto::SignatureScheme> for SignatureScheme {
             crate::crypto::SignatureScheme::ZkLoginAuthenticator => Ok(Self::ZkLogin),
             crate::crypto::SignatureScheme::PasskeyAuthenticator => Ok(Self::Passkey),
             crate::crypto::SignatureScheme::MLDSA65 => Ok(Self::MlDsa65),
-            crate::crypto::SignatureScheme::Secp384r1 => Err(secp384r1_unsupported()),
+            crate::crypto::SignatureScheme::Secp384r1 => Ok(Self::Secp384r1),
         }
     }
 }
