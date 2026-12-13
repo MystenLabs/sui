@@ -140,6 +140,7 @@ pub(crate) fn verification_params(
         true,
     )
     .with_mldsa65_in_multisig(true)
+    .with_secp384r1(true)
 }
 
 /// Verify any supported signature type locally.

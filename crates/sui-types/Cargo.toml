@@ -64,7 +64,7 @@ parking_lot.workspace = true
 sui-macros.workspace = true
 sui-enum-compat-util.workspace = true
 
-fastcrypto = { workspace = true, features = ["copy_key"] }
+fastcrypto = { workspace = true, features = ["copy_key", "experimental"] }
 fastcrypto-pq = { workspace = true, features = ["native"] }
 fastcrypto-threshold.workspace = true
 fastcrypto-zkp.workspace = true

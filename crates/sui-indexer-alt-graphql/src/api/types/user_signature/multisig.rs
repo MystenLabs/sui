@@ -144,6 +144,8 @@ fn compressed_signature_to_scheme(sig: &CompressedSignature) -> Option<Signature
             signature: Some(Base64(b.0.to_vec())),
             public_key: None,
         })),
+        // The schema has no secp384r1 type yet.
+        CompressedSignature::Secp384r1(_) => None,
     }
 }
 
@@ -154,7 +156,7 @@ impl From<&sui_types::multisig::MultiSigPublicKey> for MultisigCommittee {
                 pk.pubkeys()
                     .iter()
                     .map(|(public_key, weight)| MultisigMember {
-                        public_key: Some(MultisigMemberPublicKey::from(public_key)),
+                        public_key: MultisigMemberPublicKey::try_from(public_key).ok(),
                         weight: Some(*weight),
                     })
                     .collect(),
@@ -164,9 +166,11 @@ impl From<&sui_types::multisig::MultiSigPublicKey> for MultisigCommittee {
     }
 }
 
-impl From<&PublicKey> for MultisigMemberPublicKey {
-    fn from(pk: &PublicKey) -> Self {
-        match pk {
+impl TryFrom<&PublicKey> for MultisigMemberPublicKey {
+    type Error = anyhow::Error;
+
+    fn try_from(pk: &PublicKey) -> Result<Self, Self::Error> {
+        Ok(match pk {
             PublicKey::Ed25519(_) => MultisigMemberPublicKey::Ed25519(Ed25519PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),
@@ -193,6 +197,9 @@ impl From<&PublicKey> for MultisigMemberPublicKey {
             PublicKey::MLDSA65(_) => MultisigMemberPublicKey::MlDsa65(MlDsa65PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),
-        }
+            PublicKey::Secp384r1(_) => {
+                anyhow::bail!("secp384r1 multisig members have no GraphQL type yet")
+            }
+        })
     }
 }

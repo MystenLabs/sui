@@ -462,6 +462,7 @@ const MAINNET_USDB: &str =
 //              Reject a multisig whose signature count differs from its bitmap.
 //              Add the ML-DSA-65 signature verification native function and enable it on devnet
 //              and testnet.
+//              Enable secp384r1 account signatures on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -886,6 +887,12 @@ struct FeatureFlags {
     // still accepts them under `mldsa65_auth`.
     #[serde(skip_serializing_if = "is_false")]
     reject_mldsa65_in_legacy_multisig: bool,
+
+    // Enable secp384r1 (P-384) account signatures, standalone and in the upgraded multisig format.
+    // fastcrypto::secp384r1 is behind fastcrypto's unaudited `experimental` feature and must be
+    // audited before testnet or mainnet enable this flag.
+    #[serde(skip_serializing_if = "is_false")]
+    secp384r1_auth: bool,
 
     // Reject an overflowing x-coordinate r + n in `secp256r1_ecrecover` instead of wrapping it.
     #[serde(skip_serializing_if = "is_false")]
@@ -5283,6 +5290,7 @@ impl ProtocolConfig {
                 147 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.secp384r1_auth = true;
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;

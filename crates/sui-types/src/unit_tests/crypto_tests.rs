@@ -437,3 +437,300 @@ fn mldsa65_fixed_signature_verifies_and_pins_bcs() {
         [&[5][..], &sig].concat()
     );
 }
+
+// OpenSSL 4.1.0 derived the public key from the private scalar 0x01..0x30 and signed the
+// Blake2b-256 digest of `secp384r1_test_message`, which it hashed with SHA-384. OpenSSL accepts
+// the signature with s and with n - s.
+const SECP384R1_TEST_PRIVKEY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+const SECP384R1_TEST_PUBKEY: &str = "03c76f2283dda95cd49b0ed9e733d2904474e37216f124e13d2c9ab4cf01021c49ad9cabb3d0b97499aef2f0ab313fa028";
+const SECP384R1_TEST_UNCOMPRESSED_PUBKEY: &str = "04c76f2283dda95cd49b0ed9e733d2904474e37216f124e13d2c9ab4cf01021c49ad9cabb3d0b97499aef2f0ab313fa02826bc1f83451b5c8962a75caff73588d4400a6296436154fb343c393e91048a6c7bcbadc83cd8a5f26feae883156f92a1";
+const SECP384R1_TEST_DIGEST: &str =
+    "f890f3fd04bcb51117a8af945f49648455a5370af0c6cfe241f9296e88eae8ff";
+const SECP384R1_TEST_LOW_S_SIGNATURE: &str = "5b53cb70b3957131ca6b96939e752857820f5962030b25f7ab9f0212207be39973792dfc82619e63196347fb8ab336a762b1101498b0e06eab730fac284bf7ddeaf9d6a32fa4505b4ea95d5d9db65d3ab38a0f0372394408b80b7db3a83c9bfd";
+const SECP384R1_TEST_HIGH_S_SIGNATURE: &str = "5b53cb70b3957131ca6b96939e752857820f5962030b25f7ab9f0212207be39973792dfc82619e63196347fb8ab336a79d4eefeb674f1f91548cf053d7b408221506295cd05bafa478b9f0245680d0a4a48ffeaed677637234e09bb724888d76";
+const SECP384R1_TEST_ADDRESS: &str =
+    "0x1f96401f0b4d7129fba9e18567c228b098650f219383b2b07ca8c28b5cf6b21f";
+
+fn secp384r1_random_keypair() -> SuiKeyPair {
+    SuiKeyPair::Secp384r1(Secp384r1KeyPair::generate(&mut rand::thread_rng()))
+}
+
+fn secp384r1_test_keypair() -> SuiKeyPair {
+    SuiKeyPair::Secp384r1(
+        Secp384r1KeyPair::from_bytes(&Hex::decode(SECP384R1_TEST_PRIVKEY).unwrap()).unwrap(),
+    )
+}
+
+fn secp384r1_test_message() -> IntentMessage<Foo> {
+    IntentMessage::new(Intent::sui_transaction(), Foo("p384".to_string()))
+}
+
+fn secp384r1_verify(
+    sig: &GenericSignature,
+    address: SuiAddress,
+    params: &crate::signature::VerifyParams,
+) -> SuiResult {
+    sig.verify_authenticator(
+        &secp384r1_test_message(),
+        address,
+        0,
+        params,
+        std::sync::Arc::new(crate::signature_verification::VerifiedDigestCache::new_empty()),
+    )
+}
+
+#[test]
+fn secp384r1_interop_vector_verifies() {
+    use crate::signature::VerifyParams;
+
+    let kp = secp384r1_test_keypair();
+    let pk = kp.public();
+    assert_eq!(pk.as_ref(), Hex::decode(SECP384R1_TEST_PUBKEY).unwrap());
+    let address: SuiAddress = (&pk).into();
+    assert_eq!(address.to_string(), SECP384R1_TEST_ADDRESS);
+
+    // The vector signs this digest, so the intent message must serialize as the vector assumes.
+    let mut hasher = DefaultHash::default();
+    bcs::serialize_into(&mut hasher, &secp384r1_test_message()).unwrap();
+    assert_eq!(
+        hasher.finalize().digest.to_vec(),
+        Hex::decode(SECP384R1_TEST_DIGEST).unwrap()
+    );
+
+    let envelope = |sig: &str| {
+        [
+            &[0x09][..],
+            &Hex::decode(sig).unwrap(),
+            &Hex::decode(SECP384R1_TEST_PUBKEY).unwrap(),
+        ]
+        .concat()
+    };
+    let low_s = GenericSignature::from_bytes(&envelope(SECP384R1_TEST_LOW_S_SIGNATURE)).unwrap();
+    secp384r1_verify(&low_s, address, &VerifyParams::default()).unwrap();
+
+    // Sui rejects the n - s form, so each signature has one encoding.
+    let high_s = GenericSignature::from_bytes(&envelope(SECP384R1_TEST_HIGH_S_SIGNATURE)).unwrap();
+    assert!(secp384r1_verify(&high_s, address, &VerifyParams::default()).is_err());
+}
+
+#[test]
+fn secp384r1_keystore_blob_roundtrip() {
+    let kp = secp384r1_random_keypair();
+    let blob = kp.to_bytes();
+    // flag || 48-byte private scalar
+    assert_eq!(blob.len(), 49);
+    assert_eq!(blob[0], SignatureScheme::Secp384r1.flag());
+    let decoded = SuiKeyPair::from_bytes(&blob).unwrap();
+    assert_eq!(kp.public(), decoded.public());
+    assert_eq!(blob, decoded.to_bytes());
+
+    let encoded = kp.encode().unwrap();
+    let decoded = SuiKeyPair::decode(&encoded).unwrap();
+    assert_eq!(kp.public(), decoded.public());
+}
+
+#[test]
+fn secp384r1_blob_invalid_scalars_rejected() {
+    let blob = |scalar: Vec<u8>| [vec![SignatureScheme::Secp384r1.flag()], scalar].concat();
+    for len in [0usize, 32, 47, 49] {
+        assert!(
+            SuiKeyPair::from_bytes(&blob(vec![1; len])).is_err(),
+            "flag || {len} bytes must be rejected"
+        );
+    }
+    // Zero and scalars not below the group order are not private keys.
+    assert!(SuiKeyPair::from_bytes(&blob(vec![0; 48])).is_err());
+    assert!(SuiKeyPair::from_bytes(&blob(vec![0xff; 48])).is_err());
+}
+
+#[test]
+fn secp384r1_envelope_roundtrip() {
+    let kp = secp384r1_random_keypair();
+    let sig = kp.sign(b"secp384r1 envelope roundtrip");
+    assert_eq!(sig.scheme(), SignatureScheme::Secp384r1);
+    // flag || sig(96) || pk(49)
+    let bytes = sig.as_ref().to_vec();
+    assert_eq!(bytes.len(), 146);
+    let parsed = Signature::from_bytes(&bytes).unwrap();
+    assert_eq!(parsed, sig);
+
+    let generic = GenericSignature::from_bytes(&bytes).unwrap();
+    assert_eq!(generic.as_ref(), &bytes[..]);
+
+    assert!(GenericSignature::from_bytes(&bytes[..145]).is_err());
+    let mut long = bytes.clone();
+    long.push(0);
+    assert!(GenericSignature::from_bytes(&long).is_err());
+}
+
+#[test]
+fn secp384r1_public_key_encodings() {
+    let pk = secp384r1_test_keypair().public();
+    let decoded = PublicKey::decode_base64(&pk.encode_base64()).unwrap();
+    assert_eq!(pk, decoded);
+    assert_eq!(
+        PublicKey::try_from_bytes(SignatureScheme::Secp384r1, pk.as_ref()).unwrap(),
+        pk
+    );
+
+    // Only the compressed encoding is accepted, so each key has one address.
+    let uncompressed = Hex::decode(SECP384R1_TEST_UNCOMPRESSED_PUBKEY).unwrap();
+    assert!(PublicKey::try_from_bytes(SignatureScheme::Secp384r1, &uncompressed).is_err());
+    let mut flagged = vec![SignatureScheme::Secp384r1.flag()];
+    flagged.extend_from_slice(&uncompressed);
+    assert!(PublicKey::decode_base64(&Base64::encode(&flagged)).is_err());
+
+    // The SEC1 compact encoding 0x05 || x has the same length as the compressed one.
+    let mut compact = vec![0x05];
+    compact.extend_from_slice(&pk.as_ref()[1..]);
+    assert!(PublicKey::try_from_bytes(SignatureScheme::Secp384r1, &compact).is_err());
+
+    // x = 0 is on P-384, and x = p reduces to it modulo p. The decoder must reject
+    // x = p, or the point with x = 0 would have two encodings.
+    let mut x_zero = vec![0x02];
+    x_zero.extend_from_slice(&[0u8; 48]);
+    assert!(PublicKey::try_from_bytes(SignatureScheme::Secp384r1, &x_zero).is_ok());
+    let x_unreduced = Hex::decode(
+        "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    )
+    .unwrap();
+    assert!(PublicKey::try_from_bytes(SignatureScheme::Secp384r1, &x_unreduced).is_err());
+    assert!(PublicKey::try_from_bytes(SignatureScheme::Secp384r1, &pk.as_ref()[..48]).is_err());
+}
+
+#[test]
+fn secp384r1_verify_secure_intent_message() {
+    let kp = secp384r1_random_keypair();
+    let address: SuiAddress = (&kp.public()).into();
+    let msg = secp384r1_test_message();
+    let sig = Signature::new_secure(&msg, &kp);
+    assert!(
+        sig.verify_secure(&msg, address, SignatureScheme::Secp384r1)
+            .is_ok()
+    );
+    assert!(
+        sig.verify_secure(&msg, SuiAddress::ZERO, SignatureScheme::Secp384r1)
+            .is_err()
+    );
+    let other = IntentMessage::new(Intent::sui_transaction(), Foo("p385".to_string()));
+    assert!(
+        sig.verify_secure(&other, address, SignatureScheme::Secp384r1)
+            .is_err()
+    );
+}
+
+#[test]
+fn secp384r1_standalone_gated_by_verify_params() {
+    use crate::signature::VerifyParams;
+
+    let kp = secp384r1_random_keypair();
+    let address: SuiAddress = (&kp.public()).into();
+    let sig = GenericSignature::Signature(Signature::new_secure(&secp384r1_test_message(), &kp));
+
+    // Flag off, as on a network without `secp384r1_auth`: rejected before the verifier runs.
+    let err = secp384r1_verify(
+        &sig,
+        address,
+        &VerifyParams::default().with_secp384r1(false),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("secp384r1 signatures not supported"),
+        "{err}"
+    );
+    assert!(secp384r1_verify(&sig, address, &VerifyParams::default()).is_ok());
+
+    // `VerifyParams::new` is what validators build, and it starts with the scheme off.
+    let validator_params = VerifyParams::new(
+        Default::default(),
+        vec![],
+        Default::default(),
+        0,
+        true,
+        true,
+        true,
+        None,
+        true,
+        true,
+    );
+    assert!(secp384r1_verify(&sig, address, &validator_params).is_err());
+    assert!(secp384r1_verify(&sig, address, &validator_params.with_secp384r1(true)).is_ok());
+}
+
+#[test]
+fn secp384r1_zklogin_ephemeral_rejected() {
+    // zkLogin keeps its ephemeral scheme allowlist, which does not include secp384r1.
+    use crate::signature::{AuthenticatorTrait, VerifyParams};
+    use crate::signature_verification::VerifiedDigestCache;
+    use crate::zk_login_authenticator::ZkLoginAuthenticator;
+    use crate::zk_login_util::get_zklogin_inputs;
+    use std::sync::Arc;
+
+    let kp = secp384r1_random_keypair();
+    let msg = IntentMessage::new(Intent::sui_transaction(), Foo("zklogin".to_string()));
+    let eph_sig = Signature::new_secure(&msg, &kp);
+    let inputs = get_zklogin_inputs();
+    let author: SuiAddress = SuiAddress::try_from_unpadded(&inputs).unwrap();
+    let authenticator = ZkLoginAuthenticator::new(inputs, 10, eph_sig);
+    let generic = GenericSignature::ZkLoginAuthenticator(authenticator);
+    // Consensus block validation counts a secp384r1 ephemeral signature as a secp384r1 part.
+    assert!(generic.uses_secp384r1());
+
+    let parsed = GenericSignature::from_bytes(generic.as_ref()).unwrap();
+    let GenericSignature::ZkLoginAuthenticator(parsed_auth) = parsed else {
+        panic!("expected zklogin authenticator");
+    };
+    let res = parsed_auth
+        .verify_claims(
+            &msg,
+            author,
+            &VerifyParams::default(),
+            Arc::new(VerifiedDigestCache::new_empty()),
+        )
+        .map_err(|e| e.into_inner());
+    assert!(
+        matches!(res, Err(crate::error::SuiErrorKind::InvalidSignature { error })
+            if error.contains("zkLogin ephemeral signature scheme not supported")),
+    );
+}
+
+#[test]
+fn secp384r1_bcs_pinned() {
+    // The BCS tags are consensus-critical: they are serialized inside MultiSig committees.
+    let kp = secp384r1_test_keypair();
+    let pk = kp.public();
+    assert_eq!(
+        bcs::to_bytes(&pk).unwrap(),
+        [&[6][..], pk.as_ref()].concat()
+    );
+
+    let sig = GenericSignature::Signature(Signature::new_secure(&secp384r1_test_message(), &kp));
+    // A standalone signature is one byte string: ULEB128(146), then flag || sig || pk.
+    assert_eq!(
+        bcs::to_bytes(&sig).unwrap(),
+        [&[0x92, 0x01][..], sig.as_ref()].concat()
+    );
+    assert_eq!(
+        bcs::to_bytes(&sig.to_compressed().unwrap()).unwrap(),
+        [&[6][..], &sig.as_ref()[1..97]].concat()
+    );
+}
+
+#[test]
+fn secp384r1_signature_pinned() {
+    // RFC 6979 makes the signature a function of the key and the message. OpenSSL 4.1.0 verifies
+    // it against the public key and `SECP384R1_TEST_DIGEST`.
+    const PINNED_SIGNATURE: &str = "6f9440773a4a0780d4f9b1ccbabfe51aa06130a273fa568eca66c28abd74281061f0687e1d6489cf919dd4c218cbb1bc06cb047bf4e787ae05fa1cebccace922bb90e2cb29274ae4eef8b87675a6703fa63595579170c796e1f8ecc7ad0bddf1";
+
+    let sig = Signature::new_secure(&secp384r1_test_message(), &secp384r1_test_keypair());
+    assert_eq!(
+        sig.as_ref(),
+        [
+            &[0x09][..],
+            &Hex::decode(PINNED_SIGNATURE).unwrap(),
+            &Hex::decode(SECP384R1_TEST_PUBKEY).unwrap(),
+        ]
+        .concat()
+    );
+}
