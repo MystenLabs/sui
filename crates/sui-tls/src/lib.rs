@@ -81,20 +81,17 @@ pub fn create_rustls_client_config(
     .unwrap_or_else(|e| panic!("Failed to create TLS client config: {e:?}"))
 }
 
-/// The provider of every config here. It offers X25519MLKEM768 first, and a peer without it
-/// still connects on X25519: a client sends an X25519 share next to the hybrid one, so there is
-/// no retry. ring has no X25519MLKEM768, hence aws-lc-rs. Its default groups change with rustls'
-/// `prefer-post-quantum` feature, so we set ours.
+/// The provider of every config here. It offers X25519MLKEM768, and X25519 for a peer without
+/// it. Every Sui binary sends an X25519 share, next to the hybrid one if it has that, so a peer
+/// without the hybrid group connects with no retry. No other classical group is offered: from
+/// 0.23.49 a rustls server would pick secp384r1 over X25519, at the cost of a retry. ring has no
+/// X25519MLKEM768, hence aws-lc-rs. Its default groups change with rustls' `prefer-post-quantum`
+/// feature, so we set ours.
 fn provider() -> Arc<CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
     let mut provider = default_provider();
-    provider.kx_groups = vec![
-        kx_group::X25519MLKEM768,
-        kx_group::X25519,
-        kx_group::SECP256R1,
-        kx_group::SECP384R1,
-    ];
+    provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
     Arc::new(provider)
 }
 
@@ -671,8 +668,14 @@ mod tests {
             .unwrap()
     }
 
+    /// Old binaries were built on rustls 0.23.46 or older, whose ring default has this order.
+    /// From 0.23.48 it puts secp384r1 first.
     fn ring() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        use rustls::crypto::ring::kx_group;
+
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+        Arc::new(provider)
     }
 
     /// What the two ends of a finished handshake saw.
@@ -747,12 +750,7 @@ mod tests {
 
     #[test]
     fn every_config_offers_x25519mlkem768_first() {
-        let groups = [
-            NamedGroup::X25519MLKEM768,
-            NamedGroup::X25519,
-            NamedGroup::secp256r1,
-            NamedGroup::secp384r1,
-        ];
+        let groups = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
         let node = Node::new(None);
         let server_config = create_rustls_server_config(node.private_key(), name());
         let client_config = create_rustls_client_config(node.public_key(), name(), None);
