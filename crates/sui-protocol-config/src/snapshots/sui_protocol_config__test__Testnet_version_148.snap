@@ -90,6 +90,7 @@ feature_flags:
   secp256r1_strict_public_keys: true
   strict_multisig_signature_count: true
   complete_effects_size_estimate: true
+  charge_pre_execution_on_early_error: true
   authority_capabilities_v2: true
   rethrow_serialization_type_layout_errors: true
   consensus_distributed_vote_scoring_strategy: true

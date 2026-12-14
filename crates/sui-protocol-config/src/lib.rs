@@ -458,6 +458,7 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Charge for type instantiations.
+//              Charge the pre-execution charge to transactions with an early error.
 // Version 148: Let validators register post-quantum public keys in their metadata on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
@@ -904,6 +905,10 @@ struct FeatureFlags {
     // Use the refined transaction effects size estimate.
     #[serde(skip_serializing_if = "is_false")]
     complete_effects_size_estimate: bool,
+
+    // Charge the pre-execution charge to transactions with an early error.
+    #[serde(skip_serializing_if = "is_false")]
+    charge_pre_execution_on_early_error: bool,
 
     // Use AuthorityCapabilitiesV2
     #[serde(skip_serializing_if = "is_false")]
@@ -5288,6 +5293,7 @@ impl ProtocolConfig {
                 }
                 147 => {
                     cfg.type_instantiation_charge_threshold = Some(2);
+                    cfg.feature_flags.charge_pre_execution_on_early_error = true;
                 }
                 148 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {

@@ -3,8 +3,9 @@ source: external-crates/move/crates/move-transactional-test-runner/src/framework
 ---
 processed 11 tasks
 
-// The charge of 1_030_000_000 MIST fits in each budget below. A later phase runs out of gas in
-// every task except the last one.
+// The charge of 1_030_000_000 MIST fits in each budget below. Signing rejects the first budget,
+// which is below the charge plus the minimum budget of 1_000_000 MIST. In the other tasks except
+// the last one, a later phase runs out of gas.
 // Running out of gas in execution charges the whole budget. Running out of gas in storage keeps
 // the charge and the execution and charges the gas coin storage only. The gas coin is viewed
 // after each failure.
@@ -12,7 +13,7 @@ processed 11 tasks
 init:
 A: object(0,0)
 
-task 1, line 12:
+task 1, line 13:
 //# view-object 0,0
 Owner: Account Address ( A )
 Version: 1
@@ -27,13 +28,35 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
     },
 }
 
-task 2, lines 14-18:
-// The budget covers the charge but not the minimum computation of 1_000_000 MIST.
+task 2, lines 15-20:
+// The budget covers the charge but not the minimum budget: rejected at signing, nothing is
+// charged.
 //# publish --sender A --gas-budget 1030500000
+Error: Error checking transaction input objects: Gas budget: 1030500000 is lower than min: 1031000000
+
+task 3, line 22:
+//# view-object 0,0
+Owner: Account Address ( A )
+Version: 1
+Contents: sui::coin::Coin<sui::sui::SUI> {
+    id: sui::object::UID {
+        id: sui::object::ID {
+            bytes: fake(0,0),
+        },
+    },
+    balance: sui::balance::Balance<sui::sui::SUI> {
+        value: 300000000000000u64,
+    },
+}
+
+task 4, lines 24-29:
+// The budget equals the charge plus the minimum computation, which leaves no room: computation
+// must stay below what the charge left.
+//# publish --sender A --gas-budget 1031000000
 Error: Transaction Effects Status: Insufficient Gas.
 Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: None, command: None } }
 
-task 3, line 20:
+task 5, line 31:
 //# view-object 0,0
 Owner: Account Address ( A )
 Version: 2
@@ -44,18 +67,17 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
         },
     },
     balance: sui::balance::Balance<sui::sui::SUI> {
-        value: 299998969500000u64,
+        value: 299998969000000u64,
     },
 }
 
-task 4, lines 22-27:
-// The budget equals the charge plus the minimum computation, which leaves no room: computation
-// must stay below what the charge left.
-//# publish --sender A --gas-budget 1031000000
+task 6, lines 33-39:
+// The init function loops until the execution runs out of gas.
+//# publish --sender A --gas-budget 1100000000
 Error: Transaction Effects Status: Insufficient Gas.
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: None, command: None } }
+Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: Some(VMError { major_status: OUT_OF_GAS, sub_status: None, message: None, exec_state: None, location: Module(ModuleId { address: _, name: Identifier("m") }), indices: [], offsets: [(FunctionDefinitionIndex(0), 0)] }), command: Some(0) } }
 
-task 5, line 29:
+task 7, line 41:
 //# view-object 0,0
 Owner: Account Address ( A )
 Version: 3
@@ -66,17 +88,18 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
         },
     },
     balance: sui::balance::Balance<sui::sui::SUI> {
-        value: 299997938500000u64,
+        value: 299997869000000u64,
     },
 }
 
-task 6, lines 31-37:
-// The init function loops until the execution runs out of gas.
-//# publish --sender A --gas-budget 1100000000
+task 8, lines 43-48:
+// The charge and the computation fit. The storage of the package and the gas coin, 3_366_800 MIST,
+// does not.
+//# publish --sender A --gas-budget 1032000000
 Error: Transaction Effects Status: Insufficient Gas.
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: Some(VMError { major_status: OUT_OF_GAS, sub_status: None, message: None, exec_state: None, location: Module(ModuleId { address: _, name: Identifier("m") }), indices: [], offsets: [(FunctionDefinitionIndex(0), 0)] }), command: Some(0) } }
+Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: None, command: None } }
 
-task 7, line 39:
+task 9, line 50:
 //# view-object 0,0
 Owner: Account Address ( A )
 Version: 4
@@ -87,33 +110,11 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
         },
     },
     balance: sui::balance::Balance<sui::sui::SUI> {
-        value: 299996838500000u64,
+        value: 299996837012000u64,
     },
 }
 
-task 8, lines 41-46:
-// The charge and the computation fit. The storage of the package and the gas coin, 3_366_800 MIST,
-// does not.
-//# publish --sender A --gas-budget 1032000000
-Error: Transaction Effects Status: Insufficient Gas.
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: None, command: None } }
-
-task 9, line 48:
-//# view-object 0,0
-Owner: Account Address ( A )
-Version: 5
-Contents: sui::coin::Coin<sui::sui::SUI> {
-    id: sui::object::UID {
-        id: sui::object::ID {
-            bytes: fake(0,0),
-        },
-    },
-    balance: sui::balance::Balance<sui::sui::SUI> {
-        value: 299995806512000u64,
-    },
-}
-
-task 10, lines 50-54:
+task 10, lines 52-56:
 // The charge, the computation and the storage fit.
 //# publish --sender A --gas-budget 1036000000
 created: object(10,0)

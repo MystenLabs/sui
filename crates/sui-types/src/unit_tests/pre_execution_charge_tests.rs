@@ -1,16 +1,16 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::metering::pre_execution::charge;
-use sui_protocol_config::ProtocolConfig;
-use sui_types::{
+use crate::{
     SUI_CLOCK_OBJECT_ID, SUI_FREEZE_LIST_OBJECT_ID, SUI_SYSTEM_STATE_OBJECT_SHARED_VERSION,
     base_types::ObjectID,
+    gas::pre_execution::charge,
     transaction::{
         CallArg, Command, ObjectArg, ProgrammableTransaction, SharedObjectMutability,
         TransactionKind,
     },
 };
+use sui_protocol_config::ProtocolConfig;
 
 fn transaction(inputs: Vec<CallArg>, commands: Vec<Command>) -> TransactionKind {
     TransactionKind::ProgrammableTransaction(ProgrammableTransaction { inputs, commands })
