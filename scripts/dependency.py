@@ -69,7 +69,6 @@ def switch_to_local(project):
     # go here as special cases. By default, we just use language/[name].
     subpath_path_map = {
         "move": {
-            "bytecode-interpreter-crypto": "move-prover/interpreter/crypto",
             "move-abigen": "move-prover/move-abigen",
             "move-bytecode-utils": "tools/move-bytecode-utils",
             "move-bytecode-source-map": "move-ir-compiler/move-bytecode-source-map",
