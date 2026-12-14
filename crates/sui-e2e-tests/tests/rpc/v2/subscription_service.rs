@@ -2018,7 +2018,8 @@ fn advance_executed_watermark(last: &mut u64, watermark: &v2::Watermark, is_even
 
 /// A validator with `enable-validator-rpc` streams `SubscribeTransactions` and
 /// `SubscribeEvents` at `executed` finality as each transaction executes,
-/// before its checkpoint is locally built: frames carry the pre-assigned
+/// before its checkpoint is locally built (asserted only in builds with fail
+/// points): frames carry the pre-assigned
 /// checkpoint (matching the final certified checkpoint), leave
 /// `transaction_index` and `timestamp` unset, render objects/balance changes/
 /// event JSON from execution state, allow chaining dependent transactions
@@ -2134,15 +2135,33 @@ async fn validator_streams_executed_transactions_and_events() {
 
     // Submit transactions sequentially (each spends the gas coin produced by
     // the previous validator-streamed tx without waiting for fullnode sync)
-    // while reading both streams concurrently. Verify at least one transaction
-    // and its events arrive before the validator has locally built their
-    // checkpoint.
-    let mut observed_tx_before_checkpoint = false;
-    let mut observed_ev_before_checkpoint = false;
+    // while reading both streams concurrently. Checkpoint building is paused
+    // until the last transaction's frames arrive, so every transaction and
+    // its events must arrive before the validator has locally built their
+    // checkpoint. The pause applies to every validator: no builder starts a
+    // new checkpoint until the gate opens, so the RPC validator's builder
+    // does not fall behind the other validators. Checkpoints built before the
+    // pause can still be certified during it. The fail point exists only in
+    // builds with `msim` or `fail_points`, so the ordering is asserted only
+    // there.
+    let fail_points_enabled = cfg!(any(msim, fail_points));
+    let (builder_gate, _) = tokio::sync::watch::channel(false);
+    let builder_gate = std::sync::Arc::new(builder_gate);
+    let (builder_paused, mut builder_paused_rx) = tokio::sync::watch::channel(false);
+    sui_macros::register_fail_point_async("checkpoint-builder-before-make-checkpoint", {
+        let builder_gate = builder_gate.clone();
+        move || {
+            builder_paused.send_replace(true);
+            let mut open = builder_gate.subscribe();
+            async move {
+                let _ = open.wait_for(|open| *open).await;
+            }
+        }
+    });
     let mut submitted_digests_and_cps = Vec::new();
     let mut gas = gas_object(&cluster, sender).await;
 
-    for attempt in 0..6 {
+    for _ in 0..2 {
         let submit_fut = submit_programmable_with_gas(&cluster, sender, gas, emit_two_events_ptb());
         let tx_recv_fut = async {
             loop {
@@ -2164,7 +2183,7 @@ async fn validator_streams_executed_transactions_and_events() {
         };
         let ev_recv_fut = async {
             let mut pair = Vec::with_capacity(2);
-            let mut before_cp = false;
+            let mut before_cp = true;
             while pair.len() < 2 {
                 let frame = tokio::time::timeout(Duration::from_secs(60), events.next())
                     .await
@@ -2178,7 +2197,7 @@ async fn validator_streams_executed_transactions_and_events() {
                 );
                 if let Some(ev) = frame.event {
                     let cp = ev.checkpoint.expect("executed event carries checkpoint");
-                    before_cp |= !is_locally_built(cp);
+                    before_cp &= !is_locally_built(cp);
                     pair.push((ev, wm));
                 }
             }
@@ -2186,6 +2205,16 @@ async fn validator_streams_executed_transactions_and_events() {
         };
         let (digest, (tx, tx_wm, tx_before_cp), (ev_pair, ev_before_cp)) =
             tokio::join!(submit_fut, tx_recv_fut, ev_recv_fut);
+        if fail_points_enabled {
+            assert!(
+                tx_before_cp,
+                "executed transaction must stream before its checkpoint is locally built"
+            );
+            assert!(
+                ev_before_cp,
+                "executed events must stream before their checkpoint is locally built"
+            );
+        }
 
         let cp = tx.checkpoint.unwrap();
         assert_eq!(tx.digest(), digest);
@@ -2228,23 +2257,19 @@ async fn validator_streams_executed_transactions_and_events() {
             updated_gas.digest.as_deref().unwrap().parse().unwrap(),
         );
 
-        observed_tx_before_checkpoint |= tx_before_cp;
-        observed_ev_before_checkpoint |= ev_before_cp;
         submitted_digests_and_cps.push((digest.clone(), cp));
-
-        if attempt >= 1 && observed_tx_before_checkpoint && observed_ev_before_checkpoint {
-            break;
-        }
     }
-
-    assert!(
-        observed_tx_before_checkpoint,
-        "expected at least one executed transaction to stream before its checkpoint was locally built"
-    );
-    assert!(
-        observed_ev_before_checkpoint,
-        "expected at least one executed event to stream before its checkpoint was locally built"
-    );
+    if fail_points_enabled {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            builder_paused_rx.wait_for(|paused| *paused),
+        )
+        .await
+        .expect("a checkpoint builder reaches the fail point")
+        .unwrap();
+    }
+    builder_gate.send_replace(true);
+    sui_macros::clear_fail_point("checkpoint-builder-before-make-checkpoint");
 
     // Watermarks advance past the last submitted transaction's checkpoint once
     // that checkpoint completes.
@@ -2278,11 +2303,13 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("post-reconfig tx delivered")
             .expect("tx stream open")
             .unwrap();
-        advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
+        let wm =
+            advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
         if let Some(tx) = frame.transaction
             && tx.digest() == post_reconfig_digest
         {
             assert_eq!(tx.checkpoint, Some(post_reconfig_cp));
+            assert!(wm < post_reconfig_cp);
             assert_eq!(tx.transaction_index, None);
             assert_eq!(tx.timestamp, None);
             break;
@@ -2295,11 +2322,13 @@ async fn validator_streams_executed_transactions_and_events() {
             .expect("post-reconfig events delivered")
             .expect("event stream open")
             .unwrap();
-        advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
+        let wm =
+            advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
         if let Some(ev) = frame.event
             && ev.transaction_digest.as_deref() == Some(post_reconfig_digest.as_str())
         {
             assert_eq!(ev.checkpoint, Some(post_reconfig_cp));
+            assert!(wm < post_reconfig_cp);
             assert_eq!(ev.transaction_index, None);
             post_reconfig_events.push(ev.event_index.unwrap());
         }

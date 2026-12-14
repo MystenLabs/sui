@@ -38,6 +38,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use serde::{Deserialize, Serialize};
 use sui_macros::fail_point_arg;
+use sui_macros::fail_point_async;
 use sui_network::client_identity::{ClientIdentity, ClientType};
 use sui_network::default_mysten_network_config;
 use sui_types::accumulator_metadata;
@@ -1584,6 +1585,8 @@ impl CheckpointBuilder {
 
         for (height, pending) in self.epoch_store.get_pending_checkpoints(last_height) {
             debug!(checkpoint_commit_height = height, "Making checkpoint");
+
+            fail_point_async!("checkpoint-builder-before-make-checkpoint");
 
             let seq = self.make_checkpoint(pending).await?;
 
