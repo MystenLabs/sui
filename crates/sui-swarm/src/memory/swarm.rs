@@ -57,6 +57,7 @@ pub struct SwarmBuilder<R = OsRng> {
     db_checkpoint_config: DBCheckpointConfig,
     jwk_fetch_interval: Option<Duration>,
     num_unpruned_validators: Option<usize>,
+    disable_validator_object_pruning: bool,
     authority_overload_config: Option<AuthorityOverloadConfig>,
     consensus_transaction_pool_config: Option<ConsensusTransactionPoolConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
@@ -94,6 +95,7 @@ impl SwarmBuilder {
             db_checkpoint_config: DBCheckpointConfig::default(),
             jwk_fetch_interval: None,
             num_unpruned_validators: None,
+            disable_validator_object_pruning: false,
             authority_overload_config: None,
             consensus_transaction_pool_config: None,
             execution_cache_config: None,
@@ -132,6 +134,7 @@ impl<R> SwarmBuilder<R> {
             db_checkpoint_config: self.db_checkpoint_config,
             jwk_fetch_interval: self.jwk_fetch_interval,
             num_unpruned_validators: self.num_unpruned_validators,
+            disable_validator_object_pruning: self.disable_validator_object_pruning,
             authority_overload_config: self.authority_overload_config,
             consensus_transaction_pool_config: self.consensus_transaction_pool_config,
             execution_cache_config: self.execution_cache_config,
@@ -186,6 +189,12 @@ impl<R> SwarmBuilder<R> {
     pub fn with_num_unpruned_validators(mut self, n: usize) -> Self {
         assert!(self.network_config.is_none());
         self.num_unpruned_validators = Some(n);
+        self
+    }
+
+    pub fn with_disable_validator_object_pruning(mut self) -> Self {
+        assert!(self.network_config.is_none());
+        self.disable_validator_object_pruning = true;
         self
     }
 
@@ -403,6 +412,10 @@ impl<R: rand::RngCore + rand::CryptoRng> SwarmBuilder<R> {
             if let Some(num_unpruned_validators) = self.num_unpruned_validators {
                 config_builder =
                     config_builder.with_num_unpruned_validators(num_unpruned_validators);
+            }
+
+            if self.disable_validator_object_pruning {
+                config_builder = config_builder.with_disable_validator_object_pruning();
             }
 
             if let Some(jwk_fetch_interval) = self.jwk_fetch_interval {
