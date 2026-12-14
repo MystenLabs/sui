@@ -3,7 +3,8 @@
 
 // Upgrading reserves the same MIST charge as publishing: fixed plus per module plus per
 // dependency, 1_030_000_000 MIST for one module and two dependencies. The gas coin is viewed
-// after each failure. Each failure runs out of gas, so the balance drops by the whole budget.
+// after each failure. Signing rejects a budget below the charge plus the minimum budget of
+// 1_000_000 MIST, so those failures charge nothing.
 
 //# init --addresses test=0x0 u=0x0 u2=0x0 dep=0x0 --accounts A
 
@@ -35,7 +36,7 @@ module u2::n {
 
 //# view-object 0,0
 
-// A budget equal to the charge leaves nothing for execution: the whole budget is charged.
+// A budget equal to the charge is below the minimum: rejected at signing.
 //# upgrade --package test --upgrade-capability 1,1 --sender A --gas-budget 1030000000
 module test::m {
     public fun f() {}

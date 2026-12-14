@@ -3,9 +3,10 @@
 
 // A PTB owes the charge of every Publish command before the first command runs. Each publish
 // below has one module and two dependencies, 1_030_000_000 MIST, so three of them owe
-// 3_090_000_000 MIST. A budget that covers the first one or two charges still fails before the
-// VM runs. The gas coin is viewed after each failure. Each failure runs out of gas, so the balance
-// drops by the whole budget.
+// 3_090_000_000 MIST. Signing rejects a budget below all three charges plus the minimum budget of
+// 1_000_000 MIST, even one that covers the first one or two charges, and charges nothing. The gas
+// coin is viewed after each failure. A failure in execution runs out of gas, so the balance drops
+// by the whole budget.
 // A Publish command in a programmable transaction binds no address, so every task reuses the
 // staged packages.
 
@@ -35,7 +36,7 @@ module spin::m {
 
 //# view-object 0,0
 
-// The budget covers the first charge only.
+// The budget covers the first charge only: rejected at signing.
 //# programmable --sender A --inputs @A --gas-budget 2000000000
 //> 0: Publish(p1, [sui, std]);
 //> 1: Publish(p2, [sui, std]);
@@ -44,7 +45,7 @@ module spin::m {
 
 //# view-object 0,0
 
-// The budget covers the first two charges only.
+// The budget covers the first two charges only: rejected at signing.
 //# programmable --sender A --inputs @A --gas-budget 3000000000
 //> 0: Publish(p1, [sui, std]);
 //> 1: Publish(p2, [sui, std]);
@@ -53,7 +54,7 @@ module spin::m {
 
 //# view-object 0,0
 
-// The budget equals the three charges, which leaves nothing for execution.
+// The budget equals the three charges: rejected at signing.
 //# programmable --sender A --inputs @A --gas-budget 3090000000
 //> 0: Publish(p1, [sui, std]);
 //> 1: Publish(p2, [sui, std]);
@@ -62,7 +63,7 @@ module spin::m {
 
 //# view-object 0,0
 
-// The budget covers the three charges but not the minimum computation of 1_000_000 MIST.
+// The budget covers the three charges but not the minimum budget: rejected at signing.
 //# programmable --sender A --inputs @A --gas-budget 3090500000
 //> 0: Publish(p1, [sui, std]);
 //> 1: Publish(p2, [sui, std]);

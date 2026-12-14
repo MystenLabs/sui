@@ -1,8 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// The charge of 1_030_000_000 MIST fits in each budget below. A later phase runs out of gas in
-// every task except the last one.
+// The charge of 1_030_000_000 MIST fits in each budget below. Signing rejects the first budget,
+// which is below the charge plus the minimum budget of 1_000_000 MIST. In the other tasks except
+// the last one, a later phase runs out of gas.
 // Running out of gas in execution charges the whole budget. Running out of gas in storage keeps
 // the charge and the execution and charges the gas coin storage only. The gas coin is viewed
 // after each failure.
@@ -11,7 +12,8 @@
 
 //# view-object 0,0
 
-// The budget covers the charge but not the minimum computation of 1_000_000 MIST.
+// The budget covers the charge but not the minimum budget: rejected at signing, nothing is
+// charged.
 //# publish --sender A --gas-budget 1030500000
 module t1::m {
     public fun f() {}
