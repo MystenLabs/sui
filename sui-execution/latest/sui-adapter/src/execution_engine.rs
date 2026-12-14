@@ -37,7 +37,6 @@ pub(crate) mod checked {
 
     use crate::metering::gas_charger::{ChargedGas, GasCharger, GasMeter};
     use crate::metering::gas_state::StorageTier;
-    use crate::metering::pre_execution;
     use crate::static_programmable_transactions as SPT;
     use crate::temporary_store::TemporaryStore;
     use move_core_types::ident_str;
@@ -67,6 +66,7 @@ pub(crate) mod checked {
     use sui_types::execution_status::{ExecutionErrorKind, ExecutionStatus};
     use sui_types::gas::GasCostSummary;
     use sui_types::gas::GasUsageReport;
+    use sui_types::gas::pre_execution;
     use sui_types::id::UID;
     use sui_types::inner_temporary_store::InnerTemporaryStore;
     use sui_types::storage::BackingStore;
@@ -627,14 +627,17 @@ pub(crate) mod checked {
         Ok(results)
     }
 
-    // Early errors do not run the VM, so they owe nothing.
+    // Once `charge_pre_execution_on_early_error` is on, the pre-execution charge is owed whatever
+    // the outcome.
     fn charge_pre_execution(
         gas_charger: &mut GasCharger,
         transaction_kind: &TransactionKind,
         execution_params: &ExecutionOrEarlyError,
         protocol_config: &ProtocolConfig,
     ) -> Result<(), ExecutionError> {
-        let charge = if execution_params.early_errors().is_some() {
+        let charge = if execution_params.early_errors().is_some()
+            && !protocol_config.charge_pre_execution_on_early_error()
+        {
             0
         } else {
             pre_execution::charge(transaction_kind, protocol_config)

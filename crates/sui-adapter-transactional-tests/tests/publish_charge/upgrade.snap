@@ -5,30 +5,31 @@ processed 9 tasks
 
 // Upgrading reserves the same MIST charge as publishing: fixed plus per module plus per
 // dependency, 1_030_000_000 MIST for one module and two dependencies. The gas coin is viewed
-// after each failure. Each failure runs out of gas, so the balance drops by the whole budget.
+// after each failure. Signing rejects a budget below the charge plus the minimum budget of
+// 1_000_000 MIST, so those failures charge nothing.
 
 init:
 A: object(0,0)
 
-task 1, lines 10-13:
+task 1, lines 11-14:
 //# publish --upgradeable --sender A
 created: object(1,0), object(1,1)
 mutated: object(0,0)
 gas summary: computation_cost: 1031000000, storage_cost: 5000800,  storage_rebate: 0, non_refundable_storage_fee: 0
 
-task 2, lines 15-18:
+task 2, lines 16-19:
 //# publish --sender A
 created: object(2,0)
 mutated: object(0,0)
 gas summary: computation_cost: 1031000000, storage_cost: 3366800,  storage_rebate: 987901, non_refundable_storage_fee: 99
 
-task 3, lines 20-23:
+task 3, lines 21-24:
 //# publish --upgradeable --sender A
 created: object(3,0), object(3,1)
 mutated: object(0,0)
 gas summary: computation_cost: 1031000000, storage_cost: 5000800,  storage_rebate: 987901, non_refundable_storage_fee: 99
 
-task 4, lines 25-34:
+task 4, lines 26-35:
 // An upgrade that adds a module and a dependency pays for both: two modules and three
 // dependencies, 1_050_000_000 MIST. It runs first because the runner compiles a task with
 // `--dependencies` against the sources of every earlier task.
@@ -37,7 +38,7 @@ created: object(4,0)
 mutated: object(0,0), object(3,1)
 gas summary: computation_cost: 1051000000, storage_cost: 6505600,  storage_rebate: 2621738, non_refundable_storage_fee: 262
 
-task 5, line 36:
+task 5, line 37:
 //# view-object 0,0
 Owner: Account Address ( A )
 Version: 5
@@ -52,16 +53,15 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
     },
 }
 
-task 6, lines 38-44:
-// A budget equal to the charge leaves nothing for execution: the whole budget is charged.
+task 6, lines 39-45:
+// A budget equal to the charge is below the minimum: rejected at signing.
 //# upgrade --package test --upgrade-capability 1,1 --sender A --gas-budget 1030000000
-Error: Transaction Effects Status: Insufficient Gas.
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: InsufficientGas, source: None, command: None } }
+Error: Error checking transaction input objects: Gas budget: 1030000000 is lower than min: 1031000000
 
-task 7, line 46:
+task 7, line 47:
 //# view-object 0,0
 Owner: Account Address ( A )
-Version: 6
+Version: 5
 Contents: sui::coin::Coin<sui::sui::SUI> {
     id: sui::object::UID {
         id: sui::object::ID {
@@ -69,11 +69,11 @@ Contents: sui::coin::Coin<sui::sui::SUI> {
         },
     },
     balance: sui::balance::Balance<sui::sui::SUI> {
-        value: 299994810723540u64,
+        value: 299995840723540u64,
     },
 }
 
-task 8, lines 48-54:
+task 8, lines 49-55:
 // A budget just above the charge succeeds.
 //# upgrade --package test --upgrade-capability 1,1 --sender A --gas-budget 1100000000
 created: object(8,0)
