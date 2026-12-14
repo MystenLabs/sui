@@ -1435,11 +1435,32 @@ impl Payload for CompositePayload {
 
     async fn make_transaction_batch(&mut self) -> Vec<Transaction> {
         let alias_tx_needed = self.advance_alias_state().await;
+        let sender = self.gas.lock().unwrap().1;
+        for lifecycle in &mut self.lifecycles {
+            let Some(id) = lifecycle.object_to_refresh() else {
+                continue;
+            };
+            let proxy = self
+                .fullnode_proxies
+                .choose(&mut get_rng())
+                .expect("the composite workload has a fullnode proxy")
+                .clone();
+            // A failed or slow read leaves the lifecycle waiting for the next batch.
+            match tokio::time::timeout(Duration::from_secs(5), proxy.get_object(id)).await {
+                Ok(Ok(object)) if object.owner == Owner::AddressOwner(sender) => {
+                    lifecycle.refresh_object(object.compute_object_reference());
+                }
+                Ok(Ok(object)) => {
+                    debug!(?id, owner = ?object.owner, "lifecycle object has another owner")
+                }
+                Ok(Err(error)) => debug!(?id, ?error, "failed to read a lifecycle object"),
+                Err(_) => debug!(?id, "timed out reading a lifecycle object"),
+            }
+        }
         let system_state = self.system_state_observer.state.borrow().clone();
         if let Some(protocol_config) = system_state.protocol_config.as_ref() {
             register_reachability_for_config(protocol_config);
         }
-        let sender = self.gas.lock().unwrap().1;
 
         self.current_batch_txs.clear();
         self.current_batch_num_conflicting_transactions = 0;
