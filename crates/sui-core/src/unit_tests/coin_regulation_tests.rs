@@ -3,7 +3,8 @@
 
 use crate::authority::AuthorityState;
 use crate::authority::authority_test_utils::{
-    submit_and_execute_with_error, submit_and_execute_with_options, vote_transaction,
+    execute_from_consensus, submit_and_execute_with_error, submit_and_execute_with_options,
+    vote_transaction,
 };
 use crate::authority::move_integration_tests::build_and_try_publish_test_package;
 use crate::authority::test_authority_builder::TestAuthorityBuilder;
@@ -29,6 +30,9 @@ use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{
     SuiError, SuiErrorKind, SuiResult, UserInputError, VMMemoryLimitExceededSubStatusCode,
 };
+use sui_types::executable_transaction::VerifiedExecutableTransaction;
+use sui_types::execution_status::ExecutionErrorKind;
+use sui_types::gas::minimum_gas_budget;
 use sui_types::id::UID;
 use sui_types::object::{MoveObject, OBJECT_START_VERSION, Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
@@ -343,6 +347,45 @@ impl TestEnv {
         }
         ptb.transfer_arg(recipient, object);
         self.issuer_tx(ptb)
+    }
+
+    /// The pre-execution charge of a mutable FreezeList input.
+    fn mutable_freeze_list_charge(&self) -> u64 {
+        self.authority
+            .epoch_store_for_testing()
+            .protocol_config()
+            .mutable_system_object_input_charge()
+    }
+
+    /// The smallest budget signing accepts with a mutable FreezeList input: the charge plus the
+    /// minimum budget.
+    fn mutable_freeze_list_min_budget(&self) -> u64 {
+        let rgp = self.authority.reference_gas_price_for_testing().unwrap();
+        let epoch_store = self.authority.epoch_store_for_testing();
+        minimum_gas_budget(epoch_store.protocol_config(), rgp) + self.mutable_freeze_list_charge()
+    }
+
+    /// The issuer transfers the plain coin to the user, with the FreezeList as an unused mutable
+    /// input.
+    fn mutable_freeze_list_tx(&self, budget: u64) -> Transaction {
+        let rgp = self.authority.reference_gas_price_for_testing().unwrap();
+        let mut ptb = ProgrammableTransactionBuilder::new();
+        ptb.obj(self.system_object_arg(SUI_FREEZE_LIST_OBJECT_ID))
+            .unwrap();
+        let coin = ptb
+            .obj(ObjectArg::ImmOrOwnedObject(
+                self.object_ref(&self.plain_coin),
+            ))
+            .unwrap();
+        ptb.transfer_arg(self.user, coin);
+        let data = TransactionData::new_programmable(
+            self.issuer,
+            vec![self.object_ref(&self.issuer_gas)],
+            ptb.finish(),
+            budget,
+            rgp,
+        );
+        Transaction::from_data_and_signer(data, vec![&self.issuer_key])
     }
 }
 
@@ -836,6 +879,59 @@ async fn test_seize_auth_does_not_exempt_receiving_addresses() {
             }
         );
     }
+}
+
+#[tokio::test]
+async fn test_mutable_freeze_list_input_budget_covers_charge_at_signing() {
+    let env = TestEnv::new(true).await;
+    let min_budget = env.mutable_freeze_list_min_budget();
+    assert_eq!(
+        expect_user_input_error(vote_transaction(
+            &env.authority,
+            env.mutable_freeze_list_tx(min_budget - 1)
+        )),
+        UserInputError::GasBudgetTooLow {
+            gas_budget: min_budget - 1,
+            min_budget,
+        }
+    );
+    vote_transaction(&env.authority, env.mutable_freeze_list_tx(min_budget)).unwrap();
+}
+
+/// The budget check is signing-only. A certificate whose budget equals the charge still executes:
+/// it runs out of gas before the VM runs, pays its whole budget and bumps the FreezeList.
+#[tokio::test]
+async fn test_mutable_freeze_list_input_budget_below_min_executes_from_certificate() {
+    let env = TestEnv::new(true).await;
+    let budget = env.mutable_freeze_list_charge();
+    let epoch_store = env.authority.epoch_store_for_testing();
+    let tx = epoch_store
+        .verify_transaction_require_no_aliases(env.mutable_freeze_list_tx(budget))
+        .unwrap()
+        .into_tx();
+    let executable = VerifiedExecutableTransaction::new_from_consensus(tx, epoch_store.epoch());
+    let versions = epoch_store
+        .assign_shared_object_versions_for_tests(
+            env.authority.get_object_cache_reader().as_ref(),
+            std::slice::from_ref(&executable),
+        )
+        .unwrap()
+        .into_map()
+        .remove(&executable.key())
+        .unwrap();
+
+    let (effects, _) = execute_from_consensus(&env.authority, executable, versions).await;
+    assert_eq!(
+        effects.status().clone().unwrap_err().0,
+        ExecutionErrorKind::InsufficientGas
+    );
+    assert_eq!(effects.gas_cost_summary().computation_cost, budget);
+    assert!(
+        effects
+            .mutated()
+            .iter()
+            .any(|(oref, _)| oref.0 == SUI_FREEZE_LIST_OBJECT_ID)
+    );
 }
 
 #[tokio::test]

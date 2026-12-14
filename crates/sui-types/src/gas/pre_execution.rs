@@ -1,11 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::transaction::{Command, ProgrammableTransaction, TransactionKind};
 use sui_protocol_config::ProtocolConfig;
-use sui_types::transaction::{Command, ProgrammableTransaction, TransactionKind};
 
 // MIST owed before executing a PTB.
-pub(crate) fn charge(transaction_kind: &TransactionKind, protocol_config: &ProtocolConfig) -> u64 {
+pub fn charge(transaction_kind: &TransactionKind, protocol_config: &ProtocolConfig) -> u64 {
     let TransactionKind::ProgrammableTransaction(pt) = transaction_kind else {
         return 0;
     };
@@ -53,3 +53,7 @@ fn mutable_system_object_input_charge(
         .filter(|input| input.is_accessed_exclusively() && ids.contains(&input.id.into()))
         .fold(0u64, |total, _| total.saturating_add(charge))
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/pre_execution_charge_tests.rs"]
+mod pre_execution_charge_tests;

@@ -458,6 +458,7 @@ const MAINNET_USDB: &str =
 //              Flush a consensus handler checkpoint queue that has not emptied for one
 //              second of commit time.
 // Version 147: Charge for type instantiations.
+//              Charge the pre-execution charge to transactions with an early error.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -891,6 +892,10 @@ struct FeatureFlags {
     // Use the refined transaction effects size estimate.
     #[serde(skip_serializing_if = "is_false")]
     complete_effects_size_estimate: bool,
+
+    // Charge the pre-execution charge to transactions with an early error.
+    #[serde(skip_serializing_if = "is_false")]
+    charge_pre_execution_on_early_error: bool,
 
     // Use AuthorityCapabilitiesV2
     #[serde(skip_serializing_if = "is_false")]
@@ -5235,6 +5240,7 @@ impl ProtocolConfig {
                 }
                 147 => {
                     cfg.type_instantiation_charge_threshold = Some(2);
+                    cfg.feature_flags.charge_pre_execution_on_early_error = true;
                 }
                 // Use this template when making changes:
                 //

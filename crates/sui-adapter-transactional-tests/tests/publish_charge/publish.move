@@ -4,7 +4,8 @@
 // Publishing reserves a MIST charge before execution: 1_000_000_000 fixed plus 10_000_000 per
 // module plus 10_000_000 per dependency. With one module and two dependencies (std and sui) the
 // charge is 1_030_000_000 MIST. A failed transaction prints no gas summary, so the gas coin is
-// viewed after each failure. Each failure runs out of gas, so the balance drops by the whole budget.
+// viewed after each failure. Signing rejects a budget below the charge plus the minimum budget of
+// 1_000_000 MIST, so those failures charge nothing.
 // Each publish uses its own named address since a publish binds the address it used.
 
 //# init --addresses t1=0x0 t2=0x0 t3=0x0 t4=0x0 t5=0x0 t6=0x0 --accounts A
@@ -23,8 +24,7 @@ module t2::m {
 
 //# view-object 0,0
 
-// A budget equal to the charge leaves nothing for execution: out of gas, the whole budget is
-// charged.
+// A budget equal to the charge is below the minimum: rejected at signing.
 //# publish --sender A --gas-budget 1030000000
 module t3::m {
     public fun f() {}
@@ -32,7 +32,7 @@ module t3::m {
 
 //# view-object 0,0
 
-// A budget below the charge fails before the VM runs: the whole budget is charged.
+// A budget below the charge: rejected at signing.
 //# publish --sender A --gas-budget 1000000000
 module t3::m {
     public fun f() {}

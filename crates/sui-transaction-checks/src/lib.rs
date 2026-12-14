@@ -18,7 +18,9 @@ mod checked {
     use sui_types::base_types::{EpochId, ObjectID, ObjectRef};
     use sui_types::error::{SuiResult, UserInputError, UserInputResult};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
-    use sui_types::gas::{check_gas_budget_and_balance, check_gas_price};
+    use sui_types::gas::{
+        check_gas_budget_and_balance, check_gas_price, minimum_gas_budget, pre_execution,
+    };
     use sui_types::metrics::BytecodeVerifierMetrics;
     use sui_types::object::ObjectPermission;
     use sui_types::transaction::{
@@ -72,6 +74,7 @@ mod checked {
             &input_objects,
             &[],
         )?;
+        check_pre_execution_charge(transaction, protocol_config)?;
         transaction.check_allowance_inputs(&input_objects)?;
         check_receiving_objects(&input_objects, receiving_objects)?;
         // Runs verifier, which could be expensive.
@@ -106,6 +109,8 @@ mod checked {
             &input_objects,
             &[],
         )?;
+        // NB: the budget covering the pre-execution charge is only checked at signing. Execution
+        // settles the charge against whatever budget the certificate carries.
         // NB: We do not check receiving objects when executing. Only at signing time do we check.
         // NB: move verifier is only checked at signing time, not at execution.
         // NB: allowance withdrawal declarations are only validated at signing; at execution
@@ -359,6 +364,31 @@ mod checked {
 
             objects_in_txn.insert(*object_id);
         }
+        Ok(())
+    }
+
+    /// Signing-time check that the gas budget covers the pre-execution charge on top of the
+    /// minimum budget. A budget that does not cover the charge runs out of gas before execution
+    /// and pays only the budget. `check_gas` has already checked that the gas balance covers the
+    /// budget.
+    fn check_pre_execution_charge(
+        transaction: &TransactionData,
+        protocol_config: &ProtocolConfig,
+    ) -> UserInputResult {
+        let charge = pre_execution::charge(transaction.kind(), protocol_config);
+        if charge == 0 {
+            return Ok(());
+        }
+        let gas_budget = transaction.gas_budget();
+        let min_budget =
+            minimum_gas_budget(protocol_config, transaction.gas_price()).saturating_add(charge);
+        fp_ensure!(
+            gas_budget >= min_budget,
+            UserInputError::GasBudgetTooLow {
+                gas_budget,
+                min_budget,
+            }
+        );
         Ok(())
     }
 
