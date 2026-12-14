@@ -148,7 +148,7 @@ const DEFAULT_SIGNAL_BANDS: [SignalBand; NUM_SIGNAL_BANDS] = [
 /// How the signal measures the length of its window and of its exit dwell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SignalClock {
-    /// Lengths are counts of commits. Protocol versions up to 144 use this clock.
+    /// Lengths are counts of commits. Protocol versions up to 146 use this clock.
     Commits,
     /// Lengths are milliseconds of consensus commit time. A commit advances the clock by
     /// its gap from the previous commit, capped at `max_commit_gap_ms` so that the first
@@ -1377,7 +1377,7 @@ mod tests {
                 ProtocolConfig::disable_staggered_submission_signal_exit_dwell_commits_for_testing,
                 NO_THRESHOLDS,
             ),
-            // A cap equal to the window.
+            // This row sets the cap equal to the window.
             (
                 MAX,
                 |c| {
@@ -1387,7 +1387,7 @@ mod tests {
                 },
                 CAP,
             ),
-            // A cap below the window but equal to a shorter dwell.
+            // This row sets the cap below the window and equal to a shorter dwell.
             (
                 MAX,
                 |c| {
@@ -2514,7 +2514,7 @@ mod tests {
             let first = staggered.record_commit(5_000, 1000, 2000, 3000);
             assert_eq!(first.transition, Some(2));
             for i in 1..=TEST_SIGNAL_WINDOW_COMMITS + TEST_SIGNAL_EXIT_DWELL_COMMITS {
-                // Equal, decreasing and very large gaps between timestamps.
+                // The timestamps include equal, decreasing and very large gaps.
                 let timestamp_ms = if i % 3 == 2 {
                     1_000_000 * i as u64
                 } else {

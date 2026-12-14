@@ -5331,8 +5331,9 @@ impl ProtocolConfig {
                     cfg.staggered_submission_signal_min_consensus_user_transactions_per_second =
                         Some(12_000);
                     cfg.staggered_submission_signal_exit_dwell_ms = Some(400_000);
-                    // Commits are ~65 ms apart, and at most ~500 ms with validators down in
-                    // private testnet. A 5 s gap removes an eighth of the window.
+                    // Commits are ~65 ms apart without load, and at most ~500 ms apart
+                    // with validators down in private testnet. A 5 s gap removes an
+                    // eighth of the window.
                     cfg.staggered_submission_signal_max_commit_gap_ms = Some(5_000);
                     if chain == Chain::Testnet {
                         // Testnet carries at most 22 user transactions per second, so
