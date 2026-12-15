@@ -10,7 +10,7 @@
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{SequenceNumber, SuiAddress};
-use crate::crypto::DefaultHash;
+use crate::crypto::{DefaultHash, VALIDATOR_MLDSA44_FLAG};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::SuiResult;
 use crate::storage::RuntimeObjectResolver;
@@ -43,11 +43,6 @@ pub enum ValidatorPqPubkeyRole {
     Worker = 2,
 }
 
-/// The flag of ML-DSA-44 in the byte encoding of `ValidatorPqPublicKey`. ML-DSA-44 is not a
-/// signature scheme of accounts, so `SignatureScheme` does not have it, and no `SignatureScheme`
-/// can have this flag.
-const MLDSA44_FLAG: u8 = 0x0a;
-
 /// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
 /// that validators can move to another scheme one at a time.
 ///
@@ -64,7 +59,7 @@ pub enum ValidatorPqPublicKey {
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
-        if *flag == MLDSA44_FLAG {
+        if *flag == VALIDATOR_MLDSA44_FLAG {
             MLDSA44PublicKey::from_bytes(key_bytes).map(Self::MLDSA44)
         } else {
             Err(FastCryptoError::InvalidInput)
@@ -95,7 +90,7 @@ impl ValidatorPqPublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::MLDSA44(key) => {
-                let mut bytes = vec![MLDSA44_FLAG];
+                let mut bytes = vec![VALIDATOR_MLDSA44_FLAG];
                 bytes.extend_from_slice(key.as_ref());
                 bytes
             }

@@ -1847,6 +1847,12 @@ pub enum SignatureScheme {
     MLDSA65,
 }
 
+/// The scheme flag of ML-DSA-44, the post-quantum signature scheme of validators. The
+/// post-quantum public keys and signatures of validators carry it. It is in the flag space of
+/// `SignatureScheme`, but ML-DSA-44 is not a signature scheme of accounts, so `SignatureScheme`
+/// has no variant for it and no variant may take this flag.
+pub const VALIDATOR_MLDSA44_FLAG: u8 = 0x0a;
+
 impl SignatureScheme {
     pub fn flag(&self) -> u8 {
         match self {
@@ -1858,9 +1864,7 @@ impl SignatureScheme {
             SignatureScheme::ZkLoginAuthenticator => 0x05,
             SignatureScheme::PasskeyAuthenticator => 0x06,
             SignatureScheme::MLDSA65 => 0x07,
-            // 0x0a is reserved. It is the scheme flag of ML-DSA-44 in the post-quantum public
-            // keys of validators (`MLDSA44_FLAG` in `validator_pq_pubkey`), whose encoding uses
-            // the same flag space, so no account scheme may take it.
+            // 0x0a is reserved for `VALIDATOR_MLDSA44_FLAG`.
         }
     }
 

@@ -52,7 +52,7 @@ fn address(byte: u8) -> SuiAddress {
 fn encoding_round_trips() {
     let bytes = pubkey_bytes(&keypair(1));
     assert_eq!(bytes.len(), 1 + MLDSA44_PUBLIC_KEY_LENGTH);
-    assert_eq!(bytes[0], MLDSA44_FLAG);
+    assert_eq!(bytes[0], VALIDATOR_MLDSA44_FLAG);
     let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).unwrap();
     assert!(matches!(pubkey, ValidatorPqPublicKey::MLDSA44(_)));
     assert_eq!(pubkey.to_bytes(), bytes);
@@ -62,13 +62,13 @@ fn encoding_round_trips() {
 // `SignatureScheme` has the ML-DSA-44 flag, and `from_flag_byte` does not parse it.
 #[test]
 fn mldsa44_flag_is_not_a_signature_scheme_flag() {
-    assert_eq!(MLDSA44_FLAG, 0x0a);
+    assert_eq!(VALIDATOR_MLDSA44_FLAG, 0x0a);
     for scheme in SignatureScheme::iter() {
-        assert_ne!(scheme.flag(), MLDSA44_FLAG, "{scheme}");
+        assert_ne!(scheme.flag(), VALIDATOR_MLDSA44_FLAG, "{scheme}");
     }
     for flag in 0..=u8::MAX {
         if let Ok(scheme) = SignatureScheme::from_flag_byte(&flag) {
-            assert_ne!(flag, MLDSA44_FLAG);
+            assert_ne!(flag, VALIDATOR_MLDSA44_FLAG);
             assert_eq!(scheme.flag(), flag);
         }
     }
@@ -79,7 +79,7 @@ fn mldsa44_flag_is_not_a_signature_scheme_flag() {
 fn proof_of_possession_digest_is_stable() {
     let digest = proof_of_possession_digest(
         ValidatorPqPubkeyRole::Network as u8,
-        &[MLDSA44_FLAG, 1, 2, 3],
+        &[VALIDATOR_MLDSA44_FLAG, 1, 2, 3],
         address(3),
     );
     assert_eq!(
@@ -154,7 +154,7 @@ fn malformed_pubkey_is_rejected() {
     };
     let malformed = [
         vec![],
-        vec![MLDSA44_FLAG],
+        vec![VALIDATOR_MLDSA44_FLAG],
         bytes[1..].to_vec(),
         bytes[..bytes.len() - 1].to_vec(),
         [bytes.as_slice(), &[0]].concat(),

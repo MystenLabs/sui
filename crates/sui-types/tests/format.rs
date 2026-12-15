@@ -16,7 +16,7 @@ use std::str::FromStr;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{
     AggregateAuthoritySignature, AuthorityQuorumSignInfo, AuthorityStrongQuorumSignInfo,
-    SignatureScheme,
+    VALIDATOR_MLDSA44_FLAG,
 };
 use sui_types::effects::{AccumulatorOperation, AccumulatorValue, TransactionEvents};
 use sui_types::event::Event;
@@ -305,7 +305,7 @@ fn get_registry() -> Result<Registry> {
 
     let pq_quorum_sig = PqQuorumSignInfo {
         epoch: 0,
-        scheme: SignatureScheme::MLDSA65.flag(),
+        scheme: VALIDATOR_MLDSA44_FLAG,
         signers_map: [0].into_iter().collect(),
         merkle_proofs: vec![MerkleProof {
             leaf_index: 0,
