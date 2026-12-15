@@ -120,7 +120,8 @@ fn mldsa44_public_key_of_seed_is_stable() {
     );
 }
 
-/// Whether a key of `keypair` with a valid proof registers for `role`.
+/// Registers the public key of `keypair` for `role` with a valid proof. Returns the error of
+/// the registration, and asserts that a registered key has the bytes that were registered.
 fn registers<K: KeyPair>(
     keypair: &K,
     role: ValidatorPqPubkeyRole,

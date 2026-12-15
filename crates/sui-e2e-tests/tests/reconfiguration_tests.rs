@@ -2030,6 +2030,39 @@ async fn test_validator_candidate_pq_pubkey() {
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 
+    // The network key of the candidate is an ML-DSA-44 key.
+    let network = ValidatorPqPubkeyRole::Network;
+    let (mldsa65_network_pubkey, mldsa65_network_pop) = pq_pubkey_and_proof_of_possession(
+        &MLDSA65KeyPair::generate(&mut rand::thread_rng()),
+        network,
+        address,
+    );
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        CANDIDATE_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &mldsa65_network_pubkey,
+        &mldsa65_network_pop,
+    )
+    .await;
+    assert_abort(&effects, "validator", E_INVALID_PQ_PUBKEY);
+    let (network_pubkey, network_pop) = pq_pubkey_and_proof_of_possession(
+        &MLDSA44KeyPair::generate(&mut rand::thread_rng()),
+        network,
+        address,
+    );
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        CANDIDATE_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &network_pubkey,
+        &network_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
     // The stake is about 0.2% of the voting power, which is enough to join the committee.
     execute_add_stake_transaction(
         &mut test_cluster,
@@ -2045,5 +2078,9 @@ async fn test_validator_candidate_pq_pubkey() {
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, protocol, false),
         Some(pubkey)
+    );
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(network_pubkey)
     );
 }

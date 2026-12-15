@@ -81,6 +81,10 @@ impl ValidatorPqPublicKey {
     /// Whether a validator can register this key for `role`. A role accepts the keys of one
     /// scheme. That scheme is ML-DSA-44 for the network role, because the network stack verifies
     /// TLS certificates of ML-DSA-44 keys only. It is ML-DSA-65 for the other roles.
+    ///
+    /// The Move native that validates a registration calls this, and every execution version
+    /// shares this function. A change to the rule changes execution results, so it needs a
+    /// protocol feature flag that the native passes in.
     fn is_accepted_for_role(&self, role: u8) -> bool {
         let role_uses_mldsa44 = role == ValidatorPqPubkeyRole::Network as u8;
         match self {
