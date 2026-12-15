@@ -1857,6 +1857,9 @@ impl SignatureScheme {
             SignatureScheme::ZkLoginAuthenticator => 0x05,
             SignatureScheme::PasskeyAuthenticator => 0x06,
             SignatureScheme::MLDSA65 => 0x07,
+            // 0x0a is reserved. It is the flag of ML-DSA-44 in the post-quantum public keys of
+            // validators (`MLDSA44_FLAG` in `validator_pq_pubkey`), which are read from the
+            // same byte as these flags.
         }
     }
 

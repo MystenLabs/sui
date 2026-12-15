@@ -1585,69 +1585,75 @@ async fn test_validator_pq_pubkey_rotation() {
         .await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
-    let network = ValidatorPqPubkeyRole::Network;
+    let protocol = ValidatorPqPubkeyRole::Protocol;
 
-    assert_eq!(read_pq_pubkey(&test_cluster, address, network, false), None);
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, protocol, false),
+        None
+    );
 
     let first = MLDSA65KeyPair::generate(&mut rand::thread_rng());
-    let (first_pubkey, first_pop) = pq_pubkey_and_proof_of_possession(&first, network, address);
+    let (first_pubkey, first_pop) = pq_pubkey_and_proof_of_possession(&first, protocol, address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
         &account_key_pair,
         NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
-        network as u8,
+        protocol as u8,
         &first_pubkey,
         &first_pop,
     )
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     assert_eq!(
-        read_pq_pubkey(&test_cluster, address, network, true),
+        read_pq_pubkey(&test_cluster, address, protocol, true),
         Some(first_pubkey.clone())
     );
-    assert_eq!(read_pq_pubkey(&test_cluster, address, network, false), None);
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, protocol, false),
+        None
+    );
 
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
-        read_pq_pubkey(&test_cluster, address, network, false),
+        read_pq_pubkey(&test_cluster, address, protocol, false),
         Some(first_pubkey.clone())
     );
-    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+    assert_eq!(read_pq_pubkey(&test_cluster, address, protocol, true), None);
 
     let second = MLDSA65KeyPair::generate(&mut rand::thread_rng());
-    let (second_pubkey, second_pop) = pq_pubkey_and_proof_of_possession(&second, network, address);
+    let (second_pubkey, second_pop) = pq_pubkey_and_proof_of_possession(&second, protocol, address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
         &account_key_pair,
         NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
-        network as u8,
+        protocol as u8,
         &second_pubkey,
         &second_pop,
     )
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     assert_eq!(
-        read_pq_pubkey(&test_cluster, address, network, false),
+        read_pq_pubkey(&test_cluster, address, protocol, false),
         Some(first_pubkey.clone())
     );
     let version_before_epoch_change = system_state_version(&test_cluster);
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
-        read_pq_pubkey(&test_cluster, address, network, false),
+        read_pq_pubkey(&test_cluster, address, protocol, false),
         Some(second_pubkey.clone())
     );
     let read_before_epoch_change = |next_epoch| {
         read_pq_pubkey_at(
             &test_cluster,
             address,
-            network,
+            protocol,
             next_epoch,
             version_before_epoch_change,
         )
     };
     assert_eq!(read_before_epoch_change(false), Some(first_pubkey));
     assert_eq!(read_before_epoch_change(true), Some(second_pubkey));
-    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+    assert_eq!(read_pq_pubkey(&test_cluster, address, protocol, true), None);
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, ValidatorPqPubkeyRole::Worker, false),
         None
@@ -1665,7 +1671,7 @@ async fn test_validator_pq_pubkey_is_unique() {
     let (first_validator, second_validator) = (&account_key_pairs[0], &account_key_pairs[1]);
     let first_address = SuiAddress::from(&first_validator.public());
     let second_address = SuiAddress::from(&second_validator.public());
-    let network = ValidatorPqPubkeyRole::Network;
+    let protocol = ValidatorPqPubkeyRole::Protocol;
     let worker = ValidatorPqPubkeyRole::Worker;
     let keypairs: Vec<_> = (0..3)
         .map(|_| MLDSA65KeyPair::generate(&mut rand::thread_rng()))
@@ -1690,13 +1696,13 @@ async fn test_validator_pq_pubkey_is_unique() {
         assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
     };
 
-    assert_ok(stage(first_validator, &keypairs[0], network).await);
+    assert_ok(stage(first_validator, &keypairs[0], protocol).await);
     assert_duplicate(stage(first_validator, &keypairs[0], worker).await);
-    assert_duplicate(stage(second_validator, &keypairs[0], network).await);
+    assert_duplicate(stage(second_validator, &keypairs[0], protocol).await);
 
     // The first validator stages another key, so its previous staged key is not in use.
-    assert_ok(stage(first_validator, &keypairs[1], network).await);
-    assert_ok(stage(second_validator, &keypairs[0], network).await);
+    assert_ok(stage(first_validator, &keypairs[1], protocol).await);
+    assert_ok(stage(second_validator, &keypairs[0], protocol).await);
     assert_duplicate(stage(second_validator, &keypairs[1], worker).await);
 
     test_cluster.trigger_reconfiguration().await;
@@ -1704,7 +1710,7 @@ async fn test_validator_pq_pubkey_is_unique() {
 
     // The epoch change replaces the current key of the first validator, so that key is not in
     // use.
-    assert_ok(stage(first_validator, &keypairs[2], network).await);
+    assert_ok(stage(first_validator, &keypairs[2], protocol).await);
     test_cluster.trigger_reconfiguration().await;
     assert_ok(stage(second_validator, &keypairs[1], worker).await);
 
@@ -1712,11 +1718,11 @@ async fn test_validator_pq_pubkey_is_unique() {
         Some(ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes())
     };
     assert_eq!(
-        read_pq_pubkey(&test_cluster, first_address, network, false),
+        read_pq_pubkey(&test_cluster, first_address, protocol, false),
         pubkey(&keypairs[2])
     );
     assert_eq!(
-        read_pq_pubkey(&test_cluster, second_address, network, false),
+        read_pq_pubkey(&test_cluster, second_address, protocol, false),
         pubkey(&keypairs[0])
     );
     assert_eq!(
@@ -1741,29 +1747,29 @@ async fn test_validator_pq_pubkey_is_released_on_departure() {
     let (leaving_validator, staying_validator) = (&account_key_pairs[0], &account_key_pairs[1]);
     let leaving_address = SuiAddress::from(&leaving_validator.public());
     let staying_address = SuiAddress::from(&staying_validator.public());
-    let network = ValidatorPqPubkeyRole::Network;
+    let protocol = ValidatorPqPubkeyRole::Protocol;
     let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
 
     add_validator_candidate(&test_cluster, &new_validator).await;
-    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, candidate_address);
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, candidate_address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
         &new_validator.account_key_pair,
         CANDIDATE_PQ_PUBKEY_FUNCTION,
-        network as u8,
+        protocol as u8,
         &pubkey,
         &pop,
     )
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 
-    let (_, leaving_pop) = pq_pubkey_and_proof_of_possession(&keypair, network, leaving_address);
+    let (_, leaving_pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, leaving_address);
     let stage_for_leaving_validator = || {
         execute_update_pq_pubkey(
             &test_cluster,
             leaving_validator,
             NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
-            network as u8,
+            protocol as u8,
             &pubkey,
             &leaving_pop,
         )
@@ -1792,19 +1798,19 @@ async fn test_validator_pq_pubkey_is_released_on_departure() {
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     test_cluster.trigger_reconfiguration().await;
 
-    let (_, staying_pop) = pq_pubkey_and_proof_of_possession(&keypair, network, staying_address);
+    let (_, staying_pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, staying_address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
         staying_validator,
         NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
-        network as u8,
+        protocol as u8,
         &pubkey,
         &staying_pop,
     )
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     assert_eq!(
-        read_pq_pubkey(&test_cluster, staying_address, network, true),
+        read_pq_pubkey(&test_cluster, staying_address, protocol, true),
         Some(pubkey)
     );
 }
@@ -1815,25 +1821,25 @@ async fn test_validator_pq_pubkey_invalid_registration() {
     let test_cluster = TestClusterBuilder::new().build().await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
-    let network = ValidatorPqPubkeyRole::Network;
+    let protocol = ValidatorPqPubkeyRole::Protocol;
     let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
-    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
 
     let other_address = SuiAddress::random_for_testing_only();
     let (_, other_validator_pop) =
-        pq_pubkey_and_proof_of_possession(&keypair, network, other_address);
+        pq_pubkey_and_proof_of_possession(&keypair, protocol, other_address);
     let (_, other_role_pop) =
         pq_pubkey_and_proof_of_possession(&keypair, ValidatorPqPubkeyRole::Worker, address);
     let cases = [
-        (network as u8, &pubkey[1..], &pop, E_INVALID_PQ_PUBKEY),
+        (protocol as u8, &pubkey[1..], &pop, E_INVALID_PQ_PUBKEY),
         (
-            network as u8,
+            protocol as u8,
             &pubkey[..],
             &other_validator_pop,
             E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION,
         ),
         (
-            network as u8,
+            protocol as u8,
             &pubkey[..],
             &other_role_pop,
             E_INVALID_PQ_PUBKEY_PROOF_OF_POSSESSION,
@@ -1852,10 +1858,10 @@ async fn test_validator_pq_pubkey_invalid_registration() {
         .await;
         assert_abort(&effects, "validator", code);
     }
-    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
+    assert_eq!(read_pq_pubkey(&test_cluster, address, protocol, true), None);
 }
 
-// The network role accepts ML-DSA-44 keys. The other roles do not.
+// The network role accepts ML-DSA-44 keys only. The other roles accept ML-DSA-65 keys only.
 #[sim_test]
 async fn test_validator_pq_pubkey_mldsa44() {
     let _guard = enable_validator_pq_pubkeys(true);
@@ -1903,18 +1909,63 @@ async fn test_validator_pq_pubkey_mldsa44() {
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, network, false),
-        Some(mldsa44_pubkey)
+        Some(mldsa44_pubkey.clone())
     );
 
     let mldsa65 = MLDSA65KeyPair::generate(&mut rand::thread_rng());
     let (mldsa65_pubkey, mldsa65_pop) =
         pq_pubkey_and_proof_of_possession(&mldsa65, network, address);
     let effects = stage(network, &mldsa65_pubkey, &mldsa65_pop).await;
+    assert_abort(&effects, "validator", E_INVALID_PQ_PUBKEY);
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, false),
+        Some(mldsa44_pubkey)
+    );
+}
+
+// Without ML-DSA-44 network keys, every role accepts ML-DSA-65 keys only.
+#[sim_test]
+async fn test_validator_pq_pubkey_mldsa44_feature_deny() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_validator_pq_network_pubkey_mldsa44_for_testing(false);
+        config
+    });
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let account_key_pair = validator_account_key_pair(&test_cluster);
+    let address = SuiAddress::from(&account_key_pair.public());
+    let network = ValidatorPqPubkeyRole::Network;
+    let stage = async |role: ValidatorPqPubkeyRole, pubkey: &[u8], pop: &[u8]| {
+        execute_update_pq_pubkey(
+            &test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            role as u8,
+            pubkey,
+            pop,
+        )
+        .await
+    };
+
+    for role in [
+        ValidatorPqPubkeyRole::Protocol,
+        network,
+        ValidatorPqPubkeyRole::Worker,
+    ] {
+        let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+        let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, role, address);
+        let effects = stage(role, &pubkey, &pop).await;
+        assert_abort(&effects, "validator", E_INVALID_PQ_PUBKEY);
+    }
+
+    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
+    let effects = stage(network, &pubkey, &pop).await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, network, false),
-        Some(mldsa65_pubkey)
+        Some(pubkey)
     );
 }
 

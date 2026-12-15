@@ -127,7 +127,7 @@ public struct ValidatorMetadata has store {
 
 /// The key in `ValidatorMetadata.extra_fields` of one post-quantum public key of the validator.
 ///
-/// The value is a `vector<u8>`: the flag of the signature scheme (0x07 for ML-DSA-65, 0x08 for
+/// The value is a `vector<u8>`: the flag of the signature scheme (0x07 for ML-DSA-65, 0x0a for
 /// ML-DSA-44), then the public key bytes.
 /// The key is stored in the bag because of its size. The system state object holds the metadata
 /// of all active validators, and transactions write that object.

@@ -43,8 +43,9 @@ pub enum ValidatorPqPubkeyRole {
 }
 
 /// The flag of ML-DSA-44 in the byte encoding of `ValidatorPqPublicKey`. ML-DSA-44 is not a
-/// signature scheme of accounts, so `SignatureScheme` does not have it.
-const MLDSA44_FLAG: u8 = 0x08;
+/// signature scheme of accounts, so `SignatureScheme` does not have it, and no `SignatureScheme`
+/// can have this flag.
+const MLDSA44_FLAG: u8 = 0x0a;
 
 /// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
 /// that validators can move to another scheme one at a time. The flag of ML-DSA-65 is
@@ -77,12 +78,16 @@ impl ValidatorPqPublicKey {
         bytes
     }
 
-    /// Whether a validator can register this key for `role`. Every role accepts ML-DSA-65. The
-    /// network role also accepts ML-DSA-44, which makes a TLS handshake smaller.
-    fn is_accepted_for_role(&self, role: u8) -> bool {
+    /// Whether a validator can register this key for `role`. A role accepts the keys of one
+    /// scheme. With `network_role_uses_mldsa44`, that scheme is ML-DSA-44 for the network role,
+    /// because the network stack verifies TLS certificates of ML-DSA-44 keys only. In every
+    /// other case it is ML-DSA-65.
+    fn is_accepted_for_role(&self, role: u8, network_role_uses_mldsa44: bool) -> bool {
+        let role_uses_mldsa44 =
+            network_role_uses_mldsa44 && role == ValidatorPqPubkeyRole::Network as u8;
         match self {
-            Self::MLDSA65(_) => true,
-            Self::MLDSA44(_) => role == ValidatorPqPubkeyRole::Network as u8,
+            Self::MLDSA65(_) => !role_uses_mldsa44,
+            Self::MLDSA44(_) => role_uses_mldsa44,
         }
     }
 
@@ -159,15 +164,17 @@ pub enum PqPubkeyRegistrationError {
 }
 
 /// Verifies the public key and the proof of possession that a validator registers.
+/// `network_role_uses_mldsa44` selects the scheme that the network role accepts.
 pub fn verify_pq_pubkey_registration(
     role: u8,
     pubkey: &[u8],
     proof_of_possession: &[u8],
     sui_address: SuiAddress,
+    network_role_uses_mldsa44: bool,
 ) -> Result<ValidatorPqPublicKey, PqPubkeyRegistrationError> {
     let pubkey = ValidatorPqPublicKey::from_bytes(pubkey)
         .ok()
-        .filter(|pubkey| pubkey.is_accepted_for_role(role))
+        .filter(|pubkey| pubkey.is_accepted_for_role(role, network_role_uses_mldsa44))
         .ok_or(PqPubkeyRegistrationError::InvalidPubkey)?;
     pubkey
         .verify_proof_of_possession(role, sui_address, proof_of_possession)

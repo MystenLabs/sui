@@ -460,6 +460,7 @@ const MAINNET_USDB: &str =
 // Version 147: Charge for type instantiations.
 //              Charge the pre-execution charge to transactions with an early error.
 // Version 148: Let validators register post-quantum public keys in their metadata on devnet.
+//              The post-quantum network key of a validator is an ML-DSA-44 key on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
 //              Add the ML-DSA-65 signature verification native function and enable it on devnet
@@ -1322,6 +1323,11 @@ struct FeatureFlags {
     // If true, validators can register post-quantum public keys in their metadata.
     #[serde(skip_serializing_if = "is_false")]
     validator_pq_pubkeys: bool,
+
+    // If true, the post-quantum public key that a validator registers for the network role is an
+    // ML-DSA-44 key. If false, it is an ML-DSA-65 key, like the keys of the other roles.
+    #[serde(skip_serializing_if = "is_false")]
+    validator_pq_network_pubkey_mldsa44: bool,
 
     // If true, defer transactions with unpaid consensus amplification
     // (where duplicate count exceeds gas_price / RGP + 1)
@@ -5298,6 +5304,7 @@ impl ProtocolConfig {
                 148 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.validator_pq_network_pubkey_mldsa44 = true;
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;
