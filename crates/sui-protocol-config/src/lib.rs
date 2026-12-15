@@ -1326,6 +1326,9 @@ struct FeatureFlags {
 
     // If true, the post-quantum public key that a validator registers for the network role is an
     // ML-DSA-44 key. If false, it is an ML-DSA-65 key, like the keys of the other roles.
+    // Only registration checks the scheme. A network that turns on `validator_pq_pubkeys` must
+    // turn on this flag in the same protocol version, otherwise the ML-DSA-65 network keys that
+    // validators register in between stay registered.
     #[serde(skip_serializing_if = "is_false")]
     validator_pq_network_pubkey_mldsa44: bool,
 

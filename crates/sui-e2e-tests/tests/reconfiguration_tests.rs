@@ -1864,7 +1864,11 @@ async fn test_validator_pq_pubkey_invalid_registration() {
 // The network role accepts ML-DSA-44 keys only. The other roles accept ML-DSA-65 keys only.
 #[sim_test]
 async fn test_validator_pq_pubkey_mldsa44() {
-    let _guard = enable_validator_pq_pubkeys(true);
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_validator_pq_network_pubkey_mldsa44_for_testing(true);
+        config
+    });
     let test_cluster = TestClusterBuilder::new().build().await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
@@ -1921,6 +1925,7 @@ async fn test_validator_pq_pubkey_mldsa44() {
         read_pq_pubkey(&test_cluster, address, network, false),
         Some(mldsa44_pubkey)
     );
+    assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
 }
 
 // Without ML-DSA-44 network keys, every role accepts ML-DSA-65 keys only.

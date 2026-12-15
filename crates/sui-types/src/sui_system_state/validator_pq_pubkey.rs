@@ -207,6 +207,10 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// key, so the latest key can belong to a later epoch than the system state that the caller
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
+///
+/// The scheme of the key is the one that `role` accepted when the validator registered the key.
+/// The caller must check it: the key of the network role is not guaranteed to be an ML-DSA-44
+/// key.
 // TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
 // once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(
