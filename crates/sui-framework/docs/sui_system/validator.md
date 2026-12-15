@@ -838,7 +838,7 @@ The protocol version does not support post-quantum public keys.
 
 <a name="sui_system_validator_EInvalidPqPubkey"></a>
 
-Invalid post-quantum public key.
+The post-quantum public key is malformed, or the role does not accept its signature scheme.
 
 
 <pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkey">EInvalidPqPubkey</a>: u64 = 23;

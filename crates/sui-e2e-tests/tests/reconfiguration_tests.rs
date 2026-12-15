@@ -1931,7 +1931,7 @@ async fn test_validator_pq_pubkey_feature_deny() {
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
     let network = ValidatorPqPubkeyRole::Network;
-    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
 
     let effects = execute_update_pq_pubkey(

@@ -14,7 +14,8 @@ const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
 /// names the signature scheme.
 // ML-DSA-44 is the one scheme for now. To switch to ML-DSA-65, ML-DSA-87 or another scheme, add
 // its variant here and in `AuthPublicKey`, its arms below, and its entry in the verifier's lists
-// in `verifier.rs`. Not Ed25519 though: a verifier reads the key of an Ed25519 cert as the
+// in `verifier.rs`, and change the scheme that the network role accepts in
+// `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey`. Not Ed25519 though: a verifier reads the key of an Ed25519 cert as the
 // network key.
 #[derive(Clone)]
 pub enum AuthPrivateKey {

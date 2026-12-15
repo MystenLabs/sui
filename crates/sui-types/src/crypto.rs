@@ -1829,12 +1829,12 @@ pub mod bcs_signable_test {
     Debug,
     EnumString,
     strum_macros::Display,
-    strum_macros::EnumIter,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
 )]
+#[cfg_attr(test, derive(strum_macros::EnumIter))]
 #[strum(serialize_all = "lowercase")]
 pub enum SignatureScheme {
     ED25519,

@@ -267,6 +267,17 @@ fn proof_of_possession_signs_the_scheme_flag() {
 
     let keypair = mldsa44_keypair(1);
     let bytes = pubkey_bytes(&keypair);
+    let verify = |pop: &MLDSA44Signature| {
+        verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3)).map(|_| ())
+    };
+    let pop = keypair.sign(&proof_of_possession_digest(role as u8, &bytes, address(3)));
+    assert_eq!(verify(&pop), Ok(()));
+    let pop = keypair.sign(&proof_of_possession_digest(
+        role as u8,
+        &bytes[1..],
+        address(3),
+    ));
+    assert_eq!(verify(&pop), err);
     let mut other_flag_bytes = bytes.clone();
     other_flag_bytes[0] = SignatureScheme::MLDSA65.flag();
     let pop: MLDSA44Signature = keypair.sign(&proof_of_possession_digest(
@@ -293,4 +304,26 @@ fn proof_of_possession_signs_the_scheme_flag() {
         verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3)).map(|_| ()),
         err
     );
+}
+
+// A stored key of a scheme that its role does not accept is not a key of that role.
+#[test]
+fn stored_key_of_another_scheme_is_absent() {
+    let mldsa65_bytes = pubkey_bytes(&keypair(1));
+    let mldsa44_bytes = pubkey_bytes(&mldsa44_keypair(1));
+    let stored = |role, bytes: &[u8]| {
+        stored_pq_public_key(role, bytes)
+            .unwrap()
+            .map(|pubkey| pubkey.to_bytes())
+    };
+    for role in ROLES {
+        let (accepted, other) = if role == ValidatorPqPubkeyRole::Network {
+            (&mldsa44_bytes, &mldsa65_bytes)
+        } else {
+            (&mldsa65_bytes, &mldsa44_bytes)
+        };
+        assert_eq!(stored(role, accepted), Some(accepted.clone()));
+        assert_eq!(stored(role, other), None);
+        assert!(stored_pq_public_key(role, &accepted[1..]).is_err());
+    }
 }

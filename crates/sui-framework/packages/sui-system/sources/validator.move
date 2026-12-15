@@ -68,7 +68,7 @@ const PQ_PUBKEY_ROLE_COUNT: u8 = 3;
 const EInvalidProofOfPossessionLength: u64 = 17;
 /// The protocol version does not support post-quantum public keys.
 const EPqPubkeyNotSupported: u64 = 22;
-/// Invalid post-quantum public key.
+/// The post-quantum public key is malformed, or the role does not accept its signature scheme.
 const EInvalidPqPubkey: u64 = 23;
 /// Invalid proof of possession of a post-quantum public key.
 const EInvalidPqPubkeyProofOfPossession: u64 = 24;

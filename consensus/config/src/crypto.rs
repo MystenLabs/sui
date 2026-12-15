@@ -29,7 +29,8 @@ pub struct NetworkKeyPair(ed25519::Ed25519KeyPair, Option<PqNetworkKey>);
 
 /// Post-quantum key that goes with the network key. The variant names the scheme.
 // ML-DSA-44 is the one scheme for now. Another one is a new variant here, in the node config
-// and in `sui_tls::AuthPrivateKey`.
+// and in `sui_tls::AuthPrivateKey`, and a change of the scheme that the network role accepts in
+// `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey`.
 // No Debug and no serde on purpose: this is a private key.
 #[derive(Clone)]
 pub enum PqNetworkKey {
