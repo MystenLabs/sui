@@ -10,8 +10,8 @@ use sui_types::base_types::AuthorityName;
 use sui_types::error::SuiResult;
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::{
-    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage, CheckpointSummary,
-    SignedCheckpointSummary, VerifiedCheckpoint,
+    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage,
+    CheckpointSignatureMessageV3, CheckpointSummary, SignedCheckpointSummary, VerifiedCheckpoint,
 };
 use sui_types::messages_consensus::ConsensusTransaction;
 use tracing::{debug, info, instrument, trace};
@@ -94,20 +94,28 @@ impl<T: SubmitToConsensus> CheckpointOutput for SubmitCheckpointToConsensus<T> {
                 "Sending checkpoint signature at sequence {checkpoint_seq} to consensus, timestamp {checkpoint_timestamp}",
             );
 
-            let summary = SignedCheckpointSummary::new(
-                epoch_store.epoch(),
-                summary.clone(),
-                &*self.signer,
-                self.authority,
-            );
-
-            let message = CheckpointSignatureMessage { summary };
-            assert!(
-                epoch_store
-                    .protocol_config()
-                    .consensus_checkpoint_signature_key_includes_digest()
-            );
-            let transaction = ConsensusTransaction::new_checkpoint_signature_message_v2(message);
+            let protocol_config = epoch_store.protocol_config();
+            assert!(protocol_config.consensus_checkpoint_signature_key_includes_digest());
+            let transaction = if protocol_config.checkpoint_signature_v3() {
+                ConsensusTransaction::new_checkpoint_signature_message_v3(
+                    CheckpointSignatureMessageV3::new(
+                        epoch_store.epoch(),
+                        summary,
+                        &*self.signer,
+                        self.authority,
+                    ),
+                )
+            } else {
+                let summary = SignedCheckpointSummary::new(
+                    epoch_store.epoch(),
+                    summary.clone(),
+                    &*self.signer,
+                    self.authority,
+                );
+                ConsensusTransaction::new_checkpoint_signature_message_v2(
+                    CheckpointSignatureMessage { summary },
+                )
+            };
             self.sender
                 .submit_to_consensus(&[transaction], epoch_store)?;
             self.log_checkpoint_output

@@ -3184,6 +3184,15 @@ impl AuthorityPerEpochStore {
                     return None;
                 }
             }
+            Some(ConsensusTransactionKind::CheckpointSignatureV3(data)) => {
+                if transaction.sender_authority() != data.bls_sig.authority {
+                    warn!(
+                        "CheckpointSignatureV3 authority {} does not match its author from consensus {}",
+                        data.bls_sig.authority, transaction.certificate_author_index
+                    );
+                    return None;
+                }
+            }
             Some(ConsensusTransactionKind::EndOfPublish(authority)) => {
                 if &transaction.sender_authority() != authority {
                     warn!(

@@ -9,6 +9,7 @@ use crate::error::{SuiError, SuiErrorKind};
 use crate::execution::ExecutionTimeObservationKey;
 use crate::messages_checkpoint::{
     CheckpointDigest, CheckpointSequenceNumber, CheckpointSignatureMessage,
+    CheckpointSignatureMessageV3,
 };
 use crate::supported_protocol_versions::{
     Chain, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
@@ -221,6 +222,9 @@ impl ConsensusTransaction {
                     data.summary.digest()
                 )
             }
+            ConsensusTransactionKind::CheckpointSignatureV3(data) => {
+                format!("CkptSigV3({}, {})", data.sequence_number, data.digest)
+            }
             ConsensusTransactionKind::EndOfPublish(..) => "EOP".to_string(),
             ConsensusTransactionKind::CapabilityNotification(..) => "Cap".to_string(),
             ConsensusTransactionKind::CapabilityNotificationV2(..) => "CapV2".to_string(),
@@ -260,7 +264,7 @@ pub enum ConsensusTransactionKey {
     RandomnessDkgMessage(AuthorityName),
     RandomnessDkgConfirmation(AuthorityName),
     ExecutionTimeObservation(AuthorityName, u64 /* generation */),
-    // V2: dedup by authority + sequence + digest
+    // Key of V2 and V3 messages: dedup by authority + sequence + digest
     CheckpointSignatureV2(AuthorityName, CheckpointSequenceNumber, CheckpointDigest),
     // Deprecated.
     RandomnessStateUpdate,
@@ -568,6 +572,9 @@ pub enum ConsensusTransactionKind {
     /// Recommended `TransactionDenyConfig` settings broadcast by an authority for peers
     /// to use. Application of recommended rules by receiving validators is opt-in.
     UpdateTransactionDenyConfig(Box<SharedTransactionDenyConfig>),
+
+    /// Like V2, but has the digest of the checkpoint summary and not the summary.
+    CheckpointSignatureV3(Box<CheckpointSignatureMessageV3>),
 }
 
 impl ConsensusTransactionKind {
@@ -700,6 +707,16 @@ impl ConsensusTransaction {
         }
     }
 
+    pub fn new_checkpoint_signature_message_v3(data: CheckpointSignatureMessageV3) -> Self {
+        let mut hasher = DefaultHasher::new();
+        data.bls_sig.signature.hash(&mut hasher);
+        let tracking_id = hasher.finish().to_le_bytes();
+        Self {
+            tracking_id,
+            kind: ConsensusTransactionKind::CheckpointSignatureV3(Box::new(data)),
+        }
+    }
+
     pub fn new_end_of_publish(authority: AuthorityName) -> Self {
         let mut hasher = DefaultHasher::new();
         authority.hash(&mut hasher);
@@ -801,6 +818,13 @@ impl ConsensusTransaction {
                     data.summary.auth_sig().authority,
                     data.summary.sequence_number,
                     *data.summary.digest(),
+                )
+            }
+            ConsensusTransactionKind::CheckpointSignatureV3(data) => {
+                ConsensusTransactionKey::CheckpointSignatureV2(
+                    data.bls_sig.authority,
+                    data.sequence_number,
+                    data.digest,
                 )
             }
             ConsensusTransactionKind::EndOfPublish(authority) => {

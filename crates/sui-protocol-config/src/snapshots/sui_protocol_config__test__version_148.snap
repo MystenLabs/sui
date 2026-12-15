@@ -184,6 +184,7 @@ feature_flags:
   validator_metadata_verify_v2: true
   validator_metadata_require_compressed_protocol_pubkey: true
   validator_pq_pubkeys: true
+  checkpoint_signature_v3: true
   defer_owned_object_double_spend: true
   allowed_proposers: true
   staggered_submission_signal: true

@@ -468,6 +468,8 @@ const MAINNET_USDB: &str =
 //              separately, and lower the transaction data limit to 8 KiB.
 //              Read the digest in `sui::tx_context::digest` through a native function, and leave
 //              the digest field of the Move `TxContext` value empty.
+//              Send checkpoint signatures through consensus without the checkpoint summary on
+//              devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1326,6 +1328,11 @@ struct FeatureFlags {
     // If true, validators can register post-quantum public keys in their metadata.
     #[serde(skip_serializing_if = "is_false")]
     validator_pq_pubkeys: bool,
+
+    // If true, validators send `CheckpointSignatureV3`, which has the digest of the checkpoint
+    // summary and not the summary.
+    #[serde(skip_serializing_if = "is_false")]
+    checkpoint_signature_v3: bool,
 
     // If true, defer transactions with unpaid consensus amplification
     // (where duplicate count exceeds gas_price / RGP + 1)
@@ -5311,6 +5318,7 @@ impl ProtocolConfig {
                     cfg.feature_flags.zero_tx_context_digest = true;
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.checkpoint_signature_v3 = true;
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;

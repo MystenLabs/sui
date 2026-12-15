@@ -8,7 +8,8 @@ use crate::base_types::{ObjectID, SequenceNumber};
 use crate::committee::{EpochId, ProtocolVersion, StakeUnit};
 use crate::crypto::{
     AccountKeyPair, AggregateAuthoritySignature, AuthoritySignInfo, AuthoritySignInfoTrait,
-    AuthorityStrongQuorumSignInfo, RandomnessRound, default_hash, get_key_pair,
+    AuthoritySignature, AuthorityStrongQuorumSignInfo, RandomnessRound, Signer, default_hash,
+    get_key_pair,
 };
 use crate::digests::{CheckpointArtifactsDigest, Digest, ObjectDigest};
 use crate::effects::{TestEffectsBuilder, TransactionEffects, TransactionEffectsAPI};
@@ -605,6 +606,41 @@ pub struct CheckpointSignatureMessage {
 impl CheckpointSignatureMessage {
     pub fn verify(&self, committee: &Committee) -> SuiResult {
         self.summary.verify_authority_signatures(committee)
+    }
+}
+
+/// This carries the signatures of one validator over a checkpoint summary, but not the summary. The
+/// end-of-epoch summary grows with the committee, and a consensus transaction has a size limit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CheckpointSignatureMessageV3 {
+    pub sequence_number: CheckpointSequenceNumber,
+    pub digest: CheckpointDigest,
+    /// This signs the summary and not its digest, so only a receiver that has the summary can
+    /// verify it.
+    pub bls_sig: AuthoritySignInfo,
+    /// `None` if the validator has no post-quantum protocol key.
+    pub pq_sig: Option<PqSignInfo>,
+}
+
+impl CheckpointSignatureMessageV3 {
+    pub fn new(
+        epoch: EpochId,
+        summary: &CheckpointSummary,
+        signer: &dyn Signer<AuthoritySignature>,
+        authority: AuthorityName,
+    ) -> Self {
+        Self {
+            sequence_number: summary.sequence_number,
+            digest: summary.digest(),
+            bls_sig: AuthoritySignInfo::new(
+                epoch,
+                summary,
+                Intent::sui_app(CheckpointSummary::SCOPE),
+                authority,
+                signer,
+            ),
+            pq_sig: None,
+        }
     }
 }
 
