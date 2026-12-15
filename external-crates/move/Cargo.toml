@@ -56,14 +56,12 @@ criterion = { version = "0.5.1", features = ["html_reports"] }
 crossbeam = "0.8"
 crossbeam-channel = "0.5.0"
 crossterm = "0.25.0"
-curve25519-dalek = { version = "0.1.0", package = "curve25519-dalek-fiat", default-features = false, features = ["std", "u64_backend"] }
 dashmap = "6.1.0"
 datatest-stable = "0.1.1"
 derive-where = "1.2.7"
 dir-diff = "0.3.2"
 dirs-next = "2.0.0"
 dunce = "1.0.2"
-ed25519-dalek = { version = "0.1.0", package = "ed25519-dalek-fiat", default-features = false, features = ["std", "serde", "u64_backend"] }
 ethnum = "1.0.4"
 fail = "0.4.0"
 file_diff = "1.0.0"
@@ -84,7 +82,6 @@ log = { version = "0.4.14", features = ["serde"] }
 lsp-server = "0.7.6"
 lsp-types = "0.95.1"
 memory-stats = "1.0.0"
-named-lock = "0.2.0"
 num = "0.4.0"
 num_cpus = "1.13.0"
 once_cell = "1.7.2"
@@ -128,13 +125,11 @@ toml = "0.5.8"
 toml_edit = { version = "0.22.24", features = ["serde", "default"] }
 tracing = "0.1.26"
 tracing-subscriber = { version = "0.3.15", features = ["env-filter"] }
-treeline = "0.1.0"
 uint = "0.9.4"
 url = "2.2.2"
 variant_count = "1.1.0"
 vfs = "0.10.0"
 walkdir = "2.3.1"
-whoami = { version = "1.2.1" }
 inline_colorization = "0.1.6"
 insta = "1.42.0"
 zstd = "0.14.3"
@@ -142,7 +137,6 @@ lcov = "0.8.1"
 fs4 = { version = "0.13.1" }
 
 
-bytecode-interpreter-crypto = { path = "crates/bytecode-interpreter-crypto" }
 enum-compat-util = { path = "crates/enum-compat-util" }
 invalid-mutations = { path = "crates/invalid-mutations" }
 jsonrpc = { path = "crates/jsonrpc" }
@@ -155,7 +149,6 @@ move-borrow-graph = { path = "crates/move-borrow-graph" }
 move-bytecode-source-map = { path = "crates/move-bytecode-source-map" }
 move-bytecode-utils = { path = "crates/move-bytecode-utils" }
 move-bytecode-verifier = { path = "crates/move-bytecode-verifier" }
-move-bytecode-verifier-analyzer = { path = "crates/move-bytecode-verifier-analyzer" }
 move-bytecode-verifier-meter = { path = "crates/move-bytecode-verifier-meter" }
 move-bytecode-viewer = { path = "crates/move-bytecode-viewer" }
 move-cli = { path = "crates/move-cli" }
@@ -166,7 +159,6 @@ move-coverage = { path = "crates/move-coverage" }
 move-decompiler = { path = "crates/move-decompiler" }
 move-disassembler = { path = "crates/move-disassembler" }
 move-docgen = { path = "crates/move-docgen" }
-move-docgen-tests = { path = "crates/move-docgen-tests" }
 move-ir-compiler = { path = "crates/move-ir-compiler" }
 move-ir-to-bytecode = { path = "crates/move-ir-to-bytecode" }
 move-ir-to-bytecode-syntax = { path = "crates/move-ir-to-bytecode-syntax" }
@@ -178,7 +170,6 @@ move-proc-macros = { path = "crates/move-proc-macros"}
 move-regex-borrow-graph = { path = "crates/move-regex-borrow-graph" }
 move-stackless-bytecode-2 = { path = "crates/move-stackless-bytecode-2" }
 move-stdlib = { path = "crates/move-stdlib" }
-move-stdlib-natives = { path = "crates/move-stdlib-natives" }
 move-symbol-pool = { path = "crates/move-symbol-pool" }
 move-transactional-test-runner = { path = "crates/move-transactional-test-runner" }
 move-unit-test = { path = "crates/move-unit-test" }
