@@ -3,7 +3,7 @@
 
 //! Post-quantum public keys of validators.
 //!
-//! A post-quantum public key is 1 KB to 2 KB. The system state object holds the metadata of every
+//! A post-quantum public key is about 1.3 KB. The system state object holds the metadata of every
 //! active validator and every staking transaction writes it, so these keys are not stored in it.
 //! Each key is a dynamic field of the `extra_fields` bag of the validator's metadata.
 
@@ -17,8 +17,8 @@ use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
-use fastcrypto::traits::{KeyPair, ToFromBytes, VerifyingKey};
-use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
+use fastcrypto::traits::{Signer, ToFromBytes, VerifyingKey};
+use fastcrypto_pq::mldsa44::{MLDSA44KeyPair, MLDSA44PublicKey, MLDSA44Signature};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
@@ -58,14 +58,14 @@ const MLDSA44_FLAG: u8 = 0x0a;
 /// that the native passes in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
-    MLDSA44(Box<MLDSA44PublicKey>),
+    MLDSA44(MLDSA44PublicKey),
 }
 
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
         if *flag == MLDSA44_FLAG {
-            MLDSA44PublicKey::from_bytes(key_bytes).map(Self::from)
+            MLDSA44PublicKey::from_bytes(key_bytes).map(Self::MLDSA44)
         } else {
             Err(FastCryptoError::InvalidInput)
         }
@@ -88,12 +88,13 @@ impl ValidatorPqPublicKey {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let (flag, key_bytes) = match self {
-            Self::MLDSA44(key) => (MLDSA44_FLAG, key.as_bytes()),
-        };
-        let mut bytes = vec![flag];
-        bytes.extend_from_slice(key_bytes);
-        bytes
+        match self {
+            Self::MLDSA44(key) => {
+                let mut bytes = vec![MLDSA44_FLAG];
+                bytes.extend_from_slice(key.as_ref());
+                bytes
+            }
+        }
     }
 
     /// Verifies that `proof_of_possession` is a signature of this key over the proof of
@@ -110,12 +111,6 @@ impl ValidatorPqPublicKey {
                 key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
             }
         }
-    }
-}
-
-impl From<MLDSA44PublicKey> for ValidatorPqPublicKey {
-    fn from(key: MLDSA44PublicKey) -> Self {
-        Self::MLDSA44(Box::new(key))
     }
 }
 
@@ -136,15 +131,13 @@ fn proof_of_possession_digest(role: u8, pubkey_bytes: &[u8], sui_address: SuiAdd
 
 /// Creates the proof that the validator with address `sui_address` holds `keypair`, which it
 /// registers for `role`.
-pub fn generate_pq_proof_of_possession<K: KeyPair>(
-    keypair: &K,
+pub fn generate_pq_proof_of_possession(
+    keypair: &MLDSA44KeyPair,
     role: ValidatorPqPubkeyRole,
     sui_address: SuiAddress,
-) -> K::Sig
-where
-    ValidatorPqPublicKey: From<K::PubKey>,
-{
-    let pubkey = ValidatorPqPublicKey::from(keypair.public().clone());
+) -> MLDSA44Signature {
+    use fastcrypto::traits::KeyPair as _;
+    let pubkey = ValidatorPqPublicKey::MLDSA44(keypair.public().clone());
     keypair.sign(&proof_of_possession_digest(
         role as u8,
         &pubkey.to_bytes(),
@@ -167,8 +160,7 @@ pub fn verify_pq_pubkey_registration(
     sui_address: SuiAddress,
 ) -> Result<ValidatorPqPublicKey, PqPubkeyRegistrationError> {
     let pubkey = ValidatorPqPublicKey::from_bytes(pubkey)
-        .ok()
-        .ok_or(PqPubkeyRegistrationError::InvalidPubkey)?;
+        .map_err(|_| PqPubkeyRegistrationError::InvalidPubkey)?;
     pubkey
         .verify_proof_of_possession(role, sui_address, proof_of_possession)
         .map_err(|_| PqPubkeyRegistrationError::InvalidProofOfPossession)?;
@@ -201,8 +193,9 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
 ///
-/// A validator whose stored key this binary cannot parse has no key for `role`. Such a key is of
-/// a scheme that another binary accepted.
+/// `None` means that the validator registered no key for `role`, or that the stored key is of a
+/// scheme that this binary does not accept. Every node that runs this binary gets the same
+/// result.
 // TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
 // once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(

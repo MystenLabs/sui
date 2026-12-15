@@ -983,8 +983,8 @@ fun replace_pq_pubkey(
 }
 
 /// Aborts unless the protocol version supports post-quantum public keys, `pubkey` is a
-/// post-quantum public key of an accepted signature scheme, and `proof_of_possession`
-/// is its signature over `role`, `pubkey` and `sui_address`.
+/// post-quantum public key of a supported signature scheme, and `proof_of_possession` is its
+/// signature over `role`, `pubkey` and `sui_address`.
 native fun validate_pq_pubkey(
     role: u8,
     pubkey: vector<u8>,

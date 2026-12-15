@@ -2,9 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::base_types::ObjectID;
+use crate::collection_types::Bag;
 use crate::crypto::SignatureScheme;
+use crate::digests::TransactionDigest;
+use crate::dynamic_field::{DynamicFieldInfo, Field};
+use crate::id::UID;
+use crate::in_memory_storage::InMemoryStorage;
+use crate::object::{MoveObject, Object, Owner};
 use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::hash::Sha256;
+use fastcrypto::traits::KeyPair;
 use fastcrypto::traits::Signer;
 use fastcrypto_pq::mldsa44::{MLDSA44_PUBLIC_KEY_LENGTH, MLDSA44_SIGNATURE_LENGTH, MLDSA44KeyPair};
 use fastcrypto_pq::mldsa65::{MLDSA65_PUBLIC_KEY_LENGTH, MLDSA65KeyPair};
@@ -21,7 +29,7 @@ fn keypair(seed: u8) -> MLDSA44KeyPair {
 }
 
 fn pubkey_bytes(keypair: &MLDSA44KeyPair) -> Vec<u8> {
-    ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes()
+    ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes()
 }
 
 /// The bytes that the registry of an older binary stored for an ML-DSA-65 key.
@@ -230,4 +238,129 @@ fn stored_key_that_does_not_parse_is_skipped() {
     assert_eq!(stored(&mldsa65_pubkey_bytes(1)), None);
     assert_eq!(stored(&bytes[1..]), None);
     assert_eq!(stored(&[]), None);
+}
+
+fn metadata(extra_fields_id: ObjectID) -> ValidatorMetadataV1 {
+    ValidatorMetadataV1 {
+        sui_address: address(3),
+        protocol_pubkey_bytes: vec![],
+        network_pubkey_bytes: vec![],
+        worker_pubkey_bytes: vec![],
+        proof_of_possession_bytes: vec![],
+        name: String::new(),
+        description: String::new(),
+        image_url: String::new(),
+        project_url: String::new(),
+        net_address: String::new(),
+        p2p_address: String::new(),
+        primary_address: String::new(),
+        worker_address: String::new(),
+        next_epoch_protocol_pubkey_bytes: None,
+        next_epoch_proof_of_possession: None,
+        next_epoch_network_pubkey_bytes: None,
+        next_epoch_worker_pubkey_bytes: None,
+        next_epoch_net_address: None,
+        next_epoch_p2p_address: None,
+        next_epoch_primary_address: None,
+        next_epoch_worker_address: None,
+        extra_fields: Bag {
+            id: UID::new(extra_fields_id),
+            size: 1,
+        },
+    }
+}
+
+/// A store that holds the current network key field of the validator with `metadata`. The
+/// field has `value` and is owned by `owner`.
+fn store_with_network_key_field<V>(
+    metadata: &ValidatorMetadataV1,
+    value: V,
+    owner: ObjectID,
+) -> InMemoryStorage
+where
+    V: Serialize + MoveTypeTagTrait,
+{
+    let key = PqPubkeyKey {
+        role: ValidatorPqPubkeyRole::Network as u8,
+        next_epoch: false,
+    };
+    let field_id = DynamicFieldKey(
+        metadata.extra_fields.id.id.bytes,
+        key.clone(),
+        PqPubkeyKey::get_type_tag(),
+    )
+    .into_id_with_bound(SequenceNumber::from_u64(1))
+    .unwrap()
+    .1;
+    let contents = bcs::to_bytes(&Field {
+        id: UID::new(field_id),
+        name: key,
+        value,
+    })
+    .unwrap();
+    let type_ =
+        DynamicFieldInfo::dynamic_field_type(PqPubkeyKey::get_type_tag(), V::get_type_tag());
+    // SAFETY: A dynamic field does not have public transfer.
+    let field = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            type_.into(),
+            false,
+            SequenceNumber::from_u64(1),
+            contents,
+            u64::MAX,
+        )
+    }
+    .unwrap();
+    InMemoryStorage::new(vec![Object::new_move(
+        field,
+        Owner::ObjectOwner(owner.into()),
+        TransactionDigest::genesis_marker(),
+    )])
+}
+
+fn read_network_key(
+    store: &InMemoryStorage,
+    metadata: &ValidatorMetadataV1,
+) -> SuiResult<Option<Vec<u8>>> {
+    get_validator_pq_public_key(
+        store,
+        metadata,
+        SequenceNumber::from_u64(1),
+        ValidatorPqPubkeyRole::Network,
+    )
+    .map(|pubkey| pubkey.map(|pubkey| pubkey.to_bytes()))
+}
+
+// The reader skips a stored key that this binary cannot parse. It still fails on a field that
+// it cannot read.
+#[test]
+fn reader_skips_a_stored_key_that_does_not_parse() {
+    let bag_id = ObjectID::from_single_byte(1);
+    let metadata = metadata(bag_id);
+    let bytes = pubkey_bytes(&keypair(1));
+
+    let store = store_with_network_key_field(&metadata, bytes.clone(), bag_id);
+    assert_eq!(
+        read_network_key(&store, &metadata).unwrap(),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        get_validator_pq_public_key(
+            &store,
+            &metadata,
+            SequenceNumber::from_u64(1),
+            ValidatorPqPubkeyRole::Worker,
+        )
+        .unwrap(),
+        None
+    );
+
+    let store = store_with_network_key_field(&metadata, mldsa65_pubkey_bytes(1), bag_id);
+    assert_eq!(read_network_key(&store, &metadata).unwrap(), None);
+
+    let store = store_with_network_key_field(&metadata, u64::MAX, bag_id);
+    assert!(read_network_key(&store, &metadata).is_err());
+
+    let store = store_with_network_key_field(&metadata, bytes, ObjectID::from_single_byte(2));
+    assert!(read_network_key(&store, &metadata).is_err());
 }

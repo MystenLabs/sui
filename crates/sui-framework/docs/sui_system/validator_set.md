@@ -476,8 +476,8 @@ or active validator has, as a current key or as a staged key. The value is the a
 that validator.
 
 The entries make a post-quantum public key unique among validators and among the roles of
-one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is 1 KB to
-2 KB.
+one validator. <code>pubkey_hash</code> is the Blake2b-256 hash of the key, because the key is about
+1.3 KB.
 
 
 <pre><code><b>public</b> <b>struct</b> <a href="../sui_system/validator_set.md#sui_system_validator_set_RegisteredPqPubkey">RegisteredPqPubkey</a> <b>has</b> <b>copy</b>, drop, store

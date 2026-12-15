@@ -1407,7 +1407,7 @@ fn pq_pubkey_and_proof_of_possession(
     role: ValidatorPqPubkeyRole,
     address: SuiAddress,
 ) -> (Vec<u8>, Vec<u8>) {
-    let pubkey = ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes();
+    let pubkey = ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes();
     let proof_of_possession = generate_pq_proof_of_possession(keypair, role, address);
     (pubkey, proof_of_possession.as_ref().to_vec())
 }
@@ -1706,7 +1706,7 @@ async fn test_validator_pq_pubkey_is_unique() {
     assert_ok(stage(second_validator, &keypairs[1], worker).await);
 
     let pubkey = |keypair: &MLDSA44KeyPair| {
-        Some(ValidatorPqPublicKey::from(keypair.public().clone()).to_bytes())
+        Some(ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes())
     };
     assert_eq!(
         read_pq_pubkey(&test_cluster, first_address, network, false),
