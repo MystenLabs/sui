@@ -14954,6 +14954,7 @@ dependencies = [
  "prometheus",
  "reqwest",
  "rocksdb",
+ "rustls",
  "scoped-futures",
  "serde",
  "serde_json",

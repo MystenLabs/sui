@@ -40,6 +40,12 @@ async fn main() -> anyhow::Result<()> {
         .with_env()
         .init();
 
+    // rustls can't pick a provider when both ring and aws-lc-rs are built in, and loading the TLS
+    // certificate then panics.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install CryptoProvider");
+
     match args.command {
         Command::Run {
             database_path,
