@@ -58,8 +58,8 @@ fn encoding_round_trips() {
     assert_eq!(pubkey.to_bytes(), bytes);
 }
 
-// The registry reads `SignatureScheme` flags and its own ML-DSA-44 flag from the same byte. No
-// variant of `SignatureScheme` has the ML-DSA-44 flag, and `from_flag_byte` does not parse it.
+// The encoding of the registry uses the same flag space as `SignatureScheme`. No variant of
+// `SignatureScheme` has the ML-DSA-44 flag, and `from_flag_byte` does not parse it.
 #[test]
 fn mldsa44_flag_is_not_a_signature_scheme_flag() {
     assert_eq!(MLDSA44_FLAG, 0x0a);
@@ -231,7 +231,7 @@ fn proof_of_possession_signs_the_scheme_flag() {
 fn stored_key_that_does_not_parse_is_skipped() {
     let bytes = pubkey_bytes(&keypair(1));
     let stored = |bytes: &[u8]| {
-        ValidatorPqPublicKey::from_bytes_or_skip(bytes, &address(3), 1)
+        ValidatorPqPublicKey::from_bytes_or_skip(bytes, &address(3), ValidatorPqPubkeyRole::Network)
             .map(|pubkey| pubkey.to_bytes())
     };
     assert_eq!(stored(&bytes), Some(bytes.clone()));
@@ -270,8 +270,7 @@ fn metadata(extra_fields_id: ObjectID) -> ValidatorMetadataV1 {
     }
 }
 
-/// A store that holds the current network key field of the validator with `metadata`. The
-/// field has `value` and is owned by `owner`.
+/// A store that holds the current network key field of the validator with `metadata`.
 fn store_with_network_key_field<V>(
     metadata: &ValidatorMetadataV1,
     value: V,

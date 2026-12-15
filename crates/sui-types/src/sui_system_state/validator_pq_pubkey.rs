@@ -71,17 +71,22 @@ impl ValidatorPqPublicKey {
         }
     }
 
-    /// Parses the bytes of a key that `validator` registered for the role with the value
-    /// `role`. A node can hold a key that this binary cannot parse, for example a key of a
-    /// scheme that another binary accepts. The node runs without that key: this logs an error
-    /// and returns `None`.
-    fn from_bytes_or_skip(bytes: &[u8], validator: &dyn fmt::Display, role: u8) -> Option<Self> {
+    /// Parses the bytes of a key that `validator` registered for `role`. A node can hold a key
+    /// that this binary cannot parse, for example a key of a scheme that another binary accepts.
+    /// The node runs without that key: this logs an error and returns `None`.
+    fn from_bytes_or_skip(
+        bytes: &[u8],
+        validator: &dyn fmt::Display,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<Self> {
         let pubkey = Self::from_bytes(bytes).ok();
         if pubkey.is_none() {
+            let scheme_flag = bytes
+                .first()
+                .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
             error!(
                 "Validator {validator} has an unsupported post-quantum public key for role \
-                 {role}, scheme flag {:?}",
-                bytes.first()
+                 {role:?}, scheme flag {scheme_flag}"
             );
         }
         pubkey
@@ -256,7 +261,7 @@ fn read_pq_public_key(
     Ok(ValidatorPqPublicKey::from_bytes_or_skip(
         &bytes,
         &metadata.sui_address,
-        role as u8,
+        role,
     ))
 }
 

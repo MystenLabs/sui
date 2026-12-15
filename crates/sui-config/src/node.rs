@@ -1926,9 +1926,8 @@ impl AuthorityKeyPairWithPath {
 
 /// The variant names the scheme.
 // ML-DSA-44 is the one scheme for now. Another one is a new variant here, in
-// `consensus_config::PqNetworkKey` and in `sui_tls::AuthPrivateKey`. The validator registry
-// accepts ML-DSA-44 keys only, for every role: add the scheme to
-// `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` too.
+// `consensus_config::PqNetworkKey` and in `sui_tls::AuthPrivateKey`. The scheme must also be one
+// that `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` accepts.
 #[derive(Clone, Deserialize, Serialize)]
 pub enum PqNetworkKeyWithPath {
     /// Base64 of the 32-byte ML-DSA-44 (FIPS 204) seed, in place or in a file.
