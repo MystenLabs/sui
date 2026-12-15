@@ -164,7 +164,8 @@ pub enum PqPubkeyRegistrationError {
 }
 
 /// Verifies the public key and the proof of possession that a validator registers.
-/// `network_role_uses_mldsa44` selects the scheme that the network role accepts.
+/// If `network_role_uses_mldsa44` is true, the network role accepts ML-DSA-44 keys only. If it is
+/// false, the network role accepts ML-DSA-65 keys only, like the other roles.
 pub fn verify_pq_pubkey_registration(
     role: u8,
     pubkey: &[u8],

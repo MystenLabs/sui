@@ -7,6 +7,7 @@ use fastcrypto::hash::Sha256;
 use fastcrypto::traits::Signer;
 use fastcrypto_pq::mldsa44::{MLDSA44_PUBLIC_KEY_LENGTH, MLDSA44_SIGNATURE_LENGTH, MLDSA44KeyPair};
 use fastcrypto_pq::mldsa65::{MLDSA65_PUBLIC_KEY_LENGTH, MLDSA65_SIGNATURE_LENGTH, MLDSA65KeyPair};
+use strum::IntoEnumIterator;
 
 const ROLES: [ValidatorPqPubkeyRole; 3] = [
     ValidatorPqPubkeyRole::Protocol,
@@ -50,33 +51,13 @@ fn encoding_round_trips() {
     assert_eq!(pubkey.to_bytes(), bytes);
 }
 
-// The registry reads `SignatureScheme` flags and its own ML-DSA-44 flag from the same byte, so no
-// `SignatureScheme` can have the ML-DSA-44 flag. The match does not compile when
-// `SignatureScheme` gets a variant, so that the variant is added to the list.
+// The registry reads `SignatureScheme` flags and its own ML-DSA-44 flag from the same byte. No
+// variant of `SignatureScheme` has the ML-DSA-44 flag, and `from_flag_byte` does not parse it.
 #[test]
 fn mldsa44_flag_is_not_a_signature_scheme_flag() {
-    let schemes = [
-        SignatureScheme::ED25519,
-        SignatureScheme::Secp256k1,
-        SignatureScheme::Secp256r1,
-        SignatureScheme::BLS12381,
-        SignatureScheme::MultiSig,
-        SignatureScheme::ZkLoginAuthenticator,
-        SignatureScheme::PasskeyAuthenticator,
-        SignatureScheme::MLDSA65,
-    ];
     assert_eq!(MLDSA44_FLAG, 0x0a);
-    for scheme in schemes {
-        match scheme {
-            SignatureScheme::ED25519
-            | SignatureScheme::Secp256k1
-            | SignatureScheme::Secp256r1
-            | SignatureScheme::BLS12381
-            | SignatureScheme::MultiSig
-            | SignatureScheme::ZkLoginAuthenticator
-            | SignatureScheme::PasskeyAuthenticator
-            | SignatureScheme::MLDSA65 => assert_ne!(scheme.flag(), MLDSA44_FLAG),
-        }
+    for scheme in SignatureScheme::iter() {
+        assert_ne!(scheme.flag(), MLDSA44_FLAG, "{scheme}");
     }
     for flag in 0..=u8::MAX {
         if let Ok(scheme) = SignatureScheme::from_flag_byte(&flag) {

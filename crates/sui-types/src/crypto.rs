@@ -1829,6 +1829,7 @@ pub mod bcs_signable_test {
     Debug,
     EnumString,
     strum_macros::Display,
+    strum_macros::EnumIter,
     PartialEq,
     Eq,
     PartialOrd,
