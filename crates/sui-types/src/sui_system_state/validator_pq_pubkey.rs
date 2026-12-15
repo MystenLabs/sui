@@ -10,22 +10,22 @@
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{SequenceNumber, SuiAddress};
-use crate::crypto::{DefaultHash, SignatureScheme};
+use crate::crypto::DefaultHash;
 use crate::dynamic_field::DynamicFieldKey;
-use crate::error::{SuiErrorKind, SuiResult};
+use crate::error::SuiResult;
 use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::{KeyPair, ToFromBytes, VerifyingKey};
 use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
-use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use serde::{Deserialize, Serialize};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
-use tracing::warn;
+use std::fmt;
+use tracing::error;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
@@ -49,50 +49,51 @@ pub enum ValidatorPqPubkeyRole {
 const MLDSA44_FLAG: u8 = 0x0a;
 
 /// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
-/// that validators can move to another scheme one at a time. The flag of ML-DSA-65 is
-/// `SignatureScheme::MLDSA65.flag()`.
+/// that validators can move to another scheme one at a time.
+///
+/// The variants are the schemes that a validator can register for a role. The Move native that
+/// validates a registration parses the key with this type, and every execution version shares
+/// it, so a change of the variants changes execution results. Once a protocol version that a
+/// release branch holds turns on `validator_pq_pubkeys`, a change needs a protocol feature flag
+/// that the native passes in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
-    MLDSA65(Box<MLDSA65PublicKey>),
     MLDSA44(Box<MLDSA44PublicKey>),
 }
 
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
-        if *flag == SignatureScheme::MLDSA65.flag() {
-            MLDSA65PublicKey::from_bytes(key_bytes).map(Self::from)
-        } else if *flag == MLDSA44_FLAG {
+        if *flag == MLDSA44_FLAG {
             MLDSA44PublicKey::from_bytes(key_bytes).map(Self::from)
         } else {
             Err(FastCryptoError::InvalidInput)
         }
     }
 
+    /// Parses the bytes of a key that `validator` registered for the role with the value
+    /// `role`. A node can hold a key that this binary cannot parse, for example a key of a
+    /// scheme that another binary accepts. The node runs without that key: this logs an error
+    /// and returns `None`.
+    fn from_bytes_or_skip(bytes: &[u8], validator: &dyn fmt::Display, role: u8) -> Option<Self> {
+        let pubkey = Self::from_bytes(bytes).ok();
+        if pubkey.is_none() {
+            error!(
+                "Validator {validator} has an unsupported post-quantum public key for role \
+                 {role}, scheme flag {:?}",
+                bytes.first()
+            );
+        }
+        pubkey
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let (flag, key_bytes) = match self {
-            Self::MLDSA65(key) => (SignatureScheme::MLDSA65.flag(), key.as_bytes()),
             Self::MLDSA44(key) => (MLDSA44_FLAG, key.as_bytes()),
         };
         let mut bytes = vec![flag];
         bytes.extend_from_slice(key_bytes);
         bytes
-    }
-
-    /// Whether a validator can register this key for `role`. A role accepts the keys of one
-    /// scheme. That scheme is ML-DSA-44 for the network role, because the network stack verifies
-    /// TLS certificates of ML-DSA-44 keys only. It is ML-DSA-65 for the other roles.
-    ///
-    /// The Move native that validates a registration calls this, and every execution version
-    /// shares this function, so a change to the rule changes execution results. Once a protocol
-    /// version that a release branch holds turns on `validator_pq_pubkeys`, a change needs a
-    /// protocol feature flag that the native passes in.
-    fn is_accepted_for_role(&self, role: u8) -> bool {
-        let role_uses_mldsa44 = role == ValidatorPqPubkeyRole::Network as u8;
-        match self {
-            Self::MLDSA65(_) => !role_uses_mldsa44,
-            Self::MLDSA44(_) => role_uses_mldsa44,
-        }
     }
 
     /// Verifies that `proof_of_possession` is a signature of this key over the proof of
@@ -105,19 +106,10 @@ impl ValidatorPqPublicKey {
     ) -> Result<(), FastCryptoError> {
         let digest = proof_of_possession_digest(role, &self.to_bytes(), sui_address);
         match self {
-            Self::MLDSA65(key) => {
-                key.verify(&digest, &MLDSA65Signature::from_bytes(proof_of_possession)?)
-            }
             Self::MLDSA44(key) => {
                 key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
             }
         }
-    }
-}
-
-impl From<MLDSA65PublicKey> for ValidatorPqPublicKey {
-    fn from(key: MLDSA65PublicKey) -> Self {
-        Self::MLDSA65(Box::new(key))
     }
 }
 
@@ -176,7 +168,6 @@ pub fn verify_pq_pubkey_registration(
 ) -> Result<ValidatorPqPublicKey, PqPubkeyRegistrationError> {
     let pubkey = ValidatorPqPublicKey::from_bytes(pubkey)
         .ok()
-        .filter(|pubkey| pubkey.is_accepted_for_role(role))
         .ok_or(PqPubkeyRegistrationError::InvalidPubkey)?;
     pubkey
         .verify_proof_of_possession(role, sui_address, proof_of_possession)
@@ -210,9 +201,8 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
 ///
-/// The key of the network role is an ML-DSA-44 key, and the key of another role is an ML-DSA-65
-/// key. A validator that registered a key of another scheme for `role`, with a binary that
-/// accepted it, has no key for `role`.
+/// A validator whose stored key this binary cannot parse has no key for `role`. Such a key is of
+/// a scheme that another binary accepted.
 // TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
 // once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(
@@ -270,27 +260,11 @@ fn read_pq_public_key(
         return Ok(None);
     };
     let bytes: Vec<u8> = field.load_value()?;
-    stored_pq_public_key(role, &bytes)
-}
-
-/// Parses the bytes that the registry stores for `role`. Returns `None` for a key of a scheme
-/// that `role` does not accept.
-fn stored_pq_public_key(
-    role: ValidatorPqPubkeyRole,
-    bytes: &[u8],
-) -> SuiResult<Option<ValidatorPqPublicKey>> {
-    let pubkey = ValidatorPqPublicKey::from_bytes(bytes).map_err(|_| {
-        SuiErrorKind::SuiSystemStateReadError(format!(
-            "Unsupported post-quantum public key of role {role:?}"
-        ))
-    })?;
-    if !pubkey.is_accepted_for_role(role as u8) {
-        warn!(
-            "Ignoring the post-quantum public key of role {role:?}: the role does not accept its scheme"
-        );
-        return Ok(None);
-    }
-    Ok(Some(pubkey))
+    Ok(ValidatorPqPublicKey::from_bytes_or_skip(
+        &bytes,
+        &metadata.sui_address,
+        role as u8,
+    ))
 }
 
 #[cfg(test)]

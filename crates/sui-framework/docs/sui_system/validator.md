@@ -296,8 +296,8 @@ title: Module `sui_system::validator`
 
 The key in <code><a href="../sui_system/validator.md#sui_system_validator_ValidatorMetadata">ValidatorMetadata</a>.extra_fields</code> of one post-quantum public key of the validator.
 
-The value is a <code>vector&lt;u8&gt;</code>: the flag of the signature scheme (0x07 for ML-DSA-65, 0x0a for
-ML-DSA-44), then the public key bytes.
+The value is a <code>vector&lt;u8&gt;</code>: the flag of the signature scheme (0x0a for ML-DSA-44), then the
+public key bytes.
 The key is stored in the bag because of its size. The system state object holds the metadata
 of all active validators, and transactions write that object.
 
@@ -838,7 +838,7 @@ The protocol version does not support post-quantum public keys.
 
 <a name="sui_system_validator_EInvalidPqPubkey"></a>
 
-The post-quantum public key is malformed, or the role does not accept its signature scheme.
+The post-quantum public key is malformed, or its signature scheme is not accepted.
 
 
 <pre><code><b>const</b> <a href="../sui_system/validator.md#sui_system_validator_EInvalidPqPubkey">EInvalidPqPubkey</a>: u64 = 23;
@@ -3238,7 +3238,7 @@ key that it replaces.
 ## Function `validate_pq_pubkey`
 
 Aborts unless the protocol version supports post-quantum public keys, <code>pubkey</code> is a
-post-quantum public key of a signature scheme that <code>role</code> accepts, and <code><a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a></code>
+post-quantum public key of an accepted signature scheme, and <code><a href="../sui_system/validator.md#sui_system_validator_proof_of_possession">proof_of_possession</a></code>
 is its signature over <code>role</code>, <code>pubkey</code> and <code><a href="../sui_system/validator.md#sui_system_validator_sui_address">sui_address</a></code>.
 
 
