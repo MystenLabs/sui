@@ -460,7 +460,6 @@ const MAINNET_USDB: &str =
 // Version 147: Charge for type instantiations.
 //              Charge the pre-execution charge to transactions with an early error.
 // Version 148: Let validators register post-quantum public keys in their metadata on devnet.
-//              The post-quantum network key of a validator is an ML-DSA-44 key on devnet.
 //              Enable sharing denied signature schemes between validators via consensus.
 //              Reject a multisig whose signature count differs from its bitmap.
 //              Add the ML-DSA-65 signature verification native function and enable it on devnet
@@ -1323,14 +1322,6 @@ struct FeatureFlags {
     // If true, validators can register post-quantum public keys in their metadata.
     #[serde(skip_serializing_if = "is_false")]
     validator_pq_pubkeys: bool,
-
-    // If true, the post-quantum public key that a validator registers for the network role is an
-    // ML-DSA-44 key. If false, it is an ML-DSA-65 key, like the keys of the other roles.
-    // Only registration checks the scheme, so an ML-DSA-65 network key that a validator registers
-    // while this flag is off stays registered. Every protocol version that has
-    // `validator_pq_pubkeys` on has this flag on.
-    #[serde(skip_serializing_if = "is_false")]
-    validator_pq_network_pubkey_mldsa44: bool,
 
     // If true, defer transactions with unpaid consensus amplification
     // (where duplicate count exceeds gas_price / RGP + 1)
@@ -5307,7 +5298,6 @@ impl ProtocolConfig {
                 148 => {
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
-                        cfg.feature_flags.validator_pq_network_pubkey_mldsa44 = true;
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;
@@ -5875,19 +5865,6 @@ mod test {
         assert_eq!(config.checkpoint_queue_force_drain_ms(), Some(1000));
         config.min_checkpoint_interval_ms = Some(1500);
         assert_eq!(config.checkpoint_queue_force_drain_ms(), Some(1500));
-    }
-
-    #[test]
-    fn validator_pq_pubkeys_implies_mldsa44_network_pubkeys() {
-        for chain_id in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
-            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
-                let config = ProtocolConfig::get_for_version(version.into(), chain_id);
-                assert!(
-                    !config.validator_pq_pubkeys() || config.validator_pq_network_pubkey_mldsa44(),
-                    "version {version} of {chain_id:?}"
-                );
-            }
-        }
     }
 
     #[test]

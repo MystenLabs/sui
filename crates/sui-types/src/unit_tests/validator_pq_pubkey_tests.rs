@@ -93,7 +93,6 @@ fn fixed_proofs_of_possession_verify() {
         &pubkey_bytes(&keypair(7)),
         &proof,
         address(3),
-        true,
     )
     .unwrap();
 
@@ -104,7 +103,6 @@ fn fixed_proofs_of_possession_verify() {
         &pubkey_bytes(&mldsa44_keypair(7)),
         &proof,
         address(3),
-        true,
     )
     .unwrap();
 }
@@ -126,37 +124,19 @@ fn mldsa44_public_key_of_seed_is_stable() {
 fn registers<K: KeyPair>(
     keypair: &K,
     role: ValidatorPqPubkeyRole,
-    network_role_uses_mldsa44: bool,
 ) -> Result<(), PqPubkeyRegistrationError>
 where
     ValidatorPqPublicKey: From<K::PubKey>,
 {
     let bytes = pubkey_bytes(keypair);
     let pop = generate_pq_proof_of_possession(keypair, role, address(3));
-    let pubkey = verify_pq_pubkey_registration(
-        role as u8,
-        &bytes,
-        pop.as_ref(),
-        address(3),
-        network_role_uses_mldsa44,
-    )?;
+    let pubkey = verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3))?;
     assert_eq!(pubkey.to_bytes(), bytes);
     Ok(())
 }
 
 #[test]
-fn every_role_accepts_only_mldsa65_without_mldsa44_network_keys() {
-    for role in ROLES {
-        assert_eq!(registers(&keypair(1), role, false), Ok(()));
-        assert_eq!(
-            registers(&mldsa44_keypair(1), role, false),
-            Err(PqPubkeyRegistrationError::InvalidPubkey)
-        );
-    }
-}
-
-#[test]
-fn network_role_accepts_only_mldsa44_with_mldsa44_network_keys() {
+fn each_role_accepts_the_keys_of_one_scheme() {
     let invalid = Err(PqPubkeyRegistrationError::InvalidPubkey);
     for role in ROLES {
         let (mldsa65, mldsa44) = if role == ValidatorPqPubkeyRole::Network {
@@ -164,8 +144,8 @@ fn network_role_accepts_only_mldsa44_with_mldsa44_network_keys() {
         } else {
             (Ok(()), invalid)
         };
-        assert_eq!(registers(&keypair(1), role, true), mldsa65);
-        assert_eq!(registers(&mldsa44_keypair(1), role, true), mldsa44);
+        assert_eq!(registers(&keypair(1), role), mldsa65);
+        assert_eq!(registers(&mldsa44_keypair(1), role), mldsa44);
     }
 }
 
@@ -217,7 +197,7 @@ fn malformed_pubkey_is_rejected() {
     for bytes in malformed {
         for (role, pop) in &pops {
             assert_eq!(
-                verify_pq_pubkey_registration(*role as u8, &bytes, pop, address(3), true),
+                verify_pq_pubkey_registration(*role as u8, &bytes, pop, address(3)),
                 Err(PqPubkeyRegistrationError::InvalidPubkey)
             );
         }
@@ -232,7 +212,7 @@ fn proof_of_possession_binds_key_role_and_validator() {
     let role = ValidatorPqPubkeyRole::Protocol;
     let pop = generate_pq_proof_of_possession(&keypair, role, address(3));
     let verify = |role: ValidatorPqPubkeyRole, pubkey: &[u8], pop: &[u8], sui_address| {
-        verify_pq_pubkey_registration(role as u8, pubkey, pop, sui_address, true).map(|_| ())
+        verify_pq_pubkey_registration(role as u8, pubkey, pop, sui_address).map(|_| ())
     };
     let bytes = pubkey_bytes(&keypair);
     verify(role, &bytes, pop.as_ref(), address(3)).unwrap();
@@ -262,7 +242,7 @@ fn mldsa44_proof_of_possession_binds_key_and_validator() {
     let role = ValidatorPqPubkeyRole::Network;
     let pop = generate_pq_proof_of_possession(&keypair, role, address(3));
     let verify = |pubkey: &[u8], pop: &[u8], sui_address| {
-        verify_pq_pubkey_registration(role as u8, pubkey, pop, sui_address, true).map(|_| ())
+        verify_pq_pubkey_registration(role as u8, pubkey, pop, sui_address).map(|_| ())
     };
     let bytes = pubkey_bytes(&keypair);
     verify(&bytes, pop.as_ref(), address(3)).unwrap();
@@ -294,11 +274,11 @@ fn proof_of_possession_signs_the_scheme_flag() {
         address(3),
     ));
     assert_eq!(
-        verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3), true)
-            .map(|_| ()),
+        verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3)).map(|_| ()),
         err
     );
 
+    let role = ValidatorPqPubkeyRole::Protocol;
     let keypair = self::keypair(1);
     let bytes = pubkey_bytes(&keypair);
     let mut other_flag_bytes = bytes.clone();
@@ -309,8 +289,7 @@ fn proof_of_possession_signs_the_scheme_flag() {
         address(3),
     ));
     assert_eq!(
-        verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3), false)
-            .map(|_| ()),
+        verify_pq_pubkey_registration(role as u8, &bytes, pop.as_ref(), address(3)).map(|_| ()),
         err
     );
 }

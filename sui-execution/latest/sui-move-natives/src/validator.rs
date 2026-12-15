@@ -118,17 +118,15 @@ pub fn validate_pq_pubkey(
 
     let cost = context.gas_used();
 
-    let protocol_config = &get_extension!(context, ObjectRuntime)?.protocol_config;
-    if !protocol_config.validator_pq_pubkeys() {
+    if !get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .validator_pq_pubkeys()
+    {
         return Ok(NativeResult::err(cost, E_PQ_PUBKEY_NOT_SUPPORTED));
     }
-    if let Err(err) = verify_pq_pubkey_registration(
-        role,
-        &pubkey,
-        &proof_of_possession,
-        sui_address.into(),
-        protocol_config.validator_pq_network_pubkey_mldsa44(),
-    ) {
+    if let Err(err) =
+        verify_pq_pubkey_registration(role, &pubkey, &proof_of_possession, sui_address.into())
+    {
         let err_code = match err {
             PqPubkeyRegistrationError::InvalidPubkey => E_INVALID_PQ_PUBKEY,
             PqPubkeyRegistrationError::InvalidProofOfPossession => {
