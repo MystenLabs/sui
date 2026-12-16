@@ -240,13 +240,13 @@ validators:
         next_epoch_worker_address: ~
         extra_fields:
           id:
-            id: "0x7f83fee13ac67f62ed3b11d83ef21e64e6e4be4bd2ff3f52b5ba427c7dbaee26"
+            id: "0xe1674455d28f39e1a2ada564c0a242b1faa62bd0ac14acf211f086b4d84c392a"
           size: 0
       voting_power: 10000
-      operation_cap_id: "0x9ae7bfe4d6d37949930150d30965b2dd31c56cecf3b436a69015ea15bb29d73d"
+      operation_cap_id: "0x6acd3468abafb4f6fee36c779336348a8acca3590c48a70c0b2f3a3835eaece0"
       gas_price: 1000
       staking_pool:
-        id: "0xb0e240e4595bbd0310fee41dc0c01c342c315ae80b17103b4a3a713a878470c7"
+        id: "0x19a99f0fab3e245b9e9ed274dcc1dba5761053164d71d14d1c66d99f9be5244f"
         activation_epoch: 0
         deactivation_epoch: ~
         sui_balance: 20000000000000000
@@ -254,14 +254,14 @@ validators:
           value: 0
         pool_token_balance: 20000000000000000
         exchange_rates:
-          id: "0x069ce4b69e7521507b1be1f01dc084d2c4f5a80e3547ddeb9721311133e8f8e0"
+          id: "0x42e419bcceca0cbe89e683fecd1e6a21214e987eafc830e08d756df847ad3d08"
           size: 1
         pending_stake: 0
         pending_total_sui_withdraw: 0
         pending_pool_token_withdraw: 0
         extra_fields:
           id:
-            id: "0x80d9739af486546d544b5b9316a3860bc844e629a7f61e3ef0b6935e3d342faa"
+            id: "0x59f08ad04a46f91bcd8a5eccb8f4b9871b63c14e55c39a2ec53aa1dce9851e71"
           size: 0
       commission_rate: 200
       next_epoch_stake: 20000000000000000
@@ -269,27 +269,27 @@ validators:
       next_epoch_commission_rate: 200
       extra_fields:
         id:
-          id: "0x2836ab7895aaccaf539756781194d5428145082b93ed01fcb2aeefc6b7af1ada"
+          id: "0xdfe24c62b667b970349d0844c443db3b107a322ff31e17c96c81eb23232f87cd"
         size: 0
   pending_active_validators:
     contents:
-      id: "0xfd75f4f8ecba1091bee81f829259df24c3bb1d122048e8596a0f8722bb7b25b6"
+      id: "0x1c5b039e2697783c72fd1de5899e265cbe7fee7cde87eedb23caa8b9879c5853"
       size: 0
   pending_removals: []
   staking_pool_mappings:
-    id: "0xeacd48c1ac590d4fc6c52e640dc9af770851c1b3deba4c8f9cb2dadff23a5758"
+    id: "0x0188d979578e4f544611432b5215eed6058682982aabf9de54c435392bfdda1b"
     size: 1
   inactive_validators:
-    id: "0x9c7ae5247efc443d7e3fff6ca25d2a9ce1949a2cd73caca73e8e3f699afb655d"
+    id: "0xc9974e9d182540412b1d8e60f9250a7418733161c552444c4a7a1d881d272bfa"
     size: 0
   validator_candidates:
-    id: "0x9cd07c91eed1a0d35f6fcc9da6e46e092c035745ff56b15849df0d4f5cb7366a"
+    id: "0x4adaa86b95187fc3890db14097b1abad55bb3de603f964a2256b63208c26fb7b"
     size: 0
   at_risk_validators:
     contents: []
   extra_fields:
     id:
-      id: "0x585768880a47107e993032bf3648002e7dfba27237084bbfa5ab2679fe4433e9"
+      id: "0x577a066d079683f867938d5b2216daf541c1302ad30f5915c1346ed02a778080"
     size: 0
 storage_fund:
   total_object_storage_rebates:
@@ -306,7 +306,7 @@ parameters:
   validator_low_stake_grace_period: 7
   extra_fields:
     id:
-      id: "0x78073b44d2656df1a722b2862a0d8d9e48d8a0f43dfd464eb97d32d41d2b76d9"
+      id: "0x59ab3642726f424323dfa620ce2cc69bf2e929e1d0d9de827dfc185abde41196"
     size: 0
 reference_gas_price: 1000
 validator_report_records:
@@ -320,7 +320,7 @@ stake_subsidy:
   stake_subsidy_decrease_rate: 1000
   extra_fields:
     id:
-      id: "0xed804c3440d8ccb5b5931163dffa5e8caad35faed2871afac832cd54e909ab42"
+      id: "0x8ae8d1b1856adad7cc3a4371c919cdbffada31b641e3a5cc2f10b9c2e9f6529b"
     size: 0
 safe_mode: false
 safe_mode_storage_rewards:
@@ -332,5 +332,5 @@ safe_mode_non_refundable_storage_fee: 0
 epoch_start_timestamp_ms: 10
 extra_fields:
   id:
-    id: "0x6c81cd31dd4a8a158ad0dfb85e3f8c756696f9f899473aa4a0ed03ca36300289"
+    id: "0x7cb5b335e0a53acd5c688968a903bd4e5d70bf0fb0df722bc4df72d05ea655b0"
   size: 0
