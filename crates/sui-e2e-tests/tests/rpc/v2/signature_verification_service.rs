@@ -408,6 +408,7 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
             .into_inner();
         if proof_json == PINNED_V2_PROOF_JSON {
             assert_eq!(response.is_valid, Some(false));
+            assert!(response.reason.is_some());
             continue;
         }
         assert_eq!(response.reason, None);
