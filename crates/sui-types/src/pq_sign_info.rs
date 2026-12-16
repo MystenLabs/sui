@@ -75,7 +75,7 @@ impl PqCommittee {
         fp_ensure!(
             scheme == VALIDATOR_MLDSA44_FLAG,
             invalid_signature(format!(
-                "expected signature scheme {VALIDATOR_MLDSA44_FLAG}, got {scheme}"
+                "expected signature scheme {VALIDATOR_MLDSA44_FLAG:#04x}, got {scheme:#04x}"
             ))
         );
         Ok(())

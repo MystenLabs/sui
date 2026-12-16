@@ -531,6 +531,20 @@ mod tests {
         );
     }
 
+    /// A validator registers on chain the key that fastcrypto derives from the seed, and signs
+    /// its cert with the key that aws-lc-rs derives from it. The two must be the same key.
+    #[test]
+    fn auth_public_key_matches_fastcrypto() {
+        use fastcrypto::traits::KeyPair;
+        use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
+
+        for seed in [[0; 32], [7; 32], [0xff; 32]] {
+            let AuthPublicKey::MlDsa44(public_key) = AuthPrivateKey::MlDsa44(seed).public_key();
+            let keypair = MLDSA44KeyPair::from_bytes(&seed).unwrap();
+            assert_eq!(public_key, keypair.public().as_ref());
+        }
+    }
+
     fn name() -> String {
         SUI_VALIDATOR_SERVER_NAME.to_string()
     }

@@ -1847,7 +1847,7 @@ pub enum SignatureScheme {
     MLDSA65,
 }
 
-/// The scheme flag of ML-DSA-44, the post-quantum signature scheme of validators. The
+/// This is the scheme flag of ML-DSA-44, the post-quantum signature scheme of validators. The
 /// post-quantum public keys and signatures of validators carry it. It is in the flag space of
 /// `SignatureScheme`, but ML-DSA-44 is not a signature scheme of accounts, so `SignatureScheme`
 /// has no variant for it and no variant may take this flag.

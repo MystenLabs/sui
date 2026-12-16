@@ -80,8 +80,9 @@ impl ValidatorPqPublicKey {
                 .first()
                 .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
             error!(
-                "Validator {validator} has an unsupported post-quantum public key for role \
-                 {role:?}, scheme flag {scheme_flag}"
+                "Validator {validator} has a post-quantum public key for role {role:?} that \
+                 cannot be parsed, scheme flag {scheme_flag}, {} bytes",
+                bytes.len()
             );
         }
         pubkey
@@ -193,9 +194,8 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
 ///
-/// `None` means that the validator registered no key for `role`, or that the stored key is of a
-/// scheme that this binary does not accept. Every node that runs this binary gets the same
-/// result.
+/// `None` means that the validator registered no key for `role`, or that the stored key is a key
+/// that this binary cannot parse. Every node that runs this binary gets the same result.
 // TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
 // once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(

@@ -4,7 +4,10 @@
 use fastcrypto::traits::KeyPair as _;
 use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+use move_core_types::ident_str;
+use move_core_types::language_storage::{StructTag, TypeTag};
 use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,10 +20,12 @@ use sui_swarm_config::genesis_config::{
 };
 use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_test_transaction_builder::TestTransactionBuilder;
+use sui_types::SUI_SYSTEM_ADDRESS;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::{SequenceNumber, SuiAddress};
 use sui_types::crypto::{SignatureScheme, SuiKeyPair};
+use sui_types::dynamic_field::{Field, derive_dynamic_field_id};
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::TransactionEvents;
@@ -29,6 +34,8 @@ use sui_types::execution_status::{ExecutionFailureStatus, ExecutionStatus};
 use sui_types::governance::{
     VALIDATOR_LOW_POWER_PHASE_1, VALIDATOR_MIN_POWER_PHASE_1, VALIDATOR_VERY_LOW_POWER_PHASE_1,
 };
+use sui_types::storage::RuntimeObjectResolver;
+use sui_types::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
     get_validator_next_epoch_pq_public_key, get_validator_pq_public_key,
@@ -1526,15 +1533,60 @@ fn read_pq_pubkey_at(
         } else {
             get_validator_pq_public_key
         };
-        read(
-            node.state().get_runtime_object_resolver().as_ref(),
-            &validator.metadata,
-            system_state_version,
-            role,
-        )
-        .unwrap()
-        .map(|pubkey| pubkey.to_bytes())
+        let state = node.state();
+        let resolver = state.get_runtime_object_resolver().as_ref();
+        let pubkey = read(resolver, &validator.metadata, system_state_version, role)
+            .unwrap()
+            .map(|pubkey| pubkey.to_bytes());
+        // The reader returns `None` for a stored key that it cannot parse. With this check,
+        // `None` means that the registry stores no key.
+        assert_eq!(
+            pubkey,
+            stored_pq_pubkey_bytes(
+                resolver,
+                &validator.metadata,
+                system_state_version,
+                role,
+                next_epoch
+            )
+        );
+        pubkey
     })
+}
+
+/// Rust version of the Move type `sui_system::validator::PqPubkeyKey`.
+#[derive(Serialize, Deserialize)]
+struct PqPubkeyKey {
+    role: u8,
+    next_epoch: bool,
+}
+
+/// Reads the bytes that the registry stores for a key, without parsing them.
+fn stored_pq_pubkey_bytes(
+    resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+) -> Option<Vec<u8>> {
+    let key_type = TypeTag::Struct(Box::new(StructTag {
+        address: SUI_SYSTEM_ADDRESS,
+        module: ident_str!("validator").to_owned(),
+        name: ident_str!("PqPubkeyKey").to_owned(),
+        type_params: vec![],
+    }));
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch,
+    };
+    let parent = metadata.extra_fields.id.id.bytes;
+    let field_id =
+        derive_dynamic_field_id(parent, &key_type, &bcs::to_bytes(&key).unwrap()).unwrap();
+    let field = resolver
+        .read_child_object(&parent, &field_id, system_state_version)
+        .unwrap()?;
+    let field: Field<PqPubkeyKey, Vec<u8>> = field.to_rust().unwrap();
+    Some(field.value)
 }
 
 fn enable_validator_pq_pubkeys(enabled: bool) -> sui_protocol_config::OverrideGuard {

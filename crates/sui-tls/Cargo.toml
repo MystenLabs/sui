@@ -37,4 +37,5 @@ tower-layer.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+fastcrypto-pq = { workspace = true, features = ["mldsa44"] }
 rand.workspace = true

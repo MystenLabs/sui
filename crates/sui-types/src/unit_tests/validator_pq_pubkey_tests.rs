@@ -11,7 +11,6 @@ use crate::id::UID;
 use crate::in_memory_storage::InMemoryStorage;
 use crate::object::{MoveObject, Object, Owner};
 use fastcrypto::encoding::{Encoding, Hex};
-use fastcrypto::hash::Sha256;
 use fastcrypto::traits::KeyPair;
 use fastcrypto::traits::Signer;
 use fastcrypto_pq::mldsa44::{MLDSA44_PUBLIC_KEY_LENGTH, MLDSA44_SIGNATURE_LENGTH, MLDSA44KeyPair};
@@ -101,19 +100,6 @@ fn fixed_proof_of_possession_verifies() {
         address(3),
     )
     .unwrap();
-}
-
-// A node signs its TLS certificate with the ML-DSA-44 key that sui-tls derives from a seed with
-// aws-lc-rs. A validator can derive the key pair from the same seed with fastcrypto to register
-// the key, so both libraries must derive the same public key. The digest is of the public key
-// that aws-lc-rs derives from the seed `[7; 32]`.
-#[test]
-fn mldsa44_public_key_of_seed_is_stable() {
-    let keypair = keypair(7);
-    assert_eq!(
-        Hex::encode(Sha256::digest(keypair.public().as_ref()).digest),
-        "86c769d3b468de487eb9a09f242f7fa0b997a07ef4ded49627e7bf9539f28b62"
-    );
 }
 
 #[test]
