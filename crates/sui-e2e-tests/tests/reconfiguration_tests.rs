@@ -1938,6 +1938,25 @@ fn epoch_start_pq_pubkey(
     })
 }
 
+/// The key in the epoch start state that the node stored in its database. A node that restarts
+/// in the epoch builds its epoch start state from this row.
+fn stored_epoch_start_pq_pubkey(
+    node: &SuiNodeHandle,
+    authority: &AuthorityName,
+    role: ValidatorPqPubkeyRole,
+) -> Option<Vec<u8>> {
+    node.with(|node| {
+        node.state()
+            .database_for_testing()
+            .get_epoch_start_configuration()
+            .unwrap()
+            .unwrap()
+            .epoch_start_state()
+            .get_pq_public_key(authority, role)
+            .map(|pubkey| pubkey.to_bytes())
+    })
+}
+
 fn assert_epoch_start_pq_pubkey(
     test_cluster: &TestCluster,
     authority: &AuthorityName,
@@ -1947,6 +1966,8 @@ fn assert_epoch_start_pq_pubkey(
     for node in test_cluster.all_node_handles() {
         let pubkey = epoch_start_pq_pubkey(&node, authority, role);
         assert_eq!(pubkey.as_ref(), expected, "role {role:?}");
+        let stored = stored_epoch_start_pq_pubkey(&node, authority, role);
+        assert_eq!(stored.as_ref(), expected, "stored key of role {role:?}");
     }
 }
 
@@ -2010,26 +2031,6 @@ async fn test_validator_pq_pubkeys_in_epoch_start_state() {
 
     test_cluster.trigger_reconfiguration().await;
     assert_pubkeys(Some(&second_protocol_pubkey), Some(&worker_pubkey));
-
-    // A node that restarts reads the state that it stored.
-    test_cluster.stop_node(&other_authority);
-    // The stopped node releases its database lock after `stop_node` returns.
-    sleep(Duration::from_secs(5)).await;
-    test_cluster.start_node(&other_authority).await;
-    let restarted_node = test_cluster
-        .swarm
-        .node(&other_authority)
-        .unwrap()
-        .get_node_handle()
-        .unwrap();
-    assert_eq!(
-        epoch_start_pq_pubkey(&restarted_node, &authority, protocol),
-        Some(second_protocol_pubkey)
-    );
-    assert_eq!(
-        epoch_start_pq_pubkey(&restarted_node, &authority, worker),
-        Some(worker_pubkey)
-    );
 }
 
 // A formal snapshot restore builds the epoch start state from the restored objects. The state

@@ -324,6 +324,7 @@ pub struct EpochStartSystemStateV2 {
 /// Reads the stored keys. A node can open a database that a later binary wrote, so an entry
 /// can have a role or a key that this binary does not know. Such an entry is left out, as it
 /// is when the keys are read from the chain, and the node runs the epoch without that key.
+/// The map of a stored `V2` state is therefore empty if this binary knows none of its entries.
 fn deserialize_validator_pq_pubkeys<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>, D::Error> {
