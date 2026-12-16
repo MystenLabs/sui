@@ -2,18 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use enum_dispatch::enum_dispatch;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
+use std::collections::HashMap;
 
 use crate::base_types::{AuthorityName, EpochId, SuiAddress};
 use crate::committee::{Committee, CommitteeWithNetworkMetadata, NetworkMetadata, StakeUnit};
 use crate::crypto::{AuthorityPublicKey, NetworkPublicKey};
 use crate::multiaddr::Multiaddr;
-use crate::sui_system_state::validator_pq_pubkey::{ValidatorPqPubkeyRole, ValidatorPqPublicKey};
+use crate::sui_system_state::validator_pq_pubkey::{
+    CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+};
 use anemo::PeerId;
 use consensus_config::{Authority, Committee as ConsensusCommittee};
 use mysten_common::ZipDebugEqIteratorExt;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use sui_protocol_config::ProtocolVersion;
 use tracing::error;
 
@@ -84,10 +85,7 @@ impl EpochStartSystemState {
     /// read the state that a committee without keys stores.
     pub(crate) fn with_validator_pq_pubkeys(
         self,
-        validator_pq_pubkeys: BTreeMap<
-            (AuthorityName, ValidatorPqPubkeyRole),
-            ValidatorPqPublicKey,
-        >,
+        validator_pq_pubkeys: CommitteePqPublicKeys,
     ) -> Self {
         let state = match self {
             Self::V1(state) => state,
@@ -314,56 +312,13 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
 ///
 /// The keys are dynamic fields under the Sui system state object. The node reads them when it
 /// builds this state, so that code that needs a key during the epoch does not read the store.
-#[derive(Serialize, Deserialize, Eq, PartialEq)]
+///
+/// The keys of a stored state can be empty: a key that this binary cannot parse is left out
+/// when the state is read.
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 pub struct EpochStartSystemStateV2 {
     state: EpochStartSystemStateV1,
-    #[serde(deserialize_with = "deserialize_validator_pq_pubkeys")]
-    validator_pq_pubkeys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
-}
-
-/// Reads the stored keys. A node can open a database that a later binary wrote, so an entry
-/// can have a role or a key that this binary does not know. Such an entry is left out, as it
-/// is when the keys are read from the chain, and the node runs the epoch without that key.
-/// The map of a stored `V2` state is therefore empty if this binary knows none of its entries.
-fn deserialize_validator_pq_pubkeys<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>, D::Error> {
-    let stored = BTreeMap::<(AuthorityName, u8), Vec<u8>>::deserialize(deserializer)?;
-    Ok(stored
-        .into_iter()
-        .filter_map(|((authority, role_value), bytes)| {
-            let Some(role) = ValidatorPqPubkeyRole::from_u8(role_value) else {
-                error!(
-                    "Validator {authority} has a post-quantum public key for unknown role \
-                     {role_value}, {}",
-                    ValidatorPqPublicKey::describe_bytes(&bytes)
-                );
-                return None;
-            };
-            let pubkey = ValidatorPqPublicKey::from_bytes_or_skip(&bytes, &authority, role)?;
-            Some(((authority, role), pubkey))
-        })
-        .collect())
-}
-
-// A post-quantum public key is about 1.3 KB, and the node logs this state.
-impl fmt::Debug for EpochStartSystemStateV2 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let validator_pq_pubkeys: Vec<_> = self
-            .validator_pq_pubkeys
-            .iter()
-            .map(|((authority, role), pubkey)| {
-                let scheme = match pubkey {
-                    ValidatorPqPublicKey::MLDSA44(_) => "MLDSA44",
-                };
-                (authority, role, scheme)
-            })
-            .collect();
-        f.debug_struct("EpochStartSystemStateV2")
-            .field("state", &self.state)
-            .field("validator_pq_pubkeys", &validator_pq_pubkeys)
-            .finish()
-    }
+    validator_pq_pubkeys: CommitteePqPublicKeys,
 }
 
 impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
@@ -427,7 +382,7 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
         authority: &AuthorityName,
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey> {
-        self.validator_pq_pubkeys.get(&(*authority, role))
+        self.validator_pq_pubkeys.get(authority, role)
     }
 }
 
@@ -461,7 +416,7 @@ mod test {
         EpochStartValidatorInfoV1,
     };
     use crate::sui_system_state::validator_pq_pubkey::{
-        ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+        CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
     };
     use fastcrypto::traits::KeyPair;
     use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
@@ -551,13 +506,13 @@ mod test {
 
         let state: EpochStartSystemState = bcs::from_bytes(&bytes).unwrap();
         let pubkey = ValidatorPqPublicKey::from_bytes(&pubkey_bytes).unwrap();
-        let expected = v1.with_validator_pq_pubkeys(BTreeMap::from([
+        let expected = v1.with_validator_pq_pubkeys(CommitteePqPublicKeys::from(BTreeMap::from([
             (
                 (authorities[0], ValidatorPqPubkeyRole::Network),
                 pubkey.clone(),
             ),
             ((authorities[2], ValidatorPqPubkeyRole::Worker), pubkey),
-        ]));
+        ])));
         assert_eq!(state, expected);
 
         // The stored form of a state that this binary writes is the form that it reads.
@@ -595,13 +550,16 @@ mod test {
             ((authorities[2], network), pubkey()),
         ]);
 
-        let state = v1().with_validator_pq_pubkeys(pubkeys.clone());
+        let state = v1().with_validator_pq_pubkeys(pubkeys.clone().into());
         assert!(matches!(state, EpochStartSystemState::V2(_)));
         // A state without keys is stored as `V1`.
-        assert_eq!(v1().with_validator_pq_pubkeys(BTreeMap::new()), v1());
+        assert_eq!(
+            v1().with_validator_pq_pubkeys(CommitteePqPublicKeys::default()),
+            v1()
+        );
         let without_keys = v1()
-            .with_validator_pq_pubkeys(pubkeys.clone())
-            .with_validator_pq_pubkeys(BTreeMap::new());
+            .with_validator_pq_pubkeys(pubkeys.clone().into())
+            .with_validator_pq_pubkeys(CommitteePqPublicKeys::default());
         assert_eq!(without_keys, v1());
         for authority in &authorities {
             for role in ValidatorPqPubkeyRole::ALL {

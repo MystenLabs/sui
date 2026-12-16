@@ -236,10 +236,16 @@ impl SuiSystemState {
     /// the post-quantum public keys of the committee. The keys are dynamic fields under the Sui
     /// system state object, so this state does not hold them.
     ///
-    /// The keys are the latest objects of `object_store`. Call this only when the node executes
-    /// no transaction, at an epoch change or after a snapshot restore, with a state that was
-    /// read from the same store at that time. Otherwise the keys can belong to a later epoch
-    /// than this state. All other code takes the keys from `EpochStartSystemState`.
+    /// The keys are the latest objects of `object_store`. The current keys of a validator
+    /// change only at an epoch change, so they belong to this state if the system state in
+    /// `object_store` is of the same epoch. This returns an error if it is not.
+    ///
+    /// The store must not change during the call: call this only when the node executes no
+    /// transaction, at an epoch change or after a snapshot restore. All other code takes the
+    /// keys from `EpochStartSystemState`.
+    ///
+    /// A key that this binary cannot parse is left out, so a validator without a key for a role
+    /// in the result can have one on chain.
     pub fn into_epoch_start_state_with_pq_pubkeys(
         self,
         object_store: &dyn ObjectStore,
@@ -259,9 +265,18 @@ impl SuiSystemState {
                 validator_pq_pubkeys.insert((authority, role), pubkey);
             }
         }
+        let store_epoch = get_sui_system_state(object_store)?.epoch();
+        if store_epoch != self.epoch() {
+            return Err(SuiErrorKind::SuiSystemStateReadError(format!(
+                "The post-quantum public keys are read from a store at epoch {store_epoch}, \
+                 for a system state of epoch {}",
+                self.epoch()
+            ))
+            .into());
+        }
         Ok(self
             .into_epoch_start_state()
-            .with_validator_pq_pubkeys(validator_pq_pubkeys))
+            .with_validator_pq_pubkeys(validator_pq_pubkeys.into()))
     }
 }
 

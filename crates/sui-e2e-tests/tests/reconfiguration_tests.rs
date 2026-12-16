@@ -1920,6 +1920,16 @@ fn assert_epoch_start_state_is_v1(test_cluster: &TestCluster) {
                 node.state().epoch_store_for_testing().epoch_start_state(),
                 EpochStartSystemState::V1(_)
             ));
+            let stored = node
+                .state()
+                .database_for_testing()
+                .get_epoch_start_configuration()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                stored.epoch_start_state(),
+                EpochStartSystemState::V1(_)
+            ));
         });
     }
 }

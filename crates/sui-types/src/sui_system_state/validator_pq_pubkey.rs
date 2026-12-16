@@ -9,7 +9,7 @@
 
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
-use crate::base_types::SuiAddress;
+use crate::base_types::{AuthorityName, SuiAddress};
 use crate::crypto::{DefaultHash, VALIDATOR_MLDSA44_FLAG};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::SuiResult;
@@ -22,8 +22,9 @@ use fastcrypto_pq::mldsa44::{MLDSA44KeyPair, MLDSA44PublicKey, MLDSA44Signature}
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use std::collections::BTreeMap;
 use std::fmt;
 use tracing::error;
 
@@ -47,16 +48,8 @@ impl ValidatorPqPubkeyRole {
     pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
 
     /// The role with the value `value` of its Move constant, if this binary knows it.
-    pub(crate) fn from_u8(value: u8) -> Option<Self> {
+    fn from_u8(value: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|role| *role as u8 == value)
-    }
-}
-
-// The serialized role is the value of its Move constant, so that stored data does not depend on
-// the order of the variants.
-impl Serialize for ValidatorPqPubkeyRole {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (*self as u8).serialize(serializer)
     }
 }
 
@@ -86,7 +79,7 @@ impl ValidatorPqPublicKey {
     /// Parses the bytes of a key that `validator` registered for `role`. A node can hold a key
     /// that this binary cannot parse, for example a key of a scheme that another binary accepts.
     /// The node runs without that key: this logs an error and returns `None`.
-    pub(crate) fn from_bytes_or_skip(
+    fn from_bytes_or_skip(
         bytes: &[u8],
         validator: &dyn fmt::Display,
         role: ValidatorPqPubkeyRole,
@@ -103,11 +96,17 @@ impl ValidatorPqPublicKey {
     }
 
     /// Describes the stored bytes of a key in the log line of a key that the node skips.
-    pub(crate) fn describe_bytes(bytes: &[u8]) -> String {
+    fn describe_bytes(bytes: &[u8]) -> String {
         let scheme_flag = bytes
             .first()
             .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
         format!("scheme flag {scheme_flag}, {} bytes", bytes.len())
+    }
+
+    fn scheme_name(&self) -> &'static str {
+        match self {
+            Self::MLDSA44(_) => "MLDSA44",
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -137,9 +136,89 @@ impl ValidatorPqPublicKey {
     }
 }
 
-impl Serialize for ValidatorPqPublicKey {
+/// The post-quantum public keys that the validators of a committee use in an epoch, by
+/// validator and role. A validator has no entry for a role that it has no key for.
+///
+/// The stored form is a map from the validator and the value of the Move constant of the role
+/// to the byte encoding of the key, so that stored data does not depend on the order of the
+/// variants of the Rust types.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CommitteePqPublicKeys(
+    BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
+);
+
+impl CommitteePqPublicKeys {
+    pub fn get(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<&ValidatorPqPublicKey> {
+        self.0.get(&(*authority, role))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>>
+    for CommitteePqPublicKeys
+{
+    fn from(
+        pubkeys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
+    ) -> Self {
+        Self(pubkeys)
+    }
+}
+
+impl Serialize for CommitteePqPublicKeys {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_bytes().serialize(serializer)
+        serializer.collect_map(
+            self.0
+                .iter()
+                .map(|((authority, role), pubkey)| ((authority, *role as u8), pubkey.to_bytes())),
+        )
+    }
+}
+
+// A node can open a database that another binary wrote, so a stored entry can have a role or a
+// key that this binary does not know. Such an entry is left out, as it is when the keys are
+// read from the chain, and the node runs the epoch without that key. The result is empty if
+// this binary knows none of the stored entries.
+impl<'de> Deserialize<'de> for CommitteePqPublicKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = BTreeMap::<(AuthorityName, u8), Vec<u8>>::deserialize(deserializer)?;
+        Ok(Self(
+            stored
+                .into_iter()
+                .filter_map(|((authority, role_value), bytes)| {
+                    let Some(role) = ValidatorPqPubkeyRole::from_u8(role_value) else {
+                        error!(
+                            "Validator {authority} has a post-quantum public key for unknown \
+                             role {role_value}, {}",
+                            ValidatorPqPublicKey::describe_bytes(&bytes)
+                        );
+                        return None;
+                    };
+                    let pubkey =
+                        ValidatorPqPublicKey::from_bytes_or_skip(&bytes, &authority, role)?;
+                    Some(((authority, role), pubkey))
+                })
+                .collect(),
+        ))
+    }
+}
+
+// A post-quantum public key is about 1.3 KB, and the node logs the epoch start state.
+impl fmt::Debug for CommitteePqPublicKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.0
+                    .iter()
+                    .map(|((authority, role), pubkey)| (authority, role, pubkey.scheme_name())),
+            )
+            .finish()
     }
 }
 
@@ -221,6 +300,9 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// with the staged key, so the result belongs to the epoch of `metadata` only if no transaction
 /// executes between the read of the system state and this read. A node takes the keys of the
 /// committee from `EpochStartSystemState`.
+///
+/// A key that this binary cannot parse is left out, so a role without a key in the result can
+/// have a key on chain.
 pub(crate) fn get_validator_pq_public_keys(
     object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
@@ -239,7 +321,9 @@ pub(crate) fn get_validator_pq_public_keys(
     Ok(pubkeys)
 }
 
-/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
+/// Reads the post-quantum public key that the validator with `metadata` uses for `role`. `None`
+/// means that the validator registered no key for `role`, or that this binary cannot parse the
+/// stored key.
 #[cfg(feature = "testing")]
 pub fn get_validator_pq_public_key(
     object_store: &dyn ObjectStore,

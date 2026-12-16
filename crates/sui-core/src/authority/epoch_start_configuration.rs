@@ -30,10 +30,14 @@ use sui_types::{
 /// Builds the epoch start state of the epoch that `system_state` starts.
 ///
 /// The state holds the post-quantum public keys of the committee if the protocol version of
-/// the epoch enables them on `chain` and a validator of the committee has one. The keys are
-/// the latest objects of `object_store`. Call this only when the node executes no transaction,
-/// at an epoch change or after a snapshot restore, with a `system_state` that was read from
-/// `object_store` at that time.
+/// the epoch enables them on `chain` and a validator of the committee has one. A key that this
+/// binary cannot parse is left out, so a validator without a key in the state can have one on
+/// chain.
+///
+/// The keys are the latest objects of `object_store`. This returns an error if the system state
+/// in `object_store` is not of the epoch of `system_state`. The store must not change during
+/// the call: call this only when the node executes no transaction, at an epoch change or after
+/// a snapshot restore.
 pub fn new_epoch_start_system_state(
     system_state: SuiSystemState,
     chain: Chain,
@@ -882,15 +886,18 @@ mod tests {
     use crate::authority::test_authority_builder::TestAuthorityBuilder;
     use fastcrypto::traits::{KeyPair, ToFromBytes};
     use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
+    use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
     use sui_types::base_types::AuthorityName;
     use sui_types::crypto::VALIDATOR_MLDSA44_FLAG;
     use sui_types::in_memory_storage::InMemoryStorage;
+    use sui_types::sui_system_state::sui_system_state_inner_id;
     use sui_types::sui_system_state::validator_pq_pubkey::{
         ValidatorPqPubkeyRole, pq_public_key_field_for_testing,
     };
 
     // The committee has a post-quantum public key on chain. The epoch start state holds it only
-    // if the protocol config of the epoch enables the keys on the chain.
+    // if the protocol config of the epoch enables the keys on the chain. The read fails if the
+    // system state in the store is of another epoch than the given system state.
     #[tokio::test]
     async fn test_epoch_start_state_has_pq_pubkeys_only_if_enabled() {
         let state = TestAuthorityBuilder::new().build().await;
@@ -907,15 +914,20 @@ mod tests {
             let extra_fields = validator.metadata.extra_fields.id.id.bytes;
             (system_state, authority, extra_fields)
         };
-        let (_, authority, extra_fields) = system_state();
+        let (stored_system_state, authority, extra_fields) = system_state();
         let role = ValidatorPqPubkeyRole::Network;
         let keypair = MLDSA44KeyPair::from_bytes(&[1; 32]).unwrap();
         let pubkey_bytes = [&[VALIDATOR_MLDSA44_FLAG], keypair.public().as_ref()].concat();
-        let store = InMemoryStorage::new(vec![pq_public_key_field_for_testing(
-            extra_fields,
-            role,
-            pubkey_bytes.clone(),
-        )]);
+        let object_store = state.get_object_store();
+        let store = InMemoryStorage::new(vec![
+            object_store
+                .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
+                .unwrap(),
+            object_store
+                .get_object(&sui_system_state_inner_id(stored_system_state.version()))
+                .unwrap(),
+            pq_public_key_field_for_testing(extra_fields, role, pubkey_bytes.clone()),
+        ]);
         let epoch_start_state = |chain| {
             let (system_state, _, _) = system_state();
             let protocol_version = system_state.protocol_version().into();
@@ -938,5 +950,16 @@ mod tests {
             assert!(matches!(disabled, EpochStartSystemState::V1(_)));
             assert_eq!(disabled.get_pq_public_key(&authority, role), None);
         }
+
+        let (mut next_system_state, _, _) = system_state();
+        match &mut next_system_state {
+            SuiSystemState::V1(inner) => inner.epoch += 1,
+            SuiSystemState::V2(inner) => inner.epoch += 1,
+            #[cfg(msim)]
+            _ => unreachable!(),
+        }
+        let err =
+            new_epoch_start_system_state(next_system_state, Chain::Unknown, &store).unwrap_err();
+        assert!(err.to_string().contains("epoch"), "{err}");
     }
 }

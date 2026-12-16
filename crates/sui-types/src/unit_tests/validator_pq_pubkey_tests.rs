@@ -331,15 +331,15 @@ fn reader_skips_a_stored_key_that_does_not_parse() {
     assert!(read_network_key(&store, &metadata).is_err());
 }
 
-// The stored role is the value of the Move constant, not the index of the variant.
+// The value of a role is the value of its Move constant.
 #[test]
-fn role_serializes_as_move_constant() {
+fn role_value_is_move_constant() {
     for (role, value) in [
         (ValidatorPqPubkeyRole::Protocol, 0u8),
         (ValidatorPqPubkeyRole::Network, 1),
         (ValidatorPqPubkeyRole::Worker, 2),
     ] {
-        assert_eq!(bcs::to_bytes(&role).unwrap(), vec![value]);
+        assert_eq!(role as u8, value);
         assert_eq!(ValidatorPqPubkeyRole::from_u8(value), Some(role));
     }
     assert_eq!(ValidatorPqPubkeyRole::from_u8(3), None);
