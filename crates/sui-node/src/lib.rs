@@ -2200,14 +2200,16 @@ impl SuiNode {
             }
 
             cur_epoch_store.record_is_safe_mode_metric(latest_system_state.safe_mode());
-            // The node executed every checkpoint of the epoch and executes no transaction, so
-            // the latest objects are the state that the new epoch starts with.
+            // The system state and the keys are read from the same cache after the node
+            // executed the last checkpoint of the epoch, and the current keys change only at an
+            // epoch change. The keys therefore belong to the system state, and the epoch check
+            // of this function cannot fail here.
             let new_epoch_start_state = new_epoch_start_system_state(
                 latest_system_state,
                 cur_epoch_store.get_chain(),
                 self.state.get_object_store().as_ref(),
             )
-            .expect("Read of the post-quantum public keys of the committee cannot fail");
+            .expect("Failed to build the epoch start state with the post-quantum public keys");
 
             self.auth_agg.store(Arc::new(
                 self.auth_agg

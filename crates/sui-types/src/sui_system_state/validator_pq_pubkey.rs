@@ -374,14 +374,17 @@ fn read_pq_public_key(
     ))
 }
 
-/// The dynamic field of the bag `extra_fields` that holds `pubkey_bytes` as the key that a
-/// validator uses for `role`.
+/// The dynamic field of the bag `extra_fields` that holds `value` as the key that a validator
+/// uses for `role`. The value of a registered key is the byte encoding of the key.
 #[cfg(any(test, feature = "testing"))]
-pub fn pq_public_key_field_for_testing(
+pub fn pq_public_key_field_for_testing<V>(
     extra_fields: crate::base_types::ObjectID,
     role: ValidatorPqPubkeyRole,
-    pubkey_bytes: Vec<u8>,
-) -> crate::object::Object {
+    value: V,
+) -> crate::object::Object
+where
+    V: Serialize + serde::de::DeserializeOwned + MoveTypeTagTrait,
+{
     use crate::base_types::{MoveObjectType, SequenceNumber, TransactionDigest};
     use crate::dynamic_field::DynamicFieldInfo;
     use crate::object::{MoveObject, Object, Owner};
@@ -391,12 +394,12 @@ pub fn pq_public_key_field_for_testing(
         next_epoch: false,
     };
     let field = DynamicFieldKey(extra_fields, key, PqPubkeyKey::get_type_tag())
-        .into_field(pubkey_bytes)
+        .into_field(value)
         .unwrap()
         .into_inner();
     let type_ = MoveObjectType::from(DynamicFieldInfo::dynamic_field_type(
         PqPubkeyKey::get_type_tag(),
-        Vec::<u8>::get_type_tag(),
+        V::get_type_tag(),
     ));
     // SAFETY: A dynamic field does not have public transfer.
     let move_object = unsafe {
