@@ -1907,8 +1907,7 @@ async fn test_validator_pq_pubkey_feature_deny() {
     .await;
     assert_abort(&effects, "validator", E_PQ_PUBKEY_NOT_SUPPORTED);
 
-    // Without the feature, a node stores the epoch start state that earlier versions of the node
-    // can read.
+    // Without the feature no key can be registered, and every node stores a `V1` state.
     test_cluster.trigger_reconfiguration().await;
     assert_epoch_start_state_is_v1(&test_cluster);
 }

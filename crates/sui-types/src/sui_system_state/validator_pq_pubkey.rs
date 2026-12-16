@@ -95,7 +95,6 @@ impl ValidatorPqPublicKey {
         pubkey
     }
 
-    /// Describes the stored bytes of a key in the log line of a key that the node skips.
     fn describe_bytes(bytes: &[u8]) -> String {
         let scheme_flag = bytes
             .first()
