@@ -94,7 +94,7 @@ const ENoIDsCreated: u64 = 1;
 
 #[test_only, error(code = 100)]
 const EDuplicateTxHash: vector<u8> =
-    b"A `TxContext` was already created with this `tx_hash` in this test, which would create duplicate object IDs. Use `tx_context::dummy` or `tx_context::new_from_hint`, or get a `tx_hash` from `tx_context::unique_tx_hash_with_hint`";
+    b"A `TxContext` was already created with this `tx_hash` in this test, which would create duplicate object IDs. Use `tx_context::dummy` or `tx_context::new_from_hint`, or get a `tx_hash` from `tx_context::unique_tx_hash` or `tx_context::unique_tx_hash_with_hint`";
 
 #[allow(unused_field)]
 /// Information about the transaction currently being executed.
@@ -352,7 +352,7 @@ native fun register_tx_hash(tx_hash: vector<u8>): bool;
 #[test_only]
 /// Return `tx_hash` if it is not registered and was not returned by an earlier call, and a new
 /// unique hash otherwise. Does not register the result, so that `create` can.
-native fun unique_tx_hash(tx_hash: vector<u8>): vector<u8>;
+public native fun unique_tx_hash(tx_hash: vector<u8>): vector<u8>;
 
 #[allow(unused_function)]
 /// Native function for deriving an ID via hash(tx_hash || ids_created)

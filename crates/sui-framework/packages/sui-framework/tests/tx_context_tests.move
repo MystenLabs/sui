@@ -147,3 +147,20 @@ fun unique_tx_hash_with_hint_duplicate_tx_hash() {
     let _ctx1 = tx_context::new(@0x1, hash, 0, 0, 0);
     let _ctx2 = tx_context::new(@0x1, hash, 0, 0, 0);
 }
+
+#[test]
+fun token_test_ctx_digests_are_unique() {
+    let dummy_hash = x"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532";
+    let ctx1 = sui::token_test_utils::ctx(@0xA);
+    let digest1 = *ctx1.digest();
+    assert!(digest1 == dummy_hash);
+    let ctx2 = sui::token_test_utils::ctx(@0xB);
+    let digest2 = *ctx2.digest();
+    let ctx3 = tx_context::dummy();
+    let digest3 = *ctx3.digest();
+    let ctx4 = sui::token_test_utils::ctx(@0xC);
+    let digest4 = *ctx4.digest();
+    assert!(digest2 != digest1);
+    assert!(digest3 != digest1 && digest3 != digest2);
+    assert!(digest4 != digest1 && digest4 != digest2 && digest4 != digest3);
+}
