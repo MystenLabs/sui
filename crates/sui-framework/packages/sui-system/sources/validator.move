@@ -68,7 +68,7 @@ const PQ_PUBKEY_ROLE_COUNT: u8 = 3;
 const EInvalidProofOfPossessionLength: u64 = 17;
 /// The protocol version does not support post-quantum public keys.
 const EPqPubkeyNotSupported: u64 = 22;
-/// Invalid post-quantum public key.
+/// The post-quantum public key is malformed, or its signature scheme is not accepted.
 const EInvalidPqPubkey: u64 = 23;
 /// Invalid proof of possession of a post-quantum public key.
 const EInvalidPqPubkeyProofOfPossession: u64 = 24;
@@ -127,7 +127,8 @@ public struct ValidatorMetadata has store {
 
 /// The key in `ValidatorMetadata.extra_fields` of one post-quantum public key of the validator.
 ///
-/// The value is a `vector<u8>`: the flag of the signature scheme, then the public key bytes.
+/// The value is a `vector<u8>`: the flag of the signature scheme (0x0a for ML-DSA-44), then the
+/// public key bytes.
 /// The key is stored in the bag because of its size. The system state object holds the metadata
 /// of all active validators, and transactions write that object.
 public struct PqPubkeyKey has copy, drop, store {

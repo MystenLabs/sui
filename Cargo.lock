@@ -16756,6 +16756,7 @@ dependencies = [
  "axum-server",
  "ed25519",
  "fastcrypto",
+ "fastcrypto-pq",
  "pkcs8",
  "rand 0.8.5",
  "rcgen 0.14.10",

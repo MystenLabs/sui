@@ -3,27 +3,29 @@
 
 //! Post-quantum public keys of validators.
 //!
-//! A post-quantum public key is about 2 KB. The system state object holds the metadata of every
+//! A post-quantum public key is about 1.3 KB. The system state object holds the metadata of every
 //! active validator and every staking transaction writes it, so these keys are not stored in it.
 //! Each key is a dynamic field of the `extra_fields` bag of the validator's metadata.
 
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{SequenceNumber, SuiAddress};
-use crate::crypto::{DefaultHash, SignatureScheme};
+use crate::crypto::{DefaultHash, VALIDATOR_MLDSA44_FLAG};
 use crate::dynamic_field::DynamicFieldKey;
-use crate::error::{SuiErrorKind, SuiResult};
+use crate::error::SuiResult;
 use crate::storage::RuntimeObjectResolver;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
 use fastcrypto::traits::{Signer, ToFromBytes, VerifyingKey};
-use fastcrypto_pq::mldsa65::{MLDSA65KeyPair, MLDSA65PublicKey, MLDSA65Signature};
+use fastcrypto_pq::mldsa44::{MLDSA44KeyPair, MLDSA44PublicKey, MLDSA44Signature};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use serde::{Deserialize, Serialize};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
+use std::fmt;
+use tracing::error;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
@@ -41,39 +43,58 @@ pub enum ValidatorPqPubkeyRole {
     Worker = 2,
 }
 
-/// A post-quantum public key of a validator. Its byte encoding is
-/// `SignatureScheme::flag() || public key bytes`, so that validators can move to another scheme
-/// one at a time.
-// TODO(CORE-207): Accept ML-DSA-44 keys for the network role. The TLS certificates of the nodes
-// use ML-DSA-44.
+/// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
+/// that validators can move to another scheme one at a time.
+///
+/// The variants are the schemes that a validator can register for a role. The Move native that
+/// validates a registration parses the key with this type, and every execution version shares
+/// it, so a change of the variants changes execution results. Once a protocol version that a
+/// release branch holds turns on `validator_pq_pubkeys`, a change needs a protocol feature flag
+/// that the native passes in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
-    MLDSA65(MLDSA65PublicKey),
+    MLDSA44(MLDSA44PublicKey),
 }
 
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
-        if *flag == SignatureScheme::MLDSA65.flag() {
-            MLDSA65PublicKey::from_bytes(key_bytes).map(Self::MLDSA65)
+        if *flag == VALIDATOR_MLDSA44_FLAG {
+            MLDSA44PublicKey::from_bytes(key_bytes).map(Self::MLDSA44)
         } else {
             Err(FastCryptoError::InvalidInput)
         }
     }
 
+    /// Parses the bytes of a key that `validator` registered for `role`. A node can hold a key
+    /// that this binary cannot parse, for example a key of a scheme that another binary accepts.
+    /// The node runs without that key: this logs an error and returns `None`.
+    fn from_bytes_or_skip(
+        bytes: &[u8],
+        validator: &dyn fmt::Display,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<Self> {
+        let pubkey = Self::from_bytes(bytes).ok();
+        if pubkey.is_none() {
+            let scheme_flag = bytes
+                .first()
+                .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
+            error!(
+                "Validator {validator} has a post-quantum public key for role {role:?} that \
+                 cannot be parsed, scheme flag {scheme_flag}, {} bytes",
+                bytes.len()
+            );
+        }
+        pubkey
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::MLDSA65(key) => {
-                let mut bytes = vec![SignatureScheme::MLDSA65.flag()];
+            Self::MLDSA44(key) => {
+                let mut bytes = vec![VALIDATOR_MLDSA44_FLAG];
                 bytes.extend_from_slice(key.as_ref());
                 bytes
             }
-        }
-    }
-
-    pub fn scheme(&self) -> SignatureScheme {
-        match self {
-            Self::MLDSA65(_) => SignatureScheme::MLDSA65,
         }
     }
 
@@ -87,8 +108,8 @@ impl ValidatorPqPublicKey {
     ) -> Result<(), FastCryptoError> {
         let digest = proof_of_possession_digest(role, &self.to_bytes(), sui_address);
         match self {
-            Self::MLDSA65(key) => {
-                key.verify(&digest, &MLDSA65Signature::from_bytes(proof_of_possession)?)
+            Self::MLDSA44(key) => {
+                key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
             }
         }
     }
@@ -112,12 +133,12 @@ fn proof_of_possession_digest(role: u8, pubkey_bytes: &[u8], sui_address: SuiAdd
 /// Creates the proof that the validator with address `sui_address` holds `keypair`, which it
 /// registers for `role`.
 pub fn generate_pq_proof_of_possession(
-    keypair: &MLDSA65KeyPair,
+    keypair: &MLDSA44KeyPair,
     role: ValidatorPqPubkeyRole,
     sui_address: SuiAddress,
-) -> MLDSA65Signature {
+) -> MLDSA44Signature {
     use fastcrypto::traits::KeyPair as _;
-    let pubkey = ValidatorPqPublicKey::MLDSA65(keypair.public().clone());
+    let pubkey = ValidatorPqPublicKey::MLDSA44(keypair.public().clone());
     keypair.sign(&proof_of_possession_digest(
         role as u8,
         &pubkey.to_bytes(),
@@ -172,6 +193,9 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// key, so the latest key can belong to a later epoch than the system state that the caller
 /// holds. The node must still hold the objects of that version: the result is not defined for a
 /// version that the pruner removed.
+///
+/// `None` means that the validator registered no key for `role`, or that the stored key is a key
+/// that this binary cannot parse. Every node that runs this binary gets the same result.
 // TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
 // once at the start of the epoch, and the node reads them from there.
 pub fn get_validator_pq_public_key(
@@ -229,12 +253,11 @@ fn read_pq_public_key(
         return Ok(None);
     };
     let bytes: Vec<u8> = field.load_value()?;
-    let pubkey = ValidatorPqPublicKey::from_bytes(&bytes).map_err(|_| {
-        SuiErrorKind::SuiSystemStateReadError(format!(
-            "Unsupported post-quantum public key of role {role:?}"
-        ))
-    })?;
-    Ok(Some(pubkey))
+    Ok(ValidatorPqPublicKey::from_bytes_or_skip(
+        &bytes,
+        &metadata.sui_address,
+        role,
+    ))
 }
 
 #[cfg(test)]

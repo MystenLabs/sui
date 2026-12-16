@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use fastcrypto::traits::KeyPair as _;
+use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+use move_core_types::ident_str;
+use move_core_types::language_storage::{StructTag, TypeTag};
 use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,10 +20,12 @@ use sui_swarm_config::genesis_config::{
 };
 use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_test_transaction_builder::TestTransactionBuilder;
+use sui_types::SUI_SYSTEM_ADDRESS;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
 use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
 use sui_types::base_types::{SequenceNumber, SuiAddress};
-use sui_types::crypto::SuiKeyPair;
+use sui_types::crypto::{SignatureScheme, SuiKeyPair};
+use sui_types::dynamic_field::{Field, derive_dynamic_field_id};
 use sui_types::effects::TransactionEffects;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::TransactionEvents;
@@ -28,6 +34,8 @@ use sui_types::execution_status::{ExecutionFailureStatus, ExecutionStatus};
 use sui_types::governance::{
     VALIDATOR_LOW_POWER_PHASE_1, VALIDATOR_MIN_POWER_PHASE_1, VALIDATOR_VERY_LOW_POWER_PHASE_1,
 };
+use sui_types::storage::RuntimeObjectResolver;
+use sui_types::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
     get_validator_next_epoch_pq_public_key, get_validator_pq_public_key,
@@ -1402,11 +1410,11 @@ async fn test_epoch_close_deadline_unsticks_divergent_stuck_deferred_transaction
 }
 
 fn pq_pubkey_and_proof_of_possession(
-    keypair: &MLDSA65KeyPair,
+    keypair: &MLDSA44KeyPair,
     role: ValidatorPqPubkeyRole,
     address: SuiAddress,
 ) -> (Vec<u8>, Vec<u8>) {
-    let pubkey = ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes();
+    let pubkey = ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes();
     let proof_of_possession = generate_pq_proof_of_possession(keypair, role, address);
     (pubkey, proof_of_possession.as_ref().to_vec())
 }
@@ -1525,15 +1533,60 @@ fn read_pq_pubkey_at(
         } else {
             get_validator_pq_public_key
         };
-        read(
-            node.state().get_runtime_object_resolver().as_ref(),
-            &validator.metadata,
-            system_state_version,
-            role,
-        )
-        .unwrap()
-        .map(|pubkey| pubkey.to_bytes())
+        let state = node.state();
+        let resolver = state.get_runtime_object_resolver().as_ref();
+        let pubkey = read(resolver, &validator.metadata, system_state_version, role)
+            .unwrap()
+            .map(|pubkey| pubkey.to_bytes());
+        // The reader returns `None` for a stored key that it cannot parse. With this check,
+        // `None` means that the registry stores no key.
+        assert_eq!(
+            pubkey,
+            stored_pq_pubkey_bytes(
+                resolver,
+                &validator.metadata,
+                system_state_version,
+                role,
+                next_epoch
+            )
+        );
+        pubkey
     })
+}
+
+/// Rust version of the Move type `sui_system::validator::PqPubkeyKey`.
+#[derive(Serialize, Deserialize)]
+struct PqPubkeyKey {
+    role: u8,
+    next_epoch: bool,
+}
+
+/// Reads the bytes that the registry stores for a key, without parsing them.
+fn stored_pq_pubkey_bytes(
+    resolver: &dyn RuntimeObjectResolver,
+    metadata: &ValidatorMetadataV1,
+    system_state_version: SequenceNumber,
+    role: ValidatorPqPubkeyRole,
+    next_epoch: bool,
+) -> Option<Vec<u8>> {
+    let key_type = TypeTag::Struct(Box::new(StructTag {
+        address: SUI_SYSTEM_ADDRESS,
+        module: ident_str!("validator").to_owned(),
+        name: ident_str!("PqPubkeyKey").to_owned(),
+        type_params: vec![],
+    }));
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch,
+    };
+    let parent = metadata.extra_fields.id.id.bytes;
+    let field_id =
+        derive_dynamic_field_id(parent, &key_type, &bcs::to_bytes(&key).unwrap()).unwrap();
+    let field = resolver
+        .read_child_object(&parent, &field_id, system_state_version)
+        .unwrap()?;
+    let field: Field<PqPubkeyKey, Vec<u8>> = field.to_rust().unwrap();
+    Some(field.value)
 }
 
 fn enable_validator_pq_pubkeys(enabled: bool) -> sui_protocol_config::OverrideGuard {
@@ -1585,7 +1638,7 @@ async fn test_validator_pq_pubkey_rotation() {
 
     assert_eq!(read_pq_pubkey(&test_cluster, address, network, false), None);
 
-    let first = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let first = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (first_pubkey, first_pop) = pq_pubkey_and_proof_of_possession(&first, network, address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
@@ -1610,7 +1663,7 @@ async fn test_validator_pq_pubkey_rotation() {
     );
     assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
 
-    let second = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let second = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (second_pubkey, second_pop) = pq_pubkey_and_proof_of_possession(&second, network, address);
     let effects = execute_update_pq_pubkey(
         &test_cluster,
@@ -1664,9 +1717,9 @@ async fn test_validator_pq_pubkey_is_unique() {
     let network = ValidatorPqPubkeyRole::Network;
     let worker = ValidatorPqPubkeyRole::Worker;
     let keypairs: Vec<_> = (0..3)
-        .map(|_| MLDSA65KeyPair::generate(&mut rand::thread_rng()))
+        .map(|_| MLDSA44KeyPair::generate(&mut rand::thread_rng()))
         .collect();
-    let stage = async |validator: &SuiKeyPair, keypair: &MLDSA65KeyPair, role| {
+    let stage = async |validator: &SuiKeyPair, keypair: &MLDSA44KeyPair, role| {
         let address = SuiAddress::from(&validator.public());
         let (pubkey, pop) = pq_pubkey_and_proof_of_possession(keypair, role, address);
         execute_update_pq_pubkey(
@@ -1704,8 +1757,8 @@ async fn test_validator_pq_pubkey_is_unique() {
     test_cluster.trigger_reconfiguration().await;
     assert_ok(stage(second_validator, &keypairs[1], worker).await);
 
-    let pubkey = |keypair: &MLDSA65KeyPair| {
-        Some(ValidatorPqPublicKey::MLDSA65(keypair.public().clone()).to_bytes())
+    let pubkey = |keypair: &MLDSA44KeyPair| {
+        Some(ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes())
     };
     assert_eq!(
         read_pq_pubkey(&test_cluster, first_address, network, false),
@@ -1738,7 +1791,7 @@ async fn test_validator_pq_pubkey_is_released_on_departure() {
     let leaving_address = SuiAddress::from(&leaving_validator.public());
     let staying_address = SuiAddress::from(&staying_validator.public());
     let network = ValidatorPqPubkeyRole::Network;
-    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
 
     add_validator_candidate(&test_cluster, &new_validator).await;
     let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, candidate_address);
@@ -1812,7 +1865,7 @@ async fn test_validator_pq_pubkey_invalid_registration() {
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
     let network = ValidatorPqPubkeyRole::Network;
-    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
 
     let other_address = SuiAddress::random_for_testing_only();
@@ -1820,8 +1873,22 @@ async fn test_validator_pq_pubkey_invalid_registration() {
         pq_pubkey_and_proof_of_possession(&keypair, network, other_address);
     let (_, other_role_pop) =
         pq_pubkey_and_proof_of_possession(&keypair, ValidatorPqPubkeyRole::Worker, address);
+    // The registry accepts ML-DSA-44 keys only.
+    let mldsa65_pubkey = [
+        &[SignatureScheme::MLDSA65.flag()],
+        MLDSA65KeyPair::generate(&mut rand::thread_rng())
+            .public()
+            .as_ref(),
+    ]
+    .concat();
     let cases = [
         (network as u8, &pubkey[1..], &pop, E_INVALID_PQ_PUBKEY),
+        (
+            network as u8,
+            &mldsa65_pubkey[..],
+            &pop,
+            E_INVALID_PQ_PUBKEY,
+        ),
         (
             network as u8,
             &pubkey[..],
@@ -1858,7 +1925,7 @@ async fn test_validator_pq_pubkey_feature_deny() {
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
     let network = ValidatorPqPubkeyRole::Network;
-    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, network, address);
 
     let effects = execute_update_pq_pubkey(
@@ -1895,7 +1962,7 @@ async fn test_validator_candidate_pq_pubkey() {
             .total_stake
     });
     let protocol = ValidatorPqPubkeyRole::Protocol;
-    let keypair = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (pubkey, _) = pq_pubkey_and_proof_of_possession(&keypair, protocol, address);
 
     add_validator_candidate(&test_cluster, &new_validator).await;
@@ -1903,7 +1970,7 @@ async fn test_validator_candidate_pq_pubkey() {
     // The candidate cannot take a key that an active validator staged.
     let active_key_pair = validator_account_key_pair(&test_cluster);
     let active_address = SuiAddress::from(&active_key_pair.public());
-    let staged = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let staged = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     let (staged_pubkey, staged_pop) =
         pq_pubkey_and_proof_of_possession(&staged, protocol, active_address);
     let effects = execute_update_pq_pubkey(
@@ -1929,7 +1996,7 @@ async fn test_validator_candidate_pq_pubkey() {
     assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
 
     // The candidate replaces its key, and the active validator can then stage the replaced key.
-    let replaced = MLDSA65KeyPair::generate(&mut rand::thread_rng());
+    let replaced = MLDSA44KeyPair::generate(&mut rand::thread_rng());
     for candidate_keypair in [&replaced, &keypair] {
         let (candidate_pubkey, candidate_pop) =
             pq_pubkey_and_proof_of_possession(candidate_keypair, protocol, address);

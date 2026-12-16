@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::crypto::bcs_signable_test::{Bar, Foo};
-use crate::crypto::{AuthorityStrongQuorumSignInfo, DefaultHash, KeypairTraits};
+use crate::crypto::{AuthorityStrongQuorumSignInfo, DefaultHash, KeypairTraits, SignatureScheme};
 use crate::gas::GasCostSummary;
 use crate::message_envelope::Message;
 use crate::messages_checkpoint::{
@@ -14,7 +14,7 @@ use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::hash::Blake2b256;
 use fastcrypto::hash::HashFunction;
 use fastcrypto::merkle::{MerkleTree, Node};
-use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -47,12 +47,12 @@ fn setup_with<T: BcsSignable>(
     let mut public_keys = BTreeMap::new();
     let mut signatures = vec![];
     for bls_key in &bls_keys {
-        let key = MLDSA65KeyPair::generate(&mut rng);
+        let key = MLDSA44KeyPair::generate(&mut rng);
         let name = AuthorityName::from(bls_key.public());
         public_keys.insert(name, key.public().clone());
         let index = signatures.len();
         let proof = merkle_proof(default_hash(data), index);
-        signatures.push(PqSignInfo::new_mldsa65(epoch, data, proof, index as u32, &key).unwrap());
+        signatures.push(PqSignInfo::new_mldsa44(epoch, data, proof, index as u32, &key).unwrap());
     }
     (
         PqCommittee::new(Arc::new(committee), public_keys),
@@ -272,10 +272,14 @@ fn epoch_must_match_committee() {
 }
 
 #[test]
-fn scheme_must_be_mldsa65() {
+fn scheme_must_be_mldsa44() {
     let (committee, signatures) = setup();
     let cert = certify(&committee, &signatures);
-    for scheme in [SignatureScheme::BLS12381.flag(), u8::MAX] {
+    for scheme in [
+        SignatureScheme::BLS12381.flag(),
+        SignatureScheme::MLDSA65.flag(),
+        u8::MAX,
+    ] {
         let mut signature = signatures[0].clone();
         signature.scheme = scheme;
         assert_scheme_error(signature.verify_secure(&data(), &committee));
@@ -283,6 +287,26 @@ fn scheme_must_be_mldsa65() {
         cert.scheme = scheme;
         assert_scheme_error(cert.verify_secure(&data(), &committee));
     }
+}
+
+// An ML-DSA-65 signature is 3309 bytes.
+#[test]
+fn mldsa65_length_signature_is_rejected() {
+    let (committee, signatures) = setup();
+    let mut info = signatures[0].clone();
+    info.signature = vec![0; 3309];
+    let error = info
+        .verify_secure(&data(), &committee)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expected 2420 signature bytes"), "{error}");
+    let error = PqQuorumSignInfo::new_from_sign_infos(
+        vec![info, signatures[1].clone(), signatures[2].clone()],
+        &committee,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("expected 2420 signature bytes"), "{error}");
 }
 
 fn assert_scheme_error(result: SuiResult) {
@@ -310,7 +334,7 @@ fn malformed_certificates_are_rejected() {
     check(&|cert| {
         cert.signatures.pop();
     });
-    check(&|cert| cert.signatures.push(vec![0; MLDSA65Signature::LENGTH]));
+    check(&|cert| cert.signatures.push(vec![0; MLDSA44Signature::LENGTH]));
     // Only the lengths stay consistent with the signer set, so this fails in the signature
     // check. Signer 0's signature is kept on purpose, and signer 1's is removed.
     check(&|cert| {
@@ -321,7 +345,7 @@ fn malformed_certificates_are_rejected() {
     let mut extra = cert.clone();
     extra.signers_map.insert(4);
     extra.merkle_proofs.push(MerkleProof::default());
-    extra.signatures.push(vec![0; MLDSA65Signature::LENGTH]);
+    extra.signatures.push(vec![0; MLDSA44Signature::LENGTH]);
     let error = extra.verify_secure(&data(), &committee).unwrap_err();
     assert!(
         matches!(error.as_inner(), SuiErrorKind::UnknownSigner { .. }),
@@ -368,17 +392,17 @@ fn unknown_scheme_can_be_decoded() {
 }
 
 #[test]
-fn mldsa65_signs_merkle_root() {
+fn mldsa44_signs_merkle_root() {
     let mut rng = StdRng::from_seed([0; 32]);
-    let key = MLDSA65KeyPair::generate(&mut rng);
+    let key = MLDSA44KeyPair::generate(&mut rng);
     let digest = default_hash(&data());
     let prefixed = [b"Foo::".as_slice(), &bcs::to_bytes(&data()).unwrap()].concat();
     assert_eq!(digest, DefaultHash::digest(prefixed).digest);
     for member in [0, 3] {
         let proof = merkle_proof(digest, member);
-        let info = PqSignInfo::new_mldsa65(7, &data(), proof, 0, &key).unwrap();
+        let info = PqSignInfo::new_mldsa44(7, &data(), proof, 0, &key).unwrap();
         let root = merkle_tree(digest, member).root().bytes();
-        let signature = MLDSA65Signature::from_bytes(&info.signature).unwrap();
+        let signature = MLDSA44Signature::from_bytes(&info.signature).unwrap();
         let message = |intent: Intent, epoch: EpochId| {
             let mut bytes = bcs::to_bytes(&IntentMessage::new(intent, root)).unwrap();
             bytes.extend(bcs::to_bytes(&epoch).unwrap());
@@ -441,7 +465,7 @@ fn merkle_root_is_stable() {
 
 #[test]
 fn signer_rejects_invalid_merkle_proof() {
-    let key = MLDSA65KeyPair::generate(&mut StdRng::from_seed([0; 32]));
+    let key = MLDSA44KeyPair::generate(&mut StdRng::from_seed([0; 32]));
     for (proof, text) in [
         (
             MerkleProof {
@@ -458,7 +482,7 @@ fn signer_rejects_invalid_merkle_proof() {
             "does not fit",
         ),
     ] {
-        let error = PqSignInfo::new_mldsa65(0, &data(), proof, 0, &key)
+        let error = PqSignInfo::new_mldsa44(0, &data(), proof, 0, &key)
             .err()
             .unwrap()
             .to_string();
@@ -552,7 +576,7 @@ fn one_signature_covers_every_leaf() {
     let (committee, _) = setup();
     // `setup` generates the members' keys in this order from this seed.
     let mut rng = StdRng::from_seed([0; 32]);
-    let keys: Vec<_> = (0..4).map(|_| MLDSA65KeyPair::generate(&mut rng)).collect();
+    let keys: Vec<_> = (0..4).map(|_| MLDSA44KeyPair::generate(&mut rng)).collect();
     let values = [data(), other(), Foo("third".to_string())];
     let tree = MerkleTree::<Blake2b256>::build_from_serialized(
         values.iter().map(default_hash).collect::<Vec<_>>(),
@@ -566,7 +590,7 @@ fn one_signature_covers_every_leaf() {
         .iter()
         .enumerate()
         .map(|(member, key)| {
-            PqSignInfo::new_mldsa65(0, &values[0], proof(0), member as u32, key).unwrap()
+            PqSignInfo::new_mldsa44(0, &values[0], proof(0), member as u32, key).unwrap()
         })
         .collect();
     for (index, value) in values.iter().enumerate() {
@@ -597,13 +621,13 @@ fn one_signature_covers_every_leaf() {
 fn deep_merkle_proof_verifies() {
     let (committee, signatures) = setup();
     // `setup` generates member 0's key first from this seed.
-    let key = MLDSA65KeyPair::generate(&mut StdRng::from_seed([0; 32]));
+    let key = MLDSA44KeyPair::generate(&mut StdRng::from_seed([0; 32]));
     for leaf_index in [(1 << 30) + 5, (1 << MAX_MERKLE_PROOF_LENGTH) - 1] {
         let proof = MerkleProof {
             leaf_index,
             path: vec![[7; 32]; MAX_MERKLE_PROOF_LENGTH],
         };
-        let info = PqSignInfo::new_mldsa65(0, &data(), proof, 0, &key).unwrap();
+        let info = PqSignInfo::new_mldsa44(0, &data(), proof, 0, &key).unwrap();
         info.verify_secure(&data(), &committee).unwrap();
         let mut signers = signatures[1..].to_vec();
         signers.push(info.clone());
@@ -634,7 +658,7 @@ fn errors_name_the_signer() {
         (bad_proof.verify_secure(&data(), &committee), "does not fit"),
         (
             long_signature.verify_secure(&data(), &committee),
-            "expected 3309 signature bytes",
+            "expected 2420 signature bytes",
         ),
         (
             PqQuorumSignInfo::new_from_sign_infos(
@@ -646,7 +670,7 @@ fn errors_name_the_signer() {
                 &committee,
             )
             .map(|_| ()),
-            "expected 3309 signature bytes",
+            "expected 2420 signature bytes",
         ),
     ] {
         let error = result.unwrap_err().to_string();
@@ -672,7 +696,7 @@ fn errors_name_the_signer() {
 }
 
 #[test]
-fn mldsa65_signatures_must_be_in_committee_order() {
+fn mldsa44_signatures_must_be_in_committee_order() {
     let (committee, signatures) = setup();
     let mut cert = certify(&committee, &signatures);
     cert.signatures.rotate_left(1);
@@ -680,7 +704,7 @@ fn mldsa65_signatures_must_be_in_committee_order() {
 }
 
 #[test]
-fn every_mldsa65_signature_is_verified() {
+fn every_mldsa44_signature_is_verified() {
     let (committee, signatures) = setup();
     let cert = certify(&committee, &signatures);
     for index in 0..signatures.len() {
@@ -691,12 +715,12 @@ fn every_mldsa65_signature_is_verified() {
 }
 
 #[test]
-fn mldsa65_signer_must_be_in_committee() {
+fn mldsa44_signer_must_be_in_committee() {
     let (committee, signatures) = setup();
     let mut cert = certify(&committee, &signatures);
     cert.signers_map.insert(4);
     cert.merkle_proofs.push(MerkleProof::default());
-    cert.signatures.push(vec![0; MLDSA65Signature::LENGTH]);
+    cert.signatures.push(vec![0; MLDSA44Signature::LENGTH]);
     let error = cert.verify_secure(&data(), &committee).unwrap_err();
     assert!(matches!(
         error.as_inner(),
@@ -735,12 +759,12 @@ fn certificate_encoding() {
     let signers = [3, 0, 2].map(|index| signatures[index].clone());
     let cert = certify(&committee, &signers);
     let expected = [0, 2, 3].map(|index| signatures[index].signature.clone());
-    assert_eq!(cert.scheme, 0x07);
+    assert_eq!(cert.scheme, 0x0a);
     assert!(cert.signatures == expected);
 }
 
 #[test]
-fn mldsa65_keys_are_matched_by_name() {
+fn mldsa44_keys_are_matched_by_name() {
     let (committee, signatures) = setup();
     let keys = &committee.keys;
     let members: BTreeMap<_, _> = committee
@@ -763,7 +787,7 @@ fn mldsa65_keys_are_matched_by_name() {
         .unwrap();
 }
 
-/// Returns the committee of `setup` without the ML-DSA-65 keys of the first `missing` members.
+/// Returns the committee of `setup` without the ML-DSA-44 keys of the first `missing` members.
 fn without_keys(committee: &PqCommittee, missing: usize) -> PqCommittee {
     let keys = &committee.keys;
     let keys = committee
@@ -778,7 +802,7 @@ fn without_keys(committee: &PqCommittee, missing: usize) -> PqCommittee {
 }
 
 #[test]
-fn member_without_mldsa65_key_cannot_sign() {
+fn member_without_mldsa44_key_cannot_sign() {
     let (committee, signatures) = setup();
     let cert = certify(&committee, &signatures);
     let partial = without_keys(&committee, 1);
@@ -788,7 +812,7 @@ fn member_without_mldsa65_key_cannot_sign() {
         .verify_secure(&data(), &partial)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("has no ML-DSA-65 key"), "{error}");
+    assert!(error.contains("has no ML-DSA-44 key"), "{error}");
     assert!(error.contains(&authority), "{error}");
     signatures[1].verify_secure(&data(), &partial).unwrap();
 
@@ -796,14 +820,14 @@ fn member_without_mldsa65_key_cannot_sign() {
         .verify_secure(&data(), &partial)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("has no ML-DSA-65 key"), "{error}");
+    assert!(error.contains("has no ML-DSA-44 key"), "{error}");
     assert!(error.contains(&authority), "{error}");
 
     let error = PqQuorumSignInfo::new_from_sign_infos(signatures.clone(), &partial)
         .err()
         .unwrap()
         .to_string();
-    assert!(error.contains("has no ML-DSA-65 key"), "{error}");
+    assert!(error.contains("has no ML-DSA-44 key"), "{error}");
 
     // The other three members hold 7500 of 10000 stake, which is a quorum.
     certify(&partial, &signatures[1..])
@@ -812,7 +836,7 @@ fn member_without_mldsa65_key_cannot_sign() {
 }
 
 #[test]
-fn missing_mldsa65_keys_keep_stake_threshold() {
+fn missing_mldsa44_keys_keep_stake_threshold() {
     let (committee, signatures) = setup();
     let cert = certify(&committee, &signatures);
 

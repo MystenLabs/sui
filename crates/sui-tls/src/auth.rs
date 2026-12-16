@@ -15,7 +15,8 @@ const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
 // ML-DSA-44 is the one scheme for now. To switch to ML-DSA-65, ML-DSA-87 or another scheme, add
 // its variant here and in `AuthPublicKey`, its arms below, and its entry in the verifier's lists
 // in `verifier.rs`. Not Ed25519 though: a verifier reads the key of an Ed25519 cert as the
-// network key.
+// network key. The scheme must also be one that
+// `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` accepts.
 #[derive(Clone)]
 pub enum AuthPrivateKey {
     /// ML-DSA-44 (FIPS 204) seed.
@@ -56,8 +57,7 @@ impl AuthPrivateKey {
 }
 
 // The 32 bytes are the FIPS 204 seed, so other tools get the same key from them.
-// TODO: use fastcrypto-pq's ML-DSA-44 (MystenLabs/fastcrypto#1197) here once Sui's fastcrypto
-// rev has it. The bump is a separate PR.
+// TODO: use fastcrypto-pq's ML-DSA-44 (MystenLabs/fastcrypto#1197) here.
 fn ml_dsa_44_keypair(seed: &[u8; 32]) -> PqdsaKeyPair {
     PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed).unwrap()
 }

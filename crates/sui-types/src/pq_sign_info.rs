@@ -1,12 +1,12 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! This module defines ML-DSA-65 authority signatures.
+//! This module defines ML-DSA-44 authority signatures.
 //!
 //! The scheme is a byte and not a BCS enum, so that a reader which does not verify signatures
 //! can decode a message that was signed with a scheme it does not know.
 //!
-//! An ML-DSA-65 signer signs the root of a `fastcrypto::merkle::MerkleTree` as an `IntentMessage`
+//! An ML-DSA-44 signer signs the root of a `fastcrypto::merkle::MerkleTree` as an `IntentMessage`
 //! with scope `BlockMerkleRoot`, followed by the epoch. No other message uses that scope. Each
 //! signature carries the proof that the digest of the message is a leaf of that tree, so one
 //! signature covers many messages. A leaf is the `default_hash` of a `BcsSignable` value. That hash
@@ -15,15 +15,15 @@
 use crate::base_types::{AuthorityName, ConciseableName};
 use crate::committee::{Committee, EpochId, StakeUnit};
 use crate::crypto::{
-    Authenticator, BcsSignable, Signable, SignatureScheme, Signer, ToFromBytes, VerifyingKey,
-    default_hash,
+    Authenticator, BcsSignable, Signable, Signer, ToFromBytes, VALIDATOR_MLDSA44_FLAG,
+    VerifyingKey, default_hash,
 };
 use crate::error::{SuiError, SuiErrorKind, SuiResult};
 use crate::sui_serde::{Readable, SuiBitmap};
 use fastcrypto::encoding::Base64;
 use fastcrypto::hash::Blake2b256;
 use fastcrypto::merkle::{MerkleProof as FastcryptoMerkleProof, Node};
-use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
+use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
 use mysten_common::ZipDebugEqIteratorExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -37,13 +37,13 @@ use std::sync::Arc;
 #[path = "unit_tests/pq_sign_info_tests.rs"]
 mod pq_sign_info_tests;
 
-/// This is a committee and the ML-DSA-65 keys of its members. It is separate from `Committee` because
+/// This is a committee and the ML-DSA-44 keys of its members. It is separate from `Committee` because
 /// the serialized form of `Committee` is persisted.
 pub struct PqCommittee {
     committee: Arc<Committee>,
     /// The keys are in order of committee index. A member without a key can never sign, but its stake
     /// still counts toward the total, so the quorum threshold does not change.
-    keys: Vec<Option<MLDSA65PublicKey>>,
+    keys: Vec<Option<MLDSA44PublicKey>>,
 }
 
 impl PqCommittee {
@@ -53,7 +53,7 @@ impl PqCommittee {
     /// the authority, so a signature under a shared key would count for both members.
     pub fn new(
         committee: Arc<Committee>,
-        mut keys: BTreeMap<AuthorityName, MLDSA65PublicKey>,
+        mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
     ) -> Self {
         let keys = committee.names().map(|name| keys.remove(name)).collect();
         Self { committee, keys }
@@ -73,10 +73,9 @@ impl PqCommittee {
             .into()
         );
         fp_ensure!(
-            scheme == SignatureScheme::MLDSA65.flag(),
+            scheme == VALIDATOR_MLDSA44_FLAG,
             invalid_signature(format!(
-                "expected signature scheme {}, got {scheme}",
-                SignatureScheme::MLDSA65.flag()
+                "expected signature scheme {VALIDATOR_MLDSA44_FLAG:#04x}, got {scheme:#04x}"
             ))
         );
         Ok(())
@@ -103,10 +102,10 @@ impl PqCommittee {
         &self.committee.voting_rights[index as usize].0
     }
 
-    fn key(&self, index: u32) -> SuiResult<&MLDSA65PublicKey> {
+    fn key(&self, index: u32) -> SuiResult<&MLDSA44PublicKey> {
         self.keys[index as usize]
             .as_ref()
-            .ok_or_else(|| invalid_signature("the authority has no ML-DSA-65 key"))
+            .ok_or_else(|| invalid_signature("the authority has no ML-DSA-44 key"))
     }
 
     /// Also checks that every signer is a member of the committee with stake.
@@ -181,7 +180,8 @@ impl MerkleProof {
 pub struct PqSignInfo {
     pub epoch: EpochId,
     pub authority_index: u32,
-    /// This is a `SignatureScheme` flag.
+    /// This is the scheme flag of the signature. It is in the flag space of `SignatureScheme`.
+    /// The flag of ML-DSA-44 is `VALIDATOR_MLDSA44_FLAG`, which is not an account scheme.
     pub scheme: u8,
     pub merkle_proof: MerkleProof,
     #[serde_as(as = "Readable<Base64, Bytes>")]
@@ -193,18 +193,18 @@ impl PqSignInfo {
     /// the key signs must be the digest of a value that the validator endorses, and an attacker
     /// must not be able to choose one. The caller must therefore build `merkle_proof` from a tree
     /// whose leaves it has computed, and never sign with a proof that another party supplied.
-    pub fn new_mldsa65<T: BcsSignable>(
+    pub fn new_mldsa44<T: BcsSignable>(
         epoch: EpochId,
         value: &T,
         merkle_proof: MerkleProof,
         authority_index: u32,
-        secret: &dyn Signer<MLDSA65Signature>,
+        secret: &dyn Signer<MLDSA44Signature>,
     ) -> SuiResult<Self> {
         let root = merkle_proof.root(&default_hash(value))?;
         Ok(Self {
             epoch,
             authority_index,
-            scheme: SignatureScheme::MLDSA65.flag(),
+            scheme: VALIDATOR_MLDSA44_FLAG,
             merkle_proof,
             signature: secret.sign(&root_message(&root, epoch)).as_ref().to_vec(),
         })
@@ -217,13 +217,13 @@ impl PqSignInfo {
         let signer_error = |error| with_signer(error, self.epoch, authority);
         let key = committee.key(self.authority_index).map_err(signer_error)?;
         // These checks are cheap, so they run before the message is hashed.
-        check_length(&self.signature, MLDSA65Signature::LENGTH).map_err(signer_error)?;
+        check_length(&self.signature, MLDSA44Signature::LENGTH).map_err(signer_error)?;
         self.merkle_proof.check_length().map_err(signer_error)?;
         let root = self
             .merkle_proof
             .root(&default_hash(data))
             .map_err(signer_error)?;
-        verify_mldsa65(key, &root, &self.signature, self.epoch, authority)
+        verify_mldsa44(key, &root, &self.signature, self.epoch, authority)
     }
 }
 
@@ -232,7 +232,8 @@ impl PqSignInfo {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PqQuorumSignInfo {
     pub epoch: EpochId,
-    /// This is a `SignatureScheme` flag.
+    /// This is the scheme flag of the signature. It is in the flag space of `SignatureScheme`.
+    /// The flag of ML-DSA-44 is `VALIDATOR_MLDSA44_FLAG`, which is not an account scheme.
     pub scheme: u8,
     #[serde_as(as = "SuiBitmap")]
     pub signers_map: RoaringBitmap,
@@ -250,7 +251,7 @@ impl PqQuorumSignInfo {
     /// This does not verify the signatures, so the caller must verify each one first. One invalid
     /// signature makes the certificate invalid. A signature of the wrong length or a signer without a
     /// key makes this fail. If an authority appears more than once, its last signature is kept. Each
-    /// signature adds 3309 bytes, so callers should pass only enough signatures to reach the
+    /// signature adds 2420 bytes, so callers should pass only enough signatures to reach the
     /// threshold.
     pub fn new_from_sign_infos(
         sign_infos: Vec<PqSignInfo>,
@@ -263,7 +264,7 @@ impl PqQuorumSignInfo {
             committee.stake(index)?;
             let signer_error = |error| with_signer(error, info.epoch, committee.name(index));
             committee.key(index).map_err(signer_error)?;
-            check_length(&info.signature, MLDSA65Signature::LENGTH).map_err(signer_error)?;
+            check_length(&info.signature, MLDSA44Signature::LENGTH).map_err(signer_error)?;
             signatures.insert(index, (info.merkle_proof, info.signature));
         }
         let signers_map: RoaringBitmap = signatures.keys().copied().collect();
@@ -271,7 +272,7 @@ impl PqQuorumSignInfo {
         let (merkle_proofs, signatures) = signatures.into_values().unzip();
         Ok(Self {
             epoch: committee.committee().epoch(),
-            scheme: SignatureScheme::MLDSA65.flag(),
+            scheme: VALIDATOR_MLDSA44_FLAG,
             signers_map,
             merkle_proofs,
             signatures,
@@ -299,7 +300,7 @@ impl PqQuorumSignInfo {
             .zip_debug_eq(&self.signatures)
             .map(|((index, proof), signature)| {
                 let authority = committee.name(index);
-                check_length(signature, MLDSA65Signature::LENGTH)
+                check_length(signature, MLDSA44Signature::LENGTH)
                     .and_then(|()| proof.check_length())
                     .and_then(|()| committee.key(index))
                     .map(|key| (authority, key))
@@ -316,7 +317,7 @@ impl PqQuorumSignInfo {
             let root = proof
                 .root(&digest)
                 .map_err(|error| with_signer(error, self.epoch, authority))?;
-            verify_mldsa65(key, &root, signature, self.epoch, authority)?;
+            verify_mldsa44(key, &root, signature, self.epoch, authority)?;
         }
         Ok(())
     }
@@ -351,7 +352,7 @@ fn root_intent() -> Intent {
     Intent::sui_app(IntentScope::BlockMerkleRoot)
 }
 
-/// This is the message that an ML-DSA-65 key signs. It includes the epoch as BLS12381 signatures do,
+/// This is the message that an ML-DSA-44 key signs. It includes the epoch as BLS12381 signatures do,
 /// because the leaves of a root need not contain the epoch.
 fn root_message(root: &[u8; 32], epoch: EpochId) -> Vec<u8> {
     let mut bytes = bcs::to_bytes(&IntentMessage::new(root_intent(), root))
@@ -360,14 +361,14 @@ fn root_message(root: &[u8; 32], epoch: EpochId) -> Vec<u8> {
     bytes
 }
 
-fn verify_mldsa65(
-    key: &MLDSA65PublicKey,
+fn verify_mldsa44(
+    key: &MLDSA44PublicKey,
     root: &[u8; 32],
     signature: &[u8],
     epoch: EpochId,
     authority: &AuthorityName,
 ) -> SuiResult {
-    MLDSA65Signature::from_bytes(signature)
+    MLDSA44Signature::from_bytes(signature)
         .and_then(|signature| key.verify(&root_message(root, epoch), &signature))
         .map_err(|error| {
             invalid_signature(format!(
