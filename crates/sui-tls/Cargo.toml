@@ -13,18 +13,16 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
-# For the ML-DSA key pair. rustls does not re-export its aws-lc-rs.
-aws-lc-rs.workspace = true
 ed25519.workspace = true
 pkcs8.workspace = true
 rcgen.workspace = true
-# The ring provider has no X25519MLKEM768 and cannot load an ML-DSA key.
+# The ring provider has no X25519MLKEM768.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
-# webpki's ML-DSA algorithms are behind this feature.
-webpki = { workspace = true, features = ["aws-lc-rs"] }
+webpki.workspace = true
 x509-parser.workspace = true
 
 fastcrypto.workspace = true
+fastcrypto-pq = { workspace = true, features = ["mldsa44"] }
 
 # reqwest support
 reqwest.workspace = true
@@ -37,5 +35,5 @@ tower-layer.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-fastcrypto-pq = { workspace = true, features = ["mldsa44"] }
+aws-lc-rs.workspace = true
 rand.workspace = true
