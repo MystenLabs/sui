@@ -32,7 +32,7 @@ fn pubkey_bytes(keypair: &MLDSA44KeyPair) -> Vec<u8> {
     ValidatorPqPublicKey::MLDSA44(keypair.public().clone()).to_bytes()
 }
 
-/// The bytes that the registry of an older binary stored for an ML-DSA-65 key.
+/// The bytes of an ML-DSA-65 key with flag 0x07, which the registry does not accept.
 fn mldsa65_pubkey_bytes(seed: u8) -> Vec<u8> {
     let keypair = MLDSA65KeyPair::from_bytes(&[seed; 32]).unwrap();
     let bytes = [
@@ -225,8 +225,8 @@ fn proof_of_possession_signs_the_scheme_flag() {
     assert_eq!(verify_proof_over(&other_flag_bytes), err);
 }
 
-// A node can hold a key that this binary cannot parse, for example an ML-DSA-65 key that a
-// validator registered with an older binary. The node runs without that key.
+// A node can hold a key that this binary cannot parse, for example an ML-DSA-65 key with flag
+// 0x07. The node runs without that key.
 #[test]
 fn stored_key_that_does_not_parse_is_skipped() {
     let bytes = pubkey_bytes(&keypair(1));
