@@ -92,6 +92,7 @@ use sui_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
+use sui_core::authority::epoch_start_configuration::new_epoch_start_system_state;
 use sui_core::authority::submitted_transaction_cache::SubmittedTransactionCacheMetrics;
 use sui_core::authority_aggregator::{AuthorityAggregator, ClientIdentitySource};
 use sui_core::authority_server::{UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
@@ -2199,7 +2200,14 @@ impl SuiNode {
             }
 
             cur_epoch_store.record_is_safe_mode_metric(latest_system_state.safe_mode());
-            let new_epoch_start_state = latest_system_state.into_epoch_start_state();
+            // The node executed every checkpoint of the epoch and executes no transaction, so
+            // the latest objects are the state that the new epoch starts with.
+            let new_epoch_start_state = new_epoch_start_system_state(
+                latest_system_state,
+                cur_epoch_store.get_chain(),
+                self.state.get_object_store().as_ref(),
+            )
+            .expect("Read of the post-quantum public keys of the committee cannot fail");
 
             self.auth_agg.store(Arc::new(
                 self.auth_agg

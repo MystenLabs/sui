@@ -4,6 +4,7 @@
 use fastcrypto::traits::KeyPair as _;
 use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
+use futures::FutureExt;
 use move_core_types::ident_str;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use rand::rngs::OsRng;
@@ -12,6 +13,12 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath};
+use sui_core::authority::AuthorityStore;
+use sui_core::authority::authority_store_pruner::PrunerWatermarks;
+use sui_core::authority::authority_store_tables::{AuthorityPerpetualTables, LiveObject};
+use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
+use sui_core::checkpoints::CheckpointStore;
+use sui_core::epoch::committee_store::CommitteeStore;
 use sui_macros::sim_test;
 use sui_node::SuiNodeHandle;
 use sui_protocol_config::{Chain, ProtocolConfig};
@@ -22,8 +29,7 @@ use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::SUI_SYSTEM_ADDRESS;
 use sui_types::SUI_SYSTEM_PACKAGE_ID;
-use sui_types::SUI_SYSTEM_STATE_OBJECT_ID;
-use sui_types::base_types::{SequenceNumber, SuiAddress};
+use sui_types::base_types::{AuthorityName, SuiAddress};
 use sui_types::crypto::{SignatureScheme, SuiKeyPair};
 use sui_types::dynamic_field::{Field, derive_dynamic_field_id};
 use sui_types::effects::TransactionEffects;
@@ -31,10 +37,14 @@ use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::TransactionEvents;
 use sui_types::error::SuiErrorKind;
 use sui_types::execution_status::{ExecutionFailureStatus, ExecutionStatus};
+use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::governance::{
     VALIDATOR_LOW_POWER_PHASE_1, VALIDATOR_MIN_POWER_PHASE_1, VALIDATOR_VERY_LOW_POWER_PHASE_1,
 };
-use sui_types::storage::RuntimeObjectResolver;
+use sui_types::storage::ObjectStore;
+use sui_types::sui_system_state::epoch_start_sui_system_state::{
+    EpochStartSystemState, EpochStartSystemStateTrait,
+};
 use sui_types::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use sui_types::sui_system_state::validator_pq_pubkey::{
     ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
@@ -1485,32 +1495,11 @@ fn assert_abort(effects: &TransactionEffects, module: &str, code: u64) {
     );
 }
 
-fn system_state_version(test_cluster: &TestCluster) -> SequenceNumber {
-    test_cluster.fullnode_handle.sui_node.with(|node| {
-        node.state()
-            .get_object_store()
-            .get_object(&SUI_SYSTEM_STATE_OBJECT_ID)
-            .unwrap()
-            .version()
-    })
-}
-
 fn read_pq_pubkey(
     test_cluster: &TestCluster,
     address: SuiAddress,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
-) -> Option<Vec<u8>> {
-    let version = system_state_version(test_cluster);
-    read_pq_pubkey_at(test_cluster, address, role, next_epoch, version)
-}
-
-fn read_pq_pubkey_at(
-    test_cluster: &TestCluster,
-    address: SuiAddress,
-    role: ValidatorPqPubkeyRole,
-    next_epoch: bool,
-    system_state_version: SequenceNumber,
 ) -> Option<Vec<u8>> {
     test_cluster.fullnode_handle.sui_node.with(|node| {
         let validators = match node
@@ -1534,21 +1523,15 @@ fn read_pq_pubkey_at(
             get_validator_pq_public_key
         };
         let state = node.state();
-        let resolver = state.get_runtime_object_resolver().as_ref();
-        let pubkey = read(resolver, &validator.metadata, system_state_version, role)
+        let object_store = state.get_object_store().as_ref();
+        let pubkey = read(object_store, &validator.metadata, role)
             .unwrap()
             .map(|pubkey| pubkey.to_bytes());
         // The reader returns `None` for a stored key that it cannot parse. With this check,
         // `None` means that the registry stores no key.
         assert_eq!(
             pubkey,
-            stored_pq_pubkey_bytes(
-                resolver,
-                &validator.metadata,
-                system_state_version,
-                role,
-                next_epoch
-            )
+            stored_pq_pubkey_bytes(object_store, &validator.metadata, role, next_epoch)
         );
         pubkey
     })
@@ -1563,9 +1546,8 @@ struct PqPubkeyKey {
 
 /// Reads the bytes that the registry stores for a key, without parsing them.
 fn stored_pq_pubkey_bytes(
-    resolver: &dyn RuntimeObjectResolver,
+    object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
-    system_state_version: SequenceNumber,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> Option<Vec<u8>> {
@@ -1582,9 +1564,7 @@ fn stored_pq_pubkey_bytes(
     let parent = metadata.extra_fields.id.id.bytes;
     let field_id =
         derive_dynamic_field_id(parent, &key_type, &bcs::to_bytes(&key).unwrap()).unwrap();
-    let field = resolver
-        .read_child_object(&parent, &field_id, system_state_version)
-        .unwrap()?;
+    let field = object_store.get_object(&field_id)?;
     let field: Field<PqPubkeyKey, Vec<u8>> = field.to_rust().unwrap();
     Some(field.value)
 }
@@ -1627,11 +1607,7 @@ const E_DUPLICATE_PQ_PUBKEY: u64 = 16;
 #[sim_test]
 async fn test_validator_pq_pubkey_rotation() {
     let _guard = enable_validator_pq_pubkeys(true);
-    // The test reads a key at a version from before an epoch change.
-    let test_cluster = TestClusterBuilder::new()
-        .disable_fullnode_pruning()
-        .build()
-        .await;
+    let test_cluster = TestClusterBuilder::new().build().await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
     let network = ValidatorPqPubkeyRole::Network;
@@ -1679,23 +1655,15 @@ async fn test_validator_pq_pubkey_rotation() {
         read_pq_pubkey(&test_cluster, address, network, false),
         Some(first_pubkey.clone())
     );
-    let version_before_epoch_change = system_state_version(&test_cluster);
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, network, true),
+        Some(second_pubkey.clone())
+    );
     test_cluster.trigger_reconfiguration().await;
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, network, false),
-        Some(second_pubkey.clone())
+        Some(second_pubkey)
     );
-    let read_before_epoch_change = |next_epoch| {
-        read_pq_pubkey_at(
-            &test_cluster,
-            address,
-            network,
-            next_epoch,
-            version_before_epoch_change,
-        )
-    };
-    assert_eq!(read_before_epoch_change(false), Some(first_pubkey));
-    assert_eq!(read_before_epoch_change(true), Some(second_pubkey));
     assert_eq!(read_pq_pubkey(&test_cluster, address, network, true), None);
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, ValidatorPqPubkeyRole::Worker, false),
@@ -1938,6 +1906,317 @@ async fn test_validator_pq_pubkey_feature_deny() {
     )
     .await;
     assert_abort(&effects, "validator", E_PQ_PUBKEY_NOT_SUPPORTED);
+
+    // Without the feature, a node stores the epoch start state that earlier versions of the node
+    // can read.
+    test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_state_is_v1(&test_cluster);
+}
+
+fn assert_epoch_start_state_is_v1(test_cluster: &TestCluster) {
+    for node in test_cluster.all_node_handles() {
+        node.with(|node| {
+            assert!(matches!(
+                node.state().epoch_store_for_testing().epoch_start_state(),
+                EpochStartSystemState::V1(_)
+            ));
+        });
+    }
+}
+
+fn epoch_start_pq_pubkey(
+    node: &SuiNodeHandle,
+    authority: &AuthorityName,
+    role: ValidatorPqPubkeyRole,
+) -> Option<Vec<u8>> {
+    node.with(|node| {
+        node.state()
+            .epoch_store_for_testing()
+            .epoch_start_state()
+            .get_pq_public_key(authority, role)
+            .map(|pubkey| pubkey.to_bytes())
+    })
+}
+
+fn assert_epoch_start_pq_pubkey(
+    test_cluster: &TestCluster,
+    authority: &AuthorityName,
+    role: ValidatorPqPubkeyRole,
+    expected: Option<&Vec<u8>>,
+) {
+    for node in test_cluster.all_node_handles() {
+        let pubkey = epoch_start_pq_pubkey(&node, authority, role);
+        assert_eq!(pubkey.as_ref(), expected, "role {role:?}");
+    }
+}
+
+// The epoch start state of every node holds the keys that the committee uses in the epoch.
+#[sim_test]
+async fn test_validator_pq_pubkeys_in_epoch_start_state() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let (authority, account_key_pair, other_authority) = {
+        let mut validators = test_cluster.swarm.active_validators();
+        let validator = validators.next().unwrap();
+        let account_key_pair = validator
+            .get_node_handle()
+            .unwrap()
+            .with(|node| node.get_config().account_key_pair.keypair().copy());
+        (
+            validator.name(),
+            account_key_pair,
+            validators.next().unwrap().name(),
+        )
+    };
+    let address = SuiAddress::from(&account_key_pair.public());
+    let [protocol, network, worker] = ValidatorPqPubkeyRole::ALL;
+    let stage = async |role| {
+        let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+        let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, role, address);
+        let effects = execute_update_pq_pubkey(
+            &test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            role as u8,
+            &pubkey,
+            &pop,
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+        pubkey
+    };
+    let assert_pubkeys = |protocol_pubkey: Option<&Vec<u8>>, worker_pubkey: Option<&Vec<u8>>| {
+        assert_epoch_start_pq_pubkey(&test_cluster, &authority, protocol, protocol_pubkey);
+        assert_epoch_start_pq_pubkey(&test_cluster, &authority, worker, worker_pubkey);
+        assert_epoch_start_pq_pubkey(&test_cluster, &authority, network, None);
+        for role in ValidatorPqPubkeyRole::ALL {
+            assert_epoch_start_pq_pubkey(&test_cluster, &other_authority, role, None);
+        }
+    };
+
+    // A committee without keys stores the state that earlier versions of the node can read.
+    test_cluster.trigger_reconfiguration().await;
+    assert_epoch_start_state_is_v1(&test_cluster);
+
+    let first_protocol_pubkey = stage(protocol).await;
+    test_cluster.trigger_reconfiguration().await;
+    assert_pubkeys(Some(&first_protocol_pubkey), None);
+
+    let second_protocol_pubkey = stage(protocol).await;
+    let worker_pubkey = stage(worker).await;
+
+    test_cluster.trigger_reconfiguration().await;
+    assert_pubkeys(Some(&second_protocol_pubkey), Some(&worker_pubkey));
+
+    // A node that restarts reads the state that it stored.
+    test_cluster.stop_node(&other_authority);
+    // The stopped node releases its database lock after `stop_node` returns.
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.start_node(&other_authority).await;
+    let restarted_node = test_cluster
+        .swarm
+        .node(&other_authority)
+        .unwrap()
+        .get_node_handle()
+        .unwrap();
+    assert_eq!(
+        epoch_start_pq_pubkey(&restarted_node, &authority, protocol),
+        Some(second_protocol_pubkey)
+    );
+    assert_eq!(
+        epoch_start_pq_pubkey(&restarted_node, &authority, worker),
+        Some(worker_pubkey)
+    );
+}
+
+// A formal snapshot restore builds the epoch start state from the restored objects. The state
+// that it stores holds the keys of the committee.
+#[sim_test]
+async fn test_validator_pq_pubkeys_in_restored_epoch_start_state() {
+    let _guard = enable_validator_pq_pubkeys(true);
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
+    let (authority, account_key_pair) = {
+        let validator = test_cluster.swarm.active_validators().next().unwrap();
+        let account_key_pair = validator
+            .get_node_handle()
+            .unwrap()
+            .with(|node| node.get_config().account_key_pair.keypair().copy());
+        (validator.name(), account_key_pair)
+    };
+    let address = SuiAddress::from(&account_key_pair.public());
+    let worker = ValidatorPqPubkeyRole::Worker;
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, worker, address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        worker as u8,
+        &pubkey,
+        &pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+
+    // The restored database has the live objects of the fullnode. The fullnode keeps executing
+    // checkpoints during the copy. The test sends no transaction that writes the Sui system
+    // state object, its inner object or the key fields during the copy, and no epoch change
+    // runs, so the copy holds them at one version.
+    let (objects, last_checkpoint, genesis_committee, chain) =
+        test_cluster.fullnode_handle.sui_node.with(|node| {
+            let state = node.state();
+            let objects: Vec<_> = state
+                .get_global_state_hash_store()
+                .iter_cached_live_object_set_for_testing(false)
+                .filter_map(|object| match object {
+                    LiveObject::Normal(object) => Some(object),
+                    LiveObject::Wrapped(_) => None,
+                })
+                .collect();
+            let last_checkpoint = state
+                .get_checkpoint_store()
+                .get_epoch_last_checkpoint(0)
+                .unwrap()
+                .unwrap();
+            let genesis_committee = state.committee_store().get_committee(&0).unwrap().unwrap();
+            let chain = state.epoch_store_for_testing().get_chain();
+            (objects, last_checkpoint, genesis_committee, chain)
+        });
+    let dir = tempfile::tempdir().unwrap();
+    let perpetual_db = Arc::new(AuthorityPerpetualTables::open(
+        &dir.path().join("store"),
+        None,
+        None,
+    ));
+    let num_objects = objects.len() as u64;
+    for object in objects {
+        perpetual_db.insert_object_test_only(object).unwrap();
+    }
+    let checkpoint_store = CheckpointStore::new(
+        &dir.path().join("checkpoints"),
+        Arc::new(PrunerWatermarks::default()),
+    );
+    checkpoint_store
+        .insert_verified_checkpoint(&last_checkpoint)
+        .unwrap();
+    checkpoint_store
+        .insert_epoch_last_checkpoint(0, &last_checkpoint)
+        .unwrap();
+    let committee_store = Arc::new(CommitteeStore::new(
+        dir.path().join("epochs"),
+        &genesis_committee,
+        None,
+    ));
+    // The future of `setup_db_state` is not `Send`, so the test cannot await it. The future
+    // is ready at the first poll when it does not verify the live objects.
+    sui_snapshot::setup_db_state(
+        0,
+        GlobalStateHash::default(),
+        perpetual_db.clone(),
+        checkpoint_store,
+        committee_store,
+        chain,
+        false,
+        num_objects,
+        indicatif::MultiProgress::new(),
+    )
+    .now_or_never()
+    .expect("setup_db_state must not wait")
+    .unwrap();
+
+    let epoch_start_configuration =
+        AuthorityStore::open_no_genesis(perpetual_db, false, &prometheus::Registry::new())
+            .unwrap()
+            .get_epoch_start_configuration()
+            .unwrap()
+            .unwrap();
+    let epoch_start_state = epoch_start_configuration.epoch_start_state();
+    assert_eq!(epoch_start_state.epoch(), 1);
+    assert!(matches!(epoch_start_state, EpochStartSystemState::V2(_)));
+    for role in ValidatorPqPubkeyRole::ALL {
+        let expected = (role == worker).then_some(&pubkey);
+        let restored = epoch_start_state
+            .get_pq_public_key(&authority, role)
+            .map(|pubkey| pubkey.to_bytes());
+        assert_eq!(restored.as_ref(), expected, "role {role:?}");
+    }
+}
+
+// An epoch change in safe mode does not make a staged key the current key, so the epoch start
+// state of the next epoch does not hold it.
+#[cfg(msim)]
+#[sim_test]
+async fn test_validator_pq_pubkey_stays_staged_in_safe_mode() {
+    use sui_config::node::ExpensiveSafetyCheckConfig;
+    use sui_types::sui_system_state::advance_epoch_result_injection;
+
+    let _guard = enable_validator_pq_pubkeys(true);
+    // The epoch change 1 -> 2 fails.
+    advance_epoch_result_injection::set_override(Some((2, 3)));
+    // The transaction that stages the key has a storage charge, and it runs in the epoch that
+    // ends in safe mode. The storage fund does not get the charge before the next epoch change
+    // that succeeds, so the SUI conservation check does not hold in between.
+    let mut expensive_safety_check_config = ExpensiveSafetyCheckConfig::default();
+    expensive_safety_check_config.force_disable_epoch_sui_conservation_check();
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .with_expensive_safety_check_config(expensive_safety_check_config)
+        .build()
+        .await;
+    let (authority, account_key_pair) = {
+        let validator = test_cluster.swarm.active_validators().next().unwrap();
+        let account_key_pair = validator
+            .get_node_handle()
+            .unwrap()
+            .with(|node| node.get_config().account_key_pair.keypair().copy());
+        (validator.name(), account_key_pair)
+    };
+    let address = SuiAddress::from(&account_key_pair.public());
+    let worker = ValidatorPqPubkeyRole::Worker;
+    let safe_mode = || {
+        test_cluster.fullnode_handle.sui_node.with(|node| {
+            node.state()
+                .get_sui_system_state_object_for_testing()
+                .unwrap()
+                .safe_mode()
+        })
+    };
+    test_cluster.trigger_reconfiguration().await;
+
+    let keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+    let (pubkey, pop) = pq_pubkey_and_proof_of_possession(&keypair, worker, address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        worker as u8,
+        &pubkey,
+        &pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+
+    test_cluster.set_safe_mode_expected(true);
+    test_cluster.trigger_reconfiguration().await;
+    assert!(safe_mode());
+    assert_eq!(
+        read_pq_pubkey(&test_cluster, address, worker, true),
+        Some(pubkey.clone())
+    );
+    assert_eq!(read_pq_pubkey(&test_cluster, address, worker, false), None);
+    assert_epoch_start_pq_pubkey(&test_cluster, &authority, worker, None);
+
+    test_cluster.set_safe_mode_expected(false);
+    test_cluster.trigger_reconfiguration().await;
+    assert!(!safe_mode());
+    assert_epoch_start_pq_pubkey(&test_cluster, &authority, worker, Some(&pubkey));
 }
 
 // A candidate registers a key that is current at once, and keeps it when it joins the committee.
@@ -2038,6 +2317,9 @@ async fn test_validator_candidate_pq_pubkey() {
 
     assert_eq!(
         read_pq_pubkey(&test_cluster, address, protocol, false),
-        Some(pubkey)
+        Some(pubkey.clone())
     );
+    // The epoch in which the candidate joins the committee starts with its key.
+    let authority = AuthorityName::from(new_validator.key_pair.public());
+    assert_epoch_start_pq_pubkey(&test_cluster, &authority, protocol, Some(&pubkey));
 }

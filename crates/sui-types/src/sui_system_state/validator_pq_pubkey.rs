@@ -9,11 +9,11 @@
 
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
-use crate::base_types::{SequenceNumber, SuiAddress};
+use crate::base_types::SuiAddress;
 use crate::crypto::{DefaultHash, VALIDATOR_MLDSA44_FLAG};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::SuiResult;
-use crate::storage::RuntimeObjectResolver;
+use crate::storage::ObjectStore;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
@@ -22,7 +22,7 @@ use fastcrypto_pq::mldsa44::{MLDSA44KeyPair, MLDSA44PublicKey, MLDSA44Signature}
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
 use move_core_types::language_storage::{StructTag, TypeTag};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 use std::fmt;
 use tracing::error;
@@ -32,7 +32,7 @@ const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
 
 /// What a validator uses a post-quantum public key for. The values are the role constants of
 /// `sui_system::validator`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ValidatorPqPubkeyRole {
     /// Signs on behalf of the validator, for example checkpoints.
@@ -41,6 +41,23 @@ pub enum ValidatorPqPubkeyRole {
     Network = 1,
     /// Signs the consensus blocks of the validator.
     Worker = 2,
+}
+
+impl ValidatorPqPubkeyRole {
+    pub const ALL: [Self; 3] = [Self::Protocol, Self::Network, Self::Worker];
+
+    /// The role with the value `value` of its Move constant, if this binary knows it.
+    pub(crate) fn from_u8(value: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| *role as u8 == value)
+    }
+}
+
+// The serialized role is the value of its Move constant, so that stored data does not depend on
+// the order of the variants.
+impl Serialize for ValidatorPqPubkeyRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (*self as u8).serialize(serializer)
+    }
 }
 
 /// A post-quantum public key of a validator. Its byte encoding is `flag || public key bytes`, so
@@ -69,23 +86,28 @@ impl ValidatorPqPublicKey {
     /// Parses the bytes of a key that `validator` registered for `role`. A node can hold a key
     /// that this binary cannot parse, for example a key of a scheme that another binary accepts.
     /// The node runs without that key: this logs an error and returns `None`.
-    fn from_bytes_or_skip(
+    pub(crate) fn from_bytes_or_skip(
         bytes: &[u8],
         validator: &dyn fmt::Display,
         role: ValidatorPqPubkeyRole,
     ) -> Option<Self> {
         let pubkey = Self::from_bytes(bytes).ok();
         if pubkey.is_none() {
-            let scheme_flag = bytes
-                .first()
-                .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
             error!(
                 "Validator {validator} has a post-quantum public key for role {role:?} that \
-                 cannot be parsed, scheme flag {scheme_flag}, {} bytes",
-                bytes.len()
+                 cannot be parsed, {}",
+                Self::describe_bytes(bytes)
             );
         }
         pubkey
+    }
+
+    /// Describes the stored bytes of a key in the log line of a key that the node skips.
+    pub(crate) fn describe_bytes(bytes: &[u8]) -> String {
+        let scheme_flag = bytes
+            .first()
+            .map_or("none".to_string(), |flag| format!("{flag:#04x}"));
+        format!("scheme flag {scheme_flag}, {} bytes", bytes.len())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -112,6 +134,12 @@ impl ValidatorPqPublicKey {
                 key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
             }
         }
+    }
+}
+
+impl Serialize for ValidatorPqPublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_bytes().serialize(serializer)
     }
 }
 
@@ -186,55 +214,58 @@ impl MoveTypeTagTrait for PqPubkeyKey {
     }
 }
 
-/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
+/// Reads the post-quantum public keys that the validator with `metadata` uses, one for each
+/// role that it registered a key for.
 ///
-/// The key is read as of `system_state_object_version`, a version of the Sui system state object
-/// (not the version of its inner type). The epoch change replaces the current key with the staged
-/// key, so the latest key can belong to a later epoch than the system state that the caller
-/// holds. The node must still hold the objects of that version: the result is not defined for a
-/// version that the pruner removed.
-///
-/// `None` means that the validator registered no key for `role`, or that the stored key is a key
-/// that this binary cannot parse. Every node that runs this binary gets the same result.
-// TODO: Store the keys of the committee in `EpochStartSystemState`. This function then reads them
-// once at the start of the epoch, and the node reads them from there.
-pub fn get_validator_pq_public_key(
-    object_resolver: &dyn RuntimeObjectResolver,
+/// The keys are the latest objects of `object_store`. The epoch change replaces the current key
+/// with the staged key, so the result belongs to the epoch of `metadata` only if no transaction
+/// executes between the read of the system state and this read. A node takes the keys of the
+/// committee from `EpochStartSystemState`.
+pub(crate) fn get_validator_pq_public_keys(
+    object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
-    system_state_object_version: SequenceNumber,
+) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
+    let mut pubkeys = vec![];
+    // The bag of a validator without post-quantum public keys is empty. The check avoids the
+    // lookups for that validator.
+    if metadata.extra_fields.size == 0 {
+        return Ok(pubkeys);
+    }
+    for role in ValidatorPqPubkeyRole::ALL {
+        if let Some(pubkey) = read_pq_public_key(object_store, metadata, role, false)? {
+            pubkeys.push((role, pubkey));
+        }
+    }
+    Ok(pubkeys)
+}
+
+/// Reads the post-quantum public key that the validator with `metadata` uses for `role`.
+#[cfg(feature = "testing")]
+pub fn get_validator_pq_public_key(
+    object_store: &dyn ObjectStore,
+    metadata: &ValidatorMetadataV1,
     role: ValidatorPqPubkeyRole,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
-    read_pq_public_key(
-        object_resolver,
-        metadata,
-        system_state_object_version,
-        role,
-        false,
-    )
+    read_pq_public_key(object_store, metadata, role, false)
 }
 
 /// Reads the post-quantum public key that the validator with `metadata` staged for `role`. The
 /// validator does not use this key before the next epoch.
 #[cfg(feature = "testing")]
 pub fn get_validator_next_epoch_pq_public_key(
-    object_resolver: &dyn RuntimeObjectResolver,
+    object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
-    system_state_object_version: SequenceNumber,
     role: ValidatorPqPubkeyRole,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
-    read_pq_public_key(
-        object_resolver,
-        metadata,
-        system_state_object_version,
-        role,
-        true,
-    )
+    read_pq_public_key(object_store, metadata, role, true)
 }
 
+/// Reads one key from the latest objects of `object_store`. `None` means that the validator
+/// registered no key for `role`, or that this binary cannot parse the stored key. A key field
+/// that does not decode is an error.
 fn read_pq_public_key(
-    object_resolver: &dyn RuntimeObjectResolver,
+    object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
-    system_state_object_version: SequenceNumber,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
@@ -247,9 +278,8 @@ fn read_pq_public_key(
         key,
         PqPubkeyKey::get_type_tag(),
     )
-    .into_id_with_bound(system_state_object_version)?
-    .load_object(object_resolver)?
-    else {
+    .into_unbounded_id()?
+    .load_object(object_store) else {
         return Ok(None);
     };
     let bytes: Vec<u8> = field.load_value()?;
@@ -258,6 +288,48 @@ fn read_pq_public_key(
         &metadata.sui_address,
         role,
     ))
+}
+
+/// The dynamic field of the bag `extra_fields` that holds `pubkey_bytes` as the key that a
+/// validator uses for `role`.
+#[cfg(any(test, feature = "testing"))]
+pub fn pq_public_key_field_for_testing(
+    extra_fields: crate::base_types::ObjectID,
+    role: ValidatorPqPubkeyRole,
+    pubkey_bytes: Vec<u8>,
+) -> crate::object::Object {
+    use crate::base_types::{MoveObjectType, SequenceNumber, TransactionDigest};
+    use crate::dynamic_field::DynamicFieldInfo;
+    use crate::object::{MoveObject, Object, Owner};
+
+    let key = PqPubkeyKey {
+        role: role as u8,
+        next_epoch: false,
+    };
+    let field = DynamicFieldKey(extra_fields, key, PqPubkeyKey::get_type_tag())
+        .into_field(pubkey_bytes)
+        .unwrap()
+        .into_inner();
+    let type_ = MoveObjectType::from(DynamicFieldInfo::dynamic_field_type(
+        PqPubkeyKey::get_type_tag(),
+        Vec::<u8>::get_type_tag(),
+    ));
+    // SAFETY: A dynamic field does not have public transfer.
+    let move_object = unsafe {
+        MoveObject::new_from_execution_with_limit(
+            type_,
+            false,
+            SequenceNumber::from_u64(1),
+            bcs::to_bytes(&field).unwrap(),
+            u64::MAX,
+        )
+    }
+    .unwrap();
+    Object::new_move(
+        move_object,
+        Owner::ObjectOwner(extra_fields.into()),
+        TransactionDigest::genesis_marker(),
+    )
 }
 
 #[cfg(test)]

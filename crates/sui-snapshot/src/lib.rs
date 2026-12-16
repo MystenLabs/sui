@@ -27,10 +27,11 @@ use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::authority_store_tables::LiveObject;
 use sui_core::authority::epoch_start_configuration::EpochFlag;
 use sui_core::authority::epoch_start_configuration::EpochStartConfiguration;
+use sui_core::authority::epoch_start_configuration::new_epoch_start_system_state;
 use sui_core::checkpoints::CheckpointStore;
 use sui_core::epoch::committee_store::CommitteeStore;
 use sui_core::global_state_hasher::WrappedObject;
-use sui_protocol_config::Chain;
+use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_storage::object_store::util::path_to_filesystem;
 use sui_storage::{FileCompression, SHA3_BYTES, compute_sha3_checksum};
 use sui_types::base_types::ObjectID;
@@ -225,6 +226,25 @@ pub fn create_file_metadata(
     Ok(file_metadata)
 }
 
+/// Fails if this binary does not support `protocol_version`, the protocol version of the epoch
+/// that a restored node starts in.
+///
+/// The format of the epoch start state depends on the protocol config of the epoch, and a node
+/// that later opens the restored database does not rebuild the state.
+pub fn check_snapshot_protocol_version(
+    protocol_version: ProtocolVersion,
+    chain: Chain,
+) -> Result<()> {
+    if ProtocolConfig::get_for_version_if_supported(protocol_version, chain).is_none() {
+        anyhow::bail!(
+            "The snapshot is at protocol version {}, which this binary does not support. \
+            Restore the snapshot with a newer binary.",
+            protocol_version.as_u64(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn setup_db_state(
     epoch: u64,
     accumulator: GlobalStateHash,
@@ -239,7 +259,9 @@ pub async fn setup_db_state(
     // This function should be called once state accumulator based hash verification
     // is complete and live object set state is downloaded to local store
     let system_state_object = get_sui_system_state(&perpetual_db)?;
-    let new_epoch_start_state = system_state_object.into_epoch_start_state();
+    check_snapshot_protocol_version(system_state_object.protocol_version().into(), chain)?;
+    let new_epoch_start_state =
+        new_epoch_start_system_state(system_state_object, chain, &perpetual_db)?;
     let next_epoch_committee = new_epoch_start_state.get_sui_committee();
     let root_digest: ECMHLiveObjectSetDigest = accumulator.digest().into();
     let last_checkpoint = checkpoint_store

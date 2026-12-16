@@ -3,7 +3,8 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use crate::base_types::ObjectID;
+use self::validator_pq_pubkey::get_validator_pq_public_keys;
+use crate::base_types::{AuthorityName, ObjectID};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
 use crate::dynamic_field::{
@@ -22,6 +23,7 @@ use enum_dispatch::enum_dispatch;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::StructTag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 
@@ -228,6 +230,38 @@ impl SuiSystemState {
 
     pub fn version(&self) -> u64 {
         self.system_state_version()
+    }
+
+    /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds
+    /// the post-quantum public keys of the committee. The keys are dynamic fields under the Sui
+    /// system state object, so this state does not hold them.
+    ///
+    /// The keys are the latest objects of `object_store`. Call this only when the node executes
+    /// no transaction, at an epoch change or after a snapshot restore, with a state that was
+    /// read from the same store at that time. Otherwise the keys can belong to a later epoch
+    /// than this state. All other code takes the keys from `EpochStartSystemState`.
+    pub fn into_epoch_start_state_with_pq_pubkeys(
+        self,
+        object_store: &dyn ObjectStore,
+    ) -> Result<EpochStartSystemState, SuiError> {
+        let validators = match &self {
+            Self::V1(state) => state.validators.active_validators.as_slice(),
+            Self::V2(state) => state.validators.active_validators.as_slice(),
+            // The simtest system states come from framework packages without post-quantum
+            // public keys.
+            #[cfg(msim)]
+            _ => &[],
+        };
+        let mut validator_pq_pubkeys = BTreeMap::new();
+        for validator in validators {
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            for (role, pubkey) in get_validator_pq_public_keys(object_store, &validator.metadata)? {
+                validator_pq_pubkeys.insert((authority, role), pubkey);
+            }
+        }
+        Ok(self
+            .into_epoch_start_state()
+            .with_validator_pq_pubkeys(validator_pq_pubkeys))
     }
 }
 

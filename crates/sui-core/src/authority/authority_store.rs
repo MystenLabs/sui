@@ -138,6 +138,8 @@ impl AuthorityStore {
             });
 
             let epoch_start_configuration = EpochStartConfiguration::new(
+                // The validators of genesis have no post-quantum public keys. A validator
+                // registers them with a transaction.
                 genesis.sui_system_object().into_epoch_start_state(),
                 *genesis.checkpoint().digest(),
                 &genesis.objects(),
