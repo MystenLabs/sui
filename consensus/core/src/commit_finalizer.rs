@@ -18,10 +18,12 @@ use parking_lot::RwLock;
 use crate::{
     BlockAPI, CommitIndex, CommittedSubDag, VerifiedBlock,
     commit::DEFAULT_WAVE_LENGTH,
+    commit_consumer::CommitSender,
     context::Context,
     dag_state::DagState,
     error::{ConsensusError, ConsensusResult},
     stake_aggregator::{QuorumThreshold, StakeAggregator},
+    storage::Store,
     task::{join_and_propagate_panic, spawn_blocking_join_error},
     transaction_vote_tracker::TransactionVoteTracker,
 };
@@ -86,7 +88,8 @@ pub struct CommitFinalizer {
     context: Arc<Context>,
     dag_state: Arc<RwLock<DagState>>,
     transaction_vote_tracker: TransactionVoteTracker,
-    commit_sender: UnboundedSender<CommittedSubDag>,
+    commit_sender: CommitSender,
+    store: Arc<dyn Store>,
 
     // Last commit index processed by CommitFinalizer.
     last_processed_commit: Option<CommitIndex>,
@@ -101,13 +104,15 @@ impl CommitFinalizer {
         context: Arc<Context>,
         dag_state: Arc<RwLock<DagState>>,
         transaction_vote_tracker: TransactionVoteTracker,
-        commit_sender: UnboundedSender<CommittedSubDag>,
+        commit_sender: CommitSender,
     ) -> Self {
+        let store = dag_state.read().store();
         Self {
             context,
             dag_state,
             transaction_vote_tracker,
             commit_sender,
+            store,
             last_processed_commit: None,
             pending_commits: VecDeque::new(),
             blocks: Arc::new(RwLock::new(BTreeMap::new())),
@@ -118,7 +123,7 @@ impl CommitFinalizer {
         context: Arc<Context>,
         dag_state: Arc<RwLock<DagState>>,
         transaction_vote_tracker: TransactionVoteTracker,
-        commit_sender: UnboundedSender<CommittedSubDag>,
+        commit_sender: CommitSender,
     ) -> CommitFinalizerHandle {
         let processor = Self::new(context, dag_state, transaction_vote_tracker, commit_sender);
         let (sender, receiver) = unbounded_channel("consensus_commit_finalizer");
@@ -168,7 +173,7 @@ impl CommitFinalizer {
                 dag_state.flush();
             }
             for commit in finalized_commits {
-                if let Err(e) = self.commit_sender.send(commit) {
+                if let Err(e) = self.commit_sender.send(commit, &self.store, &self.context) {
                     tracing::warn!(
                         "Failed to send to commit handler, probably due to shutdown: {e:?}"
                     );
@@ -995,8 +1000,8 @@ mod tests {
     use crate::{
         CommitConsumerArgs, TestBlock, VerifiedBlock, block::BlockTransactionVotes,
         block_verifier::NoopBlockVerifier, commit::load_committed_subdag_from_store,
-        commit_observer::CommitObserver, commit_test_fixture::CommitTestFixture,
-        test_dag_builder::DagBuilder,
+        commit_consumer::commit_channel, commit_observer::CommitObserver,
+        commit_test_fixture::CommitTestFixture, test_dag_builder::DagBuilder,
     };
 
     use super::*;
@@ -1362,7 +1367,7 @@ mod tests {
             );
         }
 
-        let (commit_sender, mut commit_receiver) = unbounded_channel("shutdown_test_output");
+        let (commit_sender, mut commit_receiver) = commit_channel("shutdown_test_output");
         fixture.commit_finalizer.commit_sender = commit_sender;
         let (sender, receiver) = unbounded_channel("shutdown_test_input");
         // The fourth commit permits depth-based rejection; the fifth is queued when shutdown occurs.

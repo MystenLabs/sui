@@ -11,13 +11,13 @@ use std::sync::Arc;
 use consensus_config::{AuthorityIndex, Stake};
 use consensus_types::block::{BlockDigest, BlockRef};
 use consensus_types::block::{Round, TransactionIndex};
-use mysten_metrics::monitored_mpsc::unbounded_channel;
 use parking_lot::RwLock;
 use rand::prelude::SliceRandom;
 use rand::{Rng, rngs::StdRng};
 
 use crate::Transaction;
 use crate::block::{BlockTransactionVotes, TestBlock, genesis_blocks};
+use crate::commit_consumer::commit_channel;
 use crate::{
     block::{BlockAPI, VerifiedBlock},
     block_manager::BlockManager,
@@ -74,7 +74,7 @@ impl CommitTestFixture {
             Arc::new(NoopBlockVerifier {}),
             dag_state.clone(),
         );
-        let (commit_sender, _commit_receiver) = unbounded_channel("consensus_commit_output");
+        let (commit_sender, _commit_receiver) = commit_channel("consensus_commit_output");
         let commit_finalizer = CommitFinalizer::new(
             context.clone(),
             dag_state.clone(),

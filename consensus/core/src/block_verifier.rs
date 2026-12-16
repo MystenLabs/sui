@@ -422,6 +422,34 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_verify_and_vote_releases_response_buffer() {
+        let (context, keypairs) = Context::new_for_test(4);
+        let verifier = SignedBlockVerifier::new(Arc::new(context), Arc::new(TxnSizeVerifier {}));
+        let block = TestBlock::new(10, 2)
+            .set_ancestors_raw(
+                [2, 0, 1]
+                    .map(|author| {
+                        BlockRef::new(9, AuthorityIndex::new_for_test(author), BlockDigest::MIN)
+                    })
+                    .to_vec(),
+            )
+            .set_transactions(vec![Transaction::new(vec![4; 16])])
+            .build();
+        let signed_block = SignedBlock::new(block, &keypairs[2].1).unwrap();
+        let expected = signed_block.serialize().unwrap();
+        let mut buffer = expected.to_vec();
+        buffer.resize(1 << 20, 0);
+        let response = Bytes::from(buffer);
+
+        let (verified_block, _) = verifier
+            .verify_and_vote(signed_block, response.slice(..expected.len()))
+            .unwrap();
+
+        assert!(response.is_unique());
+        assert_eq!(verified_block.serialized(), &expected);
+    }
+
+    #[tokio::test]
     async fn test_verify_block() {
         let (context, keypairs) = Context::new_for_test(4);
         let context = Arc::new(context);

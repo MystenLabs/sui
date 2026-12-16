@@ -18,11 +18,7 @@ use lru::LruCache;
 use mysten_common::{
     assert_reachable, assert_sometimes, debug_fatal, random_util::randomize_cache_capacity_in_tests,
 };
-use mysten_metrics::{
-    monitored_future,
-    monitored_mpsc::{self, UnboundedReceiver},
-    monitored_scope, spawn_monitored_task,
-};
+use mysten_metrics::{monitored_future, monitored_mpsc, monitored_scope, spawn_monitored_task};
 use parking_lot::RwLockWriteGuard;
 use serde::{Deserialize, Serialize};
 use sui_config::node::CongestionLogConfig;
@@ -3648,7 +3644,7 @@ impl MysticetiConsensusHandler {
     pub(crate) fn new(
         last_processed_commit_at_startup: CommitIndex,
         mut consensus_handler: ConsensusHandler<CheckpointService>,
-        mut commit_receiver: UnboundedReceiver<consensus_core::CommittedSubDag>,
+        mut commit_receiver: consensus_core::CommitReceiver,
         consumer_monitor: Arc<ConsumerMonitor>,
     ) -> Self {
         debug!(

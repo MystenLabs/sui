@@ -904,7 +904,7 @@ impl<VC: ValidatorNetworkClient, OC: ObserverNetworkClient> Inner<VC, OC> {
         let trusted_commits = commits
             .into_iter()
             .zip_debug_eq(serialized_commits)
-            .map(|((_d, c), s)| TrustedCommit::new_trusted(c, s))
+            .map(|((_d, c), s)| TrustedCommit::new_trusted(c, Bytes::copy_from_slice(&s)))
             .collect();
         Ok((trusted_commits, commit_certifying_blocks))
     }
@@ -916,7 +916,7 @@ mod tests {
 
     use bytes::Bytes;
     use consensus_config::{AuthorityIndex, NetworkKeyPair, Parameters};
-    use consensus_types::block::{BlockRef, Round};
+    use consensus_types::block::{BlockDigest, BlockRef, Round};
     use mysten_common::ZipDebugEqIteratorExt;
     use parking_lot::RwLock;
 
@@ -924,14 +924,16 @@ mod tests {
         CommitDigest, CommitRef, ConsumerMonitor,
         block::{TestBlock, VerifiedBlock},
         block_verifier::NoopBlockVerifier,
-        commit::CommitRange,
-        commit_syncer::CommitSyncer,
+        commit::{Commit, CommitRange, TrustedCommit},
+        commit_syncer::{CommitSyncer, Inner},
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
         core_thread::MockCoreThreadDispatcher,
         dag_state::DagState,
         error::ConsensusResult,
-        network::{BlockStream, CommitSyncerClient, ObserverNetworkClient, ValidatorNetworkClient},
+        network::{
+            BlockStream, CommitSyncerClient, ObserverNetworkClient, PeerId, ValidatorNetworkClient,
+        },
         peers_pool::{PeerService, PeersPool},
         round_tracker::RoundTracker,
         storage::mem_store::MemStore,
@@ -1031,6 +1033,40 @@ mod tests {
         ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
             unimplemented!("Unimplemented")
         }
+    }
+
+    #[tokio::test]
+    async fn verify_commits_releases_response_buffer() {
+        let (context, _) = Context::new_for_test(4);
+        let leader = BlockRef::new(1, AuthorityIndex::new_for_test(0), BlockDigest::MIN);
+        let commit = Commit::new(1, CommitDigest::MIN, 0, leader, vec![leader]);
+        let expected = commit.serialize().unwrap();
+        let commit_ref = CommitRef::new(1, TrustedCommit::compute_digest(&expected));
+        let mut buffer = expected.to_vec();
+        buffer.resize(1 << 20, 0);
+        let response = Bytes::from(buffer);
+        let vote_blocks = (0..3)
+            .map(|author| {
+                let block = TestBlock::new(10, author)
+                    .set_commit_votes(vec![commit_ref])
+                    .build();
+                VerifiedBlock::new_for_test(block).serialized().clone()
+            })
+            .collect();
+
+        let (commits, _) = Inner::<FakeNetworkClient, FakeNetworkClient>::verify_commits(
+            &context,
+            &NoopBlockVerifier {},
+            PeerId::Validator(AuthorityIndex::new_for_test(1)),
+            (1..=1).into(),
+            vec![response.slice(..expected.len())],
+            vote_blocks,
+        )
+        .unwrap();
+
+        assert!(response.is_unique());
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].serialized(), &expected);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
