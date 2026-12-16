@@ -715,7 +715,6 @@ mod tests {
         AuthorityIndex, ObserverParameters, Parameters, PeerRecord, local_committee_and_keys,
     };
     use mysten_metrics::RegistryService;
-    use mysten_metrics::monitored_mpsc::UnboundedReceiver;
     use prometheus::Registry;
     use rand::{SeedableRng, rngs::StdRng};
     use rstest::rstest;
@@ -725,7 +724,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        CommittedSubDag,
+        CommitReceiver,
         block::{BlockAPI as _, GENESIS_ROUND},
         transaction::{NoopTransactionVerifier, Priority},
     };
@@ -1300,7 +1299,7 @@ mod tests {
         network_type: NetworkType,
         boot_counter: u64,
         protocol_config: ConsensusProtocolConfig,
-    ) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
+    ) -> (ConsensusAuthority, CommitReceiver) {
         make_authority_with_observer_server(
             index,
             db_dir,
@@ -1323,7 +1322,7 @@ mod tests {
         boot_counter: u64,
         protocol_config: ConsensusProtocolConfig,
         observer_server_port: Option<u16>,
-    ) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
+    ) -> (ConsensusAuthority, CommitReceiver) {
         let registry = Registry::new();
 
         // Cache less blocks to exercise commit sync.

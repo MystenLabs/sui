@@ -12,8 +12,6 @@ use consensus_config::ProtocolKeyPair;
 use consensus_config::{AuthorityIndex, Stake, local_committee_and_keys};
 use consensus_types::block::{BlockRef, Round};
 use itertools::Itertools as _;
-#[cfg(test)]
-use mysten_metrics::monitored_mpsc::UnboundedReceiver;
 use mysten_metrics::monitored_scope;
 use parking_lot::RwLock;
 use sui_macros::fail_point;
@@ -22,7 +20,7 @@ use tracing::{debug, info, trace, warn};
 
 #[cfg(test)]
 use crate::{
-    CommitConsumerArgs, TransactionClient,
+    CommitConsumerArgs, CommitReceiver, TransactionClient,
     block_verifier::NoopBlockVerifier,
     storage::{Store, WriteBatch, mem_store::MemStore},
     transaction::{TransactionConsumer, TransactionConsumerPool},
@@ -1235,7 +1233,7 @@ pub(crate) struct CoreTestFixture {
     pub(crate) transaction_vote_tracker: TransactionVoteTracker,
     pub(crate) signal_receivers: CoreSignalsReceivers,
     pub(crate) block_receiver: broadcast::Receiver<ExtendedBlock>,
-    pub(crate) _commit_output_receiver: UnboundedReceiver<CommittedSubDag>,
+    pub(crate) _commit_output_receiver: CommitReceiver,
     pub(crate) dag_state: Arc<RwLock<DagState>>,
     pub(crate) store: Arc<MemStore>,
     pub(crate) transaction_client: TransactionClient,
