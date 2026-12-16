@@ -666,7 +666,10 @@ where
                                 received: received_block_ref,
                             });
                         }
-                        blocks.push(VerifiedBlock::new_verified(signed_block, serialized));
+                        blocks.push(VerifiedBlock::new_verified_from_network(
+                            signed_block,
+                            &serialized,
+                        ));
                     }
                     Ok(blocks)
                 }

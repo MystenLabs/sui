@@ -322,7 +322,7 @@ impl BlockVerifier for SignedBlockVerifier {
         self.verify_block(&block)?;
 
         // If the block verification passed then we can produce the verified block, but we should only return it if the transaction verification passed as well.
-        let verified_block = VerifiedBlock::new_verified(block, serialized_block);
+        let verified_block = VerifiedBlock::new_verified_from_network(block, &serialized_block);
 
         let rejected_transactions = if self.context.protocol_config.transaction_voting_enabled() {
             self.vote(&verified_block)?

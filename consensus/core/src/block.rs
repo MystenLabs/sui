@@ -587,6 +587,13 @@ impl VerifiedBlock {
         }
     }
 
+    /// Creates VerifiedBlock from a verified SignedBlock and its serialized bytes received from
+    /// the network. The bytes are copied, because they can be a slice of a buffer that holds the
+    /// whole network response, and keeping the slice would keep that buffer in memory.
+    pub(crate) fn new_verified_from_network(signed_block: SignedBlock, serialized: &[u8]) -> Self {
+        Self::new_verified(signed_block, Bytes::copy_from_slice(serialized))
+    }
+
     /// This method is public for testing in other crates.
     pub fn new_for_test(block: Block) -> Self {
         // Use empty signature in test.
@@ -819,10 +826,14 @@ pub enum MisbehaviorProof {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use fastcrypto::error::FastCryptoError;
 
     use crate::{
-        block::{BlockAPI, SignedBlock, TestBlock, genesis_blocks, max_transaction_vote_targets},
+        block::{
+            BlockAPI, SignedBlock, TestBlock, VerifiedBlock, genesis_blocks,
+            max_transaction_vote_targets,
+        },
         context::Context,
         error::ConsensusError,
     };
@@ -867,6 +878,23 @@ mod tests {
             }
             err => panic!("Unexpected error: {err:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_block_from_network_releases_response_buffer() {
+        let expected = VerifiedBlock::new_for_test(TestBlock::new(10, 2).build());
+        let mut buffer = expected.serialized().to_vec();
+        buffer.resize(1 << 20, 0);
+        let response = Bytes::from(buffer);
+        let serialized = response.slice(..expected.serialized().len());
+        let signed_block: SignedBlock = bcs::from_bytes(&serialized).unwrap();
+
+        let block = VerifiedBlock::new_verified_from_network(signed_block, &serialized);
+        drop(serialized);
+
+        assert!(response.is_unique());
+        assert_eq!(block.serialized(), expected.serialized());
+        assert_eq!(block.reference(), expected.reference());
     }
 
     #[tokio::test]
