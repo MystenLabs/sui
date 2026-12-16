@@ -1497,7 +1497,7 @@ pub struct CheckpointAggregator {
     metrics: Arc<CheckpointMetrics>,
 }
 
-/// A checkpoint signature from consensus. Its author is the signer.
+/// A checkpoint signature from consensus. If it is not verified, its signer is the block author.
 #[derive(Clone, Debug)]
 pub struct ReceivedCheckpointSignature {
     sequence_number: CheckpointSequenceNumber,
@@ -2620,15 +2620,17 @@ impl CheckpointAggregator {
 }
 
 impl CheckpointSignatureAggregator {
-    /// Drops invalid and repeated signatures over the local digest. Block verification delivers
-    /// signatures before consensus deduplicates them, so a validator can repeat one many times.
+    /// Drops unverified signatures over the local digest that are invalid or repeated. Block
+    /// verification delivers signatures before consensus deduplicates them, so a validator can repeat
+    /// one many times.
     ///
     /// A signature over another digest cannot be verified without the other summary. It is kept for
     /// split brain detection, which can rely on it because the signer is the block author.
     ///
     /// Fork recovery requires a validator to replace its signature, so a signature over one digest
     /// must not cause a signature over another digest to be dropped. The result has the order of
-    /// arrival, because an outdated signature before a newer one can look like a split brain.
+    /// arrival. Otherwise an outdated signature could overtake its replacement and look like a
+    /// split brain.
     fn verify(
         &mut self,
         mut signatures: Vec<ReceivedCheckpointSignature>,
@@ -2666,6 +2668,10 @@ impl CheckpointSignatureAggregator {
                 "Invalid checkpoint signature from validator {:?}: {error}",
                 signer.concise(),
             );
+            self.metrics
+                .invalid_checkpoint_signatures
+                .with_label_values(&[&format!("{:?}", signer.concise())])
+                .inc();
             self.invalid_signers.insert(signer);
             false
         });
@@ -2676,17 +2682,15 @@ impl CheckpointSignatureAggregator {
         &self,
         signatures: impl Iterator<Item = &'a ReceivedCheckpointSignature>,
     ) -> SuiResult {
-        let mut signatures = signatures.peekable();
-        if signatures.peek().is_none() {
-            return Ok(());
-        }
         let mut obligation = VerificationObligation::default();
-        let index = obligation.add_message(
-            &self.summary,
-            self.committee.epoch(),
-            Intent::sui_app(CheckpointSummary::SCOPE),
-        );
         for s in signatures {
+            // Signatures that share a message index are checked only by their sum, so invalid ones
+            // could cancel out.
+            let index = obligation.add_message(
+                &self.summary,
+                self.committee.epoch(),
+                Intent::sui_app(CheckpointSummary::SCOPE),
+            );
             s.signature
                 .add_to_verification_obligation(&self.committee, &mut obligation, index)?;
         }
@@ -2747,14 +2751,8 @@ impl CheckpointSignatureAggregator {
             }
             InsertResult::NotEnoughVotes {
                 bad_votes: _,
-                bad_authorities,
+                bad_authorities: _,
             } => {
-                // `verify_batch` accepts invalid signatures whose sum is valid. The aggregator
-                // checks signatures over any digest against the local summary, so a signer over
-                // another digest can be listed here although its signature is valid.
-                if their_digest == self.digest {
-                    self.invalid_signers.extend(bad_authorities);
-                }
                 self.check_for_split_brain();
                 Err(())
             }
@@ -3868,14 +3866,16 @@ mod tests {
             .verify_authority_signatures(&committee)
             .unwrap();
 
-        // An invalid signature that `verify` accepted is found when a quorum forms, and the signer is
-        // then ignored for the local digest.
+        // Two invalid signatures with a valid sum are dropped.
+        let (mut first, mut second) = (sign(&summary, 0), sign(&summary, 1));
+        std::mem::swap(&mut first.bls_sig.signature, &mut second.bls_sig.signature);
         let mut aggregator = new_aggregator();
-        for s in [invalid, sign(&summary, 1), sign(&summary, 2)] {
-            assert!(aggregator.try_aggregate(s.into()).is_err());
-        }
-        assert!(aggregator.verify(vec![sign(&summary, 0).into()]).is_empty());
+        let swapped = vec![first.into(), second.into(), sign(&summary, 2).into()];
+        assert_eq!(aggregator.verify(swapped).len(), 1);
+
         // A repeated signature is verified once, and not at all after it was aggregated.
+        let mut aggregator = new_aggregator();
+        assert!(aggregator.try_aggregate(sign(&summary, 1).into()).is_err());
         let repeated = vec![
             sign(&summary, 1).into(),
             sign(&summary, 3).into(),

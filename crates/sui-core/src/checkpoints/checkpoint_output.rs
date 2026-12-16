@@ -223,3 +223,71 @@ impl CertifiedCheckpointOutput for SendCheckpointToStateSync {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use crate::consensus_adapter::MockSubmitToConsensus;
+    use sui_protocol_config::ProtocolConfig;
+    use sui_types::base_types::ExecutionDigests;
+    use sui_types::gas::GasCostSummary;
+    use sui_types::messages_consensus::ConsensusTransactionKind;
+
+    #[tokio::test]
+    async fn checkpoint_signature_version_follows_the_protocol_flag() {
+        for enabled in [true, false] {
+            let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+            config.set_checkpoint_signature_v3_for_testing(enabled);
+            let contents =
+                CheckpointContents::new_with_digests_only_for_tests([ExecutionDigests::random()]);
+            let summary = CheckpointSummary::new(
+                &config,
+                0,
+                1,
+                0,
+                &contents,
+                None,
+                GasCostSummary::default(),
+                None,
+                0,
+                Vec::new(),
+                Vec::new(),
+            );
+            let state = TestAuthorityBuilder::new()
+                .with_protocol_config(config)
+                .build()
+                .await;
+
+            let mut sender = MockSubmitToConsensus::new();
+            let expected = summary.digest();
+            sender
+                .expect_submit_to_consensus()
+                .once()
+                .withf(move |transactions, _| match &transactions[0].kind {
+                    ConsensusTransactionKind::CheckpointSignatureV3(message) => {
+                        enabled && message.sequence_number == 1 && message.digest == expected
+                    }
+                    ConsensusTransactionKind::CheckpointSignatureV2(message) => {
+                        !enabled && *message.summary.digest() == expected
+                    }
+                    _ => false,
+                })
+                .returning(|_, _| Ok(()));
+            SubmitCheckpointToConsensus::new(
+                sender,
+                state.secret.clone(),
+                state.name,
+                CheckpointMetrics::new_for_tests(),
+            )
+            .checkpoint_created(
+                &summary,
+                &contents,
+                &state.epoch_store_for_testing(),
+                &CheckpointStore::new_for_tests(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+}

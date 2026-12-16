@@ -5789,7 +5789,9 @@ mod tests {
         telemetry_subscribers::init_for_testing();
 
         let network_config =
-            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir().build();
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(std::num::NonZeroUsize::new(2).unwrap())
+                .build();
         let state = TestAuthorityBuilder::new()
             .with_network_config(&network_config, 0)
             .build()
@@ -5798,10 +5800,10 @@ mod tests {
         let epoch_store = state.epoch_store_for_testing().clone();
         let consensus_committee = epoch_store.epoch_start_state().get_consensus_committee();
 
-        // Create a different authority than our test authority
+        // Another member of the committee than our test authority
         use fastcrypto::traits::KeyPair;
         use sui_types::crypto::{AuthoritySignature, Signer};
-        let (_, wrong_keypair) = sui_types::crypto::get_authority_key_pair();
+        let wrong_keypair = network_config.validator_configs()[1].protocol_key_pair();
         let wrong_authority: AuthorityName = wrong_keypair.public().into();
 
         // Create EndOfPublish transaction with mismatched authority
@@ -5830,7 +5832,7 @@ mod tests {
 
         // Create a signed checkpoint with the wrong authority
         let mismatched_checkpoint_signed =
-            SignedCheckpointSummary::new(epoch, summary.clone(), &wrong_keypair, wrong_authority);
+            SignedCheckpointSummary::new(epoch, summary.clone(), wrong_keypair, wrong_authority);
         let mismatched_checkpoint_digest = mismatched_checkpoint_signed.data().digest();
         let mismatched_checkpoint =
             ConsensusTransaction::new_checkpoint_signature_message_v2(CheckpointSignatureMessage {
@@ -5854,14 +5856,18 @@ mod tests {
             message.sequence_number = 43;
             ConsensusTransaction::new_checkpoint_signature_message_v3(message)
         };
-        let mismatched_v3 = v3_message(&wrong_keypair, wrong_authority);
+        let mismatched_v3 = v3_message(wrong_keypair, wrong_authority);
         let valid_v3 = v3_message(&*state.secret, state.name);
 
         let to_tx = |ct: &ConsensusTransaction| Transaction::new(bcs::to_bytes(ct).unwrap());
 
+        let author = epoch_store
+            .committee()
+            .authority_index(&state.name)
+            .unwrap();
         // Create a block with both valid and invalid transactions
         let block = VerifiedBlock::new_for_test(
-            TestBlock::new(100, 0)
+            TestBlock::new(100, author)
                 .set_transactions(vec![
                     to_tx(&mismatched_eop),
                     to_tx(&valid_eop),

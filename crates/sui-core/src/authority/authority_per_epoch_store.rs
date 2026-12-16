@@ -3162,7 +3162,8 @@ impl AuthorityPerEpochStore {
     ) -> Option<VerifiedSequencedConsensusTransaction> {
         let _scope = monitored_scope("VerifyConsensusTransaction");
 
-        // Signatures are verified as part of the consensus payload verification in SuiTxValidator
+        // Signatures are verified as part of the consensus payload verification in SuiTxValidator,
+        // except that of CheckpointSignatureV3, which the checkpoint aggregator verifies.
         match transaction.transaction.external_kind() {
             // CertifiedTransaction and UserTransaction (v1) are deprecated and
             // rejected by SuiTxValidator; kept in the match for exhaustiveness.
