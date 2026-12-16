@@ -1536,10 +1536,6 @@ pub struct CheckpointSignatureAggregator {
     committee: Arc<Committee>,
     /// Aggregates voting stake for each signed checkpoint proposal by authority
     signatures_by_digest: MultiStakeAggregator<CheckpointDigest, CheckpointSummary, true>,
-    /// Signers that sent an invalid signature over `digest`. An honest validator never does.
-    invalid_signers: HashSet<AuthorityName>,
-    /// Signers with an unverified signature over another digest.
-    other_digest_signers: HashSet<AuthorityName>,
     store: Arc<CheckpointStore>,
     state: Arc<AuthorityState>,
     metrics: Arc<CheckpointMetrics>,
@@ -2551,8 +2547,6 @@ impl CheckpointAggregator {
                         self.epoch_store.committee().clone(),
                     ),
                     committee: self.epoch_store.committee().clone(),
-                    invalid_signers: HashSet::new(),
-                    other_digest_signers: HashSet::new(),
                     store: self.store.clone(),
                     state: self.state.clone(),
                     metrics: self.metrics.clone(),
@@ -2623,37 +2617,20 @@ impl CheckpointAggregator {
 }
 
 impl CheckpointSignatureAggregator {
-    /// Drops invalid and redundant signatures. Each signer can add at most one invalid signature and
-    /// one signature over another digest, which bounds the work that a validator can cause.
+    /// Drops invalid signatures over the local digest.
     ///
     /// A signature over another digest cannot be verified without the other summary. It is kept for
     /// split brain detection, which can rely on it because the signer is the block author.
+    ///
+    /// A validator can sign several digests for one checkpoint, because fork recovery requires it to
+    /// replace its signature. An earlier signature must not cause a later one to be dropped.
     fn verify(
-        &mut self,
+        &self,
         signatures: Vec<ReceivedCheckpointSignature>,
     ) -> Vec<ReceivedCheckpointSignature> {
-        let mut seen: HashSet<AuthorityName> = self
-            .signatures_by_digest
-            .authorities_for_key(&self.digest)
+        let (to_verify, mut accepted): (Vec<_>, Vec<_>) = signatures
             .into_iter()
-            .flatten()
-            .chain(&self.invalid_signers)
-            .copied()
-            .collect();
-        let mut accepted = vec![];
-        let mut to_verify = vec![];
-        for s in signatures {
-            let signer = s.signature.authority;
-            if s.verified {
-                accepted.push(s);
-            } else if s.digest != self.digest {
-                if self.other_digest_signers.insert(signer) {
-                    accepted.push(s);
-                }
-            } else if seen.insert(signer) {
-                to_verify.push(s);
-            }
-        }
+            .partition(|s| !s.verified && s.digest == self.digest);
 
         if to_verify.is_empty() || self.verify_batch(&to_verify).is_ok() {
             accepted.extend(to_verify);
@@ -2662,15 +2639,11 @@ impl CheckpointSignatureAggregator {
         for s in to_verify {
             match self.verify_batch(std::slice::from_ref(&s)) {
                 Ok(()) => accepted.push(s),
-                Err(error) => {
-                    let signer = s.signature.authority;
-                    warn!(
-                        checkpoint_seq = self.summary.sequence_number,
-                        "Invalid checkpoint signature from validator {:?}: {error}",
-                        signer.concise(),
-                    );
-                    self.invalid_signers.insert(signer);
-                }
+                Err(error) => warn!(
+                    checkpoint_seq = self.summary.sequence_number,
+                    "Invalid checkpoint signature from validator {:?}: {error}",
+                    s.signature.authority.concise(),
+                ),
             }
         }
         accepted
@@ -3758,7 +3731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_unverified_signature_does_not_block_certification() {
+    async fn checkpoint_signature_v3_aggregation() {
         use fastcrypto::traits::KeyPair;
         let (committee, keys) = Committee::new_simple_test_committee();
         let committee = Arc::new(committee);
@@ -3788,34 +3761,22 @@ mod tests {
         let mut invalid = sign(&other_summary, 0);
         invalid.digest = summary.digest();
 
-        let mut aggregator = CheckpointSignatureAggregator {
+        let state = TestAuthorityBuilder::new().build().await;
+        let new_aggregator = || CheckpointSignatureAggregator {
             digest: summary.digest(),
             summary: summary.clone(),
             signatures_by_digest: MultiStakeAggregator::new(committee.clone()),
             committee: committee.clone(),
-            invalid_signers: HashSet::new(),
-            other_digest_signers: HashSet::new(),
             store: CheckpointStore::new_for_tests(),
-            state: TestAuthorityBuilder::new().build().await,
+            state: state.clone(),
             metrics: CheckpointMetrics::new_for_tests(),
         };
+        let mut aggregator = new_aggregator();
 
-        // The invalid signature is dropped, and the signer is not checked again.
+        // The invalid signature is dropped, and the valid one in the same batch is kept.
         let accepted = aggregator.verify(vec![invalid.into(), sign(&summary, 1).into()]);
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].signature.authority, keys[1].public().into());
-        assert!(aggregator.verify(vec![sign(&summary, 0).into()]).is_empty());
-        // One signature over another digest is kept per signer to detect a split brain.
-        let mut another_digest = sign(&other_summary, 2);
-        another_digest.digest = CheckpointDigest::random();
-        assert_eq!(
-            aggregator
-                .verify(vec![sign(&other_summary, 2).into(), another_digest.into()])
-                .len(),
-            1
-        );
-        // A valid signature that was not aggregated is accepted again.
-        assert_eq!(aggregator.verify(vec![sign(&summary, 1).into()]).len(), 1);
 
         let mut signatures = accepted;
         signatures
@@ -3824,7 +3785,42 @@ mod tests {
             .into_iter()
             .find_map(|s| aggregator.try_aggregate(s).ok())
             .unwrap();
-        CertifiedCheckpointSummary::new_from_data_and_sig(summary, certificate)
+        CertifiedCheckpointSummary::new_from_data_and_sig(summary.clone(), certificate)
+            .verify_authority_signatures(&committee)
+            .unwrap();
+
+        // Validator 2 forks, and then replaces its signature twice: with another wrong digest, and
+        // with the correct one. The certificate needs its last signature.
+        let mut third_summary = summary.clone();
+        third_summary.timestamp_ms += 2;
+        let mut aggregator = new_aggregator();
+        let mut certificate = None;
+        for messages in [
+            vec![
+                sign(&summary, 0),
+                sign(&summary, 1),
+                sign(&other_summary, 2),
+            ],
+            vec![sign(&third_summary, 2)],
+            vec![sign(&summary, 2)],
+        ] {
+            assert!(certificate.is_none());
+            let messages = messages.into_iter().map(Into::into).collect();
+            for s in aggregator.verify(messages) {
+                certificate = aggregator.try_aggregate(s).ok();
+            }
+        }
+        let forked_validator = keys[2].public().into();
+        for s in [&other_summary, &third_summary, &summary] {
+            assert!(
+                aggregator
+                    .signatures_by_digest
+                    .authorities_for_key(&s.digest())
+                    .unwrap()
+                    .any(|name| *name == forked_validator)
+            );
+        }
+        CertifiedCheckpointSummary::new_from_data_and_sig(summary, certificate.unwrap())
             .verify_authority_signatures(&committee)
             .unwrap();
     }
