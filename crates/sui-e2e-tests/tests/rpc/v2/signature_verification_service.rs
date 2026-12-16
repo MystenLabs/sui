@@ -11,7 +11,6 @@ use rand::rngs::StdRng;
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 use sui_keys::keystore::AccountKeystore;
 use sui_macros::sim_test;
-use sui_protocol_config::ProtocolConfig;
 use sui_rpc::proto::google::rpc::BadRequest;
 use sui_rpc::proto::sui::rpc::v2::Bcs;
 use sui_rpc::proto::sui::rpc::v2::UserSignature;
@@ -42,20 +41,6 @@ async fn test_verify_signature_zklogin() -> Result<(), anyhow::Error> {
     if sui_simulator::has_mainnet_protocol_config_override() {
         return Ok(());
     }
-
-    verify_signature_zklogin().await
-}
-
-#[sim_test]
-async fn test_verify_signature_zklogin_when_network_requires_v2() -> Result<(), anyhow::Error> {
-    if sui_simulator::has_mainnet_protocol_config_override() {
-        return Ok(());
-    }
-
-    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-        config.set_zklogin_circuit_mode_for_testing(2);
-        config
-    });
 
     verify_signature_zklogin().await
 }
@@ -354,9 +339,7 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
     assert_eq!(response.is_valid, Some(false));
     assert!(response.reason.is_some());
 
-    // Verify zklogin signatures carrying the pinned v1 and v2 circuit proofs, with the
-    // matching test-issuer JWKs supplied in the request. Both proofs should verify regardless
-    // of the network's circuit activation rules.
+    // Existing authenticators accept only V1 proofs, even with caller-supplied JWKs.
     let jwks: Vec<ActiveJwk> = pinned_jwks()
         .into_iter()
         .map(|(id, jwk)| {
@@ -423,6 +406,10 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
             .await
             .unwrap()
             .into_inner();
+        if proof_json == PINNED_V2_PROOF_JSON {
+            assert_eq!(response.is_valid, Some(false));
+            continue;
+        }
         assert_eq!(response.reason, None);
         assert_eq!(response.is_valid, Some(true));
 

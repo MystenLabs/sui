@@ -13,8 +13,8 @@ use crate::{
 use fastcrypto::{error::FastCryptoError, traits::ToFromBytes};
 use fastcrypto_zkp::bn254::zk_login::JwkId;
 use fastcrypto_zkp::bn254::zk_login::{JWK, OIDCProvider};
-use fastcrypto_zkp::bn254::zk_login_api::{ZkLoginCircuitMode, ZkLoginEnv};
-use fastcrypto_zkp::bn254::{zk_login::ZkLoginInputs, zk_login_api::verify_zk_login};
+use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
+use fastcrypto_zkp::bn254::{zk_login::ZkLoginInputs, zk_login_api::verify_zk_login_v1};
 use once_cell::sync::OnceCell;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,14 +38,13 @@ pub struct ZkLoginAuthenticator {
 }
 
 /// A helper struct that contains the necessary fields to calculate caching key.
-/// If the verify_zk_login() api changes, additional fields must be added here
+/// If the verify_zk_login_v1() api changes, additional fields must be added here
 /// so the cache is not skipped.
 #[derive(Serialize, Deserialize)]
 struct ZkLoginCachingParams {
     inputs: ZkLoginInputs,
     max_epoch: EpochId,
     extended_pk_bytes: Vec<u8>,
-    zklogin_circuit_mode: u64,
 }
 
 impl ZkLoginCachingParams {
@@ -57,35 +56,22 @@ impl ZkLoginCachingParams {
     }
 }
 
-/// Map the protocol config circuit mode flag to the fastcrypto circuit mode:
-/// 0 = v1 circuit only, 1 = v2 circuit with fallback to v1 (migration mode), 2 = v2 circuit only.
-/// The flag comes from protocol config, so any other value is a config bug.
-pub fn zklogin_circuit_mode_from_flag(flag: u64) -> ZkLoginCircuitMode {
-    match flag {
-        0 => ZkLoginCircuitMode::V1Only,
-        1 => ZkLoginCircuitMode::Both,
-        2 => ZkLoginCircuitMode::V2Only,
-        _ => panic!("invalid zklogin circuit mode flag: {flag}"),
-    }
-}
-
 impl ZkLoginAuthenticator {
     /// The caching key for zklogin signature, it is the hash of bcs bytes of
-    /// ZkLoginInputs || max_epoch || flagged_pk_bytes || zklogin_circuit_mode. If any of these
+    /// ZkLoginInputs || max_epoch || flagged_pk_bytes. If any of these
     /// fields change, zklogin signature is re-verified without using the caching result.
-    fn get_caching_params(&self, zklogin_circuit_mode: u64) -> ZkLoginCachingParams {
+    fn get_caching_params(&self) -> ZkLoginCachingParams {
         let mut extended_pk_bytes = vec![self.user_signature.scheme().flag()];
         extended_pk_bytes.extend(self.user_signature.public_key_bytes());
         ZkLoginCachingParams {
             inputs: self.inputs.clone(),
             max_epoch: self.max_epoch,
             extended_pk_bytes,
-            zklogin_circuit_mode,
         }
     }
 
-    pub fn hash_inputs(&self, zklogin_circuit_mode: u64) -> ZKLoginInputsDigest {
-        self.get_caching_params(zklogin_circuit_mode).digest()
+    pub fn hash_inputs(&self) -> ZKLoginInputsDigest {
+        self.get_caching_params().digest()
     }
 
     /// Create a new [struct ZkLoginAuthenticator] with necessary fields.
@@ -232,8 +218,7 @@ impl AuthenticatorTrait for ZkLoginAuthenticator {
             SignatureScheme::ZkLoginAuthenticator,
         )?;
 
-        let zklogin_circuit_mode = aux_verify_data.zklogin_circuit_mode;
-        let caching_params = self.get_caching_params(zklogin_circuit_mode);
+        let caching_params = self.get_caching_params();
         let inputs_digest = caching_params.digest();
         if zklogin_inputs_cache.is_cached(&inputs_digest) {
             // If the zklogin inputs hits the cache, we don't need to verify the zklogin
@@ -264,13 +249,12 @@ fn verify_zklogin_inputs_wrapper(
     all_jwk: &imbl::HashMap<JwkId, JWK>,
     env: &ZkLoginEnv,
 ) -> SuiResult<()> {
-    verify_zk_login(
+    verify_zk_login_v1(
         &params.inputs,
         params.max_epoch,
         &params.extended_pk_bytes,
         all_jwk,
         env,
-        zklogin_circuit_mode_from_flag(params.zklogin_circuit_mode),
     )
     .map_err(|e| {
         SuiErrorKind::InvalidSignature {

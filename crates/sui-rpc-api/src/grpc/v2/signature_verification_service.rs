@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use sui_crypto::Verifier;
-use sui_crypto::zklogin::ZkLoginCircuitMode;
 use sui_protocol_config::ProtocolConfig;
 use sui_sdk_types::Jwk;
 use sui_sdk_types::JwkId;
@@ -288,8 +287,6 @@ fn build_zklogin_verifier(
         sui_protocol_config::Chain::Unknown => sui_crypto::zklogin::ZkloginVerifier::new_dev(),
     };
 
-    // RPC may receive historical signatures, so support both circuits.
-    zklogin_verifier.set_circuit_mode(ZkLoginCircuitMode::Both);
     *zklogin_verifier.jwks_mut() = jwks;
     Ok(zklogin_verifier)
 }

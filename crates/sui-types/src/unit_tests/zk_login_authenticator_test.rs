@@ -104,7 +104,6 @@ fn zklogin_sign_personal_message() {
         parsed,
         vec![],
         ZkLoginEnv::Test,
-        0, // v1 circuit mode only
         true,
         true,
         true,
@@ -121,4 +120,39 @@ fn zklogin_sign_personal_message() {
     );
     // Verify passes.
     assert!(res.is_ok());
+}
+
+#[test]
+fn existing_authenticator_accepts_only_v1_proofs() {
+    use crate::crypto::{Signature, SuiKeyPair};
+    use crate::utils::{
+        PINNED_PROOF_ADDRESS_SEED, PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON, pinned_jwks,
+    };
+    use crate::zk_login_authenticator::ZkLoginAuthenticator;
+    use fastcrypto::ed25519::Ed25519KeyPair;
+    use fastcrypto::traits::KeyPair;
+    use rand::{SeedableRng, rngs::StdRng};
+
+    let params = VerifyParams {
+        oidc_provider_jwks: pinned_jwks(),
+        zk_login_env: ZkLoginEnv::Test,
+        ..Default::default()
+    };
+    let key = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
+    let msg = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage {
+            message: b"zkLogin".to_vec(),
+        },
+    );
+    let cache = Arc::new(VerifiedDigestCache::new_empty());
+    let verify = |proof| {
+        let inputs = ZkLoginInputs::from_json(proof, PINNED_PROOF_ADDRESS_SEED).unwrap();
+        let author = SuiAddress::from(&PublicKey::from_zklogin_inputs(&inputs).unwrap());
+        let sig = Signature::new_secure(&msg, &key);
+        GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(inputs, 10, sig))
+            .verify_authenticator(&msg, author, 0, &params, cache.clone())
+    };
+    verify(PINNED_V1_PROOF_JSON).unwrap();
+    verify(PINNED_V2_PROOF_JSON).unwrap_err();
 }

@@ -131,7 +131,6 @@ pub(crate) fn verification_params(
         jwks,
         vec![],
         config.env,
-        1, // Both v1 and v2 zkLogin circuits.
         true,
         true,
         true,
