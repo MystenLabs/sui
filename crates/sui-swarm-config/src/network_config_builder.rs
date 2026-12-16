@@ -12,6 +12,7 @@ use sui_config::ExecutionCacheConfig;
 use sui_config::genesis::{TokenAllocation, TokenDistributionScheduleBuilder};
 #[cfg(msim)]
 use sui_config::node::ExecutionTimeObserverConfig;
+use sui_config::node::ExpensiveSafetyCheckConfig;
 use sui_config::node::FundsWithdrawSchedulerType;
 use sui_config::node::{AuthorityOverloadConfig, ConsensusTransactionPoolConfig};
 use sui_config::transaction_deny_config::PeerDenySyncConfig;
@@ -117,6 +118,7 @@ pub struct ConfigBuilder<R = OsRng> {
     authority_overload_config: Option<AuthorityOverloadConfig>,
     consensus_transaction_pool_config: Option<ConsensusTransactionPoolConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
+    expensive_safety_check_config: Option<ExpensiveSafetyCheckConfig>,
     data_ingestion_dir: Option<PathBuf>,
     policy_config: Option<PolicyConfig>,
     firewall_config: Option<RemoteFirewallConfig>,
@@ -164,6 +166,7 @@ impl ConfigBuilder {
             authority_overload_config: None,
             consensus_transaction_pool_config: None,
             execution_cache_config: None,
+            expensive_safety_check_config: None,
             data_ingestion_dir: None,
             policy_config: None,
             firewall_config: None,
@@ -375,6 +378,11 @@ impl<R> ConfigBuilder<R> {
         self
     }
 
+    pub fn with_expensive_safety_check_config(mut self, c: ExpensiveSafetyCheckConfig) -> Self {
+        self.expensive_safety_check_config = Some(c);
+        self
+    }
+
     pub fn with_policy_config(mut self, config: Option<PolicyConfig>) -> Self {
         self.policy_config = config;
         self
@@ -400,6 +408,7 @@ impl<R> ConfigBuilder<R> {
             authority_overload_config: self.authority_overload_config,
             consensus_transaction_pool_config: self.consensus_transaction_pool_config,
             execution_cache_config: self.execution_cache_config,
+            expensive_safety_check_config: self.expensive_safety_check_config,
             data_ingestion_dir: self.data_ingestion_dir,
             policy_config: self.policy_config,
             firewall_config: self.firewall_config,
@@ -624,6 +633,10 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
 
                 if let Some(execution_cache_config) = &self.execution_cache_config {
                     builder = builder.with_execution_cache_config(execution_cache_config.clone());
+                }
+
+                if let Some(config) = &self.expensive_safety_check_config {
+                    builder = builder.with_expensive_safety_check_config(config.clone());
                 }
 
                 if let Some(path) = &self.data_ingestion_dir {

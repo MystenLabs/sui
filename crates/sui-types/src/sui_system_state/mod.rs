@@ -3,7 +3,8 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use crate::base_types::ObjectID;
+use self::validator_pq_pubkey::get_validator_pq_public_keys;
+use crate::base_types::{AuthorityName, ObjectID};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
 use crate::dynamic_field::{
@@ -22,6 +23,7 @@ use enum_dispatch::enum_dispatch;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::StructTag};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 
@@ -228,6 +230,53 @@ impl SuiSystemState {
 
     pub fn version(&self) -> u64 {
         self.system_state_version()
+    }
+
+    /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds
+    /// the post-quantum public keys of the committee. The keys are dynamic fields under the Sui
+    /// system state object, so this state does not hold them.
+    ///
+    /// The keys are the latest objects of `object_store`. The current keys of a validator
+    /// change only at an epoch change, so they belong to this state if the system state in
+    /// `object_store` is of the same epoch. This returns an error if it is not.
+    ///
+    /// The store must not change during the call: call this only when the node executes no
+    /// transaction, at an epoch change or after a snapshot restore. All other code takes the
+    /// keys from `EpochStartSystemState`.
+    ///
+    /// A key that this binary cannot parse is left out, so a validator without a key for a role
+    /// in the result can have one on chain.
+    pub fn into_epoch_start_state_with_pq_pubkeys(
+        self,
+        object_store: &dyn ObjectStore,
+    ) -> Result<EpochStartSystemState, SuiError> {
+        let validators = match &self {
+            Self::V1(state) => state.validators.active_validators.as_slice(),
+            Self::V2(state) => state.validators.active_validators.as_slice(),
+            // The simtest system states come from framework packages without post-quantum
+            // public keys.
+            #[cfg(msim)]
+            _ => &[],
+        };
+        let mut validator_pq_pubkeys = BTreeMap::new();
+        for validator in validators {
+            let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
+            for (role, pubkey) in get_validator_pq_public_keys(object_store, &validator.metadata)? {
+                validator_pq_pubkeys.insert((authority, role), pubkey);
+            }
+        }
+        let store_epoch = get_sui_system_state(object_store)?.epoch();
+        if store_epoch != self.epoch() {
+            return Err(SuiErrorKind::SuiSystemStateReadError(format!(
+                "The post-quantum public keys are read from a store at epoch {store_epoch}, \
+                 for a system state of epoch {}",
+                self.epoch()
+            ))
+            .into());
+        }
+        Ok(self
+            .into_epoch_start_state()
+            .with_validator_pq_pubkeys(validator_pq_pubkeys.into()))
     }
 }
 

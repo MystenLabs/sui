@@ -5,11 +5,8 @@ use super::*;
 use crate::base_types::ObjectID;
 use crate::collection_types::Bag;
 use crate::crypto::SignatureScheme;
-use crate::digests::TransactionDigest;
-use crate::dynamic_field::{DynamicFieldInfo, Field};
 use crate::id::UID;
 use crate::in_memory_storage::InMemoryStorage;
-use crate::object::{MoveObject, Object, Owner};
 use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::traits::KeyPair;
 use fastcrypto::traits::Signer;
@@ -17,11 +14,7 @@ use fastcrypto_pq::mldsa44::{MLDSA44_PUBLIC_KEY_LENGTH, MLDSA44_SIGNATURE_LENGTH
 use fastcrypto_pq::mldsa65::{MLDSA65_PUBLIC_KEY_LENGTH, MLDSA65KeyPair};
 use strum::IntoEnumIterator;
 
-const ROLES: [ValidatorPqPubkeyRole; 3] = [
-    ValidatorPqPubkeyRole::Protocol,
-    ValidatorPqPubkeyRole::Network,
-    ValidatorPqPubkeyRole::Worker,
-];
+const ROLES: [ValidatorPqPubkeyRole; 3] = ValidatorPqPubkeyRole::ALL;
 
 fn keypair(seed: u8) -> MLDSA44KeyPair {
     MLDSA44KeyPair::from_bytes(&[seed; 32]).unwrap()
@@ -257,49 +250,14 @@ fn metadata(extra_fields_id: ObjectID) -> ValidatorMetadataV1 {
 }
 
 /// A store that holds the current network key field of the validator with `metadata`.
-fn store_with_network_key_field<V>(
-    metadata: &ValidatorMetadataV1,
-    value: V,
-    owner: ObjectID,
-) -> InMemoryStorage
+fn store_with_network_key_field<V>(metadata: &ValidatorMetadataV1, value: V) -> InMemoryStorage
 where
-    V: Serialize + MoveTypeTagTrait,
+    V: Serialize + serde::de::DeserializeOwned + MoveTypeTagTrait,
 {
-    let key = PqPubkeyKey {
-        role: ValidatorPqPubkeyRole::Network as u8,
-        next_epoch: false,
-    };
-    let field_id = DynamicFieldKey(
+    InMemoryStorage::new(vec![pq_public_key_field_for_testing(
         metadata.extra_fields.id.id.bytes,
-        key.clone(),
-        PqPubkeyKey::get_type_tag(),
-    )
-    .into_id_with_bound(SequenceNumber::from_u64(1))
-    .unwrap()
-    .1;
-    let contents = bcs::to_bytes(&Field {
-        id: UID::new(field_id),
-        name: key,
+        ValidatorPqPubkeyRole::Network,
         value,
-    })
-    .unwrap();
-    let type_ =
-        DynamicFieldInfo::dynamic_field_type(PqPubkeyKey::get_type_tag(), V::get_type_tag());
-    // SAFETY: A dynamic field does not have public transfer.
-    let field = unsafe {
-        MoveObject::new_from_execution_with_limit(
-            type_.into(),
-            false,
-            SequenceNumber::from_u64(1),
-            contents,
-            u64::MAX,
-        )
-    }
-    .unwrap();
-    InMemoryStorage::new(vec![Object::new_move(
-        field,
-        Owner::ObjectOwner(owner.into()),
-        TransactionDigest::genesis_marker(),
     )])
 }
 
@@ -307,13 +265,8 @@ fn read_network_key(
     store: &InMemoryStorage,
     metadata: &ValidatorMetadataV1,
 ) -> SuiResult<Option<Vec<u8>>> {
-    get_validator_pq_public_key(
-        store,
-        metadata,
-        SequenceNumber::from_u64(1),
-        ValidatorPqPubkeyRole::Network,
-    )
-    .map(|pubkey| pubkey.map(|pubkey| pubkey.to_bytes()))
+    read_pq_public_key(store, metadata, ValidatorPqPubkeyRole::Network, false)
+        .map(|pubkey| pubkey.map(|pubkey| pubkey.to_bytes()))
 }
 
 // The reader skips a stored key that this binary cannot parse. It still fails on a field that
@@ -324,28 +277,87 @@ fn reader_skips_a_stored_key_that_does_not_parse() {
     let metadata = metadata(bag_id);
     let bytes = pubkey_bytes(&keypair(1));
 
-    let store = store_with_network_key_field(&metadata, bytes.clone(), bag_id);
+    let store = store_with_network_key_field(&metadata, bytes.clone());
     assert_eq!(
         read_network_key(&store, &metadata).unwrap(),
         Some(bytes.clone())
     );
     assert_eq!(
-        get_validator_pq_public_key(
-            &store,
-            &metadata,
-            SequenceNumber::from_u64(1),
-            ValidatorPqPubkeyRole::Worker,
-        )
-        .unwrap(),
+        read_pq_public_key(&store, &metadata, ValidatorPqPubkeyRole::Worker, false).unwrap(),
         None
     );
 
-    let store = store_with_network_key_field(&metadata, mldsa65_pubkey_bytes(1), bag_id);
+    let store = store_with_network_key_field(&metadata, mldsa65_pubkey_bytes(1));
     assert_eq!(read_network_key(&store, &metadata).unwrap(), None);
 
-    let store = store_with_network_key_field(&metadata, u64::MAX, bag_id);
+    let store = store_with_network_key_field(&metadata, u64::MAX);
     assert!(read_network_key(&store, &metadata).is_err());
+}
 
-    let store = store_with_network_key_field(&metadata, bytes, ObjectID::from_single_byte(2));
-    assert!(read_network_key(&store, &metadata).is_err());
+// The value of a role is the value of its Move constant.
+#[test]
+fn role_value_is_move_constant() {
+    for (role, value) in [
+        (ValidatorPqPubkeyRole::Protocol, 0u8),
+        (ValidatorPqPubkeyRole::Network, 1),
+        (ValidatorPqPubkeyRole::Worker, 2),
+    ] {
+        assert_eq!(role as u8, value);
+        assert_eq!(ValidatorPqPubkeyRole::from_u8(value), Some(role));
+    }
+    assert_eq!(ValidatorPqPubkeyRole::from_u8(3), None);
+}
+
+fn committee_keys(
+    store: &InMemoryStorage,
+    metadata: &ValidatorMetadataV1,
+) -> Vec<(ValidatorPqPubkeyRole, Vec<u8>)> {
+    get_validator_pq_public_keys(store, metadata)
+        .unwrap()
+        .into_iter()
+        .map(|(role, pubkey)| (role, pubkey.to_bytes()))
+        .collect()
+}
+
+// The keys of a validator are read for every role that has one. A key that this binary cannot
+// parse is left out, and the keys of the other roles are still read.
+#[test]
+fn committee_keys_are_read_for_every_role_with_a_key() {
+    let bag_id = ObjectID::from_single_byte(1);
+    let mut metadata = metadata(bag_id);
+    let protocol = ValidatorPqPubkeyRole::Protocol;
+    let network = ValidatorPqPubkeyRole::Network;
+    let worker = ValidatorPqPubkeyRole::Worker;
+    let network_bytes = pubkey_bytes(&keypair(1));
+    let worker_bytes = pubkey_bytes(&keypair(2));
+
+    let store = InMemoryStorage::new(vec![
+        pq_public_key_field_for_testing(bag_id, network, network_bytes.clone()),
+        pq_public_key_field_for_testing(bag_id, worker, worker_bytes.clone()),
+    ]);
+    assert_eq!(
+        committee_keys(&store, &metadata),
+        vec![(network, network_bytes), (worker, worker_bytes.clone())]
+    );
+
+    let store = InMemoryStorage::new(vec![
+        pq_public_key_field_for_testing(bag_id, protocol, mldsa65_pubkey_bytes(1)),
+        pq_public_key_field_for_testing(bag_id, worker, worker_bytes.clone()),
+    ]);
+    assert_eq!(
+        committee_keys(&store, &metadata),
+        vec![(worker, worker_bytes)]
+    );
+
+    // The reader does not look up the keys of a validator whose bag is empty.
+    metadata.extra_fields.size = 0;
+    assert_eq!(committee_keys(&store, &metadata), vec![]);
+}
+
+#[test]
+fn committee_key_field_that_does_not_decode_is_an_error() {
+    let bag_id = ObjectID::from_single_byte(1);
+    let metadata = metadata(bag_id);
+    let store = store_with_network_key_field(&metadata, u64::MAX);
+    assert!(get_validator_pq_public_keys(&store, &metadata).is_err());
 }
