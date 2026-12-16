@@ -2747,8 +2747,14 @@ impl CheckpointSignatureAggregator {
             }
             InsertResult::NotEnoughVotes {
                 bad_votes: _,
-                bad_authorities: _,
+                bad_authorities,
             } => {
+                // `verify_batch` accepts invalid signatures whose sum is valid. The aggregator
+                // checks signatures over any digest against the local summary, so a signer over
+                // another digest can be listed here although its signature is valid.
+                if their_digest == self.digest {
+                    self.invalid_signers.extend(bad_authorities);
+                }
                 self.check_for_split_brain();
                 Err(())
             }
@@ -3810,8 +3816,7 @@ mod tests {
         assert_eq!(accepted[0].signature.authority, keys[1].public().into());
         // The signer is not checked again for this digest, but can still sign another digest.
         let accepted_again = aggregator.verify(vec![
-            invalid.clone().into(),
-            invalid.into(),
+            sign(&summary, 0).into(),
             sign(&other_summary, 0).into(),
         ]);
         assert_eq!(accepted_again.len(), 1);
@@ -3862,6 +3867,30 @@ mod tests {
         CertifiedCheckpointSummary::new_from_data_and_sig(summary.clone(), certificate.unwrap())
             .verify_authority_signatures(&committee)
             .unwrap();
+
+        // An invalid signature that `verify` accepted is found when a quorum forms, and the signer is
+        // then ignored for the local digest.
+        let mut aggregator = new_aggregator();
+        for s in [invalid, sign(&summary, 1), sign(&summary, 2)] {
+            assert!(aggregator.try_aggregate(s.into()).is_err());
+        }
+        assert!(aggregator.verify(vec![sign(&summary, 0).into()]).is_empty());
+        // A repeated signature is verified once, and not at all after it was aggregated.
+        let repeated = vec![
+            sign(&summary, 1).into(),
+            sign(&summary, 3).into(),
+            sign(&summary, 3).into(),
+        ];
+        assert_eq!(aggregator.verify(repeated).len(), 1);
+
+        // After a quorum signs another digest, its signers can still sign the local digest.
+        let mut aggregator = new_aggregator();
+        for i in 0..3 {
+            let s = sign(&other_summary, i).into();
+            assert!(aggregator.try_aggregate(s).is_err());
+        }
+        let replacements = (0..3).map(|i| sign(&summary, i).into()).collect();
+        assert_eq!(aggregator.verify(replacements).len(), 3);
 
         // A node that restarts during recovery can get outdated signatures and their replacements in
         // one batch. `try_aggregate` panics here if it detects a split brain.
