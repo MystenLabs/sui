@@ -24,6 +24,7 @@ use fastcrypto::encoding::Base64;
 use fastcrypto::hash::{Blake2b256, HashFunction};
 use fastcrypto::merkle::{MerkleProof as FastcryptoMerkleProof, Node};
 use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
+use itertools::Itertools;
 use mysten_common::ZipDebugEqIteratorExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,8 @@ pub struct PqCommittee {
     /// The keys are in order of committee index. A member without a key can never sign, but its stake
     /// still counts toward the total, so the quorum threshold does not change.
     keys: Vec<Option<MLDSA44PublicKey>>,
+    /// This is the rule that `subcommittee` draws with.
+    sampled_quorum: SampledQuorum,
 }
 
 impl PqCommittee {
@@ -55,16 +58,26 @@ impl PqCommittee {
     pub fn new(
         committee: Arc<Committee>,
         mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
-    ) -> Self {
+        sampled_quorum: SampledQuorum,
+    ) -> SuiResult<Self> {
+        sampled_quorum.check()?;
         let keys = committee.names().map(|name| keys.remove(name)).collect();
-        Self { committee, keys }
+        Ok(Self {
+            committee,
+            keys,
+            sampled_quorum,
+        })
     }
 
     pub fn committee(&self) -> &Committee {
         &self.committee
     }
 
-    fn check_epoch_and_scheme(&self, epoch: EpochId, scheme: u8) -> SuiResult {
+    pub fn sampled_quorum(&self) -> SampledQuorum {
+        self.sampled_quorum
+    }
+
+    fn check_epoch(&self, epoch: EpochId) -> SuiResult {
         fp_ensure!(
             epoch == self.committee.epoch(),
             SuiErrorKind::WrongEpoch {
@@ -72,12 +85,6 @@ impl PqCommittee {
                 actual_epoch: epoch,
             }
             .into()
-        );
-        fp_ensure!(
-            scheme == VALIDATOR_MLDSA44_FLAG,
-            invalid_signature(format!(
-                "expected signature scheme {VALIDATOR_MLDSA44_FLAG:#04x}, got {scheme:#04x}"
-            ))
         );
         Ok(())
     }
@@ -103,7 +110,14 @@ impl PqCommittee {
         &self.committee.voting_rights[index as usize].0
     }
 
-    fn key(&self, index: u32) -> SuiResult<&MLDSA44PublicKey> {
+    /// Returns the key that verifies a signature of `scheme` by this member.
+    fn key(&self, index: u32, scheme: u8) -> SuiResult<&MLDSA44PublicKey> {
+        fp_ensure!(
+            scheme == VALIDATOR_MLDSA44_FLAG,
+            invalid_signature(format!(
+                "expected signature scheme {VALIDATOR_MLDSA44_FLAG:#04x}, got {scheme:#04x}"
+            ))
+        );
         self.keys
             .get(index as usize)
             .and_then(Option::as_ref)
@@ -165,12 +179,12 @@ impl PqCommittee {
         Ok(())
     }
 
-    /// Draws `quorum.size` seats from the members in proportion to stake, with replacement, so one
-    /// member can hold several seats. A member without an ML-DSA-44 key can be drawn, and its seats
-    /// can never sign. The draw depends only on the committee's stakes, `quorum.size` and `seed`.
-    /// Checkpoints use their sequence number as the seed.
-    pub fn subcommittee(&self, quorum: SampledQuorum, seed: u64) -> SuiResult<Subcommittee> {
-        quorum.check()?;
+    /// Draws the seats of `sampled_quorum` from the members in proportion to stake, with
+    /// replacement, so one member can hold several seats. A member without an ML-DSA-44 key can be
+    /// drawn, and its seats can never sign. The draw depends only on the committee's stakes, the
+    /// number of seats and `seed`. Checkpoints use their sequence number as the seed.
+    pub fn subcommittee(&self, seed: u64) -> SuiResult<Subcommittee> {
+        let quorum = self.sampled_quorum;
         // A deserialized committee skips the check that stakes sum to 10000.
         let cumulative: Vec<StakeUnit> = self
             .committee
@@ -241,7 +255,7 @@ pub struct SampledQuorum {
 }
 
 impl SampledQuorum {
-    pub(crate) fn check(&self) -> SuiResult {
+    fn check(&self) -> SuiResult {
         fp_ensure!(
             0 < self.threshold && self.threshold <= self.size && self.size <= MAX_SUBCOMMITTEE_SIZE,
             SuiErrorKind::InvalidCommittee(format!(
@@ -400,11 +414,13 @@ impl PqSignInfo {
     }
 
     pub fn verify_secure<T: BcsSignable>(&self, data: &T, committee: &PqCommittee) -> SuiResult {
-        committee.check_epoch_and_scheme(self.epoch, self.scheme)?;
+        committee.check_epoch(self.epoch)?;
         committee.stake(self.authority_index)?;
         let authority = committee.name(self.authority_index);
         let signer_error = |error| with_signer(error, self.epoch, authority);
-        let key = committee.key(self.authority_index).map_err(signer_error)?;
+        let key = committee
+            .key(self.authority_index, self.scheme)
+            .map_err(signer_error)?;
         // These checks are cheap, so they run before the message is hashed.
         check_length(&self.signature, MLDSA44Signature::LENGTH).map_err(signer_error)?;
         self.merkle_proof.check_length().map_err(signer_error)?;
@@ -425,7 +441,7 @@ impl PqSignInfo {
         subcommittee: &Subcommittee,
     ) -> SuiResult {
         // The seat check is cheap, so it runs before the signature is verified.
-        committee.check_epoch_and_scheme(self.epoch, self.scheme)?;
+        committee.check_epoch(self.epoch)?;
         committee.check_subcommittee(subcommittee)?;
         committee.stake(self.authority_index)?;
         subcommittee.seats_by_index(committee, self.authority_index)?;
@@ -438,11 +454,11 @@ impl PqSignInfo {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PqQuorumSignInfo {
     pub epoch: EpochId,
-    /// This is the scheme flag of the signature. It is in the flag space of `SignatureScheme`.
-    /// The flag of ML-DSA-44 is `VALIDATOR_MLDSA44_FLAG`, which is not an account scheme.
-    pub scheme: u8,
     #[serde_as(as = "SuiBitmap")]
     pub signers_map: RoaringBitmap,
+    /// There is one scheme flag for each signer, in order of committee index, so that validators can
+    /// move to another scheme one at a time. See `PqSignInfo::scheme`.
+    pub schemes: Vec<u8>,
     /// There is one proof for each signer, in order of committee index.
     pub merkle_proofs: Vec<MerkleProof>,
     /// There is one signature for each signer, in order of committee index.
@@ -487,21 +503,21 @@ impl PqQuorumSignInfo {
     ) -> SuiResult<Self> {
         let mut signatures = BTreeMap::new();
         for info in sign_infos {
-            committee.check_epoch_and_scheme(info.epoch, info.scheme)?;
+            committee.check_epoch(info.epoch)?;
             let index = info.authority_index;
             committee.stake(index)?;
             let signer_error = |error| with_signer(error, info.epoch, committee.name(index));
-            committee.key(index).map_err(signer_error)?;
+            committee.key(index, info.scheme).map_err(signer_error)?;
             check_length(&info.signature, MLDSA44Signature::LENGTH).map_err(signer_error)?;
-            signatures.insert(index, (info.merkle_proof, info.signature));
+            signatures.insert(index, (info.scheme, info.merkle_proof, info.signature));
         }
         let signers_map: RoaringBitmap = signatures.keys().copied().collect();
         committee.check_quorum(&signers_map, quorum)?;
-        let (merkle_proofs, signatures) = signatures.into_values().unzip();
+        let (schemes, merkle_proofs, signatures) = signatures.into_values().multiunzip();
         Ok(Self {
             epoch: committee.committee().epoch(),
-            scheme: VALIDATOR_MLDSA44_FLAG,
             signers_map,
+            schemes,
             merkle_proofs,
             signatures,
         })
@@ -513,7 +529,10 @@ impl PqQuorumSignInfo {
 
     /// This is `verify_secure` for a sampled quorum. The signers must hold the quorum threshold of
     /// stake, or they must all hold seats in `subcommittee` and together hold its threshold of
-    /// seats. The caller must draw `subcommittee` with the seed of the signed message.
+    /// seats. The caller must draw `subcommittee` with the seed of the signed message, because this
+    /// cannot check the seed. For checkpoints, use
+    /// `PqCertifiedCheckpointSummary::verify_authority_signatures_sampled`, which also checks the
+    /// seed and the rule for the last checkpoint of an epoch.
     pub fn verify_secure_sampled<T: BcsSignable>(
         &self,
         data: &T,
@@ -529,12 +548,15 @@ impl PqQuorumSignInfo {
         committee: &PqCommittee,
         quorum: Quorum<'_>,
     ) -> SuiResult {
-        committee.check_epoch_and_scheme(self.epoch, self.scheme)?;
+        committee.check_epoch(self.epoch)?;
         let signers = self.signers_map.len();
         fp_ensure!(
-            self.merkle_proofs.len() as u64 == signers && self.signatures.len() as u64 == signers,
+            self.schemes.len() as u64 == signers
+                && self.merkle_proofs.len() as u64 == signers
+                && self.signatures.len() as u64 == signers,
             invalid_signature(format!(
-                "expected {signers} Merkle proofs and signatures, got {} and {}",
+                "expected {signers} schemes, Merkle proofs and signatures, got {}, {} and {}",
+                self.schemes.len(),
                 self.merkle_proofs.len(),
                 self.signatures.len()
             ))
@@ -545,14 +567,18 @@ impl PqQuorumSignInfo {
         let signer_keys = self
             .signers_map
             .iter()
+            .zip_debug_eq(&self.schemes)
             .zip_debug_eq(&self.merkle_proofs)
             .zip_debug_eq(&self.signatures)
-            .map(|((index, proof), signature)| {
+            .map(|(((index, scheme), proof), signature)| {
                 let authority = committee.name(index);
-                check_length(signature, MLDSA44Signature::LENGTH)
-                    .and_then(|()| proof.check_length())
-                    .and_then(|()| committee.key(index))
-                    .map(|key| (authority, key))
+                committee
+                    .key(index, *scheme)
+                    .and_then(|key| {
+                        check_length(signature, MLDSA44Signature::LENGTH)?;
+                        proof.check_length()?;
+                        Ok((authority, key))
+                    })
                     .map_err(|error| with_signer(error, self.epoch, authority))
             })
             .collect::<SuiResult<Vec<_>>>()?;
@@ -590,8 +616,8 @@ impl Debug for PqQuorumSignInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PqQuorumSignInfo")
             .field("epoch", &self.epoch)
-            .field("scheme", &self.scheme)
             .field("signers_map", &self.signers_map)
+            .field("schemes", &self.schemes)
             .field("merkle_proofs", &self.merkle_proofs)
             .finish_non_exhaustive()
     }

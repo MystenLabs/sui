@@ -346,17 +346,9 @@ pub struct PQCommittee {
 
 impl PQCommittee {
     /// `committee` must be the committee of the `next_epoch_committee` that this was committed with.
-    /// A key of an unknown signature scheme counts as missing, so that validators can move to
-    /// another scheme one at a time.
-    pub fn to_pq_committee(
-        &self,
-        committee: Arc<Committee>,
-    ) -> SuiResult<(PqCommittee, SampledQuorum)> {
-        let quorum = SampledQuorum {
-            size: self.subcommittee_size,
-            threshold: self.subcommittee_threshold,
-        };
-        quorum.check()?;
+    /// A key of an unknown signature scheme counts as missing. A certificate with a signature of
+    /// that scheme fails to verify, so readers must know a scheme before validators sign with it.
+    pub fn to_pq_committee(&self, committee: Arc<Committee>) -> SuiResult<PqCommittee> {
         fp_ensure!(
             self.public_keys.len() == committee.num_members(),
             SuiErrorKind::InvalidCommittee(format!(
@@ -384,7 +376,14 @@ impl PQCommittee {
                 })?;
             keys.insert(*name, key);
         }
-        Ok((PqCommittee::new(committee, keys), quorum))
+        PqCommittee::new(
+            committee,
+            keys,
+            SampledQuorum {
+                size: self.subcommittee_size,
+                threshold: self.subcommittee_threshold,
+            },
+        )
     }
 }
 
@@ -521,10 +520,10 @@ impl CheckpointSummary {
         Ok(())
     }
 
-    /// Returns the post-quantum committee and quorum rule of the next epoch. Returns `None` if this
-    /// is not the last checkpoint of its epoch, or if it commits to no post-quantum committee. The
-    /// caller must have verified the certificate of this checkpoint.
-    pub fn next_epoch_pq_committee(&self) -> SuiResult<Option<(PqCommittee, SampledQuorum)>> {
+    /// Returns the post-quantum committee of the next epoch, with its quorum rule. Returns `None` if
+    /// this is not the last checkpoint of its epoch, or if it commits to no post-quantum committee.
+    /// The caller must have verified the certificate of this checkpoint.
+    pub fn next_epoch_pq_committee(&self) -> SuiResult<Option<PqCommittee>> {
         let Some(end_of_epoch) = &self.end_of_epoch_data else {
             return Ok(None);
         };
