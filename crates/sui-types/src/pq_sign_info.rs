@@ -60,7 +60,7 @@ impl PqCommittee {
         mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
         sampled_quorum: SampledQuorum,
     ) -> SuiResult<Self> {
-        sampled_quorum.check()?;
+        sampled_quorum.check(committee.num_members())?;
         let keys = committee.names().map(|name| keys.remove(name)).collect();
         Ok(Self {
             committee,
@@ -235,9 +235,6 @@ fn seat_owner(cumulative: &[StakeUnit], point: u64) -> u32 {
 /// This is the domain separator for the hash that draws subcommittee seats.
 const SUBCOMMITTEE_DOMAIN: &[u8] = b"sui-pq-subcommittee";
 
-/// A subcommittee larger than this is rejected, which bounds the work of a draw.
-pub const MAX_SUBCOMMITTEE_SIZE: u32 = 4096;
-
 /// This is a probabilistic quorum rule. For each message, `PqCommittee::subcommittee` draws `size`
 /// seats from the committee by stake, and a certificate needs the signatures of members that hold
 /// `threshold` of those seats, or the quorum threshold of stake. Below the quorum threshold of
@@ -257,12 +254,14 @@ pub struct SampledQuorum {
 }
 
 impl SampledQuorum {
-    fn check(&self) -> SuiResult {
+    /// The size is at most the number of members. Seats are drawn with replacement, so a larger
+    /// size would be valid, but the rule exists to make certificates small.
+    fn check(&self, num_members: usize) -> SuiResult {
         fp_ensure!(
-            0 < self.threshold && self.threshold <= self.size && self.size <= MAX_SUBCOMMITTEE_SIZE,
+            0 < self.threshold && self.threshold <= self.size && self.size as usize <= num_members,
             SuiErrorKind::InvalidCommittee(format!(
-                "a sampled quorum needs 0 < threshold <= size <= {MAX_SUBCOMMITTEE_SIZE}, got \
-                 threshold {} and size {}",
+                "a sampled quorum needs 0 < threshold <= size <= {num_members}, got threshold {} \
+                 and size {}",
                 self.threshold, self.size
             ))
             .into()
