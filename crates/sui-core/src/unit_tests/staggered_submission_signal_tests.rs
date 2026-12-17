@@ -400,7 +400,13 @@ async fn within_commit_eviction_preserves_known_counts_and_ignores_system_messag
     let commit_info = ConsensusCommitInfo::new_for_test(1, 1_000, None, true);
     let transactions = (0..4)
         .flat_map(|_| [transaction.clone(), system.clone()])
-        .map(|tx| (SequencedConsensusTransactionKind::External(Arc::new(tx)), 0))
+        .map(|tx| {
+            (
+                SequencedConsensusTransactionKind::External(Arc::new(tx)),
+                0,
+                1,
+            )
+        })
         .collect();
     let unique = setup.consensus_handler.deduplicate_consensus_txns(
         &mut commit_state,
@@ -458,6 +464,7 @@ async fn deduplication_leaves_shared_copies_with_one_owner() {
             (
                 SequencedConsensusTransactionKind::External(Arc::clone(&shared)),
                 0,
+                1,
             )
         })
         .collect();

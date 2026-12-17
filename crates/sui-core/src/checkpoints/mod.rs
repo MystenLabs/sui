@@ -25,7 +25,7 @@ use crate::consensus_manager::ReplayWaiter;
 use crate::execution_cache::TransactionCacheRead;
 
 use crate::global_state_hasher::GlobalStateHasher;
-use crate::stake_aggregator::{InsertResult, MultiStakeAggregator};
+use crate::stake_aggregator::{InsertResult, StakeAggregator};
 use consensus_core::CommitRef;
 use diffy::create_patch;
 use itertools::Itertools;
@@ -54,6 +54,7 @@ use typed_store::rocks::{DBOptions, ReadWriteOptions, default_db_options};
 use crate::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use crate::authority::authority_store_pruner::PrunerWatermarks;
 use crate::consensus_handler::SequencedConsensusTransactionKey;
+use consensus_types::block::Round;
 use rand::seq::SliceRandom;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -68,8 +69,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use sui_protocol_config::ProtocolVersion;
 use sui_types::base_types::{AuthorityName, EpochId, TransactionDigest};
-use sui_types::committee::StakeUnit;
-use sui_types::crypto::AuthorityStrongQuorumSignInfo;
+use sui_types::committee::{Committee, CommitteeTrait, StakeUnit};
+use sui_types::crypto::{AuthoritySignInfo, AuthorityStrongQuorumSignInfo};
 use sui_types::digests::{
     CheckpointContentsDigest, CheckpointDigest, Digest, TransactionEffectsDigest,
 };
@@ -1485,20 +1486,88 @@ pub struct CheckpointAggregator {
     store: Arc<CheckpointStore>,
     epoch_store: Arc<AuthorityPerEpochStore>,
     notify: Arc<Notify>,
-    receiver: mpsc::UnboundedReceiver<CheckpointSignatureMessage>,
-    pending: BTreeMap<CheckpointSequenceNumber, Vec<CheckpointSignatureMessage>>,
+    receiver: mpsc::UnboundedReceiver<ReceivedCheckpointSignature>,
+    /// Signatures for checkpoints that are not certified yet. There is no limit on the number of
+    /// checkpoints, because a dropped signature is not sent again.
+    pending: BTreeMap<CheckpointSequenceNumber, LatestSignatures>,
     current: Option<CheckpointSignatureAggregator>,
     output: Box<dyn CertifiedCheckpointOutput>,
     state: Arc<AuthorityState>,
     metrics: Arc<CheckpointMetrics>,
 }
 
+/// A verified checkpoint signature from a block that the signer proposed.
+#[derive(Clone, Debug)]
+pub struct ReceivedCheckpointSignature {
+    sequence_number: CheckpointSequenceNumber,
+    digest: CheckpointDigest,
+    signature: AuthoritySignInfo,
+    block_round: Round,
+}
+
+impl ReceivedCheckpointSignature {
+    fn new(message: &CheckpointSignatureMessage, block_round: Round) -> Self {
+        Self {
+            sequence_number: message.summary.sequence_number,
+            digest: *message.summary.digest(),
+            signature: message.summary.auth_sig().clone(),
+            block_round,
+        }
+    }
+}
+
+/// The signatures of each signer over the two digests that it signed last for one checkpoint.
+///
+/// Fork recovery requires a validator to replace its signature. A validator that signs A, then B, and
+/// then returns to A usually sends only A and B, because it does not send a signature again after
+/// consensus processed it. The exception is the last checkpoint of an epoch, because the commits after
+/// the final round are not recorded as processed. Keeping two digests covers both cases.
+///
+/// The signatures are in the order of arrival. Aggregation stops at a quorum, so a fixed order of the
+/// signers would leave the same validators out of each certificate.
+#[derive(Default)]
+struct LatestSignatures(Vec<ReceivedCheckpointSignature>);
+
+impl LatestSignatures {
+    const MAX_DIGESTS_PER_SIGNER: usize = 2;
+
+    fn insert(&mut self, signature: ReceivedCheckpointSignature) {
+        let signer = signature.signature.authority;
+        if let Some(existing) = self
+            .0
+            .iter_mut()
+            .find(|s| s.signature.authority == signer && s.digest == signature.digest)
+        {
+            existing.block_round = existing.block_round.max(signature.block_round);
+            return;
+        }
+        self.0.push(signature);
+        let by_signer = || {
+            self.0
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.signature.authority == signer)
+        };
+        if by_signer().count() > Self::MAX_DIGESTS_PER_SIGNER
+            && let Some((oldest, _)) = by_signer().min_by_key(|(_, s)| s.block_round)
+        {
+            self.0.remove(oldest);
+        }
+    }
+}
+
 // This holds information to aggregate signatures for one checkpoint
 pub struct CheckpointSignatureAggregator {
     summary: CheckpointSummary,
     digest: CheckpointDigest,
-    /// Aggregates voting stake for each signed checkpoint proposal by authority
-    signatures_by_digest: MultiStakeAggregator<CheckpointDigest, CheckpointSummary, true>,
+    committee: Arc<Committee>,
+    /// Signatures over `digest`. They are kept even if the signer later signs other digests.
+    signatures: StakeAggregator<AuthoritySignInfo, true>,
+    /// Signatures over other digests.
+    other_signatures: LatestSignatures,
+    /// The largest voted stake and plurality stake in a split brain report.
+    reported_split_brain: (StakeUnit, StakeUnit),
+    reported_remote_fork: bool,
     store: Arc<CheckpointStore>,
     state: Arc<AuthorityState>,
     metrics: Arc<CheckpointMetrics>,
@@ -2416,7 +2485,7 @@ impl CheckpointAggregator {
         tables: Arc<CheckpointStore>,
         epoch_store: Arc<AuthorityPerEpochStore>,
         notify: Arc<Notify>,
-        receiver: mpsc::UnboundedReceiver<CheckpointSignatureMessage>,
+        receiver: mpsc::UnboundedReceiver<ReceivedCheckpointSignature>,
         output: Box<dyn CertifiedCheckpointOutput>,
         state: Arc<AuthorityState>,
         metrics: Arc<CheckpointMetrics>,
@@ -2439,10 +2508,7 @@ impl CheckpointAggregator {
         loop {
             // Drain all signatures that arrived since the last iteration into the pending buffer
             while let Ok(sig) = self.receiver.try_recv() {
-                self.pending
-                    .entry(sig.summary.sequence_number)
-                    .or_default()
-                    .push(sig);
+                self.add_pending(sig);
             }
 
             if let Err(e) = self.run_and_notify().await {
@@ -2456,16 +2522,18 @@ impl CheckpointAggregator {
             }
 
             tokio::select! {
-                Some(sig) = self.receiver.recv() => {
-                    self.pending
-                        .entry(sig.summary.sequence_number)
-                        .or_default()
-                        .push(sig);
-                }
+                Some(sig) = self.receiver.recv() => self.add_pending(sig),
                 _ = self.notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
+    }
+
+    fn add_pending(&mut self, signature: ReceivedCheckpointSignature) {
+        self.pending
+            .entry(signature.sequence_number)
+            .or_default()
+            .insert(signature);
     }
 
     async fn run_and_notify(&mut self) -> SuiResult {
@@ -2483,7 +2551,7 @@ impl CheckpointAggregator {
             let next_to_certify = self.next_checkpoint_to_certify()?;
             // Discard buffered signatures for checkpoints already certified
             // (e.g. certified via StateSync before local aggregation completed).
-            self.pending.retain(|&seq, _| seq >= next_to_certify);
+            self.pending = self.pending.split_off(&next_to_certify);
             let current = if let Some(current) = &mut self.current {
                 // It's possible that the checkpoint was already certified by
                 // the rest of the network and we've already received the
@@ -2503,41 +2571,34 @@ impl CheckpointAggregator {
                 else {
                     return Ok(result);
                 };
-                self.current = Some(CheckpointSignatureAggregator {
-                    digest: summary.digest(),
+                self.current = Some(CheckpointSignatureAggregator::new(
                     summary,
-                    signatures_by_digest: MultiStakeAggregator::new(
-                        self.epoch_store.committee().clone(),
-                    ),
-                    store: self.store.clone(),
-                    state: self.state.clone(),
-                    metrics: self.metrics.clone(),
-                });
+                    self.epoch_store.committee().clone(),
+                    self.store.clone(),
+                    self.state.clone(),
+                    self.metrics.clone(),
+                ));
                 self.current.as_mut().unwrap()
             };
 
             let seq = current.summary.sequence_number;
-            let sigs = self.pending.remove(&seq).unwrap_or_default();
-            if sigs.is_empty() {
+            let Some(sigs) = self.pending.remove(&seq) else {
                 trace!(
                     checkpoint_seq =? seq,
                     "Not enough checkpoint signatures",
                 );
                 return Ok(result);
-            }
-            for data in sigs {
+            };
+            for data in sigs.0 {
                 trace!(
                     checkpoint_seq = seq,
                     "Processing signature for checkpoint (digest: {:?}) from {:?}",
                     current.summary.digest(),
-                    data.summary.auth_sig().authority.concise()
+                    data.signature.authority.concise()
                 );
                 self.metrics
                     .checkpoint_participation
-                    .with_label_values(&[&format!(
-                        "{:?}",
-                        data.summary.auth_sig().authority.concise()
-                    )])
+                    .with_label_values(&[&format!("{:?}", data.signature.authority.concise())])
                     .inc();
                 if let Ok(auth_signature) = current.try_aggregate(data) {
                     debug!(
@@ -2563,6 +2624,7 @@ impl CheckpointAggregator {
                     continue 'outer;
                 }
             }
+            current.check_for_forks();
             break;
         }
         Ok(result)
@@ -2582,80 +2644,144 @@ impl CheckpointAggregator {
 }
 
 impl CheckpointSignatureAggregator {
+    fn new(
+        summary: CheckpointSummary,
+        committee: Arc<Committee>,
+        store: Arc<CheckpointStore>,
+        state: Arc<AuthorityState>,
+        metrics: Arc<CheckpointMetrics>,
+    ) -> Self {
+        Self {
+            digest: summary.digest(),
+            summary,
+            signatures: StakeAggregator::new(committee.clone()),
+            committee,
+            other_signatures: Default::default(),
+            reported_split_brain: (0, 0),
+            reported_remote_fork: false,
+            store,
+            state,
+            metrics,
+        }
+    }
+
     #[allow(clippy::result_unit_err)]
     pub fn try_aggregate(
         &mut self,
-        data: CheckpointSignatureMessage,
+        data: ReceivedCheckpointSignature,
     ) -> Result<AuthorityStrongQuorumSignInfo, ()> {
-        let their_digest = *data.summary.digest();
-        let (_, signature) = data.summary.into_data_and_sig();
-        let author = signature.authority;
+        if data.digest != self.digest {
+            self.other_signatures.insert(data);
+            return Err(());
+        }
+        let author = data.signature.authority;
         let envelope =
-            SignedCheckpointSummary::new_from_data_and_sig(self.summary.clone(), signature);
-        match self.signatures_by_digest.insert(their_digest, envelope) {
-            // ignore repeated signatures
-            InsertResult::Failed { error }
-                if matches!(
+            SignedCheckpointSummary::new_from_data_and_sig(self.summary.clone(), data.signature);
+        match self.signatures.insert(envelope) {
+            InsertResult::QuorumReached(cert) => Ok(cert),
+            InsertResult::NotEnoughVotes { .. } => Err(()),
+            InsertResult::Failed { error } => {
+                // ignore repeated signatures
+                if !matches!(
                     error.as_inner(),
                     SuiErrorKind::StakeAggregatorRepeatedSigner {
                         conflicting_sig: false,
                         ..
                     },
-                ) =>
-            {
-                Err(())
-            }
-            InsertResult::Failed { error } => {
-                warn!(
-                    checkpoint_seq = self.summary.sequence_number,
-                    "Failed to aggregate new signature from validator {:?}: {:?}",
-                    author.concise(),
-                    error
-                );
-                self.check_for_split_brain();
-                Err(())
-            }
-            InsertResult::QuorumReached(cert) => {
-                // It is not guaranteed that signature.authority == narwhal_cert.author, but we do verify
-                // the signature so we know that the author signed the message at some point.
-                if their_digest != self.digest {
-                    self.metrics.remote_checkpoint_forks.inc();
+                ) {
                     warn!(
                         checkpoint_seq = self.summary.sequence_number,
-                        "Validator {:?} has mismatching checkpoint digest {}, we have digest {}",
+                        "Failed to aggregate new signature from validator {:?}: {:?}",
                         author.concise(),
-                        their_digest,
-                        self.digest
+                        error
                     );
-                    return Err(());
                 }
-                Ok(cert)
-            }
-            InsertResult::NotEnoughVotes {
-                bad_votes: _,
-                bad_authorities: _,
-            } => {
-                self.check_for_split_brain();
                 Err(())
             }
         }
     }
 
-    /// Check if there is a split brain condition in checkpoint signature aggregation, defined
+    /// Each report queries other validators. The reported totals only increase, so a validator that
+    /// keeps signing new digests cannot cause a report each time.
+    fn should_report_split_brain(
+        &mut self,
+        voted_stake: StakeUnit,
+        plurality_stake: StakeUnit,
+    ) -> bool {
+        let (reported_voted, reported_plurality) = self.reported_split_brain;
+        self.reported_split_brain = (
+            reported_voted.max(voted_stake),
+            reported_plurality.max(plurality_stake),
+        );
+        self.reported_split_brain != (reported_voted, reported_plurality)
+    }
+
+    /// The signers of each digest and their stake.
+    fn votes_by_digest(&self) -> BTreeMap<CheckpointDigest, (Vec<AuthorityName>, StakeUnit)> {
+        let local = self.signatures.keys().map(|signer| (self.digest, *signer));
+        let other = self
+            .other_signatures
+            .0
+            .iter()
+            .map(|s| (s.digest, s.signature.authority));
+        let mut votes: BTreeMap<_, (Vec<AuthorityName>, StakeUnit)> = BTreeMap::new();
+        for (digest, signer) in local.chain(other) {
+            let (signers, stake) = votes.entry(digest).or_default();
+            signers.push(signer);
+            *stake += self.committee.weight(&signer);
+        }
+        votes
+    }
+
+    /// Reports if a quorum signed another digest, and if there is a split brain condition, defined
     /// as any state wherein it is no longer possible to achieve quorum on a checkpoint proposal,
     /// irrespective of the outcome of any outstanding votes.
-    fn check_for_split_brain(&self) {
+    ///
+    /// This must run after all available signatures are aggregated, because the outdated signature of
+    /// a validator can come before its replacement.
+    fn check_for_forks(&mut self) {
         debug!(
             checkpoint_seq = self.summary.sequence_number,
             "Checking for split brain condition"
         );
-        if self.signatures_by_digest.quorum_unreachable() {
+        let all_unique_values = self.votes_by_digest();
+        let voters: HashSet<_> = all_unique_values.values().flat_map(|(v, _)| v).collect();
+        let voted_stake: StakeUnit = voters.iter().map(|v| self.committee.weight(v)).sum();
+        let uncommitted_stake = self.committee.total_votes() - voted_stake;
+        let Some((plurality_digest, plurality_stake)) = all_unique_values
+            .iter()
+            .map(|(digest, (_, stake))| (*digest, *stake))
+            .max_by_key(|(_, stake)| *stake)
+        else {
+            return;
+        };
+        let quorum = self.committee.threshold::<true>();
+
+        if plurality_stake >= quorum && plurality_digest != self.digest {
+            if !self.reported_remote_fork {
+                self.reported_remote_fork = true;
+                self.metrics.remote_checkpoint_forks.inc();
+                warn!(
+                    checkpoint_seq = self.summary.sequence_number,
+                    "A quorum signed checkpoint digest {}, we have digest {}",
+                    plurality_digest,
+                    self.digest
+                );
+            }
+            return;
+        }
+        if self.reported_remote_fork {
+            return;
+        }
+
+        if uncommitted_stake + plurality_stake < quorum
+            && self.should_report_split_brain(voted_stake, plurality_stake)
+        {
             // TODO: at this point we should immediately halt processing
             // of new transaction certificates to avoid building on top of
             // forked output
             // self.halt_all_execution();
 
-            let all_unique_values = self.signatures_by_digest.get_all_unique_values();
             let digests_by_stake_messages = all_unique_values
                 .iter()
                 .sorted_by_key(|(_, (_, stake))| -(*stake as i64))
@@ -2709,12 +2835,11 @@ impl CheckpointSignatureAggregator {
             debug_fatal!(
                 "Split brain detected in checkpoint signature aggregation for checkpoint {:?}. Remaining stake: {:?}, Digests by stake: {:?}",
                 self.summary.sequence_number,
-                self.signatures_by_digest.uncommitted_stake(),
+                uncommitted_stake,
                 digests_by_stake_messages
             );
             self.metrics.split_brain_checkpoint_forks.inc();
 
-            let all_unique_values = self.signatures_by_digest.get_all_unique_values();
             let local_summary = self.summary.clone();
             let state = self.state.clone();
             let tables = self.store.clone();
@@ -2725,6 +2850,8 @@ impl CheckpointSignatureAggregator {
         }
     }
 }
+
+const SPLIT_BRAIN_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Create data dump containing relevant data for diagnosing cause of the
 /// split brain by querying one disagreeing validator for full checkpoint contents.
@@ -2742,24 +2869,27 @@ async fn diagnose_split_brain(
         "Running split brain diagnostics..."
     );
     let time = SystemTime::now();
+    let local_checkpoint_contents =
+        match tables.get_checkpoint_contents(&local_summary.content_digest) {
+            Ok(Some(contents)) => contents,
+            result => {
+                error!(
+                    "Could not read local contents of checkpoint {:?}, digest {:?}: {:?}",
+                    local_summary.sequence_number,
+                    local_summary.digest(),
+                    result.err()
+                );
+                return;
+            }
+        };
     // collect one random disagreeing validator per differing digest
     let digest_to_validator = all_unique_values
         .iter()
+        .filter(|(digest, _)| **digest != local_summary.digest())
         .filter_map(|(digest, (validators, _))| {
-            if *digest != local_summary.digest() {
-                let random_validator = validators.choose(&mut get_rng()).unwrap();
-                Some((*digest, *random_validator))
-            } else {
-                None
-            }
+            Some((*digest, *validators.choose(&mut get_rng())?))
         })
         .collect::<HashMap<_, _>>();
-    if digest_to_validator.is_empty() {
-        panic!(
-            "Given split brain condition, there should be at \
-                least one validator that disagrees with local signature"
-        );
-    }
 
     let epoch_store = state.load_epoch_store_one_call_per_task();
     let committee = epoch_store
@@ -2781,87 +2911,50 @@ async fn diagnose_split_brain(
         ),
         &ClientIdentity::new(client_type, None),
     );
+    // The queries must not keep the epoch store alive after the epoch ends.
+    drop(epoch_store);
 
     // Query all disagreeing validators
-    let response_futures = digest_to_validator
-        .values()
-        .cloned()
-        .map(|validator| {
-            let client = network_clients
-                .get(&validator)
-                .expect("Failed to get network client");
-            let request = CheckpointRequestV2 {
-                sequence_number: Some(local_summary.sequence_number),
-                request_content: true,
-                certified: false,
+    let response_futures = digest_to_validator.iter().map(|(digest, name)| {
+        let client = network_clients.get(name);
+        let request = CheckpointRequestV2 {
+            sequence_number: Some(local_summary.sequence_number),
+            request_content: true,
+            certified: false,
+        };
+        async move {
+            // The committee can be another one if the epoch changed after the report.
+            let Some(client) = client else {
+                error!("Validator {:?} is not in the current committee", name);
+                return None;
             };
-            client.handle_checkpoint_v2(request)
-        })
-        .collect::<Vec<_>>();
-
-    let digest_name_pair = digest_to_validator.iter();
-    let response_data = futures::future::join_all(response_futures)
+            let response = tokio::time::timeout(
+                SPLIT_BRAIN_QUERY_TIMEOUT,
+                client.handle_checkpoint_v2(request),
+            )
+            .await;
+            let response = match response {
+                Ok(Ok(response)) => response,
+                error => {
+                    error!(
+                        "Failed to get checkpoint contents from validator {:?} for fork diagnostics: {:?}",
+                        name,
+                        error.map(|response| response.err())
+                    );
+                    return None;
+                }
+            };
+            let (summary, contents) =
+                pending_checkpoint(response, local_summary.sequence_number, name)?;
+            Some((*name, *digest, summary, contents))
+        }
+    });
+    let response_data: Vec<_> = futures::future::join_all(response_futures)
         .await
         .into_iter()
-        .zip_debug_eq(digest_name_pair)
-        .filter_map(|(response, (digest, name))| match response {
-            Ok(response) => match response {
-                CheckpointResponseV2 {
-                    checkpoint: Some(CheckpointSummaryResponse::Pending(summary)),
-                    contents: Some(contents),
-                } => Some((*name, *digest, summary, contents)),
-                CheckpointResponseV2 {
-                    checkpoint: Some(CheckpointSummaryResponse::Certified(_)),
-                    contents: _,
-                } => {
-                    panic!("Expected pending checkpoint, but got certified checkpoint");
-                }
-                CheckpointResponseV2 {
-                    checkpoint: None,
-                    contents: _,
-                } => {
-                    error!(
-                        "Summary for checkpoint {:?} not found on validator {:?}",
-                        local_summary.sequence_number, name
-                    );
-                    None
-                }
-                CheckpointResponseV2 {
-                    checkpoint: _,
-                    contents: None,
-                } => {
-                    error!(
-                        "Contents for checkpoint {:?} not found on validator {:?}",
-                        local_summary.sequence_number, name
-                    );
-                    None
-                }
-            },
-            Err(e) => {
-                error!(
-                    "Failed to get checkpoint contents from validator for fork diagnostics: {:?}",
-                    e
-                );
-                None
-            }
-        })
-        .collect::<Vec<_>>();
+        .flatten()
+        .collect();
 
-    let local_checkpoint_contents = tables
-        .get_checkpoint_contents(&local_summary.content_digest)
-        .unwrap_or_else(|_| {
-            panic!(
-                "Could not find checkpoint contents for digest {:?}",
-                local_summary.digest()
-            )
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "Could not find local full checkpoint contents for checkpoint {:?}, digest {:?}",
-                local_summary.sequence_number,
-                local_summary.digest()
-            )
-        });
     let local_contents_text = format!("{local_checkpoint_contents:?}");
 
     let local_summary_text = format!("{local_summary:?}");
@@ -2872,12 +2965,12 @@ async fn diagnose_split_brain(
             let other_contents_text = format!("{contents:?}");
             let other_summary_text = format!("{other_summary:?}");
             let (local_transactions, local_effects): (Vec<_>, Vec<_>) = local_checkpoint_contents
-                .enumerate_transactions(&local_summary)
-                .map(|(_, exec_digest)| (exec_digest.transaction, exec_digest.effects))
+                .iter()
+                .map(|exec_digest| (exec_digest.transaction, exec_digest.effects))
                 .unzip();
             let (other_transactions, other_effects): (Vec<_>, Vec<_>) = contents
-                .enumerate_transactions(other_summary)
-                .map(|(_, exec_digest)| (exec_digest.transaction, exec_digest.effects))
+                .iter()
+                .map(|exec_digest| (exec_digest.transaction, exec_digest.effects))
                 .unzip();
             let summary_patch = create_patch(&local_summary_text, &other_summary_text);
             let contents_patch = create_patch(&local_contents_text, &other_contents_text);
@@ -2910,17 +3003,45 @@ async fn diagnose_split_brain(
         time
     );
     let fork_logs_text = format!("{header}\n\n{diff_patches}\n\n");
-    let path = tempfile::tempdir()
-        .expect("Failed to create tempdir")
-        .keep()
-        .join(Path::new("checkpoint_fork_dump.txt"));
-    let mut file = File::create(path).unwrap();
-    write!(file, "{}", fork_logs_text).unwrap();
+    if let Err(error) = write_fork_dump(&fork_logs_text) {
+        error!("Failed to write checkpoint fork dump: {:?}", error);
+    }
     debug!("{}", fork_logs_text);
 }
 
+fn write_fork_dump(text: &str) -> std::io::Result<()> {
+    let path = tempfile::tempdir()?.keep().join("checkpoint_fork_dump.txt");
+    File::create(path)?.write_all(text.as_bytes())
+}
+
+/// Returns the uncertified checkpoint in `response`, or logs an error if there is none.
+fn pending_checkpoint(
+    response: CheckpointResponseV2,
+    sequence_number: CheckpointSequenceNumber,
+    name: &AuthorityName,
+) -> Option<(CheckpointSummary, CheckpointContents)> {
+    let problem = match (response.checkpoint, response.contents) {
+        (Some(CheckpointSummaryResponse::Pending(summary)), Some(contents)) => {
+            return Some((summary, contents));
+        }
+        (Some(CheckpointSummaryResponse::Certified(_)), _) => "a certified checkpoint",
+        (None, _) => "no summary",
+        (_, None) => "no contents",
+    };
+    error!(
+        "Expected pending checkpoint {:?}, but got {} from validator {:?}",
+        sequence_number, problem, name
+    );
+    None
+}
+
 pub trait CheckpointServiceNotify {
-    fn notify_checkpoint_signature(&self, info: &CheckpointSignatureMessage) -> SuiResult;
+    /// `block_round` is the round of the block that has the message. The signer must be its author.
+    fn notify_checkpoint_signature(
+        &self,
+        info: &CheckpointSignatureMessage,
+        block_round: Round,
+    ) -> SuiResult;
 
     fn notify_checkpoint(&self) -> SuiResult;
 }
@@ -2960,7 +3081,7 @@ impl CheckpointServiceState {
 pub struct CheckpointService {
     tables: Arc<CheckpointStore>,
     notify_builder: Arc<Notify>,
-    signature_sender: mpsc::UnboundedSender<CheckpointSignatureMessage>,
+    signature_sender: mpsc::UnboundedSender<ReceivedCheckpointSignature>,
     // A notification for the current highest built sequence number.
     highest_currently_built_seq_tx: watch::Sender<CheckpointSequenceNumber>,
     // The highest sequence number that had already been built at the time CheckpointService
@@ -3215,7 +3336,11 @@ impl CheckpointService {
 }
 
 impl CheckpointServiceNotify for CheckpointService {
-    fn notify_checkpoint_signature(&self, info: &CheckpointSignatureMessage) -> SuiResult {
+    fn notify_checkpoint_signature(
+        &self,
+        info: &CheckpointSignatureMessage,
+        block_round: Round,
+    ) -> SuiResult {
         let sequence = info.summary.sequence_number;
         let signer = info.summary.auth_sig().authority.concise();
 
@@ -3244,7 +3369,9 @@ impl CheckpointServiceNotify for CheckpointService {
             .last_received_checkpoint_signatures
             .with_label_values(&[&signer.to_string()])
             .set(sequence as i64);
-        self.signature_sender.send(info.clone()).ok();
+        self.signature_sender
+            .send(ReceivedCheckpointSignature::new(info, block_round))
+            .ok();
         Ok(())
     }
 
@@ -3257,7 +3384,7 @@ impl CheckpointServiceNotify for CheckpointService {
 // test helper
 pub struct CheckpointServiceNoop {}
 impl CheckpointServiceNotify for CheckpointServiceNoop {
-    fn notify_checkpoint_signature(&self, _: &CheckpointSignatureMessage) -> SuiResult {
+    fn notify_checkpoint_signature(&self, _: &CheckpointSignatureMessage, _: Round) -> SuiResult {
         Ok(())
     }
 
@@ -3315,6 +3442,7 @@ fn poll_count<Fut>(future: Fut) -> PollCounter<Fut> {
 mod tests {
     use super::*;
     use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use fastcrypto::traits::KeyPair as _;
     use futures::FutureExt as _;
     use futures::future::BoxFuture;
     use std::collections::HashMap;
@@ -3323,7 +3451,7 @@ mod tests {
     use sui_protocol_config::{Chain, ProtocolConfig};
     use sui_types::accumulator_event::AccumulatorEvent;
     use sui_types::base_types::{SequenceNumber, TransactionEffectsDigest};
-    use sui_types::crypto::Signature;
+    use sui_types::crypto::{AuthorityKeyPair, Signature};
     use sui_types::effects::{TransactionEffects, TransactionEvents};
     use sui_types::messages_checkpoint::SignedCheckpointSummary;
     use sui_types::transaction::VerifiedTransaction;
@@ -3636,16 +3764,204 @@ mod tests {
         let c2ss = SignedCheckpointSummary::new(c2s.epoch, c2s, state.secret.deref(), state.name);
 
         checkpoint_service
-            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c2ss })
+            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c2ss }, 1)
             .unwrap();
         checkpoint_service
-            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c1ss })
+            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c1ss }, 1)
             .unwrap();
 
         let c1sc = certified_result.recv().await.unwrap();
         let c2sc = certified_result.recv().await.unwrap();
         assert_eq!(c1sc.sequence_number, 0);
         assert_eq!(c2sc.sequence_number, 1);
+    }
+
+    fn test_summary(timestamp_ms: u64) -> CheckpointSummary {
+        CheckpointSummary::new(
+            &ProtocolConfig::get_for_max_version_UNSAFE(),
+            0,
+            0,
+            0,
+            &CheckpointContents::new_with_digests_only_for_tests([]),
+            None,
+            GasCostSummary::default(),
+            None,
+            timestamp_ms,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// A signature over `test_summary(timestamp_ms)`.
+    fn test_signature(
+        timestamp_ms: u64,
+        key: &AuthorityKeyPair,
+        block_round: Round,
+    ) -> ReceivedCheckpointSignature {
+        let summary =
+            SignedCheckpointSummary::new(0, test_summary(timestamp_ms), key, key.public().into());
+        ReceivedCheckpointSignature::new(&CheckpointSignatureMessage { summary }, block_round)
+    }
+
+    /// An aggregator that has built `test_summary(0)`, and the keys of its committee.
+    async fn test_aggregator() -> (CheckpointAggregator, Vec<AuthorityKeyPair>) {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let state = TestAuthorityBuilder::new().build().await;
+        let store = CheckpointStore::new_for_tests();
+        let metrics = CheckpointMetrics::new_for_tests();
+        #[allow(clippy::disallowed_methods)]
+        let (_, receiver) = mpsc::unbounded_channel();
+        let mut aggregator = CheckpointAggregator::new(
+            store.clone(),
+            state.epoch_store_for_testing().clone(),
+            Arc::new(Notify::new()),
+            receiver,
+            Box::new(LogCheckpointOutput::new(metrics.clone())),
+            state.clone(),
+            metrics.clone(),
+        );
+        aggregator.current = Some(CheckpointSignatureAggregator::new(
+            test_summary(0),
+            Arc::new(committee),
+            store,
+            state,
+            metrics,
+        ));
+        (aggregator, keys)
+    }
+
+    #[test]
+    fn latest_signatures_keep_two_digests_in_round_order() {
+        let (_, keys) = Committee::new_simple_test_committee();
+        let kept = |signatures: &[(u64, Round)]| {
+            let mut latest = LatestSignatures::default();
+            for (timestamp_ms, round) in signatures {
+                latest.insert(test_signature(*timestamp_ms, &keys[0], *round));
+            }
+            // Another signer does not affect the result.
+            latest.insert(test_signature(9, &keys[1], 100));
+            assert_eq!(latest.0.len(), 3);
+            let signer = keys[0].public().into();
+            latest
+                .0
+                .iter()
+                .filter(|s| s.signature.authority == signer)
+                .map(|s| {
+                    let timestamp_ms = (0..9).find(|t| test_summary(*t).digest() == s.digest);
+                    (timestamp_ms.unwrap(), s.block_round)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&[(1, 1), (2, 2)]), [(1, 1), (2, 2)]);
+        assert_eq!(kept(&[(1, 1), (2, 2), (3, 3)]), [(2, 2), (3, 3)]);
+        // The block round decides which are kept, and the result has the order of arrival.
+        assert_eq!(kept(&[(3, 3), (1, 1), (2, 2)]), [(3, 3), (2, 2)]);
+        // A repeated signature counts with its latest round.
+        assert_eq!(kept(&[(1, 1), (1, 1), (2, 2)]), [(1, 1), (2, 2)]);
+        assert_eq!(kept(&[(1, 1), (2, 2), (1, 3), (3, 4)]), [(1, 3), (3, 4)]);
+    }
+
+    #[tokio::test]
+    async fn replaced_signatures_certify_the_checkpoint() {
+        let (mut aggregator, keys) = test_aggregator().await;
+        // Validator 1 returns to its first digest, and does not send it again. Validator 2 stays on a
+        // wrong digest. Validator 3 is repaired. A quorum seems unreachable without its last signature.
+        for signature in [
+            test_signature(0, &keys[0], 1),
+            test_signature(0, &keys[1], 1),
+            test_signature(1, &keys[1], 2),
+            test_signature(1, &keys[2], 1),
+            test_signature(2, &keys[3], 1),
+            test_signature(3, &keys[3], 2),
+            test_signature(0, &keys[3], 3),
+        ] {
+            aggregator.add_pending(signature);
+        }
+        assert_eq!(aggregator.run_inner().unwrap().len(), 1);
+        assert_eq!(aggregator.metrics.split_brain_checkpoint_forks.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn signature_over_local_digest_is_kept() {
+        let (mut aggregator, keys) = test_aggregator().await;
+        aggregator.add_pending(test_signature(0, &keys[0], 1));
+        assert!(aggregator.run_inner().unwrap().is_empty());
+        for timestamp_ms in 1..10 {
+            let round = timestamp_ms as Round + 1;
+            aggregator.add_pending(test_signature(timestamp_ms, &keys[0], round));
+            assert!(aggregator.run_inner().unwrap().is_empty());
+        }
+        let votes = aggregator.current.as_ref().unwrap().votes_by_digest();
+        assert_eq!(votes.len(), 3);
+        aggregator.add_pending(test_signature(0, &keys[1], 1));
+        aggregator.add_pending(test_signature(0, &keys[2], 1));
+        assert_eq!(aggregator.run_inner().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quorum_for_another_digest_is_reported_once() {
+        let (mut aggregator, keys) = test_aggregator().await;
+        aggregator.add_pending(test_signature(0, &keys[0], 1));
+        for key in &keys[1..] {
+            aggregator.add_pending(test_signature(1, key, 1));
+        }
+        assert!(aggregator.run_inner().unwrap().is_empty());
+        assert_eq!(aggregator.metrics.remote_checkpoint_forks.get(), 1);
+        aggregator.add_pending(test_signature(1, &keys[0], 2));
+        assert!(aggregator.run_inner().unwrap().is_empty());
+        assert_eq!(aggregator.metrics.remote_checkpoint_forks.get(), 1);
+
+        // Two validators leave the quorum, so that no digest can reach one. This is not a split brain,
+        // because a certificate for the other digest can exist.
+        for key in &keys[1..3] {
+            aggregator.add_pending(test_signature(2, key, 2));
+            aggregator.add_pending(test_signature(3, key, 3));
+        }
+        assert!(aggregator.run_inner().unwrap().is_empty());
+        assert_eq!(aggregator.metrics.split_brain_checkpoint_forks.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn split_brain_is_reported_when_the_stake_totals_grow() {
+        let (mut aggregator, _) = test_aggregator().await;
+        let current = aggregator.current.as_mut().unwrap();
+        assert!(current.should_report_split_brain(7500, 2500));
+        assert!(!current.should_report_split_brain(7500, 2500));
+        assert!(current.should_report_split_brain(10000, 2500));
+        assert!(current.should_report_split_brain(10000, 5000));
+        // A validator that moves between digests does not cause more reports.
+        assert!(!current.should_report_split_brain(10000, 2500));
+        assert!(!current.should_report_split_brain(10000, 5000));
+    }
+
+    #[test]
+    fn diagnosis_ignores_answers_without_a_pending_checkpoint() {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let summary = test_summary(0);
+        let contents = CheckpointContents::new_with_digests_only_for_tests([]);
+        let signatures = keys
+            .iter()
+            .map(|key| test_signature(0, key, 1).signature)
+            .collect();
+        let certified =
+            CertifiedCheckpointSummary::new(summary.clone(), signatures, &committee).unwrap();
+        let name = AuthorityName::from(keys[0].public());
+        let answer = |checkpoint, contents| {
+            pending_checkpoint(
+                CheckpointResponseV2 {
+                    checkpoint,
+                    contents,
+                },
+                0,
+                &name,
+            )
+        };
+        let pending = Some(CheckpointSummaryResponse::Pending(summary));
+        let certified = Some(CheckpointSummaryResponse::Certified(certified));
+        assert!(answer(pending.clone(), Some(contents.clone())).is_some());
+        assert!(answer(certified, Some(contents.clone())).is_none());
+        assert!(answer(pending, None).is_none());
+        assert!(answer(None, Some(contents)).is_none());
     }
 
     impl TransactionCacheRead for HashMap<TransactionDigest, TransactionEffects> {
