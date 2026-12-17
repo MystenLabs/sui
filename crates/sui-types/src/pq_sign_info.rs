@@ -37,8 +37,9 @@ use std::sync::Arc;
 #[path = "unit_tests/pq_sign_info_tests.rs"]
 mod pq_sign_info_tests;
 
-/// This is a committee and the ML-DSA-44 keys of its members. It is separate from `Committee` because
-/// the serialized form of `Committee` is persisted.
+/// This is a committee and the ML-DSA-44 keys of its members. Its serialized form is
+/// `messages_checkpoint::PQCommittee`. It is separate from `Committee` because the serialized form
+/// of `Committee` is persisted.
 pub struct PqCommittee {
     committee: Arc<Committee>,
     /// The keys are in order of committee index. A member without a key can never sign, but its stake
@@ -226,8 +227,8 @@ pub const MAX_SUBCOMMITTEE_SIZE: u32 = 4096;
 /// This is a probabilistic quorum rule. For each message, `PqCommittee::subcommittee` draws `size`
 /// seats from the committee by stake, and a certificate needs the signatures of members that hold
 /// `threshold` of those seats, or the quorum threshold of stake. Below the quorum threshold of
-/// stake, every signer must hold a seat. The rule is not part of any serialized type, because it
-/// will be set by the protocol and may change between epochs.
+/// stake, every signer must hold a seat. The last checkpoint of an epoch commits to the rule
+/// of the next epoch in `PQCommittee`.
 ///
 /// The seed is predictable, so a minority of stake can hold `threshold` seats for some messages.
 /// One certificate therefore gives only a probabilistic guarantee. A checkpoint commits to every
@@ -240,7 +241,7 @@ pub struct SampledQuorum {
 }
 
 impl SampledQuorum {
-    fn check(&self) -> SuiResult {
+    pub(crate) fn check(&self) -> SuiResult {
         fp_ensure!(
             0 < self.threshold && self.threshold <= self.size && self.size <= MAX_SUBCOMMITTEE_SIZE,
             SuiErrorKind::InvalidCommittee(format!(

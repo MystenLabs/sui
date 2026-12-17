@@ -421,6 +421,10 @@ impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommit
                 message.digest = Some(digest.to_string());
                 CheckpointCommitmentKind::CheckpointArtifacts
             }
+            // TODO: Add a kind to the sui-rpc proto. Until then, readers must use the BCS summary.
+            crate::messages_checkpoint::CheckpointCommitment::PQCommittee(_) => {
+                CheckpointCommitmentKind::Unknown
+            }
         };
 
         message.set_kind(kind);
