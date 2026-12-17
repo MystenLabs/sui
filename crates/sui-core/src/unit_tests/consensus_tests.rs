@@ -28,8 +28,8 @@ use sui_types::crypto::{AccountKeyPair, deterministic_random_account_key};
 use sui_types::error::SuiErrorKind;
 use sui_types::gas::GasCostSummary;
 use sui_types::messages_checkpoint::{
-    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage, CheckpointSummary,
-    SignedCheckpointSummary,
+    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage,
+    CheckpointSignatureMessageV3, CheckpointSummary, SignedCheckpointSummary,
 };
 use sui_types::transaction::SharedObjectMutability;
 use sui_types::transaction::VerifiedTransactionWithAliases;
@@ -395,6 +395,21 @@ async fn submit_checkpoint_signature_to_consensus_adapter() {
         authority,
     );
 
+    let message_keys = [
+        ConsensusTransaction::new_checkpoint_signature_message_v2(CheckpointSignatureMessage {
+            summary: signed_checkpoint_summary.clone(),
+        }),
+        ConsensusTransaction::new_checkpoint_signature_message_v3(
+            CheckpointSignatureMessageV3::new(
+                committee.epoch,
+                &checkpoint_summary,
+                authority_key,
+                authority,
+            ),
+        ),
+    ]
+    .map(|message| [SequencedConsensusTransactionKey::External(message.key())]);
+
     let checkpoint_cert = CertifiedCheckpointSummary::new(
         checkpoint_summary,
         vec![signed_checkpoint_summary.auth_sig().clone()],
@@ -422,27 +437,40 @@ async fn submit_checkpoint_signature_to_consensus_adapter() {
         }
     });
 
-    let t2 = tokio::spawn(async move {
-        let transactions = vec![ConsensusTransaction::new_checkpoint_signature_message_v2(
-            CheckpointSignatureMessage {
-                summary: signed_checkpoint_summary,
-            },
-        )];
+    let t2 = tokio::spawn({
+        let adapter = adapter.clone();
+        let epoch_store = epoch_store.clone();
+        async move {
+            let transactions = vec![ConsensusTransaction::new_checkpoint_signature_message_v2(
+                CheckpointSignatureMessage {
+                    summary: signed_checkpoint_summary,
+                },
+            )];
 
-        let waiter = adapter
-            .submit_batch(
-                &transactions,
-                Some(&epoch_store.get_reconfig_state_read_lock_guard()),
-                &epoch_store,
-                None,
-                None,
-            )
-            .unwrap();
-        waiter.await.unwrap();
+            let waiter = adapter
+                .submit_batch(
+                    &transactions,
+                    Some(&epoch_store.get_reconfig_state_read_lock_guard()),
+                    &epoch_store,
+                    None,
+                    None,
+                )
+                .unwrap();
+            waiter.await.unwrap();
+        }
     });
 
     t1.await.unwrap();
     t2.await.unwrap();
+
+    // The adapter does not submit a signature for a checkpoint that is already synced.
+    for keys in message_keys {
+        assert!(
+            adapter
+                .check_processed_via_consensus_or_checkpoint(&keys, &epoch_store)
+                .is_some()
+        );
+    }
 }
 
 #[sim_test]

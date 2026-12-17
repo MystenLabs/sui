@@ -3162,7 +3162,8 @@ impl AuthorityPerEpochStore {
     ) -> Option<VerifiedSequencedConsensusTransaction> {
         let _scope = monitored_scope("VerifyConsensusTransaction");
 
-        // Signatures are verified as part of the consensus payload verification in SuiTxValidator
+        // Signatures are verified as part of the consensus payload verification in SuiTxValidator,
+        // except that of CheckpointSignatureV3, which the checkpoint aggregator verifies.
         match transaction.transaction.external_kind() {
             // CertifiedTransaction and UserTransaction (v1) are deprecated and
             // rejected by SuiTxValidator; kept in the match for exhaustiveness.
@@ -3180,6 +3181,15 @@ impl AuthorityPerEpochStore {
                         "CheckpointSignature authority {} does not match its author from consensus {}",
                         data.summary.auth_sig().authority,
                         transaction.certificate_author_index
+                    );
+                    return None;
+                }
+            }
+            Some(ConsensusTransactionKind::CheckpointSignatureV3(data)) => {
+                if transaction.sender_authority() != data.bls_sig.authority {
+                    warn!(
+                        "CheckpointSignatureV3 authority {} does not match its author from consensus {}",
+                        data.bls_sig.authority, transaction.certificate_author_index
                     );
                     return None;
                 }

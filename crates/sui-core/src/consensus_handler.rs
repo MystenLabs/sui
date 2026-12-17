@@ -42,9 +42,7 @@ use sui_types::{
         TrustedExecutableTransaction, VerifiedExecutableTransaction,
         VerifiedExecutableTransactionWithAliases,
     },
-    messages_checkpoint::{
-        CheckpointSequenceNumber, CheckpointSignatureMessage, CheckpointTimestamp,
-    },
+    messages_checkpoint::{CheckpointSequenceNumber, CheckpointTimestamp},
     messages_consensus::{
         AuthorityCapabilitiesV2, AuthorityIndex, ConsensusDeterminedVersionAssignments,
         ConsensusPosition, ConsensusTransaction, ConsensusTransactionKey, ConsensusTransactionKind,
@@ -78,7 +76,7 @@ use crate::{
     },
     checkpoints::{
         CheckpointHeight, CheckpointRoots, CheckpointService, CheckpointServiceNotify,
-        PendingCheckpoint, PendingCheckpointInfo,
+        PendingCheckpoint, PendingCheckpointInfo, ReceivedCheckpointSignature,
     },
     consensus_throughput_calculator::ConsensusThroughputCalculator,
     consensus_types::consensus_output_api::{ConsensusCommitAPI, ParsedTransaction},
@@ -1049,7 +1047,7 @@ struct CommitHandlerInput {
     user_transactions: Vec<VerifiedExecutableTransactionWithAliases>,
     capability_notifications: Vec<AuthorityCapabilitiesV2>,
     execution_time_observations: Vec<ExecutionTimeObservation>,
-    checkpoint_signature_messages: Vec<CheckpointSignatureMessage>,
+    checkpoint_signature_messages: Vec<ReceivedCheckpointSignature>,
     randomness_dkg_messages: Vec<(AuthorityName, Vec<u8>)>,
     randomness_dkg_confirmations: Vec<(AuthorityName, Vec<u8>)>,
     end_of_publish_transactions: Vec<AuthorityName>,
@@ -2495,11 +2493,11 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 
     fn process_checkpoint_signature_messages(
         &self,
-        checkpoint_signature_messages: Vec<CheckpointSignatureMessage>,
+        checkpoint_signature_messages: Vec<ReceivedCheckpointSignature>,
     ) {
         for checkpoint_signature_message in checkpoint_signature_messages {
             self.checkpoint_service
-                .notify_checkpoint_signature(&checkpoint_signature_message)
+                .notify_checkpoint_signature(checkpoint_signature_message)
                 .expect("db error");
         }
     }
@@ -3037,6 +3035,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         // These are the message types that are still processed even if !should_accept_consensus_certs()
                         ConsensusTransactionKind::CheckpointSignature(_)
                         | ConsensusTransactionKind::CheckpointSignatureV2(_)
+                        | ConsensusTransactionKind::CheckpointSignatureV3(_)
                         | ConsensusTransactionKind::RandomnessStateUpdate(_, _)
                         | ConsensusTransactionKind::RandomnessDkgMessage(_, _)
                         | ConsensusTransactionKind::RandomnessDkgConfirmation(_, _) => ()
@@ -3549,7 +3548,14 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         ) => {
                             commit_handler_input
                                 .checkpoint_signature_messages
-                                .push(*checkpoint_signature_message);
+                                .push((*checkpoint_signature_message).into());
+                        }
+                        ConsensusTransactionKind::CheckpointSignatureV3(
+                            checkpoint_signature_message,
+                        ) => {
+                            commit_handler_input
+                                .checkpoint_signature_messages
+                                .push((*checkpoint_signature_message).into());
                         }
                         ConsensusTransactionKind::UpdateTransactionDenyConfig(msg) => {
                             commit_handler_input
@@ -3802,6 +3808,7 @@ pub(crate) fn classify(transaction: &ConsensusTransaction) -> &'static str {
         ConsensusTransactionKind::CertifiedTransaction(_) => "_deprecated_certificate",
         ConsensusTransactionKind::CheckpointSignature(_) => "checkpoint_signature",
         ConsensusTransactionKind::CheckpointSignatureV2(_) => "checkpoint_signature",
+        ConsensusTransactionKind::CheckpointSignatureV3(_) => "checkpoint_signature",
         ConsensusTransactionKind::EndOfPublish(_) => "end_of_publish",
         ConsensusTransactionKind::CapabilityNotification(_) => "capability_notification",
         ConsensusTransactionKind::CapabilityNotificationV2(_) => "capability_notification_v2",
@@ -4102,8 +4109,8 @@ mod tests {
         gas::GasCostSummary,
         message_envelope::Message,
         messages_checkpoint::{
-            CheckpointContents, CheckpointSignatureMessage, CheckpointSummary,
-            SignedCheckpointSummary,
+            CheckpointContents, CheckpointSignatureMessage, CheckpointSignatureMessageV3,
+            CheckpointSummary, SignedCheckpointSummary,
         },
         messages_consensus::ConsensusTransaction,
         object::Object,
@@ -5782,7 +5789,9 @@ mod tests {
         telemetry_subscribers::init_for_testing();
 
         let network_config =
-            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir().build();
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(std::num::NonZeroUsize::new(2).unwrap())
+                .build();
         let state = TestAuthorityBuilder::new()
             .with_network_config(&network_config, 0)
             .build()
@@ -5791,9 +5800,10 @@ mod tests {
         let epoch_store = state.epoch_store_for_testing().clone();
         let consensus_committee = epoch_store.epoch_start_state().get_consensus_committee();
 
-        // Create a different authority than our test authority
+        // Another member of the committee than our test authority
         use fastcrypto::traits::KeyPair;
-        let (_, wrong_keypair) = sui_types::crypto::get_authority_key_pair();
+        use sui_types::crypto::{AuthoritySignature, Signer};
+        let wrong_keypair = network_config.validator_configs()[1].protocol_key_pair();
         let wrong_authority: AuthorityName = wrong_keypair.public().into();
 
         // Create EndOfPublish transaction with mismatched authority
@@ -5822,13 +5832,14 @@ mod tests {
 
         // Create a signed checkpoint with the wrong authority
         let mismatched_checkpoint_signed =
-            SignedCheckpointSummary::new(epoch, summary.clone(), &wrong_keypair, wrong_authority);
+            SignedCheckpointSummary::new(epoch, summary.clone(), wrong_keypair, wrong_authority);
         let mismatched_checkpoint_digest = mismatched_checkpoint_signed.data().digest();
         let mismatched_checkpoint =
             ConsensusTransaction::new_checkpoint_signature_message_v2(CheckpointSignatureMessage {
                 summary: mismatched_checkpoint_signed,
             });
 
+        let v3_summary = summary.clone();
         // Create a valid checkpoint signature with correct authority
         let valid_checkpoint_signed =
             SignedCheckpointSummary::new(epoch, summary, &*state.secret, state.name);
@@ -5838,16 +5849,30 @@ mod tests {
                 summary: valid_checkpoint_signed,
             });
 
+        let v3_message = |signer: &dyn Signer<AuthoritySignature>, authority| {
+            ConsensusTransaction::new_checkpoint_signature_message_v3(
+                CheckpointSignatureMessageV3::new(epoch, &v3_summary, signer, authority),
+            )
+        };
+        let mismatched_v3 = v3_message(wrong_keypair, wrong_authority);
+        let valid_v3 = v3_message(&*state.secret, state.name);
+
         let to_tx = |ct: &ConsensusTransaction| Transaction::new(bcs::to_bytes(ct).unwrap());
 
+        let author = epoch_store
+            .committee()
+            .authority_index(&state.name)
+            .unwrap();
         // Create a block with both valid and invalid transactions
         let block = VerifiedBlock::new_for_test(
-            TestBlock::new(100, 0)
+            TestBlock::new(100, author)
                 .set_transactions(vec![
                     to_tx(&mismatched_eop),
                     to_tx(&valid_eop),
                     to_tx(&mismatched_checkpoint),
                     to_tx(&valid_checkpoint),
+                    to_tx(&mismatched_v3),
+                    to_tx(&valid_v3),
                 ])
                 .build(),
         );
@@ -5927,6 +5952,15 @@ mod tests {
                 .unwrap(),
             "Mismatched CheckpointSignature should NOT have been processed (filtered by verify_consensus_transaction)"
         );
+
+        for (message, processed) in [(&valid_v3, true), (&mismatched_v3, false)] {
+            assert_eq!(
+                epoch_store
+                    .is_consensus_message_processed(&SK::External(message.key()))
+                    .unwrap(),
+                processed
+            );
+        }
     }
 
     /// Committed deny-config updates are applied by the commit handler even though the

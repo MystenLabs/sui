@@ -24,6 +24,7 @@ use sui_types::base_types::AuthorityName;
 use sui_types::{
     base_types::{ObjectID, ObjectRef},
     error::{SuiError, SuiErrorKind, SuiResult, UserInputError},
+    messages_checkpoint::CheckpointSignatureMessageV3,
     messages_consensus::{
         ConsensusPosition, ConsensusTransaction, ConsensusTransactionKind,
         SharedTransactionDenyConfig,
@@ -35,8 +36,46 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::{
     authority::{AuthorityState, authority_per_epoch_store::AuthorityPerEpochStore},
-    checkpoints::CheckpointServiceNotify,
+    checkpoints::{CheckpointServiceNotify, ReceivedCheckpointSignature},
 };
+
+/// The BLS signature is not verified here, because the signed summary may not be built yet. So the
+/// signer must be the proposer of the block. Otherwise a validator could send invalid signatures in
+/// the name of another validator, and the aggregator would then ignore the valid one.
+fn check_checkpoint_signature_v3(
+    epoch_store: &AuthorityPerEpochStore,
+    message: &CheckpointSignatureMessageV3,
+    proposer: u32,
+) -> SuiResult {
+    if !epoch_store.protocol_config().checkpoint_signature_v3() {
+        return Err(SuiErrorKind::UnexpectedMessage(
+            "CheckpointSignatureV3 is not supported by current protocol version".to_string(),
+        )
+        .into());
+    }
+    if message.bls_sig.epoch != epoch_store.epoch() {
+        return Err(SuiErrorKind::WrongEpoch {
+            expected_epoch: epoch_store.epoch(),
+            actual_epoch: message.bls_sig.epoch,
+        }
+        .into());
+    }
+    if epoch_store.committee().authority_by_index(proposer) != Some(&message.bls_sig.authority) {
+        return Err(SuiErrorKind::UnexpectedMessage(format!(
+            "CheckpointSignatureV3 authority {} is not the block author {proposer}",
+            message.bls_sig.authority
+        ))
+        .into());
+    }
+    // TODO: accept this behind a protocol flag once validators have post-quantum protocol keys.
+    if message.pq_sig.is_some() {
+        return Err(SuiErrorKind::UnexpectedMessage(
+            "CheckpointSignatureV3 must not have a post-quantum signature".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// Validates transactions from consensus and votes on whether to execute the transactions
 /// based on their validity and the current state of the authority.
@@ -75,7 +114,7 @@ impl SuiTxValidator {
         let epoch_store = &self.epoch_store;
         // Consensus authority indices and Sui committee indices use the same ordering.
         let proposer = block_ref.author.value_u32();
-        let mut ckpt_messages = Vec::new();
+        let mut ckpt_messages: Vec<ReceivedCheckpointSignature> = Vec::new();
         let mut ckpt_batch = Vec::new();
         for tx in txs.iter() {
             match tx {
@@ -93,8 +132,12 @@ impl SuiTxValidator {
                     .into());
                 }
                 ConsensusTransactionKind::CheckpointSignatureV2(signature) => {
-                    ckpt_messages.push(signature.as_ref());
+                    ckpt_messages.push(signature.as_ref().clone().into());
                     ckpt_batch.push(&signature.summary);
+                }
+                ConsensusTransactionKind::CheckpointSignatureV3(signature) => {
+                    check_checkpoint_signature_v3(epoch_store, signature, proposer)?;
+                    ckpt_messages.push(signature.as_ref().clone().into());
                 }
                 ConsensusTransactionKind::RandomnessDkgMessage(_, bytes) => {
                     if bytes.len() > dkg_v1::DKG_MESSAGES_MAX_SIZE {
@@ -225,7 +268,7 @@ impl SuiTxValidator {
         crate::signature_verifier::batch_verify_checkpoints(epoch_store.committee(), &ckpt_batch)
             .tap_err(|e| warn!("batch verification error: {}", e))?;
 
-        // All checkpoint sigs have been verified, forward them to the checkpoint service
+        // The V2 signatures have been verified. The checkpoint service verifies the V3 signatures.
         for ckpt in ckpt_messages {
             self.checkpoint_service.notify_checkpoint_signature(ckpt)?;
         }
@@ -574,6 +617,7 @@ mod tests {
     use std::collections::HashSet;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use consensus_config::AuthorityIndex;
     use consensus_core::TransactionVerifier as _;
@@ -583,12 +627,14 @@ mod tests {
     use sui_macros::sim_test;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::crypto::deterministic_random_account_key;
-    use sui_types::error::{SuiErrorKind, UserInputError};
+    use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
     use sui_types::messages_checkpoint::{
-        CheckpointContents, CheckpointSignatureMessage, CheckpointSummary, SignedCheckpointSummary,
+        CheckpointContents, CheckpointSignatureMessage, CheckpointSignatureMessageV3,
+        CheckpointSummary, SignedCheckpointSummary,
     };
     use sui_types::messages_consensus::ConsensusPosition;
+    use sui_types::pq_sign_info::{MerkleProof, PqSignInfo};
     use sui_types::{
         base_types::{ExecutionDigests, ObjectID, ObjectRef},
         crypto::Ed25519SuiSignature,
@@ -608,7 +654,9 @@ mod tests {
     use crate::authority::ExecutionEnv;
     use crate::{
         authority::test_authority_builder::TestAuthorityBuilder,
-        checkpoints::CheckpointServiceNoop,
+        checkpoints::{
+            CheckpointServiceNoop, CheckpointServiceNotify, ReceivedCheckpointSignature,
+        },
         consensus_adapter::consensus_tests::{
             test_gas_objects, test_user_transaction, test_user_transaction_with_expiration,
             test_user_transactions,
@@ -868,6 +916,100 @@ mod tests {
 
         let res = validator.verify_batch(&BlockRef::MIN, &[&bytes]);
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[derive(Default)]
+    struct CountingCheckpointService(AtomicUsize);
+
+    impl CheckpointServiceNotify for CountingCheckpointService {
+        fn notify_checkpoint_signature(&self, _: ReceivedCheckpointSignature) -> SuiResult {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn notify_checkpoint(&self) -> SuiResult {
+            Ok(())
+        }
+    }
+
+    #[sim_test]
+    async fn checkpoint_signature_v3_validation() {
+        let network_config =
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(NonZeroUsize::new(2).unwrap())
+                .build();
+        let summary = CheckpointSummary::new(
+            &ProtocolConfig::get_for_max_version_UNSAFE(),
+            0,
+            0,
+            0,
+            &CheckpointContents::new_with_digests_only_for_tests([ExecutionDigests::random()]),
+            None,
+            Default::default(),
+            None,
+            0,
+            Vec::new(),
+            Vec::new(),
+        );
+        let keypair = network_config.validator_configs()[0].protocol_key_pair();
+        let valid =
+            CheckpointSignatureMessageV3::new(0, &summary, keypair, keypair.public().into());
+
+        let mut wrong_epoch = valid.clone();
+        wrong_epoch.bls_sig.epoch = 1;
+        let other_keypair = network_config.validator_configs()[1].protocol_key_pair();
+        let wrong_author = CheckpointSignatureMessageV3::new(
+            0,
+            &summary,
+            other_keypair,
+            other_keypair.public().into(),
+        );
+        let mut with_pq_sig = valid.clone();
+        with_pq_sig.pq_sig = Some(PqSignInfo {
+            epoch: 0,
+            authority_index: 0,
+            scheme: 0,
+            merkle_proof: MerkleProof {
+                leaf_index: 0,
+                path: vec![],
+            },
+            signature: vec![],
+        });
+
+        for enabled in [true, false] {
+            let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+            config.set_checkpoint_signature_v3_for_testing(enabled);
+            let state = TestAuthorityBuilder::new()
+                .with_network_config(&network_config, 0)
+                .with_protocol_config(config)
+                .build()
+                .await;
+            let checkpoint_service = Arc::new(CountingCheckpointService::default());
+            let validator = SuiTxValidator::new(
+                state.clone(),
+                state.epoch_store_for_testing().clone(),
+                checkpoint_service.clone(),
+                SuiTxValidatorMetrics::new(&Default::default()),
+            );
+            let author = state
+                .epoch_store_for_testing()
+                .committee()
+                .authority_index(&state.name)
+                .unwrap();
+            let block = BlockRef::new(1, AuthorityIndex::new_for_test(author), BlockDigest::MIN);
+            let verify = |message: &CheckpointSignatureMessageV3| {
+                let tx = ConsensusTransaction::new_checkpoint_signature_message_v3(message.clone());
+                validator.verify_batch(&block, &[&bcs::to_bytes(&tx).unwrap()])
+            };
+            assert_eq!(verify(&valid).is_ok(), enabled);
+            for invalid in [&wrong_epoch, &wrong_author, &with_pq_sig] {
+                assert!(verify(invalid).is_err());
+            }
+            assert_eq!(
+                checkpoint_service.0.load(Ordering::Relaxed),
+                usize::from(enabled)
+            );
+        }
     }
 
     #[sim_test]
