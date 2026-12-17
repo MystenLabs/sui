@@ -92,9 +92,10 @@ pub struct NodeConfig {
     /// If the epoch closes early and peers refuse the node, restart it with the new key as its only
     /// key. After that epoch, make the new key the `pq-network-key` and remove it here.
     ///
-    /// Consensus uses `pq-network-key` only, and takes no replaced key. Once it holds validators to
-    /// the keys on record, swap the two keys and restart when the new key takes effect. The p2p
-    /// network works with either order.
+    /// Consensus shows whichever of the two keys is on record for the node in each epoch, and
+    /// takes no replaced key. A node restored from a database older than a rotation replays
+    /// epochs in which the old key is on record, and warns of a key mismatch for each of them
+    /// unless the old key is still configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_pq_network_key: Option<PqNetworkKeyWithPath>,
 
@@ -1187,6 +1188,15 @@ impl NodeConfig {
         self.next_pq_network_key
             .as_ref()
             .map(PqNetworkKeyWithPath::network_key)
+    }
+
+    /// `pq-network-key` and `next-pq-network-key`, the keys this node can show.
+    pub fn pq_network_keys(&self) -> Vec<consensus_config::PqNetworkKey> {
+        [&self.pq_network_key, &self.next_pq_network_key]
+            .into_iter()
+            .flatten()
+            .map(PqNetworkKeyWithPath::network_key)
+            .collect()
     }
 
     pub fn protocol_public_key(&self) -> AuthorityPublicKeyBytes {
@@ -2329,6 +2339,7 @@ mod tests {
     use std::time::Duration;
 
     use consensus_config::PqNetworkKey;
+    use fastcrypto::encoding::{Base64, Encoding};
     use fastcrypto::traits::KeyPair;
     use rand::{SeedableRng, rngs::StdRng};
     use sui_keys::keypair_file::{write_authority_keypair_to_file, write_keypair_to_file};
@@ -2343,7 +2354,6 @@ mod tests {
         WorkerKeyPair, WorkerKeyPairLocation, WorkerKeyPairWithPath, decode_seed,
     };
     use crate::NodeConfig;
-    use fastcrypto::encoding::{Base64, Encoding};
     use fastcrypto::traits::EncodeDecodeBase64;
 
     #[test]
@@ -2687,6 +2697,22 @@ mod tests {
     fn pq_network_key_debug_hides_the_seed() {
         let key = PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new([7; 32]));
         assert_eq!(format!("{:#?}", key), "MlDsa44(..)");
+    }
+
+    #[test]
+    fn pq_network_keys_lists_the_current_key_then_the_next() {
+        let config = fullnode_template_with(&format!(
+            "pq-network-key:\n  ml-dsa-44:\n    value: {PQ_SEED}\n\
+             next-pq-network-key:\n  ml-dsa-44:\n    value: {}\n",
+            *SeedWithPath::encode(&[8; 32])
+        ));
+        let seeds: Vec<_> = config
+            .pq_network_keys()
+            .into_iter()
+            .map(|PqNetworkKey::MlDsa44(seed)| seed)
+            .collect();
+        assert_eq!(seeds, vec![[7; 32], [8; 32]]);
+        assert_eq!(pq_seed(&config), Some([7; 32]));
     }
 
     fn double_worker_key() -> Ed25519FnDsa512KeyPair {

@@ -71,4 +71,5 @@ jemalloc = ["tikv-jemallocator"]
 testing = []
 
 [dev-dependencies]
+sui-swarm-config.workspace = true
 tempfile.workspace = true

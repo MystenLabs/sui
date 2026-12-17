@@ -1,9 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use sui_macros::sim_test;
 
+use consensus_config::{PqNetworkKey, local_committee_and_keys};
 use fastcrypto::traits::KeyPair;
 use futures::FutureExt;
 use mysten_metrics::RegistryService;
@@ -19,7 +20,10 @@ use crate::{
     authority::{AuthorityState, test_authority_builder::TestAuthorityBuilder},
     checkpoints::{CheckpointMetrics, CheckpointService, CheckpointServiceNoop},
     consensus_handler::ConsensusHandlerInitializer,
-    consensus_manager::{ConsensusManager, UpdatableConsensusClient},
+    consensus_manager::{
+        ConsensusManager, PqNetworkKeyProblem, UpdatableConsensusClient, pq_network_key_on_record,
+        pq_network_key_problem, pq_network_public_key,
+    },
     consensus_validator::{SuiTxValidator, SuiTxValidatorMetrics},
     global_state_hasher::GlobalStateHasher,
 };
@@ -346,4 +350,69 @@ async fn test_consensus_active_address_source_metric() {
         Some(AddressSource::DEFAULT_ADDRESS_SOURCE_CODE),
         "with no override, the default address is in use"
     );
+}
+
+#[test]
+fn shows_the_configured_pq_network_key_on_record() {
+    let (committee, keys) = local_committee_and_keys(0, vec![1; 4]);
+    let own = keys[0].0.public();
+    let peer = keys[1].0.public();
+    let current = PqNetworkKey::MlDsa44([1; 32]);
+    let next = PqNetworkKey::MlDsa44([2; 32]);
+    let configured = [current.clone(), next.clone()];
+    let shown = |recorded: Vec<(consensus_config::NetworkPublicKey, &PqNetworkKey)>| {
+        let recorded: BTreeMap<_, _> = recorded
+            .into_iter()
+            .map(|(network_key, key)| (network_key, pq_network_public_key(key)))
+            .collect();
+        let committee = committee.clone().with_pq_network_keys(&recorded);
+        pq_network_key_on_record(&committee, &own, &configured)
+            .map(|PqNetworkKey::MlDsa44(seed)| seed)
+    };
+
+    assert_eq!(shown(vec![(own.clone(), &current)]), Some([1; 32]));
+    assert_eq!(shown(vec![(own.clone(), &next)]), Some([2; 32]));
+    assert_eq!(
+        shown(vec![(own.clone(), &PqNetworkKey::MlDsa44([3; 32]))]),
+        None
+    );
+    assert_eq!(shown(vec![(peer, &next)]), None);
+    assert_eq!(shown(vec![]), None);
+}
+
+#[test]
+fn reports_pq_network_key_problems() {
+    let (committee, keys) = local_committee_and_keys(0, vec![1; 4]);
+    let own = keys[0].0.public();
+    let (_, outside) = local_committee_and_keys(0, vec![1; 5]);
+    let outside = outside[4].0.public();
+    let recorded = committee.clone().with_pq_network_keys(&BTreeMap::from([(
+        own.clone(),
+        pq_network_public_key(&PqNetworkKey::MlDsa44([1; 32])),
+    )]));
+    let problem = |committee, network_key, shown, auth, auth_only| {
+        pq_network_key_problem(committee, network_key, shown, auth, auth_only)
+    };
+
+    // A record that the validator holds is never a problem.
+    for (auth, auth_only) in [(false, false), (true, false), (true, true)] {
+        assert_eq!(problem(&recorded, &own, true, auth, auth_only), None);
+    }
+    // A record that it doesn't hold is one whether or not tls_pq_auth is on yet.
+    for (auth, auth_only) in [(false, false), (true, false), (true, true)] {
+        assert_eq!(
+            problem(&recorded, &own, false, auth, auth_only),
+            Some(PqNetworkKeyProblem::RecordNotHeld)
+        );
+    }
+    // No record is one only under tls_pq_auth_only, which needs tls_pq_auth.
+    assert_eq!(problem(&committee, &own, false, false, false), None);
+    assert_eq!(problem(&committee, &own, false, true, false), None);
+    assert_eq!(problem(&committee, &own, false, false, true), None);
+    assert_eq!(
+        problem(&committee, &own, false, true, true),
+        Some(PqNetworkKeyProblem::NoRecordUnderAuthOnly)
+    );
+    // A node whose network key is not in the committee has no record to compare.
+    assert_eq!(problem(&committee, &outside, false, true, true), None);
 }
