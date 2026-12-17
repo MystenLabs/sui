@@ -1106,11 +1106,6 @@ fn sampled_quorum_counts_seats() {
     );
     cert.verify_secure_sampled(&other(), &committee, &subcommittee)
         .unwrap_err();
-    for signature in &inside {
-        signature
-            .verify_secure_sampled(&data(), &committee, &subcommittee)
-            .unwrap();
-    }
 
     // One seat is below the threshold of two.
     for signers in [&inside[..1], &[inside[0].clone(), inside[0].clone()]] {
@@ -1158,11 +1153,6 @@ fn sampled_quorum_rejects_outsiders() {
 
     // The outsider's signature is valid, but it does not count.
     outside[0].verify_secure(&data(), &committee).unwrap();
-    check(
-        outside[0]
-            .verify_secure_sampled(&data(), &committee, &subcommittee)
-            .unwrap_err(),
-    );
 
     // The two signers hold 5000 stake, which is not a quorum of stake.
     let signers = vec![inside[0].clone(), outside[0].clone()];
@@ -1240,9 +1230,6 @@ fn sampled_quorum_needs_matching_epoch() {
     for error in [
         cert.verify_secure_sampled(&data(), &next_committee, &subcommittee)
             .unwrap_err(),
-        signatures[0]
-            .verify_secure_sampled(&data(), &next_committee, &subcommittee)
-            .unwrap_err(),
         PqQuorumSignInfo::new_from_sign_infos_sampled(signatures, &next_committee, &subcommittee)
             .unwrap_err(),
     ] {
@@ -1272,7 +1259,7 @@ fn checkpoint_subcommittee_uses_sequence_number() {
     let checkpoint = summary(sequence_number);
     let (committee, signatures) = setup_with(0, &checkpoint, vec![2500; 4]);
     let subcommittee = committee.subcommittee(sequence_number).unwrap();
-    let (inside, outside) = split_by_seat(&subcommittee, &signatures);
+    let (inside, _) = split_by_seat(&subcommittee, &signatures);
     // Two members hold 5000 stake, so the certificate does not meet the stake rule.
     let signers = inside[..2].to_vec();
 
@@ -1290,12 +1277,6 @@ fn checkpoint_subcommittee_uses_sequence_number() {
         matches!(error.as_inner(), SuiErrorKind::CertificateRequiresQuorum),
         "{error:?}"
     );
-    PqSignedCheckpointSummary::new_from_data_and_sig(checkpoint.clone(), inside[0].clone())
-        .verify_authority_signatures_sampled(&committee, &subcommittee)
-        .unwrap();
-    PqSignedCheckpointSummary::new_from_data_and_sig(checkpoint.clone(), outside[0].clone())
-        .verify_authority_signatures_sampled(&committee, &subcommittee)
-        .unwrap_err();
 
     // The certificate does not meet a rule that needs every seat of a larger subcommittee, which
     // draws all four members.
@@ -1330,13 +1311,6 @@ fn checkpoint_subcommittee_uses_sequence_number() {
         "{error:?}"
     );
     let error = cert
-        .verify_authority_signatures_sampled(&committee, &other_subcommittee)
-        .unwrap_err();
-    assert!(
-        matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(e) if e.contains("drawn with seed")),
-        "{error:?}"
-    );
-    let error = PqSignedCheckpointSummary::new_from_data_and_sig(checkpoint, inside[0].clone())
         .verify_authority_signatures_sampled(&committee, &other_subcommittee)
         .unwrap_err();
     assert!(
@@ -1460,7 +1434,7 @@ fn sampled_quorum_seats_of_keyless_members_cannot_sign() {
             .to_string();
     assert!(error.contains("has no ML-DSA-44 key"), "{error}");
     let error = inside[0]
-        .verify_secure_sampled(&data(), &partial, &subcommittee)
+        .verify_secure(&data(), &partial)
         .unwrap_err()
         .to_string();
     assert!(error.contains("has no ML-DSA-44 key"), "{error}");
@@ -1481,7 +1455,7 @@ fn sampled_quorum_rejects_zero_stake_signers() {
         .subcommittee(0)
         .unwrap();
     let error = signatures[0]
-        .verify_secure_sampled(&data(), &committee, &subcommittee)
+        .verify_secure(&data(), &committee)
         .unwrap_err();
     assert!(
         matches!(error.as_inner(), SuiErrorKind::UnknownSigner { .. }),
@@ -1571,40 +1545,6 @@ fn stake_fallback_threshold_is_inclusive() {
 }
 
 #[test]
-fn sampled_signature_checks_epoch_and_scheme() {
-    let (committee, signatures) = setup();
-    let (_, old_signatures) = setup_with(1, &data(), vec![2500; 4]);
-    let subcommittee = committee
-        .with_quorum(SampledQuorum {
-            size: 1,
-            threshold: 1,
-        })
-        .subcommittee(0)
-        .unwrap();
-    for signature in &old_signatures {
-        let error = signature
-            .verify_secure_sampled(&data(), &committee, &subcommittee)
-            .unwrap_err();
-        assert!(
-            matches!(error.as_inner(), SuiErrorKind::WrongEpoch { .. }),
-            "{error:?}"
-        );
-    }
-    let subcommittee = committee
-        .with_quorum(SampledQuorum {
-            size: 64,
-            threshold: 1,
-        })
-        .subcommittee(0)
-        .unwrap();
-    assert_eq!(subcommittee.seats().count(), 4);
-    for mut signature in signatures {
-        signature.scheme = SignatureScheme::BLS12381.flag();
-        assert_scheme_error(signature.verify_secure_sampled(&data(), &committee, &subcommittee));
-    }
-}
-
-#[test]
 fn end_of_epoch_checkpoint_needs_stake_quorum() {
     let (committee, _) = setup();
     let sequence_number = seed_with_outsider(&committee, SAMPLED, 1);
@@ -1626,7 +1566,7 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
     };
     let (committee, signatures) = setup_with(0, &checkpoint, vec![2500; 4]);
     let subcommittee = committee.subcommittee(sequence_number).unwrap();
-    let (inside, outside) = split_by_seat(&subcommittee, &signatures);
+    let (inside, _) = split_by_seat(&subcommittee, &signatures);
 
     // Two members hold the threshold of seats but only 5000 stake.
     let error = PqCertifiedCheckpointSummary::new_sampled(
@@ -1670,12 +1610,6 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
             stake_cert
                 .verify_authority_signatures_sampled(&committee, wrong)
                 .unwrap_err(),
-            PqSignedCheckpointSummary::new_from_data_and_sig(
-                checkpoint.clone(),
-                outside[0].clone(),
-            )
-            .verify_authority_signatures_sampled(&committee, wrong)
-            .unwrap_err(),
         ] {
             assert!(
                 matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(_)),
@@ -1720,10 +1654,6 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
     )
     .verify_authority_signatures_sampled(&committee, &subcommittee)
     .unwrap();
-    // A member without a seat can sign, because the certificate needs stake.
-    PqSignedCheckpointSummary::new_from_data_and_sig(checkpoint, outside[0].clone())
-        .verify_authority_signatures_sampled(&committee, &subcommittee)
-        .unwrap();
 }
 
 #[test]
@@ -1866,22 +1796,16 @@ fn sampled_checkpoint_epoch_must_match_signatures() {
         })
         .subcommittee(1)
         .unwrap();
-    for error in [
-        PqCertifiedCheckpointSummary::new_from_data_and_sig(
-            summary.clone(),
-            certify(&committee, &signatures),
-        )
-        .verify_authority_signatures_sampled(&committee, &subcommittee)
-        .unwrap_err(),
-        PqSignedCheckpointSummary::new_from_data_and_sig(summary, signatures[3].clone())
-            .verify_authority_signatures_sampled(&committee, &subcommittee)
-            .unwrap_err(),
-    ] {
-        assert!(
-            matches!(error.as_inner(), SuiErrorKind::WrongEpoch { .. }),
-            "{error:?}"
-        );
-    }
+    let error = PqCertifiedCheckpointSummary::new_from_data_and_sig(
+        summary,
+        certify(&committee, &signatures),
+    )
+    .verify_authority_signatures_sampled(&committee, &subcommittee)
+    .unwrap_err();
+    assert!(
+        matches!(error.as_inner(), SuiErrorKind::WrongEpoch { .. }),
+        "{error:?}"
+    );
 }
 
 /// Returns the form of `committee` that the last checkpoint of the previous epoch commits to.

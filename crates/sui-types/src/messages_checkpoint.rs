@@ -759,7 +759,9 @@ impl PqCertifiedCheckpointSummary {
     /// This builds a certificate under the sampled rule, which `verify_authority_signatures_sampled`
     /// checks. `subcommittee` must be drawn with the sequence number of the checkpoint as the seed.
     /// The last checkpoint of an epoch needs the quorum threshold of stake. The caller must verify
-    /// each signature first.
+    /// each signature first with the stake rule, because a valid signature of a member without a
+    /// seat is needed for the stake fallback. Below the quorum threshold of stake, the caller must
+    /// leave out signers without a seat (see `Subcommittee::seats`).
     pub fn new_sampled(
         summary: CheckpointSummary,
         sign_infos: Vec<PqSignInfo>,
@@ -808,25 +810,6 @@ impl PqSignedCheckpointSummary {
     pub fn verify_authority_signatures(&self, committee: &PqCommittee) -> SuiResult {
         self.data().verify_epoch(self.auth_sig().epoch)?;
         self.auth_sig().verify_secure(self.data(), committee)
-    }
-
-    /// This also checks that the signer holds a seat in `subcommittee`, which must be drawn with
-    /// the sequence number of the checkpoint as the seed. A valid signature by a member without a
-    /// seat fails here, but it is not misbehavior, because the stake fallback needs it. The last checkpoint of an epoch needs a
-    /// certificate by stake, so any member's signature counts for it.
-    pub fn verify_authority_signatures_sampled(
-        &self,
-        committee: &PqCommittee,
-        subcommittee: &Subcommittee,
-    ) -> SuiResult {
-        self.data().verify_epoch(self.auth_sig().epoch)?;
-        self.data().verify_subcommittee_seed(subcommittee)?;
-        committee.check_subcommittee(subcommittee)?;
-        if self.data().end_of_epoch_data.is_some() {
-            return self.verify_authority_signatures(committee);
-        }
-        self.auth_sig()
-            .verify_secure_sampled(self.data(), committee, subcommittee)
     }
 }
 

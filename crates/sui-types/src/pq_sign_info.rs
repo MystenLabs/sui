@@ -431,23 +431,6 @@ impl PqSignInfo {
             .map_err(signer_error)?;
         verify_mldsa44(key, &root, &self.signature, self.epoch, authority)
     }
-
-    /// This also checks that the signer holds a seat in `subcommittee`. The caller must draw
-    /// `subcommittee` with the seed of the signed message. A valid signature by a member without a
-    /// seat fails here, but it is not misbehavior, because the stake fallback needs it.
-    pub(crate) fn verify_secure_sampled<T: BcsSignable>(
-        &self,
-        data: &T,
-        committee: &PqCommittee,
-        subcommittee: &Subcommittee,
-    ) -> SuiResult {
-        // The seat check is cheap, so it runs before the signature is verified.
-        committee.check_epoch(self.epoch)?;
-        committee.check_subcommittee(subcommittee)?;
-        committee.stake(self.authority_index)?;
-        subcommittee.seats_by_index(committee, self.authority_index)?;
-        self.verify_secure(data, committee)
-    }
 }
 
 /// This holds the signatures of a quorum of authorities.
