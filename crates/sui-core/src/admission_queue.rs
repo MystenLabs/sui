@@ -82,11 +82,50 @@ pub fn owned_object_conflict_error(object_id: ObjectID) -> SuiError {
     SuiErrorKind::OwnedObjectConflict { object_id }.into()
 }
 
+/// How an entry is ordered in the queue. Variants are declared in ascending order, so a
+/// `Fastlane` entry is popped before every `Regular` entry, is never evicted by one, and
+/// outbids one on an owned gas object that both consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubmissionPriority {
+    Regular,
+    Fastlane,
+}
+
+/// An entry's position in the queue, compared by priority and then by gas price. Entries of
+/// equal rank are FIFO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Rank {
+    pub priority: SubmissionPriority,
+    pub gas_price: u64,
+}
+
+impl Rank {
+    const LOWEST: Rank = Rank {
+        priority: SubmissionPriority::Regular,
+        gas_price: 0,
+    };
+    const LOWEST_FASTLANE: Rank = Rank {
+        priority: SubmissionPriority::Fastlane,
+        gas_price: 0,
+    };
+}
+
 pub trait AdmissionQueueEntry {
+    /// The transactions' gas price. The value must not change while the entry is queued.
     fn gas_price(&self) -> u64;
+    /// The value must not change while the entry is queued.
+    fn priority(&self) -> SubmissionPriority {
+        SubmissionPriority::Regular
+    }
+    fn rank(&self) -> Rank {
+        Rank {
+            priority: self.priority(),
+            gas_price: self.gas_price(),
+        }
+    }
     fn transaction_keys(&self) -> impl Iterator<Item = ConsensusTransactionKey>;
     /// Keys this entry is deduped on, sorted with duplicates removed: two queued entries
-    /// sharing one can never both execute, so only the highest-priced is admitted. Both lanes
+    /// sharing one can never both execute, so only the highest-ranked is admitted. Both lanes
     /// supply [`gas_dedup_keys`], the gas payment objects being the only inputs that are
     /// unambiguously owned without a state read.
     fn dedup_keys(&self) -> &[DedupKey];
@@ -114,14 +153,13 @@ enum Outcome<E> {
     Inserted {
         /// False if an entry sharing one of the transaction keys was already queued.
         newly_inserted: bool,
-        /// The lowest-priced entries evicted to make room, cheapest first.
-        evicted: Vec<E>,
+        /// The lowest-ranked entries evicted to make room, lowest first, each with the gas
+        /// price reported to it.
+        evicted: Vec<(E, u64)>,
         /// Queued entries this entry displaced from an owned object, with that object.
         replaced: Vec<(E, ObjectID)>,
-        /// The inserted entry's gas price.
-        gas_price: u64,
     },
-    /// Rejected: evicting the entries priced below this one cannot make room. A new bid
+    /// Rejected: evicting the entries ranked below this one cannot make room. A new bid
     /// must exceed `min_gas_price`.
     Rejected { entry: E, min_gas_price: u64 },
     /// Rejected: an owned gas object this entry consumes is already pending.
@@ -153,13 +191,12 @@ impl<E: AdmissionQueueEntry> InsertOutcome<E> {
                 newly_inserted,
                 evicted,
                 replaced,
-                gas_price,
             } => {
                 for (entry, object_id) in replaced {
                     entry.notify_replaced(object_id);
                 }
-                for entry in evicted {
-                    entry.notify_evicted(gas_price);
+                for (entry, min_gas_price) in evicted {
+                    entry.notify_evicted(min_gas_price);
                 }
                 Ok(newly_inserted)
             }
@@ -321,7 +358,7 @@ impl AdmissionQueueMetrics {
             .unwrap(),
             evictions: register_int_counter_with_registry!(
                 "admission_queue_evictions",
-                "Number of entries evicted from the admission queue by higher gas price transactions",
+                "Number of entries evicted from the admission queue by higher-ranked transactions (higher gas price or fastlane priority)",
                 registry,
             )
             .unwrap(),
@@ -363,7 +400,7 @@ impl AdmissionQueueMetrics {
             .unwrap(),
             owned_object_replacements: register_int_counter_with_registry!(
                 "admission_queue_owned_object_replacements",
-                "Queued entries removed because a higher-priced transaction consumes one of their owned gas objects",
+                "Queued entries removed because a higher-ranked transaction (higher gas price or fastlane priority) consumes one of their owned gas objects",
                 registry,
             )
             .unwrap(),
@@ -520,24 +557,26 @@ impl Totals {
     }
 }
 
-/// Bounded priority queue that orders transactions by gas price. Uses a BTreeMap
-/// for efficient access at both ends: lowest gas price (for eviction) and highest
-/// gas price (for draining to consensus). Entries at the same gas price are FIFO.
+/// Bounded priority queue that orders transactions by [`Rank`]. Uses a BTreeMap for
+/// efficient access at both ends: lowest rank (for eviction) and highest rank (for draining
+/// to consensus). Entries at the same rank are FIFO.
 pub struct PriorityAdmissionQueue<E: AdmissionQueueEntry> {
     capacity: usize,
     /// When set, this caps the serialized bytes of queued entries, which is the
     /// measure the block byte limit uses. It bounds the backlog of bytes waiting
     /// to be proposed.
     byte_capacity: Option<u64>,
-    map: BTreeMap<u64, VecDeque<E>>,
+    map: BTreeMap<Rank, VecDeque<E>>,
     /// Number of queue entries per transaction key, for duplicate detection.
     queued_keys: HashMap<ConsensusTransactionKey, u32>,
-    /// Gas price of the single queued entry consuming each owned gas object, keyed by
+    /// Rank of the single queued entry consuming each owned gas object, keyed by
     /// `(id, version)`. One object is consumable by one transaction, so there is at most
-    /// one holder, and a higher bid replaces it rather than stacking; its price is all
+    /// one holder, and a higher rank replaces it rather than stacking; its rank is all
     /// the holder lookups need.
-    queued_dedup_objects: HashMap<DedupKey, u64>,
+    queued_dedup_objects: HashMap<DedupKey, Rank>,
     totals: Totals,
+    /// The subset of `totals` held by fastlane entries.
+    fastlane_totals: Totals,
     metrics: Arc<AdmissionQueueMetrics>,
 }
 
@@ -550,12 +589,13 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             queued_keys: HashMap::new(),
             queued_dedup_objects: HashMap::new(),
             totals: Totals::default(),
+            fastlane_totals: Totals::default(),
             metrics,
         }
     }
 
     /// Adds a cap on total queued serialized bytes. Entries are evicted lowest
-    /// gas price first to stay within it, on the same terms as the entry-count cap.
+    /// rank first to stay within it, on the same terms as the entry-count cap.
     pub fn with_byte_capacity(mut self, byte_capacity: Option<u64>) -> Self {
         self.byte_capacity = byte_capacity;
         self
@@ -574,33 +614,39 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     fn assert_consistent(&self) {
         let mut totals = Totals::default();
         let mut queued_keys: HashMap<ConsensusTransactionKey, u32> = HashMap::new();
-        let mut queued_dedup_objects: HashMap<DedupKey, u64> = HashMap::new();
-        for (&gas_price, deque) in &self.map {
+        let mut queued_dedup_objects: HashMap<DedupKey, Rank> = HashMap::new();
+        let mut fastlane_totals = Totals::default();
+        for (&rank, deque) in &self.map {
             assert!(!deque.is_empty());
             for entry in deque {
-                assert_eq!(entry.gas_price(), gas_price);
+                assert_eq!(entry.rank(), rank);
+                if rank.priority == SubmissionPriority::Fastlane {
+                    fastlane_totals.add(entry.byte_size() as u64);
+                }
                 totals.add(entry.byte_size() as u64);
                 for key in entry.transaction_keys() {
                     *queued_keys.entry(key).or_default() += 1;
                 }
                 for key in entry.dedup_keys() {
-                    assert!(queued_dedup_objects.insert(*key, gas_price).is_none());
+                    assert!(queued_dedup_objects.insert(*key, rank).is_none());
                 }
             }
         }
         assert_eq!(self.totals, totals);
+        assert_eq!(self.fastlane_totals, fastlane_totals);
         assert_eq!(self.queued_keys, queued_keys);
         assert_eq!(self.queued_dedup_objects, queued_dedup_objects);
     }
 
+    /// The gas price of the lowest-ranked queued entry.
     pub fn min_gas_price(&self) -> Option<u64> {
-        self.map.first_key_value().map(|(&k, _)| k)
+        self.map.first_key_value().map(|(rank, _)| rank.gas_price)
     }
 
     /// On success, returns `Ok(true)` or `Ok(false)` to indicate whether the
     /// value was newly inserted. Returns `Err` if the entry does not fit and
-    /// evicting the entries priced below it cannot make room, or if a queued
-    /// entry consumes the same owned gas object at an equal or higher price.
+    /// evicting the entries ranked below it cannot make room, or if a queued
+    /// entry consumes the same owned gas object at an equal or higher rank.
     pub fn insert(&mut self, entry: E) -> SuiResult<bool> {
         self.try_insert(entry).notify()
     }
@@ -611,95 +657,237 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     ///
     /// A newcomer must strictly outbid the queued holder of each owned gas object it
     /// consumes. The holders it outbids leave the queue if it is admitted, so their room
-    /// counts toward the room it needs. If it still does not fit, it evicts the cheapest
-    /// queued entries, FIFO within a gas price, until it fits both capacities. Only
-    /// entries priced strictly below it can be evicted. Admission is decided before any
-    /// entry is removed, so a refusal leaves the queue unchanged, including the holders,
-    /// and reports the first queued gas price at or above the entry's.
+    /// counts toward the room it needs. If it still does not fit, it evicts the lowest-ranked
+    /// queued entries, FIFO within a rank, until it fits both capacities. Only entries
+    /// ranked strictly below it can be evicted. Admission is decided before any entry is
+    /// removed, so a refusal leaves the queue unchanged, including the holders, and reports
+    /// the first queued rank at or above the entry's, as a gas price (see
+    /// `reported_min_gas_price`).
     #[track_caller]
     pub fn try_insert(&mut self, entry: E) -> InsertOutcome<E> {
+        let Ok(outcome) = self.try_insert_within_fastlane_quota(entry, None) else {
+            unreachable!("an insert without a fastlane quota is never over it");
+        };
+        outcome
+    }
+
+    /// Same as `try_insert` for a `Fastlane` entry, which must also fit within `quota_percent`
+    /// of the entry-count capacity and of the byte capacity, counting fastlane entries only.
+    /// To fit, it evicts the lowest-ranked fastlane entries below it, FIFO within a rank, so
+    /// fastlane entries outbid each other by gas price as regular entries do. Returns the entry
+    /// unchanged, with the queue unchanged, when it cannot fit within the quota. One fastlane
+    /// entry is always allowed, so a small lane or a maximum-size bundle can still get
+    /// fastlane priority. At 100% the quota does not apply.
+    #[track_caller]
+    pub fn try_insert_fastlane(
+        &mut self,
+        entry: E,
+        quota_percent: u8,
+    ) -> Result<InsertOutcome<E>, E> {
+        debug_assert_eq!(entry.priority(), SubmissionPriority::Fastlane);
+        self.try_insert_within_fastlane_quota(entry, Some(quota_percent))
+    }
+
+    #[track_caller]
+    fn try_insert_within_fastlane_quota(
+        &mut self,
+        entry: E,
+        quota_percent: Option<u8>,
+    ) -> Result<InsertOutcome<E>, E> {
         let newly_inserted = !entry
             .transaction_keys()
             .any(|key| self.queued_keys.contains_key(&key));
-        let gas_price = entry.gas_price();
+        let rank = entry.rank();
+        let quota_percent = quota_percent
+            .filter(|&percent| percent < 100 && rank.priority == SubmissionPriority::Fastlane);
 
         // A resubmission of a still-queued transaction ties against its own copy, so it is
-        // refused and the queued copy keeps its position.
-        let replaces_holders = match self.owned_conflict(entry.dedup_keys(), gas_price, false) {
+        // refused and the queued copy keeps its position. A resubmission must therefore not
+        // outrank its copy; see `contains_any_key`.
+        let replaces_holders = match self.owned_conflict(entry.dedup_keys(), rank, false) {
             Ok(replaces_holders) => replaces_holders,
             Err(object_id) => {
-                return InsertOutcome::new(Outcome::OwnedObjectConflict { entry, object_id });
+                return Ok(InsertOutcome::new(Outcome::OwnedObjectConflict {
+                    entry,
+                    object_id,
+                }));
             }
         };
+
+        let entry_bytes = entry.byte_size() as u64;
+        let fits_quota = |fastlane_freed: Totals| {
+            quota_percent.is_none_or(|percent| {
+                self.fits_fastlane_quota(percent, fastlane_freed, entry_bytes)
+            })
+        };
+        if !replaces_holders
+            && self.fits_after(Totals::default(), entry_bytes)
+            && fits_quota(Totals::default())
+        {
+            if !newly_inserted {
+                self.metrics.duplicate_inserts.inc();
+            }
+            self.push(entry, false);
+            return Ok(InsertOutcome::new(Outcome::Inserted {
+                newly_inserted,
+                evicted: Vec::new(),
+                replaced: Vec::new(),
+            }));
+        }
+
+        let (mut freed, mut fastlane_freed) = if replaces_holders {
+            self.owned_holder_totals(entry.dedup_keys())
+        } else {
+            Default::default()
+        };
+
+        // The fastlane entries to evict for the quota are counted first. They are the
+        // lowest-ranked fastlane entries that are not holders, so the capacity walk below skips
+        // as many of them before it counts any further fastlane entry.
+        let mut quota_walked = 0;
+        if quota_percent.is_some() {
+            'walk: for (&queued_rank, deque) in self.map.range(Rank::LOWEST_FASTLANE..) {
+                for queued in deque {
+                    if fits_quota(fastlane_freed) || queued_rank >= rank {
+                        break 'walk;
+                    }
+                    if replaces_holders && Self::holds_any(queued, entry.dedup_keys()) {
+                        continue;
+                    }
+                    fastlane_freed.add(queued.byte_size() as u64);
+                    freed.add(queued.byte_size() as u64);
+                    quota_walked += 1;
+                }
+            }
+            if !fits_quota(fastlane_freed) {
+                return Err(entry);
+            }
+        }
 
         if !newly_inserted {
             self.metrics.duplicate_inserts.inc();
         }
-
-        let entry_bytes = entry.byte_size() as u64;
-        if !replaces_holders && self.fits_after(Totals::default(), entry_bytes) {
-            self.push(entry, false);
-            return InsertOutcome::new(Outcome::Inserted {
-                newly_inserted,
-                evicted: Vec::new(),
-                replaced: Vec::new(),
-                gas_price,
-            });
-        }
-
-        let mut freed = if replaces_holders {
-            self.owned_holder_totals(entry.dedup_keys())
-        } else {
-            Totals::default()
-        };
         if !self.fits_bytes_after(freed, entry_bytes) {
             self.metrics.byte_capacity_bound.inc();
         }
 
         // The entries to evict are counted before any is removed, so that a refusal
         // leaves the queue unchanged. Holders are already counted in `freed` and are
-        // skipped. They are priced strictly below the entry, so once they are removed
-        // the walked entries are the cheapest ones left.
-        let mut walked = 0;
-        let mut blocking_price = None;
-        'walk: for (&price, deque) in &self.map {
+        // skipped. They rank strictly below the entry, so once they are removed the walked
+        // entries are the lowest-ranked ones left.
+        let mut regular_walked = 0;
+        let mut fastlane_walked = quota_walked;
+        let mut skip_fastlane = quota_walked;
+        let mut blocking_rank = None;
+        'walk: for (&queued_rank, deque) in &self.map {
             for queued in deque {
                 if self.fits_after(freed, entry_bytes) {
                     break 'walk;
                 }
-                if price >= gas_price {
-                    blocking_price = Some(price);
+                if queued_rank >= rank {
+                    blocking_rank = Some(queued_rank);
                     break 'walk;
                 }
                 if replaces_holders && Self::holds_any(queued, entry.dedup_keys()) {
                     continue;
                 }
+                if queued_rank.priority == SubmissionPriority::Fastlane {
+                    if skip_fastlane > 0 {
+                        skip_fastlane -= 1;
+                        continue;
+                    }
+                    fastlane_walked += 1;
+                } else {
+                    regular_walked += 1;
+                }
                 freed.add(queued.byte_size() as u64);
-                walked += 1;
             }
         }
         if !self.fits_after(freed, entry_bytes) {
             self.metrics.rejections.inc();
-            return InsertOutcome::new(Outcome::Rejected {
+            return Ok(InsertOutcome::new(Outcome::Rejected {
                 entry,
-                min_gas_price: blocking_price.unwrap_or(gas_price),
-            });
+                min_gas_price: Self::reported_min_gas_price(
+                    blocking_rank.unwrap_or(rank),
+                    rank,
+                    self.highest_regular_gas_price(),
+                ),
+            }));
         }
 
+        // Taken before any entry is removed, so that every entry evicted by one insert is
+        // told a price that was queued when it was outbid.
+        let highest_regular = self.highest_regular_gas_price();
         let replaced = if replaces_holders {
             self.remove_owned_holders(entry.dedup_keys())
         } else {
             Vec::new()
         };
-        let evicted: Vec<E> = (0..walked).map(|_| self.evict_lowest()).collect();
+        let mut evicted: Vec<(E, u64)> = Vec::with_capacity(regular_walked + fastlane_walked);
+        for from in std::iter::repeat_n(Rank::LOWEST, regular_walked)
+            .chain(std::iter::repeat_n(Rank::LOWEST_FASTLANE, fastlane_walked))
+        {
+            let entry = self.evict_lowest_from(from);
+            let min_gas_price = Self::reported_min_gas_price(rank, entry.rank(), highest_regular);
+            evicted.push((entry, min_gas_price));
+        }
         self.metrics.evictions.inc_by(evicted.len() as u64);
         self.push(entry, false);
-        InsertOutcome::new(Outcome::Inserted {
+        Ok(InsertOutcome::new(Outcome::Inserted {
             newly_inserted,
             evicted,
             replaced,
-            gas_price,
-        })
+        }))
+    }
+
+    /// Whether fastlane entries, after the ones counted in `fastlane_freed` leave and one of
+    /// `entry_bytes` is added, stay within `percent` of both capacities.
+    fn fits_fastlane_quota(&self, percent: u8, fastlane_freed: Totals, entry_bytes: u64) -> bool {
+        let len = self.fastlane_totals.len - fastlane_freed.len;
+        if len == 0 {
+            return true;
+        }
+        let within = |used: u64, capacity: u64| {
+            u128::from(used) * 100 <= u128::from(capacity) * u128::from(percent)
+        };
+        within(len as u64 + 1, self.capacity as u64)
+            && self.byte_capacity.is_none_or(|capacity| {
+                within(
+                    self.fastlane_totals.bytes - fastlane_freed.bytes + entry_bytes,
+                    capacity,
+                )
+            })
+    }
+
+    /// The gas price reported to an entry of rank `outranked` that an entry of rank
+    /// `outranker` evicted or refused. Within one priority this is the outranker's gas price.
+    /// No gas price outbids a `Fastlane` entry, so a `Regular` entry outranked by one is told
+    /// `highest_regular`, the highest queued `Regular` gas price, raised to its own.
+    fn reported_min_gas_price(
+        outranker: Rank,
+        outranked: Rank,
+        highest_regular: Option<u64>,
+    ) -> u64 {
+        debug_assert!(outranker.priority >= outranked.priority);
+        if outranker.priority == outranked.priority {
+            return outranker.gas_price;
+        }
+        highest_regular.map_or(outranked.gas_price, |price| price.max(outranked.gas_price))
+    }
+
+    fn highest_regular_gas_price(&self) -> Option<u64> {
+        self.map
+            .range(..Rank::LOWEST_FASTLANE)
+            .next_back()
+            .map(|(rank, _)| rank.gas_price)
+    }
+
+    /// Whether any of `keys` belongs to a queued entry.
+    pub fn contains_any_key<'a>(
+        &self,
+        mut keys: impl Iterator<Item = &'a ConsensusTransactionKey>,
+    ) -> bool {
+        keys.any(|key| self.queued_keys.contains_key(key))
     }
 
     /// Returns whether an entry of `entry_bytes` can be admitted after the queued
@@ -724,7 +912,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     fn owned_conflict(
         &self,
         owned: &[DedupKey],
-        gas_price: u64,
+        rank: Rank,
         tie_wins: bool,
     ) -> Result<bool, ObjectID> {
         let incumbent = owned
@@ -732,13 +920,13 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             .filter_map(|key| {
                 self.queued_dedup_objects
                     .get(key)
-                    .map(|&price| (price, key.0))
+                    .map(|&rank| (rank, key.0))
             })
-            .max_by_key(|&(price, _)| price);
-        let Some((incumbent_gas, object_id)) = incumbent else {
+            .max_by_key(|&(rank, _)| rank);
+        let Some((incumbent_rank, object_id)) = incumbent else {
             return Ok(false);
         };
-        if gas_price > incumbent_gas || (tie_wins && gas_price == incumbent_gas) {
+        if rank > incumbent_rank || (tie_wins && rank == incumbent_rank) {
             Ok(true)
         } else {
             self.metrics.owned_object_conflicts.inc();
@@ -753,9 +941,9 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             .any(|key| owned.binary_search(key).is_ok())
     }
 
-    /// Price levels of the queued holders of `owned` (sorted), ascending.
-    fn owned_holder_levels(&self, owned: &[DedupKey]) -> Vec<u64> {
-        let mut levels: Vec<u64> = owned
+    /// Rank levels of the queued holders of `owned` (sorted), ascending.
+    fn owned_holder_levels(&self, owned: &[DedupKey]) -> Vec<Rank> {
+        let mut levels: Vec<Rank> = owned
             .iter()
             .filter_map(|key| self.queued_dedup_objects.get(key))
             .copied()
@@ -765,31 +953,34 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         levels
     }
 
-    /// Counts the queued entries that consume one of `owned` (sorted).
-    fn owned_holder_totals(&self, owned: &[DedupKey]) -> Totals {
+    /// Counts the queued entries that consume one of `owned` (sorted), and separately the
+    /// fastlane entries among them.
+    fn owned_holder_totals(&self, owned: &[DedupKey]) -> (Totals, Totals) {
         let mut totals = Totals::default();
-        for gas_price in self.owned_holder_levels(owned) {
-            for entry in self.map.get(&gas_price).into_iter().flatten() {
+        let mut fastlane_totals = Totals::default();
+        for rank in self.owned_holder_levels(owned) {
+            for entry in self.map.get(&rank).into_iter().flatten() {
                 if Self::holds_any(entry, owned) {
                     totals.add(entry.byte_size() as u64);
+                    if rank.priority == SubmissionPriority::Fastlane {
+                        fastlane_totals.add(entry.byte_size() as u64);
+                    }
                 }
             }
         }
-        totals
+        (totals, fastlane_totals)
     }
 
     /// Removes every queued entry that consumes one of `owned` (sorted), returning each with
-    /// the object it lost so the caller can notify it outside the lock. Only the price levels
+    /// the object it lost so the caller can notify it outside the lock. Only the rank levels
     /// recorded for those objects are walked.
     fn remove_owned_holders(&mut self, owned: &[DedupKey]) -> Vec<(E, ObjectID)> {
         let mut removed = Vec::new();
-        for gas_price in self.owned_holder_levels(owned) {
-            // A recorded object always has its holder queued at the recorded price, so the
+        for rank in self.owned_holder_levels(owned) {
+            // A recorded object always has its holder queued at the recorded rank, so the
             // level exists while the record does; its absence means the bookkeeping drifted.
-            let Some(deque) = self.map.get_mut(&gas_price) else {
-                debug_fatal!(
-                    "owned object recorded at gas price {gas_price} has no queued entries"
-                );
+            let Some(deque) = self.map.get_mut(&rank) else {
+                debug_fatal!("owned object recorded at rank {rank:?} has no queued entries");
                 continue;
             };
             let mut source = std::mem::take(deque);
@@ -805,7 +996,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
                 }
             }
             if deque.is_empty() {
-                self.map.remove(&gas_price);
+                self.map.remove(&rank);
             }
         }
         for (entry, _) in &removed {
@@ -818,8 +1009,8 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         removed
     }
 
-    /// Pop up to `count` entries, highest gas price first.
-    /// Within the same gas price, entries are returned in FIFO order.
+    /// Pop up to `count` entries, highest rank first.
+    /// Within the same rank, entries are returned in FIFO order.
     pub fn pop_batch(&mut self, count: usize) -> Vec<E> {
         let mut remaining = count;
         self.pop_batch_while(|_| {
@@ -838,7 +1029,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         self.pop_batch(len)
     }
 
-    /// Pop entries highest gas price first (FIFO within a price level) until
+    /// Pop entries highest rank first (FIFO within a rank) until
     /// `action` returns `Stop` or the queue is exhausted. `Skip`ped entries and
     /// the entry that stopped iteration stay queued. Popped entries are returned
     /// partitioned into those the callback chose to `Include` and those to
@@ -883,7 +1074,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         (included, excluded)
     }
 
-    /// Pops, from the front of each price level, the entries for which `pred` holds,
+    /// Pops, from the front of each rank level, the entries for which `pred` holds,
     /// stopping each level at the first entry for which it does not. Within a level
     /// entries are ordered by admission time, so a predicate on age pops the aged prefix
     /// and a level with no match costs one call.
@@ -912,10 +1103,10 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     }
 
     /// Reinserts an entry that was taken for a proposal whose block was dropped, at the
-    /// front of its price level so it reclaims the position it held before being drained.
+    /// front of its rank so it reclaims the position it held before being drained.
     /// The entry-count and byte capacities are bypassed because the entry was already
     /// admitted. While it was out with the proposer a conflicting entry may have been
-    /// queued on one of its owned objects: the higher gas price wins, and a tie is kept
+    /// queued on one of its owned objects: the higher rank wins, and a tie is kept
     /// for this returning entry since it held the object first. The outcome carries any
     /// displaced entry, or this entry when it is outbid, for the caller to notify outside
     /// the lock.
@@ -924,8 +1115,7 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         let newly_inserted = !entry
             .transaction_keys()
             .any(|key| self.queued_keys.contains_key(&key));
-        let gas_price = entry.gas_price();
-        let replaced = match self.owned_conflict(entry.dedup_keys(), gas_price, true) {
+        let replaced = match self.owned_conflict(entry.dedup_keys(), entry.rank(), true) {
             Ok(true) => self.remove_owned_holders(entry.dedup_keys()),
             Ok(false) => Vec::new(),
             Err(object_id) => {
@@ -937,7 +1127,6 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
             newly_inserted,
             evicted: Vec::new(),
             replaced,
-            gas_price,
         })
     }
 
@@ -945,15 +1134,18 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         for key in entry.transaction_keys() {
             *self.queued_keys.entry(key).or_insert(0) += 1;
         }
-        let gas_price = entry.gas_price();
+        let rank = entry.rank();
         for key in entry.dedup_keys() {
             // A losing bid is refused and a winning one removes the holder before the
-            // newcomer is pushed, so a key is never already present at a different price.
-            let previous = self.queued_dedup_objects.insert(*key, gas_price);
-            debug_assert!(previous.is_none_or(|price| price == gas_price));
+            // newcomer is pushed, so a key is never already present at a different rank.
+            let previous = self.queued_dedup_objects.insert(*key, rank);
+            debug_assert!(previous.is_none_or(|previous| previous == rank));
         }
         self.totals.add(entry.byte_size() as u64);
-        let deque = self.map.entry(gas_price).or_default();
+        if rank.priority == SubmissionPriority::Fastlane {
+            self.fastlane_totals.add(entry.byte_size() as u64);
+        }
+        let deque = self.map.entry(rank).or_default();
         if front {
             deque.push_front(entry);
         } else {
@@ -962,19 +1154,17 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
         self.metrics.queue_depth.set(self.totals.len as i64);
     }
 
-    fn evict_lowest(&mut self) -> E {
-        let evicted = {
-            let mut first = self
-                .map
-                .first_entry()
-                .expect("evict_lowest called on empty queue");
-            let deque = first.get_mut();
-            let evicted = deque.pop_front().unwrap();
-            if deque.is_empty() {
-                first.remove();
-            }
-            evicted
-        };
+    /// Removes the first entry of the lowest-ranked level at or above `from`.
+    fn evict_lowest_from(&mut self, from: Rank) -> E {
+        let (&rank, deque) = self
+            .map
+            .range_mut(from..)
+            .next()
+            .expect("evict_lowest_from called with no entry at or above the rank");
+        let evicted = deque.pop_front().unwrap();
+        if deque.is_empty() {
+            self.map.remove(&rank);
+        }
         self.untrack(&evicted);
         evicted
     }
@@ -983,6 +1173,9 @@ impl<E: AdmissionQueueEntry> PriorityAdmissionQueue<E> {
     /// Every path that removes an entry calls this, so the totals stay consistent.
     fn untrack(&mut self, entry: &E) {
         self.totals.remove(entry.byte_size() as u64);
+        if entry.priority() == SubmissionPriority::Fastlane {
+            self.fastlane_totals.remove(entry.byte_size() as u64);
+        }
         self.remove_keys(entry);
     }
 
@@ -1381,6 +1574,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockOutcomeLog {
         evicted: Arc<Mutex<Vec<u64>>>,
+        /// The `min_gas_price` each evicted entry was notified with.
+        evicted_prices: Arc<Mutex<Vec<u64>>>,
         rejected: Arc<Mutex<Vec<u64>>>,
         replaced: Arc<Mutex<Vec<u64>>>,
     }
@@ -1391,6 +1586,7 @@ mod tests {
     struct MockEntry {
         id: u64,
         gas_price: u64,
+        priority: SubmissionPriority,
         bytes: usize,
         keys: Vec<ConsensusTransactionKey>,
         owned: Vec<DedupKey>,
@@ -1431,11 +1627,20 @@ mod tests {
         MockEntry {
             id,
             gas_price,
+            priority: SubmissionPriority::Regular,
             bytes,
             keys: Vec::new(),
             owned: Vec::new(),
             outcome: Arc::new(Mutex::new(None)),
             log: log.clone(),
+        }
+    }
+
+    /// A `sized_entry` with fastlane priority.
+    fn fastlane_entry(id: u64, gas_price: u64, bytes: usize, log: &MockOutcomeLog) -> MockEntry {
+        MockEntry {
+            priority: SubmissionPriority::Fastlane,
+            ..sized_entry(id, gas_price, bytes, log)
         }
     }
 
@@ -1477,6 +1682,9 @@ mod tests {
         fn gas_price(&self) -> u64 {
             self.gas_price
         }
+        fn priority(&self) -> SubmissionPriority {
+            self.priority
+        }
         fn transaction_keys(&self) -> impl Iterator<Item = ConsensusTransactionKey> {
             self.keys.iter().cloned()
         }
@@ -1486,9 +1694,10 @@ mod tests {
         fn byte_size(&self) -> usize {
             self.bytes
         }
-        fn notify_evicted(self, _min_gas_price: u64) {
+        fn notify_evicted(self, min_gas_price: u64) {
             *self.outcome.lock().unwrap() = Some("evicted");
             self.log.evicted.lock().unwrap().push(self.id);
+            self.log.evicted_prices.lock().unwrap().push(min_gas_price);
         }
         fn notify_rejected(self, _min_gas_price: u64) {
             *self.outcome.lock().unwrap() = Some("rejected");
@@ -1501,6 +1710,311 @@ mod tests {
         fn notify_owned_object_conflict(self, _object_id: ObjectID) {
             *self.outcome.lock().unwrap() = Some("conflict");
         }
+    }
+
+    #[test]
+    fn fastlane_entry_evicts_gas_priced_entries_and_blocks_with_overload() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(100, 1000);
+        q.insert(sized_entry(1, 10, 300, &log)).unwrap();
+        q.insert(sized_entry(2, 20, 300, &log)).unwrap();
+        q.insert(sized_entry(3, 30, 300, &log)).unwrap();
+
+        // The evicted entries are told the highest gas price still queued, not the fastlane
+        // entry's lower gas price.
+        q.insert(fastlane_entry(4, 5, 700, &log)).unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![30, 30]);
+
+        // Evicting every gas-priced entry cannot make room, so the walk reaches the fastlane entry.
+        // A gas-priced refusal reports the highest queued gas price, raised to the newcomer's
+        // own gas price. A fastlane refusal reports the blocking fastlane entry's gas price.
+        let refusals = [
+            (sized_entry(5, 40, 400, &log), 40),
+            (fastlane_entry(6, 1, 400, &log), 5),
+            (fastlane_entry(7, 5, 400, &log), 5),
+        ];
+        for (entry, min_gas_price) in refusals {
+            let error = q.insert(entry).unwrap_err();
+            assert!(
+                matches!(
+                    error.as_inner(),
+                    SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion {
+                        min_gas_price: reported
+                    } if *reported == min_gas_price
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(*log.rejected.lock().unwrap(), vec![5, 6, 7]);
+        assert_eq!(q.len(), 2);
+        q.assert_consistent();
+
+        let popped: Vec<u64> = q.pop_batch(2).into_iter().map(|entry| entry.id).collect();
+        assert_eq!(popped, vec![4, 3]);
+    }
+
+    #[test]
+    fn fastlane_entry_eviction_reports_highest_regular_price_queued_before_eviction() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(100, 600);
+        q.insert(sized_entry(1, 10, 300, &log)).unwrap();
+        q.insert(sized_entry(2, 20, 300, &log)).unwrap();
+        // No regular entry remains after the insert, yet both evicted entries are told the
+        // highest regular price queued when they were outbid.
+        q.insert(fastlane_entry(3, 1, 600, &log)).unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![20, 20]);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn fastlane_entry_eviction_reports_highest_queued_gas_price() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(3, 1000);
+        for (id, gas_price) in [(1, 10), (2, 20), (3, 30)] {
+            q.insert(sized_entry(id, gas_price, 1, &log)).unwrap();
+        }
+        // The first fastlane entry is allowed even into a lane full of gas-priced entries.
+        assert!(insert_fastlane(&mut q, fastlane_entry(4, 1, 1, &log), 1));
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![30]);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn fastlane_entries_are_ordered_by_gas_price_among_themselves() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(3, 1000);
+        q.insert(sized_entry(1, 1_000, 1, &log)).unwrap();
+        q.insert(fastlane_entry(2, 10, 1, &log)).unwrap();
+        q.insert(fastlane_entry(3, 20, 1, &log)).unwrap();
+        // A fastlane entry evicts the gas-priced entry before any fastlane entry.
+        q.insert(fastlane_entry(4, 15, 1, &log)).unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1]);
+        // With no gas-priced entry left to evict, a higher-priced fastlane entry evicts the
+        // lowest fastlane entry and reports its own gas price.
+        q.insert(fastlane_entry(5, 30, 1, &log)).unwrap();
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![1_000, 30]);
+        q.assert_consistent();
+
+        let popped: Vec<u64> = q.pop_batch(3).into_iter().map(|entry| entry.id).collect();
+        assert_eq!(popped, vec![5, 3, 4]);
+    }
+
+    #[test]
+    fn fastlane_entry_rebid_replaces_lower_fastlane_holder_of_owned_object() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(10, 1000);
+        let gas = owned_ref(1, 1);
+        let fastlane = |id, gas_price| MockEntry {
+            priority: SubmissionPriority::Fastlane,
+            ..owning_entry(id, gas_price, 1, &[gas], &log)
+        };
+        q.insert(fastlane(1, 10)).unwrap();
+        // An equal bid ties with the holder and is refused.
+        assert!(matches!(
+            q.insert(fastlane(2, 10)).unwrap_err().as_inner(),
+            SuiErrorKind::OwnedObjectConflict { .. }
+        ));
+        // A higher bid replaces the holder.
+        q.insert(fastlane(3, 11)).unwrap();
+        assert_eq!(*log.replaced.lock().unwrap(), vec![1]);
+        // A gas-priced entry cannot outbid a fastlane holder at any gas price.
+        assert!(matches!(
+            q.insert(owning_entry(4, u64::MAX, 1, &[gas], &log))
+                .unwrap_err()
+                .as_inner(),
+            SuiErrorKind::OwnedObjectConflict { .. }
+        ));
+        assert_eq!(q.len(), 1);
+        q.assert_consistent();
+    }
+
+    /// Inserts `entry` within the fastlane quota of `percent`. Returns false, leaving the queue
+    /// unchanged, if it is over the quota.
+    fn insert_fastlane(
+        q: &mut PriorityAdmissionQueue<MockEntry>,
+        entry: MockEntry,
+        percent: u8,
+    ) -> bool {
+        match q.try_insert_fastlane(entry, percent) {
+            Ok(outcome) => {
+                outcome.notify().unwrap();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn fastlane_quota_bounds_fastlane_entries_by_count_and_bytes() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(4, 1000);
+        // The first fastlane entry is always allowed.
+        assert!(insert_fastlane(&mut q, fastlane_entry(1, 1, 600, &log), 1));
+        // Gas-priced entries do not count against the quota.
+        q.insert(sized_entry(2, 10, 100, &log)).unwrap();
+        // A fastlane entry that does not outrank the fastlane entry over the byte quota cannot
+        // evict it.
+        assert!(!insert_fastlane(&mut q, fastlane_entry(3, 1, 1, &log), 50));
+        // At 100% the lane's capacity is the only bound.
+        assert!(insert_fastlane(&mut q, fastlane_entry(3, 1, 1, &log), 100));
+        assert_eq!(q.len(), 3);
+        q.assert_consistent();
+
+        let mut q = byte_capped_queue(4, 1000);
+        assert!(insert_fastlane(&mut q, fastlane_entry(1, 1, 100, &log), 50));
+        assert!(insert_fastlane(&mut q, fastlane_entry(2, 1, 100, &log), 50));
+        // Two of four entries are fastlane entries, so a third at the same gas price is over
+        // 50% of the count, while 75% admits it.
+        assert!(!insert_fastlane(&mut q, fastlane_entry(3, 1, 1, &log), 50));
+        assert!(insert_fastlane(&mut q, fastlane_entry(3, 1, 1, &log), 75));
+        assert!(log.evicted.lock().unwrap().is_empty());
+        q.pop_batch(2);
+        assert!(insert_fastlane(&mut q, fastlane_entry(4, 1, 1, &log), 50));
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn fastlane_entry_over_quota_evicts_lower_fastlane_entries() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(4, 1000);
+        q.insert(sized_entry(1, 1_000, 100, &log)).unwrap();
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(2, 10, 100, &log),
+            50
+        ));
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(3, 20, 100, &log),
+            50
+        ));
+        // The quota is full, so a higher-priced fastlane entry evicts the lowest fastlane entry,
+        // although the lane has room, and reports its own gas price.
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(4, 15, 100, &log),
+            50
+        ));
+        assert_eq!(*log.evicted.lock().unwrap(), vec![2]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![15]);
+        // A fastlane entry that outranks no fastlane entry is over the quota.
+        assert!(!insert_fastlane(&mut q, fastlane_entry(5, 15, 1, &log), 50));
+        // An entry over the byte quota evicts as many lower fastlane entries as it needs.
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(6, 30, 500, &log),
+            50
+        ));
+        assert_eq!(*log.evicted.lock().unwrap(), vec![2, 4, 3]);
+        assert_eq!(q.len(), 2);
+        q.assert_consistent();
+
+        // When the lane is also full, the newcomer evicts the gas-priced entries for the lane
+        // and the lowest fastlane entry for the quota.
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(10, 1000);
+        q.insert(sized_entry(1, 1_000, 300, &log)).unwrap();
+        q.insert(sized_entry(2, 2_000, 300, &log)).unwrap();
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(3, 10, 200, &log),
+            50
+        ));
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(4, 20, 200, &log),
+            50
+        ));
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(5, 30, 300, &log),
+            50
+        ));
+        assert_eq!(*log.evicted.lock().unwrap(), vec![1, 3]);
+        assert_eq!(*log.evicted_prices.lock().unwrap(), vec![2_000, 30]);
+        let popped: Vec<u64> = q.pop_batch(4).into_iter().map(|entry| entry.id).collect();
+        assert_eq!(popped, vec![5, 4, 2]);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn fastlane_entry_too_large_for_the_lane_is_refused_without_evicting() {
+        let log = MockOutcomeLog::default();
+        let mut q = byte_capped_queue(10, 1000);
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(1, 10, 250, &log),
+            50
+        ));
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(2, 20, 250, &log),
+            50
+        ));
+        q.insert(sized_entry(3, 1_000, 500, &log)).unwrap();
+        // The quota walk counts both fastlane entries. The capacity walk then evicts the
+        // regular entry, passes the fastlane entries already counted, and still has no room.
+        match q.try_insert_fastlane(fastlane_entry(4, 30, 1001, &log), 50) {
+            Ok(outcome) => assert!(matches!(
+                outcome.notify().unwrap_err().as_inner(),
+                SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion {
+                    min_gas_price: 30
+                }
+            )),
+            Err(_) => panic!("the entry is within the quota once the fastlane entries leave"),
+        }
+        assert!(log.evicted.lock().unwrap().is_empty());
+        assert_eq!(q.len(), 3);
+        q.assert_consistent();
+    }
+
+    #[test]
+    fn fastlane_quota_does_not_count_the_fastlane_holder_a_rebid_replaces() {
+        let log = MockOutcomeLog::default();
+        let gas = owned_ref(1, 1);
+        let fastlane = |id, gas_price, bytes| MockEntry {
+            priority: SubmissionPriority::Fastlane,
+            ..owning_entry(id, gas_price, bytes, &[gas], &log)
+        };
+        let full_quota = || {
+            let mut q = byte_capped_queue(4, 1000);
+            assert!(insert_fastlane(&mut q, fastlane(1, 10, 100), 50));
+            assert!(insert_fastlane(
+                &mut q,
+                fastlane_entry(2, 20, 100, &log),
+                50
+            ));
+            q
+        };
+        // A re-bid replaces its holder, so it neither adds a fastlane entry nor evicts another.
+        let mut q = full_quota();
+        assert!(insert_fastlane(&mut q, fastlane(3, 11, 400), 50));
+        assert_eq!(*log.replaced.lock().unwrap(), vec![1]);
+        assert!(log.evicted.lock().unwrap().is_empty());
+        q.assert_consistent();
+        // The replaced holder's bytes are credited, but a re-bid still over the byte quota
+        // cannot evict the fastlane entry that outranks it.
+        let mut q = full_quota();
+        assert!(!insert_fastlane(&mut q, fastlane(3, 11, 401), 50));
+        // A gas-priced holder does not count against the quota, so replacing it frees nothing.
+        let mut q = byte_capped_queue(4, 1000);
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(1, 10, 100, &log),
+            50
+        ));
+        assert!(insert_fastlane(
+            &mut q,
+            fastlane_entry(2, 10, 100, &log),
+            50
+        ));
+        q.insert(owning_entry(3, 10, 100, &[gas], &log)).unwrap();
+        assert!(!insert_fastlane(&mut q, fastlane(4, 1, 100), 50));
+        q.assert_consistent();
     }
 
     #[test]

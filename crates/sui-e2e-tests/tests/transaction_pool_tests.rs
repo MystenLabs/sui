@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use sui_config::node::ConsensusTransactionPoolConfig;
 use sui_core::authority_client::{
     AuthorityAPI, make_network_authority_clients_with_network_config,
@@ -9,31 +10,50 @@ use sui_macros::sim_test;
 use sui_network::default_mysten_network_config;
 use sui_swarm_config::network_config_builder::ConfigBuilder;
 use sui_test_transaction_builder::TestTransactionBuilder;
-use sui_types::base_types::ObjectRef;
+use sui_types::base_types::{ObjectRef, SuiAddress};
+use sui_types::crypto::KeypairTraits;
 use sui_types::messages_grpc::{SubmitTxRequest, SubmitTxResult};
 use sui_types::transaction::Transaction;
 use test_cluster::TestClusterBuilder;
 
-async fn make_transfer_tx_with_gas(
+async fn make_transfer_tx_from_with_gas(
     cluster: &test_cluster::TestCluster,
+    sender: SuiAddress,
     gas: ObjectRef,
     gas_price: u64,
 ) -> Transaction {
-    let sender = cluster.get_address_0();
     let tx_data = TestTransactionBuilder::new(sender, gas, gas_price)
         .transfer_sui(Some(1), sender)
         .build();
     cluster.wallet.sign_transaction(&tx_data).await
 }
 
-async fn make_transfer_tx(cluster: &test_cluster::TestCluster, gas_price: u64) -> Transaction {
+async fn make_transfer_tx_from(
+    cluster: &test_cluster::TestCluster,
+    sender: SuiAddress,
+    gas_price: u64,
+) -> Transaction {
     let gas = cluster
         .wallet
-        .get_one_gas_object_owned_by_address(cluster.get_address_0())
+        .get_one_gas_object_owned_by_address(sender)
         .await
         .unwrap()
         .unwrap();
-    make_transfer_tx_with_gas(cluster, gas, gas_price).await
+    make_transfer_tx_from_with_gas(cluster, sender, gas, gas_price).await
+}
+
+#[cfg(msim)]
+async fn make_transfer_tx_with_gas(
+    cluster: &test_cluster::TestCluster,
+    gas: ObjectRef,
+    gas_price: u64,
+) -> Transaction {
+    make_transfer_tx_from_with_gas(cluster, cluster.get_address_0(), gas, gas_price).await
+}
+
+#[cfg(msim)]
+async fn make_transfer_tx(cluster: &test_cluster::TestCluster, gas_price: u64) -> Transaction {
+    make_transfer_tx_from(cluster, cluster.get_address_0(), gas_price).await
 }
 
 fn pool_config(capacity: usize) -> ConsensusTransactionPoolConfig {
@@ -83,9 +103,23 @@ fn gauge_value(
 
 #[sim_test]
 async fn test_transaction_pool_basic_flow_and_epoch_progress() {
-    let network_config = ConfigBuilder::new_with_temp_dir()
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
         .with_consensus_transaction_pool_config(pool_config(100))
         .build();
+    // One account is an allowed sender, so its transactions take the fastlane path through the
+    // node config, and another account's transactions keep regular priority.
+    let accounts: Vec<SuiAddress> = network_config
+        .account_keys
+        .iter()
+        .map(|key| SuiAddress::from(key.public()))
+        .collect();
+    let (allowed_sender, regular_sender) = (accounts[0], accounts[1]);
+    for validator in &mut network_config.validator_configs {
+        validator
+            .consensus_transaction_pool
+            .priority_submission
+            .allowed_senders = BTreeSet::from([allowed_sender]);
+    }
     let committee = network_config.committee_with_network();
     let cluster = TestClusterBuilder::new()
         .set_network_config(network_config)
@@ -93,12 +127,38 @@ async fn test_transaction_pool_basic_flow_and_epoch_progress() {
         .await;
     let gas_price = cluster.get_reference_gas_price().await;
 
-    let transaction = make_transfer_tx(&cluster, gas_price).await;
+    let transaction = make_transfer_tx_from(&cluster, allowed_sender, gas_price).await;
     let result = cluster
         .wallet
         .execute_transaction_may_fail(transaction)
         .await;
     assert!(result.is_ok(), "pull-mode transaction should succeed");
+    let admitted: u64 = cluster
+        .all_validator_handles()
+        .into_iter()
+        .map(|validator| {
+            validator.with(|node| {
+                node.prometheus_metrics_for_testing()
+                    .into_iter()
+                    .filter(|family| {
+                        family.name() == "validator_service_priority_submission_outcomes"
+                    })
+                    .flat_map(|family| family.get_metric().to_vec())
+                    .filter(|metric| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|pair| pair.name() == "outcome" && pair.value() == "admitted")
+                    })
+                    .map(|metric| metric.get_counter().value() as u64)
+                    .sum::<u64>()
+            })
+        })
+        .sum();
+    assert!(
+        admitted > 0,
+        "the allowed sender's transaction should get fastlane priority"
+    );
 
     // Pings take the other submission path in pull mode: RPC -> ConsensusAdapter ->
     // TransactionPoolClient -> the pool's ping lane, acked by the real proposer.
@@ -120,14 +180,14 @@ async fn test_transaction_pool_basic_flow_and_epoch_progress() {
     ));
 
     cluster.trigger_reconfiguration().await;
-    let transaction = make_transfer_tx(&cluster, gas_price).await;
+    let transaction = make_transfer_tx_from(&cluster, regular_sender, gas_price).await;
     let result = cluster
         .wallet
         .execute_transaction_may_fail(transaction)
         .await;
     assert!(
         result.is_ok(),
-        "system traffic and user submissions should progress after reconfiguration"
+        "system traffic and regular user submissions should progress after reconfiguration"
     );
 }
 

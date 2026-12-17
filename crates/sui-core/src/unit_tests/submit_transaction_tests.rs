@@ -47,7 +47,9 @@ use crate::consensus_handler::SequencedConsensusTransactionKey;
 use crate::consensus_test_utils::{
     make_consensus_adapter_for_test, make_consensus_adapter_with_client_for_test,
 };
-use crate::consensus_transaction_pool::{ConsensusTransactionPool, TransactionPoolContext};
+use crate::consensus_transaction_pool::{
+    ConsensusTransactionPool, SubmissionPriority, TransactionPoolContext,
+};
 use crate::mock_consensus::with_block_status;
 
 use super::{AuthorityServerHandle, UserSubmissionPath, ValidatorService, ValidatorServiceMetrics};
@@ -1832,6 +1834,317 @@ async fn test_pool_mode_reports_owned_object_conflict_per_transaction() {
     }
 }
 
+const ALLOWED: usize = 0;
+const OTHER: usize = 1;
+
+/// A transaction in a handler test request: `(sender, gas price as a multiple of the reference
+/// gas price, gas object)`. The sender is `ALLOWED` or `OTHER`, and the gas object is an index
+/// into that sender's gas objects, so that two transactions can contend for one.
+type TestTransaction = (usize, u64, usize);
+
+/// Counts of `validator_service_priority_submission_outcomes` by label.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FastlaneOutcomes {
+    admitted: u64,
+    duplicate: u64,
+    over_quota: u64,
+    refused: u64,
+}
+
+impl FastlaneOutcomes {
+    fn admitted(admitted: u64) -> Self {
+        Self {
+            admitted,
+            ..Self::default()
+        }
+    }
+}
+
+// A transaction from an allowed sender is proposed ahead of a queued transaction that pays a
+// higher gas price.
+#[sim_test]
+async fn test_pool_mode_allowed_sender_is_proposed_first() {
+    let (indices, outcomes) = pool_mode_proposal_indices(
+        true,
+        100,
+        vec![
+            (SubmitTxType::Default, vec![(OTHER, 10, 0)]),
+            (SubmitTxType::Default, vec![(ALLOWED, 1, 0)]),
+        ],
+    )
+    .await;
+    assert_eq!(indices, vec![vec![Some(1)], vec![Some(0)]]);
+    assert_eq!(outcomes, FastlaneOutcomes::admitted(1));
+}
+
+// Without an allowed sender, transactions are ordered by gas price.
+#[sim_test]
+async fn test_pool_mode_orders_other_senders_by_gas_price() {
+    let (indices, outcomes) = pool_mode_proposal_indices(
+        false,
+        100,
+        vec![
+            (SubmitTxType::Default, vec![(OTHER, 10, 0)]),
+            (SubmitTxType::Default, vec![(ALLOWED, 1, 0)]),
+        ],
+    )
+    .await;
+    assert_eq!(indices, vec![vec![Some(0)], vec![Some(1)]]);
+    assert_eq!(outcomes, FastlaneOutcomes::default());
+}
+
+// In a batch, each transaction's sender decides its own priority.
+#[sim_test]
+async fn test_pool_mode_batch_checks_each_sender() {
+    let (indices, outcomes) = pool_mode_proposal_indices(
+        true,
+        100,
+        vec![(SubmitTxType::Default, vec![(OTHER, 10, 0), (ALLOWED, 1, 0)])],
+    )
+    .await;
+    assert_eq!(indices, vec![vec![Some(1), Some(0)]]);
+    assert_eq!(outcomes, FastlaneOutcomes::admitted(1));
+}
+
+// A soft bundle is one group: it gets fastlane priority when every member's sender is allowed,
+// and a bundle that mixes allowed and other senders is refused.
+#[sim_test]
+async fn test_pool_mode_soft_bundle_checks_every_sender() {
+    let (indices, outcomes) = pool_mode_proposal_indices(
+        true,
+        100,
+        vec![
+            (SubmitTxType::Default, vec![(OTHER, 10, 0)]),
+            (
+                SubmitTxType::SoftBundle,
+                vec![(ALLOWED, 1, 0), (ALLOWED, 1, 1)],
+            ),
+            (
+                SubmitTxType::SoftBundle,
+                vec![(ALLOWED, 2, 2), (OTHER, 2, 1)],
+            ),
+            (SubmitTxType::SoftBundle, vec![(OTHER, 2, 2), (OTHER, 2, 3)]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        indices,
+        vec![
+            vec![Some(2)],
+            vec![Some(0), Some(1)],
+            vec![],
+            vec![Some(3), Some(4)]
+        ]
+    );
+    assert_eq!(outcomes, FastlaneOutcomes::admitted(1));
+}
+
+// A group from allowed senders over the fastlane quota gets regular priority. A group that the
+// pool refuses is counted as refused, even when it was over the quota first.
+#[sim_test]
+async fn test_pool_mode_counts_over_quota_and_refused_groups() {
+    // 10% of capacity 10 allows only the first fastlane entry.
+    let (indices, outcomes) = pool_mode_proposal_indices(
+        true,
+        10,
+        vec![
+            (SubmitTxType::Default, vec![(ALLOWED, 1, 0)]),
+            (SubmitTxType::Default, vec![(ALLOWED, 1, 1)]),
+            // Over the quota, it falls to regular priority and ties with the regular holder
+            // of gas object 1, so it is refused.
+            (SubmitTxType::Default, vec![(ALLOWED, 1, 1)]),
+            (SubmitTxType::Default, vec![(OTHER, 10, 0)]),
+        ],
+    )
+    .await;
+    assert_eq!(
+        indices,
+        vec![vec![Some(0)], vec![Some(2)], vec![None], vec![Some(1)]]
+    );
+    assert_eq!(
+        outcomes,
+        FastlaneOutcomes {
+            admitted: 1,
+            duplicate: 0,
+            over_quota: 1,
+            refused: 1,
+        }
+    );
+}
+
+/// Submits each request in order to a pool-mode validator, waiting for each to reach the pool
+/// or be refused. When `allow` is set, the validator allows `ALLOWED`; otherwise it allows
+/// only an unrelated address. Returns the block index of every transaction, `None` for a
+/// transaction refused as an owned-object conflict, or no indices for a request refused as a
+/// whole, and the priority outcome counts.
+async fn pool_mode_proposal_indices(
+    allow: bool,
+    fastlane_quota_percent: u8,
+    requests: Vec<(SubmitTxType, Vec<TestTransaction>)>,
+) -> (Vec<Vec<Option<u64>>>, FastlaneOutcomes) {
+    telemetry_subscribers::init_for_testing();
+    let senders: Vec<(SuiAddress, AccountKeyPair)> =
+        (0..2).map(|_| get_account_key_pair()).collect();
+    let gas_objects: Vec<Vec<Object>> = (0..2)
+        .map(|sender| {
+            let count = requests
+                .iter()
+                .flat_map(|(_, transactions)| transactions)
+                .filter(|transaction| transaction.0 == sender)
+                .map(|transaction| transaction.2 + 1)
+                .max()
+                .unwrap_or(0);
+            (0..count)
+                .map(|_| Object::with_owner_for_testing(senders[sender].0))
+                .collect()
+        })
+        .collect();
+    let state = TestAuthorityBuilder::new()
+        .with_starting_objects(&gas_objects.concat())
+        .build()
+        .await;
+    let epoch_store = state.epoch_store_for_testing().clone();
+
+    let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+    let pool = Arc::new(ConsensusTransactionPool::new(
+        epoch_store.clone(),
+        state.get_cache_writer().clone(),
+        10,
+        None,
+        None,
+        None,
+        sui_config::node::DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+        fastlane_quota_percent,
+        metrics.clone(),
+        crate::consensus_adapter::ConsensusAdapterMetrics::new_test(),
+    ));
+    // A non-empty allowlist without the sender exercises the sender check, not just the
+    // empty-set default.
+    let allowed_sender = if allow {
+        senders[ALLOWED].0
+    } else {
+        SuiAddress::random_for_testing_only()
+    };
+    let context = Arc::new(
+        TransactionPoolContext::new_for_tests(metrics.clone(), state.get_cache_writer().clone())
+            .with_priority_senders([allowed_sender]),
+    );
+    context.set_active(epoch_store.epoch(), pool.clone());
+    let service_metrics = Arc::new(ValidatorServiceMetrics::new_for_tests());
+    let service = ValidatorService::new(
+        state.clone(),
+        make_consensus_adapter_for_test(state.clone(), HashSet::new(), false, vec![]),
+        service_metrics.clone(),
+        Some(ClientIdSource::XForwardedFor(1)),
+        UserSubmissionPath::Pool(context),
+    );
+
+    let rgp = state.reference_gas_price_for_testing().unwrap();
+    let mut submissions = Vec::new();
+    // Each queued entry or refusal is one step of progress: a batch transaction is its own
+    // entry, and a soft bundle is one entry.
+    let mut progress = 0;
+    for (submit_type, request) in requests {
+        let request_progress = match submit_type {
+            SubmitTxType::SoftBundle => 1,
+            _ => request.len() as u64,
+        };
+        progress += request_progress;
+        let transactions = request
+            .iter()
+            .map(|&(sender, multiple, gas)| {
+                let (address, keypair) = &senders[sender];
+                let tx_data = TestTransactionBuilder::new(
+                    *address,
+                    gas_objects[sender][gas].compute_object_reference(),
+                    rgp * multiple,
+                )
+                .transfer_sui(None, SuiAddress::random_for_testing_only())
+                .build();
+                bcs::to_bytes(&to_sender_signed_transaction(tx_data, keypair))
+                    .unwrap()
+                    .into()
+            })
+            .collect();
+        let request = RawSubmitTxRequest {
+            transactions,
+            submit_type: submit_type.into(),
+        };
+        let service = service.clone();
+        let submission = tokio::spawn(async move {
+            service
+                .handle_submit_transaction(sui_network::tonic::Request::new(request))
+                .await
+        });
+        // A request that is queued waits for its proposal, so one that finishes without
+        // reaching the pool was refused as a whole.
+        let reached_pool =
+            || pool.queue_depth("user") as u64 + metrics.owned_object_conflicts.get() >= progress;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !reached_pool() && !submission.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("submission never reached the pool");
+        if !reached_pool() {
+            progress -= request_progress;
+        }
+        submissions.push(submission);
+    }
+
+    let (_, ack, _) = pool.take(100, usize::MAX);
+    assert_eq!(pool.queue_depth("user"), 0);
+    ack(BlockRef::MIN);
+
+    let mut indices = Vec::new();
+    for submission in submissions {
+        let (response, _) = match submission.await.unwrap() {
+            Ok(response) => response,
+            Err(status) => {
+                assert!(
+                    status.message().contains("fastlane"),
+                    "unexpected request error: {status:?}"
+                );
+                indices.push(Vec::new());
+                continue;
+            }
+        };
+        indices.push(
+            response
+                .into_inner()
+                .results
+                .into_iter()
+                .map(|result| match SubmitTxResult::try_from(result).unwrap() {
+                    SubmitTxResult::Submitted { consensus_position } => {
+                        Some(u64::from(consensus_position.index))
+                    }
+                    SubmitTxResult::Rejected { error }
+                        if matches!(error.as_inner(), SuiErrorKind::OwnedObjectConflict { .. }) =>
+                    {
+                        None
+                    }
+                    other => panic!("expected a submitted transaction, got: {other:?}"),
+                })
+                .collect(),
+        );
+    }
+    pool.close();
+    let count = |label| {
+        service_metrics
+            .priority_submission_outcomes
+            .with_label_values(&[label])
+            .get()
+    };
+    let outcomes = FastlaneOutcomes {
+        admitted: count("admitted"),
+        duplicate: count("duplicate"),
+        over_quota: count("over_quota"),
+        refused: count("refused"),
+    };
+    (indices, outcomes)
+}
+
 // A submission refused because the validator's held submissions are at capacity is not recorded
 // as recently submitted, so a resubmission within the dedup window is handled afresh instead of
 // being suppressed as a duplicate.
@@ -1977,10 +2290,11 @@ async fn test_hold_quota_rejection_does_not_suppress_resubmission() {
     // group of the request fails the whole request. `holder` queues the free-slot gas object
     // at the highest priority, so `conflicting` conflicts with it on every attempt.
     let holder = test_user_transaction(&state, sender, &keypair, free_gas.clone(), vec![]).await;
-    let (holder_receiver, _) = pool
-        .try_insert(
+    let (holder_receiver, _, _) = pool
+        .try_insert_with_priority(
             pool.epoch(),
-            u64::MAX,
+            1,
+            SubmissionPriority::Fastlane,
             vec![ConsensusTransaction::new_user_transaction_v2_message(
                 &state.name,
                 holder.into(),
