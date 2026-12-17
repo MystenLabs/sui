@@ -16,6 +16,7 @@ use futures::{Stream, StreamExt as _};
 use mysten_network::Multiaddr;
 use parking_lot::RwLock;
 use sui_http::middleware::callback::CallbackLayer;
+use sui_tls::TlsOptions;
 use tokio_stream::Iter;
 use tonic::{Request, Response};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, TraceLayer};
@@ -180,7 +181,14 @@ impl ChannelPool {
                 validator_tls_options(&self.context, &network_keypair),
                 auth_public_key(&self.context, *authority),
             ),
-            PeerId::Observer(_) => (tls_options(&self.context, &network_keypair), None),
+            // Observers have no records, so they take only the Ed25519 cert.
+            PeerId::Observer(_) => (
+                TlsOptions {
+                    auth_private_key: None,
+                    ..tls_options(&self.context, &network_keypair)
+                },
+                None,
+            ),
         };
         let client_tls_config = tls.client_config(
             peer_network_key.into_inner().clone(),

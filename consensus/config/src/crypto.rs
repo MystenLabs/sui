@@ -13,7 +13,7 @@
 
 use fastcrypto::{
     ed25519,
-    encoding::{Base64, Encoding as _},
+    encoding::{Base64, Encoding as _, Hex},
     error::FastCryptoError,
     hash::{Blake2b256, HashFunction},
     traits::{KeyPair as _, Signer as _, ToFromBytes as _, VerifyingKey as _},
@@ -39,10 +39,22 @@ pub enum PqNetworkKey {
 }
 
 /// Public key of a [`PqNetworkKey`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PqNetworkPublicKey {
     /// ML-DSA-44 (FIPS 204) public key, the raw 1312 bytes.
     MlDsa44(Vec<u8>),
+}
+
+// The key is about 1.3 KB, and the node logs the committee.
+impl std::fmt::Debug for PqNetworkPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MlDsa44(key) => {
+                let digest = Blake2b256::digest(key);
+                write!(f, "MlDsa44({})", Hex::encode(&digest.digest[..8]))
+            }
+        }
+    }
 }
 
 impl NetworkPublicKey {
