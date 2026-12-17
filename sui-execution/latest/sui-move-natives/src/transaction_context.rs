@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use better_any::{Tid, TidAble};
+use fastcrypto::hash::HashFunction;
 use move_binary_format::errors::PartialVMResult;
 use move_binary_format::partial_vm_error;
 use move_core_types::account_address::AccountAddress;
@@ -12,10 +13,11 @@ use move_vm_runtime::{
     },
     natives::extensions::NativeExtensionMarker,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use sui_types::{
     base_types::{ObjectID, SuiAddress, TxContext},
     committee::EpochId,
+    crypto::DefaultHash,
     digests::TransactionDigest,
 };
 
@@ -25,11 +27,33 @@ use sui_types::{
 #[derive(Tid)]
 pub struct TransactionContext {
     pub(crate) tx_context: Rc<RefCell<TxContext>>,
-    test_only: bool,
     // Holds the digest values that `borrow_digest` returns references to.
     heap: BaseHeap,
     // Location of the current digest in `heap`, set by the first call to `borrow_digest`.
     digest: Option<BaseHeapId>,
+    // `Some` only in Move unit tests.
+    test_tx_hashes: Option<TestTxHashes>,
+}
+
+// Digests in the current Move unit test. A digest is used once a `TxContext` has it, and is only
+// reserved if `unique_tx_hash` returned it.
+#[derive(Default)]
+struct TestTxHashes(BTreeMap<Vec<u8>, /* used */ bool>);
+
+impl TestTxHashes {
+    /// Marks `tx_hash` as used. Returns false if it was already used.
+    fn register(&mut self, tx_hash: Vec<u8>) -> bool {
+        self.0.insert(tx_hash, /* used */ true) != Some(true)
+    }
+
+    /// Reserves `tx_hash`. Returns false if it was already used or reserved.
+    fn reserve(&mut self, tx_hash: &[u8]) -> bool {
+        if self.0.contains_key(tx_hash) {
+            return false;
+        }
+        self.0.insert(tx_hash.to_vec(), /* used */ false);
+        true
+    }
 }
 
 impl NativeExtensionMarker<'_> for TransactionContext {}
@@ -38,18 +62,18 @@ impl TransactionContext {
     pub fn new(tx_context: Rc<RefCell<TxContext>>) -> Self {
         Self {
             tx_context,
-            test_only: false,
             heap: BaseHeap::new(),
             digest: None,
+            test_tx_hashes: None,
         }
     }
 
     pub fn new_for_testing(tx_context: Rc<RefCell<TxContext>>) -> Self {
         Self {
             tx_context,
-            test_only: true,
             heap: BaseHeap::new(),
             digest: None,
+            test_tx_hashes: Some(TestTxHashes::default()),
         }
     }
 
@@ -120,12 +144,7 @@ impl TransactionContext {
         gas_budget: u64,
         sponsor: Option<AccountAddress>,
     ) -> PartialVMResult<()> {
-        if !self.test_only {
-            return Err(partial_vm_error!(
-                UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                "`replace` called on a non testing scenario"
-            ));
-        }
+        self.check_test_only("replace")?;
         self.tx_context.borrow_mut().replace(
             sender,
             tx_hash,
@@ -141,5 +160,63 @@ impl TransactionContext {
         // previous digest.
         self.digest = None;
         Ok(())
+    }
+
+    /// Records `tx_hash` as used by a `TxContext`. Returns false if it was already used.
+    pub fn register_tx_hash(&mut self, tx_hash: Vec<u8>) -> PartialVMResult<bool> {
+        let test_tx_hashes = self.test_tx_hashes("register_tx_hash")?;
+        Ok(test_tx_hashes.register(tx_hash))
+    }
+
+    /// Returns `tx_hash` if it is neither used nor reserved, and a new deterministic digest
+    /// otherwise. Reserves the result.
+    pub fn unique_tx_hash(&mut self, tx_hash: Vec<u8>) -> PartialVMResult<Vec<u8>> {
+        let test_tx_hashes = self.test_tx_hashes("unique_tx_hash")?;
+        let is_available = test_tx_hashes.reserve(&tx_hash);
+        if is_available {
+            return Ok(tx_hash);
+        }
+        // The number of digests grows with each new digest, which makes retries rare.
+        let mut counter = test_tx_hashes.0.len() as u64;
+        loop {
+            let mut hasher = DefaultHash::default();
+            hasher.update(&tx_hash);
+            hasher.update(counter.to_le_bytes());
+            let candidate = hasher.finalize().digest.to_vec();
+            // A test can pass a previously generated digest to `register_tx_hash`.
+            let is_available = test_tx_hashes.reserve(&candidate);
+            if is_available {
+                return Ok(candidate);
+            }
+            let Some(next_counter) = counter.checked_add(1) else {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "overflow when generating a unique tx hash"
+                ));
+            };
+            counter = next_counter;
+        }
+    }
+
+    /// Returns an error if this context was not created with `new_for_testing`.
+    fn check_test_only(&self, function: &str) -> PartialVMResult<()> {
+        if self.test_tx_hashes.is_none() {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "`{function}` called on a non testing scenario"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the digests used by the current Move unit test, and an error outside of one.
+    fn test_tx_hashes(&mut self, function: &str) -> PartialVMResult<&mut TestTxHashes> {
+        let Some(test_tx_hashes) = self.test_tx_hashes.as_mut() else {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "`{function}` called on a non testing scenario"
+            ));
+        };
+        Ok(test_tx_hashes)
     }
 }
