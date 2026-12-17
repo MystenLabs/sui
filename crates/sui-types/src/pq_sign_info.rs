@@ -434,7 +434,7 @@ impl PqSignInfo {
     /// This also checks that the signer holds a seat in `subcommittee`. The caller must draw
     /// `subcommittee` with the seed of the signed message. A valid signature by a member without a
     /// seat fails here, but it is not misbehavior, because the stake fallback needs it.
-    pub fn verify_secure_sampled<T: BcsSignable>(
+    pub(crate) fn verify_secure_sampled<T: BcsSignable>(
         &self,
         data: &T,
         committee: &PqCommittee,
@@ -488,7 +488,7 @@ impl PqQuorumSignInfo {
     /// because this cannot check the seed. For checkpoints, use
     /// `PqCertifiedCheckpointSummary::new_sampled`, which also checks the seed and the rule for the
     /// last checkpoint of an epoch.
-    pub fn new_from_sign_infos_sampled(
+    pub(crate) fn new_from_sign_infos_sampled(
         sign_infos: Vec<PqSignInfo>,
         committee: &PqCommittee,
         subcommittee: &Subcommittee,
@@ -533,7 +533,7 @@ impl PqQuorumSignInfo {
     /// cannot check the seed. For checkpoints, use
     /// `PqCertifiedCheckpointSummary::verify_authority_signatures_sampled`, which also checks the
     /// seed and the rule for the last checkpoint of an epoch.
-    pub fn verify_secure_sampled<T: BcsSignable>(
+    pub(crate) fn verify_secure_sampled<T: BcsSignable>(
         &self,
         data: &T,
         committee: &PqCommittee,
