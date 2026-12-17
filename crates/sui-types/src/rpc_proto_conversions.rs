@@ -3886,6 +3886,22 @@ impl TryFrom<&ObjectSet> for crate::full_checkpoint_content::ObjectSet {
 mod tests {
 
     #[test]
+    fn pq_committee_commitment_conversion() {
+        use crate::messages_checkpoint::{CheckpointCommitment as C, PQCommittee};
+        use sui_rpc::proto::sui::rpc::v2::checkpoint_commitment::CheckpointCommitmentKind;
+
+        let committee = PQCommittee {
+            public_keys: vec![None],
+            subcommittee_size: 1,
+            subcommittee_threshold: 1,
+        };
+        let proto = super::CheckpointCommitment::from(C::PQCommittee(committee.clone()));
+        assert_eq!(proto.kind(), CheckpointCommitmentKind::Unknown);
+        assert_eq!(proto.digest, None);
+        sui_sdk_types::CheckpointCommitment::try_from(C::PQCommittee(committee)).unwrap_err();
+    }
+
+    #[test]
     fn freeze_list_create_conversions() {
         use crate::transaction::EndOfEpochTransactionKind as K;
         use sui_rpc::proto::sui::rpc::v2::end_of_epoch_transaction_kind::Kind;

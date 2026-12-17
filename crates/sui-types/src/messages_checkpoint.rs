@@ -9,8 +9,8 @@ use crate::base_types::{ObjectID, SequenceNumber};
 use crate::committee::{EpochId, ProtocolVersion, StakeUnit};
 use crate::crypto::{
     AccountKeyPair, AggregateAuthoritySignature, AuthoritySignInfo, AuthoritySignInfoTrait,
-    AuthorityStrongQuorumSignInfo, RandomnessRound, VALIDATOR_MLDSA44_FLAG, default_hash,
-    get_key_pair,
+    AuthorityStrongQuorumSignInfo, DefaultHash, RandomnessRound, VALIDATOR_MLDSA44_FLAG,
+    default_hash, get_key_pair,
 };
 use crate::digests::{CheckpointArtifactsDigest, Digest, ObjectDigest};
 use crate::effects::{TestEffectsBuilder, TransactionEffects, TransactionEffectsAPI};
@@ -18,12 +18,13 @@ use crate::error::SuiResult;
 use crate::full_checkpoint_content::{Checkpoint, CheckpointData};
 use crate::gas::GasCostSummary;
 use crate::global_state_hash::GlobalStateHash;
+use crate::governance::MAX_VALIDATOR_COUNT;
 use crate::message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope};
 use crate::pq_sign_info::{PqCommittee, PqQuorumSignInfo, PqSignInfo, SampledQuorum, Subcommittee};
 use crate::signature::GenericSignature;
 use crate::sui_serde::AsProtocolVersion;
 use crate::sui_serde::BigInt;
-use crate::sui_serde::Readable;
+use crate::sui_serde::{BoundedVec, Readable};
 use crate::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey;
 use crate::transaction::{Transaction, TransactionData};
 use crate::{base_types::AuthorityName, committee::Committee, error::SuiErrorKind};
@@ -327,6 +328,13 @@ impl From<PQCommittee> for CheckpointCommitment {
 /// This is the serialized form of the post-quantum committee of the next epoch. A verifier combines
 /// it with `EndOfEpochData::next_epoch_committee` to get a `PqCommittee`, see
 /// `CheckpointSummary::next_epoch_pq_committee`.
+/// A list of commitments with more entries than this does not decode. A small summary must not
+/// decode into a large value, because state sync decodes pushed summaries before it verifies them.
+const MAX_COMMITMENTS: usize = 16;
+
+/// A `PQCommittee` with more keys than this does not decode, for the same reason.
+const MAX_VALIDATORS: usize = MAX_VALIDATOR_COUNT as usize;
+
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -336,11 +344,13 @@ pub struct PQCommittee {
     /// encoded as `ValidatorPqPublicKey::to_bytes` encodes it: the signature scheme flag, then the
     /// key bytes.
     #[schemars(with = "Vec<Option<Base64>>")]
-    #[serde_as(as = "Vec<Option<Readable<Base64, Bytes>>>")]
+    #[serde_as(as = "BoundedVec<MAX_VALIDATORS, Option<Readable<Base64, Bytes>>>")]
     pub public_keys: Vec<Option<Vec<u8>>>,
     /// This is N, the number of seats that are drawn for each checkpoint.
     pub subcommittee_size: u32,
-    /// This is K, the number of seats that must sign a checkpoint.
+    /// This is K. A certificate needs signers that hold K seats, or the quorum threshold of stake,
+    /// see `SampledQuorum`. The last checkpoint of an epoch always needs the quorum threshold of
+    /// stake.
     pub subcommittee_threshold: u32,
 }
 
@@ -387,12 +397,17 @@ impl PQCommittee {
     }
 }
 
-// This omits the key bytes, which are about 1.3 KB for each validator.
+// This prints a digest of the keys and not the keys, which are about 1.3 KB for each validator.
+// The digest shows whether two committees differ in a fork dump.
 impl Debug for PQCommittee {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut hasher = DefaultHash::default();
+        bcs::serialize_into(&mut hasher, &self.public_keys).expect("serialization should not fail");
+        let keys_digest = Digest::new(fastcrypto::hash::HashFunction::finalize(hasher).digest);
         f.debug_struct("PQCommittee")
             .field("num_members", &self.public_keys.len())
             .field("num_keys", &self.public_keys.iter().flatten().count())
+            .field("keys_digest", &keys_digest)
             .field("subcommittee_size", &self.subcommittee_size)
             .field("subcommittee_threshold", &self.subcommittee_threshold)
             .finish_non_exhaustive()
@@ -421,9 +436,12 @@ pub struct EndOfEpochData {
     pub next_epoch_protocol_version: ProtocolVersion,
 
     /// Commitments to epoch specific state (e.g. live object set)
+    #[schemars(with = "Vec<CheckpointCommitment>")]
+    #[serde_as(as = "BoundedVec<MAX_COMMITMENTS>")]
     pub epoch_commitments: Vec<CheckpointCommitment>,
 }
 
+#[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointSummary {
     pub epoch: EpochId,
@@ -444,6 +462,7 @@ pub struct CheckpointSummary {
 
     /// Commitments to checkpoint-specific state (e.g. txns in checkpoint, objects read/written in
     /// checkpoint).
+    #[serde_as(as = "BoundedVec<MAX_COMMITMENTS>")]
     pub checkpoint_commitments: Vec<CheckpointCommitment>,
 
     /// Present only on the final checkpoint of the epoch.
@@ -522,7 +541,8 @@ impl CheckpointSummary {
 
     /// Returns the post-quantum committee of the next epoch, with its quorum rule. Returns `None` if
     /// this is not the last checkpoint of its epoch, or if it commits to no post-quantum committee.
-    /// The caller must have verified the certificate of this checkpoint.
+    /// The caller must have verified the certificate of this checkpoint. This panics if
+    /// `next_epoch_committee` is not a valid committee, as `Committee::new` does.
     pub fn next_epoch_pq_committee(&self) -> SuiResult<Option<PqCommittee>> {
         let Some(end_of_epoch) = &self.end_of_epoch_data else {
             return Ok(None);
@@ -552,8 +572,13 @@ impl CheckpointSummary {
                 .is_sorted_by(|a, b| a.0 < b.0),
             SuiErrorKind::InvalidCommittee("the next committee is not sorted".to_string()).into()
         );
+        let next_epoch = self.epoch.checked_add(1).ok_or_else(|| {
+            crate::error::SuiError::from(SuiErrorKind::InvalidCommittee(
+                "the epoch overflows".to_string(),
+            ))
+        })?;
         let committee = Committee::new(
-            self.epoch + 1,
+            next_epoch,
             end_of_epoch.next_epoch_committee.iter().cloned().collect(),
         );
         pq_committee.to_pq_committee(Arc::new(committee)).map(Some)
@@ -757,8 +782,10 @@ impl PqCertifiedCheckpointSummary {
         self.auth_sig().verify_secure(self.data(), committee)
     }
 
-    /// `subcommittee` must be drawn with the sequence number of the checkpoint as the seed. The last
-    /// checkpoint of an epoch needs the quorum threshold of stake, because it names the next
+    /// `subcommittee` must be drawn with the sequence number of the checkpoint as the seed. The
+    /// caller must verify checkpoints in order through the hash chain, and must not verify a single
+    /// summary on its own. A forger chooses the sequence number of a summary, so it could search for
+    /// one where its stake holds the threshold of seats. The last checkpoint of an epoch needs the quorum threshold of stake, because it names the next
     /// committee. A forged next committee could certify every later checkpoint, so waiting for
     /// later checkpoints would not detect the forgery.
     pub fn verify_authority_signatures_sampled(
@@ -784,7 +811,8 @@ impl PqSignedCheckpointSummary {
     }
 
     /// This also checks that the signer holds a seat in `subcommittee`, which must be drawn with
-    /// the sequence number of the checkpoint as the seed. The last checkpoint of an epoch needs a
+    /// the sequence number of the checkpoint as the seed. A valid signature by a member without a
+    /// seat fails here, but it is not misbehavior, because the stake fallback needs it. The last checkpoint of an epoch needs a
     /// certificate by stake, so any member's signature counts for it.
     pub fn verify_authority_signatures_sampled(
         &self,

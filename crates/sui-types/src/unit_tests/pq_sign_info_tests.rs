@@ -1412,6 +1412,20 @@ fn subcommittee_draw_is_stable() {
         subcommittee.seats().collect::<Vec<_>>(),
         vec![(2, 8), (3, 24)]
     );
+    // The draw uses all 64 bits of the seed.
+    let draw = |seed| {
+        committee
+            .with_quorum(SampledQuorum {
+                size: 32,
+                threshold: 22,
+            })
+            .subcommittee(seed)
+            .unwrap()
+            .seats()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(draw(0xF00D_0000_0000_0001), vec![(1, 3), (2, 7), (3, 22)]);
+    assert_eq!(draw(1), vec![(1, 5), (2, 6), (3, 21)]);
 }
 
 #[test]
@@ -1641,11 +1655,12 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
     let (next_committee, next_signatures) = setup_with(1, &checkpoint, vec![2500; 4]);
     let next_subcommittee = next_committee.subcommittee(sequence_number).unwrap();
     let other_seed = committee.subcommittee(sequence_number + 1).unwrap();
+    let lower_seed = committee.subcommittee(sequence_number - 1).unwrap();
     let stake_cert = PqCertifiedCheckpointSummary::new_from_data_and_sig(
         checkpoint.clone(),
         certify(&committee, &signatures),
     );
-    for wrong in [&next_subcommittee, &other_seed] {
+    for wrong in [&next_subcommittee, &other_seed, &lower_seed] {
         for error in [
             PqCertifiedCheckpointSummary::new_sampled(
                 checkpoint.clone(),
@@ -2013,6 +2028,60 @@ fn invalid_next_committee_is_rejected() {
         .reverse();
     let error = unsorted.next_epoch_pq_committee().err().unwrap();
     assert!(error.to_string().contains("not sorted"), "{error}");
+
+    // A repeated member is not in strictly increasing order.
+    let mut repeated = last_checkpoint(&committee, vec![committed(&committee).into()]);
+    let members = &mut repeated
+        .end_of_epoch_data
+        .as_mut()
+        .unwrap()
+        .next_epoch_committee;
+    members[1] = members[0];
+    let error = repeated.next_epoch_pq_committee().err().unwrap();
+    assert!(error.to_string().contains("not sorted"), "{error}");
+}
+
+#[test]
+fn decoding_limits_the_number_of_keys_and_commitments() {
+    let (committee, _) = setup();
+    let decode_committee = |keys: usize| {
+        let mut committed = committed(&committee);
+        committed.public_keys = vec![None; keys];
+        let bytes = bcs::to_bytes(&committed).unwrap();
+        let json = serde_json::to_string(&committed).unwrap();
+        (
+            bcs::from_bytes::<PQCommittee>(&bytes).is_ok(),
+            serde_json::from_str::<PQCommittee>(&json).is_ok(),
+        )
+    };
+    assert_eq!(decode_committee(150), (true, true));
+    assert_eq!(decode_committee(151), (false, false));
+
+    let decode_summary = |epoch_commitments: usize, checkpoint_commitments: usize| {
+        let commitment = CheckpointCommitment::from(committed(&without_keys(&committee, 4)));
+        let mut summary = last_checkpoint(&committee, vec![commitment.clone(); epoch_commitments]);
+        summary.checkpoint_commitments = vec![commitment; checkpoint_commitments];
+        let bytes = bcs::to_bytes(&summary).unwrap();
+        let json = serde_json::to_string(&summary).unwrap();
+        (
+            bcs::from_bytes::<CheckpointSummary>(&bytes).is_ok(),
+            serde_json::from_str::<CheckpointSummary>(&json).is_ok(),
+        )
+    };
+    assert_eq!(decode_summary(16, 16), (true, true));
+    assert_eq!(decode_summary(17, 0), (false, false));
+    assert_eq!(decode_summary(0, 17), (false, false));
+}
+
+#[test]
+fn debug_output_shows_a_change_of_keys() {
+    let (committee, _) = setup();
+    let committed = committed(&committee);
+    let mut changed = committed.clone();
+    changed.public_keys.swap(0, 1);
+    assert_ne!(format!("{committed:?}"), format!("{changed:?}"));
+    // The output omits the key bytes.
+    assert!(format!("{committed:?}").len() < 400);
 }
 
 #[test]
@@ -2026,8 +2095,11 @@ fn committed_key_of_unknown_scheme_counts_as_missing() {
         .unwrap()
         .unwrap();
     assert!(next.keys == without_keys(&committee, 1).keys);
-    // The stake of the member still counts toward the total.
-    assert_eq!(next.committee().total_votes(), 10000);
+    // The member and its stake are still in the committee.
+    assert_eq!(
+        next.committee().voting_rights,
+        committee.committee().voting_rights
+    );
     signatures[0].verify_secure(&data(), &next).unwrap_err();
     certify(&committee, &signatures[1..])
         .verify_secure(&data(), &next)

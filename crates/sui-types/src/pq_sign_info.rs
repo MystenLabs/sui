@@ -245,7 +245,9 @@ pub const MAX_SUBCOMMITTEE_SIZE: u32 = 4096;
 /// of the next epoch in `PQCommittee`.
 ///
 /// The seed is predictable, so a minority of stake can hold `threshold` seats for some messages.
-/// One certificate therefore gives only a probabilistic guarantee. A checkpoint commits to every
+/// A reader of checkpoints must verify them in order through the hash chain, so that only the
+/// sequence numbers of real checkpoints are seeds. One certificate gives only a probabilistic
+/// guarantee. A checkpoint commits to every
 /// checkpoint before it, so a reader that needs a stronger guarantee waits for more certified
 /// checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
