@@ -7,9 +7,11 @@ use crate::crypto::{AuthorityStrongQuorumSignInfo, DefaultHash, KeypairTraits, S
 use crate::gas::GasCostSummary;
 use crate::message_envelope::Message;
 use crate::messages_checkpoint::{
-    CertifiedCheckpointSummary, CheckpointContents, CheckpointSummary, EndOfEpochData,
-    PqCertifiedCheckpointSummary, PqSignedCheckpointSummary,
+    CertifiedCheckpointSummary, CheckpointCommitment, CheckpointContents, CheckpointSummary,
+    ECMHLiveObjectSetDigest, EndOfEpochData, PQCommittee, PqCertifiedCheckpointSummary,
+    PqSignedCheckpointSummary,
 };
+use crate::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey;
 use crate::supported_protocol_versions::ProtocolVersion;
 use fastcrypto::encoding::{Encoding, Hex};
 use fastcrypto::hash::Blake2b256;
@@ -1856,4 +1858,180 @@ fn sampled_checkpoint_epoch_must_match_signatures() {
             "{error:?}"
         );
     }
+}
+
+/// Returns the form of `committee` that the last checkpoint of the previous epoch commits to.
+fn committed(committee: &PqCommittee) -> PQCommittee {
+    PQCommittee {
+        public_keys: committee
+            .keys
+            .iter()
+            .map(|key| {
+                key.clone()
+                    .map(|key| ValidatorPqPublicKey::MLDSA44(key).to_bytes())
+            })
+            .collect(),
+        subcommittee_size: SAMPLED.size,
+        subcommittee_threshold: SAMPLED.threshold,
+    }
+}
+
+/// Returns the last checkpoint of epoch 0, which commits to `committee` as the next committee.
+fn last_checkpoint(
+    committee: &PqCommittee,
+    epoch_commitments: Vec<CheckpointCommitment>,
+) -> CheckpointSummary {
+    CheckpointSummary {
+        epoch: 0,
+        sequence_number: 1,
+        network_total_transactions: 0,
+        content_digest: *CheckpointContents::new_with_digests_only_for_tests([]).digest(),
+        previous_digest: None,
+        epoch_rolling_gas_cost_summary: GasCostSummary::default(),
+        timestamp_ms: 0,
+        checkpoint_commitments: vec![],
+        end_of_epoch_data: Some(EndOfEpochData {
+            next_epoch_committee: committee.committee().voting_rights.clone(),
+            next_epoch_protocol_version: ProtocolVersion::MIN,
+            epoch_commitments,
+        }),
+        version_specific_data: vec![],
+    }
+}
+
+#[test]
+fn next_committee_comes_from_last_checkpoint() {
+    // Member 0 has no key, and the stakes differ, so a key at the wrong index would be noticed.
+    let (committee, signatures) = setup_with(1, &data(), vec![1000, 2000, 3000, 4000]);
+    let committee = without_keys(&committee, 1);
+    let live_objects = ECMHLiveObjectSetDigest {
+        digest: crate::digests::Digest::new([1; 32]),
+    };
+    let commitments = vec![live_objects.clone().into(), committed(&committee).into()];
+    let summary = last_checkpoint(&committee, commitments.clone());
+    let summary: CheckpointSummary = bcs::from_bytes(&bcs::to_bytes(&summary).unwrap()).unwrap();
+
+    let (next, quorum) = summary.next_epoch_pq_committee().unwrap().unwrap();
+    assert_eq!(quorum, SAMPLED);
+    assert_eq!(next.committee().epoch(), 1);
+    assert_eq!(
+        next.committee().voting_rights,
+        committee.committee().voting_rights
+    );
+    assert!(next.keys == committee.keys);
+    certify(&committee, &signatures[1..])
+        .verify_secure(&data(), &next)
+        .unwrap();
+    signatures[0].verify_secure(&data(), &next).unwrap_err();
+
+    // The live object set digest is found wherever the post-quantum committee is.
+    for commitments in [
+        commitments.clone(),
+        commitments.into_iter().rev().collect::<Vec<_>>(),
+    ] {
+        assert_eq!(
+            CheckpointCommitment::live_object_set_digest(&commitments),
+            Some(&live_objects)
+        );
+    }
+    assert_eq!(
+        CheckpointCommitment::live_object_set_digest(&[committed(&committee).into()]),
+        None
+    );
+}
+
+#[test]
+fn next_committee_is_optional() {
+    let (committee, _) = setup();
+    let mut summary = last_checkpoint(&committee, vec![]);
+    assert!(summary.next_epoch_pq_committee().unwrap().is_none());
+    summary.end_of_epoch_data = None;
+    assert!(summary.next_epoch_pq_committee().unwrap().is_none());
+}
+
+#[test]
+fn invalid_next_committee_is_rejected() {
+    let (committee, _) = setup();
+    let valid = committed(&committee);
+    let check = |commitments: Vec<CheckpointCommitment>, message: &str| {
+        let error = last_checkpoint(&committee, commitments)
+            .next_epoch_pq_committee()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(e) if e.contains(message)),
+            "{error:?}"
+        );
+    };
+    let check_modified = |modify: &dyn Fn(&mut PQCommittee), message: &str| {
+        let mut committee = valid.clone();
+        modify(&mut committee);
+        check(vec![committee.into()], message);
+    };
+
+    check_modified(&|c| c.public_keys.truncate(3), "expected 4");
+    check_modified(&|c| c.public_keys.push(None), "expected 4");
+    check_modified(
+        &|c| c.public_keys[1] = Some(vec![]),
+        "invalid post-quantum key",
+    );
+    check_modified(
+        &|c| {
+            c.public_keys[1].as_mut().unwrap().pop();
+        },
+        "invalid post-quantum key",
+    );
+    check_modified(&|c| c.subcommittee_threshold = 0, "sampled quorum");
+    check_modified(&|c| c.subcommittee_size = 1, "sampled quorum");
+    check(
+        vec![valid.clone().into(), valid.clone().into()],
+        "more than one",
+    );
+
+    let mut unsorted = last_checkpoint(&committee, vec![valid.into()]);
+    unsorted
+        .end_of_epoch_data
+        .as_mut()
+        .unwrap()
+        .next_epoch_committee
+        .reverse();
+    let error = unsorted.next_epoch_pq_committee().err().unwrap();
+    assert!(error.to_string().contains("not sorted"), "{error}");
+}
+
+#[test]
+fn committed_key_of_unknown_scheme_counts_as_missing() {
+    let (committee, signatures) = setup_with(1, &data(), vec![2500; 4]);
+    let mut committed = committed(&committee);
+    // The length of a key of an unknown scheme is also unknown.
+    committed.public_keys[0] = Some(vec![0xff; 10]);
+    let (next, _) = last_checkpoint(&committee, vec![committed.into()])
+        .next_epoch_pq_committee()
+        .unwrap()
+        .unwrap();
+    assert!(next.keys == without_keys(&committee, 1).keys);
+    // The stake of the member still counts toward the total.
+    assert_eq!(next.committee().total_votes(), 10000);
+    signatures[0].verify_secure(&data(), &next).unwrap_err();
+    certify(&committee, &signatures[1..])
+        .verify_secure(&data(), &next)
+        .unwrap();
+}
+
+#[test]
+fn committed_keys_are_base64_in_json() {
+    let (committee, _) = setup();
+    let committed = committed(&without_keys(&committee, 1));
+    let json = serde_json::to_value(&committed).unwrap();
+    assert!(json["publicKeys"][0].is_null());
+    assert_eq!(
+        json["publicKeys"][1],
+        Base64::encode(committed.public_keys[1].as_ref().unwrap())
+    );
+    assert_eq!(json["subcommitteeSize"], SAMPLED.size);
+    assert_eq!(json["subcommitteeThreshold"], SAMPLED.threshold);
+    assert_eq!(
+        serde_json::from_value::<PQCommittee>(json).unwrap(),
+        committed
+    );
 }
