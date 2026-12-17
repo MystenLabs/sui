@@ -249,9 +249,15 @@ impl SuiTxValidator {
         crate::signature_verifier::batch_verify_checkpoints(epoch_store.committee(), &ckpt_batch)
             .tap_err(|e| warn!("batch verification error: {}", e))?;
 
-        // All checkpoint sigs have been verified, forward them to the checkpoint service
+        // All checkpoint sigs have been verified, forward them to the checkpoint service. The service
+        // orders the signatures of a signer by block round, so a block must not deliver a signature of
+        // another validator. The commit handler has the same check.
+        let author = epoch_store.committee().authority_by_index(proposer);
         for ckpt in ckpt_messages {
-            self.checkpoint_service.notify_checkpoint_signature(ckpt)?;
+            if author == Some(&ckpt.summary.auth_sig().authority) {
+                self.checkpoint_service
+                    .notify_checkpoint_signature(ckpt, block_ref.round)?;
+            }
         }
 
         self.metrics
@@ -639,6 +645,7 @@ mod tests {
             test_gas_objects, test_user_transaction, test_user_transaction_with_expiration,
             test_user_transactions,
         },
+        consensus_test_utils::RecordingCheckpointService,
         consensus_validator::{SuiTxValidator, SuiTxValidatorMetrics},
     };
 
@@ -848,7 +855,9 @@ mod tests {
     #[sim_test]
     async fn accept_checkpoint_signature_v2() {
         let network_config =
-            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir().build();
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(NonZeroUsize::new(2).unwrap())
+                .build();
 
         let state = TestAuthorityBuilder::new()
             .with_network_config(&network_config, 0)
@@ -885,15 +894,23 @@ mod tests {
         let tx = ConsensusTransaction::new_checkpoint_signature_message_v2(message);
         let bytes = bcs::to_bytes(&tx).unwrap();
 
+        let checkpoint_service = Arc::new(RecordingCheckpointService::default());
         let validator = SuiTxValidator::new(
             state.clone(),
             state.epoch_store_for_testing().clone(),
-            Arc::new(CheckpointServiceNoop {}),
+            checkpoint_service.clone(),
             SuiTxValidatorMetrics::new(&Default::default()),
         );
 
-        let res = validator.verify_batch(&BlockRef::MIN, &[&bytes]);
-        assert!(res.is_ok(), "{res:?}");
+        // A block with the signature of another validator is valid, but the signature is not delivered.
+        let signer = epoch_store.committee().authority_index(&authority).unwrap();
+        for (author, round) in [(1 - signer, 8), (signer, 7)] {
+            let author = AuthorityIndex::new_for_test(author);
+            let block = BlockRef::new(round, author, BlockDigest::MIN);
+            let res = validator.verify_batch(&block, &[&bytes]);
+            assert!(res.is_ok(), "{res:?}");
+        }
+        assert_eq!(*checkpoint_service.0.lock(), [7]);
 
         // A summary that carries a `PQCommittee` in either list of commitments is rejected. One in
         // `checkpoint_commitments` already fails to decode.
