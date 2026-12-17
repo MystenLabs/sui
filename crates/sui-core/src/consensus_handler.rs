@@ -11,8 +11,7 @@ use std::{
 
 use consensus_config::Committee as ConsensusCommittee;
 use consensus_core::{CommitIndex, CommitRef, ConsumerMonitor};
-use consensus_types::block::BlockRef;
-use consensus_types::block::TransactionIndex;
+use consensus_types::block::{BlockRef, Round, TransactionIndex};
 use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
 use lru::LruCache;
 use mysten_common::{
@@ -108,7 +107,8 @@ struct ConflictInfo {
 /// Output from filtering consensus transactions.
 /// Contains the filtered transactions and any owned object locks acquired post-consensus.
 struct FilteredConsensusOutput {
-    transactions: Vec<(SequencedConsensusTransactionKind, u32)>,
+    /// Each transaction with the author index and the round of its block.
+    transactions: Vec<(SequencedConsensusTransactionKind, u32, Round)>,
     owned_object_locks: HashMap<ObjectRef, TransactionDigest>,
     dropped_transaction_keys: Vec<ConsensusTransactionKey>,
     // When multiple transactions in the same commit try to lock the same owned object, the transaction
@@ -1049,7 +1049,7 @@ struct CommitHandlerInput {
     user_transactions: Vec<VerifiedExecutableTransactionWithAliases>,
     capability_notifications: Vec<AuthorityCapabilitiesV2>,
     execution_time_observations: Vec<ExecutionTimeObservation>,
-    checkpoint_signature_messages: Vec<CheckpointSignatureMessage>,
+    checkpoint_signature_messages: Vec<(CheckpointSignatureMessage, Round)>,
     randomness_dkg_messages: Vec<(AuthorityName, Vec<u8>)>,
     randomness_dkg_confirmations: Vec<(AuthorityName, Vec<u8>)>,
     end_of_publish_transactions: Vec<AuthorityName>,
@@ -2495,11 +2495,11 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 
     fn process_checkpoint_signature_messages(
         &self,
-        checkpoint_signature_messages: Vec<CheckpointSignatureMessage>,
+        checkpoint_signature_messages: Vec<(CheckpointSignatureMessage, Round)>,
     ) {
-        for checkpoint_signature_message in checkpoint_signature_messages {
+        for (checkpoint_signature_message, block_round) in checkpoint_signature_messages {
             self.checkpoint_service
-                .notify_checkpoint_signature(&checkpoint_signature_message)
+                .notify_checkpoint_signature(&checkpoint_signature_message, block_round)
                 .expect("db error");
         }
     }
@@ -3235,7 +3235,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 }
 
                 let transaction = SequencedConsensusTransactionKind::External(parsed.transaction);
-                transactions.push((transaction, author as u32));
+                transactions.push((transaction, author as u32, block.round));
             }
         }
 
@@ -3325,7 +3325,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         &mut self,
         state: &mut CommitHandlerState,
         commit_info: &ConsensusCommitInfo,
-        transactions: Vec<(SequencedConsensusTransactionKind, u32)>,
+        transactions: Vec<(SequencedConsensusTransactionKind, u32, Round)>,
     ) -> Vec<VerifiedSequencedConsensusTransaction> {
         let _scope = monitored_scope("ConsensusCommitHandler::deduplicate_consensus_txns");
         let epoch = self.epoch_store.epoch();
@@ -3338,7 +3338,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         // Keys being seen for the first time (not duplicates from previous commits).
         let mut first_commit_keys: HashSet<SequencedConsensusTransactionKey> = HashSet::new();
 
-        for (seq, (transaction, cert_origin)) in transactions.into_iter().enumerate() {
+        for (seq, (transaction, cert_origin, block_round)) in transactions.into_iter().enumerate() {
             // In process_consensus_transactions_and_commit_boundary(), we will add a system consensus commit
             // prologue transaction, which will be the first transaction in this consensus commit batch.
             // Therefore, the transaction sequence number starts from 1 here.
@@ -3359,6 +3359,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             let sequenced_transaction = SequencedConsensusTransaction {
                 certificate_author_index: cert_origin,
                 certificate_author,
+                block_round,
                 consensus_index: current_tx_index,
                 transaction,
             };
@@ -3549,7 +3550,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         ) => {
                             commit_handler_input
                                 .checkpoint_signature_messages
-                                .push(*checkpoint_signature_message);
+                                .push((*checkpoint_signature_message, transaction.block_round));
                         }
                         ConsensusTransactionKind::UpdateTransactionDenyConfig(msg) => {
                             commit_handler_input
@@ -3828,6 +3829,7 @@ pub(crate) fn classify(transaction: &ConsensusTransaction) -> &'static str {
 pub struct SequencedConsensusTransaction {
     pub certificate_author_index: AuthorityIndex,
     pub certificate_author: AuthorityName,
+    pub block_round: Round,
     pub consensus_index: ExecutionIndices,
     pub transaction: SequencedConsensusTransactionKind,
 }
@@ -4042,6 +4044,7 @@ impl SequencedConsensusTransaction {
         Self {
             certificate_author_index: 0,
             certificate_author: AuthorityName::ZERO,
+            block_round: 0,
             consensus_index: Default::default(),
             transaction: SequencedConsensusTransactionKind::External(Arc::new(transaction)),
         }
@@ -4130,7 +4133,10 @@ mod tests {
         },
         checkpoints::CheckpointServiceNoop,
         consensus_adapter::consensus_tests::test_user_transaction,
-        consensus_test_utils::{TestConsensusCommit, setup_consensus_handler_for_testing},
+        consensus_test_utils::{
+            RecordingCheckpointService, TestConsensusCommit, setup_consensus_handler_for_testing,
+            setup_consensus_handler_for_testing_with_checkpoint_service,
+        },
         post_consensus_tx_reorder::PostConsensusTxReorder,
     };
 
@@ -5775,6 +5781,53 @@ mod tests {
                 .is_consensus_message_processed(&v2_key_b)
                 .unwrap()
         );
+    }
+
+    #[sim_test]
+    async fn checkpoint_signature_is_delivered_with_its_block_round() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let epoch = state.epoch_store_for_testing().epoch();
+        let summary = CheckpointSummary::new(
+            &ProtocolConfig::get_for_max_version_UNSAFE(),
+            epoch,
+            42,
+            0,
+            &CheckpointContents::new_with_digests_only_for_tests([]),
+            None,
+            GasCostSummary::default(),
+            None,
+            0,
+            Vec::new(),
+            Vec::new(),
+        );
+        let message =
+            ConsensusTransaction::new_checkpoint_signature_message_v2(CheckpointSignatureMessage {
+                summary: SignedCheckpointSummary::new(epoch, summary, &*state.secret, state.name),
+            });
+        let block = VerifiedBlock::new_for_test(
+            TestBlock::new(98, 0)
+                .set_transactions(vec![Transaction::new(bcs::to_bytes(&message).unwrap())])
+                .build(),
+        );
+        let leader = VerifiedBlock::new_for_test(TestBlock::new(100, 0).build());
+        let commit = CommittedSubDag::new(
+            leader.reference(),
+            vec![block, leader.clone()],
+            leader.timestamp_ms(),
+            CommitRef::new(10, CommitDigest::MIN),
+        );
+
+        let checkpoint_service = Arc::new(RecordingCheckpointService::default());
+        let mut setup = setup_consensus_handler_for_testing_with_checkpoint_service(
+            &state,
+            checkpoint_service.clone(),
+        )
+        .await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(commit)
+            .await;
+        assert_eq!(*checkpoint_service.0.lock(), [98]);
     }
 
     #[sim_test]
