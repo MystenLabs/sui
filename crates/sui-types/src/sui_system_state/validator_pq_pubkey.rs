@@ -10,14 +10,20 @@
 use crate::MoveTypeTagTrait;
 use crate::SUI_SYSTEM_ADDRESS;
 use crate::base_types::{AuthorityName, SuiAddress};
-use crate::crypto::{DefaultHash, VALIDATOR_MLDSA44_FLAG};
+use crate::crypto::{DefaultHash, VALIDATOR_ED25519_FNDSA512_FLAG, VALIDATOR_MLDSA44_FLAG};
 use crate::dynamic_field::DynamicFieldKey;
 use crate::error::SuiResult;
 use crate::storage::ObjectStore;
 use crate::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
+use fastcrypto::ed25519::{
+    ED25519_PRIVATE_KEY_LENGTH, ED25519_PUBLIC_KEY_LENGTH, ED25519_SIGNATURE_LENGTH,
+    Ed25519KeyPair, Ed25519PublicKey, Ed25519Signature,
+};
+use fastcrypto::encoding::{Base64, Encoding};
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::HashFunction;
-use fastcrypto::traits::{Signer, ToFromBytes, VerifyingKey};
+use fastcrypto::traits::{KeyPair, Signer, ToFromBytes, VerifyingKey};
+use fastcrypto_pq::fndsa512::{FNDSA512KeyPair, FNDSA512PublicKey, FNDSA512Signature};
 use fastcrypto_pq::mldsa44::{MLDSA44KeyPair, MLDSA44PublicKey, MLDSA44Signature};
 use move_core_types::ident_str;
 use move_core_types::identifier::IdentStr;
@@ -27,6 +33,7 @@ use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 use std::collections::BTreeMap;
 use std::fmt;
 use tracing::error;
+use zeroize::Zeroizing;
 
 const VALIDATOR_MODULE_NAME: &IdentStr = ident_str!("validator");
 const PQ_PUBKEY_KEY_STRUCT_NAME: &IdentStr = ident_str!("PqPubkeyKey");
@@ -61,24 +68,38 @@ impl ValidatorPqPubkeyRole {
 /// it, so a change of the variants changes execution results. Once a protocol version that a
 /// release branch holds turns on `validator_pq_pubkeys`, a change needs a protocol feature flag
 /// that the native passes in.
+// A node holds a few of these keys per validator, so the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ValidatorPqPublicKey {
     MLDSA44(MLDSA44PublicKey),
+    /// A key of the Worker role only. The validator signs each of its consensus blocks with
+    /// both keys while the Ed25519 key is its worker key. The encoding is
+    /// `flag || Ed25519 public key || FN-DSA-512 public key`.
+    Ed25519FnDsa512(Ed25519PublicKey, FNDSA512PublicKey),
 }
 
 impl ValidatorPqPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
-        if *flag == VALIDATOR_MLDSA44_FLAG {
-            MLDSA44PublicKey::from_bytes(key_bytes).map(Self::MLDSA44)
-        } else {
-            Err(FastCryptoError::InvalidInput)
+        match *flag {
+            VALIDATOR_MLDSA44_FLAG => MLDSA44PublicKey::from_bytes(key_bytes).map(Self::MLDSA44),
+            VALIDATOR_ED25519_FNDSA512_FLAG => {
+                let (ed25519, fndsa512) = key_bytes
+                    .split_at_checked(ED25519_PUBLIC_KEY_LENGTH)
+                    .ok_or(FastCryptoError::InvalidInput)?;
+                Ok(Self::Ed25519FnDsa512(
+                    Ed25519PublicKey::from_bytes(ed25519)?,
+                    FNDSA512PublicKey::from_bytes(fndsa512)?,
+                ))
+            }
+            _ => Err(FastCryptoError::InvalidInput),
         }
     }
 
     /// Parses the bytes of a key that `validator` registered for `role`. A node can hold a key
     /// that this binary cannot parse, for example a key of a scheme that another binary accepts.
-    /// The node runs without that key: this logs an error and returns `None`.
+    /// This logs an error and returns `None`, and the caller keeps the bytes.
     fn from_bytes_or_skip(
         bytes: &[u8],
         validator: &dyn fmt::Display,
@@ -105,21 +126,25 @@ impl ValidatorPqPublicKey {
     fn scheme_name(&self) -> &'static str {
         match self {
             Self::MLDSA44(_) => "MLDSA44",
+            Self::Ed25519FnDsa512(..) => "Ed25519FnDsa512",
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::MLDSA44(key) => {
-                let mut bytes = vec![VALIDATOR_MLDSA44_FLAG];
-                bytes.extend_from_slice(key.as_ref());
-                bytes
-            }
+            Self::MLDSA44(key) => [&[VALIDATOR_MLDSA44_FLAG], key.as_ref()].concat(),
+            Self::Ed25519FnDsa512(ed25519, fndsa512) => [
+                &[VALIDATOR_ED25519_FNDSA512_FLAG],
+                ed25519.as_ref(),
+                fndsa512.as_ref(),
+            ]
+            .concat(),
         }
     }
 
     /// Verifies that `proof_of_possession` is a signature of this key over the proof of
-    /// possession digest of `role` and `sui_address`.
+    /// possession digest of `role` and `sui_address`. The proof for an Ed25519 + FN-DSA-512 key
+    /// is the Ed25519 signature followed by the FN-DSA-512 signature.
     pub fn verify_proof_of_possession(
         &self,
         role: u8,
@@ -131,7 +156,107 @@ impl ValidatorPqPublicKey {
             Self::MLDSA44(key) => {
                 key.verify(&digest, &MLDSA44Signature::from_bytes(proof_of_possession)?)
             }
+            Self::Ed25519FnDsa512(ed25519, fndsa512) => {
+                let (ed25519_signature, fndsa512_signature) = proof_of_possession
+                    .split_at_checked(ED25519_SIGNATURE_LENGTH)
+                    .ok_or(FastCryptoError::InvalidInput)?;
+                ed25519.verify(&digest, &Ed25519Signature::from_bytes(ed25519_signature)?)?;
+                fndsa512.verify(&digest, &FNDSA512Signature::from_bytes(fndsa512_signature)?)
+            }
         }
+    }
+}
+
+/// The private key of a validator's Ed25519 + FN-DSA-512 Worker key. The worker key file of a
+/// node can hold this key in place of an Ed25519 key.
+pub struct Ed25519FnDsa512KeyPair {
+    ed25519: Ed25519KeyPair,
+    fndsa512: FNDSA512KeyPair,
+}
+
+impl Ed25519FnDsa512KeyPair {
+    pub fn new(ed25519: Ed25519KeyPair, fndsa512: FNDSA512KeyPair) -> Self {
+        Self { ed25519, fndsa512 }
+    }
+
+    /// Generates an FN-DSA-512 key to go with `ed25519`, which must be the worker key of the
+    /// validator: consensus ignores a key whose Ed25519 half is not. The node can load the new
+    /// key file before the key is on record, since it signs with the Ed25519 key alone until
+    /// then.
+    pub fn generate_with<R: fastcrypto::traits::AllowedRng>(
+        ed25519: Ed25519KeyPair,
+        rng: &mut R,
+    ) -> Self {
+        Self::new(ed25519, FNDSA512KeyPair::generate(rng))
+    }
+
+    pub fn ed25519(&self) -> &Ed25519KeyPair {
+        &self.ed25519
+    }
+
+    pub fn fndsa512(&self) -> &FNDSA512KeyPair {
+        &self.fndsa512
+    }
+
+    pub fn public(&self) -> ValidatorPqPublicKey {
+        ValidatorPqPublicKey::Ed25519FnDsa512(
+            self.ed25519.public().clone(),
+            self.fndsa512.public().clone(),
+        )
+    }
+
+    /// Creates the proof that the validator with address `sui_address` holds this key, which
+    /// it registers for the Worker role.
+    pub fn proof_of_possession(&self, sui_address: SuiAddress) -> Vec<u8> {
+        let digest = proof_of_possession_digest(
+            ValidatorPqPubkeyRole::Worker as u8,
+            &self.public().to_bytes(),
+            sui_address,
+        );
+        let ed25519_signature: Ed25519Signature = self.ed25519.sign(&digest);
+        let fndsa512_signature: FNDSA512Signature = self.fndsa512.sign(&digest);
+        [ed25519_signature.as_ref(), fndsa512_signature.as_ref()].concat()
+    }
+
+    /// Base64 of `flag || Ed25519 private key || FN-DSA-512 private key`. The flag is the one of
+    /// the public key, so this does not parse as a `SuiKeyPair`.
+    pub fn encode_base64(&self) -> String {
+        let ed25519 = self.ed25519.copy().private();
+        let bytes = Zeroizing::new(
+            [
+                &[VALIDATOR_ED25519_FNDSA512_FLAG],
+                ed25519.as_ref(),
+                self.fndsa512.as_ref(),
+            ]
+            .concat(),
+        );
+        Base64::encode(&*bytes)
+    }
+
+    pub fn decode_base64(value: &str) -> Result<Self, FastCryptoError> {
+        let bytes = Zeroizing::new(Base64::decode(value)?);
+        let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
+        if *flag != VALIDATOR_ED25519_FNDSA512_FLAG {
+            return Err(FastCryptoError::InvalidInput);
+        }
+        let (ed25519, fndsa512) = key_bytes
+            .split_at_checked(ED25519_PRIVATE_KEY_LENGTH)
+            .ok_or(FastCryptoError::InvalidInput)?;
+        Ok(Self::new(
+            Ed25519KeyPair::from_bytes(ed25519)?,
+            FNDSA512KeyPair::from_bytes(fndsa512)?,
+        ))
+    }
+
+    pub fn copy(&self) -> Self {
+        Self::new(self.ed25519.copy(), self.fndsa512.copy())
+    }
+}
+
+// By hand so that the private key never gets printed.
+impl fmt::Debug for Ed25519FnDsa512KeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ed25519FnDsa512KeyPair(..)")
     }
 }
 
@@ -141,82 +266,115 @@ impl ValidatorPqPublicKey {
 /// The stored form is a map from the validator and the value of the Move constant of the role
 /// to the byte encoding of the key, so that stored data does not depend on the order of the
 /// variants of the Rust types.
+///
+/// A key on record can have a role or a scheme that this binary does not know, for example
+/// because another binary stored the state. Such a key is kept as bytes, so that the stored
+/// state does not lose it, and `get` does not return it.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct CommitteePqPublicKeys(
-    BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
-);
+pub struct CommitteePqPublicKeys {
+    keys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
+    unparsed: BTreeMap<(AuthorityName, u8), Vec<u8>>,
+}
 
 impl CommitteePqPublicKeys {
+    pub fn new(
+        keys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
+        unparsed: BTreeMap<(AuthorityName, u8), Vec<u8>>,
+    ) -> Self {
+        Self { keys, unparsed }
+    }
+
     pub fn get(
         &self,
         authority: &AuthorityName,
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey> {
-        self.0.get(&(*authority, role))
+        self.keys.get(&(*authority, role))
+    }
+
+    /// Whether `authority` has a key on record for `role` that this binary cannot parse.
+    pub fn has_unparsed(&self, authority: &AuthorityName, role: ValidatorPqPubkeyRole) -> bool {
+        self.unparsed.contains_key(&(*authority, role as u8))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.keys.is_empty() && self.unparsed.is_empty()
     }
 }
 
 impl From<BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>>
     for CommitteePqPublicKeys
 {
-    fn from(
-        pubkeys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
-    ) -> Self {
-        Self(pubkeys)
+    fn from(keys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>) -> Self {
+        Self::new(keys, BTreeMap::new())
     }
 }
 
 impl Serialize for CommitteePqPublicKeys {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(
-            self.0
+        let mut stored: BTreeMap<(AuthorityName, u8), Vec<u8>> = self.unparsed.clone();
+        stored.extend(
+            self.keys
                 .iter()
-                .map(|((authority, role), pubkey)| ((authority, *role as u8), pubkey.to_bytes())),
-        )
+                .map(|((authority, role), pubkey)| ((*authority, *role as u8), pubkey.to_bytes())),
+        );
+        stored.serialize(serializer)
     }
 }
 
 // A node can open a database that another binary wrote, so a stored entry can have a role or a
-// key that this binary does not know. Such an entry is left out, as it is when the keys are
-// read from the chain, and the node runs the epoch without that key. The result is empty if
-// this binary knows none of the stored entries.
+// key that this binary does not know. Such an entry is kept as bytes, as it is when the keys
+// are read from the chain.
 impl<'de> Deserialize<'de> for CommitteePqPublicKeys {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let stored = BTreeMap::<(AuthorityName, u8), Vec<u8>>::deserialize(deserializer)?;
-        Ok(Self(
-            stored
-                .into_iter()
-                .filter_map(|((authority, role_value), bytes)| {
-                    let Some(role) = ValidatorPqPubkeyRole::from_u8(role_value) else {
-                        error!(
-                            "Validator {authority} has a post-quantum public key for unknown \
-                             role {role_value}, {}",
-                            ValidatorPqPublicKey::describe_bytes(&bytes)
-                        );
-                        return None;
-                    };
-                    let pubkey =
-                        ValidatorPqPublicKey::from_bytes_or_skip(&bytes, &authority, role)?;
-                    Some(((authority, role), pubkey))
-                })
-                .collect(),
-        ))
+        let mut keys = BTreeMap::new();
+        let mut unparsed = BTreeMap::new();
+        for ((authority, role_value), bytes) in stored {
+            let Some(role) = ValidatorPqPubkeyRole::from_u8(role_value) else {
+                error!(
+                    "Validator {authority} has a post-quantum public key for unknown role \
+                     {role_value}, {}",
+                    ValidatorPqPublicKey::describe_bytes(&bytes)
+                );
+                unparsed.insert((authority, role_value), bytes);
+                continue;
+            };
+            match ValidatorPqPublicKey::from_bytes_or_skip(&bytes, &authority, role) {
+                Some(pubkey) => {
+                    keys.insert((authority, role), pubkey);
+                }
+                None => {
+                    unparsed.insert((authority, role_value), bytes);
+                }
+            }
+        }
+        Ok(Self::new(keys, unparsed))
     }
 }
 
 // A post-quantum public key is about 1.3 KB, and the node logs the epoch start state.
 impl fmt::Debug for CommitteePqPublicKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unparsed = self
+            .unparsed
+            .iter()
+            .map(|((authority, role_value), bytes)| {
+                (
+                    authority,
+                    format!("role {role_value}"),
+                    ValidatorPqPublicKey::describe_bytes(bytes),
+                )
+            });
         f.debug_list()
-            .entries(
-                self.0
-                    .iter()
-                    .map(|((authority, role), pubkey)| (authority, role, pubkey.scheme_name())),
-            )
+            .entries(self.keys.iter().map(|((authority, role), pubkey)| {
+                (
+                    authority,
+                    format!("{role:?}"),
+                    pubkey.scheme_name().to_string(),
+                )
+            }))
+            .entries(unparsed)
             .finish()
     }
 }
@@ -259,15 +417,23 @@ pub enum PqPubkeyRegistrationError {
     InvalidProofOfPossession,
 }
 
-/// Verifies the public key and the proof of possession that a validator registers.
+/// Verifies the public key and the proof of possession that a validator registers. An
+/// Ed25519 + FN-DSA-512 key is valid only for the Worker role, and only with
+/// `allow_ed25519_fndsa512`.
 pub fn verify_pq_pubkey_registration(
     role: u8,
     pubkey: &[u8],
     proof_of_possession: &[u8],
     sui_address: SuiAddress,
+    allow_ed25519_fndsa512: bool,
 ) -> Result<ValidatorPqPublicKey, PqPubkeyRegistrationError> {
     let pubkey = ValidatorPqPublicKey::from_bytes(pubkey)
         .map_err(|_| PqPubkeyRegistrationError::InvalidPubkey)?;
+    if matches!(pubkey, ValidatorPqPublicKey::Ed25519FnDsa512(..))
+        && (!allow_ed25519_fndsa512 || role != ValidatorPqPubkeyRole::Worker as u8)
+    {
+        return Err(PqPubkeyRegistrationError::InvalidPubkey);
+    }
     pubkey
         .verify_proof_of_possession(role, sui_address, proof_of_possession)
         .map_err(|_| PqPubkeyRegistrationError::InvalidProofOfPossession)?;
@@ -292,6 +458,9 @@ impl MoveTypeTagTrait for PqPubkeyKey {
     }
 }
 
+/// A key on record, or the stored bytes of a key on record that this binary cannot parse.
+pub(crate) type KeyOnRecord = Result<ValidatorPqPublicKey, Vec<u8>>;
+
 /// Reads the post-quantum public keys that the validator with `metadata` uses, one for each
 /// role that it registered a key for.
 ///
@@ -300,12 +469,11 @@ impl MoveTypeTagTrait for PqPubkeyKey {
 /// executes between the read of the system state and this read. A node takes the keys of the
 /// committee from `EpochStartSystemState`.
 ///
-/// A key that this binary cannot parse is left out, so a role without a key in the result can
-/// have a key on chain.
+/// A key that this binary cannot parse comes back as its stored bytes.
 pub(crate) fn get_validator_pq_public_keys(
     object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
-) -> SuiResult<Vec<(ValidatorPqPubkeyRole, ValidatorPqPublicKey)>> {
+) -> SuiResult<Vec<(ValidatorPqPubkeyRole, KeyOnRecord)>> {
     let mut pubkeys = vec![];
     // The bag of a validator without post-quantum public keys is empty. The check avoids the
     // lookups for that validator.
@@ -329,7 +497,7 @@ pub fn get_validator_pq_public_key(
     metadata: &ValidatorMetadataV1,
     role: ValidatorPqPubkeyRole,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
-    read_pq_public_key(object_store, metadata, role, false)
+    Ok(read_pq_public_key(object_store, metadata, role, false)?.and_then(Result::ok))
 }
 
 /// Reads the post-quantum public key that the validator with `metadata` staged for `role`. The
@@ -340,18 +508,18 @@ pub fn get_validator_next_epoch_pq_public_key(
     metadata: &ValidatorMetadataV1,
     role: ValidatorPqPubkeyRole,
 ) -> SuiResult<Option<ValidatorPqPublicKey>> {
-    read_pq_public_key(object_store, metadata, role, true)
+    Ok(read_pq_public_key(object_store, metadata, role, true)?.and_then(Result::ok))
 }
 
 /// Reads one key from the latest objects of `object_store`. `None` means that the validator
-/// registered no key for `role`, or that this binary cannot parse the stored key. A key field
-/// that does not decode is an error.
+/// registered no key for `role`, and `Err` holds the bytes of a stored key that this binary
+/// cannot parse. A key field that does not decode is an error.
 fn read_pq_public_key(
     object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
     role: ValidatorPqPubkeyRole,
     next_epoch: bool,
-) -> SuiResult<Option<ValidatorPqPublicKey>> {
+) -> SuiResult<Option<KeyOnRecord>> {
     let key = PqPubkeyKey {
         role: role as u8,
         next_epoch,
@@ -366,10 +534,8 @@ fn read_pq_public_key(
         return Ok(None);
     };
     let bytes: Vec<u8> = field.load_value()?;
-    Ok(ValidatorPqPublicKey::from_bytes_or_skip(
-        &bytes,
-        &metadata.sui_address,
-        role,
+    Ok(Some(
+        ValidatorPqPublicKey::from_bytes_or_skip(&bytes, &metadata.sui_address, role).ok_or(bytes),
     ))
 }
 

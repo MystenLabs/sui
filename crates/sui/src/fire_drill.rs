@@ -17,7 +17,9 @@ use fastcrypto::ed25519::Ed25519KeyPair;
 use fastcrypto::traits::{KeyPair, ToFromBytes};
 use move_core_types::ident_str;
 use std::path::{Path, PathBuf};
-use sui_config::node::{AuthorityKeyPairWithPath, KeyPairWithPath};
+use sui_config::node::{
+    AuthorityKeyPairWithPath, KeyPairWithPath, WorkerKeyPair, WorkerKeyPairWithPath,
+};
 use sui_config::{Config, NodeConfig, PersistedConfig, local_ip_utils};
 use sui_keys::keypair_file::read_keypair_from_file;
 use sui_rpc_api::Client;
@@ -153,7 +155,8 @@ async fn update_next_epoch_metadata(
     // worker key
     let new_worker_key_pair: Ed25519KeyPair = get_key_pair().1;
     let new_worker_key_pair_copy = new_worker_key_pair.copy();
-    new_config.worker_key_pair = KeyPairWithPath::new(SuiKeyPair::Ed25519(new_worker_key_pair));
+    new_config.worker_key_pair =
+        WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519(new_worker_key_pair));
 
     let system_state = sui_client.get_system_state(None).await?;
     let validators = system_state.validators().active_validators();

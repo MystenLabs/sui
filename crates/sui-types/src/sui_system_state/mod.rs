@@ -3,7 +3,7 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use self::validator_pq_pubkey::get_validator_pq_public_keys;
+use self::validator_pq_pubkey::{CommitteePqPublicKeys, get_validator_pq_public_keys};
 use crate::base_types::{AuthorityName, ObjectID};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
@@ -244,8 +244,7 @@ impl SuiSystemState {
     /// transaction, at an epoch change or after a snapshot restore. All other code takes the
     /// keys from `EpochStartSystemState`.
     ///
-    /// A key that this binary cannot parse is left out, so a validator without a key for a role
-    /// in the result can have one on chain.
+    /// A key that this binary cannot parse is kept as its stored bytes.
     pub fn into_epoch_start_state_with_pq_pubkeys(
         self,
         object_store: &dyn ObjectStore,
@@ -259,10 +258,18 @@ impl SuiSystemState {
             _ => &[],
         };
         let mut validator_pq_pubkeys = BTreeMap::new();
+        let mut unparsed_pq_pubkeys = BTreeMap::new();
         for validator in validators {
             let authority = AuthorityName::from(&validator.verified_metadata().protocol_pubkey);
             for (role, pubkey) in get_validator_pq_public_keys(object_store, &validator.metadata)? {
-                validator_pq_pubkeys.insert((authority, role), pubkey);
+                match pubkey {
+                    Ok(pubkey) => {
+                        validator_pq_pubkeys.insert((authority, role), pubkey);
+                    }
+                    Err(bytes) => {
+                        unparsed_pq_pubkeys.insert((authority, role as u8), bytes);
+                    }
+                }
             }
         }
         let store_epoch = get_sui_system_state(object_store)?.epoch();
@@ -276,7 +283,10 @@ impl SuiSystemState {
         }
         Ok(self
             .into_epoch_start_state()
-            .with_validator_pq_pubkeys(validator_pq_pubkeys.into()))
+            .with_validator_pq_pubkeys(CommitteePqPublicKeys::new(
+                validator_pq_pubkeys,
+                unparsed_pq_pubkeys,
+            )))
     }
 }
 

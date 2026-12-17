@@ -16,6 +16,8 @@ bcs.workspace = true
 csv.workspace = true
 dirs.workspace = true
 fastcrypto.workspace = true
+fastcrypto-pq = { workspace = true, features = ["fndsa512"] }
+zeroize.workspace = true
 nonzero_ext.workspace = true
 once_cell.workspace = true
 rand.workspace = true

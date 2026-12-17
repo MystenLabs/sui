@@ -5,12 +5,12 @@ use std::{fmt, hash::Hash, ops::Deref, sync::Arc};
 
 use bytes::Bytes;
 use consensus_config::{
-    AuthorityIndex, DefaultHashFunction, Epoch, ProtocolKeyPair, ProtocolKeySignature,
-    ProtocolPublicKey,
+    Authority, AuthorityIndex, DefaultHashFunction, Epoch, PqProtocolKeySignature, ProtocolKeyPair,
+    ProtocolKeySignature,
 };
 use consensus_types::block::{BlockDigest, BlockRef, BlockTimestampMs, Round, TransactionIndex};
 use enum_dispatch::enum_dispatch;
-use fastcrypto::hash::HashFunction;
+use fastcrypto::{error::FastCryptoError, hash::HashFunction};
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
@@ -467,11 +467,13 @@ impl SignedBlock {
         }
     }
 
+    /// Signs `block` with `protocol_keypair`. A key pair with an FN-DSA-512 key signs with both
+    /// keys, so it must have that key only when the key is on record for the author.
     pub(crate) fn new(block: Block, protocol_keypair: &ProtocolKeyPair) -> ConsensusResult<Self> {
         let signature = compute_block_signature(&block, protocol_keypair)?;
         Ok(Self {
             inner: block,
-            signature: Bytes::copy_from_slice(signature.to_bytes()),
+            signature,
         })
     }
 
@@ -493,7 +495,7 @@ impl SignedBlock {
             }
         );
         let authority = committee.authority(block.author());
-        verify_block_signature(block, self.signature(), &authority.protocol_key)
+        verify_block_signature(block, self.signature(), authority)
     }
 
     /// Serialises the block using the bcs serializer
@@ -531,29 +533,65 @@ fn to_consensus_block_intent(digest: InnerBlockDigest) -> IntentMessage<InnerBlo
 /// 1. Compute the digest of `Block`.
 /// 2. Wrap the digest in `IntentMessage`.
 /// 3. Sign the serialized `IntentMessage`, or verify signature against it.
+///
+/// An author with an FN-DSA-512 protocol key signs the same message with both keys. Its
+/// signature is the Ed25519 signature followed by the FN-DSA-512 signature.
 fn compute_block_signature(
     block: &Block,
     protocol_keypair: &ProtocolKeyPair,
-) -> ConsensusResult<ProtocolKeySignature> {
-    let digest = compute_inner_block_digest(block)?;
-    let message = bcs::to_bytes(&to_consensus_block_intent(digest))
-        .map_err(ConsensusError::SerializationFailure)?;
-    Ok(protocol_keypair.sign(&message))
+) -> ConsensusResult<Bytes> {
+    let message = block_signing_message(block)?;
+    let signature = protocol_keypair.sign(&message);
+    let Some(pq_key) = protocol_keypair.pq_key() else {
+        return Ok(Bytes::copy_from_slice(signature.to_bytes()));
+    };
+    let pq_signature = pq_key.sign(&message);
+    Ok([signature.to_bytes(), pq_signature.to_bytes()]
+        .concat()
+        .into())
 }
 
+/// The keys on record for the author decide which signatures the block must carry. The
+/// signature bytes do not, so a relay cannot drop the FN-DSA-512 signature of an author that
+/// has an FN-DSA-512 key.
 fn verify_block_signature(
     block: &Block,
     signature: &[u8],
-    protocol_pubkey: &ProtocolPublicKey,
+    author: &Authority,
 ) -> ConsensusResult<()> {
-    let digest = compute_inner_block_digest(block)?;
-    let message = bcs::to_bytes(&to_consensus_block_intent(digest))
-        .map_err(ConsensusError::SerializationFailure)?;
+    let message = block_signing_message(block)?;
+    let (signature, pq_signature) = match &author.pq_protocol_key {
+        None => (signature, None),
+        Some(pq_protocol_key) => {
+            ensure!(
+                signature.len() == ProtocolKeySignature::LENGTH + PqProtocolKeySignature::LENGTH,
+                ConsensusError::MalformedSignature(FastCryptoError::InputLengthWrong(
+                    ProtocolKeySignature::LENGTH + PqProtocolKeySignature::LENGTH
+                ))
+            );
+            let (signature, pq_signature) = signature.split_at(ProtocolKeySignature::LENGTH);
+            (signature, Some((pq_protocol_key, pq_signature)))
+        }
+    };
     let sig =
         ProtocolKeySignature::from_bytes(signature).map_err(ConsensusError::MalformedSignature)?;
-    protocol_pubkey
+    author
+        .protocol_key
         .verify(&message, &sig)
-        .map_err(ConsensusError::SignatureVerificationFailure)
+        .map_err(ConsensusError::SignatureVerificationFailure)?;
+    if let Some((pq_protocol_key, pq_signature)) = pq_signature {
+        let pq_sig = PqProtocolKeySignature::from_bytes(pq_signature)
+            .map_err(ConsensusError::MalformedSignature)?;
+        pq_protocol_key
+            .verify(&message, &pq_sig)
+            .map_err(ConsensusError::SignatureVerificationFailure)?;
+    }
+    Ok(())
+}
+
+fn block_signing_message(block: &Block) -> ConsensusResult<Vec<u8>> {
+    let digest = compute_inner_block_digest(block)?;
+    bcs::to_bytes(&to_consensus_block_intent(digest)).map_err(ConsensusError::SerializationFailure)
 }
 
 /// Allow quick access on the underlying Block without having to always refer to the inner block ref.
@@ -819,12 +857,19 @@ pub enum MisbehaviorProof {
 mod tests {
     use std::sync::Arc;
 
+    use std::collections::BTreeMap;
+
+    use consensus_config::{
+        AuthorityIndex, PqProtocolKeyPair, PqProtocolKeySignature, ProtocolKeyPair,
+        ProtocolKeySignature,
+    };
     use fastcrypto::error::FastCryptoError;
+    use rand::{SeedableRng as _, rngs::StdRng};
 
     use crate::{
         block::{BlockAPI, SignedBlock, TestBlock, genesis_blocks, max_transaction_vote_targets},
         context::Context,
-        error::ConsensusError,
+        error::{ConsensusError, ConsensusResult},
     };
 
     #[tokio::test]
@@ -867,6 +912,91 @@ mod tests {
             }
             err => panic!("Unexpected error: {err:?}"),
         }
+    }
+
+    // The keys on record for the author decide which signatures its block must carry.
+    #[tokio::test]
+    async fn test_sign_and_verify_with_pq_protocol_key() {
+        let (mut context, key_pairs) = Context::new_for_test(4);
+        let mut rng = StdRng::from_seed([1; 32]);
+        let pq_key = PqProtocolKeyPair::generate(&mut rng);
+        let other_pq_key = PqProtocolKeyPair::generate(&mut rng);
+        // Authority 2 has an FN-DSA-512 key on record. Authority 1 does not.
+        let author_two_key = &key_pairs[2].1;
+        let author_two_name = context
+            .committee
+            .authority(AuthorityIndex::new_for_test(2))
+            .authority_name
+            .clone();
+        context.committee = context
+            .committee
+            .clone()
+            .with_pq_protocol_keys(&BTreeMap::from([(author_two_name, pq_key.public())]));
+        let context = Arc::new(context);
+        let sign = |author: u32, keypair: &ProtocolKeyPair| {
+            SignedBlock::new(TestBlock::new(10, author).build(), keypair).unwrap()
+        };
+        let is_malformed = |result: ConsensusResult<()>| {
+            matches!(result, Err(ConsensusError::MalformedSignature(_)))
+        };
+        let is_invalid = |result: ConsensusResult<()>| {
+            matches!(result, Err(ConsensusError::SignatureVerificationFailure(_)))
+        };
+
+        let double_key = author_two_key.clone().with_pq_key(Some(pq_key));
+        let signed_block = sign(2, &double_key);
+        assert_eq!(
+            signed_block.signature().len(),
+            ProtocolKeySignature::LENGTH + PqProtocolKeySignature::LENGTH
+        );
+        signed_block.verify_signature(&context).unwrap();
+
+        // A block of authority 2 without the FN-DSA-512 signature, or with the signature of
+        // another FN-DSA-512 key, does not verify.
+        assert!(is_malformed(
+            sign(2, author_two_key).verify_signature(&context)
+        ));
+        let wrong_pq_key = author_two_key
+            .clone()
+            .with_pq_key(Some(other_pq_key.clone()));
+        assert!(is_invalid(
+            sign(2, &wrong_pq_key).verify_signature(&context)
+        ));
+
+        // Each half of the signature must verify.
+        for index in [0, ProtocolKeySignature::LENGTH + 1] {
+            let mut signed_block = sign(2, &double_key);
+            let mut signature = signed_block.signature().to_vec();
+            signature[index] ^= 1;
+            signed_block.signature = signature.into();
+            assert!(is_invalid(signed_block.verify_signature(&context)));
+        }
+
+        // A signature of any other length is malformed, shorter than one Ed25519 signature
+        // included.
+        for len in [
+            0,
+            10,
+            ProtocolKeySignature::LENGTH + PqProtocolKeySignature::LENGTH - 1,
+            ProtocolKeySignature::LENGTH + PqProtocolKeySignature::LENGTH + 1,
+        ] {
+            let mut signed_block = sign(2, &double_key);
+            let mut signature = signed_block.signature().to_vec();
+            signature.resize(len, 0);
+            signed_block.signature = signature.into();
+            assert!(
+                is_malformed(signed_block.verify_signature(&context)),
+                "{len}"
+            );
+        }
+
+        // A block of authority 1 must carry the Ed25519 signature alone.
+        let author_one_key = &key_pairs[1].1;
+        sign(1, author_one_key).verify_signature(&context).unwrap();
+        let author_one_double_key = author_one_key.clone().with_pq_key(Some(other_pq_key));
+        assert!(is_malformed(
+            sign(1, &author_one_double_key).verify_signature(&context)
+        ));
     }
 
     #[tokio::test]

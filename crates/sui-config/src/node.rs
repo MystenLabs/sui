@@ -11,6 +11,8 @@ use crate::verifier_signing_config::VerifierSigningConfig;
 use anyhow::Result;
 use consensus_config::Parameters as ConsensusParameters;
 use fastcrypto::encoding::{Base64, Encoding};
+use fastcrypto::traits::EncodeDecodeBase64;
+use fastcrypto_pq::fndsa512::FNDSA512KeyPair;
 use mysten_common::fatal;
 use nonzero_ext::nonzero;
 use once_cell::sync::OnceCell;
@@ -32,8 +34,10 @@ use sui_types::crypto::NetworkKeyPair;
 use sui_types::crypto::SuiKeyPair;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::node_role::{FullNodeSyncMode, NodeRole};
+use sui_types::sui_system_state::validator_pq_pubkey::Ed25519FnDsa512KeyPair;
 use sui_types::supported_protocol_versions::{Chain, SupportedProtocolVersions};
 use sui_types::traffic_control::{PolicyConfig, RemoteFirewallConfig};
+use zeroize::Zeroizing;
 
 use sui_types::crypto::{AccountKeyPair, AuthorityKeyPair, get_key_pair_from_rng};
 use sui_types::multiaddr::Multiaddr;
@@ -62,8 +66,11 @@ pub enum FundsWithdrawSchedulerType {
 pub struct NodeConfig {
     #[serde(default = "default_authority_key_pair")]
     pub protocol_key_pair: AuthorityKeyPairWithPath,
-    #[serde(default = "default_key_pair")]
-    pub worker_key_pair: KeyPairWithPath,
+    /// The key that signs this node's consensus blocks: an Ed25519 key, or an Ed25519 +
+    /// FN-DSA-512 key. The node signs with the FN-DSA-512 half only in an epoch in which that
+    /// key is on record for the validator.
+    #[serde(default = "default_worker_key_pair")]
+    pub worker_key_pair: WorkerKeyPairWithPath,
     #[serde(default = "default_key_pair")]
     pub account_key_pair: KeyPairWithPath,
     #[serde(default = "default_key_pair")]
@@ -1004,6 +1011,12 @@ fn default_authority_key_pair() -> AuthorityKeyPairWithPath {
     AuthorityKeyPairWithPath::new(get_key_pair_from_rng::<AuthorityKeyPair, _>(&mut OsRng).1)
 }
 
+fn default_worker_key_pair() -> WorkerKeyPairWithPath {
+    WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519(
+        get_key_pair_from_rng::<NetworkKeyPair, _>(&mut OsRng).1,
+    ))
+}
+
 fn default_key_pair() -> KeyPairWithPath {
     KeyPairWithPath::new(
         get_key_pair_from_rng::<AccountKeyPair, _>(&mut OsRng)
@@ -1061,14 +1074,19 @@ impl NodeConfig {
         Duration::from_millis(self.recent_submission_dedup_window_ms.unwrap_or(1000))
     }
 
+    /// The Ed25519 key of the worker key pair.
     pub fn worker_key_pair(&self) -> &NetworkKeyPair {
-        match self.worker_key_pair.keypair() {
-            SuiKeyPair::Ed25519(kp) => kp,
-            other => panic!(
-                "Invalid keypair type: {:?}, only Ed25519 is allowed for worker key",
-                other
-            ),
-        }
+        self.worker_key_pair.keypair().ed25519()
+    }
+
+    /// The key pair that signs this node's consensus blocks.
+    pub fn consensus_protocol_key_pair(&self) -> consensus_config::ProtocolKeyPair {
+        let keypair = self.worker_key_pair.keypair();
+        consensus_config::ProtocolKeyPair::new(keypair.ed25519().copy()).with_pq_key(
+            keypair
+                .fndsa512()
+                .map(|key| consensus_config::PqProtocolKeyPair::new(key.copy())),
+        )
     }
 
     pub fn network_key_pair(&self) -> &NetworkKeyPair {
@@ -1796,7 +1814,7 @@ enum GenesisLocation {
     },
 }
 
-/// Wrapper struct for SuiKeyPair that can be deserialized from a file path. Used by network, worker, and account keypair.
+/// Wrapper struct for SuiKeyPair that can be deserialized from a file path. Used by network and account keypair.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct KeyPairWithPath {
     #[serde(flatten)]
@@ -1859,6 +1877,147 @@ impl KeyPairWithPath {
                 }
             })
             .as_ref()
+    }
+}
+
+/// The worker key of a node. It is an Ed25519 key in the encoding of `SuiKeyPair`, or an
+/// Ed25519 + FN-DSA-512 key in the encoding of `Ed25519FnDsa512KeyPair`, either in place
+/// (`value`) or in a file (`path`).
+#[derive(Clone, Deserialize, Serialize)]
+pub struct WorkerKeyPairWithPath {
+    #[serde(flatten)]
+    location: WorkerKeyPairLocation,
+
+    #[serde(skip)]
+    keypair: OnceCell<Arc<WorkerKeyPair>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum WorkerKeyPairLocation {
+    InPlace { value: InPlaceWorkerKeyPair },
+    File { path: PathBuf },
+}
+
+/// The encoded worker key pair, in place in the config. It is decoded when the node first
+/// uses it, since a full node does not use its worker key. The text is zeroed when it is dropped.
+#[derive(Clone)]
+struct InPlaceWorkerKeyPair(Zeroizing<String>);
+
+impl Serialize for InPlaceWorkerKeyPair {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for InPlaceWorkerKeyPair {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
+// A node holds one worker key, so the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
+pub enum WorkerKeyPair {
+    Ed25519(NetworkKeyPair),
+    Ed25519FnDsa512(Ed25519FnDsa512KeyPair),
+}
+
+impl WorkerKeyPair {
+    pub fn ed25519(&self) -> &NetworkKeyPair {
+        match self {
+            Self::Ed25519(keypair) => keypair,
+            Self::Ed25519FnDsa512(keypair) => keypair.ed25519(),
+        }
+    }
+
+    pub fn fndsa512(&self) -> Option<&FNDSA512KeyPair> {
+        match self {
+            Self::Ed25519(_) => None,
+            Self::Ed25519FnDsa512(keypair) => Some(keypair.fndsa512()),
+        }
+    }
+
+    pub fn encode_base64(&self) -> String {
+        match self {
+            Self::Ed25519(keypair) => SuiKeyPair::Ed25519(keypair.copy()).encode_base64(),
+            Self::Ed25519FnDsa512(keypair) => keypair.encode_base64(),
+        }
+    }
+
+    /// Reads a worker key file, which holds an Ed25519 key in the encoding of `SuiKeyPair` or
+    /// an Ed25519 + FN-DSA-512 key.
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        Self::decode_base64(&Zeroizing::new(std::fs::read_to_string(path)?))
+    }
+
+    pub fn into_ed25519(self) -> NetworkKeyPair {
+        match self {
+            Self::Ed25519(keypair) => keypair,
+            Self::Ed25519FnDsa512(keypair) => keypair.ed25519().copy(),
+        }
+    }
+
+    pub fn decode_base64(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if let Ok(keypair) = Ed25519FnDsa512KeyPair::decode_base64(value) {
+            return Ok(Self::Ed25519FnDsa512(keypair));
+        }
+        match SuiKeyPair::decode_base64(value).map_err(|e| anyhow::anyhow!(e))? {
+            SuiKeyPair::Ed25519(keypair) => Ok(Self::Ed25519(keypair)),
+            other => Err(anyhow::anyhow!(
+                "a worker key must be Ed25519 or Ed25519 + FN-DSA-512, not {}",
+                other.public().scheme()
+            )),
+        }
+    }
+}
+
+impl WorkerKeyPairWithPath {
+    pub fn new(keypair: WorkerKeyPair) -> Self {
+        Self {
+            location: WorkerKeyPairLocation::InPlace {
+                value: InPlaceWorkerKeyPair(Zeroizing::new(keypair.encode_base64())),
+            },
+            keypair: OnceCell::with_value(Arc::new(keypair)),
+        }
+    }
+
+    pub fn new_from_path(path: PathBuf) -> Self {
+        let keypair = Self {
+            location: WorkerKeyPairLocation::File { path },
+            keypair: OnceCell::new(),
+        };
+        keypair.keypair();
+        keypair
+    }
+
+    pub fn keypair(&self) -> &WorkerKeyPair {
+        // OK to panic because the node should not start without its keys. The messages leave
+        // out the key.
+        self.keypair.get_or_init(|| match &self.location {
+            WorkerKeyPairLocation::InPlace { value } => Arc::new(
+                WorkerKeyPair::decode_base64(&value.0)
+                    .unwrap_or_else(|e| panic!("Invalid worker key pair: {e}")),
+            ),
+            WorkerKeyPairLocation::File { path } => {
+                Arc::new(WorkerKeyPair::read_from_file(path).unwrap_or_else(|e| {
+                    panic!("Invalid worker key pair file at path {:?}: {e}", path)
+                }))
+            }
+        })
+    }
+}
+
+// By hand so the key never gets printed: the admin endpoint returns the node config's Debug.
+impl std::fmt::Debug for WorkerKeyPairWithPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.location {
+            WorkerKeyPairLocation::InPlace { .. } => f.write_str("WorkerKeyPairWithPath(..)"),
+            WorkerKeyPairLocation::File { path } => {
+                write!(f, "WorkerKeyPairWithPath(path: {path:?})")
+            }
+        }
     }
 }
 
@@ -2067,10 +2226,12 @@ mod tests {
     use super::{
         AuthorityStorePruningConfig, ConsensusTransactionPoolConfig,
         DEFAULT_MAX_PENDING_USER_BYTES, DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
-        ExecutionTimeObserverConfig, Genesis, PqNetworkKeyWithPath, SeedWithPath,
-        StateArchiveConfig,
+        Ed25519FnDsa512KeyPair, ExecutionTimeObserverConfig, Genesis, OnceCell,
+        PqNetworkKeyWithPath, SeedWithPath, StateArchiveConfig, WorkerKeyPair,
+        WorkerKeyPairLocation, WorkerKeyPairWithPath,
     };
     use crate::NodeConfig;
+    use fastcrypto::traits::EncodeDecodeBase64;
 
     #[test]
     fn serialize_genesis_from_file() {
@@ -2348,6 +2509,97 @@ mod tests {
     fn pq_network_key_debug_hides_the_seed() {
         let key = PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new([7; 32]));
         assert_eq!(format!("{:#?}", key), "MlDsa44(..)");
+    }
+
+    fn double_worker_key() -> Ed25519FnDsa512KeyPair {
+        let mut rng = StdRng::from_seed([5; 32]);
+        Ed25519FnDsa512KeyPair::generate_with(NetworkKeyPair::generate(&mut rng), &mut rng)
+    }
+
+    // The worker key file can hold an Ed25519 key or an Ed25519 + FN-DSA-512 key, in place or in
+    // a file. Only the double key gives consensus an FN-DSA-512 key.
+    #[test]
+    fn worker_key_pair_yaml() {
+        let ed25519 = double_worker_key().ed25519().copy();
+        let ed25519_value = SuiKeyPair::Ed25519(ed25519.copy()).encode_base64();
+        let double_value = double_worker_key().encode_base64();
+        for (value, fndsa512) in [
+            (ed25519_value, None),
+            (
+                double_value,
+                Some(double_worker_key().fndsa512().public().clone()),
+            ),
+        ] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), format!("{value}\n")).unwrap();
+            for location in [
+                format!("value: {value}"),
+                format!("path: {}", file.path().display()),
+            ] {
+                let config = fullnode_template_with(&format!("worker-key-pair:\n  {location}\n"));
+                assert_eq!(config.worker_key_pair().public(), ed25519.public());
+                let protocol_key_pair = config.consensus_protocol_key_pair();
+                assert_eq!(
+                    protocol_key_pair.public(),
+                    consensus_config::ProtocolPublicKey::new(ed25519.public().clone())
+                );
+                assert_eq!(
+                    protocol_key_pair
+                        .pq_key()
+                        .map(consensus_config::PqProtocolKeyPair::public),
+                    fndsa512
+                        .clone()
+                        .map(consensus_config::PqProtocolPublicKey::new)
+                );
+            }
+        }
+    }
+
+    // A full node does not use its worker key, so a missing or bad key does not fail the read of
+    // its config.
+    #[test]
+    fn worker_key_pair_is_read_when_first_used() {
+        for location in ["path: /nonexistent/worker.key", "value: not-a-key"] {
+            let config = fullnode_template_with(&format!("worker-key-pair:\n  {location}\n"));
+            let read = std::panic::catch_unwind(|| {
+                config.worker_key_pair.keypair();
+            });
+            assert!(read.is_err(), "{location}");
+        }
+    }
+
+    #[test]
+    fn double_worker_key_pair_round_trips() {
+        let mut config = fullnode_template_with("");
+        config.worker_key_pair =
+            WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519FnDsa512(double_worker_key()));
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains(&format!(
+            "worker-key-pair:\n  value: {}\n",
+            double_worker_key().encode_base64()
+        )));
+        let loaded: NodeConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert!(loaded.consensus_protocol_key_pair().pq_key().is_some());
+    }
+
+    #[test]
+    fn worker_key_pair_rejects_other_schemes_and_hides_the_key() {
+        let secp256k1: SuiKeyPair =
+            SuiKeyPair::Secp256k1(get_key_pair_from_rng(&mut StdRng::from_seed([5; 32])).1);
+        assert!(WorkerKeyPair::decode_base64(&secp256k1.encode_base64()).is_err());
+
+        let key = WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519FnDsa512(double_worker_key()));
+        assert_eq!(format!("{key:?}"), "WorkerKeyPairWithPath(..)");
+        let key = WorkerKeyPairWithPath {
+            location: WorkerKeyPairLocation::File {
+                path: PathBuf::from("worker.key"),
+            },
+            keypair: OnceCell::new(),
+        };
+        assert_eq!(
+            format!("{key:?}"),
+            "WorkerKeyPairWithPath(path: \"worker.key\")"
+        );
     }
 
     #[test]

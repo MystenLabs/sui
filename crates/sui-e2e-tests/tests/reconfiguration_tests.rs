@@ -8,11 +8,12 @@ use futures::FutureExt;
 use move_core_types::ident_str;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use rand::rngs::OsRng;
+use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath};
+use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath, WorkerKeyPair, WorkerKeyPairWithPath};
 use sui_core::authority::AuthorityStore;
 use sui_core::authority::authority_store_pruner::PrunerWatermarks;
 use sui_core::authority::authority_store_tables::{AuthorityPerpetualTables, LiveObject};
@@ -47,8 +48,9 @@ use sui_types::sui_system_state::epoch_start_sui_system_state::{
 };
 use sui_types::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use sui_types::sui_system_state::validator_pq_pubkey::{
-    ValidatorPqPubkeyRole, ValidatorPqPublicKey, generate_pq_proof_of_possession,
-    get_validator_next_epoch_pq_public_key, get_validator_pq_public_key,
+    Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+    generate_pq_proof_of_possession, get_validator_next_epoch_pq_public_key,
+    get_validator_pq_public_key,
 };
 use sui_types::sui_system_state::{
     SuiSystemState, SuiSystemStateTrait, get_validator_from_table,
@@ -1849,8 +1851,21 @@ async fn test_validator_pq_pubkey_invalid_registration() {
             .as_ref(),
     ]
     .concat();
+    // An Ed25519 + FN-DSA-512 Worker key needs `consensus_pq_block_signatures`, which is off.
+    let double_key = Ed25519FnDsa512KeyPair::generate_with(
+        fastcrypto::ed25519::Ed25519KeyPair::generate(&mut rand::thread_rng()),
+        &mut rand::thread_rng(),
+    );
+    let double_pubkey = double_key.public().to_bytes();
+    let double_pop = double_key.proof_of_possession(address);
     let cases = [
         (network as u8, &pubkey[1..], &pop, E_INVALID_PQ_PUBKEY),
+        (
+            ValidatorPqPubkeyRole::Worker as u8,
+            &double_pubkey[..],
+            &double_pop,
+            E_INVALID_PQ_PUBKEY,
+        ),
         (
             network as u8,
             &mldsa65_pubkey[..],
@@ -1978,6 +1993,114 @@ fn assert_epoch_start_pq_pubkey(
         let stored = stored_epoch_start_pq_pubkey(&node, authority, role);
         assert_eq!(stored.as_ref(), expected, "stored key of role {role:?}");
     }
+}
+
+// Validators 0 to 2 load an Ed25519 + FN-DSA-512 worker key, whose Ed25519 half is their
+// worker key at genesis, and register it. From the next epoch on they sign each block with both
+// halves. Validator 3 registers such a key but its node loads only the Ed25519 half, so peers
+// reject its blocks. The other three validators hold a quorum, so the network keeps going.
+#[sim_test]
+async fn test_consensus_pq_block_signatures() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_consensus_pq_block_signatures_for_testing(true);
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    let mut rng = StdRng::from_seed([9; 32]);
+    let mut registrations = vec![];
+    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+        let double_key =
+            Ed25519FnDsa512KeyPair::generate_with(config.worker_key_pair().copy(), &mut rng);
+        if i < 3 {
+            config.worker_key_pair =
+                WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519FnDsa512(double_key.copy()));
+        }
+        let account_key_pair = config.account_key_pair.keypair().copy();
+        registrations.push((config.protocol_public_key(), account_key_pair, double_key));
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    for (_, account_key_pair, double_key) in &registrations {
+        let address = SuiAddress::from(&account_key_pair.public());
+        let effects = execute_update_pq_pubkey(
+            &test_cluster,
+            account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            ValidatorPqPubkeyRole::Worker as u8,
+            &double_key.public().to_bytes(),
+            &double_key.proof_of_possession(address),
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+    test_cluster.trigger_reconfiguration().await;
+
+    for node in test_cluster.all_node_handles() {
+        let committee = node.with(|node| {
+            node.state()
+                .epoch_store_for_testing()
+                .epoch_start_state()
+                .get_consensus_committee_with_pq_block_keys()
+        });
+        for (name, _, double_key) in &registrations {
+            let (_, authority) = committee
+                .authorities()
+                .find(|(_, authority)| authority.authority_name.to_bytes() == name.as_ref())
+                .unwrap();
+            assert_eq!(
+                authority.pq_protocol_key,
+                Some(consensus_config::PqProtocolPublicKey::new(
+                    double_key.fndsa512().public().clone()
+                ))
+            );
+        }
+    }
+
+    // A transaction finalizes while validators 0 to 2 sign their blocks with both halves.
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
+        .await;
+
+    // Validator 3 and two others hold a quorum of stake, but peers reject the blocks of
+    // validator 3, so its EndOfPublish never commits and the epoch does not end. The epoch
+    // change after close_epoch takes about 2 s in this test, so an epoch that has not changed
+    // after 30 s will not change.
+    let close_epoch = async |name: &AuthorityName| {
+        let validator = test_cluster
+            .swarm
+            .active_validators()
+            .find(|validator| validator.name() == *name)
+            .unwrap();
+        validator
+            .get_node_handle()
+            .unwrap()
+            .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
+            .await;
+    };
+    for i in [3, 0, 1] {
+        close_epoch(&registrations[i].0).await;
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            test_cluster.wait_for_epoch(Some(2))
+        )
+        .await
+        .is_err(),
+        "the EndOfPublish of validator 3 must not commit"
+    );
+
+    // Validator 3 follows the checkpoints of the others into the next epoch.
+    close_epoch(&registrations[2].0).await;
+    test_cluster.wait_for_epoch_all_nodes(2).await;
 }
 
 // The epoch start state of every node holds the keys that the committee uses in the epoch.

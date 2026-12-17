@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use enum_dispatch::enum_dispatch;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::base_types::{AuthorityName, EpochId, SuiAddress};
 use crate::committee::{Committee, CommitteeWithNetworkMetadata, NetworkMetadata, StakeUnit};
@@ -13,7 +13,7 @@ use crate::sui_system_state::validator_pq_pubkey::{
 };
 use anemo::PeerId;
 use consensus_config::{Authority, Committee as ConsensusCommittee};
-use mysten_common::ZipDebugEqIteratorExt;
+use mysten_common::{ZipDebugEqIteratorExt, fatal};
 use serde::{Deserialize, Serialize};
 use sui_protocol_config::ProtocolVersion;
 use tracing::error;
@@ -30,6 +30,10 @@ pub trait EpochStartSystemStateTrait {
     fn get_sui_committee(&self) -> Committee;
     fn get_sui_committee_with_network_metadata(&self) -> CommitteeWithNetworkMetadata;
     fn get_consensus_committee(&self) -> ConsensusCommittee;
+    /// The consensus committee in which each validator with an Ed25519 + FN-DSA-512 Worker key
+    /// signs its blocks with both halves of that key. The key counts only while its Ed25519 half
+    /// is the worker key of the validator.
+    fn get_consensus_committee_with_pq_block_keys(&self) -> ConsensusCommittee;
     fn get_validator_as_p2p_peers(&self, excluding_self: AuthorityName)
     -> Vec<(PeerId, Multiaddr)>;
     fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId>;
@@ -236,6 +240,7 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
                 network_key: consensus_config::NetworkPublicKey::new(
                     validator.narwhal_network_pubkey.clone(),
                 ),
+                pq_protocol_key: None,
                 pq_network_key: None,
             });
         }
@@ -258,6 +263,10 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
         }
 
         ConsensusCommittee::new(self.epoch as consensus_config::Epoch, authorities)
+    }
+
+    fn get_consensus_committee_with_pq_block_keys(&self) -> ConsensusCommittee {
+        self.get_consensus_committee()
     }
 
     fn get_validator_as_p2p_peers(
@@ -313,8 +322,8 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
 /// The keys are dynamic fields under the Sui system state object. The node reads them when it
 /// builds this state, so that code that needs a key during the epoch does not read the store.
 ///
-/// The keys of a stored state can be empty: a key that this binary cannot parse is left out
-/// when the state is read.
+/// A key that this binary cannot parse stays in the state as bytes, and `get_pq_public_key`
+/// does not return it.
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 pub struct EpochStartSystemStateV2 {
     state: EpochStartSystemStateV1,
@@ -360,6 +369,44 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
 
     fn get_consensus_committee(&self) -> ConsensusCommittee {
         self.state.get_consensus_committee()
+    }
+
+    fn get_consensus_committee_with_pq_block_keys(&self) -> ConsensusCommittee {
+        let mut keys = BTreeMap::new();
+        for validator in &self.state.active_validators {
+            let name = validator.authority_name();
+            // Nodes that parse a Worker key differently would disagree on which signatures the
+            // blocks of the validator must carry.
+            if self
+                .validator_pq_pubkeys
+                .has_unparsed(&name, ValidatorPqPubkeyRole::Worker)
+            {
+                fatal!(
+                    "Validator {name} has a Worker key on record that this binary cannot parse, \
+                     so this node cannot verify the consensus blocks of that validator"
+                );
+            }
+            let Some(ValidatorPqPublicKey::Ed25519FnDsa512(ed25519, fndsa512)) = self
+                .validator_pq_pubkeys
+                .get(&name, ValidatorPqPubkeyRole::Worker)
+            else {
+                continue;
+            };
+            // The Ed25519 half must be the worker key, which Move keeps unique among
+            // validators. Otherwise two authorities could share one consensus key.
+            if *ed25519 != validator.narwhal_worker_pubkey {
+                error!(
+                    "The Ed25519 half of the Worker key of validator {name} is not its worker \
+                     key, so its consensus blocks carry the Ed25519 signature alone"
+                );
+                continue;
+            }
+            keys.insert(
+                consensus_config::AuthorityName::from_bytes(validator.protocol_pubkey.as_ref()),
+                consensus_config::PqProtocolPublicKey::new(fndsa512.clone()),
+            );
+        }
+        self.get_consensus_committee().with_pq_protocol_keys(&keys)
     }
 
     fn get_validator_as_p2p_peers(
@@ -408,9 +455,12 @@ impl EpochStartValidatorInfoV1 {
 
 #[cfg(test)]
 mod test {
+    use crate::base_types::AuthorityName;
     use crate::base_types::SuiAddress;
     use crate::committee::CommitteeTrait;
-    use crate::crypto::{AuthorityKeyPair, NetworkKeyPair, VALIDATOR_MLDSA44_FLAG, get_key_pair};
+    use crate::crypto::{
+        AuthorityKeyPair, NetworkKeyPair, NetworkPublicKey, VALIDATOR_MLDSA44_FLAG, get_key_pair,
+    };
     use crate::sui_system_state::epoch_start_sui_system_state::{
         EpochStartSystemState, EpochStartSystemStateTrait, EpochStartSystemStateV1,
         EpochStartValidatorInfoV1,
@@ -418,10 +468,13 @@ mod test {
     use crate::sui_system_state::validator_pq_pubkey::{
         CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
     };
-    use fastcrypto::traits::KeyPair;
+    use fastcrypto::traits::{KeyPair, ToFromBytes};
+    use fastcrypto_pq::fndsa512::FNDSA512KeyPair;
     use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
+    use mysten_common::ZipDebugEqIteratorExt;
     use mysten_network::Multiaddr;
     use rand::thread_rng;
+    use rand::{SeedableRng, rngs::StdRng};
     use std::collections::BTreeMap;
     use sui_protocol_config::ProtocolVersion;
 
@@ -475,9 +528,9 @@ mod test {
     }
 
     // A later binary can store a key of a scheme or for a role that this binary does not know.
-    // The state still deserializes, without those entries.
+    // The state still deserializes. It keeps those entries as bytes and writes them back.
     #[test]
-    fn test_stored_v2_state_skips_unknown_pq_public_keys() {
+    fn test_stored_v2_state_keeps_unknown_pq_public_keys() {
         let validators: Vec<_> = (0..4).map(validator_info).collect();
         let authorities: Vec<_> = validators.iter().map(|v| v.authority_name()).collect();
         let v1 = EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators);
@@ -493,7 +546,7 @@ mod test {
         let unknown_role = 9u8;
         let stored = BTreeMap::from([
             ((authorities[0], network), pubkey_bytes.clone()),
-            ((authorities[0], worker), unknown_scheme),
+            ((authorities[0], worker), unknown_scheme.clone()),
             ((authorities[1], unknown_role), pubkey_bytes.clone()),
             ((authorities[2], worker), pubkey_bytes.clone()),
         ]);
@@ -506,27 +559,38 @@ mod test {
 
         let state: EpochStartSystemState = bcs::from_bytes(&bytes).unwrap();
         let pubkey = ValidatorPqPublicKey::from_bytes(&pubkey_bytes).unwrap();
-        let expected = v1.with_validator_pq_pubkeys(CommitteePqPublicKeys::from(BTreeMap::from([
-            (
-                (authorities[0], ValidatorPqPubkeyRole::Network),
-                pubkey.clone(),
-            ),
-            ((authorities[2], ValidatorPqPubkeyRole::Worker), pubkey),
-        ])));
+        let expected = v1.with_validator_pq_pubkeys(CommitteePqPublicKeys::new(
+            BTreeMap::from([
+                (
+                    (authorities[0], ValidatorPqPubkeyRole::Network),
+                    pubkey.clone(),
+                ),
+                ((authorities[2], ValidatorPqPubkeyRole::Worker), pubkey),
+            ]),
+            BTreeMap::from([
+                ((authorities[0], worker), unknown_scheme),
+                ((authorities[1], unknown_role), pubkey_bytes),
+            ]),
+        ));
         assert_eq!(state, expected);
+        assert_eq!(
+            state.get_pq_public_key(&authorities[0], ValidatorPqPubkeyRole::Worker),
+            None
+        );
+        let EpochStartSystemState::V2(v2) = &state else {
+            unreachable!()
+        };
+        assert!(
+            v2.validator_pq_pubkeys
+                .has_unparsed(&authorities[0], ValidatorPqPubkeyRole::Worker)
+        );
+        assert!(
+            !v2.validator_pq_pubkeys
+                .has_unparsed(&authorities[2], ValidatorPqPubkeyRole::Worker)
+        );
 
-        // The stored form of a state that this binary writes is the form that it reads.
-        let stored = BTreeMap::from([
-            ((authorities[0], network), pubkey_bytes.clone()),
-            ((authorities[2], worker), pubkey_bytes),
-        ]);
-        let bytes = [
-            vec![1],
-            inner_bytes.clone(),
-            bcs::to_bytes(&stored).unwrap(),
-        ]
-        .concat();
-        assert_eq!(bcs::to_bytes(&expected).unwrap(), bytes);
+        // The state writes back the bytes that it read.
+        assert_eq!(bcs::to_bytes(&state).unwrap(), bytes);
 
         // Malformed framing is still an error.
         assert!(bcs::from_bytes::<EpochStartSystemState>(&bytes[..bytes.len() - 1]).is_err());
@@ -589,6 +653,78 @@ mod test {
 
         // The node logs the state, and a public key is about 1.3 KB.
         assert!(format!("{state:?}").len() < format!("{:?}", v1()).len() + 1_000);
+    }
+
+    // Only an Ed25519 + FN-DSA-512 Worker key whose Ed25519 half is the worker key of its
+    // validator gives that validator an FN-DSA-512 block key. No protocol key changes.
+    #[test]
+    fn test_consensus_committee_with_pq_block_keys() {
+        let validators: Vec<_> = (0..4).map(validator_info).collect();
+        let authorities: Vec<_> = validators.iter().map(|v| v.authority_name()).collect();
+        let mut rng = StdRng::from_seed([3; 32]);
+        let fndsa512_key = FNDSA512KeyPair::generate(&mut rng);
+        let double_key = |worker_key: &NetworkPublicKey| {
+            ValidatorPqPublicKey::Ed25519FnDsa512(worker_key.clone(), fndsa512_key.public().clone())
+        };
+        let other_worker_key = NetworkKeyPair::generate(&mut rng).public().clone();
+        let mldsa44_key = MLDSA44KeyPair::generate(&mut rng);
+        let mldsa44_pubkey = ValidatorPqPublicKey::from_bytes(
+            &[&[VALIDATOR_MLDSA44_FLAG], mldsa44_key.public().as_ref()].concat(),
+        )
+        .unwrap();
+        let worker = ValidatorPqPubkeyRole::Worker;
+        let pubkeys = BTreeMap::from([
+            ((authorities[0], worker), double_key(&other_worker_key)),
+            (
+                (authorities[1], worker),
+                double_key(&validators[1].narwhal_worker_pubkey),
+            ),
+            ((authorities[2], worker), mldsa44_pubkey),
+            (
+                (authorities[3], ValidatorPqPubkeyRole::Network),
+                double_key(&validators[3].narwhal_worker_pubkey),
+            ),
+        ]);
+        let v1 = EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators);
+        let state = v1
+            .new_at_next_epoch_for_testing()
+            .with_validator_pq_pubkeys(pubkeys.into());
+
+        let plain = state.get_consensus_committee();
+        let with_keys = state.get_consensus_committee_with_pq_block_keys();
+        assert_eq!(
+            format!("{:?}", v1.get_consensus_committee_with_pq_block_keys()),
+            format!("{:?}", v1.get_consensus_committee())
+        );
+        for ((_, plain), (_, with_keys)) in
+            plain.authorities().zip_debug_eq(with_keys.authorities())
+        {
+            assert_eq!(plain.authority_name, with_keys.authority_name);
+            assert_eq!(with_keys.protocol_key, plain.protocol_key);
+            assert!(plain.pq_protocol_key.is_none());
+            let name = AuthorityName::from_bytes(plain.authority_name.to_bytes()).unwrap();
+            let expected = (name == authorities[1])
+                .then(|| consensus_config::PqProtocolPublicKey::new(fndsa512_key.public().clone()));
+            assert_eq!(with_keys.pq_protocol_key, expected);
+        }
+    }
+
+    // A node that cannot parse a Worker key on record cannot tell which signatures the blocks
+    // of that validator must carry, so it stops.
+    #[test]
+    #[should_panic(expected = "has a Worker key on record that this binary cannot parse")]
+    fn test_consensus_committee_with_unparsed_worker_key_stops() {
+        let validators: Vec<_> = (0..4).map(validator_info).collect();
+        let authority = validators[0].authority_name();
+        let state = EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators)
+            .with_validator_pq_pubkeys(CommitteePqPublicKeys::new(
+                BTreeMap::new(),
+                BTreeMap::from([(
+                    (authority, ValidatorPqPubkeyRole::Worker as u8),
+                    vec![0xff; 100],
+                )]),
+            ));
+        state.get_consensus_committee_with_pq_block_keys();
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::{
 };
 
 use consensus_config::{
-    Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey, Parameters,
-    ProtocolKeyPair,
+    AuthorityIndex, Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey,
+    Parameters, PqProtocolKeyPair, ProtocolKeyPair,
 };
 use consensus_types::block::Round;
 use itertools::Itertools;
@@ -16,7 +16,7 @@ use mysten_common::debug_fatal;
 use mysten_network::Multiaddr;
 use parking_lot::RwLock;
 use prometheus::Registry;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     BlockAPI as _, CommitConsumerArgs, RandomnessSignatureHandler,
@@ -33,7 +33,7 @@ use crate::{
     dag_state::DagState,
     leader_schedule::LeaderSchedule,
     leader_timeout::{LeaderTimeoutTask, LeaderTimeoutTaskHandle},
-    metrics::initialise_metrics,
+    metrics::{Metrics, initialise_metrics},
     network::{
         CommitSyncerClient, NetworkManager, PeerId, SynchronizerClient, tonic_network::TonicManager,
     },
@@ -51,6 +51,41 @@ use crate::{
     },
     transaction_vote_tracker::TransactionVoteTracker,
 };
+
+/// Returns the key pair that signs the blocks of the authority at `own_index` in this epoch. The
+/// authority signs with its FN-DSA-512 key only when that key is on record for it. When the key
+/// on record is not the key that the node loaded, peers reject the blocks of this authority, and
+/// the node still follows the blocks of the other authorities.
+fn block_signer(
+    committee: &Committee,
+    own_index: AuthorityIndex,
+    keypair: ProtocolKeyPair,
+    metrics: &Metrics,
+) -> ProtocolKeyPair {
+    let on_record = committee.authority(own_index).pq_protocol_key.as_ref();
+    let loaded = keypair.pq_key().map(PqProtocolKeyPair::public);
+    match (on_record, loaded) {
+        (None, None) => keypair,
+        (None, Some(_)) => {
+            info!(
+                "The FN-DSA-512 protocol key of this node is not on record in this epoch, so its \
+                 blocks carry the Ed25519 signature alone"
+            );
+            keypair.with_pq_key(None)
+        }
+        (Some(on_record), Some(loaded)) if *on_record == loaded => keypair,
+        (Some(_), loaded) => {
+            error!(
+                node_has_pq_key = loaded.is_some(),
+                "The FN-DSA-512 protocol key on record for this authority is not the key that the \
+                 node loaded. Peers reject the blocks of this authority until the node loads the \
+                 key on record."
+            );
+            metrics.node_metrics.pq_protocol_key_mismatch.set(1);
+            keypair.with_pq_key(None)
+        }
+    }
+}
 
 /// ConsensusAuthority is used by Sui to manage the lifetime of AuthorityNode.
 /// It hides the details of the implementation from the caller, MysticetiManager.
@@ -242,6 +277,10 @@ where
             );
             None
         };
+
+        let protocol_keypair = protocol_keypair
+            .zip(own_index)
+            .map(|(keypair, own_index)| block_signer(&committee, own_index, keypair, &metrics));
 
         info!(
             "Consensus authorities: {}",
@@ -729,6 +768,41 @@ mod tests {
         block::{BlockAPI as _, GENESIS_ROUND},
         transaction::{NoopTransactionVerifier, Priority},
     };
+
+    // The node signs with its FN-DSA-512 key only when that key is on record for it, and it
+    // reports a key on record that it does not hold.
+    #[tokio::test]
+    async fn test_block_signer_follows_pq_protocol_key_on_record() {
+        let (committee, keypairs) = local_committee_and_keys(0, vec![1, 1]);
+        let own_index = committee.to_authority_index(0).unwrap();
+        let keypair = keypairs[own_index].1.clone();
+        let mut rng = StdRng::from_seed([2; 32]);
+        let pq_key = PqProtocolKeyPair::generate(&mut rng);
+        let other_pq_key = PqProtocolKeyPair::generate(&mut rng);
+        let with_key_on_record = committee.clone().with_pq_protocol_keys(&BTreeMap::from([(
+            committee.authority(own_index).authority_name.clone(),
+            pq_key.public(),
+        )]));
+        let signer_pq_key = |committee: &Committee, pq_key: Option<&PqProtocolKeyPair>| {
+            let metrics = crate::metrics::test_metrics();
+            let keypair = keypair.clone().with_pq_key(pq_key.cloned());
+            let signer = block_signer(committee, own_index, keypair, &metrics);
+            let mismatch = metrics.node_metrics.pq_protocol_key_mismatch.get();
+            (signer.pq_key().map(PqProtocolKeyPair::public), mismatch)
+        };
+
+        assert_eq!(signer_pq_key(&committee, None), (None, 0));
+        assert_eq!(signer_pq_key(&committee, Some(&pq_key)), (None, 0));
+        assert_eq!(
+            signer_pq_key(&with_key_on_record, Some(&pq_key)),
+            (Some(pq_key.public()), 0)
+        );
+        assert_eq!(signer_pq_key(&with_key_on_record, None), (None, 1));
+        assert_eq!(
+            signer_pq_key(&with_key_on_record, Some(&other_pq_key)),
+            (None, 1)
+        );
+    }
 
     #[rstest]
     #[tokio::test]

@@ -10,7 +10,9 @@ use std::{
 use mysten_network::Multiaddr;
 use serde::{Deserialize, Serialize};
 
-use crate::{AuthorityName, NetworkPublicKey, PqNetworkPublicKey, ProtocolPublicKey};
+use crate::{
+    AuthorityName, NetworkPublicKey, PqNetworkPublicKey, PqProtocolPublicKey, ProtocolPublicKey,
+};
 
 /// Committee of the consensus protocol is updated each epoch.
 pub type Epoch = u64;
@@ -182,6 +184,18 @@ impl Committee {
         &self.authorities[authority_index]
     }
 
+    /// Records the FN-DSA-512 block key of each authority in `keys`, by authority name. Such
+    /// an authority must sign each of its blocks with its protocol key and with this key.
+    pub fn with_pq_protocol_keys(
+        mut self,
+        keys: &BTreeMap<AuthorityName, PqProtocolPublicKey>,
+    ) -> Self {
+        for authority in &mut self.authorities {
+            authority.pq_protocol_key = keys.get(&authority.authority_name).cloned();
+        }
+        self
+    }
+
     /// Records the post-quantum network key of each authority in `keys`, by its network key.
     pub fn with_pq_network_keys(
         mut self,
@@ -259,6 +273,10 @@ pub struct Authority {
     pub protocol_key: ProtocolPublicKey,
     /// The authority's public key for TLS and as network identity.
     pub network_key: NetworkPublicKey,
+    /// The authority's FN-DSA-512 block key, if any. An authority with this key signs each of
+    /// its blocks with `protocol_key` and with this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_protocol_key: Option<PqProtocolPublicKey>,
     /// The authority's post-quantum TLS key on record, if any. With `tls_pq_auth` on, peers take
     /// only this key's cert from the authority, or only the cert of `network_key` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
