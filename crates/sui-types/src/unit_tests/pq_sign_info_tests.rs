@@ -1043,7 +1043,7 @@ fn subcommittee_follows_stake() {
     let (committee, _) = setup_with(0, &data(), vec![0, 1000, 2000, 7000]);
     let subcommittee = committee
         .with_quorum(SampledQuorum {
-            size: MAX_SUBCOMMITTEE_SIZE,
+            size: 4096,
             threshold: 1,
         })
         .subcommittee(0)
@@ -1052,7 +1052,7 @@ fn subcommittee_follows_stake() {
     // A member with zero stake is never drawn.
     assert!(!seats.contains_key(&0));
     for (index, stake) in [(1, 1000), (2, 2000), (3, 7000)] {
-        let expected = MAX_SUBCOMMITTEE_SIZE as f64 * stake as f64 / 10000.0;
+        let expected = 4096.0 * stake as f64 / 10000.0;
         let actual = seats[&index] as f64;
         assert!((actual - expected).abs() < expected * 0.15, "{seats:?}");
     }
@@ -1068,15 +1068,16 @@ fn sampled_quorum_must_be_valid() {
             SampledQuorum { size, threshold },
         )
     };
-    for (size, threshold) in [(0, 0), (3, 0), (3, 4), (MAX_SUBCOMMITTEE_SIZE + 1, 1)] {
+    // The committee has 4 members.
+    for (size, threshold) in [(0, 0), (3, 0), (3, 4), (5, 1)] {
         let error = new(size, threshold).err().unwrap();
         assert!(
             matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(_)),
             "{error:?}"
         );
     }
-    let committee = new(MAX_SUBCOMMITTEE_SIZE, MAX_SUBCOMMITTEE_SIZE).unwrap();
-    assert_eq!(committee.sampled_quorum().size, MAX_SUBCOMMITTEE_SIZE);
+    let committee = new(4, 4).unwrap();
+    assert_eq!(committee.sampled_quorum().size, 4);
     committee.subcommittee(0).unwrap();
 }
 
@@ -1515,7 +1516,7 @@ fn subcommittee_draw_is_stable_for_large_committee() {
     let committee = PqCommittee::new(Arc::new(committee), BTreeMap::new(), SAMPLED).unwrap();
     let subcommittee = committee
         .with_quorum(SampledQuorum {
-            size: MAX_SUBCOMMITTEE_SIZE,
+            size: 4096,
             threshold: 1,
         })
         .subcommittee(987654321)
@@ -1524,10 +1525,7 @@ fn subcommittee_draw_is_stable_for_large_committee() {
         assert_ne!(committee.committee().stake_by_index(index), Some(0));
     }
     let seats: Vec<(u32, u32)> = subcommittee.seats().collect();
-    assert_eq!(
-        seats.iter().map(|(_, seats)| seats).sum::<u32>(),
-        MAX_SUBCOMMITTEE_SIZE
-    );
+    assert_eq!(seats.iter().map(|(_, seats)| seats).sum::<u32>(), 4096);
     let stakes: Vec<StakeUnit> = committee.committee().stakes().collect();
     let digest = Hex::encode(Blake2b256::digest(bcs::to_bytes(&(stakes, seats)).unwrap()).digest);
     assert_eq!(
@@ -1744,9 +1742,8 @@ fn subcommittee_rejects_committee_without_valid_stake() {
             .map(|(name, _)| *name)
             .zip_debug_eq(stakes)
             .collect();
-        let error = PqCommittee::new(Arc::new(members), BTreeMap::new(), SAMPLED)
+        let error = PqCommittee::new(Arc::new(members), BTreeMap::new(), quorum)
             .unwrap()
-            .with_quorum(quorum)
             .subcommittee(0)
             .unwrap_err();
         assert!(
@@ -1931,8 +1928,8 @@ fn next_committee_comes_from_last_checkpoint() {
     // Member 0 has no key, and the stakes differ, so a key at the wrong index would be noticed.
     let (committee, signatures) = setup_with(1, &data(), vec![1000, 2000, 3000, 4000]);
     let rule = SampledQuorum {
-        size: 100,
-        threshold: 80,
+        size: 4,
+        threshold: 3,
     };
     let committee = without_keys(&committee, 1).with_quorum(rule);
     let live_objects = ECMHLiveObjectSetDigest {
