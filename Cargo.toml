@@ -724,10 +724,10 @@ ciborium = "0.2"
 ciborium-ll = "0.2"
 
 # anemo dependencies
-anemo = { git = "https://github.com/mystenlabs/anemo.git", rev = "a42019faf13d923ad8be73badd459da04493f324" }
-anemo-build = { git = "https://github.com/mystenlabs/anemo.git", rev = "a42019faf13d923ad8be73badd459da04493f324" }
-anemo-cli = { git = "https://github.com/mystenlabs/anemo.git", rev = "a42019faf13d923ad8be73badd459da04493f324" }
-anemo-tower = { git = "https://github.com/mystenlabs/anemo.git", rev = "a42019faf13d923ad8be73badd459da04493f324" }
+anemo = { git = "https://github.com/mystenlabs/anemo.git", rev = "2a4fce85f6e2b94d581818c3fa3a013898ae6512" }
+anemo-build = { git = "https://github.com/mystenlabs/anemo.git", rev = "2a4fce85f6e2b94d581818c3fa3a013898ae6512" }
+anemo-cli = { git = "https://github.com/mystenlabs/anemo.git", rev = "2a4fce85f6e2b94d581818c3fa3a013898ae6512" }
+anemo-tower = { git = "https://github.com/mystenlabs/anemo.git", rev = "2a4fce85f6e2b94d581818c3fa3a013898ae6512" }
 
 # core-types from the new sdk for use in gRPC
 sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = [ "hash", "serde" ] }
