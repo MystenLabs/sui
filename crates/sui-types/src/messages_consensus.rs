@@ -264,12 +264,14 @@ pub enum ConsensusTransactionKey {
     RandomnessDkgMessage(AuthorityName),
     RandomnessDkgConfirmation(AuthorityName),
     ExecutionTimeObservation(AuthorityName, u64 /* generation */),
-    // Key of V2 and V3 messages: dedup by authority + sequence + digest
+    // V2: dedup by authority + sequence + digest
     CheckpointSignatureV2(AuthorityName, CheckpointSequenceNumber, CheckpointDigest),
     // Deprecated.
     RandomnessStateUpdate,
     /// `(authority, generation)` — supersede by strictly-increasing generation.
     UpdateTransactionDenyConfig(AuthorityName, u64),
+    // V3: dedup by authority + sequence + digest
+    CheckpointSignatureV3(AuthorityName, CheckpointSequenceNumber, CheckpointDigest),
 }
 
 impl Debug for ConsensusTransactionKey {
@@ -282,6 +284,13 @@ impl Debug for ConsensusTransactionKey {
             Self::CheckpointSignatureV2(name, seq, digest) => write!(
                 f,
                 "CheckpointSignatureV2({:?}, {:?}, {:?})",
+                name.concise(),
+                seq,
+                digest
+            ),
+            Self::CheckpointSignatureV3(name, seq, digest) => write!(
+                f,
+                "CheckpointSignatureV3({:?}, {:?}, {:?})",
                 name.concise(),
                 seq,
                 digest
@@ -821,7 +830,7 @@ impl ConsensusTransaction {
                 )
             }
             ConsensusTransactionKind::CheckpointSignatureV3(data) => {
-                ConsensusTransactionKey::CheckpointSignatureV2(
+                ConsensusTransactionKey::CheckpointSignatureV3(
                     data.bls_sig.authority,
                     data.sequence_number,
                     data.digest,

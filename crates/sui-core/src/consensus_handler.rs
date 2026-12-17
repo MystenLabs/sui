@@ -5849,12 +5849,10 @@ mod tests {
                 summary: valid_checkpoint_signed,
             });
 
-        // V3 messages with another sequence number, because they share their key with V2.
         let v3_message = |signer: &dyn Signer<AuthoritySignature>, authority| {
-            let mut message =
-                CheckpointSignatureMessageV3::new(epoch, &v3_summary, signer, authority);
-            message.sequence_number = 43;
-            ConsensusTransaction::new_checkpoint_signature_message_v3(message)
+            ConsensusTransaction::new_checkpoint_signature_message_v3(
+                CheckpointSignatureMessageV3::new(epoch, &v3_summary, signer, authority),
+            )
         };
         let mismatched_v3 = v3_message(wrong_keypair, wrong_authority);
         let valid_v3 = v3_message(&*state.secret, state.name);
