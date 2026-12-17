@@ -3,14 +3,18 @@
 
 use arc_swap::ArcSwap;
 use fastcrypto::ed25519::Ed25519PublicKey;
-use fastcrypto::traits::ToFromBytes;
+use fastcrypto::traits::{ToFromBytes, VerifyingKey};
+use fastcrypto_pq::mldsa44::{MLDSA44PublicKey, MLDSA44Signature};
 use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::AlgorithmIdentifier;
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::InvalidSignature;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::SignatureVerificationAlgorithm;
 use rustls::pki_types::TrustAnchor;
 use rustls::pki_types::UnixTime;
+use rustls::pki_types::alg_id;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -23,17 +27,41 @@ static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     mapping: &[(rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS)],
 };
 
-/// The above plus ML-DSA-44, which webpki has for aws-lc-rs only.
+/// The above plus ML-DSA-44.
 static AUTH_KEY_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[webpki::ring::ED25519, webpki::aws_lc_rs::ML_DSA_44],
+    all: &[webpki::ring::ED25519, &MlDsa44Verifier],
     mapping: &[
         (rustls::SignatureScheme::ED25519, SUPPORTED_SIG_ALGS),
-        (
-            rustls::SignatureScheme::ML_DSA_44,
-            &[webpki::aws_lc_rs::ML_DSA_44],
-        ),
+        (rustls::SignatureScheme::ML_DSA_44, &[&MlDsa44Verifier]),
     ],
 };
+
+/// Lets webpki check certs and handshakes with fastcrypto's ML-DSA-44.
+#[derive(Debug)]
+pub(crate) struct MlDsa44Verifier;
+
+impl SignatureVerificationAlgorithm for MlDsa44Verifier {
+    fn verify_signature(
+        &self,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        let public_key = MLDSA44PublicKey::from_bytes(public_key).map_err(|_| InvalidSignature)?;
+        let signature = MLDSA44Signature::from_bytes(signature).map_err(|_| InvalidSignature)?;
+        public_key
+            .verify(message, &signature)
+            .map_err(|_| InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ML_DSA_44
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ML_DSA_44
+    }
+}
 
 /// What a verifier lists in the handshake and takes from a peer. A peer only shows the cert of
 /// its separate key if the scheme of that key is listed.

@@ -1,10 +1,13 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use aws_lc_rs::signature::{KeyPair as _, ML_DSA_44_SIGNING, PqdsaKeyPair};
+use std::sync::Arc;
+
+use fastcrypto::traits::{KeyPair as _, Signer as _, ToFromBytes as _};
+use fastcrypto_pq::mldsa44::{MLDSA44_PUBLIC_KEY_LENGTH, MLDSA44KeyPair};
 use rcgen::{CertificateParams, PublicKeyData};
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::PrivateKeyDer;
+use rustls::SignatureScheme;
+use rustls::sign::CertifiedKey;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
 /// id-ml-dsa-44
@@ -43,23 +46,22 @@ impl AuthPrivateKey {
     pub fn public_key(&self) -> AuthPublicKey {
         match self {
             Self::MlDsa44(seed) => {
-                AuthPublicKey::MlDsa44(ml_dsa_44_keypair(seed).public_key().as_ref().to_vec())
+                AuthPublicKey::MlDsa44(ml_dsa_44_keypair(seed).public().as_ref().to_vec())
             }
         }
     }
 
     /// What a peer has to list in the handshake to be shown this key's cert.
-    pub(crate) fn scheme(&self) -> rustls::SignatureScheme {
+    pub(crate) fn scheme(&self) -> SignatureScheme {
         match self {
-            Self::MlDsa44(_) => rustls::SignatureScheme::ML_DSA_44,
+            Self::MlDsa44(_) => SignatureScheme::ML_DSA_44,
         }
     }
 }
 
 // The 32 bytes are the FIPS 204 seed, so other tools get the same key from them.
-// TODO: use fastcrypto-pq's ML-DSA-44 (MystenLabs/fastcrypto#1197) here.
-fn ml_dsa_44_keypair(seed: &[u8; 32]) -> PqdsaKeyPair {
-    PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed).unwrap()
+fn ml_dsa_44_keypair(seed: &[u8; 32]) -> MLDSA44KeyPair {
+    MLDSA44KeyPair::from_bytes(seed).expect("a seed is any 32 bytes")
 }
 
 impl AuthPublicKey {
@@ -67,42 +69,64 @@ impl AuthPublicKey {
     pub(crate) fn from_spki(spki: &SubjectPublicKeyInfo) -> Option<Self> {
         let key = spki.subject_public_key.data.as_ref();
         match spki.algorithm.algorithm.to_id_string().as_str() {
-            // Raw key only, aws-lc takes a whole SPKI here too and one key would get two encodings.
-            ML_DSA_44_OID if key.len() == 1312 => Some(Self::MlDsa44(key.to_vec())),
+            // Raw key only. Records are looked up by these bytes.
+            ML_DSA_44_OID if key.len() == MLDSA44_PUBLIC_KEY_LENGTH => {
+                Some(Self::MlDsa44(key.to_vec()))
+            }
             _ => None,
         }
     }
 }
 
-/// rcgen 0.14.10 can't load an ML-DSA key (`from_der_and_sign_algo` panics on it), so it signs
-/// the cert through ours.
-pub(crate) struct PqKeyPair(PqdsaKeyPair, &'static rcgen::SignatureAlgorithm);
+/// Lets rcgen and rustls sign with fastcrypto: rcgen the cert, rustls the handshake.
+#[derive(Clone, Debug)]
+pub(crate) struct PqKeyPair(Arc<MLDSA44KeyPair>);
 
 impl PqKeyPair {
     pub(crate) fn ml_dsa_44(seed: &[u8; 32]) -> Self {
-        Self(ml_dsa_44_keypair(seed), &rcgen::PKCS_ML_DSA_44)
+        Self(Arc::new(ml_dsa_44_keypair(seed)))
     }
 }
 
 impl PublicKeyData for PqKeyPair {
     fn der_bytes(&self) -> &[u8] {
-        self.0.public_key().as_ref()
+        self.0.public().as_ref()
     }
 
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        self.1
+        &rcgen::PKCS_ML_DSA_44
     }
 }
 
 impl rcgen::SigningKey for PqKeyPair {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let mut signature = vec![0; self.0.algorithm().signature_len()];
-        let len = self
-            .0
-            .sign(message, &mut signature)
-            .map_err(|_| rcgen::Error::RingUnspecified)?;
-        signature.truncate(len);
-        Ok(signature)
+        Ok(self.0.sign(message).as_ref().to_vec())
+    }
+}
+
+impl rustls::sign::SigningKey for PqKeyPair {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        if offered.contains(&SignatureScheme::ML_DSA_44) {
+            Some(Box::new(self.clone()))
+        } else {
+            None
+        }
+    }
+
+    // Only matters for TLS 1.2, which has no value for ML-DSA. rustls gives its own ML-DSA keys
+    // this one too.
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::Unknown(0)
+    }
+}
+
+impl rustls::sign::Signer for PqKeyPair {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        Ok(self.0.sign(message).as_ref().to_vec())
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ML_DSA_44
     }
 }
 
@@ -111,17 +135,15 @@ impl rcgen::SigningKey for PqKeyPair {
 pub(crate) fn generate_auth_cert(
     auth_private_key: &AuthPrivateKey,
     server_name: &str,
-) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+) -> CertifiedKey {
     match auth_private_key {
         AuthPrivateKey::MlDsa44(seed) => {
-            let keypair = PqKeyPair::ml_dsa_44(seed);
-            let pkcs8 = keypair.0.to_pkcs8v1().unwrap();
-            let key_der = PrivateKeyDer::Pkcs8(pkcs8.as_ref().to_vec().into());
+            let key = PqKeyPair::ml_dsa_44(seed);
             let cert = CertificateParams::new(vec![server_name.to_owned()])
                 .unwrap()
-                .self_signed(&keypair)
+                .self_signed(&key)
                 .unwrap();
-            (cert.der().to_owned(), key_der)
+            CertifiedKey::new(vec![cert.der().to_owned()], Arc::new(key))
         }
     }
 }

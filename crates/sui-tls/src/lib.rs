@@ -206,27 +206,23 @@ impl TlsOptions {
         server_name: &str,
         provider: &CryptoProvider,
     ) -> Arc<CertifiedKeys> {
-        let certified_key = |cert, key_der| {
-            let key = provider
-                .key_provider
-                .load_private_key(key_der)
-                .unwrap_or_else(|e| panic!("Failed to load TLS private key: {e:?}"));
-            Arc::new(CertifiedKey::new(vec![cert], key))
-        };
-
         let auth = match &self.auth_private_key {
             Some(auth_private_key) if self.auth_keys => {
-                let (cert, key_der) = auth::generate_auth_cert(auth_private_key, server_name);
-                Some((auth_private_key.scheme(), certified_key(cert, key_der)))
+                let certified_key = auth::generate_auth_cert(auth_private_key, server_name);
+                Some((auth_private_key.scheme(), Arc::new(certified_key)))
             }
             _ => None,
         };
         let self_signed_cert = SelfSignedCertificate::new(private_key, server_name);
+        let key = provider
+            .key_provider
+            .load_private_key(self_signed_cert.rustls_private_key())
+            .unwrap_or_else(|e| panic!("Failed to load TLS private key: {e:?}"));
         Arc::new(CertifiedKeys {
-            ed25519: certified_key(
-                self_signed_cert.rustls_certificate(),
-                self_signed_cert.rustls_private_key(),
-            ),
+            ed25519: Arc::new(CertifiedKey::new(
+                vec![self_signed_cert.rustls_certificate()],
+                key,
+            )),
             auth,
         })
     }
@@ -289,6 +285,7 @@ mod tests {
     use rustls::client::danger::ServerCertVerifier as _;
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::ServerName;
+    use rustls::pki_types::SignatureVerificationAlgorithm as _;
     use rustls::pki_types::UnixTime;
     use rustls::server::danger::ClientCertVerifier as _;
 
@@ -528,17 +525,15 @@ mod tests {
         );
     }
 
-    /// A validator registers on chain the key that fastcrypto derives from the seed, and signs
-    /// its cert with the key that aws-lc-rs derives from it. The two must be the same key.
+    /// anemo derives the key with aws-lc-rs. Both must get the same one from a seed.
     #[test]
-    fn auth_public_key_matches_fastcrypto() {
-        use fastcrypto::traits::KeyPair;
-        use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
+    fn auth_public_key_matches_aws_lc_rs() {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_44_SIGNING, PqdsaKeyPair};
 
         for seed in [[0; 32], [7; 32], [0xff; 32]] {
             let AuthPublicKey::MlDsa44(public_key) = AuthPrivateKey::MlDsa44(seed).public_key();
-            let keypair = MLDSA44KeyPair::from_bytes(&seed).unwrap();
-            assert_eq!(public_key, keypair.public().as_ref());
+            let keypair = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, &seed).unwrap();
+            assert_eq!(public_key, keypair.public_key().as_ref());
         }
     }
 
@@ -634,7 +629,9 @@ mod tests {
 
         fn auth_cert(&self) -> CertificateDer<'static> {
             let auth_private_key = self.tls.as_ref().unwrap().auth_private_key.as_ref();
-            auth::generate_auth_cert(auth_private_key.unwrap(), SUI_VALIDATOR_SERVER_NAME).0
+            let key =
+                auth::generate_auth_cert(auth_private_key.unwrap(), SUI_VALIDATOR_SERVER_NAME);
+            key.cert[0].clone()
         }
 
         fn client(&self, server: &Node) -> Arc<ClientConfig> {
@@ -1040,6 +1037,127 @@ mod tests {
         );
     }
 
+    /// The peer does ML-DSA-44 with aws-lc-rs, like anemo and older versions of this crate. It
+    /// uses rustls's own signer and verifiers, and trusts our cert as its root.
+    #[test]
+    fn ml_dsa_44_handshakes_with_aws_lc_rs() {
+        let node = Node::new(Some(with_key()));
+        let tls = node.tls.as_ref().unwrap();
+
+        let peer = public_key(&[1; 32]);
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_44).unwrap();
+        let cert = cert_with(&key);
+        let recorded = AuthPublicKey::MlDsa44(key.public_key_raw().to_vec());
+        let key = || rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(node.auth_cert()).unwrap();
+        let roots = Arc::new(roots);
+
+        let client_config = tls.client_config(
+            peer.clone(),
+            Some(recorded.clone()),
+            name(),
+            Some(node.private_key()),
+        );
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.clone(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![cert.clone()], key())
+            .unwrap();
+        let seen = handshake(&Arc::new(client_config), &Arc::new(server_config)).unwrap();
+        assert_eq!(auth_key(&seen.server_cert), Some(recorded.clone()));
+        assert_eq!(auth_key(&seen.client_cert.unwrap()), node.auth_public_key());
+
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], key())
+            .unwrap();
+        let allower = AllowPublicKeys::new([peer.clone()].into())
+            .with_auth_public_keys([(peer, recorded.clone())].into());
+        let server_config =
+            tls.server_config_with_client_verifier(node.private_key(), name(), allower);
+        let seen = handshake(&Arc::new(client_config), &Arc::new(server_config)).unwrap();
+        assert_eq!(auth_key(&seen.server_cert), node.auth_public_key());
+        assert_eq!(auth_key(&seen.client_cert.unwrap()), Some(recorded));
+    }
+
+    /// A cert is public, so whoever shows it also has to sign the handshake with its key.
+    #[test]
+    fn separate_key_cert_shown_without_its_key_is_refused() {
+        let owner = Node::new(Some(with_key()));
+        let other = Node::new(Some(auth_on()));
+        let stolen = Arc::new(rustls::sign::SingleCertAndKey::from(CertifiedKey::new(
+            vec![owner.auth_cert()],
+            Arc::new(auth::PqKeyPair::ml_dsa_44(&[9; 32])),
+        )));
+        let bad_signature =
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature);
+
+        let mut client_config = ClientConfig::clone(&owner.client(&other));
+        client_config.client_auth_cert_resolver = stolen.clone();
+        assert_eq!(
+            handshake(&Arc::new(client_config), &other.server(&owner)).unwrap_err(),
+            bad_signature
+        );
+
+        let mut server_config = ServerConfig::clone(&owner.server(&other));
+        server_config.cert_resolver = stolen;
+        assert_eq!(
+            handshake(&other.client(&owner), &Arc::new(server_config)).unwrap_err(),
+            bad_signature
+        );
+    }
+
+    /// All three inputs come from the peer.
+    #[test]
+    fn ml_dsa_44_verifier_takes_only_a_valid_signature() {
+        let key = auth::PqKeyPair::ml_dsa_44(&[6; 32]);
+        let public_key = key.der_bytes();
+        let signature = rcgen::SigningKey::sign(&key, b"message").unwrap();
+        let verify = |public_key: &[u8], message: &[u8], signature: &[u8]| {
+            verifier::MlDsa44Verifier
+                .verify_signature(public_key, message, signature)
+                .is_ok()
+        };
+        assert!(verify(public_key, b"message", &signature));
+
+        let other = auth::PqKeyPair::ml_dsa_44(&[5; 32]);
+        assert!(!verify(other.der_bytes(), b"message", &signature));
+        assert!(!verify(public_key, b"massage", &signature));
+        for i in [0, signature.len() / 2, signature.len() - 1] {
+            let mut signature = signature.clone();
+            signature[i] ^= 1;
+            assert!(!verify(public_key, b"message", &signature), "byte {i}");
+        }
+        for len in [0, 1, signature.len() - 1] {
+            assert!(!verify(public_key, b"message", &signature[..len]));
+        }
+        assert!(!verify(
+            public_key,
+            b"message",
+            &[&signature[..], &[0]].concat()
+        ));
+        for len in [0, 1, public_key.len() - 1] {
+            assert!(!verify(&public_key[..len], b"message", &signature));
+        }
+        assert!(!verify(
+            &[public_key, &[0]].concat(),
+            b"message",
+            &signature
+        ));
+    }
+
     /// An ML-DSA key whose cert carries the given bytes in place of its raw public key.
     struct OddKey(auth::PqKeyPair, Vec<u8>);
 
@@ -1059,8 +1177,7 @@ mod tests {
         }
     }
 
-    /// aws-lc verifies against a whole SPKI in place of the raw key too, so without the length
-    /// check one key would have more than one `AuthPublicKey`.
+    /// Certs are matched to records by the key's bytes, so only the raw key is taken.
     #[test]
     fn ml_dsa_44_cert_without_the_raw_key_is_refused() {
         let node = Node::new(None);
