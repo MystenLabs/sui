@@ -368,6 +368,65 @@ pub(crate) fn deserialize_sui_bitmap(bytes: &[u8]) -> std::io::Result<roaring::R
     Ok(new_bitmap)
 }
 
+/// Deserializes a `Vec` with at most `MAX` elements, and fails at the first element over the
+/// limit. `U` is the adapter of each element. A limit keeps a small message from decoding into
+/// a large value, for example a sequence of elements that are 1 byte in BCS each.
+pub struct BoundedVec<const MAX: usize, U = serde_with::Same>(PhantomData<U>);
+
+impl<const MAX: usize, T, U> SerializeAs<Vec<T>> for BoundedVec<MAX, U>
+where
+    U: SerializeAs<T>,
+{
+    fn serialize_as<S: Serializer>(source: &Vec<T>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            source
+                .iter()
+                .map(serde_with::ser::SerializeAsWrap::<T, U>::new),
+        )
+    }
+}
+
+impl<'de, const MAX: usize, T, U> DeserializeAs<'de, Vec<T>> for BoundedVec<MAX, U>
+where
+    U: DeserializeAs<'de, T>,
+{
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+        struct Visitor<const MAX: usize, T, U>(PhantomData<(T, U)>);
+
+        impl<'de, const MAX: usize, T, U> serde::de::Visitor<'de> for Visitor<MAX, T, U>
+        where
+            U: DeserializeAs<'de, T>,
+        {
+            type Value = Vec<T>;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a sequence of at most {MAX} elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Vec<T>, A::Error> {
+                if seq.size_hint().is_some_and(|len| len > MAX) {
+                    return Err(A::Error::invalid_length(seq.size_hint().unwrap(), &self));
+                }
+                let mut values = Vec::new();
+                while let Some(value) =
+                    seq.next_element::<serde_with::de::DeserializeAsWrap<T, U>>()?
+                {
+                    if values.len() == MAX {
+                        return Err(A::Error::invalid_length(MAX + 1, &self));
+                    }
+                    values.push(value.into_inner());
+                }
+                Ok(values)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor::<MAX, T, U>(PhantomData))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use base64::Engine as _;
