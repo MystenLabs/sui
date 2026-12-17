@@ -457,9 +457,12 @@ where
         }
 
         debug_assert_eq!(gas_meter.move_gas_status().stack_height_current(), 0);
-        let tx_context_value = Locals::new(vec![Some(Value::new_tx_context(
-            tx_context.borrow().digest(),
-        )?)])?;
+        let tx_context_digest = if env.protocol_config.zero_tx_context_digest() {
+            None
+        } else {
+            Some(tx_context.borrow().digest())
+        };
+        let tx_context_value = Locals::new(vec![Some(Value::new_tx_context(tx_context_digest)?)])?;
         Ok(Self {
             env,
             metrics,

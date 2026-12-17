@@ -126,6 +126,35 @@ pub fn sender(
 }
 
 #[derive(Clone)]
+pub struct TxContextDigestCostParams {
+    pub tx_context_digest_cost_base: Option<InternalGas>,
+}
+/***************************************************************************************************
+ * native fun native_digest
+ * Implementation of the Move native function `fun native_digest(): &vector<u8>`
+ **************************************************************************************************/
+pub fn digest(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    safe_assert!(ty_args.is_empty());
+    safe_assert!(args.is_empty());
+
+    let tx_context_digest_cost_base = safe_unwrap!(
+        get_extension!(context, NativesCostTable)?
+            .tx_context_digest_cost_params
+            .tx_context_digest_cost_base
+    );
+    native_charge_gas_early_exit!(context, tx_context_digest_cost_base);
+
+    let transaction_context: &mut TransactionContext = get_extension_mut!(context)?;
+    let digest_ref = transaction_context.borrow_digest()?;
+
+    Ok(NativeResult::ok(context.gas_used(), smallvec![digest_ref]))
+}
+
+#[derive(Clone)]
 pub struct TxContextEpochCostParams {
     pub tx_context_epoch_cost_base: InternalGas,
 }
@@ -423,6 +452,68 @@ pub fn replace(
     )?;
 
     Ok(NativeResult::ok(context.gas_used(), smallvec![]))
+}
+
+/***************************************************************************************************
+ * native fun register_tx_hash
+ * Implementation of the Move native function `fun register_tx_hash(tx_hash: vector<u8>): bool`
+ * Test only. Uses the cost of `replace`.
+ **************************************************************************************************/
+pub fn register_tx_hash(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    safe_assert!(ty_args.is_empty());
+    safe_assert_eq!(args.len(), 1);
+
+    let tx_context_replace_cost_params = get_extension!(context, NativesCostTable)?
+        .tx_context_replace_cost_params
+        .clone();
+    native_charge_gas_early_exit!(
+        context,
+        tx_context_replace_cost_params.tx_context_replace_cost_base
+    );
+
+    let tx_hash: Vec<u8> = pop_arg!(args, Vec<u8>);
+    let transaction_context: &mut TransactionContext = get_extension_mut!(context)?;
+    let is_new = transaction_context.register_tx_hash(tx_hash)?;
+
+    Ok(NativeResult::ok(
+        context.gas_used(),
+        smallvec![Value::bool(is_new)],
+    ))
+}
+
+/***************************************************************************************************
+ * native fun unique_tx_hash
+ * Implementation of the Move native function `fun unique_tx_hash(tx_hash: vector<u8>): vector<u8>`
+ * Test only. Uses the cost of `replace`.
+ **************************************************************************************************/
+pub fn unique_tx_hash(
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    mut args: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    safe_assert!(ty_args.is_empty());
+    safe_assert_eq!(args.len(), 1);
+
+    let tx_context_replace_cost_params = get_extension!(context, NativesCostTable)?
+        .tx_context_replace_cost_params
+        .clone();
+    native_charge_gas_early_exit!(
+        context,
+        tx_context_replace_cost_params.tx_context_replace_cost_base
+    );
+
+    let tx_hash: Vec<u8> = pop_arg!(args, Vec<u8>);
+    let transaction_context: &mut TransactionContext = get_extension_mut!(context)?;
+    let unique = transaction_context.unique_tx_hash(tx_hash)?;
+
+    Ok(NativeResult::ok(
+        context.gas_used(),
+        smallvec![Value::vector_u8(unique)],
+    ))
 }
 
 // Attempt to get the most recent created object ID when none has been created.
