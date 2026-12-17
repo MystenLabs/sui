@@ -2,15 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::validator_commands::{
-    SuiValidatorCommand, SuiValidatorCommandResponse, get_validator_summary,
+    MetadataUpdate, SuiValidatorCommand, SuiValidatorCommandResponse, TxProcessingArgs,
+    get_validator_summary,
 };
 use anyhow::Ok;
 use fastcrypto::encoding::{Base64, Encoding};
+use fastcrypto::traits::{KeyPair, ToFromBytes};
 use shared_crypto::intent::{Intent, IntentMessage};
-use sui_types::crypto::SuiKeyPair;
+use std::path::Path;
+use sui_config::node::WorkerKeyPair;
+use sui_keys::keypair_file::write_keypair_to_file;
+use sui_keys::keystore::AccountKeystore;
+use sui_protocol_config::ProtocolConfig;
+use sui_sdk::wallet_context::WalletContext;
+use sui_types::crypto::{NetworkKeyPair, SuiKeyPair};
+use sui_types::effects::TransactionEffectsAPI;
+use sui_types::sui_system_state::SuiSystemState;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, ValidatorPqPublicKey, get_validator_next_epoch_pq_public_key,
+};
 use sui_types::transaction::TransactionData;
 use sui_types::{base_types::SuiAddress, crypto::Signature, transaction::Transaction};
-use test_cluster::TestClusterBuilder;
+use test_cluster::{TestCluster, TestClusterBuilder};
 
 #[tokio::test]
 async fn test_print_raw_rgp_txn() -> Result<(), anyhow::Error> {
@@ -64,4 +77,266 @@ async fn test_print_raw_rgp_txn() -> Result<(), anyhow::Error> {
     // Check that the gas price is updated correctly.
     assert_eq!(summary.next_epoch_gas_price(), 42);
     Ok(())
+}
+
+/// Starts a cluster and makes the account of validator 0 the active address of the wallet.
+/// Returns the cluster, the address of validator 0, and a directory whose file `worker.key`
+/// holds the Ed25519 worker key of validator 0.
+async fn cluster_with_validator_wallet() -> (TestCluster, SuiAddress, tempfile::TempDir) {
+    let mut test_cluster = TestClusterBuilder::new().build().await;
+    let validator_config = &test_cluster.swarm.config().validator_configs[0];
+    let account_key = validator_config.account_key_pair.keypair().copy();
+    let validator_address = SuiAddress::from(&account_key.public());
+    let dir = tempfile::tempdir().unwrap();
+    write_keypair_to_file(
+        &SuiKeyPair::Ed25519(validator_config.worker_key_pair().copy()),
+        dir.path().join("worker.key"),
+    )
+    .unwrap();
+    let wallet = &mut test_cluster.wallet;
+    wallet
+        .config
+        .keystore
+        .import(None, account_key)
+        .await
+        .unwrap();
+    wallet.config.active_address = Some(validator_address);
+    (test_cluster, validator_address, dir)
+}
+
+async fn make_pq_worker_key(
+    context: &mut WalletContext,
+    worker_key_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<SuiValidatorCommandResponse> {
+    SuiValidatorCommand::MakePqWorkerKey {
+        worker_key_path: worker_key_path.to_path_buf(),
+        output_path: output_path.to_path_buf(),
+    }
+    .execute(context)
+    .await
+}
+
+async fn register_pq_worker_key(
+    context: &mut WalletContext,
+    file: &Path,
+) -> anyhow::Result<SuiValidatorCommandResponse> {
+    SuiValidatorCommand::UpdateMetadata {
+        metadata: MetadataUpdate::PqWorkerPubKey {
+            file: file.to_path_buf(),
+        },
+        tx_args: TxProcessingArgs::default(),
+    }
+    .execute(context)
+    .await
+}
+
+fn read_staged_pq_worker_key(
+    test_cluster: &TestCluster,
+    address: SuiAddress,
+) -> Option<ValidatorPqPublicKey> {
+    test_cluster.fullnode_handle.sui_node.with(|node| {
+        let validators = match node
+            .state()
+            .get_sui_system_state_object_for_testing()
+            .unwrap()
+        {
+            SuiSystemState::V1(system_state) => system_state.validators,
+            SuiSystemState::V2(system_state) => system_state.validators,
+            #[cfg(msim)]
+            _ => panic!("unexpected system state version"),
+        };
+        let validator = validators
+            .active_validators
+            .iter()
+            .find(|validator| validator.metadata.sui_address == address)
+            .unwrap();
+        let state = node.state();
+        get_validator_next_epoch_pq_public_key(
+            state.get_object_store().as_ref(),
+            &validator.metadata,
+            ValidatorPqPubkeyRole::Worker,
+        )
+        .unwrap()
+    })
+}
+
+// A validator makes an Ed25519 + FN-DSA-512 worker key from its worker key file and registers
+// it for the next epoch.
+#[tokio::test]
+async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_consensus_pq_block_signatures_for_testing(true);
+        config
+    });
+    let (mut test_cluster, validator_address, dir) = cluster_with_validator_wallet().await;
+    let worker_key_path = dir.path().join("worker.key");
+    let pq_worker_key_path = dir.path().join("worker-pq.key");
+    let context = &mut test_cluster.wallet;
+
+    let response = make_pq_worker_key(context, &worker_key_path, &pq_worker_key_path).await?;
+    let WorkerKeyPair::Ed25519FnDsa512(pq_worker_key) =
+        WorkerKeyPair::read_from_file(&pq_worker_key_path)?
+    else {
+        panic!("expected an Ed25519 + FN-DSA-512 key");
+    };
+    let WorkerKeyPair::Ed25519(worker_key) = WorkerKeyPair::read_from_file(&worker_key_path)?
+    else {
+        panic!("expected an Ed25519 key");
+    };
+    assert_eq!(pq_worker_key.ed25519().public(), worker_key.public());
+    let SuiValidatorCommandResponse::MakePqWorkerKey {
+        worker_public_key, ..
+    } = response
+    else {
+        panic!("expected MakePqWorkerKey");
+    };
+    assert_eq!(
+        worker_public_key,
+        Base64::encode(worker_key.public().as_bytes())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pq_worker_key_path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The command does not overwrite a file.
+    let err = make_pq_worker_key(context, &worker_key_path, &pq_worker_key_path)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Cannot create"), "{err:#}");
+
+    // From an Ed25519 + FN-DSA-512 key, the command keeps the Ed25519 key and makes a new
+    // FN-DSA-512 key.
+    let replacement_path = dir.path().join("worker-pq-2.key");
+    make_pq_worker_key(context, &pq_worker_key_path, &replacement_path).await?;
+    let WorkerKeyPair::Ed25519FnDsa512(replacement) =
+        WorkerKeyPair::read_from_file(&replacement_path)?
+    else {
+        panic!("expected an Ed25519 + FN-DSA-512 key");
+    };
+    assert_eq!(replacement.ed25519().public(), worker_key.public());
+    assert_ne!(replacement.public(), pq_worker_key.public());
+
+    // Registration needs an Ed25519 + FN-DSA-512 key whose Ed25519 half is the worker key.
+    let err = register_pq_worker_key(context, &worker_key_path)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("holds an Ed25519 key"), "{err:#}");
+    let other_key_path = dir.path().join("other.key");
+    let other_pq_key_path = dir.path().join("other-pq.key");
+    write_keypair_to_file(
+        &SuiKeyPair::Ed25519(NetworkKeyPair::generate(&mut rand::thread_rng())),
+        &other_key_path,
+    )?;
+    make_pq_worker_key(context, &other_key_path, &other_pq_key_path).await?;
+    let err = register_pq_worker_key(context, &other_pq_key_path)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is not the worker key"), "{err:#}");
+    assert_eq!(
+        read_staged_pq_worker_key(&test_cluster, validator_address),
+        None
+    );
+
+    let context = &mut test_cluster.wallet;
+    let response = register_pq_worker_key(context, &pq_worker_key_path).await?;
+    let SuiValidatorCommandResponse::UpdateMetadata {
+        response: Some(response),
+        ..
+    } = response
+    else {
+        panic!("expected an executed UpdateMetadata transaction");
+    };
+    assert!(
+        response.effects.status().is_ok(),
+        "{:?}",
+        response.effects.status()
+    );
+    assert_eq!(
+        read_staged_pq_worker_key(&test_cluster, validator_address),
+        Some(pq_worker_key.public())
+    );
+
+    // While the validator has another worker key staged, the command refuses a key made from
+    // the current worker key.
+    let context = &mut test_cluster.wallet;
+    let response = SuiValidatorCommand::UpdateMetadata {
+        metadata: MetadataUpdate::WorkerPubKey {
+            file: other_key_path,
+        },
+        tx_args: TxProcessingArgs::default(),
+    }
+    .execute(context)
+    .await?;
+    let SuiValidatorCommandResponse::UpdateMetadata {
+        response: Some(response),
+        ..
+    } = response
+    else {
+        panic!("expected an executed UpdateMetadata transaction");
+    };
+    assert!(
+        response.effects.status().is_ok(),
+        "{:?}",
+        response.effects.status()
+    );
+    let err = register_pq_worker_key(context, &pq_worker_key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("another worker key staged"),
+        "{err:#}"
+    );
+    // A key made from the staged worker key is refused with its own reason.
+    let err = register_pq_worker_key(context, &other_pq_key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Register the file after that key takes effect"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// Checks that registration refuses with these protocol features and names the one that is off.
+async fn assert_registration_needs_protocol_feature(
+    validator_pq_pubkeys: bool,
+    consensus_pq_block_signatures: bool,
+    flag_off: &str,
+) -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(validator_pq_pubkeys);
+        config.set_consensus_pq_block_signatures_for_testing(consensus_pq_block_signatures);
+        config
+    });
+    let (mut test_cluster, _, dir) = cluster_with_validator_wallet().await;
+    let pq_worker_key_path = dir.path().join("worker-pq.key");
+    let context = &mut test_cluster.wallet;
+    make_pq_worker_key(context, &dir.path().join("worker.key"), &pq_worker_key_path).await?;
+    let err = register_pq_worker_key(context, &pq_worker_key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("the protocol feature {flag_off} is off")),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+// The command does not send a registration that the Move native would reject.
+#[tokio::test]
+async fn test_register_pq_worker_key_needs_consensus_pq_block_signatures()
+-> Result<(), anyhow::Error> {
+    assert_registration_needs_protocol_feature(true, false, "consensus_pq_block_signatures").await
+}
+
+#[tokio::test]
+async fn test_register_pq_worker_key_needs_validator_pq_pubkeys() -> Result<(), anyhow::Error> {
+    assert_registration_needs_protocol_feature(false, true, "validator_pq_pubkeys").await
 }

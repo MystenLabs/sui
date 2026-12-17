@@ -98,6 +98,35 @@ Run the following to see how to update each metadata.
 $SUI_BINARY validator update-metadata --help
 ```
 
+The post-quantum worker key below follows a different order: the validator loads a new key file before the epoch change, unless the file replaces a post-quantum key that is in effect.
+
+#### Add a Post-Quantum Worker Key
+A validator can sign its consensus blocks with an Ed25519 + FN-DSA-512 worker key. The network accepts such a key only while the protocol features `validator_pq_pubkeys` and `consensus_pq_block_signatures` are on. The validator must run a release that reads Ed25519 + FN-DSA-512 worker key files: an older release does not start with such a file.
+
+If your validator has a worker key staged for the next epoch, wait until that key takes effect before you start. The registration in step 3 refuses a key file while another worker key is staged.
+
+1. Make a key file that holds your current Ed25519 worker key and a new FN-DSA-512 key:
+
+``` bash
+$SUI_BINARY validator make-pq-worker-key <worker-key-path> <pq-worker-key-path>
+```
+
+   The command prints the Ed25519 public key of the new file. Check that it equals `workerPublicKey` in the output of `$SUI_BINARY validator display-metadata`. A node that loads a file made from another key, such as the network key, does not start.
+
+2. The file has mode 0600, so only its owner can read it. Make the user that runs `sui-node` its owner, for example with `sudo chown sui:sui <pq-worker-key-path>`. Point `worker-key-pair` in `validator.yaml` at `<pq-worker-key-path>` and restart the validator. Until the key takes effect, the validator signs its blocks with the Ed25519 key alone. At consensus start, the node logs `The FN-DSA-512 protocol key of this node is not on record in this epoch`, which shows that it loaded the key.
+
+3. Register the key:
+
+``` bash
+$SUI_BINARY validator update-metadata pq-worker-pub-key <pq-worker-key-path>
+```
+
+4. The key takes effect at the start of the epoch after the one in which the registration transaction executes. With `--serialize-unsigned-transaction`, the transaction can execute in a later epoch than the one in which you ran the command. From then on, peers reject the blocks of the validator unless the node signs them with both keys. The metric `pq_protocol_key_mismatch` is 1 on a node whose key is not the key on record.
+
+Keep a backup of the key file. A registered key cannot be removed: while it is in effect, the node must load it. To go back to the Ed25519 key alone, rotate the worker key. A worker key rotation leaves a registered post-quantum key unused until you register a key made from the new worker key.
+
+To replace the FN-DSA-512 key, run `make-pq-worker-key` on the key file that the validator loads. The new file keeps the Ed25519 key and holds a new FN-DSA-512 key. If no post-quantum key is in effect, follow steps 2 to 4 with the new file. If a post-quantum key is in effect, register the new file now, and restart the validator with it immediately after the epoch in which the new key takes effect starts, as for the keys in the list above.
+
 #### Operation Cap
 Operation Cap allows a validator to authorizer another account to perform certain actions on behalf of this validator. Read about [Operation Cap here](sui_for_node_operators.md#operation-cap).
 

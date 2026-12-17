@@ -13679,6 +13679,7 @@ dependencies = [
  "toml_edit 0.19.10",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
