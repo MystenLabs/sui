@@ -1050,8 +1050,9 @@ PackageUpgradeError:
 PqQuorumSignInfo:
   STRUCT:
     - epoch: U64
-    - scheme: U8
     - signers_map: BYTES
+    - schemes:
+        SEQ: U8
     - merkle_proofs:
         SEQ:
           TYPENAME: MerkleProof

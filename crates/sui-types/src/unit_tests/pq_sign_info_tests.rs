@@ -57,9 +57,20 @@ fn setup_with<T: BcsSignable>(
         signatures.push(PqSignInfo::new_mldsa44(epoch, data, proof, index as u32, &key).unwrap());
     }
     (
-        PqCommittee::new(Arc::new(committee), public_keys),
+        PqCommittee::new(Arc::new(committee), public_keys, SAMPLED).unwrap(),
         signatures,
     )
+}
+
+impl PqCommittee {
+    /// Returns the same committee with another quorum rule.
+    fn with_quorum(&self, sampled_quorum: SampledQuorum) -> Self {
+        Self {
+            committee: self.committee.clone(),
+            keys: self.keys.clone(),
+            sampled_quorum,
+        }
+    }
 }
 
 fn signer_name(committee: &PqCommittee, info: &PqSignInfo) -> String {
@@ -199,6 +210,7 @@ fn stake_is_counted_by_signer() {
     new(&[signatures[0].clone(), signatures[3].clone()]).unwrap_err();
     let mut cert = new(&signatures[3..]).unwrap();
     cert.signers_map.insert(0);
+    cert.schemes.insert(0, signatures[0].scheme);
     cert.merkle_proofs
         .insert(0, signatures[0].merkle_proof.clone());
     cert.signatures.insert(0, signatures[0].signature.clone());
@@ -286,8 +298,11 @@ fn scheme_must_be_mldsa44() {
         signature.scheme = scheme;
         assert_scheme_error(signature.verify_secure(&data(), &committee));
         let mut cert = cert.clone();
-        cert.scheme = scheme;
-        assert_scheme_error(cert.verify_secure(&data(), &committee));
+        cert.schemes[1] = scheme;
+        let error = cert.verify_secure(&data(), &committee).unwrap_err();
+        let signer = signer_name(&committee, &signatures[1]);
+        assert!(error.to_string().contains(&signer), "{error}");
+        assert_scheme_error(Err(error));
     }
 }
 
@@ -327,7 +342,11 @@ fn malformed_certificates_are_rejected() {
     };
 
     check(&|cert| cert.epoch += 1);
-    check(&|cert| cert.scheme = u8::MAX);
+    check(&|cert| cert.schemes[1] = u8::MAX);
+    check(&|cert| {
+        cert.schemes.pop();
+    });
+    check(&|cert| cert.schemes.push(VALIDATOR_MLDSA44_FLAG));
     check(&|cert| cert.signatures[1].push(0));
     check(&|cert| {
         cert.signatures[1].pop();
@@ -341,21 +360,21 @@ fn malformed_certificates_are_rejected() {
     // check. Signer 0's signature is kept on purpose, and signer 1's is removed.
     check(&|cert| {
         cert.signers_map.remove(0);
+        cert.schemes.remove(0);
         cert.merkle_proofs.remove(0);
         cert.signatures.remove(1);
     });
     let mut extra = cert.clone();
     extra.signers_map.insert(4);
+    extra.schemes.push(VALIDATOR_MLDSA44_FLAG);
     extra.merkle_proofs.push(MerkleProof::default());
     extra.signatures.push(vec![0; MLDSA44Signature::LENGTH]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     for error in [
         extra.verify_secure(&data(), &committee).unwrap_err(),
@@ -388,7 +407,7 @@ fn malformed_signatures_cannot_be_certified() {
 fn unknown_scheme_can_be_decoded() {
     let (committee, signatures) = setup();
     let mut cert = certify(&committee, &signatures);
-    cert.scheme = u8::MAX;
+    cert.schemes[0] = u8::MAX;
     cert.signatures[0] = vec![1; 1000];
 
     let bytes = bcs::to_bytes(&cert).unwrap();
@@ -736,6 +755,7 @@ fn mldsa44_signer_must_be_in_committee() {
     let (committee, signatures) = setup();
     let mut cert = certify(&committee, &signatures);
     cert.signers_map.insert(4);
+    cert.schemes.push(VALIDATOR_MLDSA44_FLAG);
     cert.merkle_proofs.push(MerkleProof::default());
     cert.signatures.push(vec![0; MLDSA44Signature::LENGTH]);
     let error = cert.verify_secure(&data(), &committee).unwrap_err();
@@ -776,7 +796,7 @@ fn certificate_encoding() {
     let signers = [3, 0, 2].map(|index| signatures[index].clone());
     let cert = certify(&committee, &signers);
     let expected = [0, 2, 3].map(|index| signatures[index].signature.clone());
-    assert_eq!(cert.scheme, 0x0a);
+    assert_eq!(cert.schemes, [0x0a; 3]);
     assert!(cert.signatures == expected);
 }
 
@@ -798,7 +818,7 @@ fn mldsa44_keys_are_matched_by_name() {
         .collect();
     extra.extend(members);
     assert!(committee.committee().names().next() != extra.keys().next());
-    let with_extra = PqCommittee::new(committee.committee.clone(), extra);
+    let with_extra = PqCommittee::new(committee.committee.clone(), extra, SAMPLED).unwrap();
     certify(&committee, &signatures)
         .verify_secure(&data(), &with_extra)
         .unwrap();
@@ -815,7 +835,7 @@ fn without_keys(committee: &PqCommittee, missing: usize) -> PqCommittee {
         .skip(missing)
         .map(|(name, key)| (name, key.unwrap()))
         .collect();
-    PqCommittee::new(committee.committee.clone(), keys)
+    PqCommittee::new(committee.committee.clone(), keys, SAMPLED).unwrap()
 }
 
 #[test]
@@ -868,6 +888,7 @@ fn missing_mldsa44_keys_keep_stake_threshold() {
     ));
     let mut cert_of_two = cert.clone();
     cert_of_two.signers_map = [2, 3].into_iter().collect();
+    cert_of_two.schemes = cert.schemes[2..].to_vec();
     cert_of_two.merkle_proofs = cert.merkle_proofs[2..].to_vec();
     cert_of_two.signatures = cert.signatures[2..].to_vec();
     assert!(matches!(
@@ -961,7 +982,7 @@ const SAMPLED: SampledQuorum = SampledQuorum {
 fn seed_with_outsider(committee: &PqCommittee, quorum: SampledQuorum, start: u64) -> u64 {
     (start..)
         .find(|seed| {
-            let subcommittee = committee.subcommittee(quorum, *seed).unwrap();
+            let subcommittee = committee.with_quorum(quorum).subcommittee(*seed).unwrap();
             subcommittee.seats().count() < committee.committee().num_members()
                 && subcommittee
                     .seats()
@@ -991,12 +1012,16 @@ fn subcommittee_is_deterministic() {
         size: 64,
         threshold: 43,
     };
-    let subcommittee = committee.subcommittee(quorum, 7).unwrap();
-    assert_eq!(subcommittee, committee.subcommittee(quorum, 7).unwrap());
+    let subcommittee = committee.with_quorum(quorum).subcommittee(7).unwrap();
+    assert_eq!(
+        subcommittee,
+        committee.with_quorum(quorum).subcommittee(7).unwrap()
+    );
     assert_ne!(
         subcommittee.seats().collect::<Vec<_>>(),
         committee
-            .subcommittee(quorum, 8)
+            .with_quorum(quorum)
+            .subcommittee(8)
             .unwrap()
             .seats()
             .collect::<Vec<_>>()
@@ -1009,7 +1034,7 @@ fn subcommittee_is_deterministic() {
     );
 
     // The draw is part of the protocol, so it must not change.
-    let small = committee.subcommittee(SAMPLED, 0).unwrap();
+    let small = committee.subcommittee(0).unwrap();
     assert_eq!(small.seats().collect::<Vec<_>>(), vec![(1, 1), (2, 2)]);
 }
 
@@ -1017,13 +1042,11 @@ fn subcommittee_is_deterministic() {
 fn subcommittee_follows_stake() {
     let (committee, _) = setup_with(0, &data(), vec![0, 1000, 2000, 7000]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: MAX_SUBCOMMITTEE_SIZE,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: MAX_SUBCOMMITTEE_SIZE,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     let seats: BTreeMap<u32, u32> = subcommittee.seats().collect();
     // A member with zero stake is never drawn.
@@ -1038,31 +1061,30 @@ fn subcommittee_follows_stake() {
 #[test]
 fn sampled_quorum_must_be_valid() {
     let (committee, _) = setup();
+    let new = |size, threshold| {
+        PqCommittee::new(
+            committee.committee.clone(),
+            BTreeMap::new(),
+            SampledQuorum { size, threshold },
+        )
+    };
     for (size, threshold) in [(0, 0), (3, 0), (3, 4), (MAX_SUBCOMMITTEE_SIZE + 1, 1)] {
-        let error = committee
-            .subcommittee(SampledQuorum { size, threshold }, 0)
-            .unwrap_err();
+        let error = new(size, threshold).err().unwrap();
         assert!(
             matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(_)),
             "{error:?}"
         );
     }
-    committee
-        .subcommittee(
-            SampledQuorum {
-                size: MAX_SUBCOMMITTEE_SIZE,
-                threshold: MAX_SUBCOMMITTEE_SIZE,
-            },
-            0,
-        )
-        .unwrap();
+    let committee = new(MAX_SUBCOMMITTEE_SIZE, MAX_SUBCOMMITTEE_SIZE).unwrap();
+    assert_eq!(committee.sampled_quorum().size, MAX_SUBCOMMITTEE_SIZE);
+    committee.subcommittee(0).unwrap();
 }
 
 #[test]
 fn sampled_quorum_counts_seats() {
     let (committee, signatures) = setup();
     let seed = seed_with_outsider(&committee, SAMPLED, 0);
-    let subcommittee = committee.subcommittee(SAMPLED, seed).unwrap();
+    let subcommittee = committee.subcommittee(seed).unwrap();
     let (inside, outside) = split_by_seat(&subcommittee, &signatures);
     assert!(inside.len() >= 2 && !outside.is_empty());
 
@@ -1104,6 +1126,7 @@ fn sampled_quorum_counts_seats() {
     }
     let mut cert_of_one = cert.clone();
     cert_of_one.signers_map = cert.signers_map.iter().take(1).collect();
+    cert_of_one.schemes.truncate(1);
     cert_of_one.merkle_proofs.truncate(1);
     cert_of_one.signatures.truncate(1);
     let error = cert_of_one
@@ -1119,7 +1142,7 @@ fn sampled_quorum_counts_seats() {
 fn sampled_quorum_rejects_outsiders() {
     let (committee, signatures) = setup();
     let seed = seed_with_outsider(&committee, SAMPLED, 0);
-    let subcommittee = committee.subcommittee(SAMPLED, seed).unwrap();
+    let subcommittee = committee.subcommittee(seed).unwrap();
     let (inside, outside) = split_by_seat(&subcommittee, &signatures);
     let outsider = signer_name(&committee, &outside[0]);
     let check = |error: SuiError| {
@@ -1155,6 +1178,7 @@ fn sampled_quorum_rejects_outsiders() {
         .map(|index| indexes.contains(&index))
         .collect();
     cert.signers_map = indexes.iter().copied().collect();
+    cert.schemes.truncate(indexes.len());
     let mut kept = keep.iter();
     cert.merkle_proofs.retain(|_| *kept.next().unwrap());
     let mut kept = keep.iter();
@@ -1169,7 +1193,7 @@ fn sampled_quorum_rejects_outsiders() {
 fn sampled_quorum_falls_back_to_stake() {
     let (committee, signatures) = setup();
     let seed = seed_with_outsider(&committee, SAMPLED, 0);
-    let subcommittee = committee.subcommittee(SAMPLED, seed).unwrap();
+    let subcommittee = committee.subcommittee(seed).unwrap();
     let (inside, outside) = split_by_seat(&subcommittee, &signatures);
 
     // Three members hold 7500 stake, which is a quorum, and one of them holds no seat.
@@ -1191,22 +1215,18 @@ fn sampled_quorum_needs_matching_epoch() {
     let (committee, _) = setup();
     let (next_committee, signatures) = setup_with(1, &data(), vec![2500; 4]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     let next_subcommittee = next_committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     let cert = PqQuorumSignInfo::new_from_sign_infos_sampled(
         signatures.clone(),
@@ -1250,7 +1270,7 @@ fn checkpoint_subcommittee_uses_sequence_number() {
     };
     let checkpoint = summary(sequence_number);
     let (committee, signatures) = setup_with(0, &checkpoint, vec![2500; 4]);
-    let subcommittee = committee.subcommittee(SAMPLED, sequence_number).unwrap();
+    let subcommittee = committee.subcommittee(sequence_number).unwrap();
     let (inside, outside) = split_by_seat(&subcommittee, &signatures);
     // Two members hold 5000 stake, so the certificate does not meet the stake rule.
     let signers = inside[..2].to_vec();
@@ -1279,13 +1299,11 @@ fn checkpoint_subcommittee_uses_sequence_number() {
     // The certificate does not meet a rule that needs every seat of a larger subcommittee, which
     // draws all four members.
     let every_seat = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 64,
-            },
-            sequence_number,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 64,
+        })
+        .subcommittee(sequence_number)
         .unwrap();
     assert_eq!(every_seat.seats().count(), 4);
     let error = cert
@@ -1298,9 +1316,7 @@ fn checkpoint_subcommittee_uses_sequence_number() {
 
     // A subcommittee drawn for another sequence number is rejected.
     let other_sequence_number = other_subcommittee_seed(&committee, &cert, sequence_number);
-    let other_subcommittee = committee
-        .subcommittee(SAMPLED, other_sequence_number)
-        .unwrap();
+    let other_subcommittee = committee.subcommittee(other_sequence_number).unwrap();
     let error = PqCertifiedCheckpointSummary::new_sampled(
         checkpoint.clone(),
         signers.clone(),
@@ -1361,11 +1377,8 @@ fn other_subcommittee_seed(
 ) -> u64 {
     (start + 1..)
         .find(|seed| {
-            let seats: BTreeMap<u32, u32> = committee
-                .subcommittee(SAMPLED, *seed)
-                .unwrap()
-                .seats()
-                .collect();
+            let seats: BTreeMap<u32, u32> =
+                committee.subcommittee(*seed).unwrap().seats().collect();
             cert.auth_sig()
                 .signers_map
                 .iter()
@@ -1389,13 +1402,11 @@ fn subcommittee_draw_is_stable() {
     // implementation against these seats.
     let (committee, _) = setup_with(0, &data(), vec![0, 1000, 2000, 7000]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 32,
-                threshold: 22,
-            },
-            12345,
-        )
+        .with_quorum(SampledQuorum {
+            size: 32,
+            threshold: 22,
+        })
+        .subcommittee(12345)
         .unwrap();
     assert_eq!(
         subcommittee.seats().collect::<Vec<_>>(),
@@ -1415,7 +1426,8 @@ fn sampled_quorum_seats_of_keyless_members_cannot_sign() {
     let seed = (0..)
         .find(|seed| {
             let seats: BTreeMap<u32, u32> = partial
-                .subcommittee(quorum, *seed)
+                .with_quorum(quorum)
+                .subcommittee(*seed)
                 .unwrap()
                 .seats()
                 .collect();
@@ -1423,7 +1435,7 @@ fn sampled_quorum_seats_of_keyless_members_cannot_sign() {
                 && seats.values().sum::<u32>() - seats.get(&0).unwrap() >= quorum.threshold
         })
         .unwrap();
-    let subcommittee = partial.subcommittee(quorum, seed).unwrap();
+    let subcommittee = partial.with_quorum(quorum).subcommittee(seed).unwrap();
     let (inside, _) = split_by_seat(&subcommittee, &signatures);
     assert_eq!(inside[0].authority_index, signatures[0].authority_index);
 
@@ -1447,13 +1459,11 @@ fn sampled_quorum_seats_of_keyless_members_cannot_sign() {
 fn sampled_quorum_rejects_zero_stake_signers() {
     let (committee, signatures) = setup_with(0, &data(), vec![0, 1000, 2000, 7000]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     let error = signatures[0]
         .verify_secure_sampled(&data(), &committee, &subcommittee)
@@ -1488,15 +1498,13 @@ fn subcommittee_draw_is_stable_for_large_committee() {
         })
         .collect();
     let (committee, _) = Committee::new_simple_test_committee_with_normalized_voting_power(weights);
-    let committee = PqCommittee::new(Arc::new(committee), BTreeMap::new());
+    let committee = PqCommittee::new(Arc::new(committee), BTreeMap::new(), SAMPLED).unwrap();
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: MAX_SUBCOMMITTEE_SIZE,
-                threshold: 1,
-            },
-            987654321,
-        )
+        .with_quorum(SampledQuorum {
+            size: MAX_SUBCOMMITTEE_SIZE,
+            threshold: 1,
+        })
+        .subcommittee(987654321)
         .unwrap();
     for (index, _) in subcommittee.seats() {
         assert_ne!(committee.committee().stake_by_index(index), Some(0));
@@ -1525,7 +1533,8 @@ fn stake_fallback_threshold_is_inclusive() {
     let seed = (0..)
         .find(|seed| {
             let (index, _) = committee
-                .subcommittee(quorum, *seed)
+                .with_quorum(quorum)
+                .subcommittee(*seed)
                 .unwrap()
                 .seats()
                 .next()
@@ -1533,7 +1542,7 @@ fn stake_fallback_threshold_is_inclusive() {
             index == 1 || index == 2
         })
         .unwrap();
-    let subcommittee = committee.subcommittee(quorum, seed).unwrap();
+    let subcommittee = committee.with_quorum(quorum).subcommittee(seed).unwrap();
     let new = |signers: &[&PqSignInfo]| {
         let signers = signers.iter().map(|info| (*info).clone()).collect();
         PqQuorumSignInfo::new_from_sign_infos_sampled(signers, &committee, &subcommittee)
@@ -1550,17 +1559,15 @@ fn stake_fallback_threshold_is_inclusive() {
 }
 
 #[test]
-fn sampled_signature_checks_epoch_first() {
-    let (committee, _) = setup();
+fn sampled_signature_checks_epoch_and_scheme() {
+    let (committee, signatures) = setup();
     let (_, old_signatures) = setup_with(1, &data(), vec![2500; 4]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 1,
-                threshold: 1,
-            },
-            0,
-        )
+        .with_quorum(SampledQuorum {
+            size: 1,
+            threshold: 1,
+        })
+        .subcommittee(0)
         .unwrap();
     for signature in &old_signatures {
         let error = signature
@@ -1570,10 +1577,18 @@ fn sampled_signature_checks_epoch_first() {
             matches!(error.as_inner(), SuiErrorKind::WrongEpoch { .. }),
             "{error:?}"
         );
-        let mut wrong_scheme = signature.clone();
-        wrong_scheme.epoch = 0;
-        wrong_scheme.scheme = SignatureScheme::BLS12381.flag();
-        assert_scheme_error(wrong_scheme.verify_secure_sampled(&data(), &committee, &subcommittee));
+    }
+    let subcommittee = committee
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(0)
+        .unwrap();
+    assert_eq!(subcommittee.seats().count(), 4);
+    for mut signature in signatures {
+        signature.scheme = SignatureScheme::BLS12381.flag();
+        assert_scheme_error(signature.verify_secure_sampled(&data(), &committee, &subcommittee));
     }
 }
 
@@ -1598,7 +1613,7 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
         version_specific_data: vec![],
     };
     let (committee, signatures) = setup_with(0, &checkpoint, vec![2500; 4]);
-    let subcommittee = committee.subcommittee(SAMPLED, sequence_number).unwrap();
+    let subcommittee = committee.subcommittee(sequence_number).unwrap();
     let (inside, outside) = split_by_seat(&subcommittee, &signatures);
 
     // Two members hold the threshold of seats but only 5000 stake.
@@ -1624,12 +1639,8 @@ fn end_of_epoch_checkpoint_needs_stake_quorum() {
     .unwrap();
     // The subcommittee is checked even though the stake rule applies.
     let (next_committee, next_signatures) = setup_with(1, &checkpoint, vec![2500; 4]);
-    let next_subcommittee = next_committee
-        .subcommittee(SAMPLED, sequence_number)
-        .unwrap();
-    let other_seed = committee
-        .subcommittee(SAMPLED, sequence_number + 1)
-        .unwrap();
+    let next_subcommittee = next_committee.subcommittee(sequence_number).unwrap();
+    let other_seed = committee.subcommittee(sequence_number + 1).unwrap();
     let stake_cert = PqCertifiedCheckpointSummary::new_from_data_and_sig(
         checkpoint.clone(),
         certify(&committee, &signatures),
@@ -1718,8 +1729,10 @@ fn subcommittee_rejects_committee_without_valid_stake() {
             .map(|(name, _)| *name)
             .zip_debug_eq(stakes)
             .collect();
-        let error = PqCommittee::new(Arc::new(members), BTreeMap::new())
-            .subcommittee(quorum, 0)
+        let error = PqCommittee::new(Arc::new(members), BTreeMap::new(), SAMPLED)
+            .unwrap()
+            .with_quorum(quorum)
+            .subcommittee(0)
             .unwrap_err();
         assert!(
             matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(_)),
@@ -1739,14 +1752,13 @@ fn subcommittee_draw_uses_total_stake() {
         .map(|(name, _)| *name)
         .zip_debug_eq([3, 5, 0, 11])
         .collect();
-    let subcommittee = PqCommittee::new(Arc::new(members), BTreeMap::new())
-        .subcommittee(
-            SampledQuorum {
-                size: 16,
-                threshold: 1,
-            },
-            42,
-        )
+    let subcommittee = PqCommittee::new(Arc::new(members), BTreeMap::new(), SAMPLED)
+        .unwrap()
+        .with_quorum(SampledQuorum {
+            size: 16,
+            threshold: 1,
+        })
+        .subcommittee(42)
         .unwrap();
     assert_eq!(
         subcommittee.seats().collect::<Vec<_>>(),
@@ -1764,13 +1776,14 @@ fn one_signer_can_hold_the_threshold() {
     let seed = (0..)
         .find(|seed| {
             committee
-                .subcommittee(quorum, *seed)
+                .with_quorum(quorum)
+                .subcommittee(*seed)
                 .unwrap()
                 .seats()
                 .any(|(_, seats)| seats >= 2)
         })
         .unwrap();
-    let subcommittee = committee.subcommittee(quorum, seed).unwrap();
+    let subcommittee = committee.with_quorum(quorum).subcommittee(seed).unwrap();
     let (index, _) = subcommittee.seats().find(|(_, seats)| *seats >= 2).unwrap();
     // The signer holds 2500 stake, which is far below the stake quorum.
     let signer = vec![signatures[index as usize].clone()];
@@ -1797,6 +1810,7 @@ fn one_signer_can_hold_the_threshold() {
         .map(|index| indexes.contains(&index))
         .collect();
     with_outsider.signers_map = indexes.iter().copied().collect();
+    with_outsider.schemes.truncate(indexes.len());
     let mut kept = keep.iter();
     with_outsider
         .merkle_proofs
@@ -1834,13 +1848,11 @@ fn sampled_checkpoint_epoch_must_match_signatures() {
     };
     let (committee, signatures) = setup_with(0, &summary, vec![2500; 4]);
     let subcommittee = committee
-        .subcommittee(
-            SampledQuorum {
-                size: 64,
-                threshold: 1,
-            },
-            1,
-        )
+        .with_quorum(SampledQuorum {
+            size: 64,
+            threshold: 1,
+        })
+        .subcommittee(1)
         .unwrap();
     for error in [
         PqCertifiedCheckpointSummary::new_from_data_and_sig(
@@ -1871,8 +1883,8 @@ fn committed(committee: &PqCommittee) -> PQCommittee {
                     .map(|key| ValidatorPqPublicKey::MLDSA44(key).to_bytes())
             })
             .collect(),
-        subcommittee_size: SAMPLED.size,
-        subcommittee_threshold: SAMPLED.threshold,
+        subcommittee_size: committee.sampled_quorum.size,
+        subcommittee_threshold: committee.sampled_quorum.threshold,
     }
 }
 
@@ -1903,7 +1915,11 @@ fn last_checkpoint(
 fn next_committee_comes_from_last_checkpoint() {
     // Member 0 has no key, and the stakes differ, so a key at the wrong index would be noticed.
     let (committee, signatures) = setup_with(1, &data(), vec![1000, 2000, 3000, 4000]);
-    let committee = without_keys(&committee, 1);
+    let rule = SampledQuorum {
+        size: 100,
+        threshold: 80,
+    };
+    let committee = without_keys(&committee, 1).with_quorum(rule);
     let live_objects = ECMHLiveObjectSetDigest {
         digest: crate::digests::Digest::new([1; 32]),
     };
@@ -1911,8 +1927,8 @@ fn next_committee_comes_from_last_checkpoint() {
     let summary = last_checkpoint(&committee, commitments.clone());
     let summary: CheckpointSummary = bcs::from_bytes(&bcs::to_bytes(&summary).unwrap()).unwrap();
 
-    let (next, quorum) = summary.next_epoch_pq_committee().unwrap().unwrap();
-    assert_eq!(quorum, SAMPLED);
+    let next = summary.next_epoch_pq_committee().unwrap().unwrap();
+    assert_eq!(next.sampled_quorum(), rule);
     assert_eq!(next.committee().epoch(), 1);
     assert_eq!(
         next.committee().voting_rights,
@@ -2005,7 +2021,7 @@ fn committed_key_of_unknown_scheme_counts_as_missing() {
     let mut committed = committed(&committee);
     // The length of a key of an unknown scheme is also unknown.
     committed.public_keys[0] = Some(vec![0xff; 10]);
-    let (next, _) = last_checkpoint(&committee, vec![committed.into()])
+    let next = last_checkpoint(&committee, vec![committed.into()])
         .next_epoch_pq_committee()
         .unwrap()
         .unwrap();
