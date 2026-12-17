@@ -895,7 +895,9 @@ struct FeatureFlags {
     reject_mldsa65_in_legacy_multisig: bool,
 
     // Enable secp384r1 (P-384) account signatures, standalone and in the upgraded multisig format.
-    // fastcrypto::secp384r1 must be audited before testnet or mainnet enable this flag.
+    // fastcrypto::secp384r1 must be audited before testnet or mainnet enable this flag. The audit
+    // must cover public key parsing, because nodes parse secp384r1 public keys before they check
+    // this flag.
     #[serde(skip_serializing_if = "is_false")]
     secp384r1_auth: bool,
 
