@@ -16,7 +16,7 @@ use mysten_common::debug_fatal;
 use mysten_network::Multiaddr;
 use parking_lot::RwLock;
 use prometheus::Registry;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     BlockAPI as _, CommitConsumerArgs, RandomnessSignatureHandler,
@@ -33,7 +33,7 @@ use crate::{
     dag_state::DagState,
     leader_schedule::LeaderSchedule,
     leader_timeout::{LeaderTimeoutTask, LeaderTimeoutTaskHandle},
-    metrics::{Metrics, initialise_metrics},
+    metrics::initialise_metrics,
     network::{
         CommitSyncerClient, NetworkManager, PeerId, SynchronizerClient, tonic_network::TonicManager,
     },
@@ -53,37 +53,30 @@ use crate::{
 };
 
 /// Returns the key pair that signs the blocks of the authority at `own_index` in this epoch. The
-/// authority signs with its FN-DSA-512 key only when that key is on record for it. When the key
-/// on record is not the key that the node loaded, peers reject the blocks of this authority, and
-/// the node still follows the blocks of the other authorities.
+/// authority signs with its FN-DSA-512 key only when that key is on record for it. Returns an
+/// error when the key on record is not the key that the node loaded, because peers would reject
+/// every block that the node signs.
 fn block_signer(
     committee: &Committee,
     own_index: AuthorityIndex,
     keypair: ProtocolKeyPair,
-    metrics: &Metrics,
-) -> ProtocolKeyPair {
+) -> Result<ProtocolKeyPair, String> {
     let on_record = committee.authority(own_index).pq_protocol_key.as_ref();
     let loaded = keypair.pq_key().map(PqProtocolKeyPair::public);
     match (on_record, loaded) {
-        (None, None) => keypair,
+        (None, None) => Ok(keypair),
         (None, Some(_)) => {
             info!(
                 "The FN-DSA-512 protocol key of this node is not on record in this epoch, so its \
                  blocks carry the Ed25519 signature alone"
             );
-            keypair.with_pq_key(None)
+            Ok(keypair.with_pq_key(None))
         }
-        (Some(on_record), Some(loaded)) if *on_record == loaded => keypair,
-        (Some(_), loaded) => {
-            error!(
-                node_has_pq_key = loaded.is_some(),
-                "The FN-DSA-512 protocol key on record for this authority is not the key that the \
-                 node loaded. Peers reject the blocks of this authority until the node loads the \
-                 key on record."
-            );
-            metrics.node_metrics.pq_protocol_key_mismatch.set(1);
-            keypair.with_pq_key(None)
-        }
+        (Some(on_record), Some(loaded)) if *on_record == loaded => Ok(keypair),
+        (Some(on_record), loaded) => Err(format!(
+            "The FN-DSA-512 protocol key on record for this authority is {on_record:?}, but the \
+             node loaded {loaded:?}. Load the worker key file that holds the key on record."
+        )),
     }
 }
 
@@ -278,9 +271,14 @@ where
             None
         };
 
-        let protocol_keypair = protocol_keypair
-            .zip(own_index)
-            .map(|(keypair, own_index)| block_signer(&committee, own_index, keypair, &metrics));
+        // The node stops on a mismatch, as it does above when its Ed25519 key is not on record.
+        // A node that stored blocks that peers reject would build its next blocks on them after
+        // a restart with the right key, and peers would hold those blocks until garbage
+        // collection passes the rejected rounds. Garbage collection needs commits, so this
+        // never ends if the nodes in that state hold 1/3 of the stake.
+        let protocol_keypair = protocol_keypair.zip(own_index).map(|(keypair, own_index)| {
+            block_signer(&committee, own_index, keypair).unwrap_or_else(|err| panic!("{err}"))
+        });
 
         info!(
             "Consensus authorities: {}",
@@ -770,7 +768,7 @@ mod tests {
     };
 
     // The node signs with its FN-DSA-512 key only when that key is on record for it, and it
-    // reports a key on record that it does not hold.
+    // refuses to sign when it does not hold the key on record.
     #[tokio::test]
     async fn test_block_signer_follows_pq_protocol_key_on_record() {
         let (committee, keypairs) = local_committee_and_keys(0, vec![1, 1]);
@@ -784,23 +782,27 @@ mod tests {
             pq_key.public(),
         )]));
         let signer_pq_key = |committee: &Committee, pq_key: Option<&PqProtocolKeyPair>| {
-            let metrics = crate::metrics::test_metrics();
             let keypair = keypair.clone().with_pq_key(pq_key.cloned());
-            let signer = block_signer(committee, own_index, keypair, &metrics);
-            let mismatch = metrics.node_metrics.pq_protocol_key_mismatch.get();
-            (signer.pq_key().map(PqProtocolKeyPair::public), mismatch)
+            block_signer(committee, own_index, keypair)
+                .map(|signer| signer.pq_key().map(PqProtocolKeyPair::public))
         };
 
-        assert_eq!(signer_pq_key(&committee, None), (None, 0));
-        assert_eq!(signer_pq_key(&committee, Some(&pq_key)), (None, 0));
+        assert_eq!(signer_pq_key(&committee, None), Ok(None));
+        assert_eq!(signer_pq_key(&committee, Some(&pq_key)), Ok(None));
         assert_eq!(
             signer_pq_key(&with_key_on_record, Some(&pq_key)),
-            (Some(pq_key.public()), 0)
+            Ok(Some(pq_key.public()))
         );
-        assert_eq!(signer_pq_key(&with_key_on_record, None), (None, 1));
-        assert_eq!(
-            signer_pq_key(&with_key_on_record, Some(&other_pq_key)),
-            (None, 1)
+        let on_record = format!("{:?}", pq_key.public());
+        let err = signer_pq_key(&with_key_on_record, None).unwrap_err();
+        assert!(
+            err.contains(&on_record) && err.contains("loaded None"),
+            "{err}"
+        );
+        let err = signer_pq_key(&with_key_on_record, Some(&other_pq_key)).unwrap_err();
+        assert!(
+            err.contains(&on_record) && err.contains(&format!("{:?}", other_pq_key.public())),
+            "{err}"
         );
     }
 
@@ -848,6 +850,49 @@ mod tests {
         assert_eq!(authority.context().committee.size(), 1);
 
         authority.stop().await;
+    }
+
+    // A node whose loaded FN-DSA-512 key is not the key on record stops before it can store or
+    // sign a block.
+    #[rstest]
+    #[tokio::test]
+    #[should_panic(expected = "The FN-DSA-512 protocol key on record for this authority")]
+    async fn test_authority_stops_on_pq_protocol_key_mismatch(#[values(false, true)] loaded: bool) {
+        let (committee, keypairs) = local_committee_and_keys(0, vec![1]);
+        let own_index = committee.to_authority_index(0).unwrap();
+        let mut rng = StdRng::from_seed([3; 32]);
+        let committee = committee.clone().with_pq_protocol_keys(&BTreeMap::from([(
+            committee.authority(own_index).authority_name.clone(),
+            PqProtocolKeyPair::generate(&mut rng).public(),
+        )]));
+        let protocol_keypair = keypairs[own_index]
+            .1
+            .clone()
+            .with_pq_key(loaded.then(|| PqProtocolKeyPair::generate(&mut rng)));
+        let temp_dir = TempDir::new().unwrap();
+        let parameters = Parameters {
+            db_path: temp_dir.keep(),
+            ..Default::default()
+        };
+        let (commit_consumer, _) = CommitConsumerArgs::new(0, 0);
+
+        ConsensusAuthority::start(
+            NetworkType::Tonic,
+            0,
+            committee,
+            parameters,
+            ConsensusProtocolConfig::for_testing(),
+            Some(protocol_keypair),
+            keypairs[own_index].0.clone(),
+            Arc::new(Clock::default()),
+            Arc::new(NoopTransactionVerifier {}),
+            None,
+            commit_consumer,
+            Registry::new(),
+            0,
+            None,
+        )
+        .await;
     }
 
     #[rstest]

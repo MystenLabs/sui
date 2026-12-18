@@ -126,7 +126,6 @@ pub(crate) fn test_metrics() -> Arc<Metrics> {
 pub(crate) struct NodeMetrics {
     pub(crate) authority_index: IntGaugeVec,
     pub(crate) protocol_version: IntGauge,
-    pub(crate) pq_protocol_key_mismatch: IntGauge,
     pub(crate) block_commit_latency: Histogram,
     pub(crate) proposed_blocks: IntCounterVec,
     pub(crate) subscribe_blocks_response_bytes: IntCounterVec,
@@ -269,12 +268,6 @@ impl NodeMetrics {
                 "authority_index",
                 "The index of the authority",
                 &["name"],
-                registry,
-            ).unwrap(),
-            pq_protocol_key_mismatch: register_int_gauge_with_registry!(
-                "pq_protocol_key_mismatch",
-                "1 if the FN-DSA-512 protocol key on record for this authority is not the key that \
-                 the node loaded, so peers reject the blocks of this authority",
                 registry,
             ).unwrap(),
             protocol_version: register_int_gauge_with_registry!(

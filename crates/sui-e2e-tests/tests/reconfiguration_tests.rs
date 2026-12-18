@@ -1995,10 +1995,10 @@ fn assert_epoch_start_pq_pubkey(
     }
 }
 
-// Validators 0 to 2 load an Ed25519 + FN-DSA-512 worker key, whose Ed25519 half is their
-// worker key at genesis, and register it. From the next epoch on they sign each block with both
-// halves. Validator 3 registers such a key but its node loads only the Ed25519 half, so peers
-// reject its blocks. The other three validators hold a quorum, so the network keeps going.
+// Every validator loads an Ed25519 + FN-DSA-512 worker key, whose Ed25519 half is its worker
+// key at genesis. Validators 0 to 2 register it, so from the next epoch on they sign each block
+// with both halves. Validator 3 does not register it, so its blocks carry the Ed25519 signature
+// alone, and peers accept both formats in one DAG.
 #[sim_test]
 async fn test_consensus_pq_block_signatures() {
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
@@ -2010,23 +2010,21 @@ async fn test_consensus_pq_block_signatures() {
         .committee_size(NonZeroUsize::new(4).unwrap())
         .build();
     let mut rng = StdRng::from_seed([9; 32]);
-    let mut registrations = vec![];
-    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+    let mut validators = vec![];
+    for config in network_config.validator_configs.iter_mut() {
         let double_key =
             Ed25519FnDsa512KeyPair::generate_with(config.worker_key_pair().copy(), &mut rng);
-        if i < 3 {
-            config.worker_key_pair =
-                WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519FnDsa512(double_key.copy()));
-        }
+        config.worker_key_pair =
+            WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519FnDsa512(double_key.copy()));
         let account_key_pair = config.account_key_pair.keypair().copy();
-        registrations.push((config.protocol_public_key(), account_key_pair, double_key));
+        validators.push((config.protocol_public_key(), account_key_pair, double_key));
     }
     let test_cluster = TestClusterBuilder::new()
         .set_network_config(network_config)
         .build()
         .await;
 
-    for (_, account_key_pair, double_key) in &registrations {
+    for (_, account_key_pair, double_key) in &validators[..3] {
         let address = SuiAddress::from(&account_key_pair.public());
         let effects = execute_update_pq_pubkey(
             &test_cluster,
@@ -2048,32 +2046,27 @@ async fn test_consensus_pq_block_signatures() {
                 .epoch_start_state()
                 .get_consensus_committee_with_pq_block_keys()
         });
-        for (name, _, double_key) in &registrations {
+        for (i, (name, _, double_key)) in validators.iter().enumerate() {
             let (_, authority) = committee
                 .authorities()
                 .find(|(_, authority)| authority.authority_name.to_bytes() == name.as_ref())
                 .unwrap();
-            assert_eq!(
-                authority.pq_protocol_key,
-                Some(consensus_config::PqProtocolPublicKey::new(
-                    double_key.fndsa512().public().clone()
-                ))
-            );
+            let registered = (i < 3).then(|| {
+                consensus_config::PqProtocolPublicKey::new(double_key.fndsa512().public().clone())
+            });
+            assert_eq!(authority.pq_protocol_key, registered);
         }
     }
 
-    // A transaction finalizes while validators 0 to 2 sign their blocks with both halves.
     let tx_builder = test_cluster.test_transaction_builder().await;
     let sender = tx_builder.sender();
     test_cluster
         .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
         .await;
 
-    // Validator 3 and two others hold a quorum of stake, but peers reject the blocks of
-    // validator 3, so its EndOfPublish never commits and the epoch does not end. The epoch
-    // change after close_epoch takes about 2 s in this test, so an epoch that has not changed
-    // after 30 s will not change.
-    let close_epoch = async |name: &AuthorityName| {
+    // Validators 3, 0 and 1 hold a quorum of stake, so the epoch ends only if the EndOfPublish
+    // in a block of validator 3 commits.
+    for (name, _, _) in [&validators[3], &validators[0], &validators[1]] {
         let validator = test_cluster
             .swarm
             .active_validators()
@@ -2084,22 +2077,7 @@ async fn test_consensus_pq_block_signatures() {
             .unwrap()
             .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
             .await;
-    };
-    for i in [3, 0, 1] {
-        close_epoch(&registrations[i].0).await;
     }
-    assert!(
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            test_cluster.wait_for_epoch(Some(2))
-        )
-        .await
-        .is_err(),
-        "the EndOfPublish of validator 3 must not commit"
-    );
-
-    // Validator 3 follows the checkpoints of the others into the next epoch.
-    close_epoch(&registrations[2].0).await;
     test_cluster.wait_for_epoch_all_nodes(2).await;
 }
 

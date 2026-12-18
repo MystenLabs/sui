@@ -16,7 +16,7 @@ use consensus_config::{Authority, Committee as ConsensusCommittee};
 use mysten_common::{ZipDebugEqIteratorExt, fatal};
 use serde::{Deserialize, Serialize};
 use sui_protocol_config::ProtocolVersion;
-use tracing::error;
+use tracing::{error, info, warn};
 
 #[enum_dispatch]
 pub trait EpochStartSystemStateTrait {
@@ -386,16 +386,29 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
                      so this node cannot verify the consensus blocks of that validator"
                 );
             }
-            let Some(ValidatorPqPublicKey::Ed25519FnDsa512(ed25519, fndsa512)) = self
+            let (ed25519, fndsa512) = match self
                 .validator_pq_pubkeys
                 .get(&name, ValidatorPqPubkeyRole::Worker)
-            else {
-                continue;
+            {
+                None => continue,
+                Some(ValidatorPqPublicKey::Ed25519FnDsa512(ed25519, fndsa512)) => {
+                    (ed25519, fndsa512)
+                }
+                Some(ValidatorPqPublicKey::MLDSA44(_)) => {
+                    warn!(
+                        "Validator {name} has an ML-DSA-44 Worker key on record, which cannot \
+                         sign consensus blocks, so its blocks carry the Ed25519 signature alone"
+                    );
+                    continue;
+                }
             };
             // The Ed25519 half must be the worker key, which Move keeps unique among
-            // validators. Otherwise two authorities could share one consensus key.
+            // validators. Otherwise two authorities could share one consensus key. A worker key
+            // rotation leaves the old Worker key on record, and it is the way back to Ed25519
+            // alone, so this is no error. A rotation back to the old worker key makes the old
+            // Worker key apply again.
             if *ed25519 != validator.narwhal_worker_pubkey {
-                error!(
+                info!(
                     "The Ed25519 half of the Worker key of validator {name} is not its worker \
                      key, so its consensus blocks carry the Ed25519 signature alone"
                 );

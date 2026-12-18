@@ -182,7 +182,8 @@ impl Ed25519FnDsa512KeyPair {
     /// Generates an FN-DSA-512 key to go with `ed25519`, which must be the worker key of the
     /// validator: consensus ignores a key whose Ed25519 half is not. The node can load the new
     /// key file before the key is on record, since it signs with the Ed25519 key alone until
-    /// then.
+    /// then, unless another key made from the same worker key is in effect: then the node stops
+    /// at consensus start until it loads the key on record.
     pub fn generate_with<R: fastcrypto::traits::AllowedRng>(
         ed25519: Ed25519KeyPair,
         rng: &mut R,
@@ -277,10 +278,15 @@ pub struct CommitteePqPublicKeys {
 }
 
 impl CommitteePqPublicKeys {
-    pub fn new(
+    /// `keys` and `unparsed` must not both have an entry for one validator and role.
+    pub(crate) fn new(
         keys: BTreeMap<(AuthorityName, ValidatorPqPubkeyRole), ValidatorPqPublicKey>,
         unparsed: BTreeMap<(AuthorityName, u8), Vec<u8>>,
     ) -> Self {
+        debug_assert!(
+            keys.keys()
+                .all(|(authority, role)| !unparsed.contains_key(&(*authority, *role as u8)))
+        );
         Self { keys, unparsed }
     }
 
