@@ -6,8 +6,9 @@
 //! A request is served at the lowest watermark of its method's pipelines (see
 //! [`crate::served_watermarks`]). Admission sees only the method path, never the read mask or the
 //! request's selectors, so each entry is the union of every table the method can read. A method
-//! reads the `objects` table whenever it renders JSON, because the package resolver loads
-//! packages from it.
+//! reads the objects table whenever it renders JSON, because the package resolver loads
+//! packages from it. `Objects` is the pipeline of the objects table the replica reads:
+//! `objects_v2` with that alpha feature, else `objects`.
 
 use crate::served_watermarks::Pipeline;
 use crate::served_watermarks::Pipeline::*;
@@ -22,19 +23,14 @@ const CHECKPOINT: &[Pipeline] = &[Checkpoints, CheckpointsByDigest, Transactions
 /// Transaction lookups by digest: the transaction rows, and the objects their read mask asks for.
 const TRANSACTION: &[Pipeline] = &[Transactions, Objects];
 
-/// Object reads: the latest row, an exact version, or a version at a checkpoint through the
-/// version index. The `objects` table holds tombstones too.
-const OBJECT: &[Pipeline] = &[Objects, ObjectTombstones, ObjectVersionsByCheckpoint];
+/// `GetObject`, `BatchGetObjects` and `ListObjectVersions`: every row from the objects table,
+/// and, with `objects_v2`, the version index for reads at a checkpoint and for the edges of a
+/// listing's window.
+const OBJECT: &[Pipeline] = &[Objects, ObjectVersionsByCheckpoint];
 
-/// `GetEpoch`: the epoch rows, the running epoch's system state at the served height, and its
-/// protocol config.
-const EPOCH: &[Pipeline] = &[
-    EpochStart,
-    EpochEnd,
-    Objects,
-    ObjectVersionsByCheckpoint,
-    ProtocolConfigsV2,
-];
+/// `GetEpoch`: the epoch rows, the running epoch's system state at the served height from
+/// `objects_v2`, and its protocol config.
+const EPOCH: &[Pipeline] = &[EpochStart, EpochEnd, Objects, ProtocolConfigsV2];
 
 /// `GetProtocolConfig`: the served epoch's protocol version and that version's row.
 const PROTOCOL_CONFIG: &[Pipeline] = &[EpochStart, ProtocolConfigsV2];
@@ -128,7 +124,7 @@ mod tests {
     use crate::KvRpcServer;
     use crate::served_watermarks::ServedPipelines;
     use crate::served_watermarks::testing::served_watermarks;
-    use crate::v2::test_utils::OBJECT_AT_CHECKPOINT;
+    use crate::v2::test_utils::OBJECTS_V2;
 
     /// Every method of the services kv-rpc mounts needs an entry, and every entry must name one:
     /// a method missing from the table would wait for every pipeline, and an entry for a method
@@ -172,20 +168,21 @@ mod tests {
     fn lagging_alpha_pipeline_holds_back_only_its_readers_when_served() {
         let height = |alpha_features, path| {
             let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
-            served_watermarks(
-                &served,
-                |pipeline| {
-                    if pipeline == ObjectTombstones { 10 } else { 50 }
-                },
-            )
+            served_watermarks(&served, |pipeline| {
+                if pipeline == ObjectVersionsByCheckpoint {
+                    10
+                } else {
+                    50
+                }
+            })
             .watermark(pipelines_read_by(path))
             .checkpoint
         };
         let get_object = "/sui.rpc.v2.LedgerService/GetObject";
         let get_transaction = "/sui.rpc.v2.LedgerService/GetTransaction";
 
-        assert_eq!(height(OBJECT_AT_CHECKPOINT, get_object), 10);
-        assert_eq!(height(OBJECT_AT_CHECKPOINT, get_transaction), 50);
+        assert_eq!(height(OBJECTS_V2, get_object), 10);
+        assert_eq!(height(OBJECTS_V2, get_transaction), 50);
         assert_eq!(height(AlphaFeatures::default(), get_object), 50);
         assert_eq!(
             height(
@@ -196,10 +193,38 @@ mod tests {
         );
         assert_eq!(
             height(
-                OBJECT_AT_CHECKPOINT,
+                OBJECTS_V2,
                 "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
             ),
             10
         );
+    }
+
+    /// A lagging objects table holds back every method that reads objects, through its read
+    /// mask or the package resolver, but neither `GetProtocolConfig` nor `ListSystemPackages`,
+    /// which read none.
+    #[test]
+    fn lagging_objects_table_holds_back_every_method_that_reads_objects() {
+        let reads_no_objects = [
+            "/sui.rpc.v2.LedgerService/GetProtocolConfig",
+            "/sui.rpc.v2.MovePackageService/ListSystemPackages",
+        ];
+        for alpha_features in [AlphaFeatures::default(), OBJECTS_V2] {
+            let served = ServedPipelines::new(BitmapSchema::V2, alpha_features);
+            let watermarks = served_watermarks(
+                &served,
+                |pipeline| {
+                    if pipeline == Objects { 10 } else { 50 }
+                },
+            );
+            for (method, pipelines) in METHODS {
+                let held_back = !reads_no_objects.contains(method);
+                assert_eq!(
+                    watermarks.watermark(pipelines).checkpoint,
+                    if held_back { 10 } else { 50 },
+                    "{method} {alpha_features:?}",
+                );
+            }
+        }
     }
 }

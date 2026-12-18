@@ -404,7 +404,7 @@ async fn context(
     let registry = Registry::new();
     let metrics = KvRpcMetrics::new(&registry);
     let client = BigTableClient::new(inner.clone(), 50, metrics.bigtable_limiter.clone(), method);
-    let package_store: Arc<dyn PackageStore> = Arc::new(BigTablePackageStore::new(inner));
+    let package_store: Arc<dyn PackageStore> = Arc::new(BigTablePackageStore::new(inner, false));
     let method_config = LedgerHistoryMethodConfig {
         timeout_ms: None,
         default_limit_items: Some(limits.max_limit_items),

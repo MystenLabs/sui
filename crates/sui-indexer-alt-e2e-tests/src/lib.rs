@@ -55,6 +55,8 @@ use sui_kvstore::CHECKPOINTS_PIPELINE;
 use sui_kvstore::IndexerConfig as BtIndexerConfig;
 use sui_kvstore::IngestionConfig as BtIngestionConfig;
 use sui_kvstore::KeyValueStoreReader;
+use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
+use sui_kvstore::OBJECTS_PIPELINE;
 use sui_kvstore::PipelineLayer;
 use sui_kvstore::testing::BigTableEmulator;
 use sui_kvstore::testing::INSTANCE_ID;
@@ -134,7 +136,8 @@ pub struct OffchainCluster {
     pipelines: Vec<&'static str>,
 
     /// The BigTable archival indexer's pipelines: [`ALL_PIPELINE_NAMES`] and
-    /// [`ALPHA_PIPELINE_NAMES`].
+    /// [`ALPHA_PIPELINE_NAMES`], without the `objects` table's pipelines when kv-rpc reads
+    /// `objects_v2` (see [`start_archival`]).
     bigtable_pipelines: Vec<&'static str>,
 
     /// Handles to all running services. Held on to so the services are not dropped (and therefore
@@ -475,15 +478,16 @@ impl OffchainCluster {
             ..Default::default()
         };
 
-        let (bigtable_client, bigtable_emulator, archival_service) = start_archival(
-            client_args.clone(),
-            kv_rpc_address,
-            kv_rpc_plaintext_address,
-            kv_rpc_config,
-            bt_pipeline_layer,
-            registry,
-        )
-        .await?;
+        let (bigtable_client, bigtable_emulator, archival_service, bigtable_pipelines) =
+            start_archival(
+                client_args.clone(),
+                kv_rpc_address,
+                kv_rpc_plaintext_address,
+                kv_rpc_config,
+                bt_pipeline_layer,
+                registry,
+            )
+            .await?;
 
         let kv_args = KvArgs {
             ledger_grpc_url: Some(
@@ -524,11 +528,7 @@ impl OffchainCluster {
             bigtable_client,
             db,
             pipelines,
-            bigtable_pipelines: ALL_PIPELINE_NAMES
-                .iter()
-                .chain(&ALPHA_PIPELINE_NAMES)
-                .copied()
-                .collect(),
+            bigtable_pipelines,
             services,
             bigtable_emulator,
             database,
@@ -909,7 +909,12 @@ pub async fn write_checkpoint(path: &Path, checkpoint: Checkpoint) -> anyhow::Re
     Ok(())
 }
 
-/// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc.
+/// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc. Returns the
+/// pipelines the BigTable indexer runs.
+///
+/// With `enable-objects-v2`, kv-rpc reads no object from the `objects` table, so the indexer
+/// leaves out the pipelines that write that table, as a deployment that has dropped it does. A
+/// test then fails if kv-rpc still reads `objects` or waits for its pipeline.
 async fn start_archival(
     client_args: ClientArgs,
     kv_rpc_address: SocketAddr,
@@ -917,7 +922,7 @@ async fn start_archival(
     kv_rpc_config: KvRpcConfig,
     bt_pipeline_layer: PipelineLayer,
     registry: &prometheus::Registry,
-) -> anyhow::Result<(BigTableClient, BigTableEmulator, Service)> {
+) -> anyhow::Result<(BigTableClient, BigTableEmulator, Service, Vec<&'static str>)> {
     let emulator = tokio::task::spawn_blocking(BigTableEmulator::start)
         .await
         .context("spawn_blocking panicked")?
@@ -936,9 +941,24 @@ async fn start_archival(
         BigTableClient::new_local(emulator.host().to_string(), INSTANCE_ID.to_string())
             .await
             .context("Failed to create BigTable client for indexer")?;
+    let objects_v2 = kv_rpc_config.alpha_features().objects_v2;
+    let pipelines: Vec<&'static str> = ALL_PIPELINE_NAMES
+        .iter()
+        .chain(&ALPHA_PIPELINE_NAMES)
+        .copied()
+        .filter(|pipeline| {
+            !(objects_v2 && [OBJECTS_PIPELINE, OBJECT_TOMBSTONES_PIPELINE].contains(pipeline))
+        })
+        .collect();
     let bt_indexer = BigTableIndexer::new(
         indexer_client,
-        IndexerArgs::default(),
+        IndexerArgs {
+            pipeline: pipelines
+                .iter()
+                .map(|pipeline| pipeline.to_string())
+                .collect(),
+            ..Default::default()
+        },
         client_args,
         BtIngestionConfig::default(),
         CommitterConfig::default(),
@@ -988,5 +1008,5 @@ async fn start_archival(
         .context("Failed to start kv-rpc server")?;
 
     let service = bt_indexer_service.merge(kv_rpc_service);
-    Ok((bigtable_client, emulator, service))
+    Ok((bigtable_client, emulator, service, pipelines))
 }
