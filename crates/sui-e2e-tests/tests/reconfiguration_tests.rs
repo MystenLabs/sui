@@ -185,6 +185,319 @@ async fn validators_with_and_without_pq_keys_reach_the_next_epoch() {
     test_cluster.trigger_reconfiguration().await;
 }
 
+// The connection monitor that these tests read exists only in simulator builds.
+#[cfg(msim)]
+mod p2p_pq_auth {
+    use super::*;
+    use fastcrypto::traits::ToFromBytes as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use sui_simulator::anemo::{AuthPublicKey, PeerId};
+    use sui_test_transaction_builder::{emit_new_random_u128, publish_basics_package};
+
+    static P2P_PQ_AUTH: AtomicBool = AtomicBool::new(true);
+
+    fn enable_p2p_pq_auth(enabled: bool) -> sui_protocol_config::OverrideGuard {
+        P2P_PQ_AUTH.store(enabled, Ordering::Relaxed);
+        ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_validator_pq_pubkeys_for_testing(true);
+            config.set_p2p_pq_auth_for_testing(P2P_PQ_AUTH.load(Ordering::Relaxed));
+            config
+        })
+    }
+
+    /// Four validators, each with a `pq-network-key`, and none of the keys on record yet.
+    async fn cluster_with_pq_network_keys() -> TestCluster {
+        let mut network_config = ConfigBuilder::new_with_temp_dir()
+            .committee_size(NonZeroUsize::new(4).unwrap())
+            .build();
+        for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+            let seed = SeedWithPath::new([i as u8 + 1; 32]);
+            config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+        }
+        TestClusterBuilder::new()
+            .set_network_config(network_config)
+            .build()
+            .await
+    }
+
+    fn p2p_peer_id(node: &SuiNodeHandle) -> PeerId {
+        node.with(|node| PeerId(node.get_config().network_key_pair().public().0.to_bytes()))
+    }
+
+    fn validator_node(test_cluster: &TestCluster, peer_id: PeerId) -> SuiNodeHandle {
+        test_cluster
+            .swarm
+            .active_validators()
+            .map(|validator| validator.get_node_handle().unwrap())
+            .find(|node| p2p_peer_id(node) == peer_id)
+            .unwrap()
+    }
+
+    fn validator_peer_ids_and_pq_keys(test_cluster: &TestCluster) -> Vec<(PeerId, MLDSA44KeyPair)> {
+        test_cluster
+            .swarm
+            .active_validators()
+            .map(|validator| {
+                let node = validator.get_node_handle().unwrap();
+                let Some(consensus_config::PqNetworkKey::MlDsa44(seed)) =
+                    node.with(|node| node.get_config().pq_network_key())
+                else {
+                    unreachable!()
+                };
+                (
+                    p2p_peer_id(&node),
+                    MLDSA44KeyPair::from_bytes(&seed).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Registers `keypair` as the Network key of the validator with `peer_id` from the next epoch.
+    async fn register_network_key(
+        test_cluster: &TestCluster,
+        peer_id: PeerId,
+        keypair: &MLDSA44KeyPair,
+    ) {
+        let account_key_pair = validator_node(test_cluster, peer_id)
+            .with(|node| node.get_config().account_key_pair.keypair().copy());
+        let address = SuiAddress::from(&account_key_pair.public());
+        let network = ValidatorPqPubkeyRole::Network;
+        let (pubkey, proof_of_possession) =
+            pq_pubkey_and_proof_of_possession(keypair, network, address);
+        let effects = execute_update_pq_pubkey(
+            test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            network as u8,
+            &pubkey,
+            &proof_of_possession,
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+
+    fn auth_public_key(keypair: &MLDSA44KeyPair) -> AuthPublicKey {
+        AuthPublicKey::MlDsa44(keypair.public().as_ref().to_vec().into())
+    }
+
+    /// Asserts that every node, the validators and the full node, holds each validator to the
+    /// expected key on the p2p network.
+    fn assert_p2p_auth_keys(
+        test_cluster: &TestCluster,
+        expected: &[(PeerId, Option<AuthPublicKey>)],
+    ) {
+        for node in test_cluster.all_node_handles() {
+            node.with(|node| {
+                let known_peers = node.p2p_known_peers_for_testing();
+                for (peer_id, key) in expected {
+                    assert_eq!(&known_peers.auth_key(peer_id), key, "{peer_id}");
+                }
+            });
+        }
+    }
+
+    fn no_p2p_auth_keys(peer_ids: &[PeerId]) -> Vec<(PeerId, Option<AuthPublicKey>)> {
+        peer_ids.iter().map(|peer_id| (*peer_id, None)).collect()
+    }
+
+    fn connected_p2p_peers(test_cluster: &TestCluster, peer_id: PeerId) -> Vec<PeerId> {
+        validator_node(test_cluster, peer_id).with(|node| {
+            node.connection_monitor_handle_for_testing()
+                .connection_statuses()
+                .iter()
+                .filter(|entry| {
+                    *entry.value()
+                        == mysten_network::anemo_connection_monitor::ConnectionStatus::Connected
+                })
+                .map(|entry| *entry.key())
+                .collect()
+        })
+    }
+
+    /// Waits until the validators in `connected` are all connected to each other on the p2p
+    /// network, then asserts that no validator is connected to one in `refused`.
+    async fn wait_for_p2p_validator_connections(
+        test_cluster: &TestCluster,
+        connected: &[PeerId],
+        refused: &[PeerId],
+    ) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !connected.iter().all(|peer_id| {
+                let peers = connected_p2p_peers(test_cluster, *peer_id);
+                connected
+                    .iter()
+                    .all(|other| other == peer_id || peers.contains(other))
+            }) {
+                sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("validators with matching keys did not connect on the p2p network");
+        for peer_id in connected.iter().chain(refused) {
+            let peers = connected_p2p_peers(test_cluster, *peer_id);
+            for other in refused {
+                assert!(
+                    other == peer_id || !peers.contains(other),
+                    "{peer_id} is connected to {other}, whose key does not match its record"
+                );
+            }
+        }
+    }
+
+    /// The full node gets checkpoints through state sync, and randomness needs the p2p network
+    /// between validators.
+    async fn assert_p2p_liveness(test_cluster: &TestCluster) {
+        execute_randomness_transaction(test_cluster).await;
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            test_cluster.trigger_reconfiguration(),
+        )
+        .await
+        .expect("the network did not reach the next epoch");
+    }
+
+    async fn execute_randomness_transaction(test_cluster: &TestCluster) {
+        let package_id = publish_basics_package(&test_cluster.wallet).await.0;
+        let effects = emit_new_random_u128(&test_cluster.wallet, package_id)
+            .await
+            .effects;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+    }
+
+    /// Validators register the keys of their `pq-network-key`. From the next epoch on, every node
+    /// holds them to these keys on the p2p network, and turning `p2p_pq_auth` off clears the keys.
+    #[sim_test]
+    async fn p2p_authenticates_validators_with_network_keys_on_record() {
+        let _guard = enable_p2p_pq_auth(true);
+        let test_cluster = cluster_with_pq_network_keys().await;
+        let validators = validator_peer_ids_and_pq_keys(&test_cluster);
+        let peer_ids: Vec<_> = validators.iter().map(|(peer_id, _)| *peer_id).collect();
+
+        assert_p2p_auth_keys(&test_cluster, &no_p2p_auth_keys(&peer_ids));
+
+        for (peer_id, keypair) in &validators {
+            register_network_key(&test_cluster, *peer_id, keypair).await;
+        }
+        test_cluster.trigger_reconfiguration().await;
+
+        let recorded: Vec<_> = validators
+            .iter()
+            .map(|(peer_id, keypair)| (*peer_id, Some(auth_public_key(keypair))))
+            .collect();
+        assert_p2p_auth_keys(&test_cluster, &recorded);
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        assert_p2p_liveness(&test_cluster).await;
+        assert_p2p_auth_keys(&test_cluster, &recorded);
+
+        P2P_PQ_AUTH.store(false, Ordering::Relaxed);
+        test_cluster.trigger_reconfiguration().await;
+        assert_p2p_auth_keys(&test_cluster, &no_p2p_auth_keys(&peer_ids));
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        assert_p2p_liveness(&test_cluster).await;
+    }
+
+    /// A validator whose key on record is not its `pq-network-key` is refused on the p2p network,
+    /// and the rest of the network stays live.
+    #[sim_test]
+    async fn p2p_refuses_validator_whose_network_key_does_not_match_record() {
+        let _guard = enable_p2p_pq_auth(true);
+        let test_cluster = cluster_with_pq_network_keys().await;
+        let validators = validator_peer_ids_and_pq_keys(&test_cluster);
+        let mismatched = validators[0].0;
+        let other_key = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+
+        register_network_key(&test_cluster, mismatched, &other_key).await;
+        for (peer_id, keypair) in &validators[1..] {
+            register_network_key(&test_cluster, *peer_id, keypair).await;
+        }
+        test_cluster.trigger_reconfiguration().await;
+
+        let mut recorded = vec![(mismatched, Some(auth_public_key(&other_key)))];
+        recorded.extend(
+            validators[1..]
+                .iter()
+                .map(|(peer_id, keypair)| (*peer_id, Some(auth_public_key(keypair)))),
+        );
+        assert_p2p_auth_keys(&test_cluster, &recorded);
+        let matching: Vec<_> = validators[1..]
+            .iter()
+            .map(|(peer_id, _)| *peer_id)
+            .collect();
+        wait_for_p2p_validator_connections(&test_cluster, &matching, &[mismatched]).await;
+
+        for (peer_id, _) in &validators {
+            let mismatch = validator_node(&test_cluster, *peer_id).with(|node| {
+                node.prometheus_metrics_for_testing()
+                    .into_iter()
+                    .find(|family| family.name() == "p2p_pq_own_key_mismatch")
+                    .unwrap()
+                    .get_metric()[0]
+                    .get_gauge()
+                    .value()
+            });
+            assert_eq!(
+                mismatch,
+                (*peer_id == mismatched) as i64 as f64,
+                "{peer_id}"
+            );
+        }
+
+        // Without the p2p network the refused validator gets neither the randomness of the other
+        // validators nor their checkpoints, so it falls behind once a transaction uses randomness.
+        // The other validators hold a quorum and reach the next epoch without it.
+        execute_randomness_transaction(&test_cluster).await;
+        let epoch = test_cluster
+            .fullnode_handle
+            .sui_node
+            .with(|node| node.state().epoch_store_for_testing().epoch());
+        for peer_id in &matching {
+            validator_node(&test_cluster, *peer_id)
+                .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
+                .await;
+        }
+        let live_nodes = matching
+            .iter()
+            .map(|peer_id| validator_node(&test_cluster, *peer_id))
+            .chain([test_cluster.fullnode_handle.sui_node.clone()]);
+        for node in live_nodes {
+            test_cluster
+                .wait_for_epoch_on_node(&node, Some(epoch + 1), Duration::from_secs(120))
+                .await;
+        }
+    }
+
+    /// With `p2p_pq_auth` off, the keys on record are not used on the p2p network.
+    #[sim_test]
+    async fn p2p_ignores_network_keys_on_record_when_flag_is_off() {
+        let _guard = enable_p2p_pq_auth(false);
+        let test_cluster = cluster_with_pq_network_keys().await;
+        let validators = validator_peer_ids_and_pq_keys(&test_cluster);
+        let peer_ids: Vec<_> = validators.iter().map(|(peer_id, _)| *peer_id).collect();
+
+        for (peer_id, keypair) in &validators {
+            register_network_key(&test_cluster, *peer_id, keypair).await;
+        }
+        test_cluster.trigger_reconfiguration().await;
+
+        for node in test_cluster.all_node_handles() {
+            node.with(|node| {
+                let epoch_store = node.state().epoch_store_for_testing();
+                assert!(!epoch_store.protocol_config().p2p_pq_auth());
+                assert_eq!(
+                    epoch_store
+                        .epoch_start_state()
+                        .get_peer_ids_to_pq_network_keys()
+                        .len(),
+                    validators.len()
+                );
+            });
+        }
+        assert_p2p_auth_keys(&test_cluster, &no_p2p_auth_keys(&peer_ids));
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        assert_p2p_liveness(&test_cluster).await;
+    }
+}
+
 #[sim_test]
 async fn test_transaction_expiration() {
     let test_cluster = TestClusterBuilder::new().build().await;

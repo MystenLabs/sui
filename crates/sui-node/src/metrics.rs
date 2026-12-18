@@ -26,6 +26,10 @@ pub struct SuiNodeMetrics {
     pub current_protocol_version: IntGauge,
     pub binary_max_protocol_version: IntGauge,
     pub configured_max_protocol_version: IntGauge,
+
+    pub p2p_pq_auth_keys: IntGauge,
+    pub p2p_pq_auth_keys_skipped: IntGauge,
+    pub p2p_pq_own_key_mismatch: IntGauge,
 }
 
 impl SuiNodeMetrics {
@@ -81,6 +85,24 @@ impl SuiNodeMetrics {
             configured_max_protocol_version: register_int_gauge_with_registry!(
                 "sui_configured_max_protocol_version",
                 "Max protocol version configured in the node config",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_auth_keys: register_int_gauge_with_registry!(
+                "p2p_pq_auth_keys",
+                "Number of validators with a post-quantum key on record in the p2p network",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_own_key_mismatch: register_int_gauge_with_registry!(
+                "p2p_pq_own_key_mismatch",
+                "1 if the post-quantum Network key on record for this validator is not the key of its pq-network-key",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_auth_keys_skipped: register_int_gauge_with_registry!(
+                "p2p_pq_auth_keys_skipped",
+                "Number of validators whose post-quantum key the p2p network could not use, so they connect on their Ed25519 key alone",
                 registry,
             )
             .unwrap(),
