@@ -102,9 +102,9 @@ pub enum SuiValidatorCommand {
     ///
     /// A node that loads the new file as its worker key signs its consensus blocks with the
     /// Ed25519 key alone until the key that `update-metadata pq-worker-pub-key` registers takes
-    /// effect, and with both keys from then on. While another Ed25519 + FN-DSA-512 key is in
-    /// effect, peers reject the blocks of a node that loads the new file, so the node loads it
-    /// only after the epoch change, as for a worker key rotation.
+    /// effect, and with both keys from then on. While another Ed25519 + FN-DSA-512 key made from
+    /// the current worker key is in effect, a node that loads the new file stops at consensus
+    /// start, so the node loads it only after the epoch change, as for a worker key rotation.
     #[clap(name = "make-pq-worker-key")]
     MakePqWorkerKey {
         #[clap(name = "worker-key-path")]
@@ -1282,7 +1282,14 @@ pub enum MetadataUpdate {
         #[clap(name = "network-key-path")]
         file: PathBuf,
     },
-    /// Update Worker Public Key. Effectuate from next epoch.
+    /// Update Worker Public Key. Effectuate from next epoch. If the file holds an Ed25519 +
+    /// FN-DSA-512 key, the command stages its Ed25519 key.
+    ///
+    /// Consensus does not use an Ed25519 + FN-DSA-512 key registered for the old worker key once
+    /// the new worker key takes effect. To sign with FN-DSA-512 again, register a key made from
+    /// the new worker key with `pq-worker-pub-key` after the new worker key takes effect. A
+    /// rotation back to the Ed25519 key of a registered Ed25519 + FN-DSA-512 key makes that key
+    /// apply again, so the node must then load its file.
     WorkerPubKey {
         #[clap(name = "worker-key-path")]
         file: PathBuf,
@@ -1295,11 +1302,11 @@ pub enum MetadataUpdate {
     /// Register the Ed25519 + FN-DSA-512 worker key in the file, which `make-pq-worker-key`
     /// makes from the current worker key, and its Proof of Possession. Effectuate from next
     /// epoch. Load the file as the worker key of the node before then, unless another
-    /// Ed25519 + FN-DSA-512 key is in effect.
+    /// Ed25519 + FN-DSA-512 key made from the current worker key is in effect.
     ///
-    /// Peers reject the consensus blocks of a validator whose node does not sign them with the
-    /// key on record. While another Ed25519 + FN-DSA-512 key is in effect, load the file after
-    /// the epoch change instead, as for a worker key rotation.
+    /// Once the key takes effect, a node that does not hold it stops at consensus start. While
+    /// another Ed25519 + FN-DSA-512 key made from the current worker key is in effect, load the
+    /// file after the epoch change instead, as for a worker key rotation.
     ///
     /// The command refuses while another worker key is staged. A registered key cannot be
     /// removed, so keep a backup of the file. To go back to the Ed25519 key alone, rotate the

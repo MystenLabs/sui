@@ -237,6 +237,23 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("is not the worker key"), "{err:#}");
+    // The sender must be an active validator.
+    let other_address = context
+        .config
+        .keystore
+        .addresses()
+        .into_iter()
+        .find(|address| *address != validator_address)
+        .unwrap();
+    context.config.active_address = Some(other_address);
+    let err = register_pq_worker_key(context, &pq_worker_key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("is not an active validator"),
+        "{err:#}"
+    );
+    context.config.active_address = Some(validator_address);
     assert_eq!(
         read_staged_pq_worker_key(&test_cluster, validator_address),
         None
