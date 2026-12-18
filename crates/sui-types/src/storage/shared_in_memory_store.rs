@@ -437,6 +437,16 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Deletes the summary of `sequence_number`, as a pruning node does below its lowest
+    /// available checkpoint.
+    pub fn delete_checkpoint_summary_test_only(&mut self, sequence_number: u64) {
+        let digest = self
+            .sequence_number_to_digest
+            .remove(&sequence_number)
+            .unwrap();
+        self.checkpoints.remove(&digest);
+    }
+
     pub fn update_highest_synced_checkpoint(&mut self, checkpoint: &VerifiedCheckpoint) {
         if !self.checkpoints.contains_key(checkpoint.digest()) {
             panic!("store should already contain checkpoint");
