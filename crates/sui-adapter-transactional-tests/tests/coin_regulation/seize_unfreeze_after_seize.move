@@ -105,3 +105,24 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //> test::regulated_coin::withdraw_to(Input(0), Input(1), Input(2))
 
 //# create-checkpoint
+
+// Refreeze the vault with two SeizeAuths, and destroy them in different epochs.
+//# programmable --sender A --inputs object(0xcf) object(1,3) @vault @A
+//> 0: sui::coin_regulation::freeze_address<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
+//> 1: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
+//> 2: sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(1), Input(3));
+//> 3: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
+//> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(3), Input(3))
+
+//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(20,0) --type-args test::regulated_coin::REGULATED_COIN --sender A
+
+//# advance-epoch
+
+//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(20,1) --type-args test::regulated_coin::REGULATED_COIN --sender A
+
+// Aborts: the first destroy was in the previous epoch, but the last is in this one.
+//# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
+
+//# advance-epoch
+
+//# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
