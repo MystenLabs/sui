@@ -1186,8 +1186,12 @@ impl From<crate::execution_status::ExecutionStatus> for ExecutionStatus {
     }
 }
 
-impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommitment {
-    fn from(value: crate::messages_checkpoint::CheckpointCommitment) -> Self {
+impl TryFrom<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommitment {
+    type Error = SdkTypeConversionError;
+
+    fn try_from(
+        value: crate::messages_checkpoint::CheckpointCommitment,
+    ) -> Result<Self, Self::Error> {
         match value {
             crate::messages_checkpoint::CheckpointCommitment::ECMHLiveObjectSetDigest(digest) => {
                 Self::EcmhLiveObjectSet {
@@ -1199,7 +1203,14 @@ impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommit
                     digest: digest.into(),
                 }
             }
+            // TODO: Convert this when sui-sdk-types has the variant.
+            crate::messages_checkpoint::CheckpointCommitment::PQCommittee(_) => {
+                return Err(SdkTypeConversionError(
+                    "sui-sdk-types does not support PQCommittee".to_string(),
+                ));
+            }
         }
+        .pipe(Ok)
     }
 }
 

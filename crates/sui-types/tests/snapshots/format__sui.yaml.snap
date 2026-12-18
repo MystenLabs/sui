@@ -146,6 +146,10 @@ CheckpointCommitment:
       CheckpointArtifactsDigest:
         NEWTYPE:
           TYPENAME: CheckpointArtifactsDigest
+    2:
+      PQCommittee:
+        NEWTYPE:
+          TYPENAME: PQCommittee
 CheckpointContents:
   ENUM:
     0:
@@ -1012,6 +1016,13 @@ Owner:
               TYPENAME: SequenceNumber
           - permissions:
               TYPENAME: RawPartySerde
+PQCommittee:
+  STRUCT:
+    - publicKeys:
+        SEQ:
+          OPTION: BYTES
+    - subcommitteeSize: U32
+    - subcommitteeThreshold: U32
 PackageUpgradeError:
   ENUM:
     0:
@@ -1045,8 +1056,9 @@ PackageUpgradeError:
 PqQuorumSignInfo:
   STRUCT:
     - epoch: U64
-    - scheme: U8
     - signers_map: BYTES
+    - schemes:
+        SEQ: U8
     - merkle_proofs:
         SEQ:
           TYPENAME: MerkleProof

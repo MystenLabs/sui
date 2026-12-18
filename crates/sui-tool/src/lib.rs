@@ -1002,39 +1002,34 @@ pub async fn download_formal_snapshot(
             epoch,
             last_checkpoint.epoch()
         );
-        let commitment = last_checkpoint
+        let epoch_commitments = &last_checkpoint
             .end_of_epoch_data
             .as_ref()
             .expect("Expected highest verified checkpoint to have end of epoch data")
-            .epoch_commitments
-            .last()
+            .epoch_commitments;
+        let consensus_digest = CheckpointCommitment::live_object_set_digest(epoch_commitments)
             .expect(
-                "End of epoch has no commitments. This likely means that the epoch \
+                "End of epoch has no live object set commitment. This likely means that the epoch \
                 you are attempting to restore from does not support end of epoch state \
                 digest commitment. If restoring from mainnet, `--epoch` must be > 20, \
                 and for testnet, `--epoch` must be > 12.",
             );
-        match commitment {
-            CheckpointCommitment::ECMHLiveObjectSetDigest(consensus_digest) => {
-                let local_digest: ECMHLiveObjectSetDigest = root_global_state_hash.digest().into();
-                assert_eq!(
-                    *consensus_digest, local_digest,
-                    "End of epoch {} root state digest {} does not match \
-                    local root state hash {} computed from snapshot data",
-                    epoch, consensus_digest.digest, local_digest.digest,
-                );
-                let progress_bar = m.add(
-                    ProgressBar::new(1).with_style(
-                        ProgressStyle::with_template(
-                            "[{elapsed_precise}] {wide_bar} Verifying snapshot contents against root state hash ({msg})",
-                        )
-                        .unwrap(),
-                    ),
-                );
-                progress_bar.finish_with_message("Verification complete");
-            }
-            _ => return Err(anyhow!("Expected ECMHLiveObjectSetDigest")),
-        };
+        let local_digest: ECMHLiveObjectSetDigest = root_global_state_hash.digest().into();
+        assert_eq!(
+            *consensus_digest, local_digest,
+            "End of epoch {} root state digest {} does not match \
+            local root state hash {} computed from snapshot data",
+            epoch, consensus_digest.digest, local_digest.digest,
+        );
+        let progress_bar = m.add(
+            ProgressBar::new(1).with_style(
+                ProgressStyle::with_template(
+                    "[{elapsed_precise}] {wide_bar} Verifying snapshot contents against root state hash ({msg})",
+                )
+                .unwrap(),
+            ),
+        );
+        progress_bar.finish_with_message("Verification complete");
     } else {
         m.println(
             "WARNING: Skipping snapshot verification! \

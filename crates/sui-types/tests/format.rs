@@ -319,8 +319,8 @@ fn get_registry() -> Result<Registry> {
 
     let pq_quorum_sig = PqQuorumSignInfo {
         epoch: 0,
-        scheme: VALIDATOR_MLDSA44_FLAG,
         signers_map: [0].into_iter().collect(),
+        schemes: vec![VALIDATOR_MLDSA44_FLAG],
         merkle_proofs: vec![MerkleProof {
             leaf_index: 0,
             path: vec![[0; 32]],
