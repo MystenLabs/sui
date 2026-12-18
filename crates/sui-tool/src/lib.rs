@@ -1007,13 +1007,15 @@ pub async fn download_formal_snapshot(
             .as_ref()
             .expect("Expected highest verified checkpoint to have end of epoch data")
             .epoch_commitments;
+        assert!(
+            !epoch_commitments.is_empty(),
+            "End of epoch has no commitments. This likely means that the epoch \
+            you are attempting to restore from does not support end of epoch state \
+            digest commitment. If restoring from mainnet, `--epoch` must be > 20, \
+            and for testnet, `--epoch` must be > 12.",
+        );
         let consensus_digest = CheckpointCommitment::live_object_set_digest(epoch_commitments)
-            .expect(
-                "End of epoch has no live object set commitment. This likely means that the epoch \
-                you are attempting to restore from does not support end of epoch state \
-                digest commitment. If restoring from mainnet, `--epoch` must be > 20, \
-                and for testnet, `--epoch` must be > 12.",
-            );
+            .ok_or_else(|| anyhow!("Expected ECMHLiveObjectSetDigest"))?;
         let local_digest: ECMHLiveObjectSetDigest = root_global_state_hash.digest().into();
         assert_eq!(
             *consensus_digest, local_digest,
