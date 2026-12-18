@@ -35,24 +35,28 @@ REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "$REPO_ROOT"
 
 # check if binaries have already been built
-if [ -f "$WORKING_DIR/sui-node-release" ] && [ -f "$WORKING_DIR/sui-release" ] && [ -f "$WORKING_DIR/sui-node-candidate" ]; then
-  echo "Binaries already built, skipping build"
+CURRENT_COMMIT=$(git rev-parse HEAD)
+
+if [ -f "$WORKING_DIR/sui-node-release" ] && [ -f "$WORKING_DIR/sui-release" ]; then
+  echo "Release binaries already built, skipping build"
 else
   echo "Building sui-node and sui at $RELEASE_COMMIT"
-
-  # remember current commit
-  CURRENT_COMMIT=$(git rev-parse HEAD)
-
   git checkout $RELEASE_COMMIT || exit 1
   cargo build --bin sui-node --bin sui || exit 1
   cp ./target/debug/sui-node "$WORKING_DIR/sui-node-release"
   cp ./target/debug/sui "$WORKING_DIR/sui-release"
+fi
 
+if [ -f "$WORKING_DIR/sui-node-candidate" ]; then
+  echo "Candidate binary already built, skipping build"
+else
   echo "Building sui-node at $RELEASE_CANDIDATE_COMMIT"
   git checkout $RELEASE_CANDIDATE_COMMIT || exit 1
   cargo build --bin sui-node || exit 1
   cp ./target/debug/sui-node "$WORKING_DIR/sui-node-candidate"
+fi
 
+if [ "$(git rev-parse HEAD)" != "$CURRENT_COMMIT" ]; then
   echo "returning to $CURRENT_COMMIT"
   git checkout $CURRENT_COMMIT || exit 1
 fi
