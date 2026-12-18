@@ -70,8 +70,9 @@ pub struct NodeConfig {
     pub network_key_pair: KeyPairWithPath,
     /// Post-quantum key that goes with `network-key-pair`. Keep it as safe as that key: with it,
     /// anyone who has seen this node's post-quantum cert can connect as this node wherever that
-    /// cert is taken. Until peers record this key, replacing it doesn't revoke the old one:
-    /// rotating `network-key-pair` on chain does.
+    /// cert is taken. Replacing it doesn't revoke the old key: peers take the old key until the
+    /// new one is registered with `update_validator_next_epoch_pq_pubkey` and takes effect at the
+    /// next epoch. Rotating `network-key-pair` doesn't change the key on record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_network_key: Option<PqNetworkKeyWithPath>,
 

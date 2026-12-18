@@ -1497,10 +1497,9 @@ struct FeatureFlags {
     // and nothing else from it. A validator with a `pq-network-key` (ML-DSA-44) shows its own
     // while it's the key on record for it. Validator gRPC stays on the network keys. A peer
     // without this still connects, on the certificates of the network keys.
-    // Nothing fills the committee's records yet, so with this on every node still shows the
-    // certificate of its network key. Consensus, the prober and a node's validator clients read
-    // this flag every epoch. The validator gRPC server reads it when it is built and keeps that
-    // for as long as it runs.
+    // The records are filled only with `consensus_pq_network_keys`. Consensus, the prober and a
+    // node's validator clients read this flag every epoch. The validator gRPC server reads it
+    // when it is built and keeps that for as long as it runs.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_auth: bool,
 
@@ -1517,6 +1516,13 @@ struct FeatureFlags {
     // available through `sui::tx_context::digest`.
     #[serde(skip_serializing_if = "is_false")]
     zero_tx_context_digest: bool,
+
+    // If true, the consensus committee that consensus and the consensus address prober use
+    // carries each validator's Network-role post-quantum key from the epoch start state as its
+    // key on record. With `tls_pq_auth` on, a validator with a key on record must run the
+    // matching `pq-network-key`, or its peers refuse it. Read every epoch.
+    #[serde(skip_serializing_if = "is_false")]
+    consensus_pq_network_keys: bool,
 }
 
 fn is_false(b: &bool) -> bool {

@@ -12,7 +12,8 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use consensus_config::{
     ChainType, Committee, ConsensusProtocolConfig, NetworkKeyPair,
-    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, ProtocolKeyPair, Stake,
+    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, PqNetworkKey, PqNetworkPublicKey,
+    ProtocolKeyPair, Stake,
 };
 use consensus_core::{
     Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority, ConsumerMonitor, NetworkType,
@@ -264,6 +265,38 @@ impl ConsensusManager {
         }
     }
 
+    /// Warns when the validator's post-quantum network key on record is not the key it runs with.
+    /// Consensus then shows only its Ed25519 cert, which peers refuse once `tls_pq_auth` is on.
+    fn check_pq_network_key(
+        &self,
+        committee: &Committee,
+        protocol_keypair: &ProtocolKeyPair,
+        protocol_config: &ProtocolConfig,
+    ) {
+        let own_key = protocol_keypair.public();
+        let recorded = committee
+            .authorities()
+            .find(|(_, authority)| authority.protocol_key == own_key)
+            .and_then(|(_, authority)| authority.pq_network_key.as_ref());
+        let configured = self.network_keypair.pq_key().map(|key| match key {
+            PqNetworkKey::MlDsa44(seed) => {
+                match sui_tls::AuthPrivateKey::MlDsa44(*seed).public_key() {
+                    sui_tls::AuthPublicKey::MlDsa44(key) => PqNetworkPublicKey::MlDsa44(key),
+                }
+            }
+        });
+        let mismatch = recorded.is_some() && recorded != configured.as_ref();
+        if mismatch {
+            warn!(
+                configured = configured.is_some(),
+                tls_pq_auth = protocol_config.tls_pq_auth(),
+                "this validator's post-quantum network key on record is not its configured \
+                 pq-network-key; with tls_pq_auth on, peers refuse its consensus connections"
+            );
+        }
+        self.metrics.pq_network_key_mismatch.set(mismatch as i64);
+    }
+
     pub async fn start(
         &self,
         node_config: &NodeConfig,
@@ -276,10 +309,11 @@ impl ConsensusManager {
         let protocol_config = epoch_store.protocol_config();
         let consensus_protocol_config = to_consensus_protocol_config(protocol_config);
         let system_state = epoch_store.epoch_start_state();
+        let committee = system_state.get_consensus_committee_with_pq_network_keys(protocol_config);
         let committee = if consensus_protocol_config.enable_v3() {
-            apply_v3_threshold_overrides(system_state.get_consensus_committee())
+            apply_v3_threshold_overrides(committee)
         } else {
-            system_state.get_consensus_committee()
+            committee
         };
 
         // Ensure start() is not called twice.
@@ -303,6 +337,9 @@ impl ConsensusManager {
             // The manager was built for a non-validator role and reused across a
             // promotion to validator; consensus cannot sign proposals in this state.
             debug_fatal!("validator epoch {epoch} started without a protocol keypair");
+        }
+        if is_validator && let Some(protocol_keypair) = &self.protocol_keypair {
+            self.check_pq_network_key(&committee, protocol_keypair, protocol_config);
         }
         let pool_context = self
             .transaction_pool_context
@@ -713,6 +750,7 @@ impl Clone for ReplayWaiter {
 
 pub struct ConsensusManagerMetrics {
     start_latency: IntGauge,
+    pq_network_key_mismatch: IntGauge,
     shutdown_latency: IntGauge,
     active_address_source: IntGaugeVec,
 }
@@ -723,6 +761,14 @@ impl ConsensusManagerMetrics {
             start_latency: register_int_gauge_with_registry!(
                 "consensus_manager_start_latency",
                 "The latency of starting up consensus nodes",
+                registry,
+            )
+            .unwrap(),
+            pq_network_key_mismatch: register_int_gauge_with_registry!(
+                "consensus_pq_network_key_mismatch",
+                "1 if this validator's post-quantum network key on record differs from its \
+                 configured pq-network-key, or it has none configured. With tls_pq_auth on, \
+                 peers then refuse its consensus connections.",
                 registry,
             )
             .unwrap(),
