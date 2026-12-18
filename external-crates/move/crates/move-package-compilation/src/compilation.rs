@@ -17,6 +17,11 @@ use crate::{
 use std::{collections::BTreeSet, path::Path};
 
 use anyhow::Result;
+use codespan_reporting::{
+    diagnostic::{Diagnostic, Label},
+    files::SimpleFile,
+    term::{self, Config, termcolor::Buffer},
+};
 use colored::Colorize;
 use move_compiler::{
     Compiler, Flags,
@@ -231,10 +236,33 @@ pub fn build_for_driver<W: Write + Send, T, F: MoveFlavor>(
         .1
         .flavor;
     let package_info = root_pkg.package_info();
-    let diagnostic_settings = package_info.diagnostics().resolve_for_profile(
-        active_diagnostic_profile(build_config),
-        &known_diagnostic_filters(root_flavor),
-    )?;
+    let known = known_diagnostic_filters(root_flavor);
+    let diagnostics = package_info.diagnostics();
+    let diagnostic_settings = diagnostics
+        .resolve_for_profile(active_diagnostic_profile(build_config), &known)
+        .or_else(|error| {
+            let path = package_info.path().path().join("Move.toml");
+            let source = std::fs::read_to_string(&path)?;
+            let invalid = diagnostics.invalid_filters(&source, &known)?;
+            if invalid.is_empty() {
+                return Err(error);
+            }
+            let diagnostic = Diagnostic::error()
+                .with_message("invalid diagnostic filter names in Move.toml")
+                .with_labels(
+                    invalid
+                        .into_iter()
+                        .map(|filter| {
+                            Label::primary((), filter.span).with_message(filter.message.trim())
+                        })
+                        .collect(),
+                );
+            let file = SimpleFile::new("Move.toml", source.as_str());
+            let mut buffer = Buffer::no_color();
+            term::emit(&mut buffer, &Config::default(), &file, &diagnostic)?;
+            let rendered = std::str::from_utf8(buffer.as_slice())?.trim_end();
+            anyhow::bail!("{}", rendered.strip_prefix("error: ").unwrap_or(rendered))
+        })?;
 
     writeln!(
         w,

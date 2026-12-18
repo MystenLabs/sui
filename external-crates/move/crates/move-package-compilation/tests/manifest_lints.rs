@@ -78,7 +78,7 @@ public_entry = "deny"
         });
     assert_eq!(
         result.unwrap_err().to_string(),
-        "invalid diagnostic filter names in Move.toml:\n  [lints.test] \"public_entry\": unknown lint filter"
+        "invalid diagnostic filter names in Move.toml\n  ┌─ Move.toml:6:1\n  │\n6 │ public_entry = \"deny\"\n  │ ^^^^^^^^^^^^ [lints.test] \"public_entry\": unknown lint filter"
     );
     assert!(!String::from_utf8(output).unwrap().contains("BUILDING"));
 }

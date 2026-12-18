@@ -1,3 +1,6 @@
 Command `build --default-move-flavor core`:
-Error: invalid diagnostic filter names in Move.toml:
-  [lints] "public_entry": unknown lint filter
+Error: invalid diagnostic filter names in Move.toml
+  ┌─ Move.toml:9:1
+  │
+9 │ public_entry = "deny"
+  │ ^^^^^^^^^^^^ [lints] "public_entry": unknown lint filter
