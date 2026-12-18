@@ -1220,7 +1220,7 @@ mod test {
             let forked_validators = forked_validators.clone();
             move || Some((checkpoint_overrides.clone(), forked_validators.clone()))
         });
-        // check_for_split_brain's debug_fatal! logs-and-continues in release; make the sim match that
+        // check_for_forks's debug_fatal! logs-and-continues in release; make the sim match that
         // (instead of panicking) so validators ride through split brain.
         register_debug_fatal_handler!(
             "Split brain detected in checkpoint signature aggregation",
@@ -1865,7 +1865,7 @@ mod test {
     }
 
     // A quorum-breaking fork: no checkpoint digest reaches quorum, so nothing certifies (split
-    // brain). check_for_split_brain only logs in release (debug_fatal!), so recovery is manual:
+    // brain). check_for_forks only logs in release (debug_fatal!), so recovery is manual:
     // restart with checkpoint_overrides naming the canonical digest. Reconvergence works because the
     // forked effects were never durably committed (the writeback dirty set is flushed only by the
     // checkpoint executor, on certified checkpoints), so the restart discards them and re-execution
