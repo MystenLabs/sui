@@ -251,3 +251,67 @@ fn derived_addresses(signature: &GenericSignature) -> anyhow::Result<Vec<NativeS
     }
     Ok(addresses)
 }
+
+#[cfg(test)]
+mod tests {
+    use sui_types::crypto::Signature;
+    use sui_types::crypto::SignatureScheme;
+    use sui_types::crypto::SuiKeyPair;
+    use sui_types::multisig::MultiSig;
+    use sui_types::multisig::MultiSigPublicKey;
+    use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+    use sui_types::zk_login_util::get_zklogin_inputs;
+
+    use super::*;
+
+    /// The RPC does not check that the signature count matches the bitmap, so `MultiSig` has to
+    /// reject a zkLogin signature that the bitmap does not mark and that no network accepts.
+    #[test]
+    fn multisig_with_unmarked_zklogin_secp384r1_key_fails() {
+        let keypair = |scheme: SignatureScheme, secret: &[u8]| {
+            SuiKeyPair::from_bytes(&[&[scheme.flag()], secret].concat()).unwrap()
+        };
+        let ed25519 = keypair(SignatureScheme::ED25519, &[8; 32]);
+        let secp384r1 = keypair(SignatureScheme::Secp384r1, &[7; 48]);
+        let message = IntentMessage::new(
+            Intent::personal_message(),
+            PersonalMessage {
+                message: b"hello".to_vec(),
+            },
+        );
+        let ed25519_signature =
+            GenericSignature::Signature(Signature::new_secure(&message, &ed25519));
+        let zklogin_signature = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+            get_zklogin_inputs(),
+            /* max_epoch = */ 10,
+            Signature::new_secure(&message, &secp384r1),
+        ));
+        let committee =
+            MultiSigPublicKey::new(vec![ed25519.public()], vec![1], /* threshold = */ 1).unwrap();
+        let author = NativeSuiAddress::from(&committee);
+        let verify = |signatures: &[&GenericSignature]| {
+            let signatures = signatures.iter().map(|s| s.to_compressed().unwrap());
+            let multisig = MultiSig::insecure_new(
+                signatures.collect(),
+                /* bitmap = */ 0b1,
+                committee.clone(),
+            );
+            GenericSignature::MultiSig(multisig).verify_authenticator(
+                &message,
+                author,
+                /* epoch = */ 0,
+                &verification_params(&ZkLoginConfig::default(), HashMap::new()),
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+        };
+
+        verify(&[&ed25519_signature]).unwrap();
+        let error = verify(&[&ed25519_signature, &zklogin_signature]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("secp384r1 ephemeral key not supported inside multisig"),
+            "{error}"
+        );
+    }
+}
