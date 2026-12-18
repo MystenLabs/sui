@@ -194,6 +194,16 @@ pub(super) trait Lifecycle: Send + Sync + std::fmt::Debug {
     /// of them concurrently in one batch.
     fn next_step(&mut self, ctx: &StepContext) -> Vec<LifecycleCall>;
 
+    /// An owned object whose current version must be read from the chain before the next
+    /// step can run, such as after a tx with an unknown outcome.
+    fn object_to_refresh(&self) -> Option<ObjectID> {
+        None
+    }
+
+    /// Supplies the current version of the object that `object_to_refresh` named. The caller
+    /// checks that the payload sender still owns it.
+    fn refresh_object(&mut self, _object: ObjectRef) {}
+
     /// Updates the lifecycle from the result of a tx that carried one of its calls. Sampled
     /// ops in the same PTB can abort or reject the tx, so implementations should advance from
     /// the effects on the tracked objects rather than from the tx status.
