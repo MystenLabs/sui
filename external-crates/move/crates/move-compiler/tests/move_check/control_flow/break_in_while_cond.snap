@@ -1,0 +1,30 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+info:
+  flavor: core
+  edition: legacy
+  lint: false
+---
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_check/control_flow/break_in_while_cond.move:11:23
+   │
+11 │         loop { while (break) {} }
+   │                       ^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_check/control_flow/break_in_while_cond.move:16:31
+   │
+16 │         let r = loop { while (break 7) {} };
+   │                               ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_check/control_flow/break_in_while_cond.move:22:23
+   │
+22 │         loop { while (break 7) {} }
+   │                       ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
