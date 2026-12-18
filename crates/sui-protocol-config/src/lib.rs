@@ -468,6 +468,7 @@ const MAINNET_USDB: &str =
 //              separately, and lower the transaction data limit to 8 KiB.
 //              Read the digest in `sui::tx_context::digest` through a native function, and leave
 //              the digest field of the Move `TxContext` value empty.
+//              Enable secp384r1 account signatures on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -892,6 +893,13 @@ struct FeatureFlags {
     // still accepts them under `mldsa65_auth`.
     #[serde(skip_serializing_if = "is_false")]
     reject_mldsa65_in_legacy_multisig: bool,
+
+    // Enable secp384r1 (P-384) account signatures, standalone and in the upgraded multisig format.
+    // fastcrypto::secp384r1 must be audited before testnet or mainnet enable this flag. The audit
+    // must cover public key parsing, because nodes parse secp384r1 public keys before they check
+    // this flag.
+    #[serde(skip_serializing_if = "is_false")]
+    secp384r1_auth: bool,
 
     // Reject an overflowing x-coordinate r + n in `secp256r1_ecrecover` instead of wrapping it.
     #[serde(skip_serializing_if = "is_false")]
@@ -5311,6 +5319,7 @@ impl ProtocolConfig {
                     cfg.feature_flags.zero_tx_context_digest = true;
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
+                        cfg.feature_flags.secp384r1_auth = true;
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;

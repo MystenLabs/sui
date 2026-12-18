@@ -4386,6 +4386,17 @@ fn mldsa65_multisig_unsupported() -> SuiError {
     .into()
 }
 
+/// Older binaries cannot decode a secp384r1 multisig member, so validators refuse one until the
+/// flag is on.
+fn secp384r1_multisig_unsupported() -> SuiError {
+    SuiErrorKind::UserInputError {
+        error: UserInputError::Unsupported(
+            "secp384r1 multisig members are not enabled on this network".to_string(),
+        ),
+    }
+    .into()
+}
+
 impl SenderSignedData {
     pub fn new(tx_data: TransactionData, tx_signatures: Vec<GenericSignature>) -> Self {
         Self(SizeOneVec::new(SenderSignedTransaction {
@@ -4490,6 +4501,9 @@ impl SenderSignedData {
                     if multisig.uses_mldsa65() && !config.mldsa65_auth() {
                         return Err(mldsa65_multisig_unsupported());
                     }
+                    if multisig.uses_secp384r1() && !config.secp384r1_auth() {
+                        return Err(secp384r1_multisig_unsupported());
+                    }
                 }
                 GenericSignature::ZkLoginAuthenticator(_) => {
                     if !config.zklogin_auth() {
@@ -4512,7 +4526,8 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::Signature(_) => {
-                    // Only ML-DSA-65 is gated; the classical schemes predate feature flags.
+                    // The other schemes predate feature flags. The check after this match gates
+                    // secp384r1.
                     if sig.is_mldsa65() && !config.mldsa65_auth() {
                         return Err(SuiErrorKind::UserInputError {
                             error: UserInputError::Unsupported(
@@ -4541,7 +4556,35 @@ impl SenderSignedData {
                             .into());
                         }
                     }
+                    if multisig.uses_secp384r1() {
+                        if !config.secp384r1_auth() {
+                            return Err(secp384r1_multisig_unsupported());
+                        }
+                        // The deprecated format never accepted secp384r1. The same address can
+                        // sign in the upgraded format.
+                        return Err(SuiErrorKind::UserInputError {
+                            error: UserInputError::Unsupported(
+                                "secp384r1 multisig members are not supported in the legacy \
+                                 multisig format"
+                                    .to_string(),
+                            ),
+                        }
+                        .into());
+                    }
                 }
+            }
+            // Consensus block validation rejects a block if any signature uses secp384r1 while
+            // the flag is off, so this check must reject the same signatures. Otherwise an honest
+            // validator could propose a transaction that invalidates its block. The arms above
+            // return more specific errors for multisig. This check covers standalone signatures
+            // and zkLogin ephemeral signatures.
+            if sig.uses_secp384r1() && !config.secp384r1_auth() {
+                return Err(SuiErrorKind::UserInputError {
+                    error: UserInputError::Unsupported(
+                        "secp384r1 signatures are not enabled on this network".to_string(),
+                    ),
+                }
+                .into());
             }
         }
 

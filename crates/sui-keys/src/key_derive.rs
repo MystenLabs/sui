@@ -71,10 +71,12 @@ pub fn derive_key_pair_from_path(
                 .map_err(|e| SuiErrorKind::SignatureKeyGenError(e.to_string()))?;
             Ok((kp.public().into(), SuiKeyPair::MLDSA65(kp)))
         }
+        // SLIP-0010 and BIP-32 define no derivation for P-384, so secp384r1 keys are imported.
         SignatureScheme::BLS12381
         | SignatureScheme::MultiSig
         | SignatureScheme::ZkLoginAuthenticator
-        | SignatureScheme::PasskeyAuthenticator => Err(SuiErrorKind::UnsupportedFeatureError {
+        | SignatureScheme::PasskeyAuthenticator
+        | SignatureScheme::Secp384r1 => Err(SuiErrorKind::UnsupportedFeatureError {
             error: format!("key derivation not supported {:?}", key_scheme),
         }
         .into()),
@@ -221,7 +223,8 @@ pub fn validate_path(
         SignatureScheme::BLS12381
         | SignatureScheme::MultiSig
         | SignatureScheme::ZkLoginAuthenticator
-        | SignatureScheme::PasskeyAuthenticator => Err(SuiErrorKind::UnsupportedFeatureError {
+        | SignatureScheme::PasskeyAuthenticator
+        | SignatureScheme::Secp384r1 => Err(SuiErrorKind::UnsupportedFeatureError {
             error: format!("key derivation not supported {:?}", key_scheme),
         }
         .into()),
