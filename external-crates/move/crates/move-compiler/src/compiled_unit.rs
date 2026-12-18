@@ -165,6 +165,29 @@ fn bytecode_verifier_mismatch_bug(
 }
 
 fn verify_module(sm: &SourceMap, loc: Loc, cm: &F::CompiledModule) -> Diagnostics {
+    // Local indices are u8s, so a function with more than 255 locals cannot be
+    // serialized. Report that here instead of panicking in `serialize`.
+    let mut diags = Diagnostics::new();
+    for fdef in &cm.function_defs {
+        if let Some(code) = &fdef.code {
+            let num_locals = cm.signatures[code.locals.0 as usize].len();
+            if num_locals > u8::MAX as usize {
+                diags.add(diag!(
+                    Uncategorized::TooManyLocals,
+                    (
+                        loc,
+                        format!(
+                            "Function has {num_locals} locals, exceeding the maximum of {}",
+                            u8::MAX
+                        )
+                    ),
+                ));
+            }
+        }
+    }
+    if !diags.is_empty() {
+        return diags;
+    }
     match move_bytecode_verifier::verifier::verify_module_unmetered(cm) {
         Ok(_) => Diagnostics::new(),
         Err(e) => bytecode_verifier_mismatch_bug(
