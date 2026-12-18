@@ -3,7 +3,7 @@
 
 module sui::nitro_attestation;
 
-use sui::clock::{Self, Clock};
+use sui::clock::Clock;
 
 #[allow(unused_const)]
 /// Error that the feature is not available on this network.
@@ -50,7 +50,14 @@ public struct NitroAttestationDocument has drop {
 /// Returns the parsed NitroAttestationDocument after verifying the attestation,
 /// may abort with errors described above.
 entry fun load_nitro_attestation(attestation: vector<u8>, clock: &Clock): NitroAttestationDocument {
-    load_nitro_attestation_internal(&attestation, clock::timestamp_ms(clock))
+    load_verified(attestation, clock)
+}
+
+public(package) fun load_verified(
+    attestation: vector<u8>,
+    clock: &Clock,
+): NitroAttestationDocument {
+    load_nitro_attestation_internal(&attestation, clock.timestamp_ms())
 }
 
 public fun module_id(attestation: &NitroAttestationDocument): &vector<u8> {
@@ -90,6 +97,27 @@ public fun index(entry: &PCREntry): u8 {
 
 public fun value(entry: &PCREntry): &vector<u8> {
     &entry.value
+}
+
+#[test_only]
+public(package) fun pcr_for_testing(index: u8, value: vector<u8>): PCREntry {
+    PCREntry { index, value }
+}
+
+#[test_only]
+public(package) fun document_for_testing(
+    pcrs: vector<PCREntry>,
+    public_key: Option<vector<u8>>,
+): NitroAttestationDocument {
+    NitroAttestationDocument {
+        module_id: vector[],
+        timestamp: 0,
+        digest: vector[],
+        pcrs,
+        public_key,
+        user_data: option::none(),
+        nonce: option::none(),
+    }
 }
 
 /// Internal native function

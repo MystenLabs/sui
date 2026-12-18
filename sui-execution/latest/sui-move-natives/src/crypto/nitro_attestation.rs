@@ -17,7 +17,7 @@ use move_vm_runtime::{
     natives::functions::NativeResult,
     pop_arg,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use sui_types::nitro_attestation::{parse_nitro_attestation, verify_nitro_attestation};
 
 pub const NOT_SUPPORTED_ERROR: u64 = 0;
@@ -108,7 +108,7 @@ pub fn load_nitro_attestation_internal(
             match verify_nitro_attestation(&signature, &signed_message, &payload, current_timestamp)
             {
                 Ok(()) => {
-                    let pcrs = to_indexed_struct(payload.pcr_map)?;
+                    let pcrs = pack_pcr_entries(payload.pcr_map)?;
                     // Encapsulate as a lambda and call to allow us to capture any `Err` returns.
                     // Could do this with `and_then` as well if desired.
                     let result = || {
@@ -145,18 +145,14 @@ fn to_option_vector_u8(value: Option<Vec<u8>>) -> PartialVMResult<Value> {
     }
 }
 
-// Convert a map of index -> PCR to a vector of PCREntry struct with index
-// and value where the indices are [0, 1, 2, 3, 4, 8] since AWS currently
-// supports PCR0, PCR1, PCR2, PCR3, PCR4, PCR8.
-fn to_indexed_struct(pcrs: BTreeMap<u8, Vec<u8>>) -> PartialVMResult<Value> {
-    let mut sorted = pcrs.iter().collect::<Vec<_>>();
-    sorted.sort_by_key(|(key, _)| *key);
-    let mut indexed_struct = vec![];
-    for (index, pcr) in sorted.into_iter() {
-        indexed_struct.push(Value::struct_(Struct::pack(vec![
-            Value::u8(*index),
-            Value::vector_u8(pcr.to_vec()),
-        ])));
-    }
-    Vector::pack(VectorSpecialization::Container, indexed_struct)
+/// Packs indexed measurements as a Move vector of `nitro_attestation::PCREntry` values.
+pub(crate) fn pack_pcr_entries(
+    pcrs: impl IntoIterator<Item = (u8, Vec<u8>)>,
+) -> PartialVMResult<Value> {
+    Vector::pack(
+        VectorSpecialization::Container,
+        pcrs.into_iter().map(|(index, pcr)| {
+            Value::struct_(Struct::pack(vec![Value::u8(index), Value::vector_u8(pcr)]))
+        }),
+    )
 }

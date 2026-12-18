@@ -30,3 +30,7 @@ sui-types.workspace = true
 sui-execution.workspace = true
 sui-swarm-config.workspace = true
 sui-transaction-checks.workspace = true
+
+[dev-dependencies]
+move-command-line-common.workspace = true
+sui-protocol-config = { workspace = true, features = ["testing"] }
