@@ -738,3 +738,4 @@ translation_per_live_reference_charge: 1
 max_ptb_live_references: 64
 max_ptb_returned_references: 16
 max_ptb_total_returned_references: 256
+zklogin_guardian_operator_policy_cost_base: 52

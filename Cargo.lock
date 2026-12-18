@@ -13056,6 +13056,7 @@ dependencies = [
  "fastcrypto",
  "move-binary-format",
  "move-bytecode-utils",
+ "move-command-line-common",
  "move-core-types",
  "prometheus",
  "prost 0.14.1",

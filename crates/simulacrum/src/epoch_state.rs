@@ -126,6 +126,13 @@ impl EpochState {
         self.protocol_config().version
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_protocol_config_for_testing(&mut self, config: ProtocolConfig) {
+        self.executor = sui_execution::executor(&config, true).unwrap();
+        self.simulation_executor = sui_execution::executor(&config, true).unwrap();
+        self.protocol_config = config;
+    }
+
     pub fn protocol_config(&self) -> &ProtocolConfig {
         &self.protocol_config
     }

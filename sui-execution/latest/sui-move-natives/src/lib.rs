@@ -48,6 +48,7 @@ use self::{
     },
     types::TypesIsOneTimeWitnessCostParams,
     validator::ValidatorValidateMetadataBcsCostParams,
+    zklogin_guardian::ZkLoginGuardianCostParams,
 };
 use crate::crypto::group_ops::GroupOpsCostParams;
 use crate::crypto::mldsa::{self, MldsaVerifyCostParams};
@@ -108,6 +109,7 @@ mod transfer;
 mod tx_context;
 mod types;
 mod validator;
+mod zklogin_guardian;
 
 // TODO: remove in later PRs once we define the proper cost of native functions
 const DEFAULT_UNUSED_TX_CONTEXT_ENTRY_COST: u64 = 10;
@@ -120,6 +122,9 @@ pub struct NativesCostTable {
 
     // Clock: cost params for the Move native function `native_borrow(): &Clock`
     pub clock_borrow_cost_params: ClockBorrowCostParams,
+
+    // zkLogin guardian: cost params for the Move native function `operator_policy`
+    pub zklogin_guardian_cost_params: ZkLoginGuardianCostParams,
 
     // Config
     pub config_read_setting_impl_cost_params: ConfigReadSettingImplCostParams,
@@ -260,6 +265,11 @@ impl NativesCostTable {
             clock_borrow_cost_params: ClockBorrowCostParams {
                 clock_borrow_cost_base: protocol_config
                     .clock_borrow_cost_base_as_option()
+                    .map(Into::into),
+            },
+            zklogin_guardian_cost_params: ZkLoginGuardianCostParams {
+                operator_policy_cost_base: protocol_config
+                    .zklogin_guardian_operator_policy_cost_base_as_option()
                     .map(Into::into),
             },
             config_read_setting_impl_cost_params: ConfigReadSettingImplCostParams {
@@ -1497,6 +1507,11 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             "protocol_config",
             "is_feature_enabled",
             make_native!(protocol_config::is_feature_enabled),
+        ),
+        (
+            "zklogin_guardian",
+            "operator_policy",
+            make_native!(zklogin_guardian::operator_policy),
         ),
         (
             "vdf",
