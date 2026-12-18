@@ -50,8 +50,6 @@ public fun assert_compliance_cap(
 //> 0: sui::coin_registry::migrate_to_compliance_cap<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2), Input(3), Input(4));
 //> TransferObjects([Result(0)], Input(5))
 
-//# view-object 2,0
-
 //# run test::regulated_coin::assert_compliance_cap --args immshared(2,0) object(1,3) --sender A
 
 // The regulated state is set, so the permissionless metadata migration aborts.

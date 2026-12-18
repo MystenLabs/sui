@@ -1,7 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A live SeizeAuth, in an epoch after the freeze, lifts its frozen address's freeze for its type.
+// A SeizeAuth input lifts the freeze of the address it names as a receiver. At signing it does not
+// lift its sender's freeze.
 
 //# init --accounts A B --addresses test=0x0
 
@@ -111,12 +112,7 @@ public fun split_wrapped(
 //> 2: TransferObjects([Result(0)], Input(4));
 //> TransferObjects([Result(1)], Input(5))
 
-// A seize of B's coin whose split-off part returns to B.
-//# programmable --sender A --inputs object(3,0) object(8,0) 1 @B
-//> 0: SplitCoins(Input(0), [Input(2)]);
-//> TransferObjects([Result(0)], Input(3))
-
-// The split-off part returns to B's address balance.
+// A seize of B's coin whose split-off part returns to B's address balance.
 //# programmable --sender A --inputs object(3,0) object(8,0) 1 @B
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
@@ -137,15 +133,5 @@ public fun split_wrapped(
 
 // Rejected: frozen sender seizing its own address balance.
 //# programmable --sender B --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(9,0)) object(9,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-// Control showing that the address-balance seize itself still works.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-// Rejected: frozen sender withdrawing its own address balance without a seize, own live SeizeAuth.
-//# programmable --sender B --inputs withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

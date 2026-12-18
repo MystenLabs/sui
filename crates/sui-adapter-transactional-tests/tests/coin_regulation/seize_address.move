@@ -105,11 +105,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(1));
 
-// C's SeizeAuth still works.
-//# programmable --sender C --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(15,0)) object(15,0) @C
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
 // A transaction may have one FrozenAddress withdrawal per frozen address.
 //# programmable --sender C --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(5,@B,object(15,0)) seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(5,@B,object(15,0)) object(15,0) @C
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));

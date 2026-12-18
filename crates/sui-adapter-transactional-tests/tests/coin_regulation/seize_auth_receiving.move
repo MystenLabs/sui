@@ -1,8 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A SeizeAuth authorizes a seize only as an input, never as a Receiving input. One sent to an
-// object's ID authorizes nothing, and its frozen address cannot be unfrozen while it exists.
+// A SeizeAuth authorizes a seize only as an input, never as a Receiving input, and a transaction
+// with a SeizeAuth input may not have Receiving inputs. One sent to an object's ID authorizes
+// nothing, and its frozen address cannot be unfrozen while it exists.
 
 //# init --accounts A B --addresses test=0x0 vault=0x0 shared=0x0
 
@@ -82,14 +83,15 @@ public fun new_vault(ctx: &mut TxContext) {
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 
-// Denied: a Receiving SeizeAuth authorizes no balance seize, whoever owns it.
+// Denied: a Receiving SeizeAuth authorizes no balance seize.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(13,0)) receiving(13,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(11,0)) receiving(11,0) @A
+// Denied: A's own SeizeAuth as an input bars the Receiving input.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(11,0)) object(11,0) receiving(13,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
+//> sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
 
 // Denied: a Receiving SeizeAuth does not lift the freeze of the shared coin's ID.
 //# programmable --sender A --inputs receiving(12,0) object(4,0) 1 @A
