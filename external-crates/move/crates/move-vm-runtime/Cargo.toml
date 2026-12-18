@@ -49,6 +49,7 @@ tempfile.workspace = true
 move-stdlib.workspace = true
 move-proc-macros.workspace = true
 insta.workspace = true
+static_assertions = "1.1.0"
 
 [lints.clippy]
 indexing_slicing = "warn"
