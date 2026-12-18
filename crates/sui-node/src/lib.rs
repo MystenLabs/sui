@@ -161,6 +161,7 @@ pub struct ValidatorComponents {
     validator_server_handle: Option<ValidatorGrpcServer>,
     validator_overload_monitor_handle: Option<JoinHandle<()>>,
     consensus_manager: Arc<ConsensusManager>,
+    consensus_start_handle: Option<JoinHandle<()>>,
     consensus_store_pruner: ConsensusStorePruner,
     consensus_adapter: Arc<ConsensusAdapter>,
     checkpoint_metrics: Arc<CheckpointMetrics>,
@@ -1648,6 +1649,40 @@ impl SuiNode {
         node_role: NodeRole,
         locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Result<ValidatorComponents> {
+        // If this node crashed after executing the final checkpoint of the current epoch and
+        // before persisting reconfiguration, do not start consensus or checkpoint building for
+        // the already-completed epoch. Replaying stale commits from the finished epoch races
+        // with reconfiguration and can re-execute transactions against already-advanced state.
+        let final_checkpoint_already_executed = checkpoint_store
+            .get_highest_executed_checkpoint()
+            .expect("Error loading highest executed checkpoint")
+            .is_some_and(|highest_executed| {
+                epoch_store.epoch() == highest_executed.epoch()
+                    && highest_executed.is_last_checkpoint_of_epoch()
+            });
+        if final_checkpoint_already_executed {
+            info!(
+                epoch = epoch_store.epoch(),
+                "Final checkpoint of epoch has already been executed; skipping consensus and checkpoint service startup until reconfiguration"
+            );
+            backpressure_manager.set_checkpoint_rebuild_pending(false);
+            if let Some(ctx) = &admission_queue {
+                ctx.rotate_for_epoch(epoch_store);
+            }
+            return Ok(ValidatorComponents {
+                validator_server_handle,
+                validator_overload_monitor_handle,
+                consensus_manager,
+                consensus_start_handle: None,
+                consensus_store_pruner,
+                consensus_adapter,
+                checkpoint_metrics,
+                sui_tx_validator_metrics,
+                admission_queue,
+                transaction_pool_context,
+            });
+        }
+
         let checkpoint_service = Self::build_checkpoint_service(
             config,
             consensus_adapter.clone(),
@@ -1737,7 +1772,7 @@ impl SuiNode {
         let replay_waiter = consensus_manager.replay_waiter();
 
         // Spawn consensus startup asynchronously to avoid blocking other components
-        tokio::spawn({
+        let consensus_start_handle = Some(tokio::spawn({
             let config = config.clone();
             let epoch_store = epoch_store.clone();
             let sui_tx_validator = SuiTxValidator::new(
@@ -1758,7 +1793,7 @@ impl SuiNode {
                     )
                     .await;
             }
-        });
+        }));
         info!("Spawning checkpoint service");
         let replay_waiter = if std::env::var("DISABLE_REPLAY_WAITER").is_ok() {
             None
@@ -1787,6 +1822,7 @@ impl SuiNode {
             validator_server_handle,
             validator_overload_monitor_handle,
             consensus_manager,
+            consensus_start_handle,
             consensus_store_pruner,
             consensus_adapter,
             checkpoint_metrics,
@@ -2283,6 +2319,7 @@ impl SuiNode {
                 validator_server_handle,
                 validator_overload_monitor_handle,
                 consensus_manager,
+                consensus_start_handle,
                 consensus_store_pruner,
                 consensus_adapter,
                 checkpoint_metrics,
@@ -2294,8 +2331,17 @@ impl SuiNode {
                 info!("Reconfiguring node (was running consensus).");
 
                 fail_point_async!("consensus_transaction_pool_reconfig_before_shutdown");
-                consensus_manager.shutdown().await;
-                info!("Consensus has shut down.");
+                if let Some(handle) = consensus_start_handle {
+                    if let Err(err) = handle.await {
+                        warn!("Consensus startup task failed before shutdown: {err:?}");
+                    }
+                    consensus_manager.shutdown().await;
+                    info!("Consensus has shut down.");
+                } else {
+                    info!(
+                        "Consensus was not started for already-completed epoch; skipping shutdown."
+                    );
+                }
 
                 // A node that left the committee must stop serving validator RPCs. The server
                 // owns per-epoch state (e.g. the admission queue), so leaving it running would
@@ -2479,7 +2525,12 @@ impl SuiNode {
     }
 
     async fn shutdown(&self) {
-        if let Some(validator_components) = &*self.validator_components.lock().await {
+        if let Some(validator_components) = &mut *self.validator_components.lock().await
+            && let Some(handle) = validator_components.consensus_start_handle.take()
+        {
+            if let Err(err) = handle.await {
+                warn!("Consensus startup task failed before shutdown: {err:?}");
+            }
             validator_components.consensus_manager.shutdown().await;
         }
         if let Some(context) = &self.transaction_pool_context {
