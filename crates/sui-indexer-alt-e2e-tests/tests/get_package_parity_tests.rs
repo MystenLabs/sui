@@ -14,6 +14,7 @@ use sui_indexer_alt_e2e_tests::OffchainCluster;
 use sui_indexer_alt_e2e_tests::OffchainClusterConfig;
 use sui_indexer_alt_framework::ingestion::ClientArgs;
 use sui_indexer_alt_framework::ingestion::ingestion_client::IngestionClientArgs;
+use sui_kv_rpc::KvRpcConfig;
 use sui_move_build::BuildConfig;
 use sui_move_build::CompiledPackage;
 use sui_rpc::field::FieldMask;
@@ -424,6 +425,9 @@ fn cursor_request(
 /// paged with page tokens and cursors in both orders, bounded by checkpoints; and the system
 /// packages at several checkpoints.
 ///
+/// kv-rpc runs with `enable-objects-v2`, so it loads every package from `objects_v2`, and the
+/// cluster runs without the `objects` table's pipelines.
+///
 /// The fullnode runs with pruning disabled, so both servers serve history from genesis and no
 /// read meets a pruning floor. kv-rpc follows the fullnode's checkpoints and is caught up to the
 /// fullnode's tip before the comparisons; no package is published after the upgrades, so reads
@@ -451,7 +455,13 @@ async fn test_move_package_service_matches_between_fullnode_and_kv_rpc() {
             },
             ..Default::default()
         },
-        OffchainClusterConfig::default(),
+        OffchainClusterConfig {
+            kv_rpc_config: KvRpcConfig {
+                enable_objects_v2: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         &Registry::new(),
     )
     .await

@@ -219,6 +219,7 @@ impl KvRpcServer {
             self.metrics.bigtable_limiter.clone(),
             operation,
         )
+        .with_objects_v2(self.alpha_features.objects_v2)
     }
 
     /// The context of an `operation` request served at `served_height`, reading through
