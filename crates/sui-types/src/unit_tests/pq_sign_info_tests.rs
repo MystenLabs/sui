@@ -57,7 +57,7 @@ fn setup_with<T: BcsSignable>(
         signatures.push(PqSignInfo::new_mldsa44(epoch, data, proof, index as u32, &key).unwrap());
     }
     (
-        PqCommittee::new(Arc::new(committee), public_keys, SAMPLED).unwrap(),
+        PqCommittee::new(Arc::new(committee), public_keys, SAMPLED, SALT).unwrap(),
         signatures,
     )
 }
@@ -69,6 +69,7 @@ impl PqCommittee {
             committee: self.committee.clone(),
             keys: self.keys.clone(),
             sampled_quorum,
+            salt: self.salt,
         }
     }
 }
@@ -818,7 +819,7 @@ fn mldsa44_keys_are_matched_by_name() {
         .collect();
     extra.extend(members);
     assert!(committee.committee().names().next() != extra.keys().next());
-    let with_extra = PqCommittee::new(committee.committee.clone(), extra, SAMPLED).unwrap();
+    let with_extra = PqCommittee::new(committee.committee.clone(), extra, SAMPLED, SALT).unwrap();
     certify(&committee, &signatures)
         .verify_secure(&data(), &with_extra)
         .unwrap();
@@ -835,7 +836,7 @@ fn without_keys(committee: &PqCommittee, missing: usize) -> PqCommittee {
         .skip(missing)
         .map(|(name, key)| (name, key.unwrap()))
         .collect();
-    PqCommittee::new(committee.committee.clone(), keys, SAMPLED).unwrap()
+    PqCommittee::new(committee.committee.clone(), keys, SAMPLED, SALT).unwrap()
 }
 
 #[test]
@@ -972,6 +973,50 @@ fn checkpoint_envelope() {
     }
 }
 
+#[test]
+fn subcommittee_depends_on_the_salt() {
+    let (committee, signatures) = setup();
+    let other = PqCommittee {
+        salt: CheckpointDigest::new([0xa5; 32]),
+        ..committee.with_quorum(SAMPLED)
+    };
+    let seats = |committee: &PqCommittee| {
+        (0..8)
+            .map(|seed| committee.subcommittee(seed).unwrap().seats().collect())
+            .collect::<Vec<Vec<_>>>()
+    };
+    assert_ne!(seats(&committee), seats(&other));
+
+    // A subcommittee drawn with another salt does not verify, even if it holds every member.
+    let every_seat = SampledQuorum {
+        size: 4,
+        threshold: 1,
+    };
+    let seed = (0..)
+        .find(|seed| {
+            other
+                .with_quorum(every_seat)
+                .subcommittee(*seed)
+                .unwrap()
+                .seats()
+                .count()
+                == 4
+        })
+        .unwrap();
+    let foreign = other.with_quorum(every_seat).subcommittee(seed).unwrap();
+    let cert = certify(&committee, &signatures);
+    let error = cert
+        .verify_secure_sampled(&data(), &committee, &foreign)
+        .unwrap_err();
+    assert!(
+        matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(e) if e.contains("salt")),
+        "{error:?}"
+    );
+}
+
+/// Every test committee draws with this salt, so that the pinned draws can be reproduced.
+const SALT: CheckpointDigest = CheckpointDigest::new([0x5a; 32]);
+
 const SAMPLED: SampledQuorum = SampledQuorum {
     size: 3,
     threshold: 2,
@@ -1035,7 +1080,7 @@ fn subcommittee_is_deterministic() {
 
     // The draw is part of the protocol, so it must not change.
     let small = committee.subcommittee(0).unwrap();
-    assert_eq!(small.seats().collect::<Vec<_>>(), vec![(1, 1), (2, 2)]);
+    assert_eq!(small.seats().collect::<Vec<_>>(), vec![(1, 1), (3, 2)]);
 }
 
 #[test]
@@ -1066,6 +1111,7 @@ fn sampled_quorum_must_be_valid() {
             committee.committee.clone(),
             BTreeMap::new(),
             SampledQuorum { size, threshold },
+            SALT,
         )
     };
     // The committee has 4 members.
@@ -1385,7 +1431,7 @@ fn subcommittee_draw_is_stable() {
         .unwrap();
     assert_eq!(
         subcommittee.seats().collect::<Vec<_>>(),
-        vec![(2, 8), (3, 24)]
+        vec![(2, 10), (3, 22)]
     );
     // The draw uses all 64 bits of the seed.
     let draw = |seed| {
@@ -1399,8 +1445,8 @@ fn subcommittee_draw_is_stable() {
             .seats()
             .collect::<Vec<_>>()
     };
-    assert_eq!(draw(0xF00D_0000_0000_0001), vec![(1, 3), (2, 7), (3, 22)]);
-    assert_eq!(draw(1), vec![(1, 5), (2, 6), (3, 21)]);
+    assert_eq!(draw(0xF00D_0000_0000_0001), vec![(1, 2), (2, 3), (3, 27)]);
+    assert_eq!(draw(1), vec![(1, 5), (2, 5), (3, 22)]);
 }
 
 #[test]
@@ -1487,7 +1533,7 @@ fn subcommittee_draw_is_stable_for_large_committee() {
         })
         .collect();
     let (committee, _) = Committee::new_simple_test_committee_with_normalized_voting_power(weights);
-    let committee = PqCommittee::new(Arc::new(committee), BTreeMap::new(), SAMPLED).unwrap();
+    let committee = PqCommittee::new(Arc::new(committee), BTreeMap::new(), SAMPLED, SALT).unwrap();
     let subcommittee = committee
         .with_quorum(SampledQuorum {
             size: 4096,
@@ -1504,7 +1550,7 @@ fn subcommittee_draw_is_stable_for_large_committee() {
     let digest = Hex::encode(Blake2b256::digest(bcs::to_bytes(&(stakes, seats)).unwrap()).digest);
     assert_eq!(
         digest,
-        "abf4805a43c3714a3cf3ae4f777a4b83bb6f08dc8c22eb3d7919043bcd5d1f40"
+        "009463e519e45dd971a9b57beaabdb9a79a5a00be666fc2ff6a88de06336cd41"
     );
 }
 
@@ -1672,7 +1718,7 @@ fn subcommittee_rejects_committee_without_valid_stake() {
             .map(|(name, _)| *name)
             .zip_debug_eq(stakes)
             .collect();
-        let error = PqCommittee::new(Arc::new(members), BTreeMap::new(), quorum)
+        let error = PqCommittee::new(Arc::new(members), BTreeMap::new(), quorum, SALT)
             .unwrap()
             .subcommittee(0)
             .unwrap_err();
@@ -1694,7 +1740,7 @@ fn subcommittee_draw_uses_total_stake() {
         .map(|(name, _)| *name)
         .zip_debug_eq([3, 5, 0, 11])
         .collect();
-    let subcommittee = PqCommittee::new(Arc::new(members), BTreeMap::new(), SAMPLED)
+    let subcommittee = PqCommittee::new(Arc::new(members), BTreeMap::new(), SAMPLED, SALT)
         .unwrap()
         .with_quorum(SampledQuorum {
             size: 16,
@@ -1704,7 +1750,7 @@ fn subcommittee_draw_uses_total_stake() {
         .unwrap();
     assert_eq!(
         subcommittee.seats().collect::<Vec<_>>(),
-        vec![(0, 1), (1, 5), (3, 10)]
+        vec![(0, 1), (1, 2), (3, 13)]
     );
 }
 
@@ -1715,14 +1761,14 @@ fn one_signer_can_hold_the_threshold() {
         size: 3,
         threshold: 2,
     };
+    // The seed must give one member two seats and leave out a member after it.
     let seed = (0..)
         .find(|seed| {
-            committee
-                .with_quorum(quorum)
-                .subcommittee(*seed)
-                .unwrap()
-                .seats()
-                .any(|(_, seats)| seats >= 2)
+            let subcommittee = committee.with_quorum(quorum).subcommittee(*seed).unwrap();
+            let seats: BTreeMap<u32, u32> = subcommittee.seats().collect();
+            seats.iter().any(|(index, count)| {
+                *count >= 2 && (index + 1..4).any(|later| !seats.contains_key(&later))
+            })
         })
         .unwrap();
     let subcommittee = committee.with_quorum(quorum).subcommittee(seed).unwrap();
@@ -1865,6 +1911,8 @@ fn next_committee_comes_from_last_checkpoint() {
 
     let next = summary.next_epoch_pq_committee().unwrap().unwrap();
     assert_eq!(next.sampled_quorum(), rule);
+    // The digest of the checkpoint that commits to the committee salts its draws.
+    assert_eq!(next.salt, summary.digest());
     assert_eq!(next.committee().epoch(), 1);
     assert_eq!(
         next.committee().voting_rights,

@@ -18,6 +18,7 @@ use crate::crypto::{
     Authenticator, BcsSignable, Signable, Signer, ToFromBytes, VALIDATOR_MLDSA44_FLAG,
     VerifyingKey, default_hash,
 };
+use crate::digests::CheckpointDigest;
 use crate::error::{SuiError, SuiErrorKind, SuiResult};
 use crate::sui_serde::{Readable, SuiBitmap};
 use fastcrypto::encoding::Base64;
@@ -48,6 +49,9 @@ pub struct PqCommittee {
     keys: Vec<Option<MLDSA44PublicKey>>,
     /// This is the rule that `subcommittee` draws with.
     sampled_quorum: SampledQuorum,
+    /// Every draw hashes this, so that the seats of future checkpoints are unknown until the keys of
+    /// the committee are final. It is the digest of the checkpoint that committed to this committee.
+    salt: CheckpointDigest,
 }
 
 impl PqCommittee {
@@ -59,6 +63,7 @@ impl PqCommittee {
         committee: Arc<Committee>,
         mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
         sampled_quorum: SampledQuorum,
+        salt: CheckpointDigest,
     ) -> SuiResult<Self> {
         sampled_quorum.check(committee.num_members())?;
         let keys = committee.names().map(|name| keys.remove(name)).collect();
@@ -66,6 +71,7 @@ impl PqCommittee {
             committee,
             keys,
             sampled_quorum,
+            salt,
         })
     }
 
@@ -176,13 +182,21 @@ impl PqCommittee {
             ))
             .into()
         );
+        fp_ensure!(
+            subcommittee.salt == self.salt,
+            SuiErrorKind::InvalidCommittee(format!(
+                "the subcommittee is drawn with salt {}, but the committee has salt {}",
+                subcommittee.salt, self.salt
+            ))
+            .into()
+        );
         Ok(())
     }
 
     /// Draws the seats of `sampled_quorum` from the members in proportion to stake, with
     /// replacement, so one member can hold several seats. A member without an ML-DSA-44 key can be
     /// drawn, and its seats can never sign. The draw depends only on the committee's stakes, the
-    /// number of seats and `seed`. Checkpoints use their sequence number as the seed.
+    /// number of seats, the salt and `seed`. Checkpoints use their sequence number as the seed.
     pub fn subcommittee(&self, seed: u64) -> SuiResult<Subcommittee> {
         let quorum = self.sampled_quorum;
         // A deserialized committee skips the check that stakes sum to 10000.
@@ -208,6 +222,7 @@ impl PqCommittee {
         for draw in 0..quorum.size {
             let mut hasher = Blake2b256::default();
             hasher.update(SUBCOMMITTEE_DOMAIN);
+            hasher.update(self.salt.inner());
             hasher.update(seed.to_le_bytes());
             hasher.update(draw.to_le_bytes());
             let digest = hasher.finalize().digest;
@@ -218,6 +233,7 @@ impl PqCommittee {
         }
         Ok(Subcommittee {
             epoch: self.committee.epoch(),
+            salt: self.salt,
             seed,
             seats,
             threshold: quorum.threshold,
@@ -241,12 +257,14 @@ const SUBCOMMITTEE_DOMAIN: &[u8] = b"sui-pq-subcommittee";
 /// stake, every signer must hold a seat. The last checkpoint of an epoch commits to the rule
 /// of the next epoch in `PQCommittee`.
 ///
-/// The seed is predictable, so a minority of stake can hold `threshold` seats for some messages.
-/// A reader of checkpoints must verify them in order through the hash chain, so that only the
-/// sequence numbers of real checkpoints are seeds. One certificate gives only a probabilistic
-/// guarantee. A checkpoint commits to every
-/// checkpoint before it, so a reader that needs a stronger guarantee waits for more certified
-/// checkpoints.
+/// A minority of stake holds `threshold` seats for some messages, so one certificate gives only a
+/// probabilistic guarantee. The salt makes the draws unknown until the committee's keys are final,
+/// so a minority cannot choose its place in the committee order to gain seats. A reader of
+/// checkpoints must verify them in order through the hash chain, so that only the sequence numbers
+/// of real checkpoints are seeds. A checkpoint commits to every checkpoint before it, so a reader
+/// that needs finality waits until the distinct signers of the certificates from a checkpoint onward
+/// hold the quorum threshold of stake. A forged chain has only byzantine signers, so it never
+/// reaches that threshold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampledQuorum {
     pub size: u32,
@@ -280,6 +298,7 @@ pub struct Subcommittee {
     /// sum to the size of the `SampledQuorum`.
     seats: BTreeMap<u32, u32>,
     threshold: u32,
+    salt: CheckpointDigest,
 }
 
 impl Subcommittee {

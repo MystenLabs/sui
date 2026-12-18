@@ -352,10 +352,14 @@ pub struct PQCommittee {
 }
 
 impl PQCommittee {
-    /// `committee` must be the committee of the `next_epoch_committee` that this was committed with.
-    /// A key of an unknown signature scheme counts as missing. A certificate with a signature of
+    /// `committee` must be the committee of the `next_epoch_committee` that this was committed with,
+    /// and `salt` must be the digest of the checkpoint that committed to it. A key of an unknown signature scheme counts as missing. A certificate with a signature of
     /// that scheme fails to verify, so readers must know a scheme before validators sign with it.
-    pub fn to_pq_committee(&self, committee: Arc<Committee>) -> SuiResult<PqCommittee> {
+    pub fn to_pq_committee(
+        &self,
+        committee: Arc<Committee>,
+        salt: CheckpointDigest,
+    ) -> SuiResult<PqCommittee> {
         fp_ensure!(
             self.public_keys.len() == committee.num_members(),
             SuiErrorKind::InvalidCommittee(format!(
@@ -390,6 +394,7 @@ impl PQCommittee {
                 size: self.subcommittee_size,
                 threshold: self.subcommittee_threshold,
             },
+            salt,
         )
     }
 }
@@ -585,7 +590,9 @@ impl CheckpointSummary {
             next_epoch,
             end_of_epoch.next_epoch_committee.iter().cloned().collect(),
         );
-        pq_committee.to_pq_committee(Arc::new(committee)).map(Some)
+        pq_committee
+            .to_pq_committee(Arc::new(committee), self.digest())
+            .map(Some)
     }
 
     /// The subcommittee of a checkpoint is drawn with its sequence number as the seed. A mismatch is
@@ -791,8 +798,9 @@ impl PqCertifiedCheckpointSummary {
     /// `subcommittee` must be drawn with the sequence number of the checkpoint as the seed. The
     /// caller must verify checkpoints in order through the hash chain, and must not verify a single
     /// summary on its own. A forger chooses the sequence number of a summary, so it could search for
-    /// one where its stake holds the threshold of seats. The last checkpoint of an epoch needs the quorum threshold of stake, because it names the next
-    /// committee. A forged next committee could certify every later checkpoint, so waiting for
+    /// one where its stake holds the threshold of seats. See `SampledQuorum` for the guarantee of a
+    /// certificate. The last checkpoint of an epoch needs the quorum threshold of stake, because it
+    /// names the next committee. A forged next committee could certify every later checkpoint, so waiting for
     /// later checkpoints would not detect the forgery.
     pub fn verify_authority_signatures_sampled(
         &self,
