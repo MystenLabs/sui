@@ -4994,8 +4994,8 @@ async fn pages_that_replace_timed_out_contents_count_once() {
 }
 
 /// A failed paginated download leaves its progress to the next attempt, which requests the contents
-/// again and resumes with the stored transactions and pages of at least the resumed minimum. The progress is forgotten when
-/// the download finishes.
+/// again and resumes with the stored transactions, pages of at least the resumed minimum, and the
+/// time of the earlier requests. The progress is forgotten when the download finishes.
 #[tokio::test]
 async fn paginated_progress_carries_over_to_the_next_attempt() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -5033,6 +5033,7 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
         assert_eq!(progress.next, 2);
         assert_eq!(progress.max_items, super::MIN_RESUMED_PAGE_ITEMS);
         assert!(progress.contents.is_none());
+        assert!(progress.elapsed >= Duration::from_secs(1));
     }
 
     client.network.connect(good.local_addr()).await.unwrap();
@@ -5040,11 +5041,10 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
     for _ in 0..4 {
         running.increment_count();
     }
-    assert!(
-        super::get_paginated_checkpoint_contents(&fetch, &client.store)
-            .await
-            .is_some()
-    );
+    let elapsed = super::get_paginated_checkpoint_contents(&fetch, &client.store)
+        .await
+        .unwrap();
+    assert!(elapsed >= Duration::from_secs(1));
     // The peer sends one transaction per page, so the remaining 3 transactions take 3 pages.
     assert_eq!(running.congestion.state.lock().unwrap().successes, 3);
     assert!(running.paginated.lock().unwrap().get(&1).is_none());

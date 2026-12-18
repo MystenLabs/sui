@@ -253,7 +253,8 @@ pub struct StateSyncConfig {
     /// If the anemo config sets a shorter outbound request timeout, or the serving peer sets a
     /// shorter inbound one, that timeout ends requests earlier and limits how far timeouts grow.
     ///
-    /// If unspecified, this will default to `60,000` milliseconds.
+    /// If unspecified, this will default to `60,000` milliseconds. A value below the minimum timeout
+    /// is raised to the minimum timeout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_timeout_max_ms: Option<u64>,
 
@@ -417,9 +418,12 @@ impl StateSyncConfig {
 
     pub fn checkpoint_content_timeout_max(&self) -> Duration {
         const DEFAULT: Duration = Duration::from_secs(60);
-        self.checkpoint_content_timeout_max_ms
+        let max = self
+            .checkpoint_content_timeout_max_ms
             .map(Duration::from_millis)
-            .unwrap_or(DEFAULT)
+            .unwrap_or(DEFAULT);
+        self.checkpoint_content_timeout_min_ms
+            .map_or(max, |min| max.max(Duration::from_millis(min)))
     }
 
     pub fn peer_scoring_window(&self) -> Duration {
@@ -766,6 +770,23 @@ mod tests {
         assert_eq!(
             hedge_delay_for(Some(500), NodeRole::Validator),
             Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn checkpoint_content_timeout_max_is_at_least_the_min() {
+        let config = StateSyncConfig {
+            checkpoint_content_timeout_min_ms: Some(20_000),
+            checkpoint_content_timeout_max_ms: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.checkpoint_content_timeout_max(),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            config.checkpoint_content_timeout_min(),
+            Duration::from_secs(20)
         );
     }
 }

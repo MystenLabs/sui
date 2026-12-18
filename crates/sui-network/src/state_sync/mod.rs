@@ -219,8 +219,8 @@ pub(super) struct PeerScore {
     /// slow-peer probe (see [`SLOW_PEER_PROBE_INTERVAL`]).
     requests_since_probe: u32,
     failures: VecDeque<Instant>,
-    /// When the peer last delivered checkpoint contents or a page of them. `successes` also holds
-    /// answers to other requests.
+    /// Records when the peer last delivered checkpoint contents or a page of them. `successes` also
+    /// holds answers to other requests.
     last_content_success: Option<Instant>,
     window: Duration,
     failure_rate: f64,
@@ -2321,8 +2321,8 @@ struct RunningDownloads {
     room: Notify,
     congestion: ContentCongestion,
     start_timeout: StartTimeout,
-    /// The progress that the next paginated download of a checkpoint resumes from, if an earlier
-    /// one failed. It holds the next transaction and the page size, not the contents.
+    /// Holds the progress that the next paginated download of a checkpoint resumes from, if an
+    /// earlier one failed. It holds the next transaction and the page size, not the contents.
     paginated: Mutex<HashMap<CheckpointSequenceNumber, PaginatedProgress>>,
     metrics: Metrics,
 }
@@ -2503,7 +2503,7 @@ struct CongestionState {
     timeouts: u64,
 }
 
-/// The state of the congestion limit when a request was sent.
+/// Records the state of the congestion limit when a request is sent.
 #[derive(Clone, Copy, Debug)]
 struct RequestMark {
     start: Instant,
@@ -2607,13 +2607,13 @@ impl ContentCongestion {
     }
 }
 
-/// The timeouts that recent responses needed, relative to the size-based timeout of their
+/// Tracks the timeouts that recent responses needed, relative to the size-based timeout of their
 /// checkpoints. New downloads start with the timeout that at least a quarter of recent responses
 /// needed, so that they do not repeat the timeouts that earlier downloads went through.
 #[derive(Default)]
 struct StartTimeout {
-    /// The time of each recent response, and the timeout it needed divided by its checkpoint's
-    /// size-based timeout. A response within the size-based timeout records zero.
+    /// Holds the time of each recent response, and the timeout it needed divided by its
+    /// checkpoint's size-based timeout. A response within the size-based timeout records zero.
     responses: Mutex<VecDeque<(Instant, f64)>>,
 }
 
@@ -2666,7 +2666,7 @@ impl StartTimeout {
 struct ContentResponse {
     peer_id: PeerId,
     mark: Option<RequestMark>,
-    /// Whether the peer had recent successes when the request was sent.
+    /// Records whether the peer had recent successes when the request was sent.
     had_successes: bool,
     elapsed: Duration,
     timeout: Duration,
@@ -2688,14 +2688,14 @@ enum FullContentsDownload {
 /// Downloads the contents of one checkpoint from peers.
 struct ContentFetch<'a> {
     network: &'a anemo::Network,
-    /// Upper bound for the timeout of a request, which doubles after a request timed out.
+    /// Bounds the timeout of a request, which doubles after a request timed out.
     max_timeout: Duration,
     /// The next request's timeout is at least twice this. See [`Self::record_expired_timeout`].
     largest_expired_timeout: Mutex<Duration>,
     /// This is true once requests to two peers with recent successes timed out after
     /// `max_timeout`. Full contents from another peer are then unlikely to arrive in time.
     too_slow_for_full_contents: AtomicBool,
-    /// The peers with recent successes whose requests timed out after `max_timeout`.
+    /// Holds the peers with recent successes whose requests timed out after `max_timeout`.
     expired_at_max_timeout: Mutex<HashSet<PeerId>>,
     /// This is `None` in tests that call the download directly.
     running: Option<&'a RunningDownloads>,
@@ -3576,7 +3576,7 @@ where
 /// checkpoint of any size, and never holds all of its transactions in memory. A peer that
 /// fails is replaced by the next one, which resumes where the failed peer stopped. If every peer
 /// fails, the next download of the checkpoint resumes there too. Returns the time that the
-/// successful requests of this download took if it finished.
+/// successful requests of this and earlier attempts took if it finished.
 async fn get_paginated_checkpoint_contents<S: WriteStore>(
     fetch: &ContentFetch<'_>,
     store: &S,
@@ -3594,7 +3594,6 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         elapsed: Duration::ZERO,
     });
     progress.last_page_len = None;
-    progress.elapsed = Duration::ZERO;
     // A peer whose full contents request expired after the maximum timeout may have stopped
     // answering, so it is asked last.
     let expired = fetch.expired_at_max_timeout.lock().unwrap().clone();
@@ -3772,22 +3771,22 @@ async fn get_paginated_checkpoint_contents_from_peer<S: WriteStore>(
 /// may take longer only if half the configured maximum timeout is longer.
 const MAX_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The fewest transactions per page that a paginated download starts with when it resumes after a
-/// failed attempt.
+/// A paginated download that resumes after a failed attempt requests at least this many
+/// transactions per page.
 const MIN_RESUMED_PAGE_ITEMS: u64 = 64;
 
-/// State of a paginated contents download, kept across peers and across attempts.
+/// Tracks a paginated contents download across peers and across attempts.
 struct PaginatedProgress {
-    /// The checkpoint's contents, once downloaded and verified.
+    /// Holds the checkpoint's contents once they are downloaded and verified.
     contents: Option<CheckpointContents>,
-    /// Index of the first transaction not yet stored.
+    /// Holds the index of the first transaction that is not stored yet.
     next: u64,
-    /// Most transactions to request in one page. The server also limits each page by bytes.
-    /// Halved after a page fails, so that pages too large to arrive in time get smaller.
+    /// Limits the number of transactions requested in one page. The server also limits each page by
+    /// bytes. It is halved after a page fails, so that pages too large to arrive in time get smaller.
     max_items: u64,
-    /// Length of the last page received.
+    /// Holds the length of the last page received.
     last_page_len: Option<u64>,
-    /// Total time of the requests that succeeded.
+    /// Holds the total time of the requests that succeeded, across attempts.
     elapsed: Duration,
 }
 

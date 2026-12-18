@@ -51,11 +51,11 @@ impl ContentRequestOutcome {
     }
 }
 
-/// The kind of a checkpoint contents request, for counting timeouts.
+/// Names the kind of a checkpoint contents request when timeouts are counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ContentRequestType {
     FullContents,
-    /// A request of the paginated download.
+    /// The paginated download sends this request.
     Page,
 }
 
@@ -74,11 +74,11 @@ pub(super) enum HedgeEvent {
     /// A hedge request was sent.
     Sent,
     /// A hedge request was sent early because a peer that hadn't been asked yet is expected to
-    /// answer sooner than the request in flight. Also counted in `Sent`.
+    /// answer sooner than the request in flight. It is also counted in `Sent`.
     SentToCloserPeer,
     /// A hedge request was sent early because the request in flight is to a peer that is slow
     /// from this node and a peer that isn't slow and hadn't been asked yet has the checkpoint.
-    /// Also counted in `Sent`.
+    /// It is also counted in `Sent`.
     SentAroundSlowPeer,
     /// The checkpoint's contents came from a hedge request.
     Won,
