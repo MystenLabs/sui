@@ -238,7 +238,7 @@ impl ConsensusManager {
         let client = Arc::new(LazyMysticetiClient::new());
         let (consumer_monitor_sender, _) = broadcast::channel(1);
         let protocol_keypair = if node_role.is_validator() {
-            Some(ProtocolKeyPair::new(node_config.worker_key_pair().copy()))
+            Some(node_config.consensus_protocol_key_pair())
         } else {
             None
         };
@@ -276,10 +276,15 @@ impl ConsensusManager {
         let protocol_config = epoch_store.protocol_config();
         let consensus_protocol_config = to_consensus_protocol_config(protocol_config);
         let system_state = epoch_store.epoch_start_state();
-        let committee = if consensus_protocol_config.enable_v3() {
-            apply_v3_threshold_overrides(system_state.get_consensus_committee())
+        let committee = if protocol_config.consensus_pq_block_signatures() {
+            system_state.get_consensus_committee_with_pq_block_keys()
         } else {
             system_state.get_consensus_committee()
+        };
+        let committee = if consensus_protocol_config.enable_v3() {
+            apply_v3_threshold_overrides(committee)
+        } else {
+            committee
         };
 
         // Ensure start() is not called twice.

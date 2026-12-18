@@ -18,6 +18,9 @@ use fastcrypto::{
     hash::{Blake2b256, HashFunction},
     traits::{KeyPair as _, Signer as _, ToFromBytes as _, VerifyingKey as _},
 };
+use fastcrypto_pq::fndsa512::{
+    FNDSA512_SIGNATURE_LENGTH, FNDSA512KeyPair, FNDSA512PublicKey, FNDSA512Signature,
+};
 use serde::{Deserialize, Serialize};
 use shared_crypto::intent::INTENT_PREFIX_LENGTH;
 
@@ -105,8 +108,18 @@ impl Clone for NetworkKeyPair {
 /// Protocol key is used for signing blocks and verifying block signatures.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProtocolPublicKey(ed25519::Ed25519PublicKey);
-pub struct ProtocolKeyPair(ed25519::Ed25519KeyPair);
+/// The Ed25519 protocol key, and the FN-DSA-512 key that goes with it, if the node has one.
+pub struct ProtocolKeyPair(ed25519::Ed25519KeyPair, Option<PqProtocolKeyPair>);
 pub struct ProtocolKeySignature(ed25519::Ed25519Signature);
+
+/// FN-DSA-512 key that goes with the protocol key. An authority with such a key on record signs
+/// each of its blocks with both keys.
+pub struct PqProtocolKeyPair(FNDSA512KeyPair);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqProtocolPublicKey(FNDSA512PublicKey);
+
+pub struct PqProtocolKeySignature(FNDSA512Signature);
 
 impl ProtocolPublicKey {
     pub fn new(key: ed25519::Ed25519PublicKey) -> Self {
@@ -128,11 +141,20 @@ impl ProtocolPublicKey {
 
 impl ProtocolKeyPair {
     pub fn new(keypair: ed25519::Ed25519KeyPair) -> Self {
-        Self(keypair)
+        Self(keypair, None)
     }
 
     pub fn generate<R: rand::Rng + fastcrypto::traits::AllowedRng>(rng: &mut R) -> Self {
-        Self(ed25519::Ed25519KeyPair::generate(rng))
+        Self(ed25519::Ed25519KeyPair::generate(rng), None)
+    }
+
+    pub fn with_pq_key(mut self, pq_key: Option<PqProtocolKeyPair>) -> Self {
+        self.1 = pq_key;
+        self
+    }
+
+    pub fn pq_key(&self) -> Option<&PqProtocolKeyPair> {
+        self.1.as_ref()
     }
 
     pub fn public(&self) -> ProtocolPublicKey {
@@ -146,17 +168,85 @@ impl ProtocolKeyPair {
 
 impl Clone for ProtocolKeyPair {
     fn clone(&self) -> Self {
-        Self(self.0.copy())
+        Self(self.0.copy(), self.1.clone())
     }
 }
 
 impl ProtocolKeySignature {
+    pub const LENGTH: usize = ed25519::ED25519_SIGNATURE_LENGTH;
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         Ok(Self(ed25519::Ed25519Signature::from_bytes(bytes)?))
     }
 
     pub fn to_bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+}
+
+impl PqProtocolKeyPair {
+    pub fn new(keypair: FNDSA512KeyPair) -> Self {
+        Self(keypair)
+    }
+
+    pub fn generate<R: fastcrypto::traits::AllowedRng>(rng: &mut R) -> Self {
+        Self(FNDSA512KeyPair::generate(rng))
+    }
+
+    pub fn public(&self) -> PqProtocolPublicKey {
+        PqProtocolPublicKey(self.0.public().clone())
+    }
+
+    pub fn sign(&self, message: &[u8]) -> PqProtocolKeySignature {
+        PqProtocolKeySignature(self.0.sign(message))
+    }
+}
+
+impl Clone for PqProtocolKeyPair {
+    fn clone(&self) -> Self {
+        Self(self.0.copy())
+    }
+}
+
+impl PqProtocolPublicKey {
+    pub fn new(key: FNDSA512PublicKey) -> Self {
+        Self(key)
+    }
+
+    pub fn verify(
+        &self,
+        message: &[u8],
+        signature: &PqProtocolKeySignature,
+    ) -> Result<(), FastCryptoError> {
+        self.0.verify(message, &signature.0)
+    }
+
+    pub fn to_bytes(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+// The node logs the committee at the start of each epoch, and a key is 897 bytes.
+impl std::fmt::Debug for PqProtocolPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digest = Blake2b256::digest(self.to_bytes());
+        write!(
+            f,
+            "PqProtocolPublicKey(blake2b256 {})",
+            Base64::encode(digest)
+        )
+    }
+}
+
+impl PqProtocolKeySignature {
+    pub const LENGTH: usize = FNDSA512_SIGNATURE_LENGTH;
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
+        Ok(Self(FNDSA512Signature::from_bytes(bytes)?))
+    }
+
+    pub fn to_bytes(&self) -> &[u8] {
+        self.0.as_ref()
     }
 }
 

@@ -6,6 +6,7 @@ use camino::Utf8PathBuf;
 use clap::Parser;
 use fastcrypto::encoding::{Encoding, Hex};
 use std::path::PathBuf;
+use sui_config::node::WorkerKeyPair;
 use sui_config::{SUI_GENESIS_FILENAME, genesis::UnsignedGenesis};
 use sui_genesis_builder::Builder;
 use sui_types::multiaddr::Multiaddr;
@@ -130,7 +131,8 @@ pub fn run(cmd: Ceremony) -> Result<()> {
             let mut builder = Builder::load(&dir)?;
             let keypair: AuthorityKeyPair = read_authority_keypair_from_file(validator_key_file)?;
             let account_keypair: SuiKeyPair = read_keypair_from_file(account_key_file)?;
-            let worker_keypair: NetworkKeyPair = read_network_keypair_from_file(worker_key_file)?;
+            let worker_keypair: NetworkKeyPair =
+                WorkerKeyPair::read_from_file(&worker_key_file)?.into_ed25519();
             let network_keypair: NetworkKeyPair = read_network_keypair_from_file(network_key_file)?;
             let pop = generate_proof_of_possession(&keypair, (&account_keypair.public()).into());
             builder = builder.add_validator(

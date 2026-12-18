@@ -513,8 +513,12 @@ impl SuiNode {
             prober_config.validate()?;
         }
         config.consensus_transaction_pool.validate()?;
-        // Reads the seed, so a bad one panics here and not when the node joins the committee.
+        // Reads the seed, and the worker key of a validator, so a bad one panics here and not
+        // when the node joins the committee. A full node does not use its worker key.
         let _ = config.pq_network_key();
+        if config.intended_node_role().is_validator() {
+            let _ = config.worker_key_pair.keypair();
+        }
 
         let mut config = config.clone();
         if config.supported_protocol_versions.is_none() {

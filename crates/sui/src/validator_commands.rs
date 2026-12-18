@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+use sui_config::node::WorkerKeyPair;
 use sui_genesis_builder::validator_info::GenesisValidatorInfo;
 use url::{ParseError, Url};
 
@@ -326,7 +327,7 @@ impl SuiValidatorCommand {
                     read_authority_keypair_from_file(protocol_key_file_name)?;
                 let account_keypair: SuiKeyPair = read_keypair_from_file(account_key_file_name)?;
                 let worker_keypair: NetworkKeyPair =
-                    read_network_keypair_from_file(worker_key_file_name)?;
+                    WorkerKeyPair::read_from_file(&worker_key_file_name)?.into_ed25519();
                 let network_keypair: NetworkKeyPair =
                     read_network_keypair_from_file(network_key_file_name)?;
                 let pop =
@@ -1353,8 +1354,12 @@ async fn update_metadata(
         }
         MetadataUpdate::WorkerPubKey { file } => {
             let _status = check_status(context, HashSet::from([Pending, Active])).await?;
-            let worker_pub_key: NetworkPublicKey =
-                read_network_keypair_from_file(file)?.public().clone();
+            // The file can hold an Ed25519 + FN-DSA-512 worker key. The worker key on chain is
+            // its Ed25519 half.
+            let worker_pub_key: NetworkPublicKey = WorkerKeyPair::read_from_file(&file)?
+                .ed25519()
+                .public()
+                .clone();
             let args = vec![CallArg::Pure(
                 bcs::to_bytes(&worker_pub_key.as_bytes().to_vec()).unwrap(),
             )];
