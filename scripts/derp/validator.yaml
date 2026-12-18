@@ -1,0 +1,33 @@
+# Copyright (c) Mysten Labs, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# genesis.py merges this into each validator's config from `sui genesis`. It is
+# sui-operations' overlays/common.yaml, with paths relative to the host's
+# directory instead of the container's /opt/sui.
+network-address: /ip4/0.0.0.0/tcp/8080/http
+metrics-address: 0.0.0.0:9184
+json-rpc-address: 0.0.0.0:9000
+admin-interface-port: 1337
+genesis:
+  genesis-file-location: genesis.blob
+db-path: db/authorities_db
+consensus-config:
+  db-path: db/consensus_db
+  parameters:
+    observer:
+      server_port: 8085
+expensive-safety-check-config:
+  enable-epoch-sui-conservation-check: false
+  enable-deep-per-tx-sui-conservation-check: false
+  force-disable-epoch-sui-conservation-check: false
+  enable-state-consistency-check: false
+  force-disable-state-consistency-check: false
+  enable-move-vm-paranoid-checks: false
+# The cluster has no internet, and each failed JWK fetch loads the macOS
+# keychain's certificates, which is slow under DERP.
+zklogin-oauth-providers:
+  Unknown: []
+# As in sui-operations' Antithesis genesis (_DISABLE_ANEMO_RATE_LIMIT in generate.py).
+p2p-config:
+  anemo-config:
+    inbound-connection-rate-limit-per-ip: 0
