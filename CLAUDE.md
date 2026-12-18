@@ -141,6 +141,22 @@ Note in the PR description which downstream consumers were updated.
 
 When opening or updating a PR in this repo, always invoke the `/send-pr` skill.
 
+### Messages on pull requests
+
+An agent that posts a message on a pull request must start the message with the robot emoji (🤖)
+and a space. The rule covers top-level comments, review bodies, inline review comments, and
+replies in review threads, including edits of an earlier message. It applies to every tool that
+posts the message, such as `gh pr comment`, `gh pr review`, or the GitHub API, and to every
+account the agent posts from, including a human's account. The prefix tells readers that an agent
+wrote the message and not a human.
+
+If a skill requires a hidden marker line at the start of the message, such as
+`<!-- review-approver -->`, keep the marker first and start the first visible line with the
+emoji. The rule does not cover PR titles, PR descriptions, or commit messages.
+
+The root `AGENTS.md` states the same rule for agents that do not read this file. Keep the two
+copies in sync.
+
 ### Prose (including code comments)
 
 1. Prose should almost always be sentances that have a noun and a verb.
