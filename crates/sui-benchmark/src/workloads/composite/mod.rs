@@ -10,6 +10,7 @@ mod receive;
 mod shared_deletion;
 mod upgrade;
 
+use crate::account_key::{AccountKeys, AccountRole};
 use derive_more::Add;
 use mysten_common::random::get_rng;
 use mysten_common::{assert_reachable, assert_sometimes, debug_fatal};
@@ -65,7 +66,7 @@ use sui_types::accumulator_root::AccumulatorValue;
 use sui_types::balance::Balance;
 use sui_types::base_types::{FullObjectRef, ObjectID, ObjectRef, SequenceNumber, SuiAddress};
 use sui_types::coin_reservation::ParsedObjectRefWithdrawal;
-use sui_types::crypto::{AccountKeyPair, Signature, Signer, SuiKeyPair, get_key_pair};
+use sui_types::crypto::{Signature, Signer, SuiKeyPair, get_key_pair};
 use sui_types::digests::TransactionDigest;
 use sui_types::gas_coin::GAS;
 use sui_types::multisig::MultiSigPublicKey;
@@ -649,7 +650,7 @@ pub struct CompositePayload {
     sponsor: Option<Sponsor>,
     multisig: Option<MultisigAccount>,
     /// The account whose address balance pays for this payload's bare lifecycle txs.
-    lifecycle_gas: Option<(SuiAddress, Arc<AccountKeyPair>)>,
+    lifecycle_gas: Option<(SuiAddress, Arc<SuiKeyPair>)>,
     /// True if the current batch has a gasless tx. Every tx in a soft bundle must have the
     /// same gas price, so such a batch is submitted tx by tx.
     direct_submission: bool,
@@ -683,14 +684,14 @@ enum AliasRevokeCycleState {
 
 /// Per-payload alias setup data produced during init:
 /// (alias_address, alias_keypair, address_aliases_object_id, address_aliases_initial_shared_version).
-type AliasInitInfo = (SuiAddress, Arc<AccountKeyPair>, ObjectID, SequenceNumber);
+type AliasInitInfo = (SuiAddress, Arc<SuiKeyPair>, ObjectID, SequenceNumber);
 
 /// Per-payload alias state used at runtime to drive alias-signed transactions and
 /// the revoke/re-add cycle.
 #[derive(Debug)]
 struct AliasState {
     alias_address: SuiAddress,
-    alias_keypair: Arc<AccountKeyPair>,
+    alias_keypair: Arc<SuiKeyPair>,
     address_aliases_id: ObjectID,
     address_aliases_initial_shared_version: SequenceNumber,
     cycle_state: AliasRevokeCycleState,
@@ -774,7 +775,7 @@ impl MultisigAccount {
 /// The gas owner of a sponsored tx. `op` is recorded in the tx's `OperationSet`.
 struct TxSponsor {
     address: SuiAddress,
-    keypair: Arc<AccountKeyPair>,
+    keypair: Arc<SuiKeyPair>,
     op: Option<&'static str>,
 }
 
@@ -782,7 +783,7 @@ struct TxSponsor {
 #[derive(Clone)]
 struct Sponsor {
     address: SuiAddress,
-    keypair: Arc<AccountKeyPair>,
+    keypair: Arc<SuiKeyPair>,
     /// The sponsor's own gas. A sponsored tx paid with one of these coins updates the coin's
     /// version here, and it can conflict with the sponsor's own txs on that coin.
     gas: Arc<Mutex<MultiGas>>,
@@ -939,7 +940,7 @@ impl CompositePayload {
         &mut self,
         mut tx_builder: TestTransactionBuilder,
         account_state: &AccountState,
-        keypair: &AccountKeyPair,
+        keypair: &SuiKeyPair,
         current_epoch: u64,
         lifecycle_call: Option<&LifecycleCall>,
         sponsor: Option<TxSponsor>,
@@ -1028,7 +1029,7 @@ impl CompositePayload {
         gas: ObjectRef,
         gas_idx: usize,
         rgp: u64,
-        keypair: &AccountKeyPair,
+        keypair: &SuiKeyPair,
     ) -> (Transaction, BatchTxInfo) {
         let alias_state = self.alias_state.as_mut().unwrap();
 
@@ -1220,7 +1221,7 @@ impl CompositePayload {
     fn generate_gasless_transaction(
         &mut self,
         sender: SuiAddress,
-        keypair: &AccountKeyPair,
+        keypair: &SuiKeyPair,
         current_epoch: u64,
     ) -> Transaction {
         let mut builder = ProgrammableTransactionBuilder::new();
@@ -1926,6 +1927,7 @@ impl AccountState {
 }
 
 pub struct CompositeWorkloadBuilder {
+    accounts: AccountKeys,
     config: CompositeWorkloadConfig,
     num_payloads: u64,
     rgp: u64,
@@ -1997,6 +1999,7 @@ impl CompositeWorkloadBuilder {
 
         let workload_builder =
             Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(CompositeWorkloadBuilder {
+                accounts: AccountKeys::new("composite", group),
                 config,
                 num_payloads: max_ops,
                 rgp: reference_gas_price,
@@ -2015,7 +2018,7 @@ impl WorkloadBuilder<dyn Payload> for CompositeWorkloadBuilder {
     async fn generate_coin_config_for_init(&self) -> Vec<GasCoinConfig> {
         let mut configs = vec![];
 
-        let (address, keypair) = get_key_pair::<AccountKeyPair>();
+        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -2023,7 +2026,7 @@ impl WorkloadBuilder<dyn Payload> for CompositeWorkloadBuilder {
         });
 
         for _ in 0..self.config.num_shared_counters {
-            let (address, keypair) = get_key_pair::<AccountKeyPair>();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
             configs.push(GasCoinConfig {
                 amount: MAX_GAS_FOR_TESTING,
                 address,
@@ -2041,7 +2044,7 @@ impl WorkloadBuilder<dyn Payload> for CompositeWorkloadBuilder {
             + STORAGE_COST_PER_COUNTER * self.config.num_shared_counters;
 
         for _ in 0..self.num_payloads {
-            let (address, keypair) = get_key_pair::<AccountKeyPair>();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
             configs.push(GasCoinConfig {
                 amount,
                 address,
@@ -2058,6 +2061,7 @@ impl WorkloadBuilder<dyn Payload> for CompositeWorkloadBuilder {
         payload_gas: Vec<Gas>,
     ) -> Box<dyn Workload<dyn Payload>> {
         Box::<dyn Workload<dyn Payload>>::from(Box::new(CompositeWorkload {
+            accounts: self.accounts,
             config: self.config.clone(),
             package_id: None,
             shared_counters: vec![],
@@ -2085,6 +2089,7 @@ impl WorkloadBuilder<dyn Payload> for CompositeWorkloadBuilder {
 
 #[derive(Debug)]
 pub struct CompositeWorkload {
+    accounts: AccountKeys,
     config: CompositeWorkloadConfig,
     package_id: Option<ObjectID>,
     shared_counters: Vec<(ObjectID, SequenceNumber)>,
@@ -2110,7 +2115,7 @@ pub struct CompositeWorkload {
     /// Indexed by payload.
     multisig_accounts: Vec<MultisigAccount>,
     /// Indexed by payload.
-    lifecycle_gas_accounts: Vec<(SuiAddress, Arc<AccountKeyPair>)>,
+    lifecycle_gas_accounts: Vec<(SuiAddress, Arc<SuiKeyPair>)>,
 }
 
 impl CompositeWorkload {
@@ -2713,7 +2718,7 @@ impl Workload<dyn Payload> for CompositeWorkload {
             for (gas_coins, sender, keypair) in self.payload_gas.iter_mut() {
                 let gas = &mut gas_coins[0];
 
-                let (alias_address, alias_kp): (_, AccountKeyPair) = get_key_pair();
+                let (alias_address, alias_kp) = self.accounts.new_key_pair(AccountRole::Load);
                 let alias_kp = Arc::new(alias_kp);
 
                 let enable_tx = TestTransactionBuilder::new(*sender, *gas, gas_price)
@@ -2767,7 +2772,7 @@ impl Workload<dyn Payload> for CompositeWorkload {
             if self.config.has_lifecycles() {
                 self.lifecycle_gas_accounts = (0..self.payload_gas.len())
                     .map(|_| {
-                        let (address, keypair) = get_key_pair::<AccountKeyPair>();
+                        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
                         (address, Arc::new(keypair))
                     })
                     .collect();

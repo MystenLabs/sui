@@ -112,6 +112,12 @@ pub struct Opts {
     /// achieved TPS is below this threshold.
     #[clap(long, global = true)]
     pub min_tps: Option<f64>,
+
+    /// Fraction of each workload's accounts that sign their transactions with ML-DSA-65. The
+    /// other accounts sign with Ed25519. Multisig accounts of the composite workload and the
+    /// accounts of the expected-failure workload always sign with classical keys.
+    #[clap(long, default_value = "0.0", global = true, value_parser = parse_fraction)]
+    pub pq_account_fraction: f64,
 }
 
 #[derive(Debug, Clone, Parser, PartialEq, EnumString)]
@@ -306,6 +312,22 @@ pub enum RunSpec {
     },
 }
 
+/// Parses a fraction in [0, 1]. The benchmark stores the fraction in parts per million, so a
+/// positive value that rounds to 0, or a value below 1 that rounds to 1, is rejected.
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    let fraction: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if !(0.0..=1.0).contains(&fraction) {
+        return Err(format!("fraction must be in [0, 1], got {s}"));
+    }
+    let ppm = (fraction * 1_000_000.0).round();
+    if (fraction > 0.0 && ppm == 0.0) || (fraction < 1.0 && ppm == 1_000_000.0) {
+        return Err(format!(
+            "fraction {s} is not representable in parts per million; use a multiple of 0.000001"
+        ));
+    }
+    Ok(fraction)
+}
+
 fn parse_gas_price_multiplier(s: &str) -> Result<f64, String> {
     let multiplier: f64 = s.parse().map_err(|e| format!("{e}"))?;
     if multiplier.is_finite() && multiplier >= 1.0 {
@@ -355,5 +377,20 @@ mod tests {
         assert!(parse_multiplier("0.99").is_err());
         assert!(parse_multiplier("0").is_err());
         assert!(parse_multiplier("nan").is_err());
+    }
+
+    #[test]
+    fn pq_account_fraction_must_be_between_zero_and_one() {
+        let parse = |v: &str| {
+            Opts::try_parse_from(["stress", &format!("--pq-account-fraction={v}"), "bench"])
+        };
+        assert_eq!(parse("0.25").unwrap().pq_account_fraction, 0.25);
+        assert_eq!(parse("1").unwrap().pq_account_fraction, 1.0);
+        assert!(parse("1.5").is_err());
+        assert!(parse("-0.1").is_err());
+        assert!(parse("nan").is_err());
+        assert!(parse("0.000001").is_ok());
+        assert!(parse("0.0000004").is_err());
+        assert!(parse("0.9999996").is_err());
     }
 }

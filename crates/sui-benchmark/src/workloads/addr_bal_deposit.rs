@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::workloads::payload::{BatchExecutionResults, BatchedTransactionStatus, Payload};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::{AccountKeyPair, get_key_pair};
+use sui_types::crypto::SuiKeyPair;
 use sui_types::digests::ChainIdentifier;
 use sui_types::gas_coin::GAS;
 use sui_types::transaction::{Argument, Command, FundsWithdrawalArg, Transaction};
@@ -51,6 +52,7 @@ pub struct AddrBalDepositMetrics {
 }
 
 pub struct AddrBalDepositWorkloadBuilder {
+    accounts: AccountKeys,
     config: AddrBalDepositConfig,
     num_payloads: u64,
     num_workers: u64,
@@ -88,6 +90,7 @@ impl AddrBalDepositWorkloadBuilder {
         };
         let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
             AddrBalDepositWorkloadBuilder {
+                accounts: AccountKeys::new("addr_bal_deposit", group),
                 config,
                 num_payloads: max_ops,
                 num_workers,
@@ -111,7 +114,7 @@ impl WorkloadBuilder<dyn Payload> for AddrBalDepositWorkloadBuilder {
         let amount = self.config.seed_amount + GAS_BUDGET + ESTIMATED_COMPUTATION_COST;
         (0..self.num_workers)
             .map(|_| {
-                let (address, keypair) = get_key_pair::<AccountKeyPair>();
+                let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
                 GasCoinConfig {
                     amount,
                     address,
@@ -269,7 +272,7 @@ pub struct AddrBalDepositPayload {
     target_addresses: Vec<SuiAddress>,
     deposit_amount: u64,
     sender: SuiAddress,
-    keypair: Arc<AccountKeyPair>,
+    keypair: Arc<SuiKeyPair>,
     chain_identifier: ChainIdentifier,
     system_state_observer: Arc<SystemStateObserver>,
     nonce_counter: Arc<AtomicU32>,

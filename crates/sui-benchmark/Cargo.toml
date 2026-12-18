@@ -33,6 +33,7 @@ tokio-util.workspace = true
 sui-core.workspace = true
 sui-config.workspace = true
 sui-network.workspace = true
+fastcrypto-pq.workspace = true
 sui-types.workspace = true
 sui-keys.workspace = true
 sui-protocol-config = { workspace = true, features = ["testing"] }

@@ -8,6 +8,7 @@ use super::{
     WorkloadBuilderInfo, WorkloadParams,
     workload::{MAX_GAS_FOR_TESTING, Workload, WorkloadBuilder},
 };
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::system_state_observer::SystemStateObserver;
@@ -18,14 +19,14 @@ use async_trait::async_trait;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::sync::Arc;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::get_key_pair;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::transaction::{Command, Transaction, TransactionData};
 use sui_types::type_input::TypeInput;
 use sui_types::utils::to_sender_signed_transaction;
 
 /// Leave room for the transaction envelope (sender, gas, signature, command) under
-/// `max_tx_size_bytes`. Measured envelope is well under 1 KB; 8 KB is a safe margin.
+/// `max_tx_size_bytes`. The envelope is under 1 KB for an Ed25519 sender and about 5.5 KB for an
+/// ML-DSA-65 sender, whose signature alone is 5262 bytes; 8 KB covers both.
 const ENVELOPE_HEADROOM_BYTES: u64 = 8 * 1024;
 
 /// Gas units budgeted per transaction, with generous headroom over the expected cost.
@@ -119,6 +120,7 @@ impl LargeTransactionTestPayload {
 
 #[derive(Debug)]
 pub struct LargeTransactionWorkloadBuilder {
+    accounts: AccountKeys,
     num_payloads: u64,
     payload_bytes: u64,
 }
@@ -133,7 +135,7 @@ impl WorkloadBuilder<dyn Payload> for LargeTransactionWorkloadBuilder {
     async fn generate_coin_config_for_payloads(&self) -> Vec<GasCoinConfig> {
         (0..self.num_payloads)
             .map(|_| {
-                let (address, keypair) = get_key_pair();
+                let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
                 GasCoinConfig {
                     amount: MAX_GAS_FOR_TESTING,
                     address,
@@ -180,6 +182,7 @@ impl LargeTransactionWorkloadBuilder {
         };
         let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
             LargeTransactionWorkloadBuilder {
+                accounts: AccountKeys::new("large_transaction", group),
                 num_payloads: max_ops,
                 payload_bytes,
             },

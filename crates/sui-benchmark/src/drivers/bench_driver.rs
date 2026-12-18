@@ -421,6 +421,9 @@ impl Driver<(BenchmarkStats, StressStats)> for BenchDriver {
             num_workers += workers.len();
             bench_workers.push_back(workers);
         }
+        // Some workloads create signing accounts while making their payloads, so the report
+        // comes after every workload has made its payloads.
+        crate::account_key::report_account_schemes();
 
         if bench_workers.is_empty() {
             return Err(anyhow!("No workers to run benchmark!"));

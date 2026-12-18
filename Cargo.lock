@@ -13914,6 +13914,7 @@ dependencies = [
  "consensus-config",
  "derive_more 1.0.0",
  "duration-str",
+ "fastcrypto-pq",
  "futures",
  "hdrhistogram",
  "indicatif",

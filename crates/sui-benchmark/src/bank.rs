@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::ValidatorProxy;
-use crate::util::UpdatedAndNewlyMintedGasCoins;
+use crate::util::{
+    UpdatedAndNewlyMintedGasCoins, make_pay_sui_transaction, make_transfer_sui_transaction,
+};
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::{MAX_BUDGET, Workload, WorkloadBuilder};
 use crate::workloads::{Gas, GasCoinConfig};
@@ -10,9 +12,8 @@ use anyhow::{Error, Result};
 use itertools::Itertools;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use sui_core::test_utils::{make_pay_sui_transaction, make_transfer_sui_transaction};
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::AccountKeyPair;
+use sui_types::crypto::SuiKeyPair;
 use tracing::info;
 
 /// Bank is used for generating gas for running the benchmark.
@@ -149,7 +150,7 @@ impl BenchmarkBank {
         init_coin.1 = updated_gas.1.get_owner_address()?;
         init_coin.2 = self.primary_coin.2.clone();
 
-        let address_map: HashMap<SuiAddress, Arc<AccountKeyPair>> = coin_configs
+        let address_map: HashMap<SuiAddress, Arc<SuiKeyPair>> = coin_configs
             .iter()
             .map(|c| (c.address, c.keypair.clone()))
             .collect();
