@@ -24,23 +24,6 @@ fn id(hex: &str) -> ObjectID {
     ObjectID::from_hex_literal(hex).unwrap()
 }
 
-fn field_object<K, V>(field: FreezeListField<K>, value: V, version: SequenceNumber) -> Object
-where
-    K: Serialize + DeserializeOwned + std::fmt::Debug,
-    V: MoveTypeTagTrait + Serialize + DeserializeOwned,
-{
-    let field = field
-        .into_field(value)
-        .unwrap()
-        .into_move_object_unsafe_for_testing(version)
-        .unwrap();
-    Object::new_move(
-        field,
-        Owner::ObjectOwner(SUI_FREEZE_LIST_OBJECT_ID.into()),
-        TransactionDigest::genesis_marker(),
-    )
-}
-
 fn move_object(type_: StructTag, contents: Vec<u8>) -> Object {
     let object = unsafe {
         MoveObject::new_from_execution_with_limit(
@@ -118,12 +101,8 @@ fn bounded_and_latest_reads() {
         unfreeze_lock: UnfreezeLock::None,
     };
     let store = InMemoryStorage::new(vec![
-        field_object(CoinTypeKey::field(&regulated), state.clone(), version),
-        field_object(
-            FrozenAddressKey::field(&regulated, alice()),
-            frozen,
-            version,
-        ),
+        CoinTypeKey::field(&regulated).into_object_for_testing(state.clone(), version),
+        FrozenAddressKey::field(&regulated, alice()).into_object_for_testing(frozen, version),
     ]);
 
     assert_eq!(
@@ -212,21 +191,11 @@ fn bounded_reads_ignore_later_versions() {
         SequenceNumber::from_u64(7),
     );
     let mut store = VersionedChildren::default();
-    store.insert(field_object(
-        CoinTypeKey::field(&coin_type),
-        state(false),
-        v3,
-    ));
-    store.insert(field_object(
-        CoinTypeKey::field(&coin_type),
-        state(true),
-        v7,
-    ));
-    store.insert(field_object(
-        FrozenAddressKey::field(&coin_type, alice()),
-        frozen(7),
-        v7,
-    ));
+    store.insert(CoinTypeKey::field(&coin_type).into_object_for_testing(state(false), v3));
+    store.insert(CoinTypeKey::field(&coin_type).into_object_for_testing(state(true), v7));
+    store.insert(
+        FrozenAddressKey::field(&coin_type, alice()).into_object_for_testing(frozen(7), v7),
+    );
 
     let read_state = |version| get_coin_type_state(&store, version, &coin_type).unwrap();
     let read_frozen = |version| is_address_frozen(&store, version, &coin_type, alice()).unwrap();
@@ -246,11 +215,9 @@ fn has_coin_type_state_reads() {
         paused: false,
         num_frozen_addresses: 0,
     };
-    let store = InMemoryStorage::new(vec![field_object(
-        CoinTypeKey::field(&with_state),
-        state,
-        version,
-    )]);
+    let store = InMemoryStorage::new(vec![
+        CoinTypeKey::field(&with_state).into_object_for_testing(state, version),
+    ]);
 
     assert!(has_coin_type_state(&store, version, &with_state).unwrap());
     assert!(!has_coin_type_state(&store, version, &without_state).unwrap());
@@ -289,17 +256,7 @@ fn parse_seize_auth_objects() {
 }
 
 fn seize_auth_object(frozen: SuiAddress, frozen_epoch: EpochId, owner: Owner) -> Object {
-    let auth = SeizeAuth {
-        id: UID::new(ObjectID::random()),
-        frozen_address: frozen,
-        frozen_epoch,
-    };
-    let mut object = move_object(
-        SeizeAuth::type_(GAS::type_tag()),
-        bcs::to_bytes(&auth).unwrap(),
-    );
-    object.owner = owner;
-    object
+    SeizeAuth::object_for_testing(GAS::type_tag(), frozen, frozen_epoch, owner)
 }
 
 #[test]
