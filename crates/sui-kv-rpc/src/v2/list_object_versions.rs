@@ -34,23 +34,21 @@ use crate::v2::get_object::removal_kind;
 /// The operation name ListObjectVersions' deadline, limiter, metrics and logs are labelled with.
 pub(super) const OPERATION: &str = "list_object_versions";
 
-/// Serve `ListObjectVersions` from the `objects` table, listing live rows as live versions and
+/// Serve `ListObjectVersions` from the `objects_v2` table, listing live rows as live versions and
 /// tombstones as removals. Every listing is bounded by a checkpoint: `end_checkpoint - 1`, or the
 /// served height when `end_checkpoint` is unset or above it (see
-/// [`ObjectVersionsQuery::checkpoint_window`]). `objects` rows above the served height can be
-/// written out of checkpoint order, so a listing past it could list a version and skip an older
-/// one still being written, which a client paging on from the newer version's cursor would never
-/// see. The object's versions at the end of that checkpoint and of the one before
-/// `start_checkpoint`, read at once, the request's version range, and its cursors fold into one
-/// inclusive version range (see [`ObjectVersionsQuery::plan`]), read as one range scan of up to
-/// `limit` rows whose items stream to the client as they arrive. A read mask that needs only
-/// `object_id` and `version` (see [`needs_only_object_id_and_version`]) reads live rows' keys
-/// alone; any other is rendered from the objects, `render-ahead` items at a time.
+/// [`ObjectVersionsQuery::checkpoint_window`]). Rows above the served height can be written out
+/// of checkpoint order, so a listing past it could list a version and skip an older one still
+/// being written, which a client paging on from the newer version's cursor would never see. The
+/// object's versions at the end of that checkpoint and of the one before `start_checkpoint`, read
+/// at once from the `object_versions_by_checkpoint` index, the request's version range, and its
+/// cursors fold into one inclusive version range (see [`ObjectVersionsQuery::plan`]), read as one
+/// range scan of up to `limit` rows whose items stream to the client as they arrive. A read mask
+/// that needs only `object_id` and `version` (see [`needs_only_object_id_and_version`]) reads
+/// live rows' keys alone; any other is rendered from the objects, `render-ahead` items at a time.
 ///
-/// The checkpoint bounds read the `object_versions_by_checkpoint` index, so every request needs
-/// `enable-object-at-checkpoint`, which also requires the tombstones that list removals to be
-/// backfilled from genesis. kv-rpc keeps every version, so any `start_checkpoint` and
-/// `end_checkpoint` up to the served height is served.
+/// Every request needs `enable-objects-v2`, which serves both tables. kv-rpc keeps every version,
+/// so any `start_checkpoint` and `end_checkpoint` up to the served height is served.
 pub(crate) async fn list_object_versions(
     server: &KvRpcServer,
     request: tonic::Request<ListObjectVersionsRequest>,
@@ -100,7 +98,7 @@ pub(crate) async fn list_object_versions(
     };
 
     let rows = client
-        .object_versions_stream(
+        .object_versions_v2_stream(
             object_id,
             versions,
             query.limit,
@@ -211,7 +209,7 @@ fn observe_frames(
 
 /// The removal a tombstone at `version` lists, with its transaction if `with_transaction`. A
 /// tombstone without its transaction can't serve a request that asks for it, which is `INTERNAL`:
-/// listing removals requires the tombstone backfill, which writes every tombstone's transaction.
+/// the `objects_v2` pipeline writes every tombstone's transaction.
 fn removal(
     object_id: ObjectID,
     version: SequenceNumber,
@@ -267,7 +265,8 @@ mod tests {
     use crate::LedgerHistoryMethodConfig;
     use crate::StagesConfig;
     use crate::bigtable_client::stage;
-    use crate::v2::test_utils::OBJECT_AT_CHECKPOINT;
+    use crate::v2::test_utils::OBJECTS_V2;
+    use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
     use crate::v2::test_utils::insert_history;
     use crate::v2::test_utils::list_counter;
     use crate::v2::test_utils::list_histogram;
@@ -277,6 +276,7 @@ mod tests {
     use crate::v2::test_utils::start_kv_rpc_with_request_concurrency;
     use sui_kvstore::tables::object_versions_by_checkpoint;
     use sui_kvstore::tables::objects;
+    use sui_kvstore::tables::objects_v2;
     use sui_kvstore::testing::ReadRowsCall;
 
     /// `(checkpoint, version, status)` for each change to the fixture object: created at version
@@ -534,8 +534,7 @@ mod tests {
     /// The model check of [`test_list_object_versions_intersects_every_bound`] for a fixture
     /// object with `history`.
     async fn assert_listings_intersect_every_bound(history: &[(u64, u64, ObjectStatus)]) {
-        let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, history).await;
+        let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECTS_V2, history).await;
 
         let expected = |start: Option<u64>,
                         end: Option<u64>,
@@ -647,7 +646,7 @@ mod tests {
     /// `LEDGER_TIP`. Cursors from descending pages bound ascending ones.
     #[tokio::test]
     async fn test_list_object_versions_pages_backward_then_forward_from_cursors() {
-        let (kv_rpc, id, mock_server) = start_fixture(OBJECT_AT_CHECKPOINT).await;
+        let (kv_rpc, id, mock_server) = start_fixture(OBJECTS_V2).await;
         let page = async |ordering, after: Option<&Bytes>, before: Option<&Bytes>| {
             let listing = list(&kv_rpc, request(id, ordering, Some(2), after, before))
                 .await
@@ -707,14 +706,14 @@ mod tests {
         info
     }
 
-    /// Malformed requests are `InvalidArgument` naming the field, whether or not `at_checkpoint`
-    /// reads are enabled, including an `end_checkpoint` below `start_checkpoint`, before any
+    /// Malformed requests are `InvalidArgument` naming the field, whether or not `objects_v2` is
+    /// enabled, including an `end_checkpoint` below `start_checkpoint`, before any
     /// range or tip rule, as `ListTransactions` validates first: even a descending listing past
     /// the tip. A descending listing whose checkpoint range starts above the served height is
     /// `OutOfRange` / `ABOVE_LATEST_AVAILABLE`, naming the bound, as `ListTransactions` is.
     #[tokio::test]
     async fn test_list_object_versions_rejects_invalid_requests() {
-        let (kv_rpc, id, mock_server) = start_fixture(OBJECT_AT_CHECKPOINT).await;
+        let (kv_rpc, id, mock_server) = start_fixture(OBJECTS_V2).await;
         let (disabled, _, disabled_server) = start_fixture(AlphaFeatures::default()).await;
 
         let other_object = cursor(ObjectID::random(), 5);
@@ -863,12 +862,12 @@ mod tests {
         disabled_server.abort();
     }
 
-    /// Every listing reads the version index to bound itself by a checkpoint, so without
-    /// `at_checkpoint` reads enabled every request is `Unimplemented` / `NOT_SERVED_HERE` with
-    /// cause `disabled_by_config`, whatever its checkpoint range, even one above the served
-    /// height of 10, and even when its version bounds leave nothing to list.
+    /// Every listing reads the version index and `objects_v2`, so without `objects_v2` enabled
+    /// every request is `Unimplemented` / `NOT_SERVED_HERE` with cause `disabled_by_config`,
+    /// whatever its checkpoint range, even one above the served height of 10, and even when its
+    /// version bounds leave nothing to list.
     #[tokio::test]
-    async fn test_list_object_versions_needs_the_at_checkpoint_flag() {
+    async fn test_list_object_versions_needs_objects_v2() {
         let (kv_rpc, id, mock_server) = start_fixture(AlphaFeatures::default()).await;
 
         for (start_checkpoint, end_checkpoint) in [
@@ -898,7 +897,7 @@ mod tests {
         mock_server.abort();
     }
 
-    /// Without `end_checkpoint`, a listing is bounded by the served height: `objects` rows above
+    /// Without `end_checkpoint`, a listing is bounded by the served height: `objects_v2` rows above
     /// it can be written out of checkpoint order, and a version listed past it could hide an
     /// older one still being written from a client paging on from its cursor. A cursor above
     /// the object's version at the served height, such as one from a replica that has indexed
@@ -920,8 +919,7 @@ mod tests {
         // version from checkpoint 11 is still being written.
         let mut history = HISTORY.to_vec();
         history.push((12, 20, ObjectStatus::Live));
-        let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &history).await;
+        let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECTS_V2, &history).await;
 
         // Version 14 deleted the object in checkpoint 9, so 14 is its version at the served
         // height, listed as a removal, and a cursor at it is served. `None` expects the cursor to
@@ -1059,7 +1057,7 @@ mod tests {
         // for it is past the tip: descending it is `OutOfRange`, and ascending, like a listing
         // without one, finds nothing up to the tip.
         let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &[(12, 20, ObjectStatus::Live)]).await;
+            start_fixture_with_history(OBJECTS_V2, &[(12, 20, ObjectStatus::Live)]).await;
         let after_20 = cursor(id, 20);
         let before_21 = cursor(id, 21);
         for ordering in [Ascending, Descending] {
@@ -1097,7 +1095,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_object_versions_resumes_descending_from_an_absent_objects_end_cursor() {
         use Ordering::*;
-        let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECT_AT_CHECKPOINT, &[]).await;
+        let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECTS_V2, &[]).await;
         let minted = boundary_at(id, 0, SERVED_CHECKPOINT);
         for ordering in [Ascending, Descending] {
             let listing = list(&kv_rpc, request(id, ordering, None, None, None))
@@ -1176,17 +1174,34 @@ mod tests {
         let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
         let id = ObjectID::random();
         insert_history(&mock, id, history).await;
-        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), OBJECT_AT_CHECKPOINT).await;
+        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), OBJECTS_V2).await;
         (kv_rpc, id, mock, mock_server)
     }
 
-    /// The `objects` table reads since the mock's calls were last cleared.
-    async fn objects_reads(mock: &MockBigtableServer) -> Vec<ReadRowsCall> {
+    /// The `objects_v2` table reads since the mock's calls were last cleared.
+    async fn objects_v2_reads(mock: &MockBigtableServer) -> Vec<ReadRowsCall> {
         mock.read_rows_calls()
             .await
             .into_iter()
-            .filter(|call| call.table == objects::NAME)
+            .filter(|call| call.table == objects_v2::NAME)
             .collect()
+    }
+
+    /// The `Debug` rendering of the BigTable row range from `objects_v2`'s row of `id` at version
+    /// `newest` to its row at `oldest`, both included: the `objects_v2` scan of a listing of the
+    /// versions `oldest..=newest`, whose keys sort newest version first.
+    fn objects_v2_range(id: ObjectID, oldest: u64, newest: u64) -> String {
+        let key = |version: u64| {
+            Bytes::from(objects_v2::encode_key(&ObjectKey(
+                id,
+                SequenceNumber::from_u64(version),
+            )))
+        };
+        format!(
+            "RowRange {{ start_key: Some(StartKeyClosed({:?})), end_key: Some(EndKeyClosed({:?})) }}",
+            key(newest),
+            key(oldest),
+        )
     }
 
     /// A listing ends with the reason of the bound it reaches, as the ledger List APIs name them,
@@ -1201,7 +1216,7 @@ mod tests {
     async fn test_list_object_versions_ends_with_the_reason_of_its_bound() {
         use Ordering::*;
         use QueryEndReason::*;
-        let (kv_rpc, id, mock_server) = start_fixture(OBJECT_AT_CHECKPOINT).await;
+        let (kv_rpc, id, mock_server) = start_fixture(OBJECTS_V2).await;
 
         // The versions each request lists and the reason the stream ends with. The served height
         // is 10, at which the object's newest version is 14, its deletion.
@@ -1375,8 +1390,7 @@ mod tests {
         // An object whose newest version is live: a client following its new versions resumes
         // from that version's cursor and reaches the tip, and a starting cursor at the window's
         // edge ends the listing there, not at the cursor.
-        let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &HISTORY[..5]).await;
+        let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECTS_V2, &HISTORY[..5]).await;
         assert_ends(
             &kv_rpc,
             id,
@@ -1419,7 +1433,7 @@ mod tests {
         // An object deleted and later created again: the deletion is an item like any other, so
         // pages run across it, and only the window's own bounds end the listing.
         let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &RECREATED_HISTORY).await;
+            start_fixture_with_history(OBJECTS_V2, &RECREATED_HISTORY).await;
         assert_ends(
             &kv_rpc,
             id,
@@ -1478,8 +1492,7 @@ mod tests {
         use Ordering::*;
         use QueryEndReason::*;
         let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &[(4, 7, ObjectStatus::Deleted)])
-                .await;
+            start_fixture_with_history(OBJECTS_V2, &[(4, 7, ObjectStatus::Deleted)]).await;
 
         for ordering in [Ascending, Descending] {
             let listing = list(&kv_rpc, request(id, ordering, None, None, None))
@@ -1646,7 +1659,7 @@ mod tests {
         use Ordering::*;
         use QueryEndReason::*;
         let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &SPLIT_HISTORY).await;
+            start_fixture_with_history(OBJECTS_V2, &SPLIT_HISTORY).await;
         let at = |version| cursor(id, version);
         let edge = |version| boundary_at(id, version, SERVED_CHECKPOINT);
         // A cursor from a replica that has indexed checkpoint 15.
@@ -2003,8 +2016,7 @@ mod tests {
     async fn test_list_object_versions_reverses_direction_from_any_cursor() {
         use Ordering::*;
         for history in [&HISTORY[..], &SPLIT_HISTORY[..], &RECREATED_HISTORY[..]] {
-            let (kv_rpc, id, mock_server) =
-                start_fixture_with_history(OBJECT_AT_CHECKPOINT, history).await;
+            let (kv_rpc, id, mock_server) = start_fixture_with_history(OBJECTS_V2, history).await;
             for minting_end in [None, Some(5), Some(8)] {
                 for minting_ordering in [Ascending, Descending] {
                     // Page through the listing two items at a time, keeping every item's cursor
@@ -2075,7 +2087,7 @@ mod tests {
     async fn test_list_object_versions_resumes_from_an_empty_window_after_new_versions() {
         use Ordering::*;
         let (kv_rpc, id, mock_server) =
-            start_fixture_with_history(OBJECT_AT_CHECKPOINT, &SPLIT_HISTORY).await;
+            start_fixture_with_history(OBJECTS_V2, &SPLIT_HISTORY).await;
 
         // From `start_checkpoint` 9 the window lies above version 12, written in checkpoint 8;
         // to `end_checkpoint` 2 it ends before the creation, in checkpoint 2.
@@ -2141,13 +2153,9 @@ mod tests {
         let (caught_up_addr, caught_up_server) =
             caught_up_mock.start().await.expect("start mock BigTable");
         insert_history(&caught_up_mock, id, &history).await;
-        let caught_up = start_kv_rpc_at_heights(
-            caught_up_addr,
-            StagesConfig::default(),
-            OBJECT_AT_CHECKPOINT,
-            |_| 11,
-        )
-        .await;
+        let caught_up =
+            start_kv_rpc_at_heights(caught_up_addr, StagesConfig::default(), OBJECTS_V2, |_| 11)
+                .await;
         assert_resumes(&caught_up, 11, &history).await;
 
         mock_server.abort();
@@ -2155,18 +2163,22 @@ mod tests {
     }
 
     /// A listing reads the version index only for the object's versions at its window's two
-    /// checkpoint edges, then the `objects` table once, whatever its cursors and version bounds.
+    /// checkpoint edges, then `objects_v2` once: one scan of the window's versions, whatever its
+    /// cursors and version bounds, reversed for an ascending listing because `objects_v2` keys sort
+    /// newest version first.
     #[tokio::test]
     async fn test_list_object_versions_reads_the_edges_and_one_range() {
         use Ordering::*;
         let (kv_rpc, id, mock, mock_server) = start_fixture_with_mock(&SPLIT_HISTORY).await;
+        // The object's version at the served height is 12, and at the end of checkpoint 4 it is
+        // 6, so `start_checkpoint` 5 starts the window at 7.
         for ordering in [Ascending, Descending] {
-            for (bounds, after, before, start_version, start_checkpoint) in [
-                ("none", None, None, None, None),
-                ("after", Some(cursor(id, 5)), None, None, None),
-                ("before", None, Some(cursor(id, 11)), None, None),
-                ("start_version", None, None, Some(6), None),
-                ("start_checkpoint", None, None, None, Some(5)),
+            for (bounds, after, before, start_version, start_checkpoint, (oldest, newest)) in [
+                ("none", None, None, None, None, (0, 12)),
+                ("after", Some(cursor(id, 5)), None, None, None, (6, 12)),
+                ("before", None, Some(cursor(id, 11)), None, None, (0, 10)),
+                ("start_version", None, None, Some(6), None, (6, 12)),
+                ("start_checkpoint", None, None, None, Some(5), (7, 12)),
             ] {
                 let context = format!("{ordering:?} {bounds}");
                 let mut req = request(id, ordering, None, after.as_ref(), before.as_ref());
@@ -2185,7 +2197,24 @@ mod tests {
                     1 + usize::from(start_checkpoint.is_some()),
                     "{context}: {calls:?}"
                 );
-                assert_eq!(objects_reads(&mock).await.len(), 1, "{context}: {calls:?}");
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| call.table != sui_kvstore::tables::objects::NAME),
+                    "{context}: {calls:?}"
+                );
+                let reads = objects_v2_reads(&mock).await;
+                assert_eq!(reads.len(), 1, "{context}: {calls:?}");
+                assert_eq!(reads[0].reversed, ordering == Ascending, "{context}");
+                assert_eq!(
+                    reads[0]
+                        .row_ranges
+                        .iter()
+                        .map(|range| format!("{range:?}"))
+                        .collect::<Vec<_>>(),
+                    [objects_v2_range(id, oldest, newest)],
+                    "{context}"
+                );
             }
         }
         mock_server.abort();
@@ -2211,13 +2240,9 @@ mod tests {
         let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
         let id = ObjectID::random();
         insert_history(&mock, id, &SPLIT_HISTORY).await;
-        let kv_rpc = start_kv_rpc_with_request_concurrency(
-            addr,
-            StagesConfig::default(),
-            OBJECT_AT_CHECKPOINT,
-            1,
-        )
-        .await;
+        let kv_rpc =
+            start_kv_rpc_with_request_concurrency(addr, StagesConfig::default(), OBJECTS_V2, 1)
+                .await;
         let at = |version| cursor(id, version);
         let mut requests = vec![];
         for ordering in [Ascending, Descending] {
@@ -2252,7 +2277,7 @@ mod tests {
     }
 
     /// A read mask that asks only for `object_id` and `version`, with or without `display`, which
-    /// kv-rpc does not render, lists the same items from live rows' keys alone: every `objects`
+    /// kv-rpc does not render, lists the same items from live rows' keys alone: every `objects_v2`
     /// read empties live objects' values, and nothing else, so removals still carry their kind.
     /// Any other field reads the objects.
     #[tokio::test]
@@ -2280,10 +2305,16 @@ mod tests {
                 for object in frames.iter().filter_map(|frame| frame.object_opt()) {
                     assert_eq!(object.digest.is_some(), !keys_only, "{context}");
                 }
-                let reads = objects_reads(&mock).await;
-                // One range scan, limited to the listing's limit (the default, 50).
+                let reads = objects_v2_reads(&mock).await;
+                // One range scan, limited to the listing's limit (the default, 50), reversed for
+                // an ascending listing.
                 assert_eq!(reads.len(), 1, "{context}: {reads:?}");
                 assert_eq!(reads[0].rows_limit, 50, "{context}");
+                assert_eq!(
+                    reads[0].reversed,
+                    ordering == Ordering::Ascending,
+                    "{context}"
+                );
                 let object_column = Bytes::from_static(objects::col::OBJECT.as_bytes());
                 let stripped: &[Bytes] = if keys_only { &[object_column] } else { &[] };
                 assert!(
@@ -2325,13 +2356,14 @@ mod tests {
         let (kv_rpc, id, mock, mock_server) = start_fixture_with_mock(&HISTORY).await;
         // The deletion's tombstone records its transaction; the wrap's lacks one.
         let deletion = TransactionDigest::random();
-        mock.insert_row(
-            objects::NAME,
-            objects::encode_key(&ObjectKey(id, SequenceNumber::from_u64(14))),
+        mock.insert_row_at(
+            objects_v2::NAME,
+            objects_v2::encode_key(&ObjectKey(id, SequenceNumber::from_u64(14))),
             [(
                 objects::col::TRANSACTION,
                 Bytes::copy_from_slice(deletion.inner()),
             )],
+            checkpoint_cell_timestamp_micros(9),
         )
         .await;
         let removals = async |removal_read_mask: Option<&[&str]>, start_version| {
@@ -2421,7 +2453,7 @@ mod tests {
     /// its cursor and end, and one that fills its limit ends on its last item.
     #[tokio::test]
     async fn test_list_object_versions_records_item_and_terminal_frames() {
-        let (kv_rpc, id, mock_server) = start_fixture(OBJECT_AT_CHECKPOINT).await;
+        let (kv_rpc, id, mock_server) = start_fixture(OBJECTS_V2).await;
         let mut before_creation = request(id, Ordering::Ascending, None, None, None);
         before_creation.end_checkpoint = Some(2);
         // The items each request lists, and the item and terminal-only frames recorded by the
@@ -2459,12 +2491,12 @@ mod tests {
         mock_server.abort();
     }
 
-    /// A listing that fills its limit takes its last item from the `objects` scan's last row,
+    /// A listing that fills its limit takes its last item from the `objects_v2` scan's last row,
     /// since the scan is limited to the listing's limit, and stops there: the scan is recorded as
     /// completed, not cancelled, in either order, even with nothing rendered ahead of the client.
     #[tokio::test]
     async fn test_list_object_versions_records_a_full_page_scan_as_completed() {
-        let (mut kv_rpc, id, mock_server) = start_fixture(OBJECT_AT_CHECKPOINT).await;
+        let (mut kv_rpc, id, mock_server) = start_fixture(OBJECTS_V2).await;
         kv_rpc.ledger_history.list_object_versions = Some(LedgerHistoryMethodConfig {
             render_ahead: Some(1),
             ..Default::default()
@@ -2474,7 +2506,7 @@ mod tests {
                 .metrics
                 .bigtable_limiter
                 .reads_finished
-                .with_label_values(&[OPERATION, stage::OBJECTS, outcome])
+                .with_label_values(&[OPERATION, stage::OBJECTS_V2, outcome])
                 .get()
         };
         for ordering in [Ordering::Ascending, Ordering::Descending] {

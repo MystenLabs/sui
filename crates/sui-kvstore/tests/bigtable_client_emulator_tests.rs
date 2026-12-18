@@ -146,7 +146,9 @@ async fn object_version_at_checkpoint_stays_within_its_object() -> Result<()> {
 /// Against BigTable's own filter semantics, `objects_v2` reads see only the rows written by
 /// their checkpoint: the timestamp-range filter drops the rows written later before `rows_limit`
 /// counts, so a single-row scan from a version down lands on the newest version written by then,
-/// and a multi-get leaves out a version written later. The scans stay within the object, whose
+/// and a multi-get leaves out a version written later. Listings of the object's versions in a
+/// range, forward scans for descending order and reversed scans for ascending order, return the
+/// versions in the range in order, up to the limit. The scans stay within the object, whose
 /// neighbours on both sides have rows at the first and last versions.
 #[tokio::test]
 async fn objects_v2_reads_are_bounded_by_the_writing_checkpoint() -> Result<()> {
@@ -285,6 +287,57 @@ async fn objects_v2_reads_are_bounded_by_the_writing_checkpoint() -> Result<()> 
                     Vec::from_iter(expected_exact),
                     "exactly {version}, written by {written_by:?}, contents {with_contents}"
                 );
+            }
+        }
+    }
+
+    let bounds = [0, 2, 3, 5, 6, 9, 10, u64::MAX];
+    for start in bounds {
+        for end in bounds.into_iter().filter(|end| *end >= start) {
+            for limit in [1, 2, 10] {
+                for descending in [false, true] {
+                    let mut expected: Vec<_> = history
+                        .iter()
+                        .filter(|(version, _, _)| (start..=end).contains(version))
+                        .map(|(version, _, live)| (*version, *live))
+                        .collect();
+                    if descending {
+                        expected.reverse();
+                    }
+                    expected.truncate(limit);
+                    for with_contents in [true, false] {
+                        let context = format!(
+                            "{start}..={end}, limit {limit}, descending {descending}, \
+                             with contents {with_contents}"
+                        );
+                        let listed: Vec<_> = futures::TryStreamExt::try_collect(
+                            client
+                                .object_versions_v2_stream(
+                                    id,
+                                    SequenceNumber::from_u64(start)..=SequenceNumber::from_u64(end),
+                                    limit,
+                                    descending,
+                                    with_contents,
+                                )
+                                .await?,
+                        )
+                        .await?;
+                        let listed: Vec<_> = listed
+                            .into_iter()
+                            .map(|(version, row)| {
+                                let live = match row {
+                                    tables::objects::ObjectVersionRow::Live(object) => {
+                                        assert_eq!(object.is_some(), with_contents, "{context}");
+                                        true
+                                    }
+                                    tables::objects::ObjectVersionRow::Tombstone(_) => false,
+                                };
+                                (version.value(), live)
+                            })
+                            .collect();
+                        assert_eq!(listed, expected, "{context}");
+                    }
+                }
             }
         }
     }
