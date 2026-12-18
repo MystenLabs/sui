@@ -1110,12 +1110,18 @@ fn indicates_already_executed(err: &impl std::fmt::Debug) -> bool {
         || err_str.contains("is unavailable for consumption")
 }
 
+/// Fullnodes report a signature rejection as `InvalidArgument`, which resubmission cannot change.
+pub(crate) fn is_signature_rejection(err: &impl std::fmt::Debug) -> bool {
+    format!("{:?}", err).contains("Invalid user signature")
+}
+
 fn is_retryable_sdk_error(err: &impl std::fmt::Debug) -> bool {
     let err_str = format!("{:?}", err);
     !(err_str.contains("Error checking transaction input objects")
         || err_str.contains("Transaction Expired")
         || err_str.contains("already locked by a different transaction")
-        || err_str.contains("is unavailable for consumption"))
+        || err_str.contains("is unavailable for consumption")
+        || is_signature_rejection(err))
         || err_str.contains("Transaction executed but checkpoint wait timed out")
 }
 

@@ -1323,9 +1323,10 @@ fn is_client_timeout(err: &anyhow::Error) -> bool {
 }
 
 fn direct_submission_error_status(error: anyhow::Error) -> BatchedTransactionStatus {
-    let is_retriable = error
-        .downcast_ref::<TransactionSubmissionError>()
-        .is_none_or(TransactionSubmissionError::is_retriable);
+    let is_retriable = !crate::is_signature_rejection(&error)
+        && error
+            .downcast_ref::<TransactionSubmissionError>()
+            .is_none_or(TransactionSubmissionError::is_retriable);
     let error = format!("{error:?}");
     if is_retriable {
         BatchedTransactionStatus::RetriableFailure { error }
@@ -1606,6 +1607,22 @@ mod tests {
         assert!(!is_client_timeout(&validation));
 
         assert!(!is_client_timeout(&anyhow!("other error")));
+    }
+
+    #[tokio::test]
+    async fn test_signature_rejection_is_permanent() {
+        let rejection = anyhow!(
+            "Transaction failed with non-retriable error: Status {{ code: InvalidArgument, message: \"Invalid user signature: Required Signature from 0x1 is absent\" }}"
+        );
+        assert!(!crate::is_retryable_sdk_error(&rejection));
+        assert!(matches!(
+            direct_submission_error_status(rejection),
+            BatchedTransactionStatus::PermanentFailure { .. }
+        ));
+        assert!(matches!(
+            direct_submission_error_status(anyhow!("Transaction failed for 20 times")),
+            BatchedTransactionStatus::RetriableFailure { .. }
+        ));
     }
 
     #[test]
