@@ -44,6 +44,9 @@ pub trait EpochStartSystemStateTrait {
         authority: &AuthorityName,
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey>;
+    /// The post-quantum Network key of each validator that has one in this epoch, by the
+    /// `PeerId` of the validator.
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)>;
 }
 
 /// This type captures the minimum amount of information from SuiSystemState, and from the
@@ -314,6 +317,10 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
     ) -> Option<&ValidatorPqPublicKey> {
         None
     }
+
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)> {
+        vec![]
+    }
 }
 
 /// This state holds an `EpochStartSystemStateV1` and the post-quantum public keys of the
@@ -443,6 +450,21 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey> {
         self.validator_pq_pubkeys.get(authority, role)
+    }
+
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)> {
+        self.state
+            .active_validators
+            .iter()
+            .filter_map(|validator| {
+                let key = self.get_pq_public_key(
+                    &validator.authority_name(),
+                    ValidatorPqPubkeyRole::Network,
+                )?;
+                let peer_id = PeerId(validator.narwhal_network_pubkey.0.to_bytes());
+                Some((peer_id, key.clone()))
+            })
+            .collect()
     }
 }
 
@@ -625,6 +647,7 @@ mod test {
             ((authorities[0], network), pubkey()),
             ((authorities[0], worker), pubkey()),
             ((authorities[2], network), pubkey()),
+            ((authorities[3], worker), pubkey()),
         ]);
 
         let state = v1().with_validator_pq_pubkeys(pubkeys.clone().into());
@@ -649,6 +672,15 @@ mod test {
         }
         assert_eq!(state.get_sui_committee(), v1().get_sui_committee());
         assert_eq!(state.epoch(), 7);
+
+        // Only validators with a Network key are listed, with that key and not the Worker key.
+        let peer_ids = state.get_authority_names_to_peer_ids();
+        assert_eq!(
+            state.get_peer_ids_to_pq_network_keys(),
+            [authorities[0], authorities[2]]
+                .map(|authority| (peer_ids[&authority], pubkeys[&(authority, network)].clone()))
+        );
+        assert_eq!(v1().get_peer_ids_to_pq_network_keys(), vec![]);
 
         let bytes = bcs::to_bytes(&state).unwrap();
         assert_eq!(bytes[0], 1);

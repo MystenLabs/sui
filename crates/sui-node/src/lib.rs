@@ -1,6 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use anemo::AuthPrivateKey;
+use anemo::AuthPublicKey;
+use anemo::KnownPeers;
 use anemo::Network;
 use anemo::PeerId;
 use anemo_tower::callback::CallbackLayer;
@@ -145,6 +148,9 @@ use sui_types::storage::RpcStateReader;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemState;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+};
 use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use typed_store::DBMetrics;
 use typed_store::rocks::default_db_options;
@@ -273,6 +279,8 @@ pub struct SuiNode {
     metrics: Arc<SuiNodeMetrics>,
     checkpoint_metrics: Arc<CheckpointMetrics>,
 
+    /// The peers of the p2p network and the keys they have to authenticate with.
+    p2p_known_peers: KnownPeers,
     _discovery: discovery::Handle,
     _connection_monitor_handle: mysten_network::anemo_connection_monitor::ConnectionMonitorHandle,
     state_sync_handle: state_sync::Handle,
@@ -809,6 +817,11 @@ impl SuiNode {
                 .unwrap_or_default()
                 .mailbox_capacity(),
         );
+        let sui_node_metrics = Arc::new(SuiNodeMetrics::new(&registry_service.default_registry()));
+        let p2p_auth_keys = p2p_auth_keys(
+            epoch_store.epoch_start_state(),
+            epoch_store.protocol_config(),
+        );
         let P2pComponents {
             p2p_network,
             known_peers,
@@ -821,8 +834,12 @@ impl SuiNode {
             state_sync_store.clone(),
             chain_identifier,
             randomness_tx,
+            p2p_auth_keys.clone(),
             &prometheus_registry,
         )?;
+        // The network already has these keys. Setting them again reports the skipped ones.
+        set_p2p_auth_keys(p2p_network.known_peers(), p2p_auth_keys, &sui_node_metrics);
+        check_own_pq_network_key(&config, epoch_store.epoch_start_state(), &sui_node_metrics);
 
         // Inject configured peer address overrides.
         for peer in &config.p2p_config.peer_address_overrides {
@@ -989,8 +1006,6 @@ impl SuiNode {
                 known_peers,
             );
 
-        let sui_node_metrics = Arc::new(SuiNodeMetrics::new(&registry_service.default_registry()));
-
         sui_node_metrics
             .binary_max_protocol_version
             .set(ProtocolVersion::MAX.as_u64() as i64);
@@ -1126,6 +1141,7 @@ impl SuiNode {
             metrics: sui_node_metrics,
             checkpoint_metrics,
 
+            p2p_known_peers: p2p_network.known_peers().clone(),
             _discovery: discovery_handle,
             _connection_monitor_handle: connection_monitor_handle,
             state_sync_handle,
@@ -1305,6 +1321,7 @@ impl SuiNode {
         state_sync_store: RocksDbStore,
         chain_identifier: ChainIdentifier,
         randomness_tx: mpsc::Sender<(EpochId, RandomnessRound, Vec<u8>)>,
+        auth_keys: Vec<(PeerId, AuthPublicKey)>,
         prometheus_registry: &Registry,
     ) -> Result<P2pComponents> {
         let mut p2p_config = config.p2p_config.clone();
@@ -1446,12 +1463,20 @@ impl SuiNode {
             anemo_config.quic = Some(quic_config);
 
             let server_name = format!("sui-{}", chain_identifier);
-            let network = Network::bind(config.p2p_config.listen_address)
+            let mut network = Network::bind(config.p2p_config.listen_address)
                 .server_name(&server_name)
                 .private_key(config.network_key_pair().copy().private().0.to_bytes())
+                .auth_keys(auth_keys)
                 .config(anemo_config)
-                .outbound_request_layer(outbound_layer)
-                .start(service)?;
+                .outbound_request_layer(outbound_layer);
+            // Peers without this key on record fall back to the Ed25519 key, so it is set whether
+            // or not `p2p_pq_auth` is on.
+            if let Some(pq_key) = config.pq_network_key() {
+                network = network.auth_private_key(match pq_key {
+                    consensus_config::PqNetworkKey::MlDsa44(seed) => AuthPrivateKey::MlDsa44(seed),
+                });
+            }
+            let network = network.start(service)?;
             info!(
                 server_name = server_name,
                 "P2p network started on {}",
@@ -1953,6 +1978,11 @@ impl SuiNode {
         &self._connection_monitor_handle
     }
 
+    #[cfg(feature = "testing")]
+    pub fn p2p_known_peers_for_testing(&self) -> &KnownPeers {
+        &self.p2p_known_peers
+    }
+
     #[cfg(any(test, msim))]
     pub fn address_prober_metrics_for_testing(
         &self,
@@ -2253,6 +2283,22 @@ impl SuiNode {
             fail_point_async!("reconfig_delay");
 
             cur_epoch_store.record_epoch_reconfig_start_time_metric();
+
+            // Before the addresses, so that a new validator with a key on record is not dialed on
+            // its Ed25519 key. A protocol version that this binary does not support stops the node
+            // below, so the keys stay as they are.
+            if let Some(protocol_config) = ProtocolConfig::get_for_version_if_supported(
+                new_epoch_start_state.protocol_version(),
+                cur_epoch_store.get_chain(),
+            ) {
+                set_p2p_auth_keys(
+                    &self.p2p_known_peers,
+                    p2p_auth_keys(&new_epoch_start_state, &protocol_config),
+                    &self.metrics,
+                );
+            }
+
+            check_own_pq_network_key(&self.config, &new_epoch_start_state, &self.metrics);
 
             update_peer_addresses(
                 &self.config,
@@ -3019,6 +3065,79 @@ fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls
         auth_keys_only: protocol_config.tls_pq_auth_only(),
         ..sui_core::authority_client::tls_options(protocol_config)
     }
+}
+
+/// The post-quantum keys that the validators of the epoch have to authenticate with on the p2p
+/// network, including this node's own. Empty when `p2p_pq_auth` is off.
+fn p2p_auth_keys(
+    epoch_start_state: &EpochStartSystemState,
+    protocol_config: &ProtocolConfig,
+) -> Vec<(PeerId, AuthPublicKey)> {
+    if !protocol_config.p2p_pq_auth() {
+        return vec![];
+    }
+    epoch_start_state
+        .get_peer_ids_to_pq_network_keys()
+        .into_iter()
+        .map(|(peer_id, key)| (peer_id, to_auth_public_key(key)))
+        .collect()
+}
+
+fn to_auth_public_key(key: ValidatorPqPublicKey) -> AuthPublicKey {
+    match key {
+        ValidatorPqPublicKey::MLDSA44(key) => AuthPublicKey::MlDsa44(key.as_ref().to_vec().into()),
+    }
+}
+
+/// Reports a Network key on record for this node that is not the key of its `pq-network-key`.
+/// Runs whether or not `p2p_pq_auth` is on, so that the operator can fix the key before peers
+/// start to refuse the node.
+fn check_own_pq_network_key(
+    config: &NodeConfig,
+    epoch_start_state: &EpochStartSystemState,
+    metrics: &SuiNodeMetrics,
+) {
+    let recorded = epoch_start_state
+        .get_pq_public_key(
+            &config.protocol_public_key(),
+            ValidatorPqPubkeyRole::Network,
+        )
+        .cloned()
+        .map(to_auth_public_key);
+    let configured = config.pq_network_key().map(|pq_key| match pq_key {
+        consensus_config::PqNetworkKey::MlDsa44(seed) => AuthPrivateKey::MlDsa44(seed).public_key(),
+    });
+    let mismatch = recorded.is_some() && recorded != configured;
+    if mismatch {
+        error!(
+            epoch = epoch_start_state.epoch(),
+            has_pq_network_key = configured.is_some(),
+            "The post-quantum Network key on record for this validator is not the key of its \
+             pq-network-key. With p2p_pq_auth on, peers refuse it on the p2p network"
+        );
+    }
+    metrics.p2p_pq_own_key_mismatch.set(mismatch as i64);
+}
+
+/// Replaces the keys that peers have to authenticate with on the p2p network. Full nodes call
+/// this too, so that they hold validators to the keys on record. Anemo drops the open
+/// connections that the new keys do not allow.
+fn set_p2p_auth_keys(
+    known_peers: &KnownPeers,
+    auth_keys: Vec<(PeerId, AuthPublicKey)>,
+    metrics: &SuiNodeMetrics,
+) {
+    let total = auth_keys.len();
+    let skipped = known_peers.set_auth_keys(auth_keys);
+    for (peer_id, reason) in &skipped {
+        error!(
+            %peer_id,
+            ?reason,
+            "Post-quantum p2p key of validator cannot be used, it connects on its Ed25519 key alone"
+        );
+    }
+    metrics.p2p_pq_auth_keys.set((total - skipped.len()) as i64);
+    metrics.p2p_pq_auth_keys_skipped.set(skipped.len() as i64);
 }
 
 /// Updates trusted peer addresses in the p2p network (for nodes configured as validators).
