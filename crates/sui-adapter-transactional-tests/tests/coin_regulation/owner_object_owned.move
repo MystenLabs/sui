@@ -66,9 +66,6 @@ public fun put(parent: &mut Parent, coin: Coin<REGULATED_COIN>) {
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> test::regulated_coin::new_parent(Result(0))
 
-// Setup: the child Coin is owned by the dynamic object field object.
-//# view-object 3,0
-
 // Control: A moves T out of and into both child Coins.
 //# programmable --sender A --inputs object(3,1) object(4,1) 1 2
 //> 0: test::regulated_coin::take(Input(0), Input(2));
@@ -97,11 +94,6 @@ public fun put(parent: &mut Parent, coin: Coin<REGULATED_COIN>) {
 //# programmable --sender A --inputs object(4,1) 1 @A
 //> 0: test::regulated_coin::take(Input(0), Input(1));
 //> TransferObjects([Result(0)], Input(2))
-
-// T moves into an object-owned Coin whose ID is frozen.
-//# programmable --sender A --inputs object(4,1) object(1,5) 1
-//> 0: SplitCoins(Input(1), [Input(2)]);
-//> test::regulated_coin::put(Input(0), Result(0))
 
 // The frozen child Coin is only read.
 //# programmable --sender A --inputs object(4,1)

@@ -74,8 +74,6 @@ public fun send_wrapped_funds(
 //> 1: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(1), Input(3))
 
-//# view-object 3,0
-
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
@@ -92,14 +90,14 @@ public fun send_wrapped_funds(
 //> TransferObjects([Result(0)], Input(2))
 
 // Paused: Coin held in an object, decided by execution.
-//# run test::regulated_coin::split_wrapped --args object(6,0) 1 @C --sender A
+//# run test::regulated_coin::split_wrapped --args object(5,0) 1 @C --sender A
 
 //# programmable --sender A --inputs object(1,5) 1 @C
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 
 // Paused: address balance funded from a Coin held in an object, decided by execution.
-//# run test::regulated_coin::send_wrapped_funds --args object(6,0) 1 @C --sender A
+//# run test::regulated_coin::send_wrapped_funds --args object(5,0) 1 @C --sender A
 
 // In a later epoch than the freeze, the SeizeAuth is live.
 //# advance-epoch
@@ -110,7 +108,7 @@ public fun send_wrapped_funds(
 //> TransferObjects([Result(0)], Input(3))
 
 // The SeizeAuth for B does not exempt the pause in execution either.
-//# programmable --sender A --inputs object(3,0) object(6,0) 1 @B
+//# programmable --sender A --inputs object(3,0) object(5,0) 1 @B
 //> 0: test::regulated_coin::split_wrapped(Input(1), Input(2), Input(3))
 
 //# programmable --sender A --inputs 10 @C

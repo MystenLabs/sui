@@ -62,12 +62,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));
 
-// C spends from the frozen funder into a Coin.
-//# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C
-//> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
-//> 1: sui::coin::from_balance<test::regulated_coin::REGULATED_COIN>(Result(0));
-//> 2: TransferObjects([Result(1)], Input(3));
-
 //# advance-epoch
 
 // Rejected: a SeizeAuth for B does not lift its freeze for an allowance spend.

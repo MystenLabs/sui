@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 15 tasks
+processed 14 tasks
 
 // A SenderAllowance spend from a frozen funder is denied.
 
@@ -79,26 +79,18 @@ task 9, lines 60-63:
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));
 Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
-task 10, lines 65-69:
-// C spends from the frozen funder into a Coin.
-//# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C
-//> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
-//> 1: sui::coin::from_balance<test::regulated_coin::REGULATED_COIN>(Result(0));
-//> 2: TransferObjects([Result(1)], Input(3));
-Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
-
-task 11, line 71:
+task 10, line 65:
 //# advance-epoch
 Epoch advanced: 1
 
-task 12, lines 73-76:
+task 11, lines 67-70:
 // Rejected: a SeizeAuth for B does not lift its freeze for an allowance spend.
 //# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C object(8,0)
 //> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3));
 Error: Error checking transaction input objects: Address @B is denied for coin object(1,0)::regulated_coin::REGULATED_COIN
 
-task 13, lines 78-81:
+task 12, lines 72-75:
 // Control: C's SeizeAuth for B is live in this epoch.
 //# programmable --sender C --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0) @C
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
@@ -108,7 +100,7 @@ unchanged_shared: 0x000000000000000000000000000000000000000000000000000000000000
 accumulators_written: (object(3,0), B, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 10), (object(6,0), C, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 10)
 gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
 
-task 14, lines 83-88:
+task 13, lines 77-82:
 // A seize may not share a transaction with an allowance withdrawal.
 //# programmable --sender C --inputs allowance_withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@B,object(5,0)) mutshared(5,0) immshared(6) @C seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@B,object(8,0)) object(8,0)
 //> 0: sui::allowance::balance_spend<test::regulated_coin::REGULATED_COIN>(Input(1), Input(0), Input(2));

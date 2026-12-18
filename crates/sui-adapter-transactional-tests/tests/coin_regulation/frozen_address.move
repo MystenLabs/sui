@@ -69,8 +69,6 @@ public fun send_wrapped_funds(
 
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
-//# view-object 1,5
-
 //# programmable --sender A --inputs object(1,5) 100 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
@@ -79,12 +77,12 @@ public fun send_wrapped_funds(
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 
-//# programmable --sender B --inputs object(4,0) 1 @A
+//# programmable --sender B --inputs object(3,0) 1 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 
 // A Coin in an object's dynamic field, which signing cannot see.
-//# programmable --sender B --inputs object(4,0) 10 @B
+//# programmable --sender B --inputs object(3,0) 10 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> test::regulated_coin::wrap(Result(0), Input(2))
 
@@ -93,12 +91,12 @@ public fun send_wrapped_funds(
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @B --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // Frozen sender: Coin.
-//# programmable --sender B --inputs object(4,0) 1 @A
+//# programmable --sender B --inputs object(3,0) 1 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 
 // Frozen sender: Coin held in an object, decided by execution.
-//# run test::regulated_coin::split_wrapped --args object(7,0) 1 @A --sender B
+//# run test::regulated_coin::split_wrapped --args object(6,0) 1 @A --sender B
 
 // Frozen sender: address balance.
 //# programmable --sender B --inputs withdraw<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1) @A
@@ -106,7 +104,7 @@ public fun send_wrapped_funds(
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(1));
 
 // Frozen sender: address balance funded from a Coin held in an object, decided by execution.
-//# run test::regulated_coin::send_wrapped_funds --args object(7,0) 1 @A --sender B
+//# run test::regulated_coin::send_wrapped_funds --args object(6,0) 1 @A --sender B
 
 // Frozen recipient: Coin.
 //# programmable --sender A --inputs object(1,5) 1 @B
@@ -118,28 +116,19 @@ public fun send_wrapped_funds(
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
 
-// Unfrozen recipients still work.
+// An unfrozen recipient still gets a Coin and an address balance.
 //# programmable --sender A --inputs object(1,5) 1 @C
-//> 0: SplitCoins(Input(0), [Input(1)]);
-//> TransferObjects([Result(0)], Input(2))
-
-//# programmable --sender A --inputs object(1,5) 1 @C
-//> 0: SplitCoins(Input(0), [Input(1)]);
-//> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2))
+//> 0: SplitCoins(Input(0), [Input(1), Input(1)]);
+//> 1: TransferObjects([NestedResult(0,0)], Input(2));
+//> sui::coin::send_funds<test::regulated_coin::REGULATED_COIN>(NestedResult(0,1), Input(2))
 
 // SUI to and from the frozen address is unaffected and does not read the FreezeList.
 //# programmable --sender B --inputs 10 @A
-//> 0: SplitCoins(Gas, [Input(0)]);
-//> TransferObjects([Result(0)], Input(1))
-
-//# programmable --sender B --inputs 10 @A
-//> 0: SplitCoins(Gas, [Input(0)]);
-//> sui::coin::send_funds<sui::sui::SUI>(Result(0), Input(1))
+//> 0: SplitCoins(Gas, [Input(0), Input(0)]);
+//> 1: TransferObjects([NestedResult(0,0)], Input(1));
+//> sui::coin::send_funds<sui::sui::SUI>(NestedResult(0,1), Input(1))
 
 //# programmable --sender A --inputs 10 @B
-//> 0: SplitCoins(Gas, [Input(0)]);
-//> TransferObjects([Result(0)], Input(1))
-
-//# programmable --sender A --inputs 10 @B
-//> 0: SplitCoins(Gas, [Input(0)]);
-//> sui::coin::send_funds<sui::sui::SUI>(Result(0), Input(1))
+//> 0: SplitCoins(Gas, [Input(0), Input(0)]);
+//> 1: TransferObjects([NestedResult(0,0)], Input(1));
+//> sui::coin::send_funds<sui::sui::SUI>(NestedResult(0,1), Input(1))
