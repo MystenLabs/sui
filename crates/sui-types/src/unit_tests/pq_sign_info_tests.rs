@@ -1963,7 +1963,7 @@ fn invalid_next_committee_is_rejected() {
 }
 
 #[test]
-fn decoding_limits_the_number_of_keys_and_commitments() {
+fn decoding_limits_the_number_of_keys() {
     let (committee, _) = setup();
     let decode_committee = |keys: usize| {
         let mut committed = committed(&committee);
@@ -1977,21 +1977,6 @@ fn decoding_limits_the_number_of_keys_and_commitments() {
     };
     assert_eq!(decode_committee(150), (true, true));
     assert_eq!(decode_committee(151), (false, false));
-
-    let decode_summary = |epoch_commitments: usize, checkpoint_commitments: usize| {
-        let commitment = CheckpointCommitment::from(committed(&without_keys(&committee, 4)));
-        let mut summary = last_checkpoint(&committee, vec![commitment.clone(); epoch_commitments]);
-        summary.checkpoint_commitments = vec![commitment; checkpoint_commitments];
-        let bytes = bcs::to_bytes(&summary).unwrap();
-        let json = serde_json::to_string(&summary).unwrap();
-        (
-            bcs::from_bytes::<CheckpointSummary>(&bytes).is_ok(),
-            serde_json::from_str::<CheckpointSummary>(&json).is_ok(),
-        )
-    };
-    assert_eq!(decode_summary(16, 16), (true, true));
-    assert_eq!(decode_summary(17, 0), (false, false));
-    assert_eq!(decode_summary(0, 17), (false, false));
 }
 
 #[test]

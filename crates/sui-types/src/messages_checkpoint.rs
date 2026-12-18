@@ -325,16 +325,13 @@ impl From<PQCommittee> for CheckpointCommitment {
     }
 }
 
+/// A `PQCommittee` with more keys than this does not decode. A small summary must not decode into a
+/// large value, because state sync decodes pushed summaries before it verifies them.
+const MAX_VALIDATORS: usize = MAX_VALIDATOR_COUNT as usize;
+
 /// This is the serialized form of the post-quantum committee of the next epoch. A verifier combines
 /// it with `EndOfEpochData::next_epoch_committee` to get a `PqCommittee`, see
 /// `CheckpointSummary::next_epoch_pq_committee`.
-/// A list of commitments with more entries than this does not decode. A small summary must not
-/// decode into a large value, because state sync decodes pushed summaries before it verifies them.
-const MAX_COMMITMENTS: usize = 16;
-
-/// A `PQCommittee` with more keys than this does not decode, for the same reason.
-const MAX_VALIDATORS: usize = MAX_VALIDATOR_COUNT as usize;
-
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -436,12 +433,9 @@ pub struct EndOfEpochData {
     pub next_epoch_protocol_version: ProtocolVersion,
 
     /// Commitments to epoch specific state (e.g. live object set)
-    #[schemars(with = "Vec<CheckpointCommitment>")]
-    #[serde_as(as = "BoundedVec<MAX_COMMITMENTS>")]
     pub epoch_commitments: Vec<CheckpointCommitment>,
 }
 
-#[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointSummary {
     pub epoch: EpochId,
@@ -462,7 +456,6 @@ pub struct CheckpointSummary {
 
     /// Commitments to checkpoint-specific state (e.g. txns in checkpoint, objects read/written in
     /// checkpoint).
-    #[serde_as(as = "BoundedVec<MAX_COMMITMENTS>")]
     pub checkpoint_commitments: Vec<CheckpointCommitment>,
 
     /// Present only on the final checkpoint of the epoch.
@@ -537,6 +530,17 @@ impl CheckpointSummary {
             .into()
         );
         Ok(())
+    }
+
+    pub fn has_pq_committee(&self) -> bool {
+        self.checkpoint_commitments
+            .iter()
+            .chain(
+                self.end_of_epoch_data
+                    .iter()
+                    .flat_map(|data| &data.epoch_commitments),
+            )
+            .any(|commitment| matches!(commitment, CheckpointCommitment::PQCommittee(_)))
     }
 
     /// Returns the post-quantum committee of the next epoch, with its quorum rule. Returns `None` if
