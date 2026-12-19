@@ -353,8 +353,10 @@ pub struct PQCommittee {
 
 impl PQCommittee {
     /// `committee` must be the committee of the `next_epoch_committee` that this was committed with,
-    /// and `salt` must be the digest of the checkpoint that committed to it. A key of an unknown signature scheme counts as missing. A certificate with a signature of
-    /// that scheme fails to verify, so readers must know a scheme before validators sign with it.
+    /// and `salt` must be the digest of the checkpoint that committed to it. A key that this binary
+    /// cannot parse, including a key of an unknown signature scheme, counts as missing, so that one
+    /// key cannot make the whole committee unusable. A certificate with a signature of an unknown
+    /// scheme fails to verify, so readers must know a scheme before validators sign with it.
     pub fn to_pq_committee(
         &self,
         committee: Arc<Committee>,
@@ -372,20 +374,18 @@ impl PQCommittee {
         let mut keys = BTreeMap::new();
         for (name, key) in committee.names().zip_debug_eq(&self.public_keys) {
             let Some(key) = key else { continue };
-            if key
-                .first()
-                .is_some_and(|flag| *flag != VALIDATOR_MLDSA44_FLAG)
-            {
+            if key.first() != Some(&VALIDATOR_MLDSA44_FLAG) {
                 continue;
             }
-            let ValidatorPqPublicKey::MLDSA44(key) = ValidatorPqPublicKey::from_bytes(key)
-                .map_err(|error| {
-                    SuiErrorKind::InvalidCommittee(format!(
-                        "invalid post-quantum key of {}: {error}",
-                        name.concise()
-                    ))
-                })?;
-            keys.insert(*name, key);
+            match ValidatorPqPublicKey::from_bytes(key) {
+                Ok(ValidatorPqPublicKey::MLDSA44(key)) => {
+                    keys.insert(*name, key);
+                }
+                Err(error) => warn!(
+                    "post-quantum key of {} cannot be parsed and counts as missing: {error}",
+                    name.concise()
+                ),
+            }
         }
         PqCommittee::new(
             committee,

@@ -1971,16 +1971,6 @@ fn invalid_next_committee_is_rejected() {
 
     check_modified(&|c| c.public_keys.truncate(3), "expected 4");
     check_modified(&|c| c.public_keys.push(None), "expected 4");
-    check_modified(
-        &|c| c.public_keys[1] = Some(vec![]),
-        "invalid post-quantum key",
-    );
-    check_modified(
-        &|c| {
-            c.public_keys[1].as_mut().unwrap().pop();
-        },
-        "invalid post-quantum key",
-    );
     check_modified(&|c| c.subcommittee_threshold = 0, "sampled quorum");
     check_modified(&|c| c.subcommittee_size = 1, "sampled quorum");
     check(
@@ -2058,6 +2048,32 @@ fn committed_key_of_unknown_scheme_counts_as_missing() {
     certify(&committee, &signatures[1..])
         .verify_secure(&data(), &next)
         .unwrap();
+}
+
+#[test]
+fn committed_key_that_cannot_be_parsed_counts_as_missing() {
+    let (committee, signatures) = setup_with(1, &data(), vec![2500; 4]);
+    let empty = |c: &mut PQCommittee| c.public_keys[0] = Some(vec![]);
+    let truncated = |c: &mut PQCommittee| {
+        c.public_keys[0].as_mut().unwrap().pop();
+    };
+    for modify in [&empty as &dyn Fn(&mut PQCommittee), &truncated] {
+        let mut committed = committed(&committee);
+        modify(&mut committed);
+        let next = last_checkpoint(&committee, vec![committed.into()])
+            .next_epoch_pq_committee()
+            .unwrap()
+            .unwrap();
+        assert!(next.keys == without_keys(&committee, 1).keys);
+        assert_eq!(
+            next.committee().voting_rights,
+            committee.committee().voting_rights
+        );
+        signatures[0].verify_secure(&data(), &next).unwrap_err();
+        certify(&committee, &signatures[1..])
+            .verify_secure(&data(), &next)
+            .unwrap();
+    }
 }
 
 #[test]
