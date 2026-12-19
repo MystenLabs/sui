@@ -2,21 +2,21 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use fastcrypto_zkp::bn254::zk_login::ZkLoginInputs;
+use std::net::SocketAddr;
+
 use shared_crypto::intent::Intent;
 use shared_crypto::intent::IntentMessage;
-use std::net::SocketAddr;
 use sui_core::authority_client::AuthorityAPI;
 use sui_macros::sim_test;
 use sui_protocol_config::ProtocolConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
 use sui_types::committee::EpochId;
-use sui_types::crypto::{Signature, SuiKeyPair};
+use sui_types::crypto::Signature;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::messages_grpc::SubmitTxRequest;
 use sui_types::signature::GenericSignature;
-use sui_types::transaction::Transaction;
+use sui_types::transaction::{Transaction, TransactionData};
 use sui_types::utils::load_test_vectors;
 use sui_types::utils::{
     get_legacy_zklogin_user_address, get_zklogin_user_address, make_zklogin_tx,
@@ -24,6 +24,27 @@ use sui_types::utils::{
 use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
 use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
+
+#[cfg(msim)]
+use fastcrypto_zkp::bn254::zk_login::{JwkId, OIDCProvider};
+#[cfg(msim)]
+use std::sync::Arc;
+#[cfg(msim)]
+use sui_protocol_config::Chain;
+#[cfg(msim)]
+use sui_types::address_alias::get_address_alias_state_obj_initial_shared_version;
+#[cfg(msim)]
+use sui_types::effects::TransactionEffectsAPI;
+#[cfg(msim)]
+use sui_types::object::Owner;
+#[cfg(msim)]
+use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
+#[cfg(msim)]
+use sui_types::utils::{PINNED_V1_JWK_ID_JSON, load_zklogin_v2_test_vector};
+#[cfg(msim)]
+use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
+#[cfg(msim)]
+use sui_types::{SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, SUI_FRAMEWORK_PACKAGE_ID};
 
 async fn do_zklogin_test(address: SuiAddress, legacy: bool) -> SuiResult {
     let test_cluster = TestClusterBuilder::new().build().await;
@@ -45,30 +66,10 @@ async fn do_zklogin_test(address: SuiAddress, legacy: bool) -> SuiResult {
 }
 
 async fn build_zklogin_tx(test_cluster: &TestCluster, max_epoch: EpochId) -> Transaction {
-    // load test vectors
     let (kp, pk_zklogin, inputs) =
         &load_test_vectors("../sui-types/src/unit_tests/zklogin_test_vectors.json")[1];
-    build_zklogin_tx_with_inputs(test_cluster, kp, inputs, (pk_zklogin).into(), max_epoch).await
-}
-
-/// Fund `zklogin_addr` and build a transfer from it, signed with the ephemeral key
-/// and wrapped in a `ZkLoginAuthenticator` with the given inputs.
-async fn build_zklogin_tx_with_inputs(
-    test_cluster: &TestCluster,
-    kp: &SuiKeyPair,
-    inputs: &ZkLoginInputs,
-    zklogin_addr: SuiAddress,
-    max_epoch: EpochId,
-) -> Transaction {
-    let rgp = test_cluster.get_reference_gas_price().await;
-    let gas = test_cluster
-        .fund_address_and_return_gas(rgp, Some(20000000000), zklogin_addr)
-        .await;
-    let tx_data = TestTransactionBuilder::new(zklogin_addr, gas, rgp)
-        .transfer_sui(None, SuiAddress::ZERO)
-        .build();
-
-    let msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
+    let tx_data = build_funded_transfer(test_cluster, pk_zklogin.into()).await;
+    let msg = IntentMessage::new(Intent::sui_transaction(), &tx_data);
     let eph_sig = Signature::new_secure(&msg, kp);
 
     // combine ephemeral sig with zklogin inputs.
@@ -79,6 +80,57 @@ async fn build_zklogin_tx_with_inputs(
     ));
     Transaction::from_generic_sig_data(tx_data, vec![generic_sig])
 }
+
+#[cfg(msim)]
+async fn setup_zklogin_v2() -> anyhow::Result<(
+    TestCluster,
+    SuiAddress,
+    impl Fn(TransactionData) -> anyhow::Result<Transaction>,
+)> {
+    let (signer, public_key, inputs, jwk, max_epoch) = load_zklogin_v2_test_vector();
+    let jwk_id: JwkId = serde_json::from_str(PINNED_V1_JWK_ID_JSON)?;
+    let injected_id = jwk_id.clone();
+    sui_node::set_jwk_injector(Arc::new(move |_, provider| {
+        if *provider == OIDCProvider::TestIssuer {
+            Ok(vec![(injected_id.clone(), jwk.clone())])
+        } else {
+            Ok(vec![])
+        }
+    }));
+
+    // Use the test verifying key for the pinned proof.
+    let cluster = TestClusterBuilder::new()
+        .with_chain_override(Chain::Unknown)
+        .with_default_jwks()
+        .with_num_validators(1)
+        .build()
+        .await;
+    cluster
+        .wait_for_authenticator_state_update_for_providers(&[jwk_id])
+        .await;
+
+    let sign = move |tx| {
+        let intent = IntentMessage::new(Intent::sui_transaction(), &tx);
+        let signature = Signature::new_secure(&intent, &signer);
+        let authenticator = ZkLoginWithEnclave::new(inputs.clone(), max_epoch, signature)?;
+        Ok(Transaction::from_generic_sig_data(
+            tx,
+            vec![authenticator.into()],
+        ))
+    };
+    Ok((cluster, SuiAddress::from(&public_key), sign))
+}
+
+async fn build_funded_transfer(cluster: &TestCluster, author: SuiAddress) -> TransactionData {
+    let rgp = cluster.get_reference_gas_price().await;
+    let gas = cluster
+        .fund_address_and_return_gas(rgp, Some(20_000_000_000), author)
+        .await;
+    TestTransactionBuilder::new(author, gas, rgp)
+        .transfer_sui(None, SuiAddress::ZERO)
+        .build()
+}
+
 #[sim_test]
 async fn test_zklogin_feature_deny() {
     use sui_protocol_config::ProtocolConfig;
@@ -164,6 +216,140 @@ async fn zklogin_end_to_end_test() {
     );
 }
 
+#[cfg(msim)]
+#[sim_test]
+async fn zklogin_v2_enabled_with_address_alias() -> anyhow::Result<()> {
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+
+    let _protocol_override = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(true);
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config.set_address_aliases_for_testing(true);
+        config
+    });
+
+    let (cluster, alias, sign_zklogin) = setup_zklogin_v2().await?;
+    let execute_zklogin = async |data| -> anyhow::Result<_> {
+        let (digest, effects) = cluster
+            .execute_transaction_directly(&sign_zklogin(data)?)
+            .await?;
+        assert!(effects.status().is_ok(), "{effects:?}");
+        Ok(digest)
+    };
+    let digest = execute_zklogin(build_funded_transfer(&cluster, alias).await).await?;
+    cluster.wait_for_tx_settlement(&[digest]).await;
+
+    let owner = cluster.get_address_0();
+    let state_version = cluster.fullnode_handle.sui_node.with(|node| {
+        get_address_alias_state_obj_initial_shared_version(node.state().get_object_store().as_ref())
+            .unwrap()
+            .expect("address alias state should exist")
+    });
+    let mutable_object = |id, initial_shared_version| {
+        CallArg::Object(ObjectArg::SharedObject {
+            id,
+            initial_shared_version,
+            mutability: SharedObjectMutability::Mutable,
+        })
+    };
+    let enable = cluster
+        .test_transaction_builder_with_sender(owner)
+        .await
+        .move_call(
+            SUI_FRAMEWORK_PACKAGE_ID,
+            "address_alias",
+            "enable",
+            vec![mutable_object(
+                SUI_ADDRESS_ALIAS_STATE_OBJECT_ID,
+                state_version,
+            )],
+        )
+        .build();
+    let effects = cluster.sign_and_execute_transaction(&enable).await.effects;
+    let (aliases_id, aliases_version, _) = effects
+        .created()
+        .into_iter()
+        .find(|(_, owner)| matches!(owner, Owner::ConsensusAddressOwner { .. }))
+        .expect("enable should create the address aliases object")
+        .0;
+    let alias_call = async |function, address: SuiAddress| {
+        cluster
+            .test_transaction_builder_with_sender(owner)
+            .await
+            .move_call(
+                SUI_FRAMEWORK_PACKAGE_ID,
+                "address_alias",
+                function,
+                vec![
+                    mutable_object(aliases_id, aliases_version),
+                    CallArg::Pure(bcs::to_bytes(&address).unwrap()),
+                ],
+            )
+            .build()
+    };
+    let add = alias_call("add", alias).await;
+    let effects = cluster.sign_and_execute_transaction(&add).await.effects;
+    cluster
+        .wait_for_tx_settlement_all_nodes(&[*effects.transaction_digest()])
+        .await;
+
+    let build_transfer = async || {
+        cluster
+            .test_transaction_builder_with_sender(owner)
+            .await
+            .transfer_sui(Some(1), SuiAddress::ZERO)
+            .build()
+    };
+    let digest = execute_zklogin(build_transfer().await).await?;
+    cluster.wait_for_tx_settlement(&[digest]).await;
+
+    // The zkLogin alias removes the owner's original key from the allowed signers.
+    let digest = execute_zklogin(alias_call("remove", owner).await).await?;
+    cluster.wait_for_tx_settlement_all_nodes(&[digest]).await;
+
+    let transfer = build_transfer().await;
+    let owner_signed = cluster.sign_transaction(&transfer).await;
+    let error = cluster
+        .execute_transaction_directly(&owner_signed)
+        .await
+        .expect_err("the removed owner key should no longer authorize transactions");
+    assert!(
+        matches!(error.as_inner(), SuiErrorKind::SignerSignatureAbsent { .. }),
+        "{error}"
+    );
+    execute_zklogin(transfer).await?;
+    Ok(())
+}
+
+#[cfg(msim)]
+#[sim_test]
+async fn zklogin_v2_disabled() -> anyhow::Result<()> {
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+
+    let _protocol_override = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(false);
+        config
+    });
+
+    let (cluster, author, sign) = setup_zklogin_v2().await?;
+    let tx = sign(build_funded_transfer(&cluster, author).await)?;
+    let error = cluster
+        .execute_transaction_directly(&tx)
+        .await
+        .expect_err("disabled V2 should reject a zkLogin v2 transfer");
+    assert!(
+        error
+            .to_string()
+            .contains("zkLogin v2 is not enabled on this network"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[sim_test]
 async fn test_max_epoch_too_large_fail_tx() {
     use sui_protocol_config::ProtocolConfig;
@@ -204,33 +390,9 @@ async fn test_expired_zklogin_sig() {
     // trigger reconfiguration that advanced epoch to 3.
     test_cluster.trigger_reconfiguration().await;
 
-    // load one test vector, the zklogin inputs corresponds to max_epoch = 1
-    let (kp, pk_zklogin, inputs) =
-        &load_test_vectors("../sui-types/src/unit_tests/zklogin_test_vectors.json")[1];
-    let zklogin_addr = (pk_zklogin).into();
-
-    let rgp = test_cluster.get_reference_gas_price().await;
-    let gas = test_cluster
-        .fund_address_and_return_gas(rgp, Some(20000000000), zklogin_addr)
-        .await;
-    let context = &test_cluster.wallet;
-
-    let tx_data = TestTransactionBuilder::new(zklogin_addr, gas, rgp)
-        .transfer_sui(None, SuiAddress::ZERO)
-        .build();
-
-    let msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
-    let eph_sig = Signature::new_secure(&msg, kp);
-
-    // combine ephemeral sig with zklogin inputs.
-    let generic_sig = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
-        inputs.clone(),
-        2,
-        eph_sig.clone(),
-    ));
-    let signed_txn_expired = Transaction::from_generic_sig_data(tx_data.clone(), vec![generic_sig]);
-
-    let res = context
+    let signed_txn_expired = build_zklogin_tx(&test_cluster, 2).await;
+    let res = test_cluster
+        .wallet
         .execute_transaction_may_fail(signed_txn_expired)
         .await;
     assert!(
@@ -315,63 +477,4 @@ async fn test_conflicting_jwks() {
     for jwk in &jwks {
         assert!(seen_jwks.insert((jwk.jwk_id.clone(), jwk.jwk.clone(), jwk.epoch)));
     }
-}
-
-/// Submit a transfer signed with a pinned zklogin proof through the cluster.
-#[cfg(msim)]
-async fn execute_pinned_proof_tx(
-    test_cluster: &TestCluster,
-    proof_json: &str,
-) -> anyhow::Result<()> {
-    use fastcrypto::ed25519::Ed25519KeyPair;
-    use fastcrypto::traits::KeyPair;
-    use rand::{SeedableRng, rngs::StdRng};
-    use sui_types::crypto::PublicKey;
-    use sui_types::utils::PINNED_PROOF_ADDRESS_SEED;
-
-    let inputs = ZkLoginInputs::from_json(proof_json, PINNED_PROOF_ADDRESS_SEED).unwrap();
-    let eph_kp = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
-    let zklogin_addr = SuiAddress::from(&PublicKey::from_zklogin_inputs(&inputs).unwrap());
-    let tx = build_zklogin_tx_with_inputs(test_cluster, &eph_kp, &inputs, zklogin_addr, 10).await;
-    test_cluster
-        .wallet
-        .execute_transaction_may_fail(tx)
-        .await
-        .map(|_| ())
-}
-
-#[cfg(msim)]
-#[sim_test]
-async fn test_zklogin_accepts_only_v1_proofs() {
-    use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
-    use std::sync::Arc;
-    use sui_types::utils::{PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON, pinned_jwks};
-
-    if sui_simulator::has_mainnet_protocol_config_override() {
-        return;
-    }
-
-    // Serve the pinned test-issuer JWKs from every validator.
-    let jwks = pinned_jwks();
-    let jwk_ids: Vec<JwkId> = jwks.keys().cloned().collect();
-    let injected: Vec<(JwkId, JWK)> = jwks.into_iter().collect();
-    sui_node::set_jwk_injector(Arc::new(move |_, _| Ok(injected.clone())));
-
-    let test_cluster = TestClusterBuilder::new()
-        .with_epoch_duration_ms(15000)
-        .with_default_jwks()
-        .build()
-        .await;
-    test_cluster
-        .wait_for_authenticator_state_update_for_providers(&jwk_ids)
-        .await;
-
-    execute_pinned_proof_tx(&test_cluster, PINNED_V1_PROOF_JSON)
-        .await
-        .unwrap();
-    assert!(
-        execute_pinned_proof_tx(&test_cluster, PINNED_V2_PROOF_JSON)
-            .await
-            .is_err()
-    );
 }

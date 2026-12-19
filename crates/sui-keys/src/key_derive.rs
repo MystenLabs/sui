@@ -75,6 +75,7 @@ pub fn derive_key_pair_from_path(
         SignatureScheme::BLS12381
         | SignatureScheme::MultiSig
         | SignatureScheme::ZkLoginAuthenticator
+        | SignatureScheme::VersionedZkLogin
         | SignatureScheme::PasskeyAuthenticator
         | SignatureScheme::Secp384r1 => Err(SuiErrorKind::UnsupportedFeatureError {
             error: format!("key derivation not supported {:?}", key_scheme),
@@ -223,6 +224,7 @@ pub fn validate_path(
         SignatureScheme::BLS12381
         | SignatureScheme::MultiSig
         | SignatureScheme::ZkLoginAuthenticator
+        | SignatureScheme::VersionedZkLogin
         | SignatureScheme::PasskeyAuthenticator
         | SignatureScheme::Secp384r1 => Err(SuiErrorKind::UnsupportedFeatureError {
             error: format!("key derivation not supported {:?}", key_scheme),

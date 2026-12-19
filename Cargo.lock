@@ -5491,7 +5491,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto"
 version = "0.1.12"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5555,7 +5555,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-derive"
 version = "0.1.5"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "quote",
  "syn 2.0.117",
@@ -5564,7 +5564,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-pq"
 version = "0.1.0"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "bincode 1.3.3",
  "digest 0.10.7",
@@ -5581,7 +5581,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-threshold"
 version = "0.1.1"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "bcs",
  "digest 0.10.7",
@@ -5602,7 +5602,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-vdf"
 version = "0.1.1"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "bcs",
  "fastcrypto",
@@ -5619,7 +5619,7 @@ dependencies = [
 [[package]]
 name = "fastcrypto-zkp"
 version = "0.1.5"
-source = "git+https://github.com/MystenLabs/fastcrypto?rev=de6b9c0a6b6a7c861834256799b4d66c102612a1#de6b9c0a6b6a7c861834256799b4d66c102612a1"
+source = "git+https://github.com/MystenLabs/fastcrypto?rev=8176b11d99aa58bee16a9b7fbd179c40fb6230e7#8176b11d99aa58bee16a9b7fbd179c40fb6230e7"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -9633,7 +9633,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11085,7 +11085,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6c3320f9abac597dcbc668774ef006702672474aad53c6d596b62e487b40b1"
 dependencies = [
  "heck 0.4.1",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "once_cell",
@@ -11107,7 +11107,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -11120,7 +11120,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9120690fafc389a67ba3803df527d0ec9cbbc9cc45e4cc20b332996dfb672425"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -11321,7 +11321,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.1",
  "rustls",
- "socket2 0.5.6",
+ "socket2 0.6.3",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
@@ -11361,9 +11361,9 @@ dependencies = [
  "cfg_aliases 0.2.1",
  "libc",
  "once_cell",
- "socket2 0.5.6",
+ "socket2 0.6.3",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14380,14 +14380,16 @@ dependencies = [
 [[package]]
 name = "sui-crypto"
 version = "0.5.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=ae160388b13a0cbf36b178141a5794da08264217#ae160388b13a0cbf36b178141a5794da08264217"
+source = "git+https://github.com/joyqvq/sui-rust-sdk.git?rev=538d83665532b3cde053a313b0c661861335835b#538d83665532b3cde053a313b0c661861335835b"
 dependencies = [
  "ark-bn254",
  "ark-ff 0.4.2",
  "ark-groth16",
+ "ark-serialize 0.4.2",
  "ark-snark",
  "ark-std 0.4.0",
  "base64ct",
+ "bcs",
  "blst",
  "bnum",
  "ed25519-dalek",
@@ -16225,7 +16227,7 @@ dependencies = [
 [[package]]
 name = "sui-rpc"
 version = "0.5.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=ae160388b13a0cbf36b178141a5794da08264217#ae160388b13a0cbf36b178141a5794da08264217"
+source = "git+https://github.com/joyqvq/sui-rust-sdk.git?rev=538d83665532b3cde053a313b0c661861335835b#538d83665532b3cde053a313b0c661861335835b"
 dependencies = [
  "base64 0.22.1",
  "bcs",
@@ -16261,6 +16263,7 @@ dependencies = [
  "bcs",
  "bytes",
  "fastcrypto",
+ "fastcrypto-zkp",
  "futures",
  "h2",
  "http 1.3.1",
@@ -16279,6 +16282,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+ "shared-crypto",
  "sui-config",
  "sui-consistent-store",
  "sui-crypto",
@@ -16413,7 +16417,7 @@ dependencies = [
 [[package]]
 name = "sui-sdk-types"
 version = "0.5.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=ae160388b13a0cbf36b178141a5794da08264217#ae160388b13a0cbf36b178141a5794da08264217"
+source = "git+https://github.com/joyqvq/sui-rust-sdk.git?rev=538d83665532b3cde053a313b0c661861335835b#538d83665532b3cde053a313b0c661861335835b"
 dependencies = [
  "base64ct",
  "bcs",

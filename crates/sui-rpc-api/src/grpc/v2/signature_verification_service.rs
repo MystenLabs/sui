@@ -46,18 +46,22 @@ fn verify_signature(
                 .with_reason(ErrorReason::FieldInvalid)
         })?;
 
-    let signing_digest = {
-        let bcs = request
-            .message
-            .ok_or_else(|| FieldViolation::new("message").with_reason(ErrorReason::FieldMissing))?;
-
+    let bcs = request
+        .message
+        .as_ref()
+        .ok_or_else(|| FieldViolation::new("message").with_reason(ErrorReason::FieldMissing))?;
+    let (signing_digest, personal_message) = {
         let personal_message_digest = || {
-            bcs.deserialize::<&[u8]>()
-                .map(|slice| sui_sdk_types::PersonalMessage(slice.into()).signing_digest())
+            bcs.deserialize::<&[u8]>().map(|slice| {
+                (
+                    sui_sdk_types::PersonalMessage(slice.into()).signing_digest(),
+                    true,
+                )
+            })
         };
         let transaction_digest = || {
             bcs.deserialize::<sui_sdk_types::Transaction>()
-                .map(|transaction| transaction.signing_digest())
+                .map(|transaction| (transaction.signing_digest(), false))
         };
 
         match bcs.name() {
@@ -128,6 +132,9 @@ fn verify_signature(
                     Some(id.derive_address_unpadded()),
                 ]
             }
+            sui_sdk_types::UserSignature::VersionedZkLogin(z) => {
+                [Some(z.public_identifier().derive_address()), None]
+            }
             sui_sdk_types::UserSignature::Passkey(p) => {
                 [Some(p.public_key().derive_address()), None]
             }
@@ -197,12 +204,33 @@ fn verify_signature(
         if let Err(error) = authenticator.verify_user_authenticator_epoch(
             system_state.epoch,
             protocol_config.zklogin_max_epoch_upper_bound_delta(),
+            protocol_config.zklogin_v2_max_epoch_upper_bound_delta(),
         ) {
             message.is_valid = Some(false);
             message.reason = Some(error.to_string());
             return Ok(message);
         }
-        verifier.with_zklogin_verifier(build_zklogin_verifier(service, &request.jwks)?);
+        let zklogin = build_zklogin_verifier(service, &request.jwks)?;
+        // The standalone SDK verifier has no trusted registry. Use the same
+        // verification path as validators for enclave signatures, including multisig.
+        match authenticator.uses_guardian() {
+            Ok(false) => verifier.with_zklogin_verifier(zklogin),
+            required => {
+                let result = required.and_then(|_| {
+                    verify_guardian_signature(
+                        service,
+                        &authenticator,
+                        &zklogin,
+                        bcs,
+                        personal_message,
+                        system_state.epoch,
+                    )
+                });
+                message.is_valid = Some(result.is_ok());
+                message.reason = result.err().map(|err| err.to_string());
+                return Ok(message);
+            }
+        };
     }
 
     match verifier.verify(&signing_digest, &signature) {
@@ -214,6 +242,75 @@ fn verify_signature(
     }
 
     Ok(message)
+}
+
+fn verify_guardian_signature(
+    service: &RpcService,
+    authenticator: &GenericSignature,
+    zklogin: &sui_crypto::zklogin::ZkloginVerifier,
+    bcs: &sui_rpc::proto::sui::rpc::v2::Bcs,
+    personal_message: bool,
+    epoch: u64,
+) -> sui_types::error::SuiResult {
+    use fastcrypto_zkp::bn254::{
+        zk_login::{JWK, JwkId},
+        zk_login_api::ZkLoginEnv,
+    };
+    use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
+    use std::sync::Arc;
+    use sui_types::signature::VerifyParams;
+    use sui_types::signature_verification::VerifiedDigestCache;
+    use sui_types::zklogin_guardian::GuardianSnapshot;
+    let params = VerifyParams {
+        zklogin_v2_auth: true,
+        guardian: Some(GuardianSnapshot::load(service.reader.inner())?),
+        zk_login_env: match service.chain_id().chain() {
+            sui_protocol_config::Chain::Unknown => ZkLoginEnv::Test,
+            _ => ZkLoginEnv::Prod,
+        },
+        oidc_provider_jwks: zklogin
+            .jwks()
+            .iter()
+            .map(|(id, key)| {
+                (
+                    JwkId::new(id.iss.clone(), id.kid.clone()),
+                    JWK {
+                        kty: key.kty.clone(),
+                        e: key.e.clone(),
+                        n: key.n.clone(),
+                        alg: key.alg.clone(),
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let address = sui_types::base_types::SuiAddress::try_from(authenticator)?;
+    let cache = Arc::new(VerifiedDigestCache::new_empty());
+
+    if personal_message {
+        let data = bcs
+            .deserialize::<PersonalMessage>()
+            .map_err(|e| sui_types::error::SuiErrorKind::InvalidRequest(e.to_string()))?;
+        authenticator.verify_authenticator(
+            &IntentMessage::new(Intent::personal_message(), data),
+            address,
+            epoch,
+            &params,
+            cache,
+        )
+    } else {
+        let data = bcs
+            .deserialize::<sui_types::transaction::TransactionData>()
+            .map_err(|e| sui_types::error::SuiErrorKind::InvalidRequest(e.to_string()))?;
+        authenticator.verify_authenticator(
+            &IntentMessage::new(Intent::sui_transaction(), data),
+            address,
+            epoch,
+            &params,
+            cache,
+        )
+    }
 }
 
 /// A configured alias set replaces `address`; without one, `address` is its own sole alias.
@@ -235,12 +332,14 @@ fn address_aliases(
 
 fn signature_may_contain_zklogin(signature: &sui_sdk_types::UserSignature) -> bool {
     match signature {
-        sui_sdk_types::UserSignature::ZkLogin(_) => true,
+        sui_sdk_types::UserSignature::ZkLogin(_)
+        | sui_sdk_types::UserSignature::VersionedZkLogin(_) => true,
         sui_sdk_types::UserSignature::Multisig(multisig) => {
             multisig.committee().members().iter().any(|member| {
                 matches!(
                     member.public_key(),
                     sui_sdk_types::MultisigMemberPublicKey::ZkLogin(_)
+                        | sui_sdk_types::MultisigMemberPublicKey::VersionedZkLogin(_)
                 )
             })
         }

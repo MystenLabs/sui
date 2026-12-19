@@ -999,12 +999,14 @@ impl AuthorityPerEpochStore {
             signature_verifier_metrics,
             supported_providers,
             zklogin_env,
+            protocol_config.zklogin_v2_auth(),
             protocol_config.verify_legacy_zklogin_address(),
             protocol_config.accept_zklogin_in_multisig(),
             protocol_config.accept_passkey_in_multisig(),
             protocol_config.mldsa65_auth(),
             protocol_config.secp384r1_auth(),
             protocol_config.zklogin_max_epoch_upper_bound_delta(),
+            protocol_config.zklogin_v2_max_epoch_upper_bound_delta(),
             protocol_config.additional_multisig_checks(),
             protocol_config.validate_zklogin_public_identifier(),
             protocol_config.secp256r1_strict_public_keys(),
@@ -3132,11 +3134,21 @@ impl AuthorityPerEpochStore {
         &self,
         tx: Transaction,
     ) -> SuiResult<VerifiedTransactionWithAliases> {
-        self.signature_verifier
-            .verify_tx_with_current_aliases(tx.data())
-            .map(|aliases_used| {
-                WithAliases::new(VerifiedTransaction::new_from_verified(tx), aliases_used)
-            })
+        self.verify_transaction_with_claims(tx).map(|(tx, _)| tx)
+    }
+
+    pub fn verify_transaction_with_claims(
+        &self,
+        tx: Transaction,
+    ) -> SuiResult<(
+        VerifiedTransactionWithAliases,
+        Option<sui_types::base_types::SequenceNumber>,
+    )> {
+        let (aliases, guardian) = self.signature_verifier.verify_tx_with_claims(tx.data())?;
+        Ok((
+            WithAliases::new(VerifiedTransaction::new_from_verified(tx), aliases),
+            guardian,
+        ))
     }
 
     #[instrument(level = "trace", skip_all)]

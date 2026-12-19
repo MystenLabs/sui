@@ -97,6 +97,7 @@ impl AuthenticatorTrait for MultiSigLegacy {
         &self,
         epoch_id: EpochId,
         max_epoch_upper_bound_delta: Option<u64>,
+        v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> Result<(), SuiError> {
         let multisig: MultiSig =
             self.clone()
@@ -104,7 +105,11 @@ impl AuthenticatorTrait for MultiSigLegacy {
                 .map_err(|_| SuiErrorKind::InvalidSignature {
                     error: "Invalid legacy multisig".to_string(),
                 })?;
-        multisig.verify_user_authenticator_epoch(epoch_id, max_epoch_upper_bound_delta)
+        multisig.verify_user_authenticator_epoch(
+            epoch_id,
+            max_epoch_upper_bound_delta,
+            v2_max_epoch_upper_bound_delta,
+        )
     }
 
     fn verify_claims<T>(

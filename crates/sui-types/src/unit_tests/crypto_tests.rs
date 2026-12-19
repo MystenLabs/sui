@@ -646,6 +646,7 @@ fn secp384r1_standalone_gated_by_verify_params() {
         Default::default(),
         vec![],
         Default::default(),
+        false,
         true,
         true,
         true,

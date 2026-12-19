@@ -21,8 +21,8 @@ use crate::coin_reservation::{
 use crate::committee::{Committee, EpochId, ProtocolVersion};
 use crate::crypto::{
     AuthoritySignInfo, AuthoritySignInfoTrait, AuthoritySignature, AuthorityStrongQuorumSignInfo,
-    DefaultHash, Ed25519SuiSignature, EmptySignInfo, RandomnessRound, Signature, Signer,
-    SuiSignatureInner, ToFromBytes, default_hash,
+    CompressedSignature, DefaultHash, Ed25519SuiSignature, EmptySignInfo, PublicKey,
+    RandomnessRound, Signature, Signer, SuiSignatureInner, ToFromBytes, default_hash,
 };
 use crate::digests::{AdditionalConsensusStateDigest, SenderSignedDataDigest};
 use crate::digests::{ChainIdentifier, ConsensusCommitDigest};
@@ -37,6 +37,7 @@ use crate::messages_consensus::{
     ConsensusCommitPrologue, ConsensusCommitPrologueV2, ConsensusCommitPrologueV3,
     ConsensusCommitPrologueV4, ConsensusDeterminedVersionAssignments,
 };
+use crate::multisig::WeightUnit;
 use crate::object::{MoveObject, Object, Owner};
 use crate::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use crate::signature::{GenericSignature, VerifyParams};
@@ -4397,6 +4398,28 @@ fn secp384r1_multisig_unsupported() -> SuiError {
     .into()
 }
 
+/// Gate both V2 committee keys and signatures, including non-signing members.
+fn check_multisig_zklogin_v2(
+    enabled: bool,
+    keys: &[(PublicKey, WeightUnit)],
+    signatures: &[CompressedSignature],
+) -> SuiResult {
+    if !enabled
+        && (keys
+            .iter()
+            .any(|(key, _)| matches!(key, PublicKey::ZkLoginV2(_)))
+            || signatures
+                .iter()
+                .any(|sig| matches!(sig, CompressedSignature::ZkLoginV2(_))))
+    {
+        return Err(UserInputError::Unsupported(
+            "zkLogin v2 multisig is not enabled on this network".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl SenderSignedData {
     pub fn new(tx_data: TransactionData, tx_signatures: Vec<GenericSignature>) -> Self {
         Self(SizeOneVec::new(SenderSignedTransaction {
@@ -4471,13 +4494,17 @@ impl SenderSignedData {
     }
 
     /// Includes alias_versions to ensure cache invalidation when aliases change.
-    pub fn full_message_digest_with_alias_versions(
+    pub fn full_message_digest_with_verification_versions(
         &self,
-        alias_versions: &Vec<(SuiAddress, Option<SequenceNumber>)>,
+        alias_versions: &[(SuiAddress, Option<SequenceNumber>)],
+        guardian_version: Option<SequenceNumber>,
     ) -> SenderSignedDataDigest {
         let mut digest = DefaultHash::default();
         bcs::serialize_into(&mut digest, self).expect("serialization should not fail");
         bcs::serialize_into(&mut digest, alias_versions).expect("serialization should not fail");
+        if let Some(version) = guardian_version {
+            bcs::serialize_into(&mut digest, &version).expect("serialization should not fail");
+        }
         let hash = digest.finalize();
         SenderSignedDataDigest::new(hash.into())
     }
@@ -4487,6 +4514,7 @@ impl SenderSignedData {
     }
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
+        let zklogin_v2_auth = config.zklogin_v2_auth();
         for sig in &self.inner().tx_signatures {
             match sig {
                 GenericSignature::MultiSig(multisig) => {
@@ -4504,12 +4532,27 @@ impl SenderSignedData {
                     if multisig.uses_secp384r1() && !config.secp384r1_auth() {
                         return Err(secp384r1_multisig_unsupported());
                     }
+                    check_multisig_zklogin_v2(
+                        zklogin_v2_auth,
+                        multisig.get_pk().pubkeys(),
+                        multisig.get_sigs(),
+                    )?;
                 }
                 GenericSignature::ZkLoginAuthenticator(_) => {
                     if !config.zklogin_auth() {
                         return Err(SuiErrorKind::UserInputError {
                             error: UserInputError::Unsupported(
                                 "zklogin is not enabled on this network".to_string(),
+                            ),
+                        }
+                        .into());
+                    }
+                }
+                GenericSignature::ZkLoginWithEnclave(_) => {
+                    if !zklogin_v2_auth {
+                        return Err(SuiErrorKind::UserInputError {
+                            error: UserInputError::Unsupported(
+                                "zkLogin v2 is not enabled on this network".to_string(),
                             ),
                         }
                         .into());
@@ -4571,6 +4614,11 @@ impl SenderSignedData {
                         }
                         .into());
                     }
+                    check_multisig_zklogin_v2(
+                        zklogin_v2_auth,
+                        multisig.get_pk().pubkeys(),
+                        multisig.get_sigs(),
+                    )?;
                 }
             }
             // Consensus block validation rejects a block if any signature uses secp384r1 while
@@ -5237,6 +5285,8 @@ pub enum TransactionClaim {
     /// Length must equal the number of `required_signers`. Each element maps the corresponding
     /// signer to the signature index and alias object version (if any) used to verify it.
     AddressAliasesV2(#[serde(with = "nonempty_as_vec")] NonEmpty<(u8, Option<SequenceNumber>)>),
+    /// Registry object version used for all enclave signatures in this transaction.
+    ZkLoginGuardianStateVersion(SequenceNumber),
 }
 
 /// A transaction with attached claims that have been verified by voting validators.
@@ -5293,6 +5343,21 @@ impl<T> TransactionWithClaims<T> {
                 _ => None,
             })
             .cloned()
+    }
+
+    pub fn guardian_version(&self) -> SuiResult<Option<SequenceNumber>> {
+        let mut version = None;
+        for claim in &self.claims {
+            if let TransactionClaim::ZkLoginGuardianStateVersion(v) = claim
+                && version.replace(*v).is_some()
+            {
+                return Err(SuiErrorKind::InvalidRequest(
+                    "duplicate guardian version claim".into(),
+                )
+                .into());
+            }
+        }
+        Ok(version)
     }
 
     /// Get the immutable input objects claim. Returns empty vector if not present.

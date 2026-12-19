@@ -403,6 +403,10 @@ impl From<SuiPublicKey> for PublicKey {
                 hex_bytes: Hex::from_bytes(&k.0),
                 curve_type: CurveType::ZkLogin, // inaccurate but added for completeness.
             },
+            SuiPublicKey::ZkLoginV2(_) => PublicKey {
+                hex_bytes: Hex::from_bytes(pk.as_ref()),
+                curve_type: CurveType::ZkLoginV2,
+            },
             SuiPublicKey::Passkey(k) => PublicKey {
                 hex_bytes: Hex::from_bytes(&k.0),
                 curve_type: CurveType::Secp256r1,
@@ -438,6 +442,7 @@ pub enum CurveType {
     ZkLogin,
     MLDSA65,
     Secp384r1,
+    ZkLoginV2,
 }
 
 impl From<CurveType> for SignatureScheme {
@@ -447,6 +452,7 @@ impl From<CurveType> for SignatureScheme {
             CurveType::Edwards25519 => SignatureScheme::ED25519,
             CurveType::Secp256r1 => SignatureScheme::Secp256r1,
             CurveType::ZkLogin => SignatureScheme::ZkLoginAuthenticator,
+            CurveType::ZkLoginV2 => SignatureScheme::VersionedZkLogin,
             CurveType::MLDSA65 => SignatureScheme::MLDSA65,
             CurveType::Secp384r1 => SignatureScheme::Secp384r1,
         }
