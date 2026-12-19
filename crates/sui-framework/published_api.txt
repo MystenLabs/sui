@@ -4424,7 +4424,7 @@ register
 	entry fun
 	0x2::zklogin_guardian
 register_document
-	public(package) fun
+	fun
 	0x2::zklogin_guardian
 remove
 	entry fun

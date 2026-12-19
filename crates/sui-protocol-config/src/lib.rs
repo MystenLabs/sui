@@ -5360,11 +5360,11 @@ impl ProtocolConfig {
                             approved_pcrs: vec![
                                 (
                                     0,
-                                    Hex::decode("14245f411c034ca453c7afcc666007919ca618da943e5a78823819e9bcee2084c4d9f582a3d4c99beb80ad1c3ea290f7").unwrap(),
+                                    Hex::decode("3115cd2a37a1ae8f2ef21cf708a88e02c5e188b872bcd1abd09d3b7225cb6fecd5a732eefc1944f78cc1976c20011d5e").unwrap(),
                                 ),
                                 (
                                     1,
-                                    Hex::decode("14245f411c034ca453c7afcc666007919ca618da943e5a78823819e9bcee2084c4d9f582a3d4c99beb80ad1c3ea290f7").unwrap(),
+                                    Hex::decode("3115cd2a37a1ae8f2ef21cf708a88e02c5e188b872bcd1abd09d3b7225cb6fecd5a732eefc1944f78cc1976c20011d5e").unwrap(),
                                 ),
                                 (
                                     2,
