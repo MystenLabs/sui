@@ -20,6 +20,7 @@ use sui_types::transaction::TransactionData;
 use crate::api::scalars::base64::Base64;
 use crate::api::scalars::sui_address::SuiAddress;
 use crate::api::types::epoch::Epoch;
+use crate::api::types::signature_verify::fetch_guardian;
 use crate::api::types::signature_verify::fetch_jwks;
 use crate::api::types::signature_verify::verification_params;
 use crate::config::ZkLoginConfig;
@@ -78,15 +79,18 @@ pub(crate) async fn verify_signature(
         .map_err(upcast)?
         .context("Failed to fetch current Epoch")?;
 
-    let sig @ GenericSignature::ZkLoginAuthenticator(_) = GenericSignature::from_bytes(&signature)
-        .map_err(|_| bad_user_input(Error::BadSignature))?
-    else {
+    let sig = GenericSignature::from_bytes(&signature)
+        .map_err(|_| bad_user_input(Error::BadSignature))?;
+    if !sig.is_zklogin() {
         return Err(bad_user_input(Error::NotZkLogin));
-    };
+    }
 
-    let jwks = fetch_jwks(ctx, scope).await.map_err(upcast)?;
-
-    let params = verification_params(config, jwks);
+    let (jwks, guardian) = futures::join!(
+        fetch_jwks(ctx, scope.clone()),
+        fetch_guardian(ctx, scope, &sig)
+    );
+    let mut params = verification_params(config, jwks.map_err(upcast)?);
+    params.guardian = guardian.map_err(upcast)?;
 
     match intent_scope {
         ZkLoginIntentScope::TransactionData => verify(

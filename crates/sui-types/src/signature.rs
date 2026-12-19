@@ -11,7 +11,9 @@ use crate::error::{SuiError, SuiErrorKind};
 use crate::multisig_legacy::MultiSigLegacy;
 use crate::passkey_authenticator::PasskeyAuthenticator;
 use crate::signature_verification::VerifiedDigestCache;
-use crate::zk_login_authenticator::ZkLoginAuthenticator;
+use crate::zk_login_authenticator::{
+    VersionedZkLoginAuthenticator, ZkLoginAuthenticator, ZkLoginWithEnclave,
+};
 use crate::{base_types::SuiAddress, crypto::Signature, error::SuiResult, multisig::MultiSig};
 pub use enum_dispatch::enum_dispatch;
 use fastcrypto::ed25519::{Ed25519PublicKey, Ed25519Signature};
@@ -38,12 +40,15 @@ pub struct VerifyParams {
     pub oidc_provider_jwks: ImHashMap<JwkId, JWK>,
     pub supported_providers: Vec<OIDCProvider>,
     pub zk_login_env: ZkLoginEnv,
+    pub guardian: Option<crate::zklogin_guardian::GuardianSnapshot>,
+    pub zklogin_v2_auth: bool,
     pub verify_legacy_zklogin_address: bool,
     pub accept_zklogin_in_multisig: bool,
     pub accept_passkey_in_multisig: bool,
     pub accept_mldsa65_in_multisig: bool,
     pub accept_secp384r1: bool,
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
+    pub zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
     pub secp256r1_strict_public_keys: bool,
@@ -51,7 +56,7 @@ pub struct VerifyParams {
 }
 
 /// For verifiers with no protocol config, like keytool. Every bool flag is on except
-/// `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
+/// `zklogin_v2_auth`, `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
 /// mean that a network accepts the signature: the scheme may be disabled, and a multisig
 /// may carry signatures that its bitmap does not mark and that go unverified. A zkLogin
 /// proof still cannot verify with these alone, since the JWK map is empty. Validators take
@@ -62,6 +67,8 @@ impl Default for VerifyParams {
             oidc_provider_jwks: Default::default(),
             supported_providers: Default::default(),
             zk_login_env: Default::default(),
+            guardian: None,
+            zklogin_v2_auth: false,
             verify_legacy_zklogin_address: true,
             accept_zklogin_in_multisig: true,
             accept_passkey_in_multisig: true,
@@ -69,6 +76,7 @@ impl Default for VerifyParams {
             accept_secp384r1: true,
             // No bound: these callers may not have the current epoch.
             zklogin_max_epoch_upper_bound_delta: None,
+            zklogin_v2_max_epoch_upper_bound_delta: None,
             additional_multisig_checks: true,
             validate_zklogin_public_identifier: true,
             // Off: signatures accepted before these flags must still verify.
@@ -83,6 +91,7 @@ impl VerifyParams {
         oidc_provider_jwks: ImHashMap<JwkId, JWK>,
         supported_providers: Vec<OIDCProvider>,
         zk_login_env: ZkLoginEnv,
+        zklogin_v2_auth: bool,
         verify_legacy_zklogin_address: bool,
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,
@@ -94,17 +103,26 @@ impl VerifyParams {
             oidc_provider_jwks,
             supported_providers,
             zk_login_env,
+            guardian: None,
+            zklogin_v2_auth,
             verify_legacy_zklogin_address,
             accept_zklogin_in_multisig,
             accept_passkey_in_multisig,
             accept_mldsa65_in_multisig: false,
             accept_secp384r1: false,
             zklogin_max_epoch_upper_bound_delta,
+            zklogin_v2_max_epoch_upper_bound_delta: None,
             additional_multisig_checks,
             validate_zklogin_public_identifier,
             secp256r1_strict_public_keys: false,
             strict_multisig_signature_count: false,
         }
+    }
+
+    /// Upper bound delta on `max_epoch` for zkLogin V2 authenticators.
+    pub fn with_zklogin_v2_max_epoch_upper_bound_delta(mut self, delta: Option<u64>) -> Self {
+        self.zklogin_v2_max_epoch_upper_bound_delta = delta;
+        self
     }
 
     /// Whether ML-DSA-65 signatures are accepted, standalone or as a multisig
@@ -188,6 +206,7 @@ pub trait AuthenticatorTrait {
         &self,
         epoch: EpochId,
         max_epoch_upper_bound_delta: Option<u64>,
+        v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> SuiResult;
 
     fn verify_claims<T>(
@@ -212,10 +231,30 @@ pub enum GenericSignature {
     MultiSigLegacy,
     Signature,
     ZkLoginAuthenticator,
+    ZkLoginWithEnclave(VersionedZkLoginAuthenticator),
     PasskeyAuthenticator,
 }
 
+impl From<ZkLoginWithEnclave> for GenericSignature {
+    fn from(value: ZkLoginWithEnclave) -> Self {
+        Self::ZkLoginWithEnclave(value.into())
+    }
+}
+
 impl CompressedSignature {
+    pub(crate) fn zklogin_authenticator(&self) -> SuiResult<Option<GenericSignature>> {
+        let auth = match self {
+            Self::ZkLogin(z) => ZkLoginAuthenticator::from_bytes(&z.0).map(GenericSignature::from),
+            Self::ZkLoginV2(z) => {
+                VersionedZkLoginAuthenticator::from_bytes(&z.0).map(GenericSignature::from)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(auth.map_err(|_| SuiErrorKind::InvalidSignature {
+            error: "Invalid zklogin authenticator bytes".into(),
+        })?))
+    }
+
     fn collect_schemes(&self, schemes: &mut BTreeSet<SignatureScheme>) -> SuiResult {
         match self {
             CompressedSignature::Ed25519(_) => {
@@ -237,6 +276,17 @@ impl CompressedSignature {
                 SignatureScheme::PasskeyAuthenticator,
                 SignatureScheme::Secp256r1,
             ]),
+            CompressedSignature::ZkLoginV2(z) => {
+                let auth = VersionedZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
+                    SuiErrorKind::InvalidSignature {
+                        error: "Invalid zkLogin V2 authenticator".into(),
+                    }
+                })?;
+                schemes.extend([
+                    SignatureScheme::VersionedZkLogin,
+                    auth.user_signature().scheme(),
+                ]);
+            }
             CompressedSignature::ZkLogin(z) => {
                 let authenticator = ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
                     SuiErrorKind::InvalidSignature {
@@ -285,9 +335,31 @@ fn multisig_denied_schemes(
 }
 
 impl GenericSignature {
-    pub fn is_zklogin(&self) -> bool {
-        matches!(self, GenericSignature::ZkLoginAuthenticator(_))
+    pub fn uses_guardian(&self) -> SuiResult<bool> {
+        let members = match self {
+            Self::ZkLoginWithEnclave(auth) => return Ok(auth.uses_guardian()),
+            Self::MultiSig(m) => m.get_sigs(),
+            Self::MultiSigLegacy(m) => m.get_sigs(),
+            _ => return Ok(false),
+        };
+        for member in members {
+            if matches!(member, CompressedSignature::ZkLoginV2(_))
+                && let Some(Self::ZkLoginWithEnclave(auth)) = member.zklogin_authenticator()?
+                && auth.uses_guardian()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+
+    pub fn is_zklogin(&self) -> bool {
+        matches!(
+            self,
+            Self::ZkLoginAuthenticator(_) | Self::ZkLoginWithEnclave(_)
+        )
+    }
+
     pub fn is_passkey(&self) -> bool {
         matches!(self, GenericSignature::PasskeyAuthenticator(_))
     }
@@ -308,6 +380,9 @@ impl GenericSignature {
             GenericSignature::MultiSigLegacy(multisig) => multisig.uses_secp384r1(),
             GenericSignature::ZkLoginAuthenticator(zklogin) => {
                 zklogin.user_signature.scheme() == SignatureScheme::Secp384r1
+            }
+            GenericSignature::ZkLoginWithEnclave(zklogin) => {
+                zklogin.user_signature().scheme() == SignatureScheme::Secp384r1
             }
             // Decoding rejects a passkey whose signature is not secp256r1.
             GenericSignature::PasskeyAuthenticator(_) => false,
@@ -332,6 +407,10 @@ impl GenericSignature {
                 return multisig_denied_schemes(m.get_sigs(), bitmap_len, is_denied);
             }
             GenericSignature::Signature(s) => BTreeSet::from([s.scheme()]),
+            GenericSignature::ZkLoginWithEnclave(z) => BTreeSet::from([
+                SignatureScheme::VersionedZkLogin,
+                z.user_signature().scheme(),
+            ]),
             GenericSignature::ZkLoginAuthenticator(z) => BTreeSet::from([
                 SignatureScheme::ZkLoginAuthenticator,
                 z.user_signature.scheme(),
@@ -362,6 +441,7 @@ impl GenericSignature {
         self.verify_user_authenticator_epoch(
             epoch,
             verify_params.zklogin_max_epoch_upper_bound_delta,
+            verify_params.zklogin_v2_max_epoch_upper_bound_delta,
         )?;
         self.verify_claims(value, author, verify_params, zklogin_inputs_cache)
     }
@@ -425,6 +505,9 @@ impl GenericSignature {
             GenericSignature::ZkLoginAuthenticator(s) => Ok(CompressedSignature::ZkLogin(
                 ZkLoginAuthenticatorAsBytes(s.as_ref().to_vec()),
             )),
+            GenericSignature::ZkLoginWithEnclave(s) => Ok(CompressedSignature::ZkLoginV2(
+                ZkLoginAuthenticatorAsBytes(s.as_ref().to_vec()),
+            )),
             GenericSignature::PasskeyAuthenticator(s) => Ok(CompressedSignature::Passkey(
                 PasskeyAuthenticatorAsBytes(s.as_ref().to_vec()),
             )),
@@ -485,6 +568,7 @@ impl GenericSignature {
                 }
             }
             GenericSignature::ZkLoginAuthenticator(s) => s.get_pk(),
+            GenericSignature::ZkLoginWithEnclave(s) => Ok(s.get_pk()),
             GenericSignature::PasskeyAuthenticator(s) => s.get_pk(),
             _ => Err(SuiErrorKind::UnsupportedFeatureError {
                 error: "Unsupported signature scheme".to_string(),
@@ -523,6 +607,9 @@ impl ToFromBytes for GenericSignature {
                     let zk_login = ZkLoginAuthenticator::from_bytes(bytes)?;
                     Ok(GenericSignature::ZkLoginAuthenticator(zk_login))
                 }
+                SignatureScheme::VersionedZkLogin => {
+                    VersionedZkLoginAuthenticator::from_bytes(bytes).map(Into::into)
+                }
                 SignatureScheme::PasskeyAuthenticator => {
                     let passkey = PasskeyAuthenticator::from_bytes(bytes)?;
                     Ok(GenericSignature::PasskeyAuthenticator(passkey))
@@ -542,6 +629,7 @@ impl AsRef<[u8]> for GenericSignature {
             GenericSignature::MultiSigLegacy(s) => s.as_ref(),
             GenericSignature::Signature(s) => s.as_ref(),
             GenericSignature::ZkLoginAuthenticator(s) => s.as_ref(),
+            GenericSignature::ZkLoginWithEnclave(s) => s.as_ref(),
             GenericSignature::PasskeyAuthenticator(s) => s.as_ref(),
         }
     }
@@ -582,7 +670,12 @@ impl<'de> ::serde::Deserialize<'de> for GenericSignature {
 
 /// This ports the wrapper trait to the verify_secure defined on [enum Signature].
 impl AuthenticatorTrait for Signature {
-    fn verify_user_authenticator_epoch(&self, _: EpochId, _: Option<EpochId>) -> SuiResult {
+    fn verify_user_authenticator_epoch(
+        &self,
+        _: EpochId,
+        _: Option<EpochId>,
+        _: Option<EpochId>,
+    ) -> SuiResult {
         Ok(())
     }
 

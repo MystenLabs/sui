@@ -1010,25 +1010,11 @@ impl ValidatorService {
             }
 
             // Ok to fail the request when any signature is invalid.
-            let verified_transaction = {
+            let (verified_transaction, guardian_version) = {
                 let _metrics_guard = metrics.tx_verification_latency.start_timer();
-                if epoch_store.protocol_config().address_aliases() {
-                    match epoch_store.verify_transaction_with_current_aliases(transaction) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            metrics.signature_errors.inc();
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    match epoch_store.verify_transaction_require_no_aliases(transaction) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            metrics.signature_errors.inc();
-                            return Err(e);
-                        }
-                    }
-                }
+                epoch_store
+                    .verify_transaction_with_claims(transaction)
+                    .inspect_err(|_| metrics.signature_errors.inc())?
             };
 
             debug!(
@@ -1308,6 +1294,9 @@ impl ValidatorService {
 
             // Create claims with aliases and / or immutable objects.
             let mut claims = vec![];
+            if let Some(version) = guardian_version {
+                claims.push(TransactionClaim::ZkLoginGuardianStateVersion(version));
+            }
 
             let immutable_object_ids = self
                 .collect_immutable_object_ids(verified_transaction.tx(), state)

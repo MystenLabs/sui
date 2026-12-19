@@ -27,6 +27,7 @@ use sui_types::signature::GenericSignature;
 use sui_types::signature::VerifyParams;
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::transaction::TransactionData;
+use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_id};
 use tracing::warn;
 
 use crate::api::scalars::base64::Base64;
@@ -120,6 +121,40 @@ pub(crate) async fn fetch_jwks(
     Ok(jwks)
 }
 
+/// Load the registry at the same checkpoint as the JWKs and aliases.
+pub(crate) async fn fetch_guardian(
+    ctx: &Context<'_>,
+    scope: Scope,
+    signature: &GenericSignature,
+) -> Result<Option<GuardianSnapshot>, RpcError> {
+    if !signature
+        .uses_guardian()
+        .context("Invalid guardian signature")?
+    {
+        return Ok(None);
+    }
+    let id = guardian_object_id();
+    let child =
+        sui_types::dynamic_field::derive_dynamic_field_id(id, &TypeTag::U64, &1u64.to_le_bytes())
+            .context("Invalid guardian field ID")?;
+    let mut objects = Vec::with_capacity(2);
+    for key in [id, child] {
+        let object = Object::latest(ctx, scope.clone().without_root_bound(), key.into())
+            .await?
+            .context("Guardian registry missing")?;
+        objects.push(
+            object
+                .contents(ctx)
+                .await?
+                .context("Guardian registry contents missing")?
+                .clone(),
+        );
+    }
+    Ok(Some(
+        GuardianSnapshot::load(&objects.as_slice()).context("Invalid guardian registry")?,
+    ))
+}
+
 /// Verification params to use for checks in RPC. These parameters are more permissive than how the
 /// chain may be configured at any one point in time, because the RPC at time T needs to accept
 /// requests to verify signatures from all times less than or equal to T.
@@ -134,10 +169,12 @@ pub(crate) fn verification_params(
         true,
         true,
         true,
+        true,
         config.max_epoch_upper_bound_delta,
         true,
         true,
     )
+    .with_zklogin_v2_max_epoch_upper_bound_delta(config.v2_max_epoch_upper_bound_delta)
     .with_mldsa65_in_multisig(true)
     .with_secp384r1(true)
 }
@@ -165,7 +202,11 @@ pub(crate) async fn verify_signature(
     let aliases: OptionFuture<_> = check_address_aliases
         .then(|| address_aliases(ctx, scope.clone(), author))
         .into();
-    let (jwks, aliases) = join!(fetch_jwks(ctx, scope), aliases);
+    let (jwks, aliases, guardian) = join!(
+        fetch_jwks(ctx, scope.clone()),
+        aliases,
+        fetch_guardian(ctx, scope, &sig)
+    );
     let jwks = jwks.map_err(upcast)?;
 
     let signer = match aliases.transpose().map_err(upcast)? {
@@ -185,7 +226,8 @@ pub(crate) async fn verify_signature(
         None => author.into(),
     };
 
-    let params = verification_params(config, jwks);
+    let mut params = verification_params(config, jwks);
+    params.guardian = guardian.map_err(upcast)?;
 
     match intent_scope {
         IntentScope::TransactionData => sig.verify_authenticator(

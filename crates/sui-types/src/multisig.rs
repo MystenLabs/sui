@@ -8,7 +8,6 @@ use crate::{
     passkey_authenticator::PasskeyAuthenticator,
     signature::{AuthenticatorTrait, GenericSignature, VerifyParams},
     signature_verification::VerifiedDigestCache,
-    zk_login_authenticator::ZkLoginAuthenticator,
 };
 pub use enum_dispatch::enum_dispatch;
 use fastcrypto::{
@@ -87,12 +86,18 @@ impl AuthenticatorTrait for MultiSig {
         &self,
         epoch_id: EpochId,
         max_epoch_upper_bound_delta: Option<u64>,
+        v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> Result<(), SuiError> {
-        // If there is any zkLogin signatures, filter and check epoch for each.
-        // TODO: call this on all sigs to avoid future lapses
-        self.get_zklogin_sigs()?.iter().try_for_each(|s| {
-            s.verify_user_authenticator_epoch(epoch_id, max_epoch_upper_bound_delta)
-        })
+        for sig in &self.sigs {
+            if let Some(auth) = sig.zklogin_authenticator()? {
+                auth.verify_user_authenticator_epoch(
+                    epoch_id,
+                    max_epoch_upper_bound_delta,
+                    v2_max_epoch_upper_bound_delta,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn verify_claims<T>(
@@ -134,6 +139,13 @@ impl AuthenticatorTrait for MultiSig {
         if self.has_zklogin_sigs() && !verify_params.accept_zklogin_in_multisig {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "zkLogin sig not supported inside multisig".to_string(),
+            }
+            .into());
+        }
+
+        if self.multisig_pk.has_zklogin_v2_member() && !verify_params.zklogin_v2_auth {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "zkLogin v2 member not supported inside multisig".to_string(),
             }
             .into());
         }
@@ -202,19 +214,30 @@ impl AuthenticatorTrait for MultiSig {
                     .ok_or(SuiErrorKind::InvalidSignature {
                         error: "Invalid public keys index".to_string(),
                     })?;
+            if verify_params.additional_multisig_checks {
+                let signature_scheme = match sig {
+                    CompressedSignature::Ed25519(_) => SignatureScheme::ED25519,
+                    CompressedSignature::Secp256k1(_) => SignatureScheme::Secp256k1,
+                    CompressedSignature::Secp256r1(_) => SignatureScheme::Secp256r1,
+                    CompressedSignature::ZkLogin(_) => SignatureScheme::ZkLoginAuthenticator,
+                    CompressedSignature::ZkLoginV2(_) => SignatureScheme::VersionedZkLogin,
+                    CompressedSignature::Passkey(_) => SignatureScheme::PasskeyAuthenticator,
+                    CompressedSignature::MLDSA65(_) => SignatureScheme::MLDSA65,
+                    CompressedSignature::Secp384r1(_) => SignatureScheme::Secp384r1,
+                };
+                if subsig_pubkey.scheme() != signature_scheme {
+                    return Err(SuiErrorKind::InvalidSignature {
+                        error: format!(
+                            "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
+                            subsig_pubkey.encode_base64(),
+                            SuiAddress::from(subsig_pubkey)
+                        ),
+                    }
+                    .into());
+                }
+            }
             let res = match sig {
                 CompressedSignature::Ed25519(s) => {
-                    if verify_params.additional_multisig_checks
-                        && !matches!(subsig_pubkey.scheme(), SignatureScheme::ED25519)
-                    {
-                        return Err(SuiErrorKind::InvalidSignature {
-                            error: format!(
-                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
-                                subsig_pubkey.encode_base64(),
-                                SuiAddress::from(subsig_pubkey)
-                            ),
-                        }.into());
-                    }
                     let pk =
                         Ed25519PublicKey::from_bytes(subsig_pubkey.as_ref()).map_err(|_| {
                             SuiErrorKind::InvalidSignature {
@@ -229,17 +252,6 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::Secp256k1(s) => {
-                    if verify_params.additional_multisig_checks
-                        && !matches!(subsig_pubkey.scheme(), SignatureScheme::Secp256k1)
-                    {
-                        return Err(SuiErrorKind::InvalidSignature {
-                            error: format!(
-                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
-                                subsig_pubkey.encode_base64(),
-                                SuiAddress::from(subsig_pubkey)
-                            ),
-                        }.into());
-                    }
                     let pk =
                         Secp256k1PublicKey::from_bytes(subsig_pubkey.as_ref()).map_err(|_| {
                             SuiErrorKind::InvalidSignature {
@@ -254,17 +266,6 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::Secp256r1(s) => {
-                    if verify_params.additional_multisig_checks
-                        && !matches!(subsig_pubkey.scheme(), SignatureScheme::Secp256r1)
-                    {
-                        return Err(SuiErrorKind::InvalidSignature {
-                            error: format!(
-                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
-                                subsig_pubkey.encode_base64(),
-                                SuiAddress::from(subsig_pubkey)
-                            ),
-                        }.into());
-                    }
                     let pk = verify_params
                         .parse_secp256r1_public_key(subsig_pubkey.as_ref())
                         .map_err(|_| SuiErrorKind::InvalidSignature {
@@ -278,17 +279,6 @@ impl AuthenticatorTrait for MultiSig {
                     )
                 }
                 CompressedSignature::MLDSA65(s) => {
-                    if verify_params.additional_multisig_checks
-                        && !matches!(subsig_pubkey.scheme(), SignatureScheme::MLDSA65)
-                    {
-                        return Err(SuiErrorKind::InvalidSignature {
-                            error: format!(
-                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
-                                subsig_pubkey.encode_base64(),
-                                SuiAddress::from(subsig_pubkey)
-                            ),
-                        }.into());
-                    }
                     let pk =
                         MLDSA65PublicKey::from_bytes(subsig_pubkey.as_ref()).map_err(|_| {
                             SuiErrorKind::InvalidSignature {
@@ -329,26 +319,10 @@ impl AuthenticatorTrait for MultiSig {
                         })?,
                     )
                 }
-                CompressedSignature::ZkLogin(z) => {
-                    if verify_params.additional_multisig_checks
-                        && !matches!(
-                            subsig_pubkey.scheme(),
-                            SignatureScheme::ZkLoginAuthenticator
-                        )
-                    {
-                        return Err(SuiErrorKind::InvalidSignature {
-                            error: format!(
-                                "Invalid sig for pk={} address={:?} error=signature/pubkey type mismatch",
-                                subsig_pubkey.encode_base64(),
-                                SuiAddress::from(subsig_pubkey)
-                            ),
-                        }.into());
-                    }
-                    let authenticator = ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
-                        SuiErrorKind::InvalidSignature {
-                            error: "Invalid zklogin authenticator bytes".to_string(),
-                        }
-                    })?;
+                CompressedSignature::ZkLogin(_) | CompressedSignature::ZkLoginV2(_) => {
+                    let authenticator = sig
+                        .zklogin_authenticator()?
+                        .expect("matched a zkLogin signature");
                     authenticator
                         .verify_claims(
                             value,
@@ -507,28 +481,6 @@ impl MultiSig {
         self.bitmap
     }
 
-    pub fn get_zklogin_sigs(&self) -> Result<Vec<ZkLoginAuthenticator>, SuiError> {
-        let authenticator_as_bytes: Vec<_> = self
-            .sigs
-            .iter()
-            .filter_map(|s| match s {
-                CompressedSignature::ZkLogin(z) => Some(z),
-                _ => None,
-            })
-            .collect();
-        authenticator_as_bytes
-            .iter()
-            .map(|z| {
-                ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
-                    SuiErrorKind::InvalidSignature {
-                        error: "Invalid zklogin authenticator bytes".to_string(),
-                    }
-                    .into()
-                })
-            })
-            .collect()
-    }
-
     pub fn get_indices(&self) -> Result<Vec<u8>, SuiError> {
         as_indices(self.bitmap)
     }
@@ -540,9 +492,12 @@ impl MultiSig {
     }
 
     pub fn has_zklogin_sigs(&self) -> bool {
-        self.sigs
-            .iter()
-            .any(|s| matches!(s, CompressedSignature::ZkLogin(_)))
+        self.sigs.iter().any(|s| {
+            matches!(
+                s,
+                CompressedSignature::ZkLogin(_) | CompressedSignature::ZkLoginV2(_)
+            )
+        })
     }
 
     /// Whether any committee key or signature is ML-DSA-65.
@@ -567,7 +522,7 @@ impl MultiSig {
     fn has_zklogin_sig_with_secp384r1_key(&self) -> bool {
         self.sigs.iter().any(|s| {
             matches!(s, CompressedSignature::ZkLogin(z)
-                if ZkLoginAuthenticator::from_bytes(&z.0)
+                if crate::zk_login_authenticator::ZkLoginAuthenticator::from_bytes(&z.0)
                     .is_ok_and(|a| a.user_signature.scheme() == SignatureScheme::Secp384r1))
         })
     }
@@ -689,6 +644,12 @@ impl MultiSigPublicKey {
             .any(|(pk, _)| matches!(pk, PublicKey::Secp384r1(_)))
     }
 
+    fn has_zklogin_v2_member(&self) -> bool {
+        self.pk_map
+            .iter()
+            .any(|(pk, _)| matches!(pk, PublicKey::ZkLoginV2(_)))
+    }
+
     pub fn validate(&self) -> Result<MultiSigPublicKey, FastCryptoError> {
         let pk_map = self.pubkeys();
         if self.threshold == 0
@@ -709,6 +670,7 @@ impl MultiSigPublicKey {
         {
             return Err(FastCryptoError::InvalidInput);
         }
+
         Ok(self.to_owned())
     }
 }

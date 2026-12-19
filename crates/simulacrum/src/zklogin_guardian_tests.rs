@@ -8,9 +8,11 @@ use move_core_types::identifier::Identifier;
 use rand::{SeedableRng, rngs::StdRng};
 use sui_protocol_config::{Chain, ZkLoginGuardianPolicy};
 use sui_types::crypto::{deterministic_random_account_key, get_key_pair_from_rng};
+use sui_types::dynamic_field::get_dynamic_field_object_from_store;
 use sui_types::execution_status::ExecutionErrorKind;
 use sui_types::nitro_attestation::parse_nitro_attestation;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
+use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_id};
 use sui_types::{SUI_FRAMEWORK_PACKAGE_ID, SUI_SYSTEM_PACKAGE_ID};
 
 use super::*;
@@ -59,6 +61,61 @@ fn zklogin_guardian_creation_policy_and_singleton() {
     let duplicate = create_registry(&mut sim, &operator_key);
     assert_clever_abort(&duplicate, "derived_object", "claim", 0);
     assert!(duplicate.created().is_empty());
+}
+
+#[test]
+fn zklogin_guardian_snapshot_version_tracks_inner_object() {
+    let (operator, operator_key) = deterministic_random_account_key();
+    let (attacker, attacker_key) = get_key_pair_from_rng(&mut StdRng::seed_from_u64(2));
+    let (attestation, pcrs, public_key) = guardian_fixture();
+    let (mut sim, registry) = setup_registry(
+        &operator_key,
+        &[operator, attacker],
+        GUARDIAN_ENCLAVE_CLOCK_MS,
+    );
+    set_policy(&mut sim, operator, pcrs);
+
+    let initial_snapshot =
+        sui_types::zklogin_guardian::GuardianSnapshot::load(sim.store()).unwrap();
+    let initial_wrapper_version = SimulatorStore::get_object(sim.store(), &registry.id())
+        .unwrap()
+        .version();
+    assert_eq!(initial_snapshot.version, initial_wrapper_version);
+
+    // An unauthorized transaction mutably referencing the shared wrapper advances the wrapper's
+    // version on abort, but must not advance GuardianSnapshot.version.
+    let aborted = call_guardian(
+        &mut sim,
+        &attacker_key,
+        "register",
+        registration_args(registry, &attestation, &public_key),
+    );
+    assert_guardian_abort(&aborted, "authorize_operator", 0);
+
+    let after_abort_wrapper_version = SimulatorStore::get_object(sim.store(), &registry.id())
+        .unwrap()
+        .version();
+    let after_abort_snapshot =
+        sui_types::zklogin_guardian::GuardianSnapshot::load(sim.store()).unwrap();
+    assert!(after_abort_wrapper_version > initial_wrapper_version);
+    assert_eq!(after_abort_snapshot.version, initial_snapshot.version);
+
+    // An authorized key update mutates the inner dynamic field and advances GuardianSnapshot.version.
+    call_guardian(
+        &mut sim,
+        &operator_key,
+        "register",
+        registration_args(registry, &attestation, &public_key),
+    )
+    .status()
+    .unwrap();
+    let after_register_snapshot =
+        sui_types::zklogin_guardian::GuardianSnapshot::load(sim.store()).unwrap();
+    assert!(after_register_snapshot.version > after_abort_snapshot.version);
+    assert_eq!(
+        after_register_snapshot.active_enclave_public_keys,
+        expected_keys(&[(0, &public_key)])
+    );
 }
 
 #[test]
@@ -284,6 +341,10 @@ fn setup_registry(
     timestamp_ms: u64,
 ) -> (Simulacrum<StdRng>, ObjectArg) {
     let mut sim = setup_sim(accounts, timestamp_ms);
+    assert!(matches!(
+        GuardianSnapshot::load(sim.store()).unwrap_err().as_inner(),
+        sui_types::error::SuiErrorKind::InvalidSignature { .. }
+    ));
     let created = create_registry(&mut sim, key);
     created.status().unwrap();
     let (id, initial_shared_version) = created
@@ -354,11 +415,11 @@ fn expected_keys(occupied: &[(usize, &[u8])]) -> Vec<Option<Vec<u8>>> {
 }
 
 fn active_enclave_keys(sim: &Simulacrum<StdRng>, registry: ObjectArg) -> Vec<Option<Vec<u8>>> {
-    let state = SimulatorStore::get_object(sim.store(), &registry.id()).unwrap();
-    let (id, version): (ObjectID, u64) =
-        bcs::from_bytes(state.data.try_as_move().unwrap().contents()).unwrap();
-    assert_eq!(version, 1);
-    sui_types::dynamic_field::get_dynamic_field_from_store(sim.store(), id, &version).unwrap()
+    assert_eq!(registry.id(), guardian_object_id());
+    let snapshot = GuardianSnapshot::load(sim.store()).unwrap();
+    let inner = get_dynamic_field_object_from_store(sim.store(), registry.id(), &1u64).unwrap();
+    assert_eq!(snapshot.version, inner.version());
+    snapshot.active_enclave_public_keys
 }
 
 fn set_policy(sim: &mut Simulacrum<StdRng>, operator: SuiAddress, approved_pcrs: PcrMeasurements) {

@@ -19,6 +19,7 @@ use sui_indexer_alt_framework::ingestion::ingestion_client::IngestionClientArgs;
 use sui_indexer_alt_graphql::config::RpcConfig as GraphQlConfig;
 use sui_indexer_alt_graphql::config::ZkLoginConfig;
 use sui_indexer_alt_graphql::config::ZkLoginEnv;
+use sui_protocol_config::ProtocolConfig;
 use sui_swarm_config::genesis_config::AccountConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
@@ -241,12 +242,30 @@ async fn test_verify_personal_message() {
 }
 
 #[tokio::test]
-async fn test_verify_v1_signature() {
+async fn test_verify_v1_signature_when_v2_is_disabled() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(false);
+        config
+    });
     let cluster = FullCluster::new().await.unwrap();
+
+    assert!(
+        !cluster
+            .onchain
+            .fullnode_handle
+            .sui_node
+            .state()
+            .epoch_store_for_testing()
+            .protocol_config()
+            .zklogin_v2_auth()
+    );
+
+    // These fixtures contain v1 proofs. RPC verification should remain independent of
+    // the V2 feature flag.
     let (kp, pk, inputs) =
         &load_test_vectors("../sui-types/src/unit_tests/zklogin_test_vectors.json")[1];
     let author: SuiAddress = pk.into();
-    let personal = b"Verify a v1 proof".to_vec();
+    let personal = b"Verify a v1 proof with V2 disabled".to_vec();
     let message = IntentMessage::new(
         Intent::personal_message(),
         PersonalMessage {

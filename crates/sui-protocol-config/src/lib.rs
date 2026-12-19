@@ -632,10 +632,13 @@ struct FeatureFlags {
     // Enable zklogin auth
     #[serde(skip_serializing_if = "is_false")]
     zklogin_auth: bool,
-    // DEPRECATED: zkLogin V1 now verifies V1 proofs only, and V2 will use a standalone
+    // DEPRECATED: zkLogin V1 now verifies V1 proofs only, and V2 uses a standalone
     // authenticator. Kept for historical protocol config snapshots.
     #[serde(skip_serializing_if = "is_zero")]
     zklogin_circuit_mode: u64,
+    // Enable versioned zkLogin authenticators (flag 0x08).
+    #[serde(skip_serializing_if = "is_false")]
+    zklogin_v2_auth: bool,
     // How we order transactions coming out of consensus before sending to execution.
     #[serde(skip_serializing_if = "ConsensusTransactionOrdering::is_none")]
     consensus_transaction_ordering: ConsensusTransactionOrdering,
@@ -822,6 +825,10 @@ struct FeatureFlags {
     // Set the upper bound allowed for max_epoch in zklogin signature.
     #[serde(skip_serializing_if = "Option::is_none")]
     zklogin_max_epoch_upper_bound_delta: Option<u64>,
+
+    // Set the upper bound allowed for max_epoch in zklogin v2 signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
 
     // Controls leader scoring & schedule change in Mysticeti consensus.
     #[serde(skip_serializing_if = "is_false")]
@@ -2720,6 +2727,10 @@ impl ProtocolConfig {
 
     pub fn zklogin_max_epoch_upper_bound_delta(&self) -> Option<u64> {
         self.feature_flags.zklogin_max_epoch_upper_bound_delta
+    }
+
+    pub fn zklogin_v2_max_epoch_upper_bound_delta(&self) -> Option<u64> {
+        self.feature_flags.zklogin_v2_max_epoch_upper_bound_delta
     }
 
     pub fn enable_allowances(&self) -> bool {
@@ -5341,9 +5352,12 @@ impl ProtocolConfig {
                     cfg.tx_context_digest_cost_base = Some(30);
                     cfg.zklogin_guardian_operator_policy_cost_base = Some(52);
                     cfg.feature_flags.zero_tx_context_digest = true;
+                    cfg.feature_flags.zklogin_v2_max_epoch_upper_bound_delta = Some(7);
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                         cfg.feature_flags.secp384r1_auth = true;
+                        cfg.feature_flags.zklogin_circuit_mode = 0;
+                        cfg.feature_flags.zklogin_v2_auth = true;
                         cfg.zklogin_guardian = Some(ZkLoginGuardianPolicy {
                             operator: AccountAddress::from_hex_literal(
                                 "0xb92a037c9e0d6c822b13623f9fe43c4261a5edfc3dc10753096e755fbc1c9293",
@@ -5662,6 +5676,10 @@ impl ProtocolConfig {
         self.feature_flags.zklogin_max_epoch_upper_bound_delta = val
     }
 
+    pub fn set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(&mut self, val: Option<u64>) {
+        self.feature_flags.zklogin_v2_max_epoch_upper_bound_delta = val
+    }
+
     pub fn set_mysticeti_num_leaders_per_round_for_testing(&mut self, val: Option<usize>) {
         self.feature_flags.mysticeti_num_leaders_per_round = val;
     }
@@ -5918,8 +5936,12 @@ mod test {
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             let v147 = ProtocolConfig::get_for_version(ProtocolVersion::new(147), chain);
             assert!(v147.zklogin_guardian_policy().is_none());
+            assert!(!v147.zklogin_v2_auth());
 
             let v148 = ProtocolConfig::get_for_version(ProtocolVersion::new(148), chain);
+            assert_eq!(v148.zklogin_v2_auth(), chain == Chain::Unknown);
+            assert_eq!(v148.zklogin_max_epoch_upper_bound_delta(), Some(30));
+            assert_eq!(v148.zklogin_v2_max_epoch_upper_bound_delta(), Some(7));
             assert_eq!(
                 v148.zklogin_guardian_policy().is_some(),
                 chain == Chain::Unknown

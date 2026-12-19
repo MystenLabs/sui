@@ -323,6 +323,7 @@ impl SuiTxValidator {
         tx: PlainTransactionWithClaims,
     ) -> SuiResult<()> {
         // Extract claims before consuming the transaction
+        let claimed_guardian = tx.guardian_version()?;
         let aliases_v2 = tx.aliases();
         let aliases_v1 = tx.aliases_v1();
         let claimed_immutable_ids = tx.get_immutable_objects();
@@ -350,7 +351,13 @@ impl SuiTxValidator {
             }
         );
 
-        let verified_tx = epoch_store.verify_transaction_with_current_aliases(inner_tx)?;
+        let (verified_tx, guardian) = epoch_store.verify_transaction_with_claims(inner_tx)?;
+        if claimed_guardian != guardian {
+            return Err(SuiErrorKind::InvalidRequest(
+                "guardian registry version claim mismatch".into(),
+            )
+            .into());
+        }
 
         // aliases must have data when address_aliases() is enabled.
         if epoch_store.protocol_config().address_aliases() {
@@ -778,7 +785,11 @@ mod tests {
         )
         .await;
 
-        // Now create the vector with the transactions and serialize them.
+        // A valid signature without a guardian must reject an unsolicited guardian claim.
+        let spurious_claim = PlainTransactionWithClaims::new(
+            valid_transaction.clone().into_tx().into(),
+            vec![sui_types::transaction::TransactionClaim::ZkLoginGuardianStateVersion(1.into())],
+        );
         let transactions = vec![valid_transaction, invalid_transaction];
         let serialized_transactions: Vec<_> = transactions
             .into_iter()
@@ -800,6 +811,15 @@ mod tests {
             state.epoch_store_for_testing().clone(),
             Arc::new(CheckpointServiceNoop {}),
             SuiTxValidatorMetrics::new(&Default::default()),
+        );
+
+        let err = validator
+            .vote_transaction(&state.epoch_store_for_testing(), spurious_claim)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("guardian registry version claim mismatch"),
+            "{err}"
         );
 
         // WHEN
