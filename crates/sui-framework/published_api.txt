@@ -202,6 +202,9 @@ AccumulatorStorageCostKey
 create
 	public(package) fun
 	0x3::sui_system
+create_zklogin_guardian_state
+	entry fun
+	0x3::sui_system
 request_add_validator_candidate
 	public entry fun
 	0x3::sui_system
@@ -3232,6 +3235,9 @@ NitroAttestationDocument
 load_nitro_attestation
 	entry fun
 	0x2::nitro_attestation
+load_verified
+	public(package) fun
+	0x2::nitro_attestation
 module_id
 	public fun
 	0x2::nitro_attestation
@@ -4396,6 +4402,51 @@ upgrade
 destroy
 	public fun
 	0x2::versioned
+ZkLoginGuardianState
+	public struct
+	0x2::zklogin_guardian
+ZkLoginGuardianStateV1
+	public struct
+	0x2::zklogin_guardian
+GuardianStateKey
+	public struct
+	0x2::zklogin_guardian
+EnclaveKeyRegistered
+	public struct
+	0x2::zklogin_guardian
+EnclaveKeyRemoved
+	public struct
+	0x2::zklogin_guardian
+create
+	public fun
+	0x2::zklogin_guardian
+register
+	entry fun
+	0x2::zklogin_guardian
+register_document
+	fun
+	0x2::zklogin_guardian
+remove
+	entry fun
+	0x2::zklogin_guardian
+operator_policy
+	fun
+	0x2::zklogin_guardian
+authorize_operator
+	fun
+	0x2::zklogin_guardian
+insert_key
+	fun
+	0x2::zklogin_guardian
+load_inner_mut
+	fun
+	0x2::zklogin_guardian
+matches_pcrs
+	fun
+	0x2::zklogin_guardian
+matches_attested_public_key
+	fun
+	0x2::zklogin_guardian
 VerifiedID
 	public struct
 	0x2::zklogin_verified_id
