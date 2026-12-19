@@ -40,8 +40,12 @@ pub(crate) struct StubStore {
     /// Every stored tombstone: the object, the version it was deleted or wrapped at, and the
     /// removal digest. A tombstone above an object's highest version in `objects` makes it removed.
     pub tombstones: Vec<ObjectRef>,
-    /// Every stored checkpoint, with its transactions. The latest checkpoint is the highest one.
+    /// Every stored checkpoint, with its transactions. The latest checkpoint is the highest one,
+    /// unless `latest_checkpoint` is set.
     pub checkpoints: Vec<Checkpoint>,
+    /// The latest checkpoint, if lower than the highest stored one, as on a node that stores
+    /// certified checkpoints it has not executed yet.
+    pub latest_checkpoint: Option<CheckpointSequenceNumber>,
     pub lowest_available_checkpoint: CheckpointSequenceNumber,
     /// If set, the lowest available checkpoint becomes this once a request has read object
     /// versions by key, the last read of a transaction or checkpoint read whose mask needs object
@@ -63,6 +67,7 @@ impl StubStore {
             objects: Vec::new(),
             tombstones: Vec::new(),
             checkpoints: Vec::new(),
+            latest_checkpoint: None,
             lowest_available_checkpoint: 0,
             pruned_to_during_reads: None,
             objects_read: AtomicBool::new(false),
@@ -224,6 +229,10 @@ impl ReadStore for StubStore {
     fn get_latest_checkpoint(&self) -> Result<VerifiedCheckpoint> {
         self.checkpoints
             .iter()
+            .filter(|checkpoint| {
+                self.latest_checkpoint
+                    .is_none_or(|latest| checkpoint.summary.sequence_number <= latest)
+            })
             .max_by_key(|checkpoint| checkpoint.summary.sequence_number)
             .map(|checkpoint| VerifiedCheckpoint::new_unchecked(checkpoint.summary.clone()))
             .ok_or_else(|| StorageError::missing("the stub store has no checkpoints"))

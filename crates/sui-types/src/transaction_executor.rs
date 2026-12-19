@@ -30,6 +30,7 @@ pub trait TransactionExecutor: Send + Sync {
         transaction: TransactionData,
         checks: TransactionChecks,
         allow_mock_gas_coin: bool,
+        committed: bool,
     ) -> Result<SimulateTransactionResult, SuiError>;
 }
 

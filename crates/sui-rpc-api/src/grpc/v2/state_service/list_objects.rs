@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::Result;
 use crate::RpcError;
 use crate::RpcService;
+use crate::grpc::v2::ledger_service::ListingStream;
 use crate::grpc::v2::ledger_service::chunked_scan::ChunkArgs;
 use crate::grpc::v2::ledger_service::chunked_scan::ChunkedScan;
 use crate::grpc::v2::ledger_service::chunked_scan::ScanChunkDone;
@@ -15,7 +16,6 @@ use crate::grpc::v2::ledger_service::chunked_scan::spawn_list_chunk;
 use crate::grpc::v2::render::RenderContext;
 use crate::reader::indexes_disabled;
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -53,11 +53,13 @@ const MAX_PAGE_SIZE: usize = 1000;
 const CHUNK_SIZE: usize = 64;
 const READ_MASK_DEFAULT: &str = crate::read_mask_defaults::OWNED_OBJECT;
 
+/// Lists objects from one index snapshot, pinned before the stream is returned. The snapshot's
+/// checkpoint is the listing's height.
 #[tracing::instrument(skip(service))]
 pub(super) async fn list_objects(
     service: RpcService,
     request: ListObjectsRequest,
-) -> Result<BoxStream<'static, Result<ListObjectsResponse>>> {
+) -> Result<ListingStream<ListObjectsResponse>> {
     service
         .reader
         .inner()
@@ -141,7 +143,9 @@ pub(super) async fn list_objects(
             )
         }
     };
-    let initial_state = ObjectsScanState::Init { pin, bounds };
+    let pinned = Arc::new(resolve_pinned(service.reader.inner().as_ref(), pin, true)?);
+    let height = pinned.checkpoint;
+    let initial_state = ObjectsScanState { pinned, bounds };
     let stream = async_stream::try_stream! {
         let mut scan = ChunkedScan::new(initial_state, limit, CHUNK_SIZE, 0, move |state, args| {
             let service = service.clone();
@@ -171,7 +175,10 @@ pub(super) async fn list_objects(
         }
     };
 
-    Ok(stream.boxed())
+    Ok(ListingStream {
+        items: stream.boxed(),
+        height,
+    })
 }
 
 enum ScanBounds {
@@ -186,15 +193,9 @@ enum ScanBounds {
     },
 }
 
-enum ObjectsScanState {
-    Init {
-        pin: PinSource,
-        bounds: ScanBounds,
-    },
-    Continue {
-        pinned: Arc<PinnedStateRead>,
-        bounds: ScanBounds,
-    },
+struct ObjectsScanState {
+    pinned: Arc<PinnedStateRead>,
+    bounds: ScanBounds,
 }
 type ObjectsChunkDone = ScanChunkDone<ObjectsScanState, ListObjectsResponse, QueryEndReason>;
 
@@ -213,13 +214,7 @@ fn read_chunk(
         return Err(cancelled());
     }
     let reader = service.reader.inner();
-    let (pinned, mut bounds) = match state {
-        ObjectsScanState::Init { pin, bounds } => {
-            let pinned = resolve_pinned(reader.as_ref(), pin, true)?;
-            (Arc::new(pinned), bounds)
-        }
-        ObjectsScanState::Continue { pinned, bounds } => (pinned, bounds),
-    };
+    let ObjectsScanState { pinned, mut bounds } = state;
 
     let render_context = RenderContext::empty(&service.reader);
     let mut items = match &mut bounds {
@@ -309,7 +304,7 @@ fn read_chunk(
         (None, exhausted_end_reason)
     } else {
         (
-            Some(ObjectsScanState::Continue { pinned, bounds }),
+            Some(ObjectsScanState { pinned, bounds }),
             exhausted_end_reason,
         )
     };
@@ -461,8 +456,37 @@ mod tests {
         service: &RpcService,
         request: ListObjectsRequest,
     ) -> Result<Vec<ListObjectsResponse>> {
-        let stream = list_objects(service.clone(), request).await?;
+        let stream = list_objects(service.clone(), request).await?.items;
         stream.try_collect().await
+    }
+
+    /// A listing without `at_checkpoint` pins the newest snapshot before it returns its stream:
+    /// its height is that snapshot's checkpoint, and it lists that snapshot even when a newer one
+    /// is taken before the stream is read.
+    #[tokio::test]
+    async fn latest_listing_is_pinned_before_its_stream_is_read() {
+        let (store, service) = TestStateStore::open(5);
+        let object = |version, contents| {
+            make_struct_object(
+                test_object_id(1),
+                version,
+                Owner::AddressOwner(test_address(1)),
+                struct_tag("0x1::a::A"),
+                dummy_struct_bytes(test_object_id(1), contents),
+            )
+        };
+        store.put_object(object(1, 1));
+        store.take_snapshot(10);
+
+        let mut request = ListObjectsRequest::default();
+        request.read_mask = Some(FieldMask::from_str("object_id,version"));
+        let listing = list_objects(service.clone(), request).await.unwrap();
+        assert_eq!(listing.height, 10);
+
+        store.replace_object(&object(1, 1), object(2, 99));
+        store.take_snapshot(11);
+        let frames: Vec<_> = listing.items.try_collect().await.unwrap();
+        assert_eq!(frames[0].object.as_ref().unwrap().version(), 1);
     }
 
     #[tokio::test]
@@ -612,7 +636,7 @@ mod tests {
         let mut req_race = ListObjectsRequest::default();
         req_race.at_checkpoint = Some(10);
         req_race.read_mask = Some(FieldMask::from_str("object_id,contents"));
-        let mut stream = list_objects(service.clone(), req_race).await.unwrap();
+        let mut stream = list_objects(service.clone(), req_race).await.unwrap().items;
         let mut stream_err = None;
         while let Some(item) = stream.next().await {
             match item {
@@ -708,8 +732,15 @@ mod tests {
         cancel.cancel();
         let err = read_chunk(
             &service,
-            ObjectsScanState::Init {
-                pin: PinSource::AtCheckpoint(1),
+            ObjectsScanState {
+                pinned: Arc::new(
+                    resolve_pinned(
+                        service.reader.inner().as_ref(),
+                        PinSource::AtCheckpoint(1),
+                        true,
+                    )
+                    .unwrap(),
+                ),
                 bounds: ScanBounds::ByType {
                     lower: Bound::Unbounded,
                     upper: Bound::Unbounded,

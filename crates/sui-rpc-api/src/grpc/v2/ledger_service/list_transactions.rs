@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::time::Instant;
 
 use futures::StreamExt;
-use futures::stream::BoxStream;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_inverted_index::BitmapQuery;
 use sui_rpc::field::FieldMaskTree;
@@ -42,6 +41,7 @@ use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
 
+use super::ListingStream;
 use super::bitmap_scan::LedgerBitmapKind;
 use super::bitmap_scan::PendingBitmapBucket;
 use super::bitmap_scan::TX_BITMAP_BUCKET_SIZE;
@@ -77,13 +77,12 @@ fn resolution(read_mask: &FieldMaskTree) -> &'static str {
     }
 }
 
-pub(crate) type ListTransactionsStream =
-    BoxStream<'static, Result<ListTransactionsResponse, RpcError>>;
-
+/// Lists transactions up to the highest checkpoint the rpc indexes had committed when the listing
+/// was constructed, which is the listing's height.
 pub(crate) async fn list_transactions(
     service: RpcService,
     request: ListTransactionsRequest,
-) -> Result<ListTransactionsStream, RpcError> {
+) -> Result<ListingStream<ListTransactionsResponse>, RpcError> {
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
     let end_checkpoint = request.end_checkpoint;
@@ -120,15 +119,17 @@ pub(crate) async fn list_transactions(
         .map(|filter| transaction_filter_to_query(filter, max_bitmap_filter_literals))
         .transpose()?;
 
+    let hi_exclusive = checkpoint_hi_exclusive(&service)?;
     let initial_state = TransactionScanState::Init {
         start_checkpoint,
         end_checkpoint,
         positions,
         filter_query,
+        hi_exclusive,
     };
 
     let chunk_metrics = request_metrics.chunk_metrics();
-    Ok(async_stream::try_stream! {
+    let items = async_stream::try_stream! {
         let render_contents = should_render_transaction_contents(&read_mask);
         let mut scan = ChunkedScan::new(
             initial_state,
@@ -220,7 +221,11 @@ pub(crate) async fn list_transactions(
             "list_transactions: done"
         );
     }
-    .boxed())
+    .boxed();
+    Ok(ListingStream {
+        items,
+        height: hi_exclusive - 1,
+    })
 }
 
 fn spawn_transaction_chunk(
@@ -260,6 +265,8 @@ enum TransactionScanState {
         end_checkpoint: Option<u64>,
         positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
+        /// One past the listing's height: the scan reads no checkpoint at or above it.
+        hi_exclusive: u64,
     },
     Unfiltered {
         range: Range<u64>,
@@ -302,11 +309,12 @@ fn next_transaction_chunk(
                 end_checkpoint,
                 positions,
                 filter_query,
+                hi_exclusive,
             } => {
                 let checkpoint_range = ResolvedCheckpointRange::from_request(
                     start_checkpoint,
                     end_checkpoint,
-                    checkpoint_hi_exclusive(&service)?,
+                    hi_exclusive,
                     &options,
                 )?;
                 let (tx_range, range_end) = resolve_tx_range(
@@ -683,6 +691,7 @@ fn end_response(watermark: Watermark, reason: QueryEndReason) -> ListTransaction
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::stream::BoxStream;
     use sui_rpc::proto::sui::rpc::v2::Ordering;
     use sui_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
 

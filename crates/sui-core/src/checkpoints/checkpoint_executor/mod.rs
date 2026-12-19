@@ -465,6 +465,10 @@ impl CheckpointExecutor {
             .unsettled_object_withdrawals
             .commit_accumulator_versions(committed_accumulator_versions);
 
+        let congestion_outputs = self
+            .state
+            .is_fullnode(&self.epoch_store)
+            .then(|| batch.0.clone());
         let mut ckpt_state = tokio::task::spawn_blocking({
             let this = self.clone();
             move || {
@@ -481,7 +485,13 @@ impl CheckpointExecutor {
         })
         .await?;
 
+        fail_point_async!("checkpoint-executor-after-commit");
         finish_stage!(pipeline_handle, CommitTransactionOutputs);
+        if let Some(outputs) = congestion_outputs {
+            self.state
+                .congestion_tracker
+                .process_checkpoint_outputs(&ckpt_state.data.checkpoint, &outputs);
+        }
 
         self.epoch_store
             .handle_finalized_checkpoint(&ckpt_state.data.checkpoint, &ckpt_state.data.tx_digests)
@@ -673,6 +683,7 @@ impl CheckpointExecutor {
         }
 
         finish_stage!(pipeline_handle, WaitForTransactions);
+        fail_point_async!("checkpoint-executor-after-transactions-executed");
 
         if ckpt_state.data.checkpoint.is_last_checkpoint_of_epoch() {
             self.execute_change_epoch_tx(&tx_data, ckpt_state.data.checkpoint.sequence_number)
@@ -692,14 +703,6 @@ impl CheckpointExecutor {
         let sequence_number = ckpt_state.data.checkpoint.sequence_number;
 
         let _scope = mysten_metrics::monitored_scope("CheckpointExecutor::finalize_checkpoint");
-
-        if self.state.is_fullnode(&self.epoch_store) {
-            self.state.congestion_tracker.process_checkpoint_effects(
-                &*self.transaction_cache_reader,
-                &ckpt_state.data.checkpoint,
-                &tx_data.effects,
-            );
-        }
 
         self.insert_finalized_transactions(&ckpt_state.data.tx_digests, sequence_number);
 

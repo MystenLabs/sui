@@ -357,7 +357,11 @@ impl RpcService {
         )
         .await?;
 
-        let service = self.clone();
+        let service = if self.validator_role {
+            self.with_live_reader_active()
+        } else {
+            self.clone()
+        };
         let yield_metrics = stream_metrics.clone();
         let response = cooperative(
             async_stream::stream! {
@@ -431,7 +435,11 @@ impl RpcService {
         )
         .await?;
 
-        let service = self.clone();
+        let service = if self.validator_role {
+            self.with_live_reader_active()
+        } else {
+            self.clone()
+        };
         let options = QueryOptions::subscription();
         let yield_metrics = stream_metrics.clone();
         let response = cooperative(
@@ -619,7 +627,11 @@ impl RpcService {
         )
         .await?;
 
-        let service = self.clone();
+        let service = if self.validator_role {
+            self.with_live_reader_active()
+        } else {
+            self.clone()
+        };
         let options = QueryOptions::subscription();
         let yield_metrics = stream_metrics.clone();
         let response = cooperative(
