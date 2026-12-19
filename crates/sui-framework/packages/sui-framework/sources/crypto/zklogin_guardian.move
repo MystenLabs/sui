@@ -14,9 +14,11 @@ use sui::nitro_attestation;
 #[error(code = 0)]
 const ENotOperator: vector<u8> = b"Caller is not the configured zkLogin guardian operator.";
 #[error(code = 1)]
-const EUnexpectedPcrs: vector<u8> = b"Attestation PCR measurements do not match the approved policy.";
+const EUnexpectedPcrs: vector<u8> =
+    b"Attestation PCR measurements do not match the approved policy.";
 #[error(code = 2)]
-const EUnexpectedPublicKey: vector<u8> = b"Attested public key does not match the provided public key.";
+const EUnexpectedPublicKey: vector<u8> =
+    b"Attested public key does not match the provided public key.";
 #[error(code = 3)]
 const EKeyAlreadyRegistered: vector<u8> = b"Enclave public key is already registered.";
 #[error(code = 4)]
@@ -82,9 +84,8 @@ public fun create(system_state_id: &mut UID) {
 }
 
 /// Registers an attested enclave key in the lowest vacant slot and emits its index.
-/// The attestation's `public_key` field must equal `blake2b256(public_key)`, where
-/// `public_key` is the flagged Sui public key (`flag || raw_pk`).
-/// The operator authorizes the key and its attestation by signing the enclosing transaction.
+/// `public_key` is treated as opaque non-empty key bytes whose `blake2b256` digest must match
+/// the attestation document's `public_key` field.
 entry fun register(
     state: &mut ZkLoginGuardianState,
     attestation: vector<u8>,
@@ -96,7 +97,7 @@ entry fun register(
     state.register_document(&document, &approved_pcrs, public_key);
 }
 
-public(package) fun register_document(
+fun register_document(
     state: &mut ZkLoginGuardianState,
     document: &nitro_attestation::NitroAttestationDocument,
     approved_pcrs: &vector<nitro_attestation::PCREntry>,
@@ -133,10 +134,7 @@ fun authorize_operator(ctx: &TxContext): vector<nitro_attestation::PCREntry> {
 
 fun insert_key(keys: &mut vector<Option<vector<u8>>>, public_key: vector<u8>): u8 {
     assert!(!public_key.is_empty(), EUnexpectedPublicKey);
-    assert!(
-        !keys.any!(|slot| slot.is_some_and!(|key| key == &public_key)),
-        EKeyAlreadyRegistered,
-    );
+    assert!(!keys.any!(|slot| slot.is_some_and!(|key| key == &public_key)), EKeyAlreadyRegistered);
     let index = keys.find_index!(|slot| slot.is_none()).destroy_or!(abort ETooManyEnclaveKeys);
     keys[index].fill(public_key);
     index as u8
@@ -157,7 +155,6 @@ fun matches_pcrs(
 }
 
 fun matches_attested_public_key(attested: &Option<vector<u8>>, public_key: &vector<u8>): bool {
-    !public_key.is_empty() &&
     attested.is_some_and!(|expected| expected == &hash::blake2b256(public_key))
 }
 
@@ -204,6 +201,29 @@ public(package) fun new_for_testing(
 #[test_only]
 public(package) fun keys_for_testing(state: &mut ZkLoginGuardianState): vector<Option<vector<u8>>> {
     state.load_inner_mut().active_enclave_public_keys
+}
+
+#[test_only]
+public(package) fun register_document_for_testing(
+    state: &mut ZkLoginGuardianState,
+    document: &nitro_attestation::NitroAttestationDocument,
+    approved_pcrs: &vector<nitro_attestation::PCREntry>,
+    public_key: vector<u8>,
+) {
+    state.register_document(document, approved_pcrs, public_key);
+}
+
+#[test_only]
+public(package) fun registered_for_testing(
+    key_index: u8,
+    public_key: vector<u8>,
+): EnclaveKeyRegistered {
+    EnclaveKeyRegistered { key_index, public_key }
+}
+
+#[test_only]
+public(package) fun removed_for_testing(key_index: u8, public_key: vector<u8>): EnclaveKeyRemoved {
+    EnclaveKeyRemoved { key_index, public_key }
 }
 
 #[test_only]

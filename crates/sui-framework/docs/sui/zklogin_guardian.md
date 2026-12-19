@@ -355,9 +355,8 @@ Only the Sui system state UID (0x5) can serve as the parent.
 ## Function `register`
 
 Registers an attested enclave key in the lowest vacant slot and emits its index.
-The attestation's <code>public_key</code> field must equal <code>blake2b256(public_key)</code>, where
-<code>public_key</code> is the flagged Sui public key (<code>flag || raw_pk</code>).
-The operator authorizes the key and its attestation by signing the enclosing transaction.
+<code>public_key</code> is treated as opaque non-empty key bytes whose <code>blake2b256</code> digest must match
+the attestation document's <code>public_key</code> field.
 
 
 <pre><code><b>entry</b> <b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_register">register</a>(state: &<b>mut</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_ZkLoginGuardianState">sui::zklogin_guardian::ZkLoginGuardianState</a>, attestation: vector&lt;u8&gt;, public_key: vector&lt;u8&gt;, ctx: &<a href="../sui/tx_context.md#sui_tx_context_TxContext">sui::tx_context::TxContext</a>)
@@ -391,7 +390,7 @@ The operator authorizes the key and its attestation by signing the enclosing tra
 
 
 
-<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_register_document">register_document</a>(state: &<b>mut</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_ZkLoginGuardianState">sui::zklogin_guardian::ZkLoginGuardianState</a>, document: &<a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">sui::nitro_attestation::NitroAttestationDocument</a>, approved_pcrs: &vector&lt;<a href="../sui/nitro_attestation.md#sui_nitro_attestation_PCREntry">sui::nitro_attestation::PCREntry</a>&gt;, public_key: vector&lt;u8&gt;)
+<pre><code><b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_register_document">register_document</a>(state: &<b>mut</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_ZkLoginGuardianState">sui::zklogin_guardian::ZkLoginGuardianState</a>, document: &<a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">sui::nitro_attestation::NitroAttestationDocument</a>, approved_pcrs: &vector&lt;<a href="../sui/nitro_attestation.md#sui_nitro_attestation_PCREntry">sui::nitro_attestation::PCREntry</a>&gt;, public_key: vector&lt;u8&gt;)
 </code></pre>
 
 
@@ -400,7 +399,7 @@ The operator authorizes the key and its attestation by signing the enclosing tra
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_register_document">register_document</a>(
+<pre><code><b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_register_document">register_document</a>(
     state: &<b>mut</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_ZkLoginGuardianState">ZkLoginGuardianState</a>,
     document: &<a href="../sui/nitro_attestation.md#sui_nitro_attestation_NitroAttestationDocument">nitro_attestation::NitroAttestationDocument</a>,
     approved_pcrs: &vector&lt;<a href="../sui/nitro_attestation.md#sui_nitro_attestation_PCREntry">nitro_attestation::PCREntry</a>&gt;,
@@ -516,10 +515,7 @@ Returns the configured operator and approved PCRs, or (none, []) if disabled.
 
 <pre><code><b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_insert_key">insert_key</a>(keys: &<b>mut</b> vector&lt;Option&lt;vector&lt;u8&gt;&gt;&gt;, public_key: vector&lt;u8&gt;): u8 {
     <b>assert</b>!(!public_key.is_empty(), <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_EUnexpectedPublicKey">EUnexpectedPublicKey</a>);
-    <b>assert</b>!(
-        !keys.any!(|slot| slot.is_some_and!(|key| key == &public_key)),
-        <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_EKeyAlreadyRegistered">EKeyAlreadyRegistered</a>,
-    );
+    <b>assert</b>!(!keys.any!(|slot| slot.is_some_and!(|key| key == &public_key)), <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_EKeyAlreadyRegistered">EKeyAlreadyRegistered</a>);
     <b>let</b> index = keys.find_index!(|slot| slot.is_none()).destroy_or!(<b>abort</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_ETooManyEnclaveKeys">ETooManyEnclaveKeys</a>);
     keys[index].fill(public_key);
     index <b>as</b> u8
@@ -600,7 +596,6 @@ Returns the configured operator and approved PCRs, or (none, []) if disabled.
 
 
 <pre><code><b>fun</b> <a href="../sui/zklogin_guardian.md#sui_zklogin_guardian_matches_attested_public_key">matches_attested_public_key</a>(attested: &Option&lt;vector&lt;u8&gt;&gt;, public_key: &vector&lt;u8&gt;): bool {
-    !public_key.is_empty() &&
     attested.is_some_and!(|expected| expected == &<a href="../sui/hash.md#sui_hash_blake2b256">hash::blake2b256</a>(public_key))
 }
 </code></pre>

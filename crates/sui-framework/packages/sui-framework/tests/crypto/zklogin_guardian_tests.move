@@ -27,6 +27,13 @@ fun operator_ctx(): TxContext {
     tx_context::new_from_hint(zklogin_guardian::operator_for_testing(), 0, 0, 0, 0)
 }
 
+fun test_document(
+    pcr_val: vector<u8>,
+    attested_pk: Option<vector<u8>>,
+): sui::nitro_attestation::NitroAttestationDocument {
+    document_for_testing(vector[pcr_for_testing(0, pcr_val)], attested_pk)
+}
+
 #[test]
 fun remove_frees_slot_and_emits_event() {
     let ctx = &mut operator_ctx();
@@ -36,8 +43,10 @@ fun remove_frees_slot_and_emits_event() {
     state.remove(b"b", ctx);
 
     assert_eq!(state.keys_for_testing(), vector[option::some(b"a"), option::none()]);
-    // One event with `key_index: 1` and `public_key: b"b"`
-    assert_eq!(bcs::to_bytes(&event::events_by_type<EnclaveKeyRemoved>()), x"01010162");
+    assert_eq!(
+        event::events_by_type<EnclaveKeyRemoved>(),
+        vector[zklogin_guardian::removed_for_testing(1, b"b")],
+    );
     destroy(state);
 }
 
@@ -68,18 +77,20 @@ fun remove_rejects_wrong_version() {
 #[test]
 fun register_fills_slot_and_emits_event() {
     let ctx = &mut tx_context::dummy();
-    let keys = vector[option::some(b"a"), option::none()];
-    let mut state = zklogin_guardian::new_for_testing(1, keys, ctx);
-    let document = document_for_testing(
-        vector[pcr_for_testing(0, b"pcr")],
-        option::some(hash::blake2b256(&b"b")),
+    let mut state = zklogin_guardian::new_for_testing(
+        1,
+        vector[option::some(b"a"), option::none()],
+        ctx,
     );
+    let doc = test_document(b"pcr", option::some(hash::blake2b256(&b"b")));
 
-    state.register_document(&document, &vector[pcr_for_testing(0, b"pcr")], b"b");
+    state.register_document_for_testing(&doc, &vector[pcr_for_testing(0, b"pcr")], b"b");
 
     assert_eq!(state.keys_for_testing(), vector[option::some(b"a"), option::some(b"b")]);
-    // One event with `key_index: 1` and `public_key: b"b"`
-    assert_eq!(bcs::to_bytes(&event::events_by_type<EnclaveKeyRegistered>()), x"01010162");
+    assert_eq!(
+        event::events_by_type<EnclaveKeyRegistered>(),
+        vector[zklogin_guardian::registered_for_testing(1, b"b")],
+    );
     destroy(state);
 }
 
@@ -87,11 +98,26 @@ fun register_fills_slot_and_emits_event() {
 fun register_rejects_unapproved_pcrs() {
     let ctx = &mut tx_context::dummy();
     let mut state = zklogin_guardian::new_for_testing(1, vector[option::none()], ctx);
-    let document = document_for_testing(
-        vector[pcr_for_testing(0, b"other")],
-        option::some(hash::blake2b256(&b"a")),
-    );
-    state.register_document(&document, &vector[pcr_for_testing(0, b"pcr")], b"a");
+    let doc = test_document(b"other", option::some(hash::blake2b256(&b"a")));
+    state.register_document_for_testing(&doc, &vector[pcr_for_testing(0, b"pcr")], b"a");
+    abort
+}
+
+#[test, expected_failure(abort_code = zklogin_guardian::EUnexpectedPublicKey)]
+fun register_rejects_unexpected_public_key() {
+    let ctx = &mut tx_context::dummy();
+    let mut state = zklogin_guardian::new_for_testing(1, vector[option::none()], ctx);
+    let doc = test_document(b"pcr", option::some(hash::blake2b256(&b"other")));
+    state.register_document_for_testing(&doc, &vector[pcr_for_testing(0, b"pcr")], b"a");
+    abort
+}
+
+#[test, expected_failure(abort_code = zklogin_guardian::EWrongInnerVersion)]
+fun register_rejects_wrong_version() {
+    let ctx = &mut tx_context::dummy();
+    let mut state = zklogin_guardian::new_for_testing(2, vector[option::none()], ctx);
+    let doc = test_document(b"pcr", option::some(hash::blake2b256(&b"a")));
+    state.register_document_for_testing(&doc, &vector[pcr_for_testing(0, b"pcr")], b"a");
     abort
 }
 
@@ -102,19 +128,13 @@ fun pcr_policy_matches_measurements_by_index() {
         pcr_for_testing(4, b"extra"),
         pcr_for_testing(8, b"last"),
     ];
-    let expected = vector[
-        pcr_for_testing(8, b"last"),
-        pcr_for_testing(0, b"first"),
-    ];
+    let expected = vector[pcr_for_testing(8, b"last"), pcr_for_testing(0, b"first")];
     assert!(zklogin_guardian::matches_pcrs_for_testing(&pcrs, &expected));
     assert!(!zklogin_guardian::matches_pcrs_for_testing(&vector[], &expected));
     assert!(
         !zklogin_guardian::matches_pcrs_for_testing(
             &pcrs,
-            &vector[
-                pcr_for_testing(0, b"first"),
-                pcr_for_testing(8, b"wrong"),
-            ],
+            &vector[pcr_for_testing(0, b"first"), pcr_for_testing(8, b"wrong")],
         ),
     );
     assert!(
@@ -162,16 +182,11 @@ fun reject_excess_key() {
 
 #[test, expected_failure(abort_code = zklogin_guardian::EUnexpectedPublicKey)]
 fun reject_empty_key() {
-    let mut keys = vector[option::none()];
-    zklogin_guardian::insert_key_for_testing(&mut keys, vector[]);
-}
-
-#[test, expected_failure(abort_code = zklogin_guardian::EKeyAlreadyRegistered)]
-fun reject_duplicate_key() {
-    let max_keys = zklogin_guardian::max_keys_for_testing();
-    let mut keys = vector::tabulate!(max_keys, |_| option::none());
-    assert_eq!(zklogin_guardian::insert_key_for_testing(&mut keys, b"key"), 0);
-    zklogin_guardian::insert_key_for_testing(&mut keys, b"key");
+    let ctx = &mut tx_context::dummy();
+    let mut state = zklogin_guardian::new_for_testing(1, vector[option::none()], ctx);
+    let doc = test_document(b"pcr", option::some(hash::blake2b256(&vector[])));
+    state.register_document_for_testing(&doc, &vector[pcr_for_testing(0, b"pcr")], vector[]);
+    abort
 }
 
 #[test]
@@ -201,12 +216,47 @@ fun attested_public_key_matches_blake2b256_hash() {
             &p384_key,
         ),
     );
-    assert!(
-        !zklogin_guardian::matches_attested_public_key_for_testing(
-            &option::some(hash::blake2b256(&vector[])),
-            &vector[],
-        ),
+}
+
+#[test]
+fun remove_and_register_different_key_reuses_slot() {
+    let ctx = &mut operator_ctx();
+    let mut state = zklogin_guardian::new_for_testing(
+        1,
+        vector[option::some(b"first"), option::some(b"second")],
+        ctx,
     );
+    let pcr = vector[pcr_for_testing(0, b"pcr")];
+    let doc = test_document(b"pcr", option::some(hash::blake2b256(&b"third")));
+
+    state.remove(b"first", ctx);
+    state.register_document_for_testing(&doc, &pcr, b"third");
+
+    assert_eq!(state.keys_for_testing(), vector[option::some(b"third"), option::some(b"second")]);
+    assert_eq!(
+        event::events_by_type<EnclaveKeyRemoved>(),
+        vector[zklogin_guardian::removed_for_testing(0, b"first")],
+    );
+    assert_eq!(
+        event::events_by_type<EnclaveKeyRegistered>(),
+        vector[zklogin_guardian::registered_for_testing(0, b"third")],
+    );
+    destroy(state);
+}
+
+#[test]
+fun capacity_with_large_keys_within_object_size_limit() {
+    let max_keys = zklogin_guardian::max_keys_for_testing();
+    let mut keys = vector::tabulate!(max_keys, |_| option::none());
+    // 1,953 bytes = flagged ML-DSA-65 public key (1-byte scheme flag + 1,952-byte key).
+    let template = vector::tabulate!(1952, |_| 1u8);
+    max_keys.do!(|i| {
+        let mut key = template;
+        key.push_back(i as u8);
+        assert_eq!(zklogin_guardian::insert_key_for_testing(&mut keys, key), i as u8);
+    });
+    // Must stay below Sui's 256,000-byte max_move_object_size (leaving headroom for DF wrapper).
+    assert!(bcs::to_bytes(&keys).length() < 255_000);
 }
 
 #[test, expected_failure(abort_code = zklogin_guardian::EKeyAlreadyRegistered)]
