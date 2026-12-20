@@ -20,7 +20,7 @@
 //!   `rows_limit` is applied, mirroring BigTable where the limit counts emitted
 //!   rows. Records each call for
 //!   assertions, can emit rows in reverse request order, can stream a response
-//!   one row per message with a fixed delay before each row, and serves
+//!   one row per message, pause before headers or after a row, and serve
 //!   row-range scans in either direction (reversed scans are range-only).
 //! - `CheckAndMutateRow`: `PassAllFilter(true)` and the CAS helper shape used
 //!   by this crate (`Chain` of family regex, column qualifier regex, optional
@@ -45,8 +45,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use bytes::Bytes;
+use futures::TryStreamExt;
+use prost::Message;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use tokio_stream::Stream;
 use tonic::Request;
 use tonic::Response;
@@ -146,6 +149,8 @@ pub enum ReadRowsFault {
     Stall,
     /// End the response stream with this status.
     Fail(Status),
+    /// End with a successful gRPC status but no commit for the partial row.
+    Incomplete,
 }
 
 struct Cell {
@@ -243,6 +248,61 @@ impl MutateRowsGate {
     }
 }
 
+/// Controls one response after the mock has selected its cells. Each notification
+/// has a single waiter, so arrival and cancellation are observable even if they
+/// precede the corresponding wait.
+pub struct ReadRowsGate {
+    arrived: Arc<Notify>,
+    release: oneshot::Sender<Result<(), Status>>,
+    dropped: Arc<Notify>,
+}
+
+impl ReadRowsGate {
+    pub async fn wait_for_arrival(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.arrived.notified())
+            .await
+            .expect("timed out waiting for ReadRows gate arrival");
+    }
+
+    pub async fn wait_for_drop(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.dropped.notified())
+            .await
+            .expect("the server still holds the paused ReadRows");
+    }
+
+    pub fn release(self) {
+        self.release.send(Ok(())).expect("ReadRows was cancelled");
+    }
+
+    pub fn fail(self, status: Status) {
+        self.release
+            .send(Err(status))
+            .expect("ReadRows was cancelled");
+    }
+}
+
+struct ReadRowsPause {
+    after_rows: Option<usize>,
+    arrived: Arc<Notify>,
+    release: oneshot::Receiver<Result<(), Status>>,
+    dropped: Arc<Notify>,
+}
+
+impl ReadRowsPause {
+    async fn wait(&mut self) -> Result<(), Status> {
+        self.arrived.notify_one();
+        (&mut self.release)
+            .await
+            .unwrap_or_else(|_| Err(Status::cancelled("ReadRows gate dropped")))
+    }
+}
+
+impl Drop for ReadRowsPause {
+    fn drop(&mut self) {
+        self.dropped.notify_one();
+    }
+}
+
 /// Shared state for the mock server.
 #[derive(Default)]
 struct MockState {
@@ -254,6 +314,9 @@ struct MockState {
     rows: HashMap<(String, Bytes), Row>,
     /// Every `ReadRows` call in arrival order, for test assertions.
     read_rows_calls: Vec<ReadRowsCall>,
+    read_rows_requests: Vec<ReadRowsRequest>,
+    read_rows_bytes: Arc<AtomicUsize>,
+    read_rows_pauses: VecDeque<ReadRowsPause>,
     /// Order in which `ReadRows` emits matching rows.
     read_rows_response_order: ReadRowsResponseOrder,
     /// Delay before each row of a `ReadRows` response; when nonzero, rows
@@ -422,9 +485,48 @@ impl MockBigtableServer {
         self.state.lock().await.read_rows_calls.clone()
     }
 
+    /// Requests as received, before filtering, range expansion or truncation.
+    pub async fn read_rows_requests(&self) -> Vec<ReadRowsRequest> {
+        self.state.lock().await.read_rows_requests.clone()
+    }
+
+    /// Encoded protobuf bytes emitted by the response streams, excluding gRPC framing.
+    pub async fn read_rows_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .await
+            .read_rows_bytes
+            .load(Ordering::Relaxed)
+    }
+
     /// Clear the recorded `ReadRows` calls (e.g. to isolate a phase of a test).
     pub async fn clear_read_rows_calls(&self) {
-        self.state.lock().await.read_rows_calls.clear();
+        let mut state = self.state.lock().await;
+        state.read_rows_calls.clear();
+        state.read_rows_requests.clear();
+        state.read_rows_bytes = Arc::default();
+    }
+
+    /// `None` pauses before response headers. `Some(n)` pauses after exactly
+    /// `n` complete rows, including before the first message for `Some(0)`.
+    pub async fn pause_next_read_rows(&self, after_rows: Option<usize>) -> ReadRowsGate {
+        let (release, receiver) = oneshot::channel();
+        let gate = ReadRowsGate {
+            arrived: Arc::default(),
+            release,
+            dropped: Arc::default(),
+        };
+        self.state
+            .lock()
+            .await
+            .read_rows_pauses
+            .push_back(ReadRowsPause {
+                after_rows,
+                arrived: gate.arrived.clone(),
+                release: receiver,
+                dropped: gate.dropped.clone(),
+            });
+        gate
     }
 
     /// Control the order in which `ReadRows` emits matching rows relative to
@@ -756,8 +858,8 @@ fn row_key_in_range(row_key: &Bytes, range: &RowRange) -> bool {
         Some(row_range::StartKey::StartKeyOpen(start)) => row_key > start,
         None => true,
     }) && match &range.end_key {
-        Some(row_range::EndKey::EndKeyClosed(end)) => row_key <= end,
-        Some(row_range::EndKey::EndKeyOpen(end)) => row_key < end,
+        Some(row_range::EndKey::EndKeyClosed(end)) => end.is_empty() || row_key <= end,
+        Some(row_range::EndKey::EndKeyOpen(end)) => end.is_empty() || row_key < end,
         None => true,
     }
 }
@@ -1007,7 +1109,7 @@ impl Bigtable for MockBigtableServer {
         let req = request.into_inner();
         let mut state = self.state.lock().await;
 
-        // Extract the table name suffix (after /tables/).
+        state.read_rows_requests.push(req.clone());
         let table = req
             .table_name
             .rsplit_once("/tables/")
@@ -1023,7 +1125,7 @@ impl Bigtable for MockBigtableServer {
         // optional row-selecting predicate, and whether to empty values. Only
         // the filter shapes this crate builds are supported (see
         // `BigTableClient::column_filter` / `keys_only_filter` /
-        // `build_multi_get_request` / `range_scan_internal`).
+        // `build_multi_get_request` / `range_scan_stream`).
         let read_filter = parse_read_filter(req.filter.and_then(|f| f.filter))?;
         let Some(row_set) = req.rows else {
             return Err(Status::unimplemented(
@@ -1147,6 +1249,11 @@ impl Bigtable for MockBigtableServer {
                     row_status: None,
                 });
             }
+            row_chunks.sort_unstable_by(|a, b| {
+                a.family_name
+                    .cmp(&b.family_name)
+                    .then_with(|| a.qualifier.cmp(&b.qualifier))
+            });
             // Emit CommitRow on this row's last emitted chunk. Skip rows that
             // produced no matching cells so we don't tag a prior row's chunk.
             let Some(last) = row_chunks.last_mut() else {
@@ -1154,6 +1261,15 @@ impl Bigtable for MockBigtableServer {
             };
             last.row_status = Some(RowStatus::CommitRow(true));
             rows.push(row_chunks);
+        }
+
+        let mut pause = state.read_rows_pauses.pop_front();
+        let bytes = state.read_rows_bytes.clone();
+        drop(state);
+        if let Some(gate) = &mut pause
+            && gate.after_rows.is_none()
+        {
+            gate.wait().await?;
         }
 
         // An interruption cuts the response after its complete rows, sending
@@ -1166,16 +1282,30 @@ impl Bigtable for MockBigtableServer {
             rows.truncate(after_rows);
             (partial_row, fault)
         });
-        // One message per row when the test models row latency, else one
-        // message for the whole response.
-        let messages: Vec<Vec<CellChunk>> = if row_latency.is_zero() {
+        // Row gates and latency require a message boundary between rows.
+        let messages: Vec<Vec<CellChunk>> = if row_latency.is_zero()
+            && pause.as_ref().is_none_or(|gate| gate.after_rows.is_none())
+        {
             vec![rows.into_iter().flatten().collect()]
         } else {
             rows
         };
 
         let stream = async_stream::stream! {
-            for chunks in messages {
+            let mut messages = messages.into_iter();
+            let mut sent = 0;
+            loop {
+                if let Some(gate) = &mut pause
+                    && gate.after_rows == Some(sent)
+                    && let Err(status) = gate.wait().await
+                {
+                    yield Err(status);
+                    return;
+                }
+                let Some(chunks) = messages.next() else {
+                    break;
+                };
+                sent += 1;
                 if !row_latency.is_zero() {
                     tokio::time::sleep(row_latency).await;
                 }
@@ -1196,9 +1326,13 @@ impl Bigtable for MockBigtableServer {
                 match fault {
                     ReadRowsFault::Stall => std::future::pending::<()>().await,
                     ReadRowsFault::Fail(status) => yield Err(status),
+                    ReadRowsFault::Incomplete => (),
                 }
             }
-        };
+        }
+        .inspect_ok(move |message| {
+            bytes.fetch_add(message.encoded_len(), Ordering::Relaxed);
+        });
         Ok(Response::new(Box::pin(stream)))
     }
 

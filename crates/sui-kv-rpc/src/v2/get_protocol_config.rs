@@ -358,6 +358,7 @@ mod tests {
             addr.to_string(),
             "test".to_string(),
             None,
+            crate::ReadCacheConfig::default(),
             LedgerHistoryConfig::default(),
             KvRpcConfig::default().request_bigtable_concurrency(),
             KvRpcConfig::default().monotonic_read_wait_timeout(),

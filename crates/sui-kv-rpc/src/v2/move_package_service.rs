@@ -45,9 +45,10 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<GetPackageRequest>,
     ) -> Result<tonic::Response<GetPackageResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         get_package(
-            self.limited_client("GetPackage"),
-            ServedHeight::of(&request)?,
+            self.limited_client("GetPackage", Some(height)),
+            height,
             request.into_inner(),
         )
         .await
@@ -59,9 +60,10 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<GetDatatypeRequest>,
     ) -> Result<tonic::Response<GetDatatypeResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         get_datatype(
-            self.limited_client("GetDatatype"),
-            ServedHeight::of(&request)?,
+            self.limited_client("GetDatatype", Some(height)),
+            height,
             request.into_inner(),
         )
         .await
@@ -73,9 +75,10 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<GetFunctionRequest>,
     ) -> Result<tonic::Response<GetFunctionResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         get_function(
-            self.limited_client("GetFunction"),
-            ServedHeight::of(&request)?,
+            self.limited_client("GetFunction", Some(height)),
+            height,
             request.into_inner(),
         )
         .await
@@ -87,9 +90,10 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<ListPackageVersionsRequest>,
     ) -> Result<tonic::Response<ListPackageVersionsResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         list_package_versions(
-            self.limited_client("ListPackageVersions"),
-            ServedHeight::of(&request)?,
+            self.limited_client("ListPackageVersions", Some(height)),
+            height,
             request.into_inner(),
         )
         .await
@@ -101,9 +105,10 @@ impl MovePackageService for KvRpcServer {
         &self,
         request: tonic::Request<ListSystemPackagesRequest>,
     ) -> Result<tonic::Response<ListSystemPackagesResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         list_system_packages(
-            self.limited_client("ListSystemPackages"),
-            ServedHeight::of(&request)?,
+            self.limited_client("ListSystemPackages", Some(height)),
+            height,
             request.into_inner(),
         )
         .await

@@ -234,8 +234,8 @@ impl CleverErrorResolver {
             .clone();
         *answer
             .get_or_init(|| async {
-                // The transaction's epoch started at or below the served height, which bounds the
-                // epoch-start pipeline, so its row is written.
+                // Transaction admission does not wait for EpochStart. If the
+                // version is still unknown, omit this optional rendering.
                 epoch_protocol_version(&self.client, executed_at.epoch)
                     .await
                     .ok()

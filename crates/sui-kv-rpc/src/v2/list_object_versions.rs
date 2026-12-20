@@ -59,7 +59,7 @@ pub(crate) async fn list_object_versions(
     let config = server.ledger_history.list_object_versions();
     let query =
         ObjectVersionsQuery::new(&request, config.default_limit_items, config.max_limit_items)?;
-    let client = server.limited_client(OPERATION);
+    let client = server.limited_client(OPERATION, served_height.as_ref().ok().copied());
 
     // Both checks fail the request whatever the object's history, so they come before any read.
     let reads = server.at_checkpoint_reads(client.clone(), served_height)?;
@@ -104,6 +104,7 @@ pub(crate) async fn list_object_versions(
             query.limit,
             query.descending,
             with_contents,
+            bounding_checkpoint,
         )
         .await?
         .map_err(RpcError::from)
@@ -2160,6 +2161,121 @@ mod tests {
 
         mock_server.abort();
         caught_up_server.abort();
+    }
+
+    fn with_read_cache(mut server: KvRpcServer) -> KvRpcServer {
+        let served = server.cache.subscribe();
+        server.client = server
+            .client
+            .with_read_cache(1 << 20)
+            .with_cache_progress(move |name| served.borrow().as_ref()?.sample(name));
+        server
+    }
+
+    #[tokio::test]
+    async fn cached_prefix_streams_before_suffix_headers_and_resumes_after_failure() {
+        let (server, id, mock, mock_server) = start_fixture_with_mock(&HISTORY).await;
+        let server = with_read_cache(server);
+        let req = request(id, Ordering::Ascending, None, None, None);
+
+        // Keep the checkpoint edge fixed so the only cold read is the suffix after version 5.
+        let mut warm = req.clone();
+        warm.end_version = Some(6);
+        assert_eq!(list_within_deadline(&server, warm).await.versions, [3, 5]);
+        mock.clear_read_rows_calls().await;
+        let suffix = mock.pause_next_read_rows(None).await;
+
+        let after = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut frames = list_object_versions(&server, server.admitted_request(req))
+                .await
+                .unwrap();
+            let mut after = None;
+            for version in [3, 5] {
+                let frame = frames.try_next().await.unwrap().expect("cached item");
+                assert!(frame.end.is_none());
+                assert!(
+                    matches!(frame.item, Some(Item::Object(obj)) if obj.version == Some(version))
+                );
+                assert_eq!(frame.cursor, Some(cursor(id, version)));
+                after = frame.cursor;
+            }
+
+            tokio::select! {
+                _ = suffix.wait_for_arrival() => {},
+                frame = frames.try_next() => panic!("expected a pending suffix, got {frame:?}"),
+            }
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].table, objects_v2::NAME);
+            assert_eq!(calls[0].row_ranges.len(), 1);
+            suffix.fail(tonic::Status::invalid_argument("object suffix failed"));
+
+            let status = tonic::Status::from(frames.try_next().await.unwrap_err());
+            assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+            assert!(
+                status.message().contains("object suffix failed"),
+                "{status:?}"
+            );
+            assert!(frames.next().await.is_none());
+            assert_eq!(mock.read_rows_calls().await, calls, "unexpected retry");
+            after
+        })
+        .await
+        .expect("listing stalled on suffix headers or failure");
+
+        let resume = request(id, Ordering::Ascending, None, after.as_ref(), None);
+        let listing = list_within_deadline(&server, resume).await;
+        assert_eq!(listing.versions, [8, 9, 12, 14]);
+        assert_eq!(listing.end, QueryEndReason::LedgerTip);
+        assert_eq!(objects_v2_reads(&mock).await.len(), 2);
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn cached_object_version_pages_resume_after_every_frame() {
+        let (plain, id, mock, mock_server) = start_fixture_with_mock(&HISTORY).await;
+        let page = async |server: &KvRpcServer, req: ListObjectVersionsRequest| {
+            list_object_versions(server, server.admitted_request(req))
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        for ordering in [Ordering::Ascending, Ordering::Descending] {
+            let cached = with_read_cache(plain.clone());
+
+            // Only the wrap and the unwrapped object are resident. Both directions must
+            // merge them with cold rows on either side, including the deletion at 14.
+            let mut warm = request(id, ordering, None, None, None);
+            warm.start_version = Some(8);
+            warm.end_version = Some(10);
+            list(&cached, warm).await.unwrap();
+
+            let reference = list(&plain, request(id, ordering, None, None, None))
+                .await
+                .unwrap();
+            let cursors = reference.cursors.iter().chain([&reference.end_cursor]);
+            for (cut, resume) in std::iter::once(None).chain(cursors.map(Some)).enumerate() {
+                let (after, before) = match ordering {
+                    Ordering::Ascending => (resume, None),
+                    _ => (None, resume),
+                };
+                let req = request(id, ordering, Some(4), after, before);
+                let expected = page(&plain, req.clone()).await;
+                if cut == 0 {
+                    mock.clear_read_rows_calls().await;
+                }
+                let actual = page(&cached, req).await;
+                assert_eq!(actual, expected, "{ordering:?}, cut {cut}");
+                if cut == 0 {
+                    let reads = objects_v2_reads(&mock).await;
+                    assert_eq!(reads.len(), 1, "{ordering:?}: {reads:?}");
+                    assert_eq!(reads[0].row_ranges.len(), 2, "{ordering:?}: {reads:?}");
+                }
+            }
+        }
+        mock_server.abort();
     }
 
     /// A listing reads the version index only for the object's versions at its window's two

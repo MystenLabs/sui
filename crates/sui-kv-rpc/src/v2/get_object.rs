@@ -62,7 +62,7 @@ pub(crate) async fn get_object(
         validate_get_object_requests(std::slice::from_ref(&request), read_mask, false)?;
     let (address, selector) = requests[0];
     let object_id: ObjectID = address.into();
-    let client = server.limited_client("GetObject");
+    let client = server.limited_client("GetObject", served_height.as_ref().ok().copied());
     // Both checks fail the request whatever the object's state, so they come before the reads.
     let bounded_reads = server.bounded_reads(client.clone(), served_height, [selector])?;
     let objects = ObjectReads {
@@ -160,7 +160,8 @@ pub(crate) async fn batch_get_objects(
     let lookup_count = lookups.len();
 
     // Every read of the batch goes through this client, under one request-wide limiter.
-    let limited_client = server.limited_client("BatchGetObjects");
+    let limited_client =
+        server.limited_client("BatchGetObjects", served_height.as_ref().ok().copied());
     let bounded_reads = server.bounded_reads(
         limited_client.clone(),
         served_height,
@@ -1877,8 +1878,6 @@ mod tests {
             ];
             let mut batch = BatchGetObjectsRequest::default();
             batch.requests = cases.to_vec();
-            // Every request is built between clearing the watermarks and the first await, so a
-            // refresh cannot republish them first: each is admitted without a served height.
             kv_rpc.cache.send_replace(None);
             let singles: Vec<_> = cases
                 .iter()

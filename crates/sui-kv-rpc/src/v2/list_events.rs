@@ -1262,7 +1262,7 @@ mod tests {
         let ctx = kv_rpc
             .query_context(
                 OPERATION,
-                kv_rpc.limited_client(OPERATION),
+                kv_rpc.limited_client(OPERATION, None),
                 ServedHeight {
                     checkpoint: 0,
                     epoch: 0,

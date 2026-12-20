@@ -94,12 +94,9 @@ where
 }
 
 fn is_event_bucket_sealed(bucket_id: u64, watermark: CommitterWatermark) -> bool {
-    // Bucket B is sealed once every future tx's smallest event_seq
-    // (`event_seq_lo(tx) = tx * MAX_EVENTS_PER_TX`) is past bucket B's
-    // upper end. Solve for the smallest tx satisfying that.
-    let seal_tx_hi = ((bucket_id + 1) * event_bitmap_index::BUCKET_SIZE)
-        .div_ceil(event_seq::MAX_EVENTS_PER_TX as u64);
-    watermark.tx_hi >= seal_tx_hi
+    // The exclusive upper bound can be one past the last packed event sequence.
+    let event_hi = u128::from(watermark.tx_hi) * u128::from(event_seq::MAX_EVENTS_PER_TX);
+    u128::from(bucket_id) < event_hi / u128::from(event_bitmap_index::BUCKET_SIZE)
 }
 
 #[cfg(test)]
@@ -280,5 +277,9 @@ mod tests {
         // Bucket 1: sealed at tx_hi == 2 * txs_per_event_bucket, not before.
         assert!(!is_event_bucket_sealed(1, wm(txs_per_event_bucket * 2 - 1)));
         assert!(is_event_bucket_sealed(1, wm(txs_per_event_bucket * 2)));
+        let last = u64::MAX / event_bitmap_index::BUCKET_SIZE;
+        let end = u64::MAX / u64::from(event_seq::MAX_EVENTS_PER_TX) + 1;
+        assert!(!is_event_bucket_sealed(last, wm(end - 1)));
+        assert!(is_event_bucket_sealed(last, wm(end)));
     }
 }

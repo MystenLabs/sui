@@ -27,13 +27,12 @@ use super::DEFAULT_CHANNEL_TIMEOUT;
 use super::channel_pool::ChannelId;
 use super::channel_pool::ChannelRouting;
 use super::channel_pool::is_quarantine_cancellation;
-use super::report_bt_stats_inner;
 use crate::bigtable::metrics::KvMetrics;
 use crate::bigtable::proto::bigtable::v2::ReadRowsRequest;
 use crate::bigtable::proto::bigtable::v2::ReadRowsResponse;
-use crate::bigtable::proto::bigtable::v2::RequestStats;
 use crate::bigtable::proto::bigtable::v2::RowRange;
 use crate::bigtable::proto::bigtable::v2::RowSet;
+use crate::bigtable::proto::bigtable::v2::request_stats::StatsView;
 use crate::bigtable::proto::bigtable::v2::row_range::EndKey;
 use crate::bigtable::proto::bigtable::v2::row_range::StartKey;
 
@@ -41,7 +40,7 @@ const RETRY_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Gap timeout and attempt budget for ReadRows calls.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadRowsRetryConfig {
     /// Longest the caller may wait, while it is waiting on the stream, for the next step of an
     /// attempt: the response headers, timed from when the request is issued, then each response
@@ -72,6 +71,7 @@ pub(super) struct ResumableReadRows {
     retry_reason: Option<RetryReason>,
     last_delivered_key: Option<Bytes>,
     rows_delivered: i64,
+    cache_stats: super::cache::WireStats,
     metrics: Option<Arc<KvMetrics>>,
     client_name: String,
     table_name: String,
@@ -104,6 +104,7 @@ impl ResumableReadRows {
         client: BigtableInternalClient<AuthChannel<ChannelPool>>,
         request: ReadRowsRequest,
         config: ReadRowsRetryConfig,
+        cache_stats: super::cache::WireStats,
         metrics: Option<Arc<KvMetrics>>,
         client_name: String,
         table_name: String,
@@ -118,26 +119,30 @@ impl ResumableReadRows {
             retry_reason: None,
             last_delivered_key: None,
             rows_delivered: 0,
+            cache_stats,
             metrics,
             client_name,
             table_name,
         }
     }
 
-    /// Start an attempt for the rows not yet delivered, retrying attempts that fail before
-    /// their response headers. `None` when every requested row has already been delivered.
-    pub(super) async fn open(&mut self) -> Result<Option<Streaming<ReadRowsResponse>>, Status> {
-        let request = self.remaining_request();
-        self.open_from(request).await
+    /// Start the first attempt for the caller's full request.
+    pub(super) async fn open(&mut self) -> Result<Streaming<ReadRowsResponse>, Status> {
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .kv_bt_read_rows_started_total
+                .with_label_values(&[&self.client_name, &self.table_name])
+                .inc();
+        }
+        self.open_from(self.request.clone()).await
     }
 
-    /// Abandon the current attempt after `failure` and start the next one, if the failure is
-    /// retryable and the budget allows. A read whose every requested row has already been
-    /// delivered ends without error, whatever the failure.
-    pub(super) async fn resume(
+    /// Account for the failed attempt before handing off a retry that may be cancelled
+    /// before its first poll. A fully delivered read ends without error.
+    pub(super) fn prepare_resume(
         &mut self,
         failure: AttemptFailure,
-    ) -> Result<Option<Streaming<ReadRowsResponse>>, Status> {
+    ) -> Result<Option<ReadRowsRequest>, Status> {
         let Some(request) = self.remaining_request() else {
             // The attempt was still abandoned, so a gap timeout counts even though no retry
             // follows.
@@ -147,19 +152,16 @@ impl ResumableReadRows {
             return Ok(None);
         };
         self.prepare_retry(failure)?;
-        self.open_from(Some(request)).await
+        Ok(Some(request))
     }
 
     /// Start an attempt for `request`, the rows not yet delivered, retrying attempts that fail
     /// before their response headers.
-    async fn open_from(
+    pub(super) async fn open_from(
         &mut self,
-        mut request: Option<ReadRowsRequest>,
-    ) -> Result<Option<Streaming<ReadRowsResponse>>, Status> {
+        mut request: ReadRowsRequest,
+    ) -> Result<Streaming<ReadRowsResponse>, Status> {
         loop {
-            let Some(attempt_request) = request.take() else {
-                return Ok(None);
-            };
             if let Some(reason) = self.retry_reason.take() {
                 if reason == RetryReason::Other {
                     tokio::time::sleep(retry_backoff(self.attempts_started)).await;
@@ -172,8 +174,17 @@ impl ResumableReadRows {
                 }
             }
             self.attempts_started += 1;
+            if self.cache_stats.current.enabled() {
+                if let Some(key) = &self.last_delivered_key {
+                    self.cache_stats.resume_after(key, request.reversed);
+                }
+                self.cache_stats.current.count("physical", 1);
+                self.cache_stats
+                    .current
+                    .wire_bytes("request", prost::Message::encoded_len(&request));
+            }
             self.routing = ChannelRouting::avoiding(self.failed_channels.clone());
-            let mut attempt_request = tonic::Request::new(attempt_request);
+            let mut attempt_request = tonic::Request::new(request);
             attempt_request
                 .extensions_mut()
                 .insert(self.routing.clone());
@@ -184,10 +195,12 @@ impl ResumableReadRows {
                 Err(_) => Err(AttemptFailure::GapTimeout(WaitPhase::Headers)),
             };
             match outcome {
-                Ok(response) => return Ok(Some(response.into_inner())),
+                Ok(response) => return Ok(response.into_inner()),
                 Err(failure) => self.prepare_retry(failure)?,
             }
-            request = self.remaining_request();
+            request = self
+                .remaining_request()
+                .expect("a failed header wait cannot advance the read");
         }
     }
 
@@ -200,16 +213,20 @@ impl ResumableReadRows {
         )
     }
 
-    /// The current attempt's next message, bounded by the gap timeout. The timeout only runs
-    /// while this call is pending, so time the caller spends away from the stream never counts.
+    /// The gap timeout starts on the first poll of this message, not between messages.
+    /// It continues running if a subscriber leaves a pending read for another to drive.
     pub(super) async fn next_message(
         &self,
         response: &mut Streaming<ReadRowsResponse>,
     ) -> Result<Option<ReadRowsResponse>, AttemptFailure> {
-        tokio::time::timeout(self.config.gap_timeout, response.message())
+        let message = tokio::time::timeout(self.config.gap_timeout, response.message())
             .await
             .map_err(|_| AttemptFailure::GapTimeout(WaitPhase::Body))?
-            .map_err(AttemptFailure::Status)
+            .map_err(AttemptFailure::Status)?;
+        if let Some(message) = &message {
+            self.record_response(message);
+        }
+        Ok(message)
     }
 
     /// Note that the row keyed `row_key` reached the caller.
@@ -218,9 +235,46 @@ impl ResumableReadRows {
         self.rows_delivered += 1;
     }
 
-    pub(super) fn report_stats(&self, request_stats: &Option<RequestStats>) {
-        if let Some(metrics) = &self.metrics {
-            report_bt_stats_inner(metrics, &self.client_name, &self.table_name, request_stats);
+    fn record_response(&self, message: &ReadRowsResponse) {
+        if self.cache_stats.current.enabled() {
+            self.cache_stats
+                .current
+                .wire_bytes("response", prost::Message::encoded_len(message));
+        }
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let Some(StatsView::FullReadStatsView(view)) = message
+            .request_stats
+            .as_ref()
+            .and_then(|stats| stats.stats_view.as_ref())
+        else {
+            return;
+        };
+        let labels = [self.client_name.as_str(), self.table_name.as_str()];
+        if let Some(latency) = view
+            .request_latency_stats
+            .as_ref()
+            .and_then(|s| s.frontend_server_latency)
+        {
+            if latency.seconds < 0 || latency.nanos < 0 {
+                return;
+            }
+            let duration = Duration::new(latency.seconds as u64, latency.nanos as u32);
+            metrics
+                .kv_bt_chunk_latency_ms
+                .with_label_values(&labels)
+                .observe(duration.as_millis() as f64);
+        }
+        if let Some(iteration_stats) = &view.read_iteration_stats {
+            metrics
+                .kv_bt_chunk_rows_returned_count
+                .with_label_values(&labels)
+                .inc_by(iteration_stats.rows_returned_count as u64);
+            metrics
+                .kv_bt_chunk_rows_seen_count
+                .with_label_values(&labels)
+                .inc_by(iteration_stats.rows_seen_count as u64);
         }
     }
 
@@ -245,6 +299,7 @@ impl ResumableReadRows {
         };
         let Some(reason) = reason.filter(|_| self.attempts_started < self.config.max_attempts)
         else {
+            self.record_terminal_error();
             return Err(failure.into_status());
         };
         if let Some(channel) = self.routing.served_by() {
@@ -252,6 +307,11 @@ impl ResumableReadRows {
         }
         self.retry_reason = Some(reason);
         Ok(())
+    }
+
+    /// Count one failure per transport stream, not per retry or subscriber.
+    pub(super) fn record_terminal_error(&self) {
+        self.cache_stats.current.count("physical_error", 1);
     }
 
     /// Account for an attempt abandoned after its gap timeout: count it, and penalize the channel
@@ -480,13 +540,6 @@ mod tests {
             .collect()
     }
 
-    fn sorted_cells(mut rows: Rows) -> Rows {
-        for (_, cells) in &mut rows {
-            cells.sort();
-        }
-        rows
-    }
-
     fn keys_request(keys: &[usize], rows_limit: i64) -> ReadRowsRequest {
         ReadRowsRequest {
             table_name: format!("projects/emulator/instances/test/tables/{TABLE}"),
@@ -558,10 +611,7 @@ mod tests {
         }
 
         async fn read(&mut self, request: ReadRowsRequest) -> anyhow::Result<Rows> {
-            self.client
-                .read_rows(request, TABLE)
-                .await
-                .map(sorted_cells)
+            self.client.read_rows(request, TABLE).await
         }
 
         /// Row keys the mock selected for each `ReadRows` call, in call order.
@@ -621,6 +671,31 @@ mod tests {
             fixture.calls().await,
             vec![keys(&[0, 1, 2, 3, 4, 5]), keys(&[3, 4, 5])]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_resume_headers_retry_the_same_limited_suffix() {
+        let mut fixture = Fixture::new(ReadRowsRetryConfig::default()).await;
+        fixture
+            .mock
+            .pause_next_read_rows(Some(2))
+            .await
+            .fail(Status::unavailable("body"));
+        fixture
+            .mock
+            .pause_next_read_rows(None)
+            .await
+            .fail(Status::unavailable("headers"));
+
+        let original = keys_request(&[0, 1, 2, 3, 4, 5], 4);
+        let suffix = keys_request(&[2, 3, 4, 5], 2);
+        let read = fixture.read(original.clone()).await.unwrap();
+        assert_eq!(read, rows(&[0, 1, 2, 3]));
+        assert_eq!(
+            fixture.mock.read_rows_requests().await,
+            [original, suffix.clone(), suffix]
+        );
+        assert_eq!(fixture.retries("other"), 2);
     }
 
     #[tokio::test]

@@ -603,6 +603,33 @@ impl AlphaFeatures {
     }
 }
 
+/// The process-local Bigtable read cache shared by requests.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ReadCacheConfig {
+    /// Byte limit on resident rows and coverage, not on in-flight reads or response buffers.
+    /// The cache uses one shard per full MiB, with a minimum of one and a maximum of 256.
+    /// Shards divide the budget evenly. A row larger than its shard's share is served uncached.
+    /// A partition (e.g. one object's versions or one bitmap dimension and value) is confined
+    /// to a single shard. For `checkpoints`, `packages_by_checkpoint` and `system_packages`,
+    /// a partition is the whole table. At 256 MiB each shard has just 1 MiB.
+    /// After an in-place repair of immutable data or a certified gap, restart
+    /// all affected readers once the corrected data is visible.
+    /// Zero (the default) disables the cache. Without `consistent-reads`, a nonzero
+    /// capacity enables immutable row reuse only, not sharing in-flight reads.
+    pub capacity_bytes: usize,
+
+    /// Assert that every read, including retries, sees every write certified by the served
+    /// watermarks. Set this only when reads and all indexer writes route to the same Bigtable
+    /// cluster, without failover. Neither polling watermark rows nor an app profile ID alone
+    /// guarantees this. Without this guarantee (the default), a scan may reuse immutable
+    /// rows, but must read the gaps between them from Bigtable.
+    /// When enabled, admission and GetServiceInfo keep the highest published writer
+    /// progress. Restart the reader after a watermark rewind. This setting
+    /// has no effect when `capacity-bytes` is zero.
+    pub consistent_reads: bool,
+}
+
 /// Root archival KV RPC config, deserialized from TOML by `--config`.
 ///
 /// Every field is optional and falls back to a built-in default via the
@@ -706,6 +733,10 @@ pub struct KvRpcConfig {
     /// `3`; `1` turns off retries, and the gap timeout still applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_read_rows_max_attempts: Option<u32>,
+
+    /// Shared Bigtable read cache. Disabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_read_cache: Option<ReadCacheConfig>,
 
     /// HTTP/2 receive window of each BigTable response stream, in bytes: the
     /// most unread data one read can hold. Defaults to `262144` (256 KiB).
@@ -995,6 +1026,10 @@ impl KvRpcConfig {
             },
             ..base
         }
+    }
+
+    pub fn read_cache(&self) -> ReadCacheConfig {
+        self.bigtable_read_cache.unwrap_or_default()
     }
 
     pub fn read_rows_retry(&self) -> ReadRowsRetryConfig {

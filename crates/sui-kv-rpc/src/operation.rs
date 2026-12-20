@@ -212,9 +212,17 @@ impl QueryContext {
 }
 
 impl KvRpcServer {
-    pub(crate) fn limited_client(&self, operation: &'static str) -> BigTableClient {
+    pub(crate) fn limited_client(
+        &self,
+        operation: &'static str,
+        height: Option<ServedHeight>,
+    ) -> BigTableClient {
+        let mut client = self.client.clone();
+        if let Some(height) = height {
+            client = client.with_point_read_bound(height.checkpoint);
+        }
         BigTableClient::new(
-            self.client.clone(),
+            client,
             self.request_bigtable_concurrency,
             self.metrics.bigtable_limiter.clone(),
             operation,
@@ -259,10 +267,11 @@ impl KvRpcServer {
         F: FnOnce(QueryContext, Req) -> Fut + Send,
         Fut: Future<Output = Result<BoxStream<'static, Result<T, RpcError>>, RpcError>> + Send,
     {
+        let height = ServedHeight::of(&request)?;
         let ctx = self.query_context(
             spec.name,
-            self.limited_client(spec.name),
-            ServedHeight::of(&request)?,
+            self.limited_client(spec.name, Some(height)),
+            height,
         )?;
         self.serve_stream(spec, handler(ctx, request.into_inner()))
             .await

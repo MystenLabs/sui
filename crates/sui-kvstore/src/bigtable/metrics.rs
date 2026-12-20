@@ -4,14 +4,21 @@
 use std::sync::Arc;
 
 use prometheus::GaugeVec;
+use prometheus::HistogramOpts;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
+use prometheus::Opts;
 use prometheus::Registry;
 use prometheus::register_gauge_vec_with_registry;
 use prometheus::register_histogram_vec_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
 
 pub(crate) struct KvMetrics {
+    pub cache_events: IntCounterVec,
+    pub cache_lock_contentions: IntCounterVec,
+    pub cache_wire_bytes: IntCounterVec,
+    pub cache_bytes: GaugeVec,
+    pub cache_latency: HistogramVec,
     pub kv_get_success: IntCounterVec,
     pub kv_get_not_found: IntCounterVec,
     pub kv_get_errors: IntCounterVec,
@@ -41,8 +48,62 @@ pub(crate) struct KvMetrics {
 }
 
 impl KvMetrics {
+    #[cfg(test)]
     pub(crate) fn new(registry: &Registry) -> Arc<Self> {
+        Self::for_client(registry, "test")
+    }
+
+    pub(crate) fn for_client(registry: &Registry, client_name: &str) -> Arc<Self> {
+        let cache_opts =
+            |name: &str, help: &str| Opts::new(name, help).const_label("client", client_name);
         Arc::new(Self {
+            cache_events: register_int_counter_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_events_total",
+                    "Hit/miss count distinct point keys or delivered scan rows; empty_hit counts initial scans proven empty by cache coverage; physical counts ReadRows attempts",
+                ),
+                &["table", "shape", "freshness", "event"],
+                registry,
+            )
+            .unwrap(),
+            cache_lock_contentions: register_int_counter_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_lock_contentions_total",
+                    "Cache shard lock acquisitions that could not proceed immediately, by requested mode",
+                ),
+                &["mode"],
+                registry,
+            )
+            .unwrap(),
+            cache_wire_bytes: register_int_counter_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_wire_bytes_total",
+                    "Encoded protobuf bytes of attempted ReadRows requests and consumed response messages, including retries; excludes unread messages and transport framing",
+                ),
+                &["table", "shape", "freshness", "direction"],
+                registry,
+            )
+            .unwrap(),
+            cache_bytes: register_gauge_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_bytes",
+                    "Weighted resident bytes and nonresident rows held by cache subscriptions, excluding decoded or handed-off results",
+                ),
+                &["table", "shape", "freshness", "state"],
+                registry,
+            )
+            .unwrap(),
+            cache_latency: register_histogram_vec_with_registry!(
+                HistogramOpts::new(
+                    "kv_bt_cache_logical_read_seconds",
+                    "Logical read lifetime, including time between subscriber polls",
+                )
+                .const_label("client", client_name)
+                .buckets(prometheus::exponential_buckets(0.00001, 2.0, 23).unwrap()),
+                &["table", "shape", "freshness"],
+                registry,
+            )
+            .unwrap(),
             kv_get_success: register_int_counter_vec_with_registry!(
                 "kv_get_success",
                 "Number of successful fetches from kv store",
@@ -147,7 +208,7 @@ impl KvMetrics {
             .unwrap(),
             kv_bt_chunk_latency_ms: register_histogram_vec_with_registry!(
                 "kv_bt_chunk_latency_ms",
-                "Reported BigTable latency for a single chunk",
+                "BigTable frontend latency from received request stats; excludes reads dropped before stats arrive",
                 &["client", "table"],
                 prometheus::exponential_buckets(1.0, 1.6, 24)
                     .unwrap()
@@ -178,14 +239,14 @@ impl KvMetrics {
             .unwrap(),
             kv_bt_chunk_rows_returned_count: register_int_counter_vec_with_registry!(
                 "kv_bt_chunk_rows_returned_count",
-                "Reported BigTable rows returned count for a single chunk",
+                "Rows returned according to received BigTable request stats; excludes reads dropped before stats arrive",
                 &["client", "table"],
                 registry,
             )
             .unwrap(),
             kv_bt_chunk_rows_seen_count: register_int_counter_vec_with_registry!(
                 "kv_bt_chunk_rows_seen_count",
-                "Reported BigTable rows seen count for a single chunk",
+                "Rows seen according to received BigTable request stats; excludes reads dropped before stats arrive",
                 &["client", "table"],
                 registry,
             )

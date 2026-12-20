@@ -90,7 +90,7 @@ where
 }
 
 fn is_transaction_bucket_sealed(bucket_id: u64, watermark: CommitterWatermark) -> bool {
-    watermark.tx_hi >= (bucket_id + 1) * transaction_bitmap_index::BUCKET_SIZE
+    bucket_id < watermark.tx_hi / transaction_bitmap_index::BUCKET_SIZE
 }
 
 #[cfg(test)]

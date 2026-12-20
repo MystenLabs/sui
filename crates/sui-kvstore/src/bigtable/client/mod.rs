@@ -3,8 +3,10 @@
 
 mod auth_channel;
 pub mod bitmap_query;
+mod cache;
 mod channel_pool;
 mod flow_control;
+mod policy;
 #[cfg(test)]
 mod raw_h2_server;
 mod read_rows_retry;
@@ -57,6 +59,7 @@ use channel_pool::is_quarantine_cancellation;
 use flow_control::BatchWriteFlowController;
 use flow_control::WriteAdmission;
 use flow_control::is_overload_error;
+use policy::Read;
 pub use read_rows_retry::ReadRowsRetryConfig;
 use read_rows_retry::ResumableReadRows;
 
@@ -78,7 +81,7 @@ use crate::bigtable::proto::bigtable::v2::MutateRowsRequest;
 use crate::bigtable::proto::bigtable::v2::Mutation;
 use crate::bigtable::proto::bigtable::v2::PingAndWarmRequest;
 use crate::bigtable::proto::bigtable::v2::ReadRowsRequest;
-use crate::bigtable::proto::bigtable::v2::RequestStats;
+use crate::bigtable::proto::bigtable::v2::ReadRowsResponse;
 use crate::bigtable::proto::bigtable::v2::RowFilter;
 use crate::bigtable::proto::bigtable::v2::RowRange;
 use crate::bigtable::proto::bigtable::v2::RowSet;
@@ -89,7 +92,6 @@ use crate::bigtable::proto::bigtable::v2::mutate_rows_request::Entry;
 use crate::bigtable::proto::bigtable::v2::mutation;
 use crate::bigtable::proto::bigtable::v2::mutation::SetCell;
 use crate::bigtable::proto::bigtable::v2::read_rows_response::cell_chunk::RowStatus;
-use crate::bigtable::proto::bigtable::v2::request_stats::StatsView;
 use crate::bigtable::proto::bigtable::v2::row_filter::Chain;
 use crate::bigtable::proto::bigtable::v2::row_filter::Condition;
 use crate::bigtable::proto::bigtable::v2::row_filter::Filter;
@@ -121,6 +123,15 @@ pub(crate) const MAX_TX_DIGESTS_PER_REQUEST: usize = 10_000;
 
 /// A row read with the timestamp, in microseconds, of its newest cell.
 type TimestampedRow = (Bytes, Vec<(Bytes, Bytes)>, i64);
+
+/// A body ends at EOF, a terminal error, or a handoff back to the header driver.
+/// Only the transport decides whether an attempt can be retried and from which key.
+type ReadRowsAttempt = BoxStream<'static, Result<ReadRowsItem, tonic::Status>>;
+
+enum ReadRowsItem {
+    Row(TimestampedRow),
+    Reopen(futures::future::BoxFuture<'static, Result<ReadRowsAttempt, tonic::Status>>),
+}
 
 /// Inclusive checkpoints that produced the records in an emitted batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,6 +222,10 @@ impl ChannelPrimer for BigtablePrimer {
     }
 }
 
+#[cfg(feature = "testing")]
+type BitmapBucketGate =
+    Arc<dyn Fn(&[u8], u64) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BigTableClient {
     table_prefix: String,
@@ -221,6 +236,12 @@ pub struct BigTableClient {
     flow_controller: Option<Arc<BatchWriteFlowController>>,
     app_profile_id: Option<String>,
     read_rows_retry: ReadRowsRetryConfig,
+    cache: Option<Arc<cache::Cache>>,
+    progress: Option<policy::Progress>,
+    point_read_bound: Option<u64>,
+    /// Controls leaf completion order before the evaluator charges its shared budget.
+    #[cfg(feature = "testing")]
+    pub before_bitmap_bucket: Option<BitmapBucketGate>,
 }
 
 impl BigTableClient {
@@ -272,6 +293,11 @@ impl BigTableClient {
             flow_controller,
             app_profile_id: None,
             read_rows_retry: ReadRowsRetryConfig::default(),
+            cache: None,
+            progress: None,
+            point_read_bound: None,
+            #[cfg(feature = "testing")]
+            before_bitmap_bucket: None,
         }
     }
 
@@ -348,7 +374,7 @@ impl BigTableClient {
         };
         let pool =
             ChannelPool::new_connected(endpoint, config, Some(Box::new(primer)), registry).await?;
-        let metrics = registry.map(KvMetrics::new);
+        let metrics = registry.map(|registry| KvMetrics::for_client(registry, &client_name));
         let auth_channel = AuthChannel::new(
             pool,
             policy.to_string(),
@@ -370,6 +396,11 @@ impl BigTableClient {
             flow_controller,
             app_profile_id,
             read_rows_retry: ReadRowsRetryConfig::default(),
+            cache: None,
+            progress: None,
+            point_read_bound: None,
+            #[cfg(feature = "testing")]
+            before_bitmap_bucket: None,
         })
     }
 
@@ -415,22 +446,13 @@ impl BigTableClient {
             .iter()
             .map(tables::transactions::encode_key)
             .collect();
-        let filter = columns.map(|cols| {
-            let pattern = format!("^({})$", cols.join("|"));
-            RowFilter {
-                filter: Some(Filter::ColumnQualifierRegexFilter(pattern.into())),
-            }
-        });
+        let filter = columns.map(Self::column_filter);
         let mut result = vec![];
         for (key, row) in self
             .multi_get(tables::transactions::NAME, keys, filter)
             .await?
         {
-            let digest = TransactionDigest::from(
-                <[u8; 32]>::try_from(key.as_ref())
-                    .context("invalid transaction digest key length")?,
-            );
-            result.push(tables::transactions::decode(digest, &row)?);
+            result.push(decode_transaction(&key, &row)?);
         }
         Ok(result)
     }
@@ -447,12 +469,7 @@ impl BigTableClient {
             .iter()
             .map(|id| tables::epochs::encode_key(*id))
             .collect();
-        let filter = columns.map(|cols| {
-            let pattern = format!("^({})$", cols.join("|"));
-            RowFilter {
-                filter: Some(Filter::ColumnQualifierRegexFilter(pattern.into())),
-            }
-        });
+        let filter = columns.map(Self::column_filter);
         let mut result = vec![];
         for (_, row) in self.multi_get(tables::epochs::NAME, keys, filter).await? {
             result.push(tables::epochs::decode(&row)?);
@@ -466,12 +483,7 @@ impl BigTableClient {
         columns: Option<&[&str]>,
     ) -> Result<Option<EpochData>> {
         let upper_limit = tables::epochs::encode_key_upper_bound();
-        let filter = columns.map(|cols| {
-            let pattern = format!("^({})$", cols.join("|"));
-            RowFilter {
-                filter: Some(Filter::ColumnQualifierRegexFilter(pattern.into())),
-            }
-        });
+        let filter = columns.map(Self::column_filter);
         match self
             .range_scan(
                 tables::epochs::NAME,
@@ -480,6 +492,7 @@ impl BigTableClient {
                 1,
                 true,
                 filter,
+                None,
             )
             .await?
             .pop()
@@ -502,12 +515,7 @@ impl BigTableClient {
             .copied()
             .map(tables::checkpoints::encode_key)
             .collect();
-        let filter = columns.map(|cols| {
-            let pattern = format!("^({})$", cols.join("|"));
-            RowFilter {
-                filter: Some(Filter::ColumnQualifierRegexFilter(pattern.into())),
-            }
-        });
+        let filter = columns.map(Self::column_filter);
         let mut checkpoints = vec![];
         for (_, row) in self
             .multi_get(tables::checkpoints::NAME, keys, filter)
@@ -543,6 +551,7 @@ impl BigTableClient {
                 rows_limit,
                 !direction.is_ascending(),
                 filter,
+                Some(checkpoint_range.end - 1),
             )
             .await?;
 
@@ -1029,30 +1038,63 @@ impl BigTableClient {
     /// [`Self::read_rows_stream`], with each row's newest cell timestamp.
     async fn timestamped_read_rows_stream(
         &mut self,
-        mut request: ReadRowsRequest,
+        request: ReadRowsRequest,
         table_name: &str,
     ) -> Result<impl futures::Stream<Item = Result<TimestampedRow>> + use<>> {
-        if let Some(ref app_profile_id) = self.app_profile_id {
+        self.timestamped_read_rows_stream_with_stats(
+            request,
+            table_name,
+            cache::WireStats::default(),
+        )
+        .await
+    }
+
+    async fn timestamped_read_rows_stream_with_stats(
+        &mut self,
+        request: ReadRowsRequest,
+        table_name: &str,
+        stats: cache::WireStats,
+    ) -> Result<impl futures::Stream<Item = Result<TimestampedRow>> + use<>> {
+        let timer = stats.current.timer();
+        let mut attempt = self.open_read_rows(request, table_name, stats).await?;
+        Ok(async_stream::try_stream! {
+            let _timer = timer;
+            while let Some(item) = attempt.try_next().await? {
+                match item {
+                    ReadRowsItem::Row(row) => yield row,
+                    ReadRowsItem::Reopen(open) => attempt = open.await?,
+                }
+            }
+        })
+    }
+
+    async fn open_read_rows(
+        &self,
+        mut request: ReadRowsRequest,
+        table_name: &str,
+        stats: cache::WireStats,
+    ) -> Result<ReadRowsAttempt, tonic::Status> {
+        if let Some(app_profile_id) = &self.app_profile_id {
             request.app_profile_id = app_profile_id.clone();
-        }
-        if let Some(metrics) = &self.metrics {
-            let labels = [self.client_name.as_str(), table_name];
-            metrics
-                .kv_bt_read_rows_started_total
-                .with_label_values(&labels)
-                .inc();
         }
         let mut read = ResumableReadRows::new(
             self.client.clone(),
             request,
             self.read_rows_retry,
+            stats,
             self.metrics.clone(),
             self.client_name.clone(),
             table_name.to_owned(),
         );
         let response = read.open().await?;
+        Ok(Self::decode_attempt(read, response))
+    }
 
-        Ok(async_stream::try_stream! {
+    fn decode_attempt(
+        mut read: ResumableReadRows,
+        mut response: tonic::Streaming<ReadRowsResponse>,
+    ) -> ReadRowsAttempt {
+        async_stream::try_stream! {
             // Zero-copy accumulator for cell values. BigTable streams cell data
             // in chunks, and prost deserializes each chunk.value as a Bytes view
             // into the gRPC buffer (no allocation).
@@ -1095,74 +1137,78 @@ impl BigTableClient {
                 }
             }
 
-            let mut response = response;
-            // Each pass reads one attempt. A failed attempt is replaced by one that resumes
-            // after the last yielded row, discarding any partially assembled row.
-            while let Some(mut attempt) = response.take() {
-                let mut row_key: Option<Bytes> = None;
-                let mut row = vec![];
-                let mut cell_value = CellValue::Empty;
-                let mut cell_name: Option<Bytes> = None;
-                let mut timestamp = 0i64;
-                let mut row_timestamp = 0i64;
+            let mut row_key: Option<Bytes> = None;
+            let mut row = vec![];
+            let mut cell_value = CellValue::Empty;
+            let mut cell_name: Option<Bytes> = None;
+            let mut timestamp = 0i64;
+            let mut row_timestamp = 0i64;
 
-                let failure = loop {
-                    let message = match read.next_message(&mut attempt).await {
-                        Ok(Some(message)) => message,
-                        Ok(None) => break None,
-                        Err(failure) => break Some(failure),
-                    };
-                    read.report_stats(&message.request_stats);
-                    for chunk in message.chunks.into_iter() {
-                        if !chunk.row_key.is_empty() {
-                            row_key = Some(chunk.row_key);
+            let failure = loop {
+                let message = match read.next_message(&mut response).await {
+                    Ok(Some(message)) => message,
+                    // A clean EOF certifies the remaining range as empty to the cache.
+                    Ok(None) if row_key.is_some() => {
+                        read.record_terminal_error();
+                        Err(tonic::Status::data_loss(
+                            "ReadRows ended with an uncommitted row",
+                        ))?
+                    }
+                    Ok(None) => return,
+                    Err(failure) => break failure,
+                };
+                for chunk in message.chunks.into_iter() {
+                    if !chunk.row_key.is_empty() {
+                        row_key = Some(chunk.row_key);
+                    }
+                    match chunk.qualifier {
+                        Some(qualifier) => {
+                            if let Some(name) = cell_name.take() {
+                                row.push((name, cell_value.into_bytes()));
+                                row_timestamp = row_timestamp.max(timestamp);
+                                cell_value = CellValue::Empty;
+                            }
+                            cell_name = Some(Bytes::from(qualifier));
+                            timestamp = chunk.timestamp_micros;
+                            cell_value.extend(chunk.value);
                         }
-                        match chunk.qualifier {
-                            Some(qualifier) => {
-                                if let Some(name) = cell_name.take() {
-                                    row.push((name, cell_value.into_bytes()));
-                                    row_timestamp = row_timestamp.max(timestamp);
-                                    cell_value = CellValue::Empty;
-                                }
-                                cell_name = Some(Bytes::from(qualifier));
-                                timestamp = chunk.timestamp_micros;
+                        None => {
+                            if chunk.timestamp_micros == 0 {
                                 cell_value.extend(chunk.value);
+                            } else if chunk.timestamp_micros >= timestamp {
+                                timestamp = chunk.timestamp_micros;
+                                cell_value.replace(chunk.value);
                             }
-                            None => {
-                                if chunk.timestamp_micros == 0 {
-                                    cell_value.extend(chunk.value);
-                                } else if chunk.timestamp_micros >= timestamp {
-                                    timestamp = chunk.timestamp_micros;
-                                    cell_value.replace(chunk.value);
-                                }
-                            }
-                        }
-                        if chunk.row_status.is_some() {
-                            if let Some(RowStatus::CommitRow(_)) = chunk.row_status {
-                                if let Some(name) = cell_name.take() {
-                                    row.push((name, cell_value.into_bytes()));
-                                    row_timestamp = row_timestamp.max(timestamp);
-                                }
-                                if let Some(key) = row_key.take() {
-                                    read.record_delivered(&key);
-                                    yield (key, std::mem::take(&mut row), row_timestamp);
-                                }
-                            }
-                            row_key = None;
-                            row = vec![];
-                            cell_value = CellValue::Empty;
-                            cell_name = None;
-                            row_timestamp = 0;
                         }
                     }
-                };
-                // Drop the failed attempt's stream before starting the next attempt.
-                drop(attempt);
-                if let Some(failure) = failure {
-                    response = read.resume(failure).await?;
+                    if chunk.row_status.is_some() {
+                        if let Some(RowStatus::CommitRow(_)) = chunk.row_status {
+                            if let Some(name) = cell_name.take() {
+                                row.push((name, cell_value.into_bytes()));
+                                row_timestamp = row_timestamp.max(timestamp);
+                            }
+                            if let Some(key) = row_key.take() {
+                                read.record_delivered(&key);
+                                yield ReadRowsItem::Row((key, std::mem::take(&mut row), row_timestamp));
+                            }
+                        }
+                        row_key = None;
+                        row = vec![];
+                        cell_value = CellValue::Empty;
+                        cell_name = None;
+                        row_timestamp = 0;
+                    }
                 }
+            };
+            // Drop the failed attempt's stream before handing off the retry.
+            drop(response);
+            if let Some(request) = read.prepare_resume(failure)? {
+                yield ReadRowsItem::Reopen(Box::pin(async move {
+                    let response = read.open_from(request).await?;
+                    Ok(Self::decode_attempt(read, response))
+                }));
             }
-        })
+        }.boxed()
     }
 
     pub async fn multi_get(
@@ -1224,17 +1270,6 @@ impl BigTableClient {
         keys: Vec<Vec<u8>>,
         filter: Option<RowFilter>,
     ) -> ReadRowsRequest {
-        let version_filter = RowFilter {
-            filter: Some(Filter::CellsPerColumnLimitFilter(1)),
-        };
-        let filter = Some(match filter {
-            Some(filter) => RowFilter {
-                filter: Some(Filter::Chain(Chain {
-                    filters: vec![filter, version_filter],
-                })),
-            },
-            None => version_filter,
-        });
         ReadRowsRequest {
             table_name: format!("{}{}", self.table_prefix, table_name),
             rows_limit: keys.len() as i64,
@@ -1242,7 +1277,7 @@ impl BigTableClient {
                 row_keys: keys.into_iter().map(Bytes::from).collect(),
                 row_ranges: vec![],
             }),
-            filter,
+            filter: Some(latest_cell_filter(filter)),
             request_stats_view: 2,
             ..ReadRowsRequest::default()
         }
@@ -1261,7 +1296,11 @@ impl BigTableClient {
             return Ok(vec![]);
         }
         let request = self.build_multi_get_request(table_name, keys, filter);
-        self.read_rows(request, table_name).await
+        self.typed_read(table_name, request, Read::Points)
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells))
+            .try_collect()
+            .await
     }
 
     /// Build a `RowFilter` restricting the read to the given column qualifiers.
@@ -1338,6 +1377,7 @@ impl BigTableClient {
                 rows_limit,
                 descending,
                 filter,
+                None,
             )
             .await?;
         Ok(rows
@@ -1368,6 +1408,48 @@ impl BigTableClient {
         descending: bool,
         with_contents: bool,
     ) -> Result<BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow)>>> {
+        self.object_versions_v2_stream_inner(
+            object_id,
+            versions,
+            limit,
+            descending,
+            with_contents,
+            None,
+        )
+        .await
+    }
+
+    /// List a version interval resolved against a committed checkpoint. The caller must bound
+    /// `versions` by the object's newest version at `bounding_checkpoint` before calling this.
+    pub async fn object_versions_v2_stream_at_checkpoint(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+        bounding_checkpoint: u64,
+    ) -> Result<BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow)>>> {
+        self.object_versions_v2_stream_inner(
+            object_id,
+            versions,
+            limit,
+            descending,
+            with_contents,
+            Some(bounding_checkpoint),
+        )
+        .await
+    }
+
+    async fn object_versions_v2_stream_inner(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+        bounding_checkpoint: Option<u64>,
+    ) -> Result<BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow)>>> {
         // A zero `rows_limit` means no limit to BigTable, so an empty scan is answered locally.
         if versions.is_empty() || limit == 0 {
             return Ok(futures::stream::empty().boxed());
@@ -1389,6 +1471,7 @@ impl BigTableClient {
                 rows_limit,
                 !descending,
                 Self::objects_v2_filter(None, with_contents),
+                bounding_checkpoint,
             )
             .await?;
         Ok(rows
@@ -1545,12 +1628,10 @@ impl BigTableClient {
         }
         let requested_key_count = keys.len();
         let request = self.build_multi_get_request(table_name, keys, filter);
-        if let Some(metrics) = self.metrics.clone() {
-            let open_started_at = Instant::now();
-            let stream = self
-                .timestamped_read_rows_stream(request, table_name)
-                .await?;
-            let open_wait = open_started_at.elapsed();
+        let open_started_at = self.metrics.as_ref().map(|_| Instant::now());
+        let stream = self.typed_read(table_name, request, Read::Points).await?;
+        if let (Some(metrics), Some(started)) = (self.metrics.clone(), open_started_at) {
+            let open_wait = started.elapsed();
             return Ok(MultiGetStreamPollWait::new(
                 stream.boxed(),
                 open_wait,
@@ -1562,9 +1643,6 @@ impl BigTableClient {
             .boxed());
         }
 
-        let stream = self
-            .timestamped_read_rows_stream(request, table_name)
-            .await?;
         Ok(stream.boxed())
     }
 
@@ -1579,11 +1657,18 @@ impl BigTableClient {
         limit: i64,
         reversed: bool,
         filter: Option<RowFilter>,
+        through: Option<u64>,
     ) -> Result<Vec<(Bytes, Vec<(Bytes, Bytes)>)>> {
         let start_time = Instant::now();
-        let result = self
-            .range_scan_internal(table_name, start_key, end_key, limit, reversed, filter)
-            .await;
+        let result = async {
+            self.range_scan_stream(
+                table_name, start_key, end_key, limit, reversed, filter, through,
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await
+        }
+        .await;
         let elapsed_ms = start_time.elapsed().as_millis() as f64;
         let labels = [&self.client_name, table_name];
         match &self.metrics {
@@ -1608,21 +1693,6 @@ impl BigTableClient {
         }
     }
 
-    async fn range_scan_internal(
-        &mut self,
-        table_name: &str,
-        start_key: Bound<Bytes>,
-        end_key: Bound<Bytes>,
-        limit: i64,
-        reversed: bool,
-        filter: Option<RowFilter>,
-    ) -> Result<Vec<(Bytes, Vec<(Bytes, Bytes)>)>> {
-        self.range_scan_stream(table_name, start_key, end_key, limit, reversed, filter)
-            .await?
-            .try_collect()
-            .await
-    }
-
     /// Streaming variant of `range_scan`. Returns rows as they arrive from the
     /// underlying gRPC stream.
     async fn range_scan_stream(
@@ -1633,10 +1703,14 @@ impl BigTableClient {
         limit: i64,
         reversed: bool,
         filter: Option<RowFilter>,
+        through: Option<u64>,
     ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
         let request =
             self.range_scan_request(table_name, start_key, end_key, limit, reversed, filter);
-        self.read_rows_stream(request, table_name).await
+        Ok(self
+            .typed_read(table_name, request, Read::Scan(through))
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells)))
     }
 
     /// The request of a [`Self::range_scan_stream`].
@@ -1650,17 +1724,6 @@ impl BigTableClient {
         filter: Option<RowFilter>,
     ) -> ReadRowsRequest {
         let range = row_range(start_key, end_key);
-        let version_filter = RowFilter {
-            filter: Some(Filter::CellsPerColumnLimitFilter(1)),
-        };
-        let filter = Some(match filter {
-            Some(filter) => RowFilter {
-                filter: Some(Filter::Chain(Chain {
-                    filters: vec![filter, version_filter],
-                })),
-            },
-            None => version_filter,
-        });
         ReadRowsRequest {
             table_name: format!("{}{}", self.table_prefix, table_name),
             rows_limit: limit,
@@ -1668,7 +1731,7 @@ impl BigTableClient {
                 row_keys: vec![],
                 row_ranges: vec![range],
             }),
-            filter,
+            filter: Some(latest_cell_filter(filter)),
             reversed,
             request_stats_view: 2,
             ..ReadRowsRequest::default()
@@ -1696,19 +1759,9 @@ impl BigTableClient {
         let rows = self.multi_get(tx_seq_digest::NAME, keys, None).await?;
 
         let mut by_seq: HashMap<u64, TxSeqDigestData> = HashMap::with_capacity(rows.len());
-        for (row_key, cells) in &rows {
-            let tx_seq = tx_seq_digest::decode_key(row_key.as_ref())?;
-            let (digest, event_count, tx_offset, checkpoint_number) = tx_seq_digest::decode(cells)?;
-            by_seq.insert(
-                tx_seq,
-                TxSeqDigestData {
-                    tx_sequence_number: tx_seq,
-                    digest,
-                    event_count,
-                    tx_offset,
-                    checkpoint_number,
-                },
-            );
+        for (row_key, cells) in rows {
+            let (tx_seq, data) = decode_tx_seq_digest_scan_row(row_key, cells)?;
+            by_seq.insert(tx_seq, data);
         }
 
         Ok(tx_sequence_numbers
@@ -1767,15 +1820,8 @@ impl BigTableClient {
             futures::pin_mut!(rows);
             while let Some(row) = rows.next().await {
                 let (row_key, cells) = row?;
-                let tx_sequence_number = tx_seq_digest::decode_key(row_key.as_ref())?;
-                let (digest, event_count, tx_offset, checkpoint_number) = tx_seq_digest::decode(&cells)?;
-                yield TxSeqDigestData {
-                    tx_sequence_number,
-                    digest,
-                    event_count,
-                    tx_offset,
-                    checkpoint_number,
-                };
+                let (_, data) = decode_tx_seq_digest_scan_row(row_key, cells)?;
+                yield data;
             }
         })
     }
@@ -1902,12 +1948,8 @@ impl BigTableClient {
                 futures::pin_mut!(rows);
                 while let Some(row) = rows.next().await {
                     let (key, cells) = row?;
-                    let digest = TransactionDigest::from(
-                        <[u8; 32]>::try_from(key.as_ref())
-                            .context("invalid transaction digest key length")?,
-                    );
-                    let tx = tables::transactions::decode(digest, &cells)?;
-                    yield (digest, tx);
+                    let tx = decode_transaction(&key, &cells)?;
+                    yield (tx.digest, tx);
                 }
             }
         })
@@ -2012,9 +2054,15 @@ impl BigTableClient {
             false,
             Self::objects_v2_filter(written_by, with_contents),
         );
-        // The scan runs to its end, so it finishes as completed rather than cut off.
         let rows: Vec<TimestampedRow> = self
-            .timestamped_read_rows_stream(request, tables::objects_v2::NAME)
+            .typed_read(
+                tables::objects_v2::NAME,
+                request,
+                Read::NewestObject {
+                    written_by,
+                    with_contents,
+                },
+            )
             .await?
             .try_collect()
             .await?;
@@ -2190,6 +2238,7 @@ async fn open_tx_seq_digest_bucket_scan(
             rows_limit,
             descending,
             None,
+            Some(bucket_range.end),
         )
         .await?;
     Ok(validate_dense_scan(
@@ -2272,6 +2321,13 @@ fn next_expected_in_range(
     }
 }
 
+fn decode_transaction(key: &[u8], cells: &[(Bytes, Bytes)]) -> Result<TransactionData> {
+    let digest = TransactionDigest::from(
+        <[u8; 32]>::try_from(key).context("invalid transaction digest key length")?,
+    );
+    tables::transactions::decode(digest, cells)
+}
+
 fn decode_checkpoint_scan_row(
     row_key: Bytes,
     cells: Vec<(Bytes, Bytes)>,
@@ -2310,43 +2366,6 @@ fn report_write_failure(write_admission: Option<WriteAdmission<'_>>, status: &to
         && !is_quarantine_cancellation(status)
     {
         write_admission.fail(status.code());
-    }
-}
-
-fn report_bt_stats_inner(
-    metrics: &KvMetrics,
-    client_name: &str,
-    table_name: &str,
-    request_stats: &Option<RequestStats>,
-) {
-    let labels = [client_name, table_name];
-    if let Some(StatsView::FullReadStatsView(view)) =
-        request_stats.as_ref().and_then(|r| r.stats_view.as_ref())
-    {
-        if let Some(latency) = view
-            .request_latency_stats
-            .as_ref()
-            .and_then(|s| s.frontend_server_latency)
-        {
-            if latency.seconds < 0 || latency.nanos < 0 {
-                return;
-            }
-            let duration = Duration::new(latency.seconds as u64, latency.nanos as u32);
-            metrics
-                .kv_bt_chunk_latency_ms
-                .with_label_values(&labels)
-                .observe(duration.as_millis() as f64);
-        }
-        if let Some(iteration_stats) = &view.read_iteration_stats {
-            metrics
-                .kv_bt_chunk_rows_returned_count
-                .with_label_values(&labels)
-                .inc_by(iteration_stats.rows_returned_count as u64);
-            metrics
-                .kv_bt_chunk_rows_seen_count
-                .with_label_values(&labels)
-                .inc_by(iteration_stats.rows_seen_count as u64);
-        }
     }
 }
 
@@ -2461,6 +2480,7 @@ impl KeyValueStoreReader for BigTableClient {
                 1,
                 true,
                 None,
+                None,
             )
             .await?
             .pop()
@@ -2498,6 +2518,7 @@ impl KeyValueStoreReader for BigTableClient {
                 rows_limit,
                 descending,
                 Some(live_only),
+                None,
             )
             .await?;
         rows.into_iter()
@@ -2529,6 +2550,7 @@ impl KeyValueStoreReader for BigTableClient {
                 1,
                 false,
                 None,
+                Some(checkpoint),
             )
             .await?
             .pop()
@@ -2725,6 +2747,7 @@ impl KeyValueStoreReader for BigTableClient {
                 1,
                 true,
                 Some(filter),
+                Some(cp_bound),
             )
             .await?
             .pop()
@@ -2755,32 +2778,26 @@ impl KeyValueStoreReader for BigTableClient {
             versions.end - 1,
         ));
 
-        // Versions along one lineage are published in non-decreasing checkpoint order. An
-        // ascending scan therefore passes a prefix of rows and then only rows above `cp_bound`;
-        // the server stops at `limit`, and the client drains the rows after the first one above
-        // `cp_bound` without decoding them, so the read runs to its end rather than being cut
-        // off. A descending scan meets the rows above `cp_bound` first, so it sends the bound as
-        // a server-side filter that drops those rows before `limit` counts them.
+        // Publication checkpoints are non-decreasing within a lineage, so an ascending scan
+        // can stop at the first row above `cp_bound`. A descending scan encounters those rows
+        // first and needs the server to filter them out before applying `limit`.
         let filter = descending.then(|| package_published_at_most_filter(cp_bound));
         let rows = self
             .range_scan_stream(
                 tables::packages::NAME,
                 Bound::Included(start_key),
                 Bound::Included(end_key),
-                limit as i64,
+                i64::try_from(limit).context("package versions limit exceeds i64")?,
                 descending,
                 filter,
+                Some(cp_bound),
             )
             .await?;
 
         futures::pin_mut!(rows);
         let mut results = Vec::with_capacity(limit.min(1000));
-        let mut past_cp_bound = false;
         while let Some(row) = rows.next().await {
             let (key, cells) = row?;
-            if past_cp_bound {
-                continue;
-            }
             let pkg = tables::packages::decode(key.as_ref(), &cells)?;
             if pkg.cp_sequence_number <= cp_bound {
                 results.push(pkg);
@@ -2788,7 +2805,7 @@ impl KeyValueStoreReader for BigTableClient {
                     break;
                 }
             } else if !descending {
-                past_cp_bound = true;
+                break;
             }
         }
         Ok(results)
@@ -2822,14 +2839,19 @@ impl KeyValueStoreReader for BigTableClient {
                 key.version,
             ))
         };
+        let through = match &upper {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key.checkpoint),
+            Bound::Unbounded => None,
+        };
         let rows = self
             .range_scan(
                 tables::packages_by_checkpoint::NAME,
                 lower.map(encode),
                 upper.map(encode),
-                limit as i64,
+                i64::try_from(limit).context("packages by checkpoint limit exceeds i64")?,
                 descending,
                 None,
+                through,
             )
             .await?;
 
@@ -2879,6 +2901,7 @@ impl KeyValueStoreReader for BigTableClient {
             0,
             false,
             Some(Self::keys_only_filter()),
+            None,
         )
         .await?
         .into_iter()
@@ -2934,6 +2957,20 @@ fn column_value_at_least_filter(column: &str, value: Bytes) -> RowFilter {
                 },
             ],
         })),
+    }
+}
+
+fn latest_cell_filter(selector: Option<RowFilter>) -> RowFilter {
+    let latest = RowFilter {
+        filter: Some(Filter::CellsPerColumnLimitFilter(1)),
+    };
+    match selector {
+        Some(selector) => RowFilter {
+            filter: Some(Filter::Chain(Chain {
+                filters: vec![selector, latest],
+            })),
+        },
+        None => latest,
     }
 }
 

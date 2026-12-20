@@ -221,6 +221,7 @@ async fn main() -> Result<()> {
         config.credentials.clone(),
         config.pool_config(),
         config.read_rows_retry(),
+        config.read_cache(),
         config.ledger_history(),
         config.request_bigtable_concurrency(),
         config.monotonic_read_wait_timeout(),

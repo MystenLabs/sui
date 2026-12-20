@@ -33,6 +33,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const FORWARD_BUCKET_SIZE: u64 = 1_000;
 const FORWARD_KEY_NUMBER_WIDTH: usize = 20;
 const FORWARD_BUCKET_PREFIX_WIDTH: usize = 16;
+/// Length through the distributed bucket prefix, including `v{version}#`.
+pub(crate) const BUCKET_PREFIX_LEN: usize =
+    3 + SCHEMA_VERSION.ilog10() as usize + FORWARD_BUCKET_PREFIX_WIDTH;
 
 pub mod col {
     /// Raw 32-byte TransactionDigest.
