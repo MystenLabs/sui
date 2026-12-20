@@ -9,6 +9,7 @@
 //! does not wait for tables it never reads. `GetServiceInfo` reads every served pipeline, so it
 //! reports the lowest watermark of them all.
 
+use mysten_common::ZipDebugEqIteratorExt;
 use strum::VariantArray;
 use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_kvstore::BigTableClient;
@@ -125,7 +126,7 @@ impl ServedPipelines {
     /// served pipelines it gives none.
     pub(crate) fn watermarks(
         &self,
-        watermark_of: impl Fn(&str) -> Option<Watermark>,
+        watermark_of: impl Fn(&str) -> Option<CommitterWatermark>,
     ) -> Result<Vec<PipelineWatermark>, Vec<&'static str>> {
         let mut watermarks = Vec::with_capacity(self.0.len());
         let mut missing = vec![];
@@ -154,7 +155,7 @@ impl ServedPipelines {
     ) -> anyhow::Result<Vec<PipelineWatermark>> {
         let names: Vec<&str> = self.names().collect();
         let rows = client.get_pipeline_watermarks(&names).await?;
-        self.watermarks(|name| Some(Watermark::from(&rows.get(name)?.readable()?)))
+        self.watermarks(|name| rows.get(name)?.readable())
             .map_err(|unreadable| {
                 anyhow::anyhow!("served pipelines without a readable watermark row: {unreadable:?}")
             })
@@ -180,12 +181,12 @@ impl From<&CommitterWatermark> for Watermark {
     }
 }
 
-/// One served pipeline's watermark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One served pipeline's complete writer sample, including the exclusive transaction bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PipelineWatermark {
     pub(crate) pipeline: Pipeline,
     pub(crate) name: &'static str,
-    pub(crate) watermark: Watermark,
+    pub(crate) watermark: CommitterWatermark,
 }
 
 /// Every served pipeline's watermark as of one refresh, published as one value so a request reads
@@ -202,7 +203,7 @@ impl ServedWatermarks {
     pub(crate) fn new(watermarks: Vec<PipelineWatermark>) -> Self {
         let lowest = watermarks
             .iter()
-            .map(|served| served.watermark)
+            .map(|served| Watermark::from(&served.watermark))
             .min_by_key(|watermark| watermark.checkpoint)
             .expect("a replica serves at least one pipeline");
         Self { watermarks, lowest }
@@ -210,6 +211,44 @@ impl ServedWatermarks {
 
     pub(crate) fn watermarks(&self) -> &[PipelineWatermark] {
         &self.watermarks
+    }
+
+    pub(crate) fn sample(&self, name: &str) -> Option<CommitterWatermark> {
+        self.watermarks
+            .iter()
+            .find(|served| served.name == name)
+            .map(|served| served.watermark)
+    }
+
+    /// Without progress-dependent reads, admission follows the source even when a Bigtable
+    /// refresh regresses. A change to `tx_hi` alone cannot affect any served height.
+    pub(crate) fn admission_changed(&self, refresh: &[PipelineWatermark]) -> bool {
+        self.watermarks
+            .iter()
+            .zip_debug_eq(refresh)
+            .any(|(old, new)| Watermark::from(&old.watermark) != Watermark::from(&new.watermark))
+    }
+
+    /// Each refresh enumerates the same `ServedPipelines` in order. Keep the entire previous
+    /// sample if a writer regresses: taking field-wise maxima could certify a checkpoint and
+    /// transaction bound that no writer reported together. Other writers may still advance.
+    pub(crate) fn merge_progress(&self, refresh: &mut [PipelineWatermark]) -> bool {
+        let mut changed = false;
+        for (previous, next) in self.watermarks.iter().zip_debug_eq(refresh) {
+            debug_assert_eq!(previous.name, next.name);
+            let old = previous.watermark;
+            let new = next.watermark;
+            if new.checkpoint_hi_inclusive < old.checkpoint_hi_inclusive
+                || new.epoch_hi_inclusive < old.epoch_hi_inclusive
+                || new.tx_hi < old.tx_hi
+                || new.timestamp_ms_hi_inclusive < old.timestamp_ms_hi_inclusive
+            {
+                next.watermark = old;
+            } else {
+                changed |= old != new;
+            }
+        }
+        changed
     }
 
     /// The lowest watermark of every served pipeline: the height `GetServiceInfo` reports.
@@ -224,7 +263,7 @@ impl ServedWatermarks {
         self.watermarks
             .iter()
             .filter(|served| pipelines.contains(&served.pipeline))
-            .map(|served| served.watermark)
+            .map(|served| Watermark::from(&served.watermark))
             .min_by_key(|watermark| watermark.checkpoint)
             .unwrap_or(self.lowest)
     }
@@ -248,10 +287,11 @@ pub(crate) mod testing {
                 PipelineWatermark {
                     pipeline,
                     name,
-                    watermark: Watermark {
-                        checkpoint,
-                        epoch: checkpoint / 10,
-                        timestamp_ms: checkpoint * 1_000,
+                    watermark: CommitterWatermark {
+                        checkpoint_hi_inclusive: checkpoint,
+                        epoch_hi_inclusive: checkpoint / 10,
+                        timestamp_ms_hi_inclusive: checkpoint * 1_000,
+                        tx_hi: checkpoint,
                     },
                 }
             })
@@ -290,10 +330,9 @@ mod tests {
     /// serve.
     #[test]
     fn watermarks_need_every_served_pipeline() {
-        let at = |checkpoint| Watermark {
-            checkpoint,
-            epoch: 0,
-            timestamp_ms: 0,
+        let at = |checkpoint| CommitterWatermark {
+            checkpoint_hi_inclusive: checkpoint,
+            ..Default::default()
         };
         let served = ServedPipelines::new(BitmapSchema::V1, AlphaFeatures::default());
         assert_eq!(
@@ -318,6 +357,48 @@ mod tests {
                 "{alpha_features:?}"
             );
         }
+    }
+
+    #[test]
+    fn refreshing_keeps_whole_samples_per_writer() {
+        let served = ServedPipelines::new(BitmapSchema::V2, AlphaFeatures::default());
+        let sample = |checkpoint, epoch, tx_hi| CommitterWatermark {
+            checkpoint_hi_inclusive: checkpoint,
+            timestamp_ms_hi_inclusive: checkpoint * 1_000,
+            epoch_hi_inclusive: epoch,
+            tx_hi,
+        };
+        let old = sample(20, 2, 504);
+        let next = sample(30, 3, 741);
+        let published = ServedWatermarks::new(served.watermarks(|_| Some(old)).unwrap());
+        let mut refresh = served
+            .watermarks(|name| {
+                Some(match name {
+                    EPOCH_START_PIPELINE => sample(19, 2, 705),
+                    EPOCH_END_PIPELINE => sample(27, 2, 503),
+                    TRANSACTIONS_PIPELINE => sample(24, 1, 570),
+                    _ => next,
+                })
+            })
+            .unwrap();
+        assert!(published.merge_progress(&mut refresh));
+        let updated = ServedWatermarks::new(refresh);
+        for name in [
+            EPOCH_START_PIPELINE,
+            EPOCH_END_PIPELINE,
+            TRANSACTIONS_PIPELINE,
+        ] {
+            assert_eq!(updated.sample(name), Some(old));
+        }
+        let [transactions, events] = sui_kvstore::bitmap_index_pipelines(BitmapSchema::V2);
+        assert_eq!(updated.sample(transactions), Some(next));
+        assert_eq!(updated.sample(events), Some(next));
+        assert_eq!(updated.sample(OBJECTS_V2_PIPELINE), None);
+        assert_eq!(updated.lowest().checkpoint, 20);
+        assert_eq!(updated.watermark(&[Pipeline::EventBitmap]).checkpoint, 30);
+        let mut stale = served.watermarks(|_| Some(old)).unwrap();
+        assert!(!updated.merge_progress(&mut stale));
+        assert_eq!(stale, updated.watermarks());
     }
 
     /// A request is served at the lowest watermark of the pipelines it reads, counting only the

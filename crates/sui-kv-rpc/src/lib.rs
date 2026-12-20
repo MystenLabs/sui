@@ -64,6 +64,7 @@ pub use config::KvRpcConfig;
 pub use config::LedgerHistoryConfig;
 pub use config::LedgerHistoryMethodConfig;
 pub use config::PipelineStage;
+pub use config::ReadCacheConfig;
 pub use config::ResolvedLedgerHistoryMethodConfig;
 pub use config::ResolvedStageConfig;
 pub use config::StageConfig;
@@ -199,7 +200,7 @@ impl KvRpcMetrics {
         for pipeline in served.watermarks() {
             self.served_pipeline_checkpoint
                 .with_label_values(&[pipeline.name])
-                .set(pipeline.watermark.checkpoint as i64);
+                .set(pipeline.watermark.checkpoint_hi_inclusive as i64);
         }
         let lowest = served.lowest();
         self.served_checkpoint.set(lowest.checkpoint as i64);
@@ -300,6 +301,8 @@ pub struct KvRpcServer {
     /// A `watch` channel so a monotonic read can await a refresh rather than poll for one.
     cache: Arc<watch::Sender<Option<ServedWatermarks>>>,
     watermark_source: WatermarkSource,
+    watermark_poller: Option<Arc<sui_futures::task::TaskGuard<()>>>,
+    read_cache_uses_progress: bool,
     package_resolver: PackageResolver,
     metrics: Arc<KvRpcMetrics>,
     pub(crate) ledger_history: LedgerHistoryConfig,
@@ -464,6 +467,7 @@ impl KvRpcServer {
         credentials_path: Option<String>,
         pool_config: PoolConfig,
         read_rows_retry: ReadRowsRetryConfig,
+        read_cache: ReadCacheConfig,
         ledger_history: LedgerHistoryConfig,
         request_bigtable_concurrency: usize,
         monotonic_read_wait_timeout: Duration,
@@ -497,6 +501,7 @@ impl KvRpcServer {
         let metrics = KvRpcMetrics::new(registry);
         Self::init(
             client,
+            read_cache,
             chain_id,
             server_version,
             alpha_features,
@@ -517,6 +522,7 @@ impl KvRpcServer {
         host: String,
         instance_id: String,
         server_version: Option<ServerVersion>,
+        read_cache: ReadCacheConfig,
         ledger_history: LedgerHistoryConfig,
         request_bigtable_concurrency: usize,
         monotonic_read_wait_timeout: Duration,
@@ -530,6 +536,7 @@ impl KvRpcServer {
         let metrics = KvRpcMetrics::new(&Registry::default());
         Self::init(
             client,
+            read_cache,
             ChainIdentifier::from(sui_types::digests::CheckpointDigest::default()),
             server_version,
             alpha_features,
@@ -544,6 +551,7 @@ impl KvRpcServer {
 
     fn init(
         client: BigTableClient,
+        read_cache: ReadCacheConfig,
         chain_id: ChainIdentifier,
         server_version: Option<ServerVersion>,
         alpha_features: AlphaFeatures,
@@ -556,20 +564,28 @@ impl KvRpcServer {
     ) -> anyhow::Result<Self> {
         ledger_history.validate()?;
 
-        let cache = Arc::new(watch::Sender::new(None));
+        let cache = Arc::new(watch::Sender::<Option<ServedWatermarks>>::new(None));
+        let mut client = client.with_read_cache(read_cache.capacity_bytes);
+        let read_cache_uses_progress = read_cache.capacity_bytes > 0 && read_cache.consistent_reads;
+        if read_cache_uses_progress {
+            let served = cache.subscribe();
+            client = client.with_cache_progress(move |name| served.borrow().as_ref()?.sample(name));
+        }
 
         let package_store: Arc<dyn PackageStore> = Arc::new(PackageStoreWithLruCache::new(
             BigTablePackageStore::new(client.clone(), alpha_features.objects_v2),
         ));
         let package_resolver = Arc::new(Resolver::new(package_store));
 
-        let server = Self {
+        let mut server = Self {
             chain_id,
             client,
             server_version,
             served_pipelines: ServedPipelines::new(ledger_history.bitmap_schema(), alpha_features),
             cache,
             watermark_source,
+            watermark_poller: None,
+            read_cache_uses_progress,
             package_resolver,
             metrics,
             ledger_history,
@@ -580,8 +596,9 @@ impl KvRpcServer {
         };
 
         if server.watermark_source == WatermarkSource::Bigtable {
+            // Clone before installing the guard so the poller cannot keep itself alive.
             let server_clone = server.clone();
-            tokio::spawn(async move {
+            let poller = tokio::spawn(async move {
                 let mut client = server_clone.client.clone();
                 loop {
                     match server_clone
@@ -595,6 +612,7 @@ impl KvRpcServer {
                     sleep(Duration::from_millis(10)).await;
                 }
             });
+            server.watermark_poller = Some(Arc::new(sui_futures::task::TaskGuard::new(poller)));
         }
 
         Ok(server)
@@ -603,13 +621,17 @@ impl KvRpcServer {
     /// Publish `watermarks`, one per served pipeline, as this replica's served watermarks, unless
     /// they are the ones already published: every publish wakes every monotonic read waiting on
     /// them.
-    fn publish_watermarks(&self, watermarks: Vec<PipelineWatermark>) {
+    fn publish_watermarks(&self, mut watermarks: Vec<PipelineWatermark>) {
         self.cache.send_if_modified(|published| {
-            if published
-                .as_ref()
-                .is_some_and(|published| published.watermarks() == watermarks.as_slice())
-            {
-                return false;
+            if let Some(previous) = published {
+                let changed = if self.read_cache_uses_progress {
+                    previous.merge_progress(&mut watermarks)
+                } else {
+                    previous.admission_changed(&watermarks)
+                };
+                if !changed {
+                    return false;
+                }
             }
             let served = ServedWatermarks::new(watermarks);
             self.metrics.observe_served_watermarks(&served);
@@ -793,6 +815,7 @@ mod tests {
             bigtable.to_string(),
             "test".to_string(),
             None,
+            ReadCacheConfig::default(),
             v2_ledger_history(),
             KvRpcConfig::default().request_bigtable_concurrency(),
             KvRpcConfig::default().monotonic_read_wait_timeout(),
@@ -975,6 +998,224 @@ mod tests {
                 Some(served_checkpoint),
                 "{alpha_features:?}"
             );
+        }
+    }
+
+    async fn server_with_cache(
+        addr: SocketAddr,
+        cfg: &KvRpcConfig,
+        source: WatermarkSource,
+    ) -> KvRpcServer {
+        KvRpcServer::new_local_with_config(
+            addr.to_string(),
+            "test".into(),
+            None,
+            cfg.read_cache(),
+            cfg.ledger_history(),
+            cfg.request_bigtable_concurrency(),
+            cfg.monotonic_read_wait_timeout(),
+            cfg.stages(),
+            source,
+            cfg.alpha_features(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_server_stops_the_watermark_poller() {
+        let mock = MockBigtableServer::new();
+        let (addr, _mock_server) = mock.start().await.unwrap();
+        let gate = mock.pause_next_read_rows(None).await;
+        let server =
+            server_with_cache(addr, &KvRpcConfig::default(), WatermarkSource::Bigtable).await;
+        let peer = server.clone();
+        let mut updates = server.cache.subscribe();
+        drop(server);
+        timeout(WAIT, gate.wait_for_arrival()).await.unwrap();
+        drop(peer);
+        assert!(
+            timeout(WAIT, updates.changed())
+                .await
+                .expect("poller retained the server")
+                .is_err()
+        );
+        timeout(WAIT, gate.wait_for_drop()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_progress_cache_keeps_bigtable_watermarks_monotonic() {
+        for (capacity_bytes, consistent_reads, expected) in
+            [(0, true, 19), (1024, false, 19), (1024, true, 20)]
+        {
+            let mock = MockBigtableServer::new();
+            let (addr, _mock_server) = mock.start().await.unwrap();
+            let mut client = BigTableClient::new_local(addr.to_string(), "test".into())
+                .await
+                .unwrap();
+            let cfg = KvRpcConfig {
+                bigtable_read_cache: Some(ReadCacheConfig {
+                    capacity_bytes,
+                    consistent_reads,
+                }),
+                ..Default::default()
+            };
+            let server = server_with_cache(addr, &cfg, WatermarkSource::Bigtable).await;
+            seed_watermarks(&mut client, &server.served_pipelines, |_| 20).await;
+            wait_for_served_checkpoint(&server, 20).await;
+
+            // Advance another pipeline last so we can wait for a refresh that saw both writes.
+            for (pipeline, checkpoint) in [(OBJECTS_PIPELINE, 19), (SYSTEM_PACKAGES_PIPELINE, 21)] {
+                mock.insert_row(
+                    watermarks::NAME,
+                    Bytes::from(watermarks::encode_key(pipeline)),
+                    [
+                        (watermarks::col::CHECKPOINT_HI, u64_be(checkpoint)),
+                        (watermarks::col::TIMESTAMP_MS_HI, u64_be(checkpoint * 1_000)),
+                    ],
+                )
+                .await;
+            }
+            let mut updates = server.cache.subscribe();
+            timeout(
+                WAIT,
+                updates.wait_for(|served| {
+                    served
+                        .as_ref()
+                        .and_then(|s| s.sample(SYSTEM_PACKAGES_PIPELINE))
+                        .is_some_and(|sample| sample.checkpoint_hi_inclusive == 21)
+                }),
+            )
+            .await
+            .expect("system packages watermark never advanced")
+            .unwrap();
+            let info = get_service_info(&server).await.unwrap();
+            assert_eq!(info.checkpoint_height, Some(expected), "{cfg:?}");
+            assert_eq!(
+                info.timestamp,
+                Some(timestamp_ms_to_proto(expected * 1_000))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_consistent_routing_allows_progress_dependent_reuse() {
+        use crate::v2::test_utils::insert_epoch_protocol_version;
+        use crate::v2::test_utils::two_transaction_object_checkpoint;
+        use sui_indexer_alt_framework_store_traits::CommitterWatermark;
+        use sui_kvstore::EPOCH_END_PIPELINE;
+        use sui_kvstore::tables::epochs;
+        use sui_kvstore::testing::insert_checkpoint_rows;
+
+        let mock = MockBigtableServer::new();
+        let (addr, _mock_server) = mock.start().await.unwrap();
+        let checkpoint = two_transaction_object_checkpoint();
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        insert_epoch_protocol_version(&mock, 0, 1).await;
+        for (toml, checkpoint_reads, progress_reads) in [
+            ("", 2, 2),
+            (
+                "[bigtable-read-cache]\ncapacity-bytes = 0\nconsistent-reads = true",
+                2,
+                2,
+            ),
+            ("[bigtable-read-cache]\ncapacity-bytes = 1048576", 1, 2),
+            (
+                "[bigtable-read-cache]\ncapacity-bytes = 1048576\nconsistent-reads = true",
+                1,
+                1,
+            ),
+        ] {
+            let cfg: KvRpcConfig = toml::from_str(toml).unwrap();
+            cfg.validate().unwrap();
+            let server =
+                server_with_cache(addr, &cfg, WatermarkSource::IndexerStreams(vec![])).await;
+            let publish = |end| {
+                let samples = server
+                    .served_pipelines
+                    .watermarks(|name| {
+                        let checkpoint = if name == EPOCH_END_PIPELINE { end } else { 10 };
+                        Some(CommitterWatermark {
+                            checkpoint_hi_inclusive: checkpoint,
+                            tx_hi: checkpoint * 5,
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+                server.publish_watermarks(samples);
+            };
+            publish(10);
+            mock.clear_read_rows_calls().await;
+            let missing =
+                || {
+                    server.get_checkpoint(server.admitted_request(
+                        sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest::default(),
+                    ))
+                };
+            let held = mock.pause_next_read_rows(None).await;
+            let mut miss = missing();
+            tokio::select! {
+                _ = held.wait_for_arrival() => (),
+                _ = &mut miss => panic!("missing checkpoint bypassed the gate"),
+            }
+            let mut concurrent = missing();
+            assert!(futures::poll!(&mut concurrent).is_pending());
+            held.release();
+            assert_eq!(miss.await.unwrap_err().code(), tonic::Code::NotFound);
+            assert_eq!(concurrent.await.unwrap_err().code(), tonic::Code::NotFound);
+            assert_eq!(mock.read_rows_calls().await.len(), progress_reads, "{toml}");
+            mock.clear_read_rows_calls().await;
+            for _ in 0..2 {
+                let client = server.limited_client("GetCheckpoint", None);
+                let rows = client
+                    .get_checkpoints_filtered(
+                        &[checkpoint.summary.sequence_number],
+                        Some(&[checkpoints::col::SUMMARY]),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rows[0].summary.as_ref().unwrap().sequence_number,
+                    checkpoint.summary.sequence_number
+                );
+                let client = server.limited_client("GetEpoch", None);
+                let rows = client
+                    .get_epochs_filtered(
+                        &[0],
+                        Some(&[epochs::col::EPOCH, epochs::col::PROTOCOL_VERSION]),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rows[0].protocol_version, Some(1));
+            }
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.table == checkpoints::NAME)
+                    .count(),
+                checkpoint_reads,
+                "{toml}"
+            );
+            assert_eq!(
+                calls.iter().filter(|c| c.table == epochs::NAME).count(),
+                progress_reads,
+                "{toml}"
+            );
+
+            // The method's lowest checkpoint stays fixed. A change to one epoch writer alone
+            // still requires a fresh read through every clone of the process cache.
+            publish(11);
+            mock.clear_read_rows_calls().await;
+            let client = server.limited_client("GetEpoch", None);
+            client
+                .get_epochs_filtered(
+                    &[0],
+                    Some(&[epochs::col::EPOCH, epochs::col::PROTOCOL_VERSION]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mock.read_rows_calls().await.len(), 1, "{toml}");
         }
     }
 

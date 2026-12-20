@@ -421,6 +421,68 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cached_bad_signatures_repeat_the_reconstruction_error() {
+        let mock = MockBigtableServer::new();
+        let (addr, _server) = mock.start().await.unwrap();
+        let client = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".into())
+            .await
+            .unwrap()
+            .with_read_cache(1 << 20)
+            .with_cache_progress(|_| {
+                Some(sui_indexer_alt_framework_store_traits::CommitterWatermark {
+                    checkpoint_hi_inclusive: 1,
+                    ..Default::default()
+                })
+            });
+        let [checkpoint, _] = checkpoints_with_user_signatures();
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        let transaction = &checkpoint.transactions[1];
+        mock.insert_row(
+            transactions::NAME,
+            transactions::encode_key(&transaction.transaction.digest()),
+            [(
+                transactions::col::SIGNATURES,
+                Bytes::from(bcs::to_bytes(&checkpoint.transactions[0].signatures).unwrap()),
+            )],
+        )
+        .await;
+
+        let read = async |client: sui_kvstore::BigTableClient| {
+            let mut request = GetCheckpointRequest::default();
+            request.checkpoint_id = Some(CheckpointId::SequenceNumber(0));
+            request.read_mask = Some(FieldMask::from_paths(["contents"]));
+            get_checkpoint(
+                BigTableClient::new(client.clone(), 2, Metrics::for_testing().0, "test"),
+                &StagesConfig::default(),
+                ServedHeight {
+                    checkpoint: 1,
+                    epoch: 0,
+                },
+                request,
+                &empty_package_resolver(),
+            )
+            .await
+        };
+        let error = read(client.clone().with_read_cache(0))
+            .await
+            .expect_err("the signatures belong to another transaction");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(error.to_string().contains("rebuilding contents"));
+        let first = read(client.clone()).await.unwrap_err();
+        assert_eq!(first.code(), error.code());
+        assert_eq!(first.to_string(), error.to_string());
+
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        mock.clear_read_rows_calls().await;
+        let cached = read(client.clone()).await.unwrap_err();
+        assert_eq!(cached.code(), error.code());
+        assert_eq!(cached.to_string(), error.to_string());
+        assert!(mock.read_rows_calls().await.is_empty());
+        let contents = served_contents(read(client.with_read_cache(1 << 20)).await.unwrap());
+        assert_eq!(*contents.digest(), checkpoint.summary.content_digest);
+    }
+
     /// Contents come from the transactions' signatures even when the row has `c`, which holds
     /// signatures of its own: a transaction whose row holds another signature than `c` makes
     /// the rebuilt contents disagree with the summary, which is `Internal`.

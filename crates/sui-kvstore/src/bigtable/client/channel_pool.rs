@@ -1666,6 +1666,7 @@ fn compute_refresh_at(refresh_age: Duration, refresh_jitter: Duration) -> Instan
 mod tests {
     use std::net::SocketAddr;
 
+    use futures::TryStreamExt;
     use gcp_auth::Token;
     use gcp_auth::TokenProvider;
     use prometheus::Registry;
@@ -1876,14 +1877,6 @@ mod tests {
                 (row_key(i), cells)
             })
             .collect()
-    }
-
-    /// `rows` with each row's cells in qualifier order; the mock emits cells in arbitrary order.
-    fn sorted_cells(mut rows: Rows) -> Rows {
-        for (_, cells) in &mut rows {
-            cells.sort();
-        }
-        rows
     }
 
     fn read_rows_request(keys: &[usize]) -> ReadRowsRequest {
@@ -2271,6 +2264,101 @@ mod tests {
         for outcome in ["probe_ok", "quarantined", "circuit_breaker_skipped"] {
             assert_eq!(suspicions(&pool, outcome), 0, "{outcome}");
         }
+    }
+
+    // Like the metadata provider, a single caller holds the refresh lock across
+    // the network wait. Other calls cannot finish until that caller progresses.
+    #[derive(Default)]
+    struct RefreshingCredentials {
+        token: tokio::sync::OnceCell<Arc<Token>>,
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenProvider for RefreshingCredentials {
+        async fn token(&self, _: &[&str]) -> Result<Arc<Token>, gcp_auth::Error> {
+            let token = self
+                .token
+                .get_or_init(|| async {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Arc::new(toml::from_str("access_token = 'test'\nexpires_in = 3600").unwrap())
+                })
+                .await;
+            Ok(token.clone())
+        }
+
+        async fn project_id(&self) -> Result<Arc<str>, gcp_auth::Error> {
+            Ok(Arc::from("emulator"))
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_cache_open_cannot_park_a_shared_token_refresh() {
+        use crate::bigtable::client::{AuthChannel, bigtable_features_header};
+        use crate::tables::transactions::NAME;
+
+        let (mock, endpoint, _handle) = start_mock_server().await;
+        let pool = fixed_size_pool(endpoint, 1, None, &Registry::new()).await;
+        let mut client = BigTableClient::for_local_pool(pool.clone(), "test", "test", false)
+            .with_read_cache(1 << 20);
+        let credentials = Arc::new(RefreshingCredentials::default());
+        client.client = BigtableInternalClient::new(AuthChannel::new(
+            pool,
+            "test".into(),
+            Some(credentials.clone()),
+            bigtable_features_header(false),
+        ));
+        for i in 0..2 {
+            mock.insert_row(NAME, row_key(i), [("v", row_key(i))]).await;
+        }
+        let mut idle = client
+            .multi_get_stream(NAME, vec![row_key(0).to_vec()], None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), credentials.started.notified())
+            .await
+            .unwrap();
+        credentials.release.notify_one();
+        let other = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.multi_get(NAME, vec![row_key(1).to_vec()], None),
+        )
+        .await
+        .expect("another read must not need the first subscriber to poll")
+        .unwrap();
+        assert_eq!(other[0].0, row_key(1));
+        assert_eq!(idle.try_next().await.unwrap().unwrap().0, row_key(0));
+    }
+
+    #[tokio::test]
+    async fn idle_cache_open_stops_waiting_when_headers_arrive() {
+        use crate::tables::transactions::NAME;
+
+        let (mock, endpoint, _handle) = start_mock_server().await;
+        let pool = fixed_size_pool(endpoint, 1, None, &Registry::new()).await;
+        let entry = entries(&pool)[0].clone();
+        let mut client =
+            BigTableClient::for_local_pool(pool, "test", "test", false).with_read_cache(1 << 20);
+        mock.insert_row(NAME, row_key(0), [("v", row_key(0))]).await;
+        let headers = mock.pause_next_read_rows(None).await;
+        let mut idle = client
+            .multi_get_stream(NAME, vec![row_key(0).to_vec()], None)
+            .await
+            .unwrap();
+        headers.wait_for_arrival().await;
+        assert_eq!(entry.waiting.load(Ordering::Relaxed), 1);
+        headers.release();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while entry.waiting.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unread rows must not count as a header wait");
+        assert_eq!(entry.in_flight.load(Ordering::Relaxed), 1);
+        assert_eq!(idle.try_next().await.unwrap().unwrap().0, row_key(0));
     }
 
     #[tokio::test]
@@ -2805,7 +2893,7 @@ mod tests {
             .await
             .expect("the retry went back to the stalled channel");
         drop(busy);
-        assert_eq!(sorted_cells(rows), expected_rows(&[0, 1, 2]));
+        assert_eq!(rows, expected_rows(&[0, 1, 2]));
         let labels = |label| ["test", TABLE, label];
         let gap_timeouts = &kv_metrics.kv_bt_read_rows_gap_timeouts_total;
         assert_eq!(gap_timeouts.with_label_values(&labels("headers")).get(), 1);
@@ -3035,7 +3123,7 @@ mod tests {
                     let keys = [read * 2, read * 2 + 1];
                     let rows = client.read_rows(read_rows_request(&keys), TABLE).await;
                     finished_tx
-                        .send((keys, rows.map(sorted_cells), Instant::now()))
+                        .send((keys, rows, Instant::now()))
                         .await
                         .unwrap();
                 }

@@ -39,7 +39,6 @@ use tracing::info;
 use tracing::warn;
 
 use crate::KvRpcServer;
-use crate::served_watermarks::Watermark;
 
 /// Minimum time between log lines naming the served pipelines that no indexer has streamed a
 /// watermark for.
@@ -92,8 +91,7 @@ async fn publish_streamed_watermarks(
     loop {
         let (watermarks, settled) = {
             let state = streamed.borrow_and_update();
-            let watermarks =
-                served.watermarks(|name| state.watermarks.get(name).map(Watermark::from));
+            let watermarks = served.watermarks(|name| state.watermarks.get(name).copied());
             (watermarks, state.unsettled_instances == 0)
         };
 
@@ -245,6 +243,7 @@ mod tests {
             bigtable.to_string(),
             "test".to_string(),
             None,
+            crate::ReadCacheConfig::default(),
             v2_ledger_history(),
             KvRpcConfig::default().request_bigtable_concurrency(),
             KvRpcConfig::default().monotonic_read_wait_timeout(),

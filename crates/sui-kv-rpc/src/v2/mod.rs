@@ -99,10 +99,11 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<GetTransactionRequest>,
     ) -> Result<tonic::Response<GetTransactionResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         get_transaction::get_transaction(
-            self.limited_client("GetTransaction"),
+            self.limited_client("GetTransaction", Some(height)),
             &self.stages,
-            ServedHeight::of(&request)?,
+            height,
             request.into_inner(),
             &self.package_resolver,
         )
@@ -116,10 +117,11 @@ impl LedgerService for KvRpcServer {
         request: tonic::Request<BatchGetTransactionsRequest>,
     ) -> Result<tonic::Response<BatchGetTransactionsResponse>, tonic::Status> {
         let summary = RequestSummary::batch(request.get_ref().digests.len());
+        let height = ServedHeight::of(&request)?;
         get_transaction::batch_get_transactions(
-            self.limited_client("BatchGetTransactions"),
+            self.limited_client("BatchGetTransactions", Some(height)),
             &self.stages,
-            ServedHeight::of(&request)?,
+            height,
             request.into_inner(),
             &self.package_resolver,
         )
@@ -133,10 +135,11 @@ impl LedgerService for KvRpcServer {
         request: tonic::Request<GetCheckpointRequest>,
     ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
         let summary = RequestSummary::get_checkpoint(request.get_ref());
+        let height = ServedHeight::of(&request)?;
         get_checkpoint::get_checkpoint(
-            self.limited_client("GetCheckpoint"),
+            self.limited_client("GetCheckpoint", Some(height)),
             &self.stages,
-            ServedHeight::of(&request)?,
+            height,
             request.into_inner(),
             &self.package_resolver,
         )
@@ -149,11 +152,12 @@ impl LedgerService for KvRpcServer {
         &self,
         request: tonic::Request<GetEpochRequest>,
     ) -> Result<tonic::Response<GetEpochResponse>, tonic::Status> {
+        let height = ServedHeight::of(&request)?;
         get_epoch::get_epoch(
-            self.limited_client("GetEpoch"),
+            self.limited_client("GetEpoch", Some(height)),
             self.alpha_features,
             self.chain_id.chain(),
-            ServedHeight::of(&request)?,
+            height,
             request.into_inner(),
         )
         .await
@@ -172,9 +176,10 @@ impl LedgerService for KvRpcServer {
             )
             .into());
         }
+        let height = ServedHeight::of(&request)?;
         get_protocol_config::get_protocol_config(
-            self.limited_client("GetProtocolConfig"),
-            ServedHeight::of(&request)?,
+            self.limited_client("GetProtocolConfig", Some(height)),
+            height,
             request.into_inner(),
         )
         .await
@@ -248,11 +253,11 @@ impl LedgerService for KvRpcServer {
 pub(crate) mod test_utils {
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use move_core_types::account_address::AccountAddress;
     use prometheus::Registry;
     use prometheus::proto::{Counter, Histogram, MetricFamily};
+    use sui_indexer_alt_framework_store_traits::CommitterWatermark;
     use sui_kvstore::BigTableClient as InnerBigTableClient;
     use sui_kvstore::ObjectStatus;
     use sui_kvstore::tables::object_versions_by_checkpoint;
@@ -288,12 +293,11 @@ pub(crate) mod test_utils {
     use crate::PackageResolver;
     use crate::StageConfig;
     use crate::StagesConfig;
+    use crate::WatermarkSource;
     use crate::bigtable_client::BigTableClient;
     use crate::operation::QueryContext;
     use crate::package_store::BigTablePackageStore;
     use crate::served_height::ServedHeight;
-    use crate::served_watermarks::ServedPipelines;
-    use crate::tests::seed_watermarks;
 
     /// A served height above every checkpoint and epoch, for tests of what a handler serves
     /// rather than of where the served height cuts it off.
@@ -545,35 +549,35 @@ pub(crate) mod test_utils {
         request_bigtable_concurrency: usize,
         height: impl Fn(&str) -> u64,
     ) -> KvRpcServer {
-        let mut client = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".into())
-            .await
-            .expect("connect to mock BigTable");
-        let served = ServedPipelines::new(
-            LedgerHistoryConfig::default().bitmap_schema(),
-            alpha_features,
-        );
-        seed_watermarks(&mut client, &served, height).await;
+        // Publish once. A watermark poller would race the handler for the
+        // mock's next-read gate and fault injections.
         let config = KvRpcConfig::default();
         let kv_rpc = KvRpcServer::new_local_with_config(
             addr.to_string(),
             "test".to_string(),
             None,
+            config.read_cache(),
             LedgerHistoryConfig::default(),
             request_bigtable_concurrency,
             config.monotonic_read_wait_timeout(),
             stages,
-            config.watermark_source(),
+            WatermarkSource::IndexerStreams(vec![]),
             alpha_features,
         )
         .await
         .expect("start kv-rpc server");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            kv_rpc.cache.subscribe().wait_for(Option::is_some),
-        )
-        .await
-        .expect("service info never refreshed")
-        .expect("service info sender dropped");
+        let watermarks = kv_rpc
+            .served_pipelines
+            .watermarks(|name| {
+                let checkpoint = height(name);
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: checkpoint,
+                    timestamp_ms_hi_inclusive: checkpoint * 1_000,
+                    ..Default::default()
+                })
+            })
+            .expect("every pipeline has a watermark");
+        kv_rpc.publish_watermarks(watermarks);
         kv_rpc
     }
 
@@ -834,10 +838,10 @@ mod tests {
     use crate::StagesConfig;
     use crate::WatermarkSource;
     use crate::bigtable_client::stage;
-    use crate::served_watermarks::Watermark;
     use crate::v2::test_utils::insert_epoch_protocol_version;
     use crate::v2::test_utils::insert_protocol_configs_v2_row;
     use crate::v2::test_utils::start_kv_rpc;
+    use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 
     /// A replica over checkpoints 0 to 2 whose served height moves only when the test publishes
     /// one.
@@ -866,6 +870,7 @@ mod tests {
                 addr.to_string(),
                 "test".to_string(),
                 None,
+                crate::ReadCacheConfig::default(),
                 LedgerHistoryConfig::default(),
                 KvRpcConfig::default().request_bigtable_concurrency(),
                 KvRpcConfig::default().monotonic_read_wait_timeout(),
@@ -888,10 +893,10 @@ mod tests {
                 .server
                 .served_pipelines
                 .watermarks(|_| {
-                    Some(Watermark {
-                        checkpoint,
-                        epoch: 0,
-                        timestamp_ms: checkpoint,
+                    Some(CommitterWatermark {
+                        checkpoint_hi_inclusive: checkpoint,
+                        timestamp_ms_hi_inclusive: checkpoint,
+                        ..Default::default()
                     })
                 })
                 .expect("every pipeline has a watermark");

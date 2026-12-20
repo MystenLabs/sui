@@ -52,7 +52,6 @@ use sui_inverted_index::ScanStop;
 use sui_inverted_index::SkipPolicy;
 use sui_inverted_index::WatermarkPacing;
 use sui_inverted_index::Watermarked;
-use sui_inverted_index::eval_bitmap_query_stream;
 use sui_kvstore::BigTableBitmapSource;
 use sui_kvstore::BitmapIndexSpec;
 use sui_kvstore::CheckpointData;
@@ -167,14 +166,14 @@ impl Metrics {
             .unwrap(),
             reads_started: register_int_counter_vec_with_registry!(
                 "kv_rpc_bigtable_reads_started_total",
-                "BigTable reads started under the request-scoped limiter, counted when the read acquires its permit, just before it is sent. Each read is normally one ReadRows call.",
+                "Logical BigTable reads started under the request-scoped limiter, counted when the read acquires its permit. A read may use the cache or share one or more ReadRows calls.",
                 &["method", "stage"],
                 registry,
             )
             .unwrap(),
             reads_finished: register_int_counter_vec_with_registry!(
                 "kv_rpc_bigtable_reads_finished_total",
-                "BigTable reads under the request-scoped limiter that ended, by outcome: completed (the response was read to its end), failed (BigTable or decoding returned an error), or cancelled (dropped before either; a cancelled read that was already sent resets its HTTP/2 stream). Started minus finished is the number in flight.",
+                "Logical BigTable reads under the request-scoped limiter by outcome: completed (requested results delivered), failed (read or decoding error), or cancelled (dropped before either). Started minus finished is the number of logical reads in flight, not the number of HTTP/2 streams.",
                 &["method", "stage", "outcome"],
                 registry,
             )
@@ -368,6 +367,7 @@ impl BigTableClient {
         limit: usize,
         descending: bool,
         with_contents: bool,
+        bounding_checkpoint: u64,
     ) -> Result<
         BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow), anyhow::Error>>,
         RpcError,
@@ -375,7 +375,14 @@ impl BigTableClient {
         let mut inner = self.inner.clone();
         self.open_gated_stream_with_rows_limit(
             stage::OBJECTS_V2,
-            inner.object_versions_v2_stream(object_id, versions, limit, descending, with_contents),
+            inner.object_versions_v2_stream_at_checkpoint(
+                object_id,
+                versions,
+                limit,
+                descending,
+                with_contents,
+                bounding_checkpoint,
+            ),
             Some(limit),
         )
         .await
@@ -813,18 +820,8 @@ impl BigTableClient {
         F: FnOnce(sui_inverted_index::BitmapScanMetrics) + Send + 'static,
     {
         let budget = budget.max(query.unique_leaf_count() as u64);
-        let source = BigTableBitmapSource::new(self.inner.clone(), spec);
-        eval_bitmap_query_stream(
-            source,
-            query,
-            range,
-            spec.bucket_size,
-            direction,
-            budget,
-            policy,
-            pacing,
-            on_metrics,
-        )
+        BigTableBitmapSource::new(self.inner.clone(), spec)
+            .eval_bitmap_query_stream(query, range, direction, budget, policy, pacing, on_metrics)
     }
 
     async fn acquire(&self, stage: &'static str) -> Result<LimitedPermit, RpcError> {
@@ -958,12 +955,11 @@ pub(crate) type WmResolverFut =
 /// How a gated read ended, recorded once when its permit is released.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReadOutcome {
-    /// The response was read to its end.
+    /// The logical read completed, including a stream that reached its row limit.
     Completed,
     /// BigTable or decoding returned an error.
     Failed,
-    /// Dropped before completing or failing. If the read was already sent,
-    /// dropping it resets its HTTP/2 stream.
+    /// The caller dropped its read before completing or failing.
     Cancelled,
 }
 
@@ -1059,10 +1055,8 @@ fn record_release(context: &BigTableClientContext) {
 /// propagating through `Drop`). Items and errors pass through unchanged; the
 /// permit records the read as completed when the inner stream ends, failed
 /// when it yields an error, and cancelled if dropped before either. A read
-/// that BigTable ends after `rows_limit` rows also records completed when the
-/// `rows_limit`th row arrives, before the consumer takes it: BigTable sends
-/// nothing after it, so a consumer that stops there has read the whole
-/// response.
+/// bounded by `rows_limit` also records completed when its last requested row
+/// arrives. This does not imply that the transport has consumed the trailers.
 fn gate_stream<T>(
     mut permit: LimitedPermit,
     inner: BoxStream<'static, Result<T, anyhow::Error>>,

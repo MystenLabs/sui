@@ -15498,6 +15498,8 @@ dependencies = [
  "http-body 1.0.1",
  "hyper",
  "integer-encoding",
+ "itertools 0.13.0",
+ "lru-slab",
  "move-core-types",
  "mysten-common",
  "num_cpus",

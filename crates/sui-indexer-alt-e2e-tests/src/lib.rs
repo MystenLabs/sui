@@ -987,6 +987,7 @@ async fn start_archival(
         emulator.host().to_string(),
         INSTANCE_ID.to_string(),
         None,
+        kv_rpc_config.read_cache(),
         ledger_history,
         kv_rpc_config.request_bigtable_concurrency(),
         kv_rpc_config.monotonic_read_wait_timeout(),

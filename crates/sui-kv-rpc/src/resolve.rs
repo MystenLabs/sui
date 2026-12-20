@@ -512,9 +512,8 @@ fn single_checkpoint_stream(
 
 /// The item of a checkpoint resolver's stream over one checkpoint. The resolvers emit exactly
 /// one item per input checkpoint (a checkpoint without transactions reads none) or propagate a
-/// fetch error, so the stream is never empty. The stream is read to its end, so no read is
-/// dropped before BigTable ends its response, which would cancel it and reset its HTTP/2
-/// stream.
+/// fetch error, so the stream is never empty. Drain the resolver to observe any trailing
+/// error. The cache can release a physical read once it has answered every requested key.
 async fn sole_checkpoint<T>(
     stream: BoxStream<'static, Result<Watermarked<T>, anyhow::Error>>,
 ) -> Result<T, RpcError> {

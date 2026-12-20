@@ -65,6 +65,7 @@ use move_core_types::ident_str;
 use mysten_common::ZipDebugEqIteratorExt;
 use prometheus::Registry;
 use roaring::RoaringBitmap;
+use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_inverted_index::IndexDimension;
 use sui_inverted_index::encode_dimension_key;
 use sui_inverted_index::event_seq;
@@ -89,6 +90,7 @@ use sui_types::digests::TransactionDigest;
 use sui_types::event::Event;
 use sui_types::gas_coin::GAS;
 use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
+use tokio::sync::watch;
 
 use super::list_checkpoints::list_checkpoints;
 use super::list_events::list_events;
@@ -167,7 +169,10 @@ fn serialized(bitmap: &RoaringBitmap) -> Bytes {
     Bytes::from(bytes)
 }
 
-async fn sparse_ledger(mock: &MockBigtableServer) {
+type Bitmaps = BTreeMap<u64, RoaringBitmap>;
+
+/// Populate the ledger independently of the bitmap writers, which can lag it.
+async fn sparse_rows(mock: &MockBigtableServer) -> (Bitmaps, Bitmaps) {
     // Distinct real transactions to serve as the matching rows.
     let mut builder = TestCheckpointBuilder::new(0);
     for i in 0..SPARSE_MATCHES.len() {
@@ -231,8 +236,8 @@ async fn sparse_ledger(mock: &MockBigtableServer) {
         .await;
     }
 
-    let mut tx_bitmaps: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
-    let mut event_bitmaps: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
+    let mut tx_bitmaps = Bitmaps::new();
+    let mut event_bitmaps = Bitmaps::new();
     for (i, &tx_seq) in SPARSE_MATCHES.iter().enumerate() {
         let tx = &source.transactions[i];
         let digest = tx.transaction.digest();
@@ -280,10 +285,17 @@ async fn sparse_ledger(mock: &MockBigtableServer) {
                 .insert((packed % EVENT_BUCKET) as u32);
         }
     }
+    (tx_bitmaps, event_bitmaps)
+}
+
+async fn sparse_ledger(mock: &MockBigtableServer) {
+    let (tx_bitmaps, event_bitmaps) = sparse_rows(mock).await;
     write_bitmaps(mock, match_sender(), &tx_bitmaps, &event_bitmaps).await;
 
     // Each AND literal adds one non-matching transaction (event index 0) to
     // every bucket, at an offset the other literal never uses.
+    let total_txs = SPARSE_CHECKPOINTS * SPARSE_TXS_PER_CHECKPOINT;
+    let txs_per_event_bucket = EVENT_BUCKET >> event_seq::EVENT_BITS;
     for (sender, offset) in and_senders().into_iter().zip_debug_eq([1_000, 2_000]) {
         let mut tx_bitmaps = tx_bitmaps.clone();
         let mut event_bitmaps = event_bitmaps.clone();
@@ -318,8 +330,8 @@ async fn sparse_ledger(mock: &MockBigtableServer) {
 async fn write_bitmaps(
     mock: &MockBigtableServer,
     sender: SuiAddress,
-    tx_bitmaps: &BTreeMap<u64, RoaringBitmap>,
-    event_bitmaps: &BTreeMap<u64, RoaringBitmap>,
+    tx_bitmaps: &Bitmaps,
+    event_bitmaps: &Bitmaps,
 ) {
     let dimension_key = encode_dimension_key(IndexDimension::Sender, sender.as_ref());
     for (bucket, bitmap) in tx_bitmaps {
@@ -391,16 +403,33 @@ struct Limits {
     beacon_buckets: NonZeroU64,
 }
 
+async fn connect(mock: &MockBigtableServer) -> (InnerBigTableClient, tokio::task::JoinHandle<()>) {
+    let (addr, server) = mock.start().await.expect("start mock BigTable");
+    let inner = InnerBigTableClient::new_local(addr.to_string(), "test".to_string())
+        .await
+        .expect("connect to mock BigTable");
+    (inner, server)
+}
+
 async fn context(
     mock: &MockBigtableServer,
     checkpoint_hi_exclusive: u64,
     method: &'static str,
     limits: Limits,
 ) -> (QueryContext, tokio::task::JoinHandle<()>) {
-    let (addr, server) = mock.start().await.expect("start mock BigTable");
-    let inner = InnerBigTableClient::new_local(addr.to_string(), "test".to_string())
-        .await
-        .expect("connect to mock BigTable");
+    let (inner, server) = connect(mock).await;
+    (
+        context_with_client(inner, checkpoint_hi_exclusive, method, limits),
+        server,
+    )
+}
+
+fn context_with_client(
+    inner: InnerBigTableClient,
+    checkpoint_hi_exclusive: u64,
+    method: &'static str,
+    limits: Limits,
+) -> QueryContext {
     let registry = Registry::new();
     let metrics = KvRpcMetrics::new(&registry);
     let client = BigTableClient::new(inner.clone(), 50, metrics.bigtable_limiter.clone(), method);
@@ -423,7 +452,7 @@ async fn context(
         max_bitmap_filter_literals: Some(2),
         bitmap_schema: Some(BITMAP_SCHEMA),
     };
-    let ctx = QueryContext::new(
+    QueryContext::new(
         client,
         Arc::new(Resolver::new(package_store)),
         metrics,
@@ -431,8 +460,7 @@ async fn context(
         checkpoint_hi_exclusive,
         ledger_history,
         StagesConfig::default(),
-    );
-    (ctx, server)
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -452,16 +480,15 @@ impl Endpoint {
     }
 }
 
-/// The filter of a request: none (dense ledger), the matching sender, the
-/// two AND-ed senders that intersect only at the matches (sparse ledger), or
-/// `AffectedAddress` literals on those two senders. The sparse ledger has no
-/// `AffectedAddress` rows, so the last matches only through the `Sender`
-/// dimension.
+/// Unfiltered requests use the dense ledger. Filtered requests use the sparse
+/// ledger, where `AffectedAddress` matches only through the `Sender` dimension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Filter {
     None,
     Sender,
     AndSenders,
+    OrSenders,
+    SenderExceptSender,
     AndAffectedAddresses,
 }
 
@@ -470,7 +497,27 @@ impl Filter {
         match self {
             Self::None => vec![],
             Self::Sender => vec![match_sender()],
-            Self::AndSenders | Self::AndAffectedAddresses => and_senders().to_vec(),
+            Self::AndSenders
+            | Self::OrSenders
+            | Self::SenderExceptSender
+            | Self::AndAffectedAddresses => and_senders().to_vec(),
+        }
+    }
+
+    fn terms<L, T>(
+        self,
+        literal: impl Fn(SuiAddress, bool) -> L,
+        term: impl Fn(Vec<L>) -> T,
+    ) -> Vec<T> {
+        let literals = self
+            .senders()
+            .into_iter()
+            .enumerate()
+            .map(|(i, sender)| literal(sender, self == Self::SenderExceptSender && i == 1));
+        match self {
+            Self::None => vec![],
+            Self::OrSenders => literals.map(|literal| term(vec![literal])).collect(),
+            _ => vec![term(literals.collect())],
         }
     }
 }
@@ -488,12 +535,12 @@ struct Request {
     far_bound: Option<Bytes>,
 }
 
-/// One response frame: the scan position of its item (if it carries one),
-/// its cursor, its `cursor_position`, its checkpoint coverage claim, and its
-/// terminal reason (if it ends the stream).
-#[derive(Clone, Debug)]
+/// A response frame with the item's scan position and requested transaction
+/// digest, cursor, `cursor_position`, checkpoint coverage and terminal reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame {
     item: Option<(u64, u32)>,
+    digest: Option<String>,
     cursor: Bytes,
     /// `Watermark.cursor_position`, an unset index counting as 0.
     position: LedgerPoint,
@@ -605,6 +652,7 @@ fn options(request: &Request, resume: Option<&Resume>) -> proto::QueryOptions {
 fn frame(
     endpoint: Endpoint,
     item: Option<Position>,
+    digest: Option<String>,
     watermark: Option<proto::Watermark>,
     end: Option<proto::QueryEnd>,
 ) -> Frame {
@@ -622,6 +670,7 @@ fn frame(
     let item = item.map(scan_key);
     Frame {
         item,
+        digest,
         cursor,
         position,
         covered,
@@ -704,10 +753,8 @@ fn item_position(watermark: Option<&proto::Watermark>) -> Position {
 }
 
 fn transaction_filter(filter: Filter) -> Option<proto::TransactionFilter> {
-    let literals: Vec<_> = filter
-        .senders()
-        .into_iter()
-        .map(|address| {
+    let terms = filter.terms(
+        |address, negated| {
             let predicate = if filter == Filter::AndAffectedAddresses {
                 let mut affected = proto::AffectedAddressFilter::default();
                 affected.address = Some(address.to_string());
@@ -719,14 +766,18 @@ fn transaction_filter(filter: Filter) -> Option<proto::TransactionFilter> {
             };
             let mut literal = proto::TransactionLiteral::default();
             literal.predicate = Some(predicate);
+            literal.negated = negated;
             literal
-        })
-        .collect();
-    (!literals.is_empty()).then(|| {
-        let mut term = proto::TransactionTerm::default();
-        term.literals = literals;
+        },
+        |literals| {
+            let mut term = proto::TransactionTerm::default();
+            term.literals = literals;
+            term
+        },
+    );
+    (!terms.is_empty()).then(|| {
         let mut filter = proto::TransactionFilter::default();
-        filter.terms = vec![term];
+        filter.terms = terms;
         filter
     })
 }
@@ -737,22 +788,24 @@ fn event_filter(filter: Filter) -> Option<proto::EventFilter> {
         Filter::AndAffectedAddresses,
         "event filters have no AffectedAddress predicate"
     );
-    let literals: Vec<_> = filter
-        .senders()
-        .into_iter()
-        .map(|address| {
+    let terms = filter.terms(
+        |address, negated| {
             let mut sender = proto::SenderFilter::default();
             sender.address = Some(address.to_string());
             let mut literal = proto::EventLiteral::default();
             literal.predicate = Some(proto::event_literal::Predicate::Sender(sender));
+            literal.negated = negated;
             literal
-        })
-        .collect();
-    (!literals.is_empty()).then(|| {
-        let mut term = proto::EventTerm::default();
-        term.literals = literals;
+        },
+        |literals| {
+            let mut term = proto::EventTerm::default();
+            term.literals = literals;
+            term
+        },
+    );
+    (!terms.is_empty()).then(|| {
         let mut filter = proto::EventFilter::default();
-        filter.terms = vec![term];
+        filter.terms = terms;
         filter
     })
 }
@@ -798,7 +851,8 @@ async fn fetch(ctx: &QueryContext, request: &Request, resume: Option<&Resume>) -
                         assert_eq!(event.event_index, Some(event_index));
                         position
                     });
-                    frame(endpoint, item, response.watermark, response.end)
+                    let digest = response.event.and_then(|event| event.transaction_digest);
+                    frame(endpoint, item, digest, response.watermark, response.end)
                 })
                 .collect()
         }
@@ -830,7 +884,10 @@ async fn fetch(ctx: &QueryContext, request: &Request, resume: Option<&Resume>) -
                         );
                         position
                     });
-                    frame(endpoint, item, response.watermark, response.end)
+                    let digest = response
+                        .transaction
+                        .and_then(|transaction| transaction.digest);
+                    frame(endpoint, item, digest, response.watermark, response.end)
                 })
                 .collect()
         }
@@ -860,7 +917,7 @@ async fn fetch(ctx: &QueryContext, request: &Request, resume: Option<&Resume>) -
                         );
                         position
                     });
-                    frame(endpoint, item, response.watermark, response.end)
+                    frame(endpoint, item, None, response.watermark, response.end)
                 })
                 .collect()
         }
@@ -875,8 +932,8 @@ async fn run(ctx: &QueryContext, request: &Request, resume: Option<&Resume>) -> 
     frames
 }
 
-fn items(frames: &[Frame]) -> Vec<(u64, u32)> {
-    frames.iter().filter_map(|frame| frame.item).collect()
+fn items<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Vec<(u64, u32)> {
+    frames.into_iter().filter_map(|frame| frame.item).collect()
 }
 
 /// Checkpoint of dense-ledger transaction `tx`, and its index in that
@@ -1083,11 +1140,6 @@ fn names_same_boundary(request: &Request, a: LedgerPoint, b: LedgerPoint) -> boo
     first_key_at_or_after(request, a) == first_key_at_or_after(request, b)
 }
 
-/// The `cursor_position` of a response's terminal frame.
-fn terminal_position(response: &[Frame]) -> LedgerPoint {
-    response.last().expect("a response has a frame").position
-}
-
 /// Check the `cursor_position` of every frame of one response against the
 /// ledger. An item frame carries an Item cursor and, ascending, the boundary
 /// right after its item, descending, the item's key. An item-free frame
@@ -1150,7 +1202,7 @@ fn assert_response_positions(request: &Request, response: &[Frame]) {
         }
         previous = Some(position);
     }
-    assert_scan_positions(request, response);
+    assert_scan_positions(request, response.iter());
 }
 
 /// Check every placed frame of `scan`, one paging's frames in order, against
@@ -1158,12 +1210,12 @@ fn assert_response_positions(request: &Request, response: &[Frame]) {
 /// including the frame lies before its position, and every later one at or
 /// after it; descending, every item delivered up to and including the frame
 /// lies at or after its position, and every later one before it.
-fn assert_scan_positions(request: &Request, scan: &[Frame]) {
+fn assert_scan_positions<'a>(request: &Request, scan: impl Iterator<Item = &'a Frame> + Clone) {
     let keys: Vec<Option<LedgerPoint>> = scan
-        .iter()
+        .clone()
         .map(|frame| frame.item.map(|item| item_key(request, item)))
         .collect();
-    for (index, frame) in scan.iter().enumerate() {
+    for (index, frame) in scan.enumerate() {
         let position = frame.position;
         for (other, key) in keys.iter().enumerate() {
             let Some(key) = key else {
@@ -1194,17 +1246,16 @@ fn is_natural_end(reason: QueryEndReason) -> bool {
 /// Check every coverage claim of one response against the ledger. A claim
 /// `c` says every checkpoint `<= c` (ascending; `>= c` descending) within the
 /// request's bounds is fully covered: each item of `expected` in those
-/// checkpoints is among `received_before` (earlier pages of the same paging)
-/// or the items of the response up to and including the claiming frame.
-/// Claims never move backwards within a response.
+/// checkpoints is in `delivered`, including earlier pages and this response
+/// up to and including the claiming frame. Claims never move backwards within
+/// a response.
 fn assert_claims_sound(
     request: &Request,
     expected: &[(u64, u32)],
-    received_before: &[(u64, u32)],
+    delivered: &mut BTreeSet<(u64, u32)>,
     response: &[Frame],
 ) {
     let ledger = ledger_checkpoints(request);
-    let mut delivered: BTreeSet<(u64, u32)> = received_before.iter().copied().collect();
     let mut previous_claim: Option<u64> = None;
     for (index, frame) in response.iter().enumerate() {
         delivered.extend(frame.item);
@@ -1275,31 +1326,33 @@ struct PagedToEnd {
 }
 
 /// Page from `resume` until the range is exhausted, continuing after each
-/// page's last frame in `mode`. Appends the items to `received`, checks each
-/// response's coverage claims against `expected` and the items received
-/// before it, and checks the positions of the frames of `prior` (the frames
-/// that delivered `received`) and of the paging together (see
-/// [`assert_scan_positions`]).
+/// page's last frame in `mode`. Check the combined items and positions of
+/// `prior` and the resumed pages, and each page's coverage claims.
 async fn page_to_end(
     ctx: &QueryContext,
     request: &Request,
     expected: &[(u64, u32)],
-    received: &mut Vec<(u64, u32)>,
     prior: &[Frame],
     mut resume: Option<Resume>,
     mode: ResumeMode,
 ) -> PagedToEnd {
-    let mut scan = prior.to_vec();
+    let mut delivered = prior.iter().filter_map(|frame| frame.item).collect();
+    let mut frames = Vec::new();
     for _ in 0..1_000 {
-        let frames = run(ctx, request, resume.as_ref()).await;
-        assert_claims_sound(request, expected, received, &frames);
-        received.extend(items(&frames));
-        scan.extend(frames.iter().cloned());
-        let last = frames.last().expect("every response has a frame");
+        let page = run(ctx, request, resume.as_ref()).await;
+        let (last, body) = page.split_last().expect("every response has a frame");
+        assert!(body.iter().all(|frame| frame.end.is_none()), "{request:?}");
         let reason = last.end.expect("every response ends with a terminal frame");
+        assert_claims_sound(request, expected, &mut delivered, &page);
+        if frames.is_empty() {
+            frames = page;
+        } else {
+            frames.extend(page);
+        }
         if is_natural_end(reason) {
-            assert_scan_positions(request, &scan);
-            let frames = scan.split_off(prior.len());
+            let scan = prior.iter().chain(&frames);
+            assert_eq!(items(scan.clone()), expected, "{mode:?}: {request:?}");
+            assert_scan_positions(request, scan);
             return PagedToEnd { reason, frames };
         }
         assert!(
@@ -1309,15 +1362,16 @@ async fn page_to_end(
             ),
             "unexpected terminal reason {reason:?}"
         );
-        resume = Some(Resume::after(last, mode));
+        resume = Some(Resume::after(frames.last().unwrap(), mode));
     }
     panic!("paging did not reach the end of the range: {request:?}");
 }
 
-/// A scenario's first response, and the most progress beacons at strictly
-/// advancing positions (`advancing_beacons`) any of its cut responses held.
+/// The first response's terminal position and coverage claim, and the most
+/// strictly advancing beacons in any one cut response.
 struct CutPages {
-    first: Vec<Frame>,
+    first_position: LedgerPoint,
+    first_claim: Option<u64>,
     most_advancing_beacons: usize,
 }
 
@@ -1333,70 +1387,34 @@ async fn assert_resume_property(
     expected: &[(u64, u32)],
 ) -> CutPages {
     assert!(!expected.is_empty(), "scenario without items: {request:?}");
-    let first = run(ctx, request, None).await;
-    let terminal = first.last().and_then(|frame| frame.end);
-    assert_eq!(terminal, Some(expected_terminal), "{request:?}");
-
-    // Each cut page with the frames of the pages before it.
-    let mut pages = vec![(Vec::new(), first.clone())];
-    let mut uncut = first.clone();
-    if !is_natural_end(expected_terminal) {
-        let resume = Resume::after(first.last().unwrap(), ResumeMode::Cursor);
-        let second = run(ctx, request, Some(&resume)).await;
-        pages.push((uncut.clone(), second.clone()));
-        uncut.extend(second.iter().cloned());
-        let last = second.last().expect("every response has a frame");
-        if !last.end.is_some_and(is_natural_end) {
-            let mut received = items(&uncut);
-            let resume = Some(Resume::after(last, ResumeMode::Cursor));
-            let paged = page_to_end(
-                ctx,
-                request,
-                expected,
-                &mut received,
-                &uncut,
-                resume,
-                ResumeMode::Cursor,
-            )
-            .await;
-            uncut.extend(paged.frames);
-        }
-    }
-    assert_eq!(items(&uncut), expected, "uncut paging: {request:?}");
-    assert_scan_positions(request, &uncut);
+    let uncut = page_to_end(ctx, request, expected, &[], None, ResumeMode::Cursor)
+        .await
+        .frames;
+    // Each response has exactly one terminal, so these are the original page boundaries.
+    let mut pages = uncut.split_inclusive(|frame| frame.end.is_some());
+    let first = pages.next().unwrap();
+    let terminal = first.last().unwrap();
+    assert_eq!(terminal.end, Some(expected_terminal), "{request:?}");
 
     let mut most_advancing_beacons = 0;
-    for (prior, page) in &pages {
-        let received_before = items(prior);
-        assert_claims_sound(request, expected, &received_before, page);
+    let mut cut = 0;
+    for page in std::iter::once(first).chain(pages.next()) {
         most_advancing_beacons =
             most_advancing_beacons.max(advancing_beacons(page, request.ascending));
-        for (cut, frame) in page.iter().enumerate() {
-            let mut scan = prior.clone();
-            scan.extend(page[..=cut].iter().cloned());
-            let modes = if frame.end.is_some_and(is_natural_end) {
-                // Nothing follows a natural end, so there is nothing to resume.
-                vec![None]
-            } else {
-                vec![Some(ResumeMode::Cursor), Some(ResumeMode::Position)]
-            };
-            for mode in modes {
-                let mut received = items(&scan);
-                if let Some(mode) = mode {
-                    let resume = Some(Resume::after(frame, mode));
-                    page_to_end(ctx, request, expected, &mut received, &scan, resume, mode).await;
-                }
-                assert_eq!(
-                    received,
-                    expected,
-                    "cut after frame {cut} of {}, resumed by {mode:?}: {request:?}",
-                    page.len()
-                );
+        for frame in page {
+            cut += 1;
+            if frame.end.is_some_and(is_natural_end) {
+                continue;
+            }
+            for mode in [ResumeMode::Cursor, ResumeMode::Position] {
+                let resume = Some(Resume::after(frame, mode));
+                page_to_end(ctx, request, expected, &uncut[..cut], resume, mode).await;
             }
         }
     }
     CutPages {
-        first,
+        first_position: terminal.position,
+        first_claim: terminal.covered,
         most_advancing_beacons,
     }
 }
@@ -1482,7 +1500,7 @@ async fn assert_endpoint_resumes(
     } else {
         LedgerPoint::GENESIS
     };
-    assert_eq!(terminal_position(&pages.first), natural_end, "{base:?}");
+    assert_eq!(pages.first_position, natural_end, "{base:?}");
 
     // Explicit checkpoint bounds inside the ledger.
     let request = Request {
@@ -1500,7 +1518,7 @@ async fn assert_endpoint_resumes(
         1
     };
     assert_eq!(
-        terminal_position(&pages.first),
+        pages.first_position,
         LedgerPoint::checkpoint_start(bound),
         "{request:?}"
     );
@@ -1537,7 +1555,7 @@ async fn assert_endpoint_resumes(
         server.abort();
         if !matches!(endpoint, Endpoint::Checkpoints) {
             // The budget runs out at a bucket edge, inside a checkpoint.
-            let position = terminal_position(&pages.first);
+            let position = pages.first_position;
             assert!(
                 (1..SPARSE_TXS_PER_CHECKPOINT).contains(&position.transaction_index),
                 "SCAN_LIMIT position {position:?}: {base:?}"
@@ -1636,7 +1654,7 @@ async fn assert_cursor_bound_claim(
     let last_read_tx = match base.filter {
         Filter::AndSenders | Filter::AndAffectedAddresses if ascending => BOUND_TX - 1,
         Filter::AndSenders | Filter::AndAffectedAddresses => BOUND_TX,
-        Filter::Sender | Filter::None => {
+        Filter::Sender | Filter::None | Filter::OrSenders | Filter::SenderExceptSender => {
             let past_bound = expected.iter().map(|&(tx, _)| tx);
             let last = if ascending {
                 past_bound.max()
@@ -1654,8 +1672,11 @@ async fn assert_cursor_bound_claim(
         let frontier = (bucket * bucket_txs).max(BOUND_TX);
         frontier / SPARSE_TXS_PER_CHECKPOINT + 1
     };
-    let terminal = pages.first.last().expect("every response has a frame");
-    assert_eq!(terminal.covered, Some(claim), "terminal claim: {request:?}");
+    assert_eq!(
+        pages.first_claim,
+        Some(claim),
+        "terminal claim: {request:?}"
+    );
     server.abort();
 }
 
@@ -1710,7 +1731,7 @@ async fn assert_mid_checkpoint_cursor_bound(
         .collect();
     let pages =
         assert_resume_property(&ctx, &request, QueryEndReason::CursorBound, &expected).await;
-    assert_eq!(terminal_position(&pages.first), boundary, "{request:?}");
+    assert_eq!(pages.first_position, boundary, "{request:?}");
     server.abort();
 }
 
@@ -1769,6 +1790,665 @@ async fn list_checkpoints_resumes_after_any_frame() {
     assert_all_modes(Endpoint::Checkpoints, &[true, false]).await;
 }
 
+/// Both clients see the same rows. Only the cached client consumes progress,
+/// which can advance independently of a request's admitted checkpoint.
+fn sparse_clients(
+    inner: InnerBigTableClient,
+    checkpoint_hi_exclusive: u64,
+) -> ([InnerBigTableClient; 2], watch::Sender<u64>) {
+    let (progress, sample) = watch::channel(checkpoint_hi_exclusive);
+    let cached = inner
+        .clone()
+        .with_read_cache(1 << 20)
+        .with_cache_progress(move |_| {
+            let hi = *sample.borrow();
+            Some(CommitterWatermark {
+                checkpoint_hi_inclusive: hi - 1,
+                tx_hi: hi * SPARSE_TXS_PER_CHECKPOINT,
+                timestamp_ms_hi_inclusive: (hi - 1) * 1_000,
+                epoch_hi_inclusive: 0,
+            })
+        });
+    ([inner, cached], progress)
+}
+
+fn paired_contexts(
+    clients: &[InnerBigTableClient; 2],
+    endpoint: Endpoint,
+    checkpoint_hi_exclusive: u64,
+    bucket_budget: u64,
+) -> [QueryContext; 2] {
+    clients.each_ref().map(|client| {
+        context_with_client(
+            client
+                .clone()
+                .with_point_read_bound(checkpoint_hi_exclusive - 1),
+            checkpoint_hi_exclusive,
+            endpoint.method(),
+            Limits {
+                bucket_budget,
+                max_limit_items: 100,
+                beacon_buckets: NonZeroU64::MIN,
+            },
+        )
+    })
+}
+
+/// Dense scans and single leaves have deterministic pages. With racing leaves
+/// the page boundaries can differ, but each cursor must yield the exact suffix.
+async fn compare_paging(
+    contexts: &[QueryContext; 2],
+    request: &Request,
+    expected: &[(u64, u32)],
+    prior: &[Frame],
+    mode: ResumeMode,
+) -> [Vec<Frame>; 2] {
+    let mut pages = [Vec::new(), Vec::new()];
+    for (ctx, page) in contexts.iter().zip_debug_eq(&mut pages) {
+        let resume = prior.last().map(|frame| Resume::after(frame, mode));
+        *page = page_to_end(ctx, request, expected, prior, resume, mode)
+            .await
+            .frames;
+    }
+    if matches!(request.filter, Filter::None | Filter::Sender) {
+        assert_eq!(pages[0], pages[1], "{mode:?}: {request:?}");
+    }
+    pages
+}
+
+#[tokio::test]
+async fn cached_checkpoint_pages_resume_after_eviction() {
+    let mock = MockBigtableServer::new();
+    dense_ledger(&mock).await;
+    let (inner, server) = connect(&mock).await;
+    for ascending in [true, false] {
+        // The cache holds a summary but not the whole ledger.
+        let cached = inner
+            .clone()
+            .with_read_cache(4096)
+            .with_cache_progress(|_| {
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: DENSE_CHECKPOINTS - 1,
+                    tx_hi: ledger_transaction_count(Filter::None),
+                    ..Default::default()
+                })
+            });
+        let contexts = paired_contexts(
+            &[inner.clone(), cached],
+            Endpoint::Checkpoints,
+            DENSE_CHECKPOINTS,
+            1,
+        );
+        let request = Request {
+            endpoint: Endpoint::Checkpoints,
+            filter: Filter::None,
+            ascending,
+            start_checkpoint: None,
+            end_checkpoint: None,
+            limit: 3,
+            far_bound: None,
+        };
+        let expected = expected_items(&request, DENSE_CHECKPOINTS);
+        // Only the middle item of the first page is resident.
+        let middle = expected[1].0;
+        let warm = Request {
+            start_checkpoint: Some(middle),
+            end_checkpoint: Some(middle + 1),
+            ..request.clone()
+        };
+        let summary = run(&contexts[1], &warm, None).await;
+        mock.clear_read_rows_calls().await;
+        assert_eq!(run(&contexts[1], &warm, None).await, summary);
+        assert!(
+            mock.read_rows_calls()
+                .await
+                .iter()
+                .all(|call| call.table != tables::checkpoints::NAME)
+        );
+
+        let [_, frames] =
+            compare_paging(&contexts, &request, &expected, &[], ResumeMode::Cursor).await;
+        mock.clear_read_rows_calls().await;
+        assert_eq!(run(&contexts[1], &warm, None).await, summary);
+        assert!(
+            mock.read_rows_calls()
+                .await
+                .iter()
+                .any(|call| call.table == tables::checkpoints::NAME)
+        );
+        for cut in 1..frames.len() {
+            for mode in [ResumeMode::Cursor, ResumeMode::Position] {
+                compare_paging(&contexts, &request, &expected, &frames[..cut], mode).await;
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn cached_bitmap_pages_resume_after_every_frame() {
+    let mock = MockBigtableServer::new();
+    sparse_ledger(&mock).await;
+    let (inner, server) = connect(&mock).await;
+    let (clients, _progress) = sparse_clients(inner, SPARSE_CHECKPOINTS);
+    for endpoint in [
+        Endpoint::Events,
+        Endpoint::Transactions,
+        Endpoint::Checkpoints,
+    ] {
+        for filter in [Filter::Sender, Filter::AndSenders] {
+            let contexts = paired_contexts(&clients, endpoint, SPARSE_CHECKPOINTS, 3);
+            for ascending in [true, false] {
+                let request = Request {
+                    endpoint,
+                    filter,
+                    ascending,
+                    start_checkpoint: Some(6),
+                    end_checkpoint: Some(8),
+                    limit: 2,
+                    far_bound: None,
+                };
+                let expected = expected_items(&request, SPARSE_CHECKPOINTS);
+                let [plain, cached] =
+                    compare_paging(&contexts, &request, &expected, &[], ResumeMode::Cursor).await;
+                if matches!(filter, Filter::Sender) {
+                    mock.clear_read_rows_calls().await;
+                    let warm = run(&contexts[1], &request, None).await;
+                    assert!(cached.starts_with(&warm));
+                    let calls = mock.read_rows_calls().await;
+                    assert!(
+                        calls.iter().all(|call| call.table
+                            != contexts[1].event_bitmap_spec().table_name
+                            && call.table != contexts[1].tx_bitmap_spec().table_name),
+                        "{calls:?}"
+                    );
+                }
+                for frames in std::iter::once(&cached).chain((plain != cached).then_some(&plain)) {
+                    for cut in 1..frames.len() {
+                        for mode in [ResumeMode::Cursor, ResumeMode::Position] {
+                            compare_paging(&contexts, &request, &expected, &frames[..cut], mode)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn and_sender_frames_match_when_the_same_leaf_wins_the_last_bucket() {
+    let mock = MockBigtableServer::new();
+    sparse_ledger(&mock).await;
+    let (inner, server) = connect(&mock).await;
+    let endpoint = Endpoint::Transactions;
+    let table = tables::transaction_bitmap_index::table_name(BITMAP_SCHEMA);
+    for ascending in [true, false] {
+        let request = Request {
+            endpoint,
+            filter: Filter::AndSenders,
+            ascending,
+            start_checkpoint: Some(6),
+            end_checkpoint: Some(8),
+            limit: 10,
+            far_bound: None,
+        };
+        // Both leaves have rows in buckets 0 and 1. The evaluator peeks both
+        // before advancing, so a single permit per pair fixes which leaf
+        // gets the third and last charge, even when both leaves are cached.
+        for first in and_senders() {
+            let first = encode_dimension_key(IndexDimension::Sender, first.as_ref());
+            let ([plain, cached], _progress) = sparse_clients(inner.clone(), SPARSE_CHECKPOINTS);
+            let page = async |mut client: InnerBigTableClient| {
+                let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = order.clone();
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let first = first.clone();
+                client.before_bitmap_bucket = Some(Arc::new(move |key, bucket| {
+                    let leads = key == first;
+                    let ready = ready.clone();
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        if !leads {
+                            ready.notified().await;
+                        }
+                        observed.lock().unwrap().push((bucket, leads));
+                        if leads {
+                            ready.notify_one();
+                        }
+                    })
+                }));
+                let ctx = context_with_client(
+                    client.with_point_read_bound(SPARSE_CHECKPOINTS - 1),
+                    SPARSE_CHECKPOINTS,
+                    endpoint.method(),
+                    Limits {
+                        bucket_budget: 3,
+                        max_limit_items: 100,
+                        beacon_buckets: NonZeroU64::MIN,
+                    },
+                );
+                let frames =
+                    tokio::time::timeout(Duration::from_secs(5), run(&ctx, &request, None))
+                        .await
+                        .expect("one AND leaf failed to reach its peer");
+                let [a, b] = if ascending { [0, 1] } else { [1, 0] };
+                assert_eq!(
+                    *order.lock().unwrap(),
+                    [(a, true), (a, false), (b, true), (b, false)]
+                );
+                assert_eq!(frames.last().unwrap().end, Some(QueryEndReason::ScanLimit));
+                frames
+            };
+            let reference = page(plain).await;
+            assert_eq!(page(cached.clone()).await, reference);
+            mock.clear_read_rows_calls().await;
+            assert_eq!(page(cached).await, reference);
+            assert!(
+                mock.read_rows_calls()
+                    .await
+                    .iter()
+                    .all(|call| call.table != table)
+            );
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn descending_list_transactions_reads_history_only_when_the_tip_cannot_fill_the_page() {
+    const TIP: u64 = 8;
+    let mock = MockBigtableServer::new();
+    let (tx, events) = sparse_rows(&mock).await;
+    write_bitmaps(&mock, match_sender(), &tx, &events).await;
+    let (inner, server) = connect(&mock).await;
+    let (clients, _progress) = sparse_clients(inner, TIP);
+    let [plain, cached] = paired_contexts(&clients, Endpoint::Transactions, TIP, 10);
+    let mut request = Request {
+        endpoint: Endpoint::Transactions,
+        filter: Filter::Sender,
+        ascending: false,
+        start_checkpoint: Some(7),
+        end_checkpoint: None,
+        limit: 2,
+        far_bound: None,
+    };
+    // Checkpoint 7 warms only the active bucket, which also holds tx 65,536.
+    assert_eq!(items(&run(&cached, &request, None).await), [(70_000, 0)]);
+    request.start_checkpoint = Some(6);
+    let matches = [(70_000, 0), (65_536, 0), (65_535, 0)];
+    for limit in [2, 3] {
+        request.limit = limit;
+        let reference = run(&plain, &request, None).await;
+        mock.clear_read_rows_calls().await;
+        let frames = run(&cached, &request, None).await;
+        assert_eq!(frames, reference);
+        assert_eq!(items(&frames), matches[..limit as usize]);
+        // The mock sees only dispatched calls. The kvstore test
+        // `descending_evaluation_opens_history_only_after_the_cached_tip_items`
+        // also counts opens before stream cancellation can hide them.
+        let calls = mock.read_rows_calls().await;
+        let mut reads = calls
+            .iter()
+            .filter(|call| call.table == cached.tx_bitmap_spec().table_name);
+        if limit == 3 {
+            let history = reads.next().expect("tx 65,535 needs the previous bucket");
+            assert!(history.reversed);
+            assert_eq!(history.row_ranges.len(), 1);
+        }
+        assert!(reads.next().is_none(), "{calls:?}");
+    }
+    server.abort();
+}
+
+/// The descending cut after tx 70,000 leaves matches on both sides of the
+/// 65,536 bucket boundary in both indexes. Warming checkpoint 7 covers the
+/// first bucket the resume visits, but not the bucket holding tx 65,535.
+#[tokio::test]
+async fn cached_bitmap_resume_across_a_partially_cached_range() {
+    let mock = MockBigtableServer::new();
+    sparse_ledger(&mock).await;
+    let (inner, server) = connect(&mock).await;
+    for endpoint in [Endpoint::Events, Endpoint::Transactions] {
+        let (clients, _progress) = sparse_clients(inner.clone(), SPARSE_CHECKPOINTS);
+        let contexts = paired_contexts(&clients, endpoint, SPARSE_CHECKPOINTS, 10);
+        let request = Request {
+            endpoint,
+            filter: Filter::Sender,
+            ascending: false,
+            start_checkpoint: Some(6),
+            end_checkpoint: Some(8),
+            limit: 2,
+            far_bound: None,
+        };
+        let first = run(&contexts[0], &request, None).await;
+        let cut = first
+            .iter()
+            .position(|frame| frame.item == Some((70_000, 0)))
+            .unwrap();
+        let prior = &first[..=cut];
+        let expected = expected_items(&request, SPARSE_CHECKPOINTS);
+        assert_claims_sound(&request, &expected, &mut BTreeSet::new(), prior);
+
+        // A fresh client must also handle a cursor issued by another replica.
+        let (cold, _progress) = sparse_clients(inner.clone(), SPARSE_CHECKPOINTS);
+        let cold = paired_contexts(&cold, endpoint, SPARSE_CHECKPOINTS, 10);
+        compare_paging(&cold, &request, &expected, prior, ResumeMode::Cursor).await;
+
+        let high = Request {
+            start_checkpoint: Some(7),
+            ..request.clone()
+        };
+        run(&contexts[1], &high, None).await;
+        let table = match endpoint {
+            Endpoint::Events => contexts[1].event_bitmap_spec().table_name,
+            Endpoint::Transactions => contexts[1].tx_bitmap_spec().table_name,
+            Endpoint::Checkpoints => unreachable!(),
+        };
+        let dimension = encode_dimension_key(IndexDimension::Sender, match_sender().as_ref());
+        let warm = match endpoint {
+            Endpoint::Events => tables::event_bitmap_index::encode_row_key(
+                BITMAP_SCHEMA,
+                &dimension,
+                event_seq::encode_event_seq(70_000, 0) / EVENT_BUCKET,
+            ),
+            Endpoint::Transactions => tables::transaction_bitmap_index::encode_row_key(
+                BITMAP_SCHEMA,
+                &dimension,
+                70_000 / TX_BUCKET,
+            ),
+            Endpoint::Checkpoints => unreachable!(),
+        };
+        let mut pages = Vec::new();
+        for ctx in &contexts {
+            mock.clear_read_rows_calls().await;
+            let resume = Resume::after(prior.last().unwrap(), ResumeMode::Cursor);
+            pages.push(
+                page_to_end(
+                    ctx,
+                    &request,
+                    &expected,
+                    prior,
+                    Some(resume),
+                    ResumeMode::Cursor,
+                )
+                .await
+                .frames,
+            );
+        }
+        assert_eq!(pages[0], pages[1]);
+        let calls = mock.read_rows_calls().await;
+        let mut scans = calls.iter().filter(|call| call.table == table);
+        let history = scans.next().expect("resume needs the older bucket");
+        assert!(history.reversed);
+        assert_eq!(history.row_ranges.len(), 1);
+        assert!(!history.row_keys.iter().any(|key| key == &warm));
+        if matches!(endpoint, Endpoint::Events) {
+            // The first page stops at bucket 15 without proving bucket 14 empty.
+            let tail = scans.next().expect("next page needs the unexamined tail");
+            assert!(tail.row_keys.is_empty());
+        }
+        assert!(scans.next().is_none(), "extra bitmap read: {calls:?}");
+    }
+    server.abort();
+}
+
+// The only match in checkpoints [14, 20) is tx 140,000. The first match
+// outside the window is tx 200,000, in the active bucket of both indexes.
+const BITMAP_TIP: u64 = 20;
+const FIRST_UNADMITTED_TX: u64 = BITMAP_TIP * SPARSE_TXS_PER_CHECKPOINT;
+
+fn tip_request(endpoint: Endpoint, filter: Filter, ascending: bool) -> Request {
+    Request {
+        endpoint,
+        filter,
+        ascending,
+        start_checkpoint: Some(14),
+        end_checkpoint: None,
+        limit: 100,
+        far_bound: None,
+    }
+}
+
+fn bitmap_table(endpoint: Endpoint) -> &'static str {
+    match endpoint {
+        Endpoint::Events => tables::event_bitmap_index::table_name(BITMAP_SCHEMA),
+        Endpoint::Transactions => tables::transaction_bitmap_index::table_name(BITMAP_SCHEMA),
+        Endpoint::Checkpoints => unreachable!(),
+    }
+}
+
+/// The edge reached by examining the bucket of tx 140,000 ascending, or
+/// the active bucket descending. The event index has empty buckets between them.
+fn first_bucket_edge(endpoint: Endpoint, ascending: bool) -> u64 {
+    let width = match endpoint {
+        Endpoint::Events => EVENT_BUCKET >> event_seq::EVENT_BITS,
+        Endpoint::Transactions => TX_BUCKET,
+        Endpoint::Checkpoints => unreachable!(),
+    };
+    if ascending {
+        (140_000 / width + 1) * width
+    } else {
+        FIRST_UNADMITTED_TX / width * width
+    }
+}
+
+fn assert_bitmap_end(request: &Request, frames: &[Frame], reason: QueryEndReason, tx: u64) {
+    let last = frames.last().unwrap();
+    assert_eq!(last.end, Some(reason), "{request:?}");
+    assert_eq!(last.position, item_key(request, (tx, 0)), "{request:?}");
+    let cursor = CursorToken::decode(&last.cursor).unwrap();
+    assert_eq!(scan_key(cursor.position), (tx, 0), "{request:?}");
+}
+
+async fn assert_bitmap_cuts(
+    contexts: &[QueryContext; 2],
+    request: &Request,
+    expected: &[(u64, u32)],
+    frames: &[Frame],
+) {
+    assert_claims_sound(request, expected, &mut BTreeSet::new(), frames);
+    for cut in 1..=frames.len() {
+        for mode in [ResumeMode::Cursor, ResumeMode::Position] {
+            compare_paging(contexts, request, expected, &frames[..cut], mode).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_bitmap_resume_in_a_bucket_written_beyond_the_admitted_tip() {
+    for endpoint in [Endpoint::Events, Endpoint::Transactions] {
+        let mock = MockBigtableServer::new();
+        let (mut tx, mut events) = sparse_rows(&mock).await;
+        let later_tx = tx.split_off(&(FIRST_UNADMITTED_TX / TX_BUCKET));
+        let later_events =
+            events.split_off(&(event_seq::encode_event_seq(FIRST_UNADMITTED_TX, 0) / EVENT_BUCKET));
+        write_bitmaps(&mock, match_sender(), &tx, &events).await;
+        let (inner, server) = connect(&mock).await;
+        let (clients, progress) = sparse_clients(inner.clone(), BITMAP_TIP);
+        let [plain, cached] = paired_contexts(&clients, endpoint, BITMAP_TIP, 1);
+        let table = bitmap_table(endpoint);
+        let ascending = tip_request(endpoint, Filter::Sender, true);
+        let descending = tip_request(endpoint, Filter::Sender, false);
+        let before = run(&cached, &ascending, None).await;
+        assert_eq!(before, run(&plain, &ascending, None).await);
+        let reverse = run(&plain, &descending, None).await;
+
+        // The writer creates the active row before publishing progress.
+        write_bitmaps(&mock, match_sender(), &later_tx, &later_events).await;
+        for (request, empty_tip) in [(&descending, &reverse), (&ascending, &before)] {
+            let admitted = expected_items(request, BITMAP_TIP);
+            let (end, boundary) = if request.ascending {
+                (QueryEndReason::LedgerTip, FIRST_UNADMITTED_TX)
+            } else {
+                (QueryEndReason::CheckpointBound, 140_000)
+            };
+            mock.clear_read_rows_calls().await;
+            let warm = run(&cached, request, None).await;
+            assert_eq!(&warm, empty_tip);
+            assert_eq!(items(&warm), admitted);
+            assert_bitmap_end(request, &warm, end, boundary);
+            assert!(
+                mock.read_rows_calls()
+                    .await
+                    .iter()
+                    .all(|c| c.table != table)
+            );
+
+            // A fresh cache sees a real row. It costs one bucket even though
+            // every bit clips away, including when replayed from cache.
+            let (positive, positive_progress) = sparse_clients(inner.clone(), BITMAP_TIP);
+            let tight = paired_contexts(&positive, endpoint, BITMAP_TIP, 1);
+            let limited = run(&tight[1], request, None).await;
+            assert_eq!(limited, run(&tight[0], request, None).await);
+            let edge = first_bucket_edge(endpoint, request.ascending);
+            assert_bitmap_end(request, &limited, QueryEndReason::ScanLimit, edge);
+            if request.ascending {
+                assert_eq!(items(&limited), admitted);
+            } else {
+                assert!(items(&limited).is_empty());
+            }
+
+            let [plain, cached_positive] = paired_contexts(&positive, endpoint, BITMAP_TIP, 2);
+            let reference = run(&plain, request, None).await;
+            mock.clear_read_rows_calls().await;
+            assert_eq!(run(&tight[1], request, None).await, limited);
+            let exhausted = run(&cached_positive, request, None).await;
+            assert_eq!(exhausted, reference);
+            assert_eq!(items(&exhausted), admitted);
+            assert_bitmap_end(request, &exhausted, end, boundary);
+            assert!(
+                mock.read_rows_calls()
+                    .await
+                    .iter()
+                    .all(|c| c.table != table)
+            );
+
+            if !request.ascending {
+                for frames in [&warm, &limited, &exhausted] {
+                    assert_bitmap_cuts(&tight, request, &admitted, frames).await;
+                }
+                continue;
+            }
+
+            progress.send(BITMAP_TIP + 1).unwrap();
+            positive_progress.send(BITMAP_TIP + 1).unwrap();
+            let advanced = expected_items(request, BITMAP_TIP + 1);
+            assert_eq!(advanced[admitted.len()], (FIRST_UNADMITTED_TX, 0));
+            // A higher admission must refresh either observation. The positive
+            // row already contains the match, so check the actual read too.
+            let next = paired_contexts(&clients, endpoint, BITMAP_TIP + 1, 1);
+            let next_positive = paired_contexts(&positive, endpoint, BITMAP_TIP + 1, 1);
+            let resume = Resume::after(warm.last().unwrap(), ResumeMode::Cursor);
+            let reference = run(&next[0], request, Some(&resume)).await;
+            assert_eq!(items(&reference), advanced[admitted.len()..]);
+            for ctx in [&next[1], &next_positive[1]] {
+                mock.clear_read_rows_calls().await;
+                assert_eq!(run(ctx, request, Some(&resume)).await, reference);
+                assert!(
+                    mock.read_rows_calls()
+                        .await
+                        .iter()
+                        .any(|c| c.table == table)
+                );
+            }
+            for frames in [&warm, &limited, &exhausted] {
+                assert_bitmap_cuts(&next, request, &advanced, frames).await;
+            }
+            // The higher admission refreshed the absent bucket (and sealed
+            // it for events). The original demand now pays for the raw row.
+            mock.clear_read_rows_calls().await;
+            assert_eq!(run(&cached, request, None).await, limited);
+            assert_eq!(run(&cached_positive, request, None).await, exhausted);
+            assert!(
+                mock.read_rows_calls()
+                    .await
+                    .iter()
+                    .all(|c| c.table != table)
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn cached_bitmap_resume_with_one_absent_and_one_positive_tip_leaf() {
+    for endpoint in [Endpoint::Events, Endpoint::Transactions] {
+        let mock = MockBigtableServer::new();
+        let (mut tx, mut events) = sparse_rows(&mock).await;
+        let [first, second] = and_senders();
+        write_bitmaps(&mock, first, &tx, &events).await;
+        let later_tx = tx.split_off(&(FIRST_UNADMITTED_TX / TX_BUCKET));
+        let later_events =
+            events.split_off(&(event_seq::encode_event_seq(FIRST_UNADMITTED_TX, 0) / EVENT_BUCKET));
+        write_bitmaps(&mock, second, &tx, &events).await;
+        let (inner, server) = connect(&mock).await;
+        let (clients, progress) = sparse_clients(inner, BITMAP_TIP);
+        let [_, seed] = paired_contexts(&clients, endpoint, BITMAP_TIP, 3);
+        let request = tip_request(endpoint, Filter::AndSenders, true);
+        let seeded = run(&seed, &request, None).await;
+        assert_eq!(items(&seeded), expected_items(&request, BITMAP_TIP));
+        write_bitmaps(&mock, second, &later_tx, &later_events).await;
+
+        let tight = paired_contexts(&clients, endpoint, BITMAP_TIP, 2);
+        let table = bitmap_table(endpoint);
+        for ascending in [false, true] {
+            let edge = first_bucket_edge(endpoint, ascending);
+            for filter in [
+                Filter::AndSenders,
+                Filter::OrSenders,
+                Filter::SenderExceptSender,
+            ] {
+                let request = tip_request(endpoint, filter, ascending);
+                let cold = run(&tight[0], &request, None).await;
+                assert_bitmap_end(&request, &cold, QueryEndReason::ScanLimit, edge);
+                mock.clear_read_rows_calls().await;
+                let warm = run(&tight[1], &request, None).await;
+                assert!(
+                    mock.read_rows_calls()
+                        .await
+                        .iter()
+                        .all(|c| c.table != table)
+                );
+
+                // An exhausted include ends the conjunction. Descending, it
+                // also lets the other leaf skip to the earlier bucket. Neither
+                // proof holds for an OR or an exhausted exclusion.
+                let (reason, warm_edge) = match (filter, ascending) {
+                    (Filter::AndSenders, true) => (QueryEndReason::LedgerTip, FIRST_UNADMITTED_TX),
+                    (Filter::AndSenders, false) => {
+                        (QueryEndReason::ScanLimit, first_bucket_edge(endpoint, true))
+                    }
+                    _ => (QueryEndReason::ScanLimit, edge),
+                };
+                assert_bitmap_end(&request, &warm, reason, warm_edge);
+                // The two leaves contain exactly the same admitted bits.
+                let expected = if filter == Filter::SenderExceptSender {
+                    vec![]
+                } else {
+                    expected_items(&request, BITMAP_TIP)
+                };
+                for frames in std::iter::once(&warm).chain((cold != warm).then_some(&cold)) {
+                    if ascending {
+                        assert_eq!(items(frames), expected);
+                    } else {
+                        assert!(items(frames).is_empty());
+                    }
+                    assert_bitmap_cuts(&tight, &request, &expected, frames).await;
+                }
+            }
+        }
+
+        // A stale exclusion would leak the first newly admitted transaction.
+        progress.send(BITMAP_TIP + 1).unwrap();
+        let next = paired_contexts(&clients, endpoint, BITMAP_TIP + 1, 2);
+        let request = tip_request(endpoint, Filter::SenderExceptSender, true);
+        compare_paging(&next, &request, &[], &[], ResumeMode::Position).await;
+        server.abort();
+    }
+}
+
 /// An `AffectedAddress` literal also scans the `Sender` dimension, so the
 /// query has twice as many leaves as literals. With a bucket budget equal to
 /// `max_bitmap_filter_literals`, paging still returns every match, all found
@@ -1799,18 +2479,7 @@ async fn affected_address_filters_match_senders_within_literal_budget() {
             far_bound: None,
         };
         let expected = expected_items(&request, SPARSE_CHECKPOINTS);
-        let mut received = Vec::new();
-        page_to_end(
-            &ctx,
-            &request,
-            &expected,
-            &mut received,
-            &[],
-            None,
-            ResumeMode::Cursor,
-        )
-        .await;
-        assert_eq!(received, expected, "{endpoint:?}");
+        page_to_end(&ctx, &request, &expected, &[], None, ResumeMode::Cursor).await;
         server.abort();
     }
 }
@@ -1907,18 +2576,8 @@ async fn assert_opposite_direction_resumes(endpoint: Endpoint) {
                     .into_iter()
                     .filter(|&item| request.far_bound.is_none() || within_far_bound(item))
                     .collect();
-                let mut received = Vec::new();
-                let paged = page_to_end(
-                    &minting,
-                    request,
-                    &in_bounds,
-                    &mut received,
-                    &[],
-                    None,
-                    ResumeMode::Cursor,
-                )
-                .await;
-                assert_eq!(received, in_bounds, "{request:?}");
+                let paged =
+                    page_to_end(&minting, request, &in_bounds, &[], None, ResumeMode::Cursor).await;
                 cursors.extend(paged.frames.into_iter().map(|frame| frame.cursor));
                 closing = cursors.last().cloned();
             }
@@ -1943,18 +2602,15 @@ async fn assert_opposite_direction_resumes(endpoint: Endpoint) {
                 limit: 100,
                 ..base.clone()
             };
-            let mut received = Vec::new();
             page_to_end(
                 &paging,
                 &unbounded,
                 &excluded,
-                &mut received,
                 &[],
                 closing.map(Resume::from_cursor),
                 ResumeMode::Cursor,
             )
             .await;
-            assert_eq!(received, excluded, "closing cursor of {bounded:?}");
 
             let opposite = Request {
                 ascending: !ascending,
@@ -1979,19 +2635,16 @@ async fn assert_opposite_direction_resumes(endpoint: Endpoint) {
                         .filter(|&item| item < key)
                         .collect()
                 };
-                let mut received = Vec::new();
                 let reason = page_to_end(
                     &paging,
                     &opposite,
                     &expected,
-                    &mut received,
                     &[],
                     Some(Resume::from_cursor(cursor)),
                     ResumeMode::Cursor,
                 )
                 .await
                 .reason;
-                assert_eq!(received, expected, "{token:?} sent back: {opposite:?}");
                 if !expected.is_empty() {
                     let natural_end = if opposite.ascending {
                         QueryEndReason::LedgerTip

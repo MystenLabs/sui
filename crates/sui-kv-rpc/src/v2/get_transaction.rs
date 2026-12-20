@@ -72,8 +72,7 @@ pub async fn get_transaction(
     let clever_errors = CleverErrorResolver::new(client.clone(), resolver.clone());
     let transactions_stage = stages.stage(PipelineStage::Transactions);
     let objects_stage = stages.stage(PipelineStage::Objects);
-    // Read to the end rather than stopping at the first item, so no read is dropped before
-    // BigTable ends its response, which would cancel it and reset its HTTP/2 stream.
+    // Finish the logical read so the limiter sees completion rather than cancellation.
     let (_, transaction, objects) = resolve::resolve_transactions(
         client,
         vec![transaction_digest],
