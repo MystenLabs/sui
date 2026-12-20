@@ -81,7 +81,10 @@ impl TransactionExecutionService for KvRpcServer {
             submitter.as_ref(),
             &self.transaction_checks,
             served,
-            self.limited_client("ExecuteTransaction"),
+            // The transaction can read a consensus object at a version written after the served
+            // height. With a point read bound, the read cache could keep answering that such a
+            // row is missing after BigTable has it.
+            self.limited_client("ExecuteTransaction", None),
             self.package_resolver.package_store().clone(),
             request.into_inner(),
         )
@@ -109,11 +112,12 @@ impl TransactionExecutionService for KvRpcServer {
             .into());
         }
         let served = ServedHeight::of(&request);
+        let client = self.limited_client("SimulateTransaction", served.as_ref().ok().copied());
         let client_protocol_version = sui_rpc_api::client_protocol_version(request.metadata());
         simulation
             .simulate(
                 served,
-                self.limited_client("SimulateTransaction"),
+                client,
                 self.package_resolver.package_store().clone(),
                 client_protocol_version,
                 request.into_inner(),
@@ -407,8 +411,9 @@ mod tests {
     async fn both_listeners_serve_the_refusals() {
         let mock = MockBigtableServer::new();
         let (bigtable, _mock_server) = mock.start().await.expect("start mock BigTable");
-        let server =
+        let mut server =
             start_kv_rpc(bigtable, StagesConfig::default(), AlphaFeatures::default()).await;
+        server.watermark_source = crate::WatermarkSource::Bigtable;
         let registry = Registry::new();
         let primary = local_address();
         let plaintext = local_address();
@@ -761,8 +766,11 @@ mod tests {
             &package_set,
             server.package_resolver.package_store().clone(),
         );
-        let clever_errors =
-            CleverErrorResolver::new(server.limited_client("GetTransaction"), resolver.clone());
+        let served = ServedHeight::of(&server.admitted_request(())).unwrap();
+        let clever_errors = CleverErrorResolver::new(
+            server.limited_client("GetTransaction", Some(served)),
+            resolver.clone(),
+        );
         let expected = transaction_to_response(
             indexed,
             &FieldMaskTree::from(FieldMask::from_str(shared_paths)),

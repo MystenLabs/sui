@@ -5,6 +5,11 @@
 //! simulates against BigTable at its served checkpoint, and to the fullnode of the test cluster
 //! whose checkpoints kv-rpc indexes, and compare the answers.
 //!
+//! Two kv-rpc servers read the same BigTable emulator, one without a read cache and one with
+//! `READ_CACHE`. Each request goes once to the first and twice to the second, so that the second
+//! server's cache already holds what the repeated request reads, and each of the three answers is
+//! compared with the fullnode's. A failure names the server and the request that it answered.
+//!
 //! Before each comparison kv-rpc serves at least the checkpoint of the last transaction the test
 //! executed, so both servers read the same versions of the objects a simulation names. The servers
 //! can still differ in what changes at every checkpoint, such as the clock, so no simulation here
@@ -37,6 +42,7 @@ use sui_indexer_alt_e2e_tests::OffchainClusterConfig;
 use sui_indexer_alt_framework::ingestion::ClientArgs;
 use sui_indexer_alt_framework::ingestion::ingestion_client::IngestionClientArgs;
 use sui_kv_rpc::KvRpcConfig;
+use sui_kv_rpc::ReadCacheConfig;
 use sui_rpc::client::Client;
 use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskTree;
@@ -105,6 +111,15 @@ const GAS_BUDGET: u64 = 50_000_000;
 /// here.
 const ADDRESS_BALANCE: u64 = 1_000_000_000;
 
+/// The BigTable read cache of the second kv-rpc server. The cache can rely on `consistent_reads`
+/// here, because the indexer and kv-rpc use the same single emulator process, so a read sees every
+/// write that finished before it.
+const READ_CACHE: ReadCacheConfig = ReadCacheConfig {
+    capacity_bytes: 64 << 20,
+    consistent_reads: true,
+    disk: None,
+};
+
 /// How many times a test sends a request to the fullnode while the fullnode's cache check fails
 /// the simulation. See [`simulate_on_fullnode`].
 const FULLNODE_ATTEMPTS: usize = 3;
@@ -116,8 +131,35 @@ const FULLNODE_ATTEMPTS: usize = 3;
 const PARITY_READ_MASK: &str = "transaction.transaction,transaction.effects,transaction.events,\
     transaction.balance_changes,transaction.objects.objects,command_outputs";
 
-/// A test cluster, and kv-rpc indexing the checkpoints the cluster's fullnode writes, with
-/// `SimulateTransaction` enabled.
+/// One answer from a kv-rpc server to a request.
+struct KvRpcAnswer {
+    /// The read cache setting of the server, and which sending of the request it answers.
+    setting: &'static str,
+    answer: Result<SimulateTransactionResponse, tonic::Status>,
+}
+
+impl KvRpcAnswer {
+    /// The simulation kv-rpc answered with. Panics if kv-rpc refused the request.
+    fn expect_simulation(self, case: &str) -> SimulateTransactionResponse {
+        let setting = self.setting;
+        self.answer
+            .unwrap_or_else(|status| panic!("{case}: kv-rpc with {setting}: {status:?}"))
+    }
+
+    /// The status kv-rpc refused the request with. Panics if kv-rpc simulated the transaction.
+    fn expect_refusal(self, case: &str) -> tonic::Status {
+        let setting = self.setting;
+        match self.answer {
+            Ok(response) => panic!(
+                "{case}: kv-rpc with {setting}: expected a refusal, but it simulated: {response:?}"
+            ),
+            Err(status) => status,
+        }
+    }
+}
+
+/// A test cluster, and two kv-rpc servers, one without and one with a read cache, over an index of
+/// the checkpoints the cluster's fullnode writes, with `SimulateTransaction` enabled.
 struct SimulatingCluster {
     onchain: TestCluster,
     offchain: OffchainCluster,
@@ -147,6 +189,7 @@ impl SimulatingCluster {
                     enable_objects_v2: Some(true),
                     ..Default::default()
                 },
+                kv_rpc_with_read_cache: Some(READ_CACHE),
                 ..Default::default()
             },
             &Registry::new(),
@@ -160,8 +203,17 @@ impl SimulatingCluster {
         }
     }
 
-    fn kv_rpc(&self) -> Client {
-        Client::new(self.offchain.kv_rpc_url().to_string()).unwrap()
+    /// The URL of the kv-rpc server without a read cache.
+    fn uncached_kv_rpc_url(&self) -> String {
+        self.offchain.kv_rpc_url().to_string()
+    }
+
+    /// The URL of the kv-rpc server that reads through `READ_CACHE`.
+    fn cached_kv_rpc_url(&self) -> String {
+        self.offchain
+            .kv_rpc_with_read_cache_url()
+            .expect("the cluster runs a kv-rpc with a read cache")
+            .to_string()
     }
 
     fn sender(&self) -> SuiAddress {
@@ -193,8 +245,8 @@ impl SimulatingCluster {
         )
     }
 
-    /// Signs `tx_data` as its sender, executes it on the fullnode, and waits until kv-rpc serves
-    /// the checkpoint that includes it. Returns the transaction's effects.
+    /// Signs `tx_data` as its sender, executes it on the fullnode, and waits until both kv-rpc
+    /// servers serve the checkpoint that includes it. Returns the transaction's effects.
     async fn execute(&self, tx_data: &TransactionData) -> TransactionEffects {
         let executed = self.onchain.sign_and_execute_transaction(tx_data).await;
         let checkpoint = executed
@@ -208,7 +260,7 @@ impl SimulatingCluster {
     }
 
     /// Sends `amount` MIST from address 0's coins to `recipient`'s address balance, and waits
-    /// until kv-rpc serves the checkpoint that settles it.
+    /// until both kv-rpc servers serve the checkpoint that settles it.
     async fn fund_address_balance(&self, recipient: SuiAddress, amount: u64) {
         let gas = self.gas_coin().await;
         let tx_data = self
@@ -220,78 +272,90 @@ impl SimulatingCluster {
         self.execute(&tx_data).await;
     }
 
-    /// Both servers' answers to `request`, kv-rpc's first.
-    async fn simulate_on_both(
+    /// The kv-rpc servers' answers to `request`, and the fullnode's. The server with the read cache
+    /// answers `request` twice, the second time from a cache that the first time filled.
+    async fn simulate_on_all(
         &self,
         request: &SimulateTransactionRequest,
     ) -> (
-        Result<SimulateTransactionResponse, tonic::Status>,
+        Vec<KvRpcAnswer>,
         Result<SimulateTransactionResponse, tonic::Status>,
     ) {
-        let on_kv_rpc = simulate(self.offchain.kv_rpc_url().to_string(), request.clone()).await;
+        let mut on_kv_rpc = Vec::new();
+        for (setting, url) in [
+            ("read cache off", self.uncached_kv_rpc_url()),
+            ("read cache on, first request", self.cached_kv_rpc_url()),
+            ("read cache on, repeated request", self.cached_kv_rpc_url()),
+        ] {
+            let answer = simulate(url, request.clone()).await;
+            on_kv_rpc.push(KvRpcAnswer { setting, answer });
+        }
         let on_fullnode = simulate_on_fullnode(self.onchain.rpc_url(), request).await;
         (on_kv_rpc, on_fullnode)
     }
 
-    /// Simulates `request` on both servers, asserts that both answer it alike, and returns
-    /// kv-rpc's answer.
+    /// Simulates `request` on every server, asserts that each kv-rpc answer equals the fullnode's,
+    /// and returns that answer.
     async fn assert_simulates_alike(
         &self,
         case: &str,
         request: &SimulateTransactionRequest,
     ) -> SimulateTransactionResponse {
-        let (on_kv_rpc, on_fullnode) = self.simulate_on_both(request).await;
-        let on_kv_rpc = on_kv_rpc.unwrap_or_else(|status| panic!("{case}: kv-rpc: {status:?}"));
+        let (on_kv_rpc, on_fullnode) = self.simulate_on_all(request).await;
         let on_fullnode =
             on_fullnode.unwrap_or_else(|status| panic!("{case}: fullnode: {status:?}"));
-        assert_same_simulation(case, &on_kv_rpc, &on_fullnode);
-        on_kv_rpc
+        for answer in on_kv_rpc {
+            let setting = answer.setting;
+            assert_same_simulation(
+                &format!("{case}, kv-rpc with {setting}"),
+                &answer.expect_simulation(case),
+                &on_fullnode,
+            );
+        }
+        on_fullnode
     }
 
-    /// Simulates `request` on both servers, and asserts that both refuse it with the same status.
+    /// Simulates `request` on every server, and asserts that each kv-rpc answer refuses it with the
+    /// fullnode's status.
     async fn assert_refuses_alike(&self, case: &str, request: &SimulateTransactionRequest) {
-        let (on_kv_rpc, on_fullnode) = self.simulate_on_both(request).await;
-        let on_kv_rpc = on_kv_rpc.expect_err(case);
+        let (on_kv_rpc, on_fullnode) = self.simulate_on_all(request).await;
         let on_fullnode = on_fullnode.expect_err(case);
-        assert_eq!(
-            on_kv_rpc.code(),
-            on_fullnode.code(),
-            "{case}: kv-rpc {on_kv_rpc:?}, fullnode {on_fullnode:?}"
-        );
-        assert_eq!(
-            on_kv_rpc.message(),
-            on_fullnode.message(),
-            "{case}: kv-rpc {on_kv_rpc:?}, fullnode {on_fullnode:?}"
-        );
-        assert_eq!(
-            status_details(&on_kv_rpc),
-            status_details(&on_fullnode),
-            "{case}: details"
-        );
+        for answer in on_kv_rpc {
+            let setting = answer.setting;
+            let on_kv_rpc = answer.expect_refusal(case);
+            assert_eq!(
+                on_kv_rpc.code(),
+                on_fullnode.code(),
+                "{case}: kv-rpc with {setting} {on_kv_rpc:?}, fullnode {on_fullnode:?}"
+            );
+            assert_eq!(
+                on_kv_rpc.message(),
+                on_fullnode.message(),
+                "{case}: kv-rpc with {setting} {on_kv_rpc:?}, fullnode {on_fullnode:?}"
+            );
+            assert_eq!(
+                status_details(&on_kv_rpc),
+                status_details(&on_fullnode),
+                "{case}: kv-rpc with {setting}: details"
+            );
+        }
     }
 
-    /// Simulates `unresolved` on both servers, each of which resolves it to a transaction with a
-    /// `ValidDuring` expiration for the cluster's chain. Asserts that the two transactions differ
-    /// only in the expiration's nonce, which each server draws at random, that both simulations end
-    /// alike, and that the fullnode's transaction simulates alike on both servers. Returns the
-    /// fullnode's transaction and kv-rpc's simulation of it.
+    /// Simulates `unresolved` on every server, each of which resolves it to a transaction with a
+    /// `ValidDuring` expiration for the cluster's chain. Asserts that each transaction kv-rpc
+    /// resolves differs from the fullnode's only in the expiration's nonce, which a server draws at
+    /// random for each request, that the simulations end alike, and that the fullnode's transaction
+    /// simulates alike on every server. Returns the fullnode's transaction and the simulation of
+    /// it that the servers agree on.
     async fn assert_resolves_alike_but_for_the_nonce(
         &self,
         case: &str,
         unresolved: &SimulateTransactionRequest,
     ) -> (TransactionData, SimulateTransactionResponse) {
-        let (on_kv_rpc, on_fullnode) = self.simulate_on_both(unresolved).await;
-        let on_kv_rpc = on_kv_rpc.unwrap_or_else(|status| panic!("{case}: kv-rpc: {status:?}"));
+        let (on_kv_rpc, on_fullnode) = self.simulate_on_all(unresolved).await;
         let on_fullnode =
             on_fullnode.unwrap_or_else(|status| panic!("{case}: fullnode: {status:?}"));
-        assert_eq!(
-            succeeded(&on_kv_rpc),
-            succeeded(&on_fullnode),
-            "{case}: kv-rpc {on_kv_rpc:?}, fullnode {on_fullnode:?}"
-        );
-
         let fullnode_transaction = resolved_transaction(&on_fullnode);
-        let mut kv_rpc_transaction = resolved_transaction(&on_kv_rpc);
         let TransactionExpiration::ValidDuring {
             chain,
             nonce: fullnode_nonce,
@@ -301,15 +365,30 @@ impl SimulatingCluster {
             panic!("{case}: expected a ValidDuring expiration: {fullnode_transaction:?}");
         };
         assert_eq!(*chain, self.onchain.get_chain_identifier(), "{case}");
-        let TransactionExpiration::ValidDuring { nonce, .. } = kv_rpc_transaction.expiration_mut()
-        else {
-            panic!("{case}: expected a ValidDuring expiration: {kv_rpc_transaction:?}");
-        };
-        *nonce = *fullnode_nonce;
-        assert_eq!(
-            kv_rpc_transaction, fullnode_transaction,
-            "{case}: resolved transaction"
-        );
+
+        for answer in on_kv_rpc {
+            let setting = answer.setting;
+            let on_kv_rpc = answer.expect_simulation(case);
+            assert_eq!(
+                succeeded(&on_kv_rpc),
+                succeeded(&on_fullnode),
+                "{case}: kv-rpc with {setting} {on_kv_rpc:?}, fullnode {on_fullnode:?}"
+            );
+            let mut kv_rpc_transaction = resolved_transaction(&on_kv_rpc);
+            let TransactionExpiration::ValidDuring { nonce, .. } =
+                kv_rpc_transaction.expiration_mut()
+            else {
+                panic!(
+                    "{case}: kv-rpc with {setting}: expected a ValidDuring expiration: \
+                     {kv_rpc_transaction:?}"
+                );
+            };
+            *nonce = *fullnode_nonce;
+            assert_eq!(
+                kv_rpc_transaction, fullnode_transaction,
+                "{case}: transaction resolved by kv-rpc with {setting}"
+            );
+        }
 
         let response = self
             .assert_simulates_alike(
@@ -523,21 +602,29 @@ fn return_value(result: &CommandResult) -> Vec<u8> {
         .to_vec()
 }
 
-/// Asserts that `status` is kv-rpc's refusal to select gas coins: `Unimplemented` /
+/// Asserts that each of `answers` is kv-rpc's refusal to select gas coins: `Unimplemented` /
 /// `NOT_SERVED_HERE` with cause `no_rpc_indexes`.
-fn assert_cannot_select_coins(status: &tonic::Status) {
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
-    let error_info = error_info(status);
-    assert_eq!(
-        error_info.reason,
-        ErrorReason::NotServedHere.as_str_name(),
-        "{status:?}"
-    );
-    assert_eq!(
-        error_info.metadata.get("cause").map(String::as_str),
-        Some("no_rpc_indexes"),
-        "{status:?}"
-    );
+fn assert_cannot_select_coins(case: &str, answers: Vec<KvRpcAnswer>) {
+    for answer in answers {
+        let setting = answer.setting;
+        let status = answer.expect_refusal(case);
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unimplemented,
+            "{case}: kv-rpc with {setting}: {status:?}"
+        );
+        let error_info = error_info(&status);
+        assert_eq!(
+            error_info.reason,
+            ErrorReason::NotServedHere.as_str_name(),
+            "{case}: kv-rpc with {setting}: {status:?}"
+        );
+        assert_eq!(
+            error_info.metadata.get("cause").map(String::as_str),
+            Some("no_rpc_indexes"),
+            "{case}: kv-rpc with {setting}: {status:?}"
+        );
+    }
 }
 
 /// Adds a call to `function` in `module` of `package` with `arguments` to `builder`, and returns
@@ -587,20 +674,26 @@ async fn simulates_object_transactions_as_the_fullnode_simulates_them() {
 
     // kv-rpc names the chain the fullnode serves, which coin reservations and `ValidDuring`
     // expirations encode.
-    let service_info = cluster
-        .kv_rpc()
-        .ledger_client()
-        .get_service_info(GetServiceInfoRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        service_info.chain_id,
-        Some(
-            CheckpointDigest::new(*cluster.onchain.get_chain_identifier().as_bytes())
-                .base58_encode()
-        ),
-    );
+    for (setting, url) in [
+        ("read cache off", cluster.uncached_kv_rpc_url()),
+        ("read cache on", cluster.cached_kv_rpc_url()),
+    ] {
+        let service_info = Client::new(url)
+            .unwrap()
+            .ledger_client()
+            .get_service_info(GetServiceInfoRequest::default())
+            .await
+            .unwrap_or_else(|status| panic!("kv-rpc with {setting}: {status:?}"))
+            .into_inner();
+        assert_eq!(
+            service_info.chain_id,
+            Some(
+                CheckpointDigest::new(*cluster.onchain.get_chain_identifier().as_bytes())
+                    .base58_encode()
+            ),
+            "kv-rpc with {setting}"
+        );
+    }
 
     // A `Table<u64, u64>` with entries 1 and 2, owned by the sender. Each entry is a dynamic field
     // that a simulation reads at the checkpoint kv-rpc serves.
@@ -653,12 +746,15 @@ async fn simulates_object_transactions_as_the_fullnode_simulates_them() {
     // fullnode suggests.
     let mut every_field = request(&transfer);
     every_field.read_mask = None;
-    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_both(&every_field).await;
-    let on_kv_rpc = on_kv_rpc.expect("kv-rpc renders every field");
+    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_all(&every_field).await;
     let mut on_fullnode = on_fullnode.expect("the fullnode renders every field");
-    assert_eq!(on_kv_rpc.suggested_gas_price, None, "{on_kv_rpc:?}");
     on_fullnode.suggested_gas_price = None;
-    assert_same_simulation("transfer with every field", &on_kv_rpc, &on_fullnode);
+    for answer in on_kv_rpc {
+        let case = format!("transfer with every field, kv-rpc with {}", answer.setting);
+        let on_kv_rpc = answer.expect_simulation("transfer with every field");
+        assert_eq!(on_kv_rpc.suggested_gas_price, None, "{case}: {on_kv_rpc:?}");
+        assert_same_simulation(&case, &on_kv_rpc, &on_fullnode);
+    }
 
     // Moves entry 1 to key 3, and returns whether entry 2 exists and the table's length.
     let mut builder = ProgrammableTransactionBuilder::new();
@@ -1051,6 +1147,28 @@ async fn refuses_deleted_inputs_and_coin_selection() {
     let [(deleted, _)] = created[..] else {
         panic!("expected one created coin: {created:?}");
     };
+
+    // Simulations that read the coin while it exists, by reference and by ID, leave it in the read
+    // cache. The simulations after the merge fail if kv-rpc still answers from those entries.
+    let mut builder = ProgrammableTransactionBuilder::new();
+    let coin = builder.obj(ObjectArg::ImmOrOwnedObject(deleted)).unwrap();
+    builder.transfer_arg(sender, coin);
+    let transfer_existing = cluster.transaction(builder.finish()).await;
+    for (case, request) in [
+        ("an input before its deletion", request(&transfer_existing)),
+        (
+            "an input to resolve before its deletion",
+            with_gas_payment(
+                unresolved_request(&transfer_existing),
+                &[cluster.gas_coin().await],
+                full_reference,
+            ),
+        ),
+    ] {
+        let response = cluster.assert_simulates_alike(case, &request).await;
+        assert!(succeeded(&response), "{case}: {response:?}");
+    }
+
     let mut builder = ProgrammableTransactionBuilder::new();
     let coin = builder.obj(ObjectArg::ImmOrOwnedObject(deleted)).unwrap();
     builder.command(Command::MergeCoins(Argument::GasCoin, vec![coin]));
@@ -1064,18 +1182,25 @@ async fn refuses_deleted_inputs_and_coin_selection() {
     // The merge consumed the coin's last version. A fullnode reads a consumed version until it
     // prunes it, so it simulates the transfer. kv-rpc reads an owned input only at the object's
     // version at the served checkpoint, where the coin no longer exists.
-    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_both(&request(&transfer_deleted)).await;
+    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_all(&request(&transfer_deleted)).await;
     let on_fullnode = on_fullnode.expect("the fullnode reads the consumed version");
     assert!(succeeded(&on_fullnode), "{on_fullnode:?}");
-    let status = on_kv_rpc.expect_err("kv-rpc finds no coin at the served checkpoint");
-    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
-    assert!(
-        status.message().contains(&format!(
-            "Could not find the referenced object {}",
-            deleted.0
-        )),
-        "{status:?}"
-    );
+    for answer in on_kv_rpc {
+        let setting = answer.setting;
+        let status = answer.expect_refusal("a deleted input");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "kv-rpc with {setting}: {status:?}"
+        );
+        assert!(
+            status.message().contains(&format!(
+                "Could not find the referenced object {}",
+                deleted.0
+            )),
+            "kv-rpc with {setting}: {status:?}"
+        );
+    }
     cluster
         .assert_refuses_alike(
             "a deleted input to resolve",
@@ -1089,12 +1214,10 @@ async fn refuses_deleted_inputs_and_coin_selection() {
 
     // The sender owns coins and has no address balance.
     let tx_data = TransactionData::new_programmable(sender, vec![], u64_max(), 0, 0);
-    let (on_kv_rpc, on_fullnode) = cluster
-        .simulate_on_both(&unresolved_request(&tx_data))
-        .await;
+    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_all(&unresolved_request(&tx_data)).await;
     let on_fullnode = on_fullnode.expect("the fullnode selects the sender's coins");
     assert!(succeeded(&on_fullnode), "{on_fullnode:?}");
-    assert_cannot_select_coins(&on_kv_rpc.expect_err("kv-rpc cannot select coins"));
+    assert_cannot_select_coins("a sender with coins", on_kv_rpc);
 
     // `option::destroy_some` on `None` aborts. For a sender with no coins and no address balance,
     // the fullnode finds no coins to pay with and reports the abort, and kv-rpc refuses to look
@@ -1116,9 +1239,7 @@ async fn refuses_deleted_inputs_and_coin_selection() {
         0,
         0,
     );
-    let (on_kv_rpc, on_fullnode) = cluster
-        .simulate_on_both(&unresolved_request(&tx_data))
-        .await;
+    let (on_kv_rpc, on_fullnode) = cluster.simulate_on_all(&unresolved_request(&tx_data)).await;
     let on_fullnode = on_fullnode.expect_err("the transaction aborts");
     assert_eq!(
         on_fullnode.code(),
@@ -1130,5 +1251,5 @@ async fn refuses_deleted_inputs_and_coin_selection() {
         ErrorReason::TransactionExecutionFailed.as_str_name(),
         "{on_fullnode:?}"
     );
-    assert_cannot_select_coins(&on_kv_rpc.expect_err("kv-rpc cannot select coins"));
+    assert_cannot_select_coins("a sender without coins", on_kv_rpc);
 }

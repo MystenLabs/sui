@@ -87,6 +87,7 @@ use crate::KvRpcServer;
 use crate::ServerConfig;
 use crate::SimulateTransactionConfig;
 use crate::StagesConfig;
+use crate::WatermarkSource;
 use crate::clever_error::CleverErrorResolver;
 use crate::clever_error::ExecutedAt;
 use crate::clever_error::testing::clever_abort_code;
@@ -623,7 +624,7 @@ async fn refuses_an_invalid_request_before_reading_the_served_height() {
     let simulate = |request| {
         fixture.service().simulate(
             Err(RpcError::new(tonic::Code::Unavailable, "no served height")),
-            fixture.server.limited_client("Test"),
+            fixture.server.limited_client("Test", None),
             fixture.server.package_resolver.package_store().clone(),
             None,
             request,
@@ -862,13 +863,14 @@ async fn backend_reads_fail_once_the_snapshot_is_poisoned() {
         1 << 26,
         &Registry::new(),
     ));
+    let served = ServedHeight {
+        checkpoint: SERVED_CHECKPOINT,
+        epoch: 0,
+    };
     let (store, epoch) = simulator
         .snapshot(
-            fixture.server.limited_client("Test"),
-            ServedHeight {
-                checkpoint: SERVED_CHECKPOINT,
-                epoch: 0,
-            },
+            fixture.server.limited_client("Test", Some(served)),
+            served,
             ReadLimits {
                 read_timeout: Duration::from_secs(10),
                 deadline: Instant::now() + Duration::from_secs(60),
@@ -1112,9 +1114,9 @@ async fn a_simulation_that_outlives_its_request_records_its_failure() {
 async fn start_service_refuses_an_invalid_simulation_config() {
     let fixture = Fixture::new(OBJECTS_V2, None).await;
 
-    let Err(error) = fixture
-        .server
-        .clone()
+    let mut server = fixture.server.clone();
+    server.watermark_source = WatermarkSource::Bigtable;
+    let Err(error) = server
         .start_service(
             local_address(),
             ServerConfig {
@@ -1245,13 +1247,17 @@ async fn an_estimation_failure_renders_its_clever_error() {
     let ExecutionStatus::Failure(failure) = move_abort(package.id(), clever_abort_code()) else {
         panic!("a Move abort is a failure");
     };
+    let served = ServedHeight {
+        checkpoint: SERVED_CHECKPOINT,
+        epoch: 0,
+    };
     let clever_errors = CleverErrorResolver::new(
-        fixture.server.limited_client("Test"),
+        fixture.server.limited_client("Test", Some(served)),
         fixture.server.package_resolver.clone(),
     );
     let executed_at = ExecutedAt {
-        checkpoint: Some(SERVED_CHECKPOINT),
-        epoch: 0,
+        checkpoint: Some(served.checkpoint),
+        epoch: served.epoch,
     };
 
     let status = tonic::Status::from(
@@ -1302,9 +1308,9 @@ async fn start_service_serves_simulations_on_both_listeners() {
     );
     let primary = local_address();
     let plaintext = local_address();
-    let _service = fixture
-        .server
-        .clone()
+    let mut server = fixture.server.clone();
+    server.watermark_source = WatermarkSource::Bigtable;
+    let _service = server
         .start_service(
             primary,
             ServerConfig {

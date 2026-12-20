@@ -16,7 +16,12 @@
 //!   from `objects_v2`.
 //! - A version is visible only if it is at or below the object's version at C. A version written
 //!   after C can name children and packages that BigTable does not hold yet.
-//! - A child read clamps the VM's version bound to the child's version at C.
+//! - A row of `objects_v2` read by its version is read without a bound, and the store then treats
+//!   a row that a checkpoint above C wrote as absent. The row of a version never changes once
+//!   written, so the kvstore client's read cache can serve one row to requests at every C. A
+//!   bound in the read itself would limit the cached row to requests at the same C.
+//! - A child read clamps the VM's version bound to the child's version at C. The search for the
+//!   newest row at or below a version carries C to BigTable, because its answer depends on C.
 //! - A system package is read at its version at C. A user package is read at C, and a process-wide
 //!   cache serves it to later requests at or above a checkpoint where it existed (see
 //!   [`super::package_cache`]).
@@ -72,6 +77,7 @@ use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
 use sui_kvstore::ObjectStatus;
 use sui_kvstore::tables::objects::ObjectVersionRow;
+use sui_kvstore::tables::objects_v2::ObjectsV2Row;
 use sui_rpc_api::RpcError;
 use sui_types::SUI_ACCUMULATOR_ROOT_OBJECT_ID;
 use sui_types::accumulator_root::AccumulatorObjId;
@@ -369,21 +375,22 @@ impl SnapshotStore {
         }
         inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
         // Each row is cached as it arrives, so the rows before a row that does not decode, or
-        // before `until`, stay cached.
+        // before `until`, stay cached. A row written after C is left out, as a missing row is.
         let read_rows = async {
             let mut rows = inner
                 .client
-                .get_objects_v2_rows_stream(unread, Some(checkpoint), true)
+                .get_objects_v2_rows_stream(unread, None, true)
                 .await?;
             while let Some(row) = rows.next().await {
                 let decoded = row
                     .map_err(|error| error.to_string())
-                    .and_then(|(key, row)| match Row::from_read(row.row) {
+                    .and_then(|(key, row)| match Row::visible_at(row, checkpoint) {
                         Ok(row) => Ok((key, row)),
                         Err(error) => Err(format!("{}@{}: {error}", key.0, key.1)),
                     });
                 match decoded {
-                    Ok((key, row)) => {
+                    Ok((_, None)) => {}
+                    Ok((key, Some(row))) => {
                         found.extend(row.clone().into_live());
                         inner
                             .rows
@@ -596,6 +603,17 @@ impl From<Poisoned> for RpcError {
 }
 
 impl Row {
+    /// `read`, a row read with its contents, if it was written by the end of `checkpoint`.
+    fn visible_at(
+        read: ObjectsV2Row,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<Self>, RpcError> {
+        if read.checkpoint > checkpoint {
+            return Ok(None);
+        }
+        Self::from_read(read.row).map(Some)
+    }
+
     fn from_read(row: ObjectVersionRow) -> Result<Self, RpcError> {
         match row {
             ObjectVersionRow::Live(Some(object)) => Ok(Row::Live(object)),
@@ -719,14 +737,14 @@ impl BlockingSnapshot<'_> {
             async {
                 let rows: Vec<_> = inner
                     .client
-                    .get_objects_v2_rows_stream(vec![key], Some(inner.checkpoint), true)
+                    .get_objects_v2_rows_stream(vec![key], None, true)
                     .await?
                     .try_collect()
                     .await?;
-                rows.into_iter()
-                    .find(|(found, _)| *found == key)
-                    .map(|(_, row)| Row::from_read(row.row))
-                    .transpose()
+                match rows.into_iter().find(|(found, _)| *found == key) {
+                    Some((_, row)) => Row::visible_at(row, inner.checkpoint),
+                    None => Ok(None),
+                }
             },
         )?;
         inner

@@ -47,6 +47,7 @@ use sui_indexer_alt_reader::system_package_task::SystemPackageTaskArgs;
 use sui_kv_rpc::ExecuteTransactionConfig;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::KvRpcServer;
+use sui_kv_rpc::ReadCacheConfig;
 use sui_kvstore::ALL_PIPELINE_NAMES;
 use sui_kvstore::ALPHA_PIPELINE_NAMES;
 use sui_kvstore::BigTableClient;
@@ -138,6 +139,10 @@ pub struct OffchainCluster {
     /// `OffchainClusterConfig::kv_rpc_plaintext_listener` is set.
     kv_rpc_plaintext_listen_address: Option<SocketAddr>,
 
+    /// The address the second kv-rpc server is listening on, when
+    /// `OffchainClusterConfig::kv_rpc_with_read_cache` is set.
+    kv_rpc_with_read_cache_listen_address: Option<SocketAddr>,
+
     /// Read access to BigTable.
     bigtable_client: BigTableClient,
 
@@ -186,6 +191,11 @@ pub struct OffchainClusterConfig {
     /// (`sui_kv_rpc::ServerConfig::plaintext_address`), reachable via
     /// `kv_rpc_plaintext_url`, for tests that exercise it directly.
     pub kv_rpc_plaintext_listener: bool,
+    /// When set, a second kv-rpc server reads the same BigTable tables through this read cache,
+    /// reachable via `OffchainCluster::kv_rpc_with_read_cache_url`. It takes every other setting
+    /// from `kv_rpc_config`, whose own `bigtable_read_cache` applies to the first server only, so
+    /// a test can send one request to both and compare the answers.
+    pub kv_rpc_with_read_cache: Option<ReadCacheConfig>,
 }
 
 impl FullCluster {
@@ -418,6 +428,7 @@ impl OffchainCluster {
             kv_rpc_config,
             bt_pipeline_layer,
             kv_rpc_plaintext_listener,
+            kv_rpc_with_read_cache,
         }: OffchainClusterConfig,
         registry: &prometheus::Registry,
     ) -> anyhow::Result<Self> {
@@ -434,6 +445,12 @@ impl OffchainCluster {
         let kv_rpc_plaintext_address = kv_rpc_plaintext_listener.then(|| {
             let port = get_available_port();
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        });
+
+        let kv_rpc_with_read_cache = kv_rpc_with_read_cache.map(|read_cache| {
+            let port = get_available_port();
+            let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            (address, read_cache)
         });
 
         let database = TempDb::new().context("Failed to create database")?;
@@ -490,11 +507,14 @@ impl OffchainCluster {
             ..Default::default()
         };
 
+        let kv_rpc_with_read_cache_listen_address =
+            kv_rpc_with_read_cache.as_ref().map(|(address, _)| *address);
         let (bigtable_client, bigtable_emulator, archival_service, bigtable_pipelines) =
             start_archival(
                 client_args.clone(),
                 kv_rpc_address,
                 kv_rpc_plaintext_address,
+                kv_rpc_with_read_cache,
                 kv_rpc_config,
                 bt_pipeline_layer,
                 registry,
@@ -537,6 +557,7 @@ impl OffchainCluster {
             graphql_listen_address,
             kv_rpc_listen_address: kv_rpc_address,
             kv_rpc_plaintext_listen_address: kv_rpc_plaintext_address,
+            kv_rpc_with_read_cache_listen_address,
             bigtable_client,
             db,
             pipelines,
@@ -575,6 +596,13 @@ impl OffchainCluster {
     /// `OffchainClusterConfig::kv_rpc_plaintext_listener` was set.
     pub fn kv_rpc_plaintext_url(&self) -> Option<Url> {
         let address = self.kv_rpc_plaintext_listen_address?;
+        Some(Url::parse(&format!("http://{address}/")).expect("Failed to parse RPC URL"))
+    }
+
+    /// The URL to send requests to the second kv-rpc server, when
+    /// `OffchainClusterConfig::kv_rpc_with_read_cache` was set.
+    pub fn kv_rpc_with_read_cache_url(&self) -> Option<Url> {
+        let address = self.kv_rpc_with_read_cache_listen_address?;
         Some(Url::parse(&format!("http://{address}/")).expect("Failed to parse RPC URL"))
     }
 
@@ -775,38 +803,17 @@ impl OffchainCluster {
         .await
     }
 
-    /// Waits until kv-rpc's `GetServiceInfo` height, the lowest watermark of every pipeline it
-    /// serves and so a height every method has reached, is at least the given `checkpoint`, or
-    /// the `timeout` is reached (an error). kv-rpc refreshes those watermarks in the background,
-    /// so the height can trail the BigTable watermark rows.
+    /// Waits until the `GetServiceInfo` height of every kv-rpc server in the cluster, the lowest
+    /// watermark of every pipeline a server serves and so a height every method has reached, is at
+    /// least the given `checkpoint`, or the `timeout` is reached (an error). kv-rpc refreshes those
+    /// watermarks in the background, so the height can trail the BigTable watermark rows.
     pub async fn wait_for_kv_rpc(&self, checkpoint: u64, timeout: Duration) -> Result<(), Elapsed> {
-        let url = self.kv_rpc_url().to_string();
+        let urls = std::iter::once(self.kv_rpc_url()).chain(self.kv_rpc_with_read_cache_url());
         tokio::time::timeout(timeout, async move {
-            let mut interval = interval(Duration::from_millis(200));
-            let mut client = None;
-            loop {
-                interval.tick().await;
-                if client.is_none() {
-                    client =
-                        rpc::v2::ledger_service_client::LedgerServiceClient::connect(url.clone())
-                            .await
-                            .ok();
-                }
-                let Some(client) = client.as_mut() else {
-                    continue;
-                };
-                if client
-                    .get_service_info(rpc::v2::GetServiceInfoRequest::default())
-                    .await
-                    .is_ok_and(|response| {
-                        response
-                            .into_inner()
-                            .checkpoint_height
-                            .is_some_and(|cp| cp >= checkpoint)
-                    })
-                {
-                    break;
-                }
+            // No server's height goes down here, so waiting for one server after another ends
+            // with every server at `checkpoint`.
+            for url in urls {
+                wait_for_service_info_height(url, checkpoint).await;
             }
         })
         .await
@@ -856,6 +863,7 @@ impl Default for OffchainClusterConfig {
             kv_rpc_config: KvRpcConfig::default(),
             bt_pipeline_layer: PipelineLayer::default(),
             kv_rpc_plaintext_listener: false,
+            kv_rpc_with_read_cache: None,
         }
     }
 }
@@ -921,10 +929,43 @@ pub async fn write_checkpoint(path: &Path, checkpoint: Checkpoint) -> anyhow::Re
     Ok(())
 }
 
+/// Waits until the kv-rpc server at `url` reports a `GetServiceInfo` height of at least
+/// `checkpoint`.
+async fn wait_for_service_info_height(url: Url, checkpoint: u64) {
+    let mut interval = interval(Duration::from_millis(200));
+    let mut client = None;
+    loop {
+        interval.tick().await;
+        if client.is_none() {
+            client = rpc::v2::ledger_service_client::LedgerServiceClient::connect(url.to_string())
+                .await
+                .ok();
+        }
+        let Some(client) = client.as_mut() else {
+            continue;
+        };
+        if client
+            .get_service_info(rpc::v2::GetServiceInfoRequest::default())
+            .await
+            .is_ok_and(|response| {
+                response
+                    .into_inner()
+                    .checkpoint_height
+                    .is_some_and(|cp| cp >= checkpoint)
+            })
+        {
+            break;
+        }
+    }
+}
+
 /// Start the archival stack: BigTable emulator, BigTable indexer, and sui-kv-rpc. Returns the
 /// pipelines the BigTable indexer runs. If `kv_rpc_config` enables `ExecuteTransaction` or
 /// `SimulateTransaction`, kv-rpc starts once the indexer has written the genesis checkpoint (and
 /// the genesis epoch, for `ExecuteTransaction`), and this returns once kv-rpc serves a checkpoint.
+///
+/// `kv_rpc_with_read_cache` holds the address and the read cache of a second kv-rpc server, which
+/// reads the same emulator and otherwise follows `kv_rpc_config` too.
 ///
 /// With `enable-objects-v2`, kv-rpc reads no object from the `objects` table, so the indexer
 /// leaves out the pipelines that write that table, as a deployment that has dropped it does. A
@@ -933,6 +974,7 @@ async fn start_archival(
     client_args: ClientArgs,
     kv_rpc_address: SocketAddr,
     kv_rpc_plaintext_address: Option<SocketAddr>,
+    kv_rpc_with_read_cache: Option<(SocketAddr, ReadCacheConfig)>,
     kv_rpc_config: KvRpcConfig,
     bt_pipeline_layer: PipelineLayer,
     registry: &prometheus::Registry,
@@ -1010,15 +1052,70 @@ async fn start_archival(
         ChainIdentifier::default()
     };
 
+    // The transaction driver reads its validators from the `epochs` table when it starts. A kv-rpc
+    // that follows indexer watermark streams has no served height until it starts, so this waits
+    // for the genesis row itself rather than for kv-rpc to be ready.
+    if kv_rpc_config.enable_execute_transaction() {
+        tokio::time::timeout(
+            KV_RPC_READY_TIMEOUT,
+            wait_for_genesis_epoch(bigtable_client.clone()),
+        )
+        .await
+        .context(
+            "the indexer did not write the genesis epoch, so kv-rpc's driver cannot start",
+        )??;
+    }
+
+    let mut service = bt_indexer_service.merge(
+        start_kv_rpc(
+            emulator.host(),
+            chain_id,
+            &kv_rpc_config,
+            kv_rpc_config.read_cache(),
+            kv_rpc_address,
+            kv_rpc_plaintext_address,
+        )
+        .await?,
+    );
+    if let Some((address, read_cache)) = kv_rpc_with_read_cache {
+        service = service.merge(
+            start_kv_rpc(
+                emulator.host(),
+                chain_id,
+                &kv_rpc_config,
+                read_cache,
+                address,
+                None,
+            )
+            .await
+            .context("Failed to start the second kv-rpc, which has a read cache")?,
+        );
+    }
+
+    Ok((bigtable_client, emulator, service, pipelines))
+}
+
+/// Starts a kv-rpc server on `address`, and on `plaintext_address` if set, that serves the chain
+/// `chain_id` from the BigTable emulator at `emulator_host`. The server reads through
+/// `read_cache`, and follows `kv_rpc_config` for everything else. If `kv_rpc_config` enables
+/// `ExecuteTransaction` or `SimulateTransaction`, this returns once the server serves a checkpoint.
+async fn start_kv_rpc(
+    emulator_host: &str,
+    chain_id: ChainIdentifier,
+    kv_rpc_config: &KvRpcConfig,
+    read_cache: ReadCacheConfig,
+    address: SocketAddr,
+    plaintext_address: Option<SocketAddr>,
+) -> anyhow::Result<Service> {
     // The indexer writes both bitmap schemas; kv-rpc reads the v2 tables.
     let mut ledger_history = kv_rpc_config.ledger_history();
     ledger_history.bitmap_schema = Some(BitmapSchema::V2);
     let kv_rpc_server = KvRpcServer::new_local_with_config(
-        emulator.host().to_string(),
+        emulator_host.to_string(),
         INSTANCE_ID.to_string(),
         chain_id,
         None,
-        kv_rpc_config.read_cache(),
+        read_cache,
         ledger_history,
         kv_rpc_config.request_bigtable_concurrency(),
         kv_rpc_config.monotonic_read_wait_timeout(),
@@ -1029,32 +1126,21 @@ async fn start_archival(
     .await
     .context("Failed to create KvRpcServer")?;
 
-    // The transaction driver reads its validators from the `epochs` table when it starts. A kv-rpc
-    // that follows indexer watermark streams has no served height until it starts, so this waits
-    // for the genesis row itself rather than for kv-rpc to be ready.
-    let execute_transaction = if kv_rpc_config.enable_execute_transaction() {
-        tokio::time::timeout(
-            KV_RPC_READY_TIMEOUT,
-            wait_for_genesis_epoch(bigtable_client.clone()),
-        )
-        .await
-        .context(
-            "the indexer did not write the genesis epoch, so kv-rpc's driver cannot start",
-        )??;
-        Some(ExecuteTransactionConfig {
-            finality_timeout: kv_rpc_config.execute_transaction_finality_timeout(),
-        })
-    } else {
-        None
-    };
+    let execute_transaction =
+        kv_rpc_config
+            .enable_execute_transaction()
+            .then(|| ExecuteTransactionConfig {
+                finality_timeout: kv_rpc_config.execute_transaction_finality_timeout(),
+            });
     let simulate_transaction = kv_rpc_config.simulate_transaction_config();
+    let serves_transactions = execute_transaction.is_some() || simulate_transaction.is_some();
 
     let health = kv_rpc_server.health();
     let kv_rpc_service = kv_rpc_server
         .start_service(
-            kv_rpc_address,
+            address,
             sui_kv_rpc::ServerConfig {
-                plaintext_address: kv_rpc_plaintext_address,
+                plaintext_address,
                 execute_transaction,
                 simulate_transaction,
                 ..Default::default()
@@ -1076,8 +1162,7 @@ async fn start_archival(
         .context("kv-rpc did not serve a checkpoint")?;
     }
 
-    let service = bt_indexer_service.merge(kv_rpc_service);
-    Ok((bigtable_client, emulator, service, pipelines))
+    Ok(kv_rpc_service)
 }
 
 /// Waits until `client`'s `checkpoints` table has the genesis checkpoint's summary, and returns

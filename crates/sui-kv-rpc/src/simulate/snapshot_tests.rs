@@ -13,6 +13,7 @@ use move_binary_format::file_format::basic_test_module;
 use move_core_types::account_address::AccountAddress;
 use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
+use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_kvstore::ObjectStatus;
 use sui_kvstore::tables::object_versions_by_checkpoint;
 use sui_kvstore::tables::objects;
@@ -68,7 +69,7 @@ const METHOD: &str = "simulate_transaction";
 pub(super) struct Fixture {
     pub(super) mock: MockBigtableServer,
     server: JoinHandle<()>,
-    client: BigTableClient,
+    client: sui_kvstore::BigTableClient,
     metrics: Arc<Metrics>,
     packages: Arc<PackageCache>,
 }
@@ -77,17 +78,34 @@ impl Fixture {
     pub(super) async fn new() -> Self {
         let mock = MockBigtableServer::new();
         let (addr, server) = mock.start().await.expect("start mock BigTable");
-        let inner = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
+        let client = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
             .await
             .expect("connect to mock BigTable");
         let (metrics, _registry) = Metrics::for_testing();
         Self {
             mock,
             server,
-            client: BigTableClient::new(inner, 4, metrics.clone(), METHOD),
+            client,
             metrics,
             packages: Arc::new(PackageCache::new(1 << 20)),
         }
+    }
+
+    /// [`Self::new`], whose requests share a BigTable read cache, on a replica whose pipelines
+    /// have all written through the checkpoint after [`CHECKPOINT`].
+    async fn with_read_cache() -> Self {
+        let mut fixture = Self::new().await;
+        fixture.client = fixture
+            .client
+            .clone()
+            .with_read_cache(64 << 20)
+            .with_cache_progress(|_| {
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: CHECKPOINT + 1,
+                    ..Default::default()
+                })
+            });
+        fixture
     }
 
     /// A snapshot at [`CHECKPOINT`] for a new request, which shares the process's package cache.
@@ -106,8 +124,10 @@ impl Fixture {
     }
 
     fn store_with(&self, checkpoint: u64, limits: ReadLimits) -> SnapshotStore {
+        // As the server builds a request's client.
+        let client = self.client.clone().with_point_read_bound(checkpoint);
         SnapshotStore::new(
-            self.client.clone(),
+            BigTableClient::new(client, 4, self.metrics.clone(), METHOD),
             checkpoint,
             self.packages.clone(),
             limits,
@@ -127,6 +147,16 @@ impl Fixture {
         let calls = self.mock.read_rows_calls().await;
         self.mock.clear_read_rows_calls().await;
         calls.into_iter().map(|call| call.table).collect()
+    }
+
+    /// The number of `ReadRows` calls on `objects_v2` since the last call to this method or to
+    /// [`Self::tables_read`].
+    async fn object_row_reads(&self) -> usize {
+        self.tables_read()
+            .await
+            .iter()
+            .filter(|table| *table == objects_v2::NAME)
+            .count()
     }
 }
 
@@ -1580,6 +1610,105 @@ async fn the_prefetch_reads_nothing_past_the_deadline() {
             (counts.prefetch(), counts.prefetch_failures()),
             (1, 1),
             "{case}"
+        );
+    }
+}
+
+/// With the read cache on, a request reads the row of an unchanged object from the cache that a
+/// request at an earlier checkpoint filled, whether it prefetches the row or blocks on it.
+#[tokio::test]
+async fn the_read_cache_serves_an_unchanged_row_at_every_checkpoint() {
+    for prefetch in [false, true] {
+        let fixture = Fixture::with_read_cache().await;
+        let unchanged = object(ObjectID::random(), 1, Owner::AddressOwner(SuiAddress::ZERO));
+        insert_live(&fixture.mock, 1, &unchanged).await;
+        let id = unchanged.id();
+
+        for (checkpoint, row_reads) in [(CHECKPOINT, 1), (CHECKPOINT + 1, 0)] {
+            let store = fixture.store_at(checkpoint);
+            let found = if prefetch {
+                store.prefetch([id], later()).await.pop()
+            } else {
+                store
+                    .run_blocking(move |snapshot| snapshot.get_object(&id))
+                    .await
+                    .unwrap()
+            };
+
+            let case = format!("prefetch: {prefetch}, checkpoint: {checkpoint}");
+            assert_eq!(found.as_ref(), Some(&unchanged), "{case}");
+            assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
+        }
+    }
+}
+
+/// A row written after the checkpoint is absent, with the read cache off and on, whether the
+/// request prefetches the row or blocks on it, and even if a request at a later checkpoint has
+/// put the row in the cache.
+#[tokio::test]
+async fn a_row_written_after_the_checkpoint_is_absent() {
+    for (read_cache, read_later_first) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!("read cache: {read_cache}, read later first: {read_later_first}");
+        let fixture = if read_cache {
+            Fixture::with_read_cache().await
+        } else {
+            Fixture::new().await
+        };
+        let owner = Owner::AddressOwner(SuiAddress::ZERO);
+        let visible = object(ObjectID::random(), 1, owner.clone());
+        insert_live(&fixture.mock, CHECKPOINT, &visible).await;
+        // A request reads a row by its version only if the version index names that version or a
+        // newer one at its checkpoint. The index here names version 2 one checkpoint before
+        // `objects_v2` has either version, so that the reads reach rows written after it.
+        let id = ObjectID::random();
+        for at in [1, 2] {
+            insert_live(
+                &fixture.mock,
+                CHECKPOINT + 1,
+                &object(id, at, owner.clone()),
+            )
+            .await;
+        }
+        insert_version_only(&fixture.mock, id, CHECKPOINT, 2).await;
+        let visible_id = visible.id();
+        if read_later_first {
+            let found = fixture
+                .store_at(CHECKPOINT + 1)
+                .run_blocking(move |snapshot| {
+                    [(id, 1), (id, 2), (visible_id, 1)]
+                        .map(|(id, at)| snapshot.get_object_by_key(&id, version(at)).is_some())
+                })
+                .await
+                .unwrap();
+            assert_eq!(found, [true; 3], "{case}");
+        }
+        fixture.tables_read().await;
+        let row_reads = if read_cache && read_later_first { 0 } else { 1 };
+
+        let blocking = fixture
+            .read(move |snapshot| snapshot.get_object_by_key(&id, version(1)))
+            .await
+            .expect("a row written after the checkpoint is not a failed read");
+        assert_eq!(blocking, None, "{case}");
+        assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
+
+        let store = fixture.store();
+        let counts = store.counts();
+        let prefetched = store.prefetch([id, visible_id], later()).await;
+        assert_eq!(prefetched, [visible], "{case}");
+        assert_eq!(counts.prefetch_failures(), 0, "{case}");
+        assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
+
+        // The prefetch left the row out of the request's caches, so the request finds that
+        // `objects_v2` has no row for the version that the index names.
+        let (absent, error) =
+            run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
+        assert!(absent, "{case}");
+        assert!(
+            error.to_string().contains("object_versions_by_checkpoint"),
+            "{case}: {error}"
         );
     }
 }
