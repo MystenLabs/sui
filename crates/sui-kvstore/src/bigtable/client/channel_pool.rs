@@ -2794,19 +2794,16 @@ mod tests {
         // Channel 1 has more requests open than the error penalty adds, so the first attempt
         // goes to channel 0, which never sends response headers. Once that attempt is abandoned
         // channel 0 is again the least loaded, penalty included, so only avoiding the channel the
-        // attempt failed on sends the retry to channel 1; retrying on channel 0 would hang on the
-        // final attempt.
+        // attempt failed on sends the retry to channel 1; retrying on channel 0 would time out
+        // again and fail the read on the final attempt.
         let entries = entries(&pool);
         let busy: Vec<_> = (0..=pool.inner.config.max_rpcs_per_channel)
             .map(|_| InFlightGuard::new(entries[1].clone()))
             .collect();
-        let rows = tokio::time::timeout(
-            Duration::from_secs(10),
-            client.read_rows(read_rows_request(&[0, 1, 2]), TABLE),
-        )
-        .await
-        .expect("the retry went back to the stalled channel")
-        .unwrap();
+        let rows = client
+            .read_rows(read_rows_request(&[0, 1, 2]), TABLE)
+            .await
+            .expect("the retry went back to the stalled channel");
         drop(busy);
         assert_eq!(sorted_cells(rows), expected_rows(&[0, 1, 2]));
         let labels = |label| ["test", TABLE, label];
@@ -2825,6 +2822,49 @@ mod tests {
                 .all(|entry| entry.waiting.load(Ordering::Relaxed) == 0)
         );
         assert!(entries[0].is_penalized(Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn final_attempt_header_stall_fails_with_deadline_exceeded() {
+        let (mock, endpoint, _handle) = start_mock_server().await;
+        insert_rows(&mock, 2).await;
+        let registry = Registry::new();
+        let pool = fixed_size_pool(endpoint, 1, None, &registry).await;
+        let peers = channel_peers(&pool, &mock).await;
+        mock.stall_peer(peers[0]).await;
+
+        // The only channel never sends response headers, so every attempt, the final one
+        // included, ends at the gap timeout, with a single attempt as well.
+        for max_attempts in [1, 2] {
+            let mut client = BigTableClient::for_local_pool(pool.clone(), "test", "test", false)
+                .with_read_rows_retry(ReadRowsRetryConfig {
+                    gap_timeout: Duration::from_millis(200),
+                    max_attempts,
+                });
+            let kv_metrics = KvMetrics::new(&Registry::new());
+            client.metrics = Some(kv_metrics.clone());
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.read_rows(read_rows_request(&[0, 1]), TABLE),
+            )
+            .await
+            .expect("the final attempt waited past its gap timeout")
+            .unwrap_err();
+            let status = error.downcast_ref::<Status>().unwrap();
+            assert_eq!(status.code(), Code::DeadlineExceeded);
+            let labels = |label| ["test", TABLE, label];
+            let gap_timeouts = &kv_metrics.kv_bt_read_rows_gap_timeouts_total;
+            assert_eq!(
+                gap_timeouts.with_label_values(&labels("headers")).get(),
+                u64::from(max_attempts)
+            );
+            let retries = &kv_metrics.kv_bt_read_rows_retries_total;
+            assert_eq!(
+                retries.with_label_values(&labels("gap_timeout")).get(),
+                u64::from(max_attempts - 1)
+            );
+        }
+        assert_eq!(in_flight(&pool), vec![0]);
     }
 
     /// Whether a small read finishes on a one-channel pool with these HTTP/2 receive windows

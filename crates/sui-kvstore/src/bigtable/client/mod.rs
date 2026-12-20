@@ -1010,8 +1010,8 @@ impl BigTableClient {
     /// Streaming variant of `read_rows`. Returns rows as they arrive from the
     /// underlying gRPC stream rather than collecting into a Vec.
     ///
-    /// Each attempt is bounded by the client's [`ReadRowsRetryConfig`] gap timeout
-    /// (except the final attempt). An attempt that times out, is cancelled by a channel
+    /// Each attempt, the final one included, is bounded by the client's
+    /// [`ReadRowsRetryConfig`] gap timeout. An attempt that times out, is cancelled by a channel
     /// quarantine, fails with `Unavailable`, is refused by a GOAWAY from BigTable, is cut off by
     /// its connection failing, or is never sent because its connection closed is retried on
     /// another channel, resuming after the last row this stream yielded.

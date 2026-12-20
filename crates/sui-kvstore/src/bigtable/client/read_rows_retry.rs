@@ -45,13 +45,16 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
 pub struct ReadRowsRetryConfig {
     /// Longest the caller may wait, while it is waiting on the stream, for the next step of an
     /// attempt: the response headers, timed from when the request is issued, then each response
-    /// message. An attempt that exceeds it is abandoned and retried on another channel, and new
-    /// requests prefer other channels for a few seconds. The final attempt has no gap timeout,
-    /// so a read that is slow on the server still completes. The channel timeout still ends
-    /// every attempt's wait for response headers, so a stall before the headers is retried only
-    /// when the channel timeout is the longer of the two.
+    /// message. It bounds each wait, not the whole read, so a long read that keeps delivering
+    /// messages is never cut off. An attempt that exceeds it is abandoned, and new requests
+    /// prefer other channels for a few seconds. The abandoned attempt is retried on another
+    /// channel while attempts remain; otherwise the read fails with `DeadlineExceeded`, unless
+    /// every requested row was already delivered. The channel timeout
+    /// also ends every attempt's wait for response headers, so a stall before the headers is
+    /// retried only when the channel timeout is the longer of the two.
     pub gap_timeout: Duration,
-    /// Attempts per ReadRows call, including the first.
+    /// Attempts per ReadRows call, including the first. One attempt turns off retries; the gap
+    /// timeout still bounds it.
     pub max_attempts: u32,
 }
 
@@ -176,12 +179,9 @@ impl ResumableReadRows {
                 .insert(self.routing.clone());
             let mut client = self.client.clone();
             let response = client.read_rows(attempt_request);
-            let outcome = match self.gap_timeout() {
-                None => response.await.map_err(AttemptFailure::Status),
-                Some(gap_timeout) => match tokio::time::timeout(gap_timeout, response).await {
-                    Ok(response) => response.map_err(AttemptFailure::Status),
-                    Err(_) => Err(AttemptFailure::GapTimeout(WaitPhase::Headers)),
-                },
+            let outcome = match tokio::time::timeout(self.config.gap_timeout, response).await {
+                Ok(response) => response.map_err(AttemptFailure::Status),
+                Err(_) => Err(AttemptFailure::GapTimeout(WaitPhase::Headers)),
             };
             match outcome {
                 Ok(response) => return Ok(Some(response.into_inner())),
@@ -200,20 +200,16 @@ impl ResumableReadRows {
         )
     }
 
-    /// The current attempt's next message, bounded by the gap timeout unless this is the final
-    /// attempt. The timeout only runs while this call is pending, so time the caller spends
-    /// away from the stream never counts.
+    /// The current attempt's next message, bounded by the gap timeout. The timeout only runs
+    /// while this call is pending, so time the caller spends away from the stream never counts.
     pub(super) async fn next_message(
         &self,
         response: &mut Streaming<ReadRowsResponse>,
     ) -> Result<Option<ReadRowsResponse>, AttemptFailure> {
-        match self.gap_timeout() {
-            None => response.message().await.map_err(AttemptFailure::Status),
-            Some(gap_timeout) => tokio::time::timeout(gap_timeout, response.message())
-                .await
-                .map_err(|_| AttemptFailure::GapTimeout(WaitPhase::Body))?
-                .map_err(AttemptFailure::Status),
-        }
+        tokio::time::timeout(self.config.gap_timeout, response.message())
+            .await
+            .map_err(|_| AttemptFailure::GapTimeout(WaitPhase::Body))?
+            .map_err(AttemptFailure::Status)
     }
 
     /// Note that the row keyed `row_key` reached the caller.
@@ -226,10 +222,6 @@ impl ResumableReadRows {
         if let Some(metrics) = &self.metrics {
             report_bt_stats_inner(metrics, &self.client_name, &self.table_name, request_stats);
         }
-    }
-
-    fn gap_timeout(&self) -> Option<Duration> {
-        (self.attempts_started < self.config.max_attempts).then_some(self.config.gap_timeout)
     }
 
     /// Account for a failed attempt and decide whether another may start: gap timeouts,
@@ -302,8 +294,8 @@ impl RetryReason {
 }
 
 impl ReadRowsRetryConfig {
-    /// Reject settings that defeat the retries: a zero gap timeout abandons every attempt but
-    /// the last at once, and zero attempts would leave nothing to run. Warn when
+    /// Reject settings that leave no read able to finish: a zero gap timeout abandons every
+    /// attempt at once, and zero attempts would leave nothing to run. Warn when
     /// `channel_timeout` (`None` for the client's default), which ends any wait for response
     /// headers, is at most the gap timeout: a ReadRows that stalls before its headers then fails
     /// with `Cancelled` rather than being retried.
@@ -746,32 +738,94 @@ mod tests {
         assert_eq!(fixture.retries("gap_timeout"), 1);
     }
 
+    /// `fixture.read(request)`, failing the test if it outlives the bound that the gap timeouts
+    /// put on it.
+    async fn bounded_read(fixture: &mut Fixture, request: ReadRowsRequest) -> anyhow::Result<Rows> {
+        tokio::time::timeout(Duration::from_secs(10), fixture.read(request))
+            .await
+            .expect("a stalled read outlived its gap timeouts")
+    }
+
     #[tokio::test]
-    async fn final_attempt_waits_out_a_slow_read_without_a_gap_timeout() {
+    async fn final_attempt_body_stall_fails_with_deadline_exceeded() {
+        // Long enough that a stalled test machine doesn't time out an attempt before its
+        // headers, which would change the requests the asserts expect.
         let mut fixture = Fixture::new(ReadRowsRetryConfig {
-            gap_timeout: Duration::from_millis(200),
-            max_attempts: 2,
+            gap_timeout: Duration::from_secs(1),
+            max_attempts: 3,
         })
         .await;
 
-        // Every row takes 400ms, longer than the gap timeout: the first attempt is abandoned,
-        // and the final attempt has no gap timeout, so it returns every row.
-        let row_latency = Duration::from_millis(400);
-        fixture.mock.set_read_rows_latency(row_latency).await;
-        let started_at = tokio::time::Instant::now();
-        let read = fixture.read(keys_request(&[0, 1, 2], 3)).await;
+        // Every attempt stalls after one more row: each retry resumes after the rows already
+        // delivered, and the third attempt's stall ends the read.
+        for _ in 0..3 {
+            fixture.interrupt_after(1, ReadRowsFault::Stall).await;
+        }
+        let error = bounded_read(&mut fixture, keys_request(&[0, 1, 2, 3], 0))
+            .await
+            .unwrap_err();
+        let status = error.downcast_ref::<Status>().unwrap();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(
+            fixture.calls().await,
+            vec![keys(&[0, 1, 2, 3]), keys(&[1, 2, 3]), keys(&[2, 3])]
+        );
+        assert_eq!(fixture.gap_timeouts("body"), 3);
+        assert_eq!(fixture.retries("gap_timeout"), 2);
+    }
+
+    #[tokio::test]
+    async fn single_attempt_reads_are_bounded_by_the_gap_timeout() {
+        let mut fixture = Fixture::new(ReadRowsRetryConfig {
+            gap_timeout: Duration::from_secs(1),
+            max_attempts: 1,
+        })
+        .await;
+
+        fixture.interrupt_after(1, ReadRowsFault::Stall).await;
+        let error = bounded_read(&mut fixture, keys_request(&[0, 1, 2], 0))
+            .await
+            .unwrap_err();
+        let status = error.downcast_ref::<Status>().unwrap();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(fixture.calls().await.len(), 1);
+        assert_eq!(fixture.gap_timeouts("body"), 1);
+        assert_eq!(fixture.retries("gap_timeout"), 0);
+
+        // A stall after every requested row has arrived still ends the read successfully.
+        fixture.mock.clear_read_rows_calls().await;
+        fixture.interrupt_after(3, ReadRowsFault::Stall).await;
+        let read = bounded_read(&mut fixture, keys_request(&[0, 1, 2], 0)).await;
         assert_eq!(read.unwrap(), rows(&[0, 1, 2]));
-        assert!(started_at.elapsed() >= row_latency * 3);
-        // On a stalled test machine the first attempt can be abandoned before the server records
-        // it, and can time out waiting for response headers rather than for a row.
-        let calls = fixture.calls().await;
-        assert!(matches!(calls.len(), 1 | 2), "{calls:?}");
-        assert!(calls.iter().all(|call| *call == keys(&[0, 1, 2])));
+        assert_eq!(fixture.calls().await.len(), 1);
+        assert_eq!(fixture.gap_timeouts("body"), 2);
+        assert_eq!(fixture.retries("gap_timeout"), 0);
+    }
+
+    #[tokio::test]
+    async fn read_longer_than_the_gap_timeout_completes_while_messages_keep_arriving() {
+        let gap_timeout = Duration::from_millis(500);
+        let mut fixture = Fixture::new(ReadRowsRetryConfig {
+            gap_timeout,
+            max_attempts: 1,
+        })
+        .await;
+
+        // Ten rows 100ms apart take about twice the gap timeout in total, but no single wait
+        // comes close to it.
+        fixture
+            .mock
+            .set_read_rows_latency(Duration::from_millis(100))
+            .await;
+        let started_at = tokio::time::Instant::now();
+        let read = fixture.read(range_request(0, 9, 0, false)).await;
+        assert_eq!(read.unwrap(), rows(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert!(started_at.elapsed() > gap_timeout);
+        assert_eq!(fixture.calls().await.len(), 1);
         assert_eq!(
             fixture.gap_timeouts("headers") + fixture.gap_timeouts("body"),
-            1
+            0
         );
-        assert_eq!(fixture.retries("gap_timeout"), 1);
     }
 
     fn row_set(row_keys: &[&str], row_ranges: Vec<RowRange>) -> Option<RowSet> {
