@@ -693,15 +693,17 @@ pub struct KvRpcConfig {
 
     /// Longest a BigTable ReadRows attempt may wait for its response headers
     /// or its next response message before it is retried on another channel,
-    /// in milliseconds. Defaults to `5000`. The final attempt has no gap
-    /// timeout. A stall before the headers is retried only while
+    /// in milliseconds. Defaults to `5000`. It bounds each wait, not the whole
+    /// read. When the final attempt exceeds it, the read fails with
+    /// `DeadlineExceeded`, unless every requested row was already delivered.
+    /// A stall before the headers is retried only while
     /// `bigtable-channel-timeout-ms`, which ends that wait on every attempt, is
     /// longer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_read_rows_gap_timeout_ms: Option<u64>,
 
     /// Attempts per BigTable ReadRows call, including the first. Defaults to
-    /// `3`; `1` turns off the gap timeout and retries.
+    /// `3`; `1` turns off retries, and the gap timeout still applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_read_rows_max_attempts: Option<u32>,
 

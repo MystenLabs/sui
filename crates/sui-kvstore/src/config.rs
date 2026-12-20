@@ -55,12 +55,14 @@ pub struct IndexerConfig {
     /// Channel-level timeout in milliseconds for BigTable gRPC calls (default: 60000).
     pub bigtable_channel_timeout_ms: Option<u64>,
     /// Longest a ReadRows attempt may wait for its response headers or its next response message
-    /// before it is retried on another channel, in milliseconds (default: 5000). The final
-    /// attempt has no gap timeout. A stall before the headers is retried only while
-    /// `bigtable-channel-timeout-ms`, which ends that wait on every attempt, is longer.
+    /// before it is retried on another channel, in milliseconds (default: 5000). It bounds each
+    /// wait, not the whole read. When the final attempt exceeds it, the read fails with
+    /// `DeadlineExceeded`, unless every requested row was already delivered. A stall before the
+    /// headers is retried only while `bigtable-channel-timeout-ms`, which ends that wait on every
+    /// attempt, is longer.
     pub bigtable_read_rows_gap_timeout_ms: Option<u64>,
-    /// Attempts per ReadRows call, including the first (default: 3). 1 turns off the gap
-    /// timeout and retries.
+    /// Attempts per ReadRows call, including the first (default: 3). 1 turns off retries, and
+    /// the gap timeout still applies.
     pub bigtable_read_rows_max_attempts: Option<u32>,
     /// Enable Bigtable batch write flow control by advertising the mutate-rows
     /// rate-limit feature flags and adaptively throttling MutateRows from
