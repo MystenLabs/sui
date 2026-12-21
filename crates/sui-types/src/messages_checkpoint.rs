@@ -343,7 +343,8 @@ pub struct PQCommittee {
     #[schemars(with = "Vec<Option<Base64>>")]
     #[serde_as(as = "BoundedVec<MAX_VALIDATORS, Option<Readable<Base64, Bytes>>>")]
     pub public_keys: Vec<Option<Vec<u8>>>,
-    /// This is N, the number of seats that are drawn for each checkpoint.
+    /// This is N, the number of seats that are drawn for each checkpoint. The producer must commit
+    /// an N of at most the size of the committee.
     pub subcommittee_size: u32,
     /// This is K. A certificate needs signers that hold K seats, or the quorum threshold of stake,
     /// see `SampledQuorum`. The last checkpoint of an epoch always needs the quorum threshold of
@@ -355,7 +356,8 @@ impl PQCommittee {
     /// `committee` must be the committee of the `next_epoch_committee` that this was committed with,
     /// and `salt` must be the digest of the checkpoint that committed to it. A key that this binary
     /// cannot parse, including a key of an unknown signature scheme, counts as missing, so that one
-    /// key cannot make the whole committee unusable. A certificate with a signature of an unknown
+    /// key cannot make the whole committee unusable. For the same reason, an N and K that are not
+    /// valid for the committee give a committee whose certificates all need stake. A certificate with a signature of an unknown
     /// scheme fails to verify, so readers must know a scheme before validators sign with it.
     pub fn to_pq_committee(
         &self,
@@ -387,15 +389,15 @@ impl PQCommittee {
                 ),
             }
         }
-        PqCommittee::new(
-            committee,
-            keys,
-            SampledQuorum {
-                size: self.subcommittee_size,
-                threshold: self.subcommittee_threshold,
-            },
-            salt,
-        )
+        let sampled_quorum = SampledQuorum {
+            size: self.subcommittee_size,
+            threshold: self.subcommittee_threshold,
+        };
+        if let Err(error) = sampled_quorum.check(committee.num_members()) {
+            warn!("the committed sampled quorum is invalid, so certificates need stake: {error}");
+            return Ok(PqCommittee::new_stake_only(committee, keys, salt));
+        }
+        PqCommittee::new(committee, keys, sampled_quorum, salt)
     }
 }
 

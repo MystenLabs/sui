@@ -47,8 +47,9 @@ pub struct PqCommittee {
     /// The keys are in order of committee index. A member without a key can never sign, but its stake
     /// still counts toward the total, so the quorum threshold does not change.
     keys: Vec<Option<MLDSA44PublicKey>>,
-    /// This is the rule that `subcommittee` draws with.
-    sampled_quorum: SampledQuorum,
+    /// This is the rule that `subcommittee` draws with. Without it, every certificate needs the
+    /// quorum threshold of stake.
+    sampled_quorum: Option<SampledQuorum>,
     /// Every draw hashes this, so that the seats of future checkpoints are unknown until the keys of
     /// the committee are final. It is the digest of the checkpoint that committed to this committee.
     salt: CheckpointDigest,
@@ -61,25 +62,49 @@ impl PqCommittee {
     /// the authority, so a signature under a shared key would count for both members.
     pub fn new(
         committee: Arc<Committee>,
-        mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
+        keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
         sampled_quorum: SampledQuorum,
         salt: CheckpointDigest,
     ) -> SuiResult<Self> {
         sampled_quorum.check(committee.num_members())?;
+        Ok(Self::new_unchecked(
+            committee,
+            keys,
+            Some(sampled_quorum),
+            salt,
+        ))
+    }
+
+    /// This builds a committee whose certificates all need the quorum threshold of stake. The
+    /// requirements on the keys are those of `new`.
+    pub fn new_stake_only(
+        committee: Arc<Committee>,
+        keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
+        salt: CheckpointDigest,
+    ) -> Self {
+        Self::new_unchecked(committee, keys, None, salt)
+    }
+
+    fn new_unchecked(
+        committee: Arc<Committee>,
+        mut keys: BTreeMap<AuthorityName, MLDSA44PublicKey>,
+        sampled_quorum: Option<SampledQuorum>,
+        salt: CheckpointDigest,
+    ) -> Self {
         let keys = committee.names().map(|name| keys.remove(name)).collect();
-        Ok(Self {
+        Self {
             committee,
             keys,
             sampled_quorum,
             salt,
-        })
+        }
     }
 
     pub fn committee(&self) -> &Committee {
         &self.committee
     }
 
-    pub fn sampled_quorum(&self) -> SampledQuorum {
+    pub fn sampled_quorum(&self) -> Option<SampledQuorum> {
         self.sampled_quorum
     }
 
@@ -157,12 +182,15 @@ impl PqCommittee {
                 if stake >= self.committee.quorum_threshold() {
                     return Ok(());
                 }
+                let Some(threshold) = subcommittee.threshold else {
+                    return Err(SuiErrorKind::CertificateRequiresQuorum.into());
+                };
                 let mut seats = 0u64;
                 for index in signers_map {
                     seats += u64::from(subcommittee.seats_by_index(self, index)?);
                 }
                 fp_ensure!(
-                    seats >= u64::from(subcommittee.threshold),
+                    seats >= u64::from(threshold),
                     SuiErrorKind::CertificateRequiresQuorum.into()
                 );
             }
@@ -196,9 +224,19 @@ impl PqCommittee {
     /// Draws the seats of `sampled_quorum` from the members in proportion to stake, with
     /// replacement, so one member can hold several seats. A member without an ML-DSA-44 key can be
     /// drawn, and its seats can never sign. The draw depends only on the committee's stakes, the
-    /// number of seats, the salt and `seed`. Checkpoints use their sequence number as the seed.
+    /// number of seats, the salt and `seed`. Checkpoints use their sequence number as the seed. A
+    /// committee without a sampled quorum draws no seats, and its subcommittee accepts only the
+    /// quorum threshold of stake.
     pub fn subcommittee(&self, seed: u64) -> SuiResult<Subcommittee> {
-        let quorum = self.sampled_quorum;
+        let Some(quorum) = self.sampled_quorum else {
+            return Ok(Subcommittee {
+                epoch: self.committee.epoch(),
+                salt: self.salt,
+                seed,
+                seats: BTreeMap::new(),
+                threshold: None,
+            });
+        };
         // A deserialized committee skips the check that stakes sum to 10000.
         let cumulative: Vec<StakeUnit> = self
             .committee
@@ -236,7 +274,7 @@ impl PqCommittee {
             salt: self.salt,
             seed,
             seats,
-            threshold: quorum.threshold,
+            threshold: Some(quorum.threshold),
         })
     }
 }
@@ -274,7 +312,7 @@ pub struct SampledQuorum {
 impl SampledQuorum {
     /// The size is at most the number of members. Seats are drawn with replacement, so a larger
     /// size would be valid, but the rule exists to make certificates small.
-    fn check(&self, num_members: usize) -> SuiResult {
+    pub(crate) fn check(&self, num_members: usize) -> SuiResult {
         fp_ensure!(
             0 < self.threshold && self.threshold <= self.size && self.size as usize <= num_members,
             SuiErrorKind::InvalidCommittee(format!(
@@ -297,7 +335,8 @@ pub struct Subcommittee {
     /// This maps committee index to the number of seats. Every count is at least 1, and the counts
     /// sum to the size of the `SampledQuorum`.
     seats: BTreeMap<u32, u32>,
-    threshold: u32,
+    /// This is `None` for a committee without a sampled quorum.
+    threshold: Option<u32>,
     salt: CheckpointDigest,
 }
 
@@ -310,7 +349,7 @@ impl Subcommittee {
         self.seed
     }
 
-    pub fn threshold(&self) -> u32 {
+    pub fn threshold(&self) -> Option<u32> {
         self.threshold
     }
 

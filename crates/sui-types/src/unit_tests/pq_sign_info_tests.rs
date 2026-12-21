@@ -68,7 +68,7 @@ impl PqCommittee {
         Self {
             committee: self.committee.clone(),
             keys: self.keys.clone(),
-            sampled_quorum,
+            sampled_quorum: Some(sampled_quorum),
             salt: self.salt,
         }
     }
@@ -1071,7 +1071,7 @@ fn subcommittee_is_deterministic() {
             .seats()
             .collect::<Vec<_>>()
     );
-    assert_eq!(subcommittee.threshold(), 43);
+    assert_eq!(subcommittee.threshold(), Some(43));
     assert_eq!(subcommittee.epoch(), 0);
     assert_eq!(
         subcommittee.seats().map(|(_, seats)| seats).sum::<u32>(),
@@ -1123,7 +1123,7 @@ fn sampled_quorum_must_be_valid() {
         );
     }
     let committee = new(4, 4).unwrap();
-    assert_eq!(committee.sampled_quorum().size, 4);
+    assert_eq!(committee.sampled_quorum().unwrap().size, 4);
     committee.subcommittee(0).unwrap();
 }
 
@@ -1865,8 +1865,8 @@ fn committed(committee: &PqCommittee) -> PQCommittee {
                     .map(|key| ValidatorPqPublicKey::MLDSA44(key).to_bytes())
             })
             .collect(),
-        subcommittee_size: committee.sampled_quorum.size,
-        subcommittee_threshold: committee.sampled_quorum.threshold,
+        subcommittee_size: committee.sampled_quorum.unwrap().size,
+        subcommittee_threshold: committee.sampled_quorum.unwrap().threshold,
     }
 }
 
@@ -1910,7 +1910,7 @@ fn next_committee_comes_from_last_checkpoint() {
     let summary: CheckpointSummary = bcs::from_bytes(&bcs::to_bytes(&summary).unwrap()).unwrap();
 
     let next = summary.next_epoch_pq_committee().unwrap().unwrap();
-    assert_eq!(next.sampled_quorum(), rule);
+    assert_eq!(next.sampled_quorum(), Some(rule));
     // The digest of the checkpoint that commits to the committee salts its draws.
     assert_eq!(next.salt, summary.digest());
     assert_eq!(next.committee().epoch(), 1);
@@ -1950,6 +1950,37 @@ fn next_committee_is_optional() {
 }
 
 #[test]
+fn invalid_committed_rule_needs_stake() {
+    let (committee, _) = setup();
+    for (size, threshold) in [(4, 0), (2, 3), (5, 1)] {
+        let mut commitment = committed(&committee);
+        commitment.subcommittee_size = size;
+        commitment.subcommittee_threshold = threshold;
+        let next = last_checkpoint(&committee, vec![commitment.into()])
+            .next_epoch_pq_committee()
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.sampled_quorum(), None);
+
+        let subcommittee = next.subcommittee(7).unwrap();
+        assert_eq!(subcommittee.seats().count(), 0);
+        assert_eq!(subcommittee.threshold(), None);
+        let sampled = Quorum::Sampled(&subcommittee);
+        next.check_quorum(&RoaringBitmap::from_iter([0, 1, 2]), sampled)
+            .unwrap();
+        for signers in [vec![], vec![0, 1]] {
+            let error = next
+                .check_quorum(&RoaringBitmap::from_iter(signers), sampled)
+                .unwrap_err();
+            assert!(
+                matches!(error.as_inner(), SuiErrorKind::CertificateRequiresQuorum),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_next_committee_is_rejected() {
     let (committee, _) = setup();
     let valid = committed(&committee);
@@ -1971,8 +2002,6 @@ fn invalid_next_committee_is_rejected() {
 
     check_modified(&|c| c.public_keys.truncate(3), "expected 4");
     check_modified(&|c| c.public_keys.push(None), "expected 4");
-    check_modified(&|c| c.subcommittee_threshold = 0, "sampled quorum");
-    check_modified(&|c| c.subcommittee_size = 1, "sampled quorum");
     check(
         vec![valid.clone().into(), valid.clone().into()],
         "more than one",
