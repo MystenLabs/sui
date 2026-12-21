@@ -19,6 +19,7 @@ pub struct CheckpointMetrics {
     pub checkpoint_roots_count: IntCounter,
     pub checkpoint_participation: IntCounterVec,
     pub invalid_checkpoint_signatures: IntCounterVec,
+    pub verified_checkpoint_signatures: IntCounter,
     pub last_received_checkpoint_signatures: IntGaugeVec,
     pub last_sent_checkpoint_signature: IntGauge,
     pub last_skipped_checkpoint_signature_submission: IntGauge,
@@ -105,6 +106,12 @@ impl CheckpointMetrics {
                 "invalid_checkpoint_signatures",
                 "Number of invalid checkpoint signatures received through consensus, by validator",
                 &["signer"],
+                registry
+            )
+            .unwrap(),
+            verified_checkpoint_signatures: register_int_counter_with_registry!(
+                "verified_checkpoint_signatures",
+                "Number of checkpoint signatures that the checkpoint aggregator verified",
                 registry
             )
             .unwrap(),

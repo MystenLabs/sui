@@ -16951,6 +16951,7 @@ dependencies = [
  "bcs",
  "better_any",
  "bincode 1.3.3",
+ "blst",
  "byteorder",
  "bytes",
  "chrono",

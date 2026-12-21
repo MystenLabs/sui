@@ -7,9 +7,11 @@ use crate::error::{SuiError, SuiErrorKind, SuiResult};
 use crate::signature::GenericSignature;
 use crate::sui_serde::{Readable, SuiBitmap};
 use anyhow::{Error, anyhow};
+use blst::MultiPoint;
 use derive_more::{AsMut, AsRef, From};
 pub use enum_dispatch::enum_dispatch;
 use eyre::eyre;
+use fastcrypto::bls12381::min_sig::DST_G1;
 use fastcrypto::bls12381::min_sig::{
     BLS12381AggregateSignature, BLS12381AggregateSignatureAsBytes, BLS12381KeyPair,
     BLS12381PrivateKey, BLS12381PublicKey, BLS12381Signature,
@@ -45,8 +47,8 @@ use fastcrypto_pq::mldsa65::{
 };
 use fastcrypto_zkp::bn254::zk_login::ZkLoginInputs;
 use fastcrypto_zkp::zk_login_utils::Bn254FrElement;
-use rand::SeedableRng;
 use rand::rngs::{OsRng, StdRng};
+use rand::{RngCore, SeedableRng};
 use roaring::RoaringBitmap;
 use schemars::JsonSchema;
 use serde::ser::Serializer;
@@ -1866,6 +1868,72 @@ impl<'a> VerificationObligation<'a> {
             }
         })?;
         Ok(())
+    }
+}
+
+/// Verifies the signatures of authorities over one message with one pairing check, so that the cost
+/// does not grow with a pairing for each signature. Each signature and its public key are multiplied
+/// by a random 64-bit scalar before they are summed, so signatures that are invalid on their own
+/// pass only with probability about 2^-63, even if their plain sum is valid. An empty batch is
+/// valid.
+pub fn verify_signatures_over_one_message<T: Serialize>(
+    signatures: &[&AuthoritySignInfo],
+    data: &T,
+    intent: Intent,
+    committee: &Committee,
+) -> SuiResult {
+    if signatures.is_empty() {
+        return Ok(());
+    }
+    let mut points = Vec::with_capacity(signatures.len());
+    let mut keys = Vec::with_capacity(signatures.len());
+    for signature in signatures {
+        fp_ensure!(
+            signature.epoch == committee.epoch(),
+            SuiErrorKind::WrongEpoch {
+                expected_epoch: committee.epoch(),
+                actual_epoch: signature.epoch,
+            }
+            .into()
+        );
+        fp_ensure!(
+            committee.weight(&signature.authority) > 0,
+            SuiErrorKind::UnknownSigner {
+                signer: Some(signature.authority.concise().to_string()),
+                index: None,
+                committee: Box::new(committee.clone())
+            }
+            .into()
+        );
+        points.push(signature.signature.sig);
+        keys.push(committee.public_key(&signature.authority)?.pubkey);
+    }
+    let invalid = |error: &str| -> SuiError {
+        SuiErrorKind::InvalidSignature {
+            error: error.to_string(),
+        }
+        .into()
+    };
+    // A point outside the prime order subgroup could make the weighted sum valid.
+    if points.validate().is_err() {
+        return Err(invalid("a checkpoint signature is not in the G1 subgroup"));
+    }
+
+    let mut scalars = vec![0u8; 8 * signatures.len()];
+    OsRng.fill_bytes(&mut scalars);
+    // A zero scalar would leave its signature out of the check.
+    for scalar in scalars.chunks_mut(8) {
+        scalar[0] |= 1;
+    }
+    let signature = blst::min_sig::Signature::from_aggregate(&points.mult(&scalars, 64));
+    let key = blst::min_sig::PublicKey::from_aggregate(&keys.mult(&scalars, 64));
+
+    let mut message = bcs::to_bytes(&IntentMessage::new(intent, data))
+        .expect("Message serialization should not fail");
+    committee.epoch().write(&mut message);
+    match signature.verify(false, &message, DST_G1, &[], &key, false) {
+        blst::BLST_ERROR::BLST_SUCCESS => Ok(()),
+        _ => Err(invalid("the weighted sum of the signatures is not valid")),
     }
 }
 

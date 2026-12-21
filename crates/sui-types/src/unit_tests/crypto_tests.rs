@@ -733,3 +733,52 @@ fn secp384r1_signature_pinned() {
         .concat()
     );
 }
+
+#[test]
+fn signatures_over_one_message_are_verified_together() {
+    let (committee, keys) = Committee::new_simple_test_committee();
+    let intent = Intent::sui_app(IntentScope::CheckpointSummary);
+    let data = Foo("data".to_string());
+    let sign = |i: usize, data: &Foo| {
+        AuthoritySignInfo::new(
+            committee.epoch(),
+            data,
+            intent.clone(),
+            keys[i].public().into(),
+            &keys[i],
+        )
+    };
+    let verify = |signatures: &[AuthoritySignInfo]| {
+        let signatures: Vec<_> = signatures.iter().collect();
+        verify_signatures_over_one_message(&signatures, &data, intent.clone(), &committee)
+    };
+
+    let valid: Vec<_> = (0..4).map(|i| sign(i, &data)).collect();
+    verify(&valid).unwrap();
+    verify(&valid[..1]).unwrap();
+    verify(&[]).unwrap();
+
+    let mut other_message = valid.clone();
+    other_message[2] = sign(2, &Foo("other".to_string()));
+    verify(&other_message).unwrap_err();
+
+    let mut wrong_signer = valid.clone();
+    wrong_signer[1].authority = keys[0].public().into();
+    verify(&wrong_signer).unwrap_err();
+
+    let mut wrong_epoch = valid.clone();
+    wrong_epoch[0].epoch += 1;
+    verify(&wrong_epoch).unwrap_err();
+
+    // Swapped signatures keep a valid plain sum, but each one is invalid.
+    let mut swapped = valid.clone();
+    let signature = swapped[0].signature.clone();
+    swapped[0].signature = swapped[1].signature.clone();
+    swapped[1].signature = signature;
+    verify(&swapped).unwrap_err();
+    for signature in &swapped[..2] {
+        signature
+            .verify_secure(&data, intent.clone(), &committee)
+            .unwrap_err();
+    }
+}
