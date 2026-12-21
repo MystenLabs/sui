@@ -1,29 +1,77 @@
 name: Split Cluster Check
-on: 
-  pull_request:
-jobs:
-  validate-mainnet:
-    runs-on: ubuntu-ghcloud
-    steps:
-      - name: checkout code repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
-        with:
-          fetch-depth: 0
-      - name: Run split cluster check script
-        id: mn-split-cluster-check
-        run: | 
-            SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet \
-            scripts/compatibility/split-cluster-check.sh origin/mainnet ${{ github.sha }}
 
-  validate-testnet:
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  SCCACHE_ROLE: ${{ github.event.pull_request.head.repo.fork == false && 'arn:aws:iam::011083325127:role/sui-sccache-ro-github' || '' }}
+
+jobs:
+  diff:
+    runs-on: [ubuntu-latest]
+    outputs:
+      isRelevant: ${{ steps.filter.outputs.isRelevant }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
+      - name: Detect Changes
+        uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # pin@v3.0.2
+        id: filter
+        with:
+          filters: |
+            isRelevant:
+              - 'consensus/**'
+              - 'crates/**'
+              - 'external-crates/**'
+              - 'sui-execution/**'
+              - 'Cargo.lock'
+              - 'Cargo.toml'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/split-cluster-pr.yml'
+              - '.github/actions/setup-sccache/**'
+              - 'scripts/compatibility/split-cluster-check.sh'
+
+  validate:
+    name: validate (mainnet & testnet)
+    needs: diff
+    if: needs.diff.outputs.isRelevant == 'true' && (github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
+    timeout-minutes: 45
     runs-on: ubuntu-ghcloud
+    permissions:
+      contents: read
+      id-token: write # OIDC token to assume the sccache RO role on same-repo PRs
     steps:
       - name: checkout code repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
         with:
           fetch-depth: 0
-      - name: Run split cluster check script
+      - uses: ./.github/actions/setup-sccache
+        with:
+          role-to-assume: ${{ env.SCCACHE_ROLE }}
+          key-prefix: ubuntu-ghcloud
+      - name: Run split cluster check (mainnet)
+        id: mn-split-cluster-check
+        run: |
+          mkdir -p /tmp/split-cluster-mainnet
+          WORKING_DIR=/tmp/split-cluster-mainnet \
+          SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=mainnet \
+          scripts/compatibility/split-cluster-check.sh origin/mainnet ${{ github.sha }}
+      - name: Run split cluster check (testnet)
         id: tn-split-cluster-check
-        run: | 
-            SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=testnet \
-            scripts/compatibility/split-cluster-check.sh origin/testnet ${{ github.sha }}
+        run: |
+          mkdir -p /tmp/split-cluster-testnet
+          cp /tmp/split-cluster-mainnet/sui-node-candidate /tmp/split-cluster-testnet/sui-node-candidate
+          WORKING_DIR=/tmp/split-cluster-testnet \
+          SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE=testnet \
+          scripts/compatibility/split-cluster-check.sh origin/testnet ${{ github.sha }}
