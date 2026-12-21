@@ -38,6 +38,7 @@ use colored::Colorize;
 use fastcrypto::traits::ToFromBytes;
 use fastcrypto::{
     encoding::{Base64, Encoding},
+    hash::{Blake2b256, HashFunction},
     traits::KeyPair,
 };
 use serde::Serialize;
@@ -98,13 +99,16 @@ pub enum SuiValidatorCommand {
     /// files: an older release does not start with one.
     ///
     /// If `worker-key-path` holds an Ed25519 + FN-DSA-512 key, the new file keeps its Ed25519 key
-    /// and replaces its FN-DSA-512 key. The command does not overwrite `output-path`.
+    /// and replaces its FN-DSA-512 key. The command does not overwrite `output-path`. It prints
+    /// the digest by which the node log names the FN-DSA-512 key.
     ///
     /// A node that loads the new file as its worker key signs its consensus blocks with the
     /// Ed25519 key alone until the key that `update-metadata pq-worker-pub-key` registers takes
     /// effect, and with both keys from then on. While another Ed25519 + FN-DSA-512 key made from
-    /// the current worker key is in effect, a node that loads the new file stops at consensus
-    /// start, so the node loads it only after the epoch change, as for a worker key rotation.
+    /// the current worker key is in effect or registered for the next epoch, a node that loads
+    /// the new file stops at consensus start once that other key is in effect. The node then
+    /// loads the new file only after the epoch change in which the new key takes effect, as for
+    /// a worker key rotation.
     #[clap(name = "make-pq-worker-key")]
     MakePqWorkerKey {
         #[clap(name = "worker-key-path")]
@@ -246,6 +250,9 @@ pub enum SuiValidatorCommandResponse {
         path: String,
         /// Base64 of the Ed25519 public key, which is the worker key on chain.
         worker_public_key: String,
+        /// Base64 of the Blake2b256 digest of the FN-DSA-512 public key, by which the node log
+        /// names the key.
+        fndsa512_public_key_digest: String,
     },
     DisplayMetadata,
     BecomeCandidate {
@@ -436,6 +443,9 @@ impl SuiValidatorCommand {
                 SuiValidatorCommandResponse::MakePqWorkerKey {
                     path: output_path.display().to_string(),
                     worker_public_key: Base64::encode(keypair.ed25519().public().as_bytes()),
+                    fndsa512_public_key_digest: Base64::encode(Blake2b256::digest(
+                        keypair.fndsa512().public(),
+                    )),
                 }
             }
             SuiValidatorCommand::BecomeCandidate { file, tx_args } => {
@@ -1031,11 +1041,13 @@ impl Display for SuiValidatorCommandResponse {
             SuiValidatorCommandResponse::MakePqWorkerKey {
                 path,
                 worker_public_key,
+                fndsa512_public_key_digest,
             } => {
                 write!(
                     writer,
                     "Generated Ed25519 + FN-DSA-512 worker key file: {path}. Its Ed25519 public \
-                     key is {worker_public_key}."
+                     key is {worker_public_key}. The node log names its FN-DSA-512 key \
+                     PqProtocolPublicKey(blake2b256 {fndsa512_public_key_digest})."
                 )?;
             }
             SuiValidatorCommandResponse::DisplayMetadata => {}
@@ -1302,11 +1314,14 @@ pub enum MetadataUpdate {
     /// Register the Ed25519 + FN-DSA-512 worker key in the file, which `make-pq-worker-key`
     /// makes from the current worker key, and its Proof of Possession. Effectuate from next
     /// epoch. Load the file as the worker key of the node before then, unless another
-    /// Ed25519 + FN-DSA-512 key made from the current worker key is in effect.
+    /// Ed25519 + FN-DSA-512 key made from the current worker key is in effect or registered for
+    /// the next epoch.
     ///
     /// Once the key takes effect, a node that does not hold it stops at consensus start. While
-    /// another Ed25519 + FN-DSA-512 key made from the current worker key is in effect, load the
-    /// file after the epoch change instead, as for a worker key rotation.
+    /// another Ed25519 + FN-DSA-512 key made from the current worker key is in effect or
+    /// registered for the next epoch, load the file after the epoch change in which this key
+    /// takes effect instead, as for a worker key rotation. A key registered for the next epoch
+    /// takes effect first if this registration executes in a later epoch.
     ///
     /// The command refuses while another worker key is staged. A registered key cannot be
     /// removed, so keep a backup of the file. To go back to the Ed25519 key alone, rotate the
@@ -1534,9 +1549,11 @@ async fn pq_worker_pubkey_args(context: &mut WalletContext, file: &Path) -> Resu
         bail!("{validator_address} is not an active validator.");
     };
     // Consensus uses the key only in an epoch in which its Ed25519 half is the worker key of the
-    // validator. With the current worker key and no other key staged, the node can load the file
-    // at any time before the key takes effect. A file made from a staged worker key could be
-    // loaded only after the epoch change, so the command refuses it.
+    // validator. With the current worker key and no other worker key staged, the node can load
+    // the file at any time before the key takes effect, unless another Ed25519 + FN-DSA-512 key
+    // made from the current worker key is in effect or registered for the next epoch. A file
+    // made from a staged worker key could be loaded only after the epoch change, so the command
+    // refuses it.
     let ed25519 = keypair.ed25519().public().as_bytes();
     let staged_worker_pubkey = summary.next_epoch_worker_public_key_opt();
     if summary.worker_public_key_opt() != Some(ed25519) {
@@ -1559,16 +1576,7 @@ async fn pq_worker_pubkey_args(context: &mut WalletContext, file: &Path) -> Resu
              effect, make a file from it and register that file."
         );
     }
-    // The Move native that validates the key checks both flags.
-    let protocol_config = sui_client.get_protocol_config(None).await?;
-    for flag in ["validator_pq_pubkeys", "consensus_pq_block_signatures"] {
-        if protocol_config.feature_flags.get(flag) != Some(&true) {
-            bail!(
-                "The network does not accept Ed25519 + FN-DSA-512 worker keys: the protocol \
-                 feature {flag} is off."
-            );
-        }
-    }
+    check_pq_worker_key_features(&sui_client.get_protocol_config(None).await?)?;
     Ok(vec![
         CallArg::Pure(bcs::to_bytes(&(ValidatorPqPubkeyRole::Worker as u8))?),
         CallArg::Pure(bcs::to_bytes(&keypair.public().to_bytes())?),
@@ -1576,6 +1584,29 @@ async fn pq_worker_pubkey_args(context: &mut WalletContext, file: &Path) -> Resu
             &keypair.proof_of_possession(validator_address),
         )?),
     ])
+}
+
+/// Fails unless the protocol features that the registration of an Ed25519 + FN-DSA-512 worker
+/// key needs are on in `protocol_config`.
+pub(crate) fn check_pq_worker_key_features(protocol_config: &proto::ProtocolConfig) -> Result<()> {
+    if protocol_config.configs.is_empty() && protocol_config.feature_flags.is_empty() {
+        bail!("The RPC server returned no protocol config.");
+    }
+    // The Move native that validates the key checks both flags.
+    for flag in ["validator_pq_pubkeys", "consensus_pq_block_signatures"] {
+        // `configs` replaces the deprecated `feature_flags`, which an older server fills alone.
+        let enabled = match protocol_config.configs.get(flag) {
+            Some(value) => value.kind == Some(prost_types::value::Kind::BoolValue(true)),
+            None => protocol_config.feature_flags.get(flag) == Some(&true),
+        };
+        if !enabled {
+            bail!(
+                "The network does not accept Ed25519 + FN-DSA-512 worker keys: the protocol \
+                 feature {flag} is off."
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn check_status(

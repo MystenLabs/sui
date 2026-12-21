@@ -3,9 +3,10 @@
 
 use crate::validator_commands::{
     MetadataUpdate, SuiValidatorCommand, SuiValidatorCommandResponse, TxProcessingArgs,
-    get_validator_summary,
+    check_pq_worker_key_features, get_validator_summary,
 };
 use anyhow::Ok;
+use consensus_config::PqProtocolPublicKey;
 use fastcrypto::encoding::{Base64, Encoding};
 use fastcrypto::traits::{KeyPair, ToFromBytes};
 use shared_crypto::intent::{Intent, IntentMessage};
@@ -14,6 +15,7 @@ use sui_config::node::WorkerKeyPair;
 use sui_keys::keypair_file::write_keypair_to_file;
 use sui_keys::keystore::AccountKeystore;
 use sui_protocol_config::ProtocolConfig;
+use sui_rpc::proto::sui::rpc::v2 as proto;
 use sui_sdk::wallet_context::WalletContext;
 use sui_types::crypto::{NetworkKeyPair, SuiKeyPair};
 use sui_types::effects::TransactionEffectsAPI;
@@ -176,6 +178,7 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
     let context = &mut test_cluster.wallet;
 
     let response = make_pq_worker_key(context, &worker_key_path, &pq_worker_key_path).await?;
+    let printed = response.to_string();
     let WorkerKeyPair::Ed25519FnDsa512(pq_worker_key) =
         WorkerKeyPair::read_from_file(&pq_worker_key_path)?
     else {
@@ -187,7 +190,9 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
     };
     assert_eq!(pq_worker_key.ed25519().public(), worker_key.public());
     let SuiValidatorCommandResponse::MakePqWorkerKey {
-        worker_public_key, ..
+        worker_public_key,
+        fndsa512_public_key_digest,
+        ..
     } = response
     else {
         panic!("expected MakePqWorkerKey");
@@ -195,6 +200,26 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
     assert_eq!(
         worker_public_key,
         Base64::encode(worker_key.public().as_bytes())
+    );
+    // The digest is the one by which the node log names the key.
+    assert_eq!(
+        format!(
+            "{:?}",
+            PqProtocolPublicKey::new(pq_worker_key.fndsa512().public().clone())
+        ),
+        format!("PqProtocolPublicKey(blake2b256 {fndsa512_public_key_digest})")
+    );
+    // The printed line names each key in its own sentence.
+    assert!(
+        printed.contains(&format!("Its Ed25519 public key is {worker_public_key}.")),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!(
+            "The node log names its FN-DSA-512 key {:?}.",
+            PqProtocolPublicKey::new(pq_worker_key.fndsa512().public().clone())
+        )),
+        "{printed}"
     );
     #[cfg(unix)]
     {
@@ -356,4 +381,37 @@ async fn test_register_pq_worker_key_needs_consensus_pq_block_signatures()
 #[tokio::test]
 async fn test_register_pq_worker_key_needs_validator_pq_pubkeys() -> Result<(), anyhow::Error> {
     assert_registration_needs_protocol_feature(false, true, "validator_pq_pubkeys").await
+}
+
+// The check reads `configs`, and `feature_flags` for a flag that `configs` does not hold.
+#[test]
+fn test_check_pq_worker_key_features() {
+    const FLAGS: [&str; 2] = ["validator_pq_pubkeys", "consensus_pq_block_signatures"];
+    let check = |configs: &[(&str, bool)], feature_flags: &[(&str, bool)]| {
+        let mut protocol_config = proto::ProtocolConfig::default();
+        protocol_config.configs = configs
+            .iter()
+            .map(|(flag, on)| (flag.to_string(), prost_types::Value::from(*on)))
+            .collect();
+        protocol_config.feature_flags = feature_flags
+            .iter()
+            .map(|(flag, on)| (flag.to_string(), *on))
+            .collect();
+        check_pq_worker_key_features(&protocol_config).map_err(|e| e.to_string())
+    };
+    let on = FLAGS.map(|flag| (flag, true));
+    assert_eq!(check(&on, &[]), std::result::Result::Ok(()));
+    assert_eq!(check(&[], &on), std::result::Result::Ok(()));
+    // For a flag that `configs` holds, the check ignores `feature_flags`.
+    let off = FLAGS.map(|flag| (flag, false));
+    let err = check(&[on[0], off[1]], &on).unwrap_err();
+    assert!(
+        err.contains("consensus_pq_block_signatures is off"),
+        "{err}"
+    );
+    // A flag that neither map holds is off.
+    let err = check(&[on[1]], &[]).unwrap_err();
+    assert!(err.contains("validator_pq_pubkeys is off"), "{err}");
+    let err = check(&[], &[]).unwrap_err();
+    assert!(err.contains("returned no protocol config"), "{err}");
 }

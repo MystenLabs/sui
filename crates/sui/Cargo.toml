@@ -95,6 +95,7 @@ colored.workspace = true
 tempfile.workspace = true
 telemetry-subscribers.workspace = true
 zeroize.workspace = true
+prost-types.workspace = true
 
 move-analyzer.workspace = true
 move-bytecode-verifier-meter.workspace = true
@@ -129,6 +130,7 @@ sui-simulator.workspace = true
 sui-test-transaction-builder.workspace = true
 sui-protocol-config.workspace = true
 sui-types = { workspace = true, features = ["testing"] }
+consensus-config.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(msim)'.dependencies]
