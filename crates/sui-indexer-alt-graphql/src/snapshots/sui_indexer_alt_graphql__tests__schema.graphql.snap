@@ -3123,7 +3123,7 @@ type MultisigMember {
 """
 A multisig member's public key, varying by scheme.
 """
-union MultisigMemberPublicKey = Ed25519PublicKey | Secp256K1PublicKey | Secp256R1PublicKey | PasskeyPublicKey | ZkLoginPublicIdentifier | MlDsa65PublicKey
+union MultisigMemberPublicKey = Ed25519PublicKey | Secp256K1PublicKey | Secp256R1PublicKey | PasskeyPublicKey | ZkLoginPublicIdentifier | MlDsa65PublicKey | Secp384R1PublicKey
 
 """
 An aggregated multisig signature.
@@ -3140,7 +3140,8 @@ type MultisigSignature {
 	"""
 	The individual member signatures, one per signer who participated.
 	Compressed signatures within a multisig do not include the signer's public key,
-	so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65).
+	so `publicKey` will be `null` for simple signature schemes (Ed25519, Secp256k1, Secp256r1, ML-DSA-65,
+	Secp384r1).
 	"""
 	signatures: [SignatureScheme!]
 }
@@ -4059,7 +4060,7 @@ type Query {
 	Verify a signature is from the given `author`.
 	
 	Supports all signature types: Ed25519, Secp256k1, Secp256r1, MultiSig, ZkLogin, Passkey,
-	and ML-DSA-65.
+	ML-DSA-65, and Secp384r1.
 	
 	Returns successfully if the signature is valid. If the signature is invalid, returns an
 	error with the reason for the failure.
@@ -4192,6 +4193,30 @@ type Secp256R1PublicKey {
 A Secp256r1 signature.
 """
 type Secp256R1Signature {
+	"""
+	The public key bytes.
+	"""
+	publicKey: Base64
+	"""
+	The raw signature bytes.
+	"""
+	signature: Base64
+}
+
+"""
+A Secp384r1 (NIST P-384) public key.
+"""
+type Secp384R1PublicKey {
+	"""
+	The raw public key bytes.
+	"""
+	bytes: Base64
+}
+
+"""
+A Secp384r1 (NIST P-384) signature.
+"""
+type Secp384R1Signature {
 	"""
 	The public key bytes.
 	"""
@@ -4368,7 +4393,7 @@ type SharedInput {
 """
 The structured details of a signature, varying by scheme.
 """
-union SignatureScheme = Ed25519Signature | Secp256K1Signature | Secp256R1Signature | MultisigSignature | ZkLoginSignature | PasskeySignature | MlDsa65Signature
+union SignatureScheme = Ed25519Signature | Secp256K1Signature | Secp256R1Signature | MultisigSignature | ZkLoginSignature | PasskeySignature | MlDsa65Signature | Secp384R1Signature
 
 """
 The result of signature verification.
