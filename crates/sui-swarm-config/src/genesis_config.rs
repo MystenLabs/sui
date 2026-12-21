@@ -10,13 +10,16 @@ use serde::{Deserialize, Serialize};
 use sui_config::genesis::{GenesisCeremonyParameters, TokenAllocation};
 use sui_config::node::{DEFAULT_COMMISSION_RATE, DEFAULT_VALIDATOR_GAS_PRICE};
 use sui_config::{Config, local_ip_utils};
-use sui_genesis_builder::validator_info::{GenesisValidatorInfo, ValidatorInfo};
+use sui_genesis_builder::validator_info::{GenesisPqPubkey, GenesisValidatorInfo, ValidatorInfo};
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::{
     AccountKeyPair, AuthorityKeyPair, AuthorityPublicKeyBytes, NetworkKeyPair, NetworkPublicKey,
     PublicKey, SuiKeyPair, generate_proof_of_possession, get_key_pair_from_rng,
 };
 use sui_types::multiaddr::Multiaddr;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole, mldsa44_pubkey_with_proof_of_possession,
+};
 use tracing::info;
 
 // All information needed to build a NodeConfig for a state sync fullnode.
@@ -52,6 +55,62 @@ pub struct ValidatorGenesisConfig {
     #[serde(default = "default_stake")]
     pub stake: u64,
     pub name: Option<String>,
+    /// The post-quantum keys that the validator registers at genesis. `ConfigBuilder` makes them
+    /// when `GenesisConfig::validator_pq_keys` is set. They are not serialized, so the node
+    /// config that `ConfigBuilder` writes is the only copy, as it is for the keys above when the
+    /// serde defaults generate them.
+    #[serde(skip)]
+    pub pq_keys: Option<ValidatorPqKeys>,
+}
+
+/// The post-quantum keys that a validator registers at genesis and uses from epoch 0.
+pub struct ValidatorPqKeys {
+    /// The Worker key. Its Ed25519 key is the worker key of the validator.
+    pub worker_key_pair: Ed25519FnDsa512KeyPair,
+    /// The seed of the ML-DSA-44 key that authenticates the TLS connections of the validator.
+    pub network_key_seed: [u8; 32],
+}
+
+impl ValidatorPqKeys {
+    /// Makes the keys of a validator whose worker key is `worker_key_pair`.
+    pub fn generate<R: rand::RngCore + rand::CryptoRng>(
+        worker_key_pair: &NetworkKeyPair,
+        rng: &mut R,
+    ) -> Self {
+        let mut network_key_seed = [0; 32];
+        rng.fill_bytes(&mut network_key_seed);
+        // fastcrypto generates keys only with the rngs that it allows.
+        let mut worker_key_seed = [0; 32];
+        rng.fill_bytes(&mut worker_key_seed);
+        let mut worker_key_rng = StdRng::from_seed(worker_key_seed);
+        Self {
+            worker_key_pair: Ed25519FnDsa512KeyPair::generate_with(
+                worker_key_pair.copy(),
+                &mut worker_key_rng,
+            ),
+            network_key_seed,
+        }
+    }
+
+    fn genesis_pq_pubkeys(&self, sui_address: SuiAddress) -> Vec<GenesisPqPubkey> {
+        let (network_pubkey, network_proof_of_possession) = mldsa44_pubkey_with_proof_of_possession(
+            &self.network_key_seed,
+            ValidatorPqPubkeyRole::Network,
+            sui_address,
+        );
+        vec![
+            GenesisPqPubkey::new(
+                ValidatorPqPubkeyRole::Network,
+                &network_pubkey,
+                network_proof_of_possession,
+            ),
+            GenesisPqPubkey::new(
+                ValidatorPqPubkeyRole::Worker,
+                &self.worker_key_pair.public(),
+                self.worker_key_pair.proof_of_possession(sui_address),
+            ),
+        ]
+    }
 }
 
 impl ValidatorGenesisConfig {
@@ -78,11 +137,16 @@ impl ValidatorGenesisConfig {
             image_url: String::new(),
             project_url: String::new(),
         };
-        let proof_of_possession =
-            generate_proof_of_possession(&self.key_pair, (&self.account_key_pair.public()).into());
+        let sui_address = SuiAddress::from(&account_key);
+        let proof_of_possession = generate_proof_of_possession(&self.key_pair, sui_address);
+        let pq_pubkeys = self
+            .pq_keys
+            .as_ref()
+            .map_or_else(Vec::new, |pq_keys| pq_keys.genesis_pq_pubkeys(sui_address));
         GenesisValidatorInfo {
             info,
             proof_of_possession,
+            pq_pubkeys,
         }
     }
 
@@ -215,6 +279,7 @@ impl ValidatorGenesisConfigBuilder {
             consensus_address,
             stake,
             name: None,
+            pq_keys: None,
         }
     }
 }
@@ -225,6 +290,11 @@ pub struct GenesisConfig {
     pub validator_config_info: Option<Vec<ValidatorGenesisConfig>>,
     pub parameters: GenesisCeremonyParameters,
     pub accounts: Vec<AccountConfig>,
+    /// If true, each validator gets an Ed25519 + FN-DSA-512 Worker key made from its worker key
+    /// and an ML-DSA-44 Network key, registers them at genesis, and has them in its node config.
+    /// Genesis then needs a protocol version that accepts these keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validator_pq_keys: bool,
 }
 
 impl Config for GenesisConfig {}
@@ -404,6 +474,7 @@ impl GenesisConfig {
             validator_config_info: Some(validator_config_info),
             parameters,
             accounts: account_configs,
+            validator_pq_keys: false,
         }
     }
 

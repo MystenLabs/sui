@@ -16,20 +16,23 @@ use sui_config::node::ExpensiveSafetyCheckConfig;
 use sui_config::node::FundsWithdrawSchedulerType;
 use sui_config::node::{AuthorityOverloadConfig, ConsensusTransactionPoolConfig};
 use sui_config::transaction_deny_config::PeerDenySyncConfig;
-use sui_protocol_config::Chain;
+use sui_protocol_config::{Chain, ProtocolConfig};
 use sui_types::base_types::{AuthorityName, SuiAddress};
 use sui_types::committee::{Committee, ProtocolVersion};
 use sui_types::crypto::{
     AccountKeyPair, AuthorityKeyPair, KeypairTraits, PublicKey, get_key_pair_from_rng,
 };
+use sui_types::digests::ChainIdentifier;
 use sui_types::object::Object;
 use sui_types::supported_protocol_versions::SupportedProtocolVersions;
 use sui_types::traffic_control::{PolicyConfig, RemoteFirewallConfig};
 
 use consensus_config::ObserverParameters;
 
+use tracing::warn;
+
 use crate::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT, ValidatorGenesisConfigBuilder};
-use crate::genesis_config::{GenesisConfig, ValidatorGenesisConfig};
+use crate::genesis_config::{GenesisConfig, ValidatorGenesisConfig, ValidatorPqKeys};
 use crate::network_config::NetworkConfig;
 use crate::node_config_builder::ValidatorConfigBuilder;
 
@@ -268,6 +271,13 @@ impl<R> ConfigBuilder<R> {
         self
     }
 
+    /// Gives each validator post-quantum keys that it registers at genesis. See
+    /// `GenesisConfig::validator_pq_keys`.
+    pub fn with_validator_pq_keys(mut self) -> Self {
+        self.get_or_init_genesis_config().validator_pq_keys = true;
+        self
+    }
+
     pub fn with_epoch_duration(mut self, epoch_duration_ms: u64) -> Self {
         self.get_or_init_genesis_config()
             .parameters
@@ -453,7 +463,7 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
         let committee = self.committee;
 
         let mut rng = self.rng.unwrap();
-        let validators = match committee {
+        let mut validators = match committee {
             CommitteeConfig::Size(size) => {
                 // We always get fixed protocol keys from this function (which is isolated from
                 // external test randomness because it uses a fixed seed). Necessary because some
@@ -549,6 +559,37 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
             .genesis_config
             .unwrap_or_else(GenesisConfig::for_local_testing);
 
+        if genesis_config.validator_pq_keys {
+            // A protocol config override for testnet or mainnet turns off the flags that genesis
+            // needs for these keys. The nodes read the keys for the chain of their override.
+            let chain = self
+                .chain_override
+                .unwrap_or_else(|| ChainIdentifier::default().chain());
+            let protocol_version = genesis_config.parameters.protocol_version;
+            let accepts_pq_keys =
+                ProtocolConfig::get_for_version_if_supported(protocol_version, chain).is_some_and(
+                    |config| {
+                        config.validator_pq_pubkeys() && config.consensus_pq_block_signatures()
+                    },
+                );
+            if accepts_pq_keys {
+                for validator in &mut validators {
+                    if validator.pq_keys.is_none() {
+                        validator.pq_keys = Some(ValidatorPqKeys::generate(
+                            &validator.worker_key_pair,
+                            &mut rng,
+                        ));
+                    }
+                }
+            } else {
+                warn!(
+                    "Genesis gives the validators no post-quantum keys: protocol version {} on \
+                     {chain:?} does not accept them",
+                    protocol_version.as_u64()
+                );
+            }
+        }
+
         let (account_keys, allocations) = genesis_config.generate_accounts(&mut rng).unwrap();
 
         let token_distribution_schedule = {
@@ -587,9 +628,7 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
                     .name
                     .clone()
                     .unwrap_or(format!("validator-{i}").to_string());
-                let validator_info = validator.to_validator_info(name);
-                builder =
-                    builder.add_validator(validator_info.info, validator_info.proof_of_possession);
+                builder = builder.add_genesis_validator(validator.to_validator_info(name));
             }
 
             builder = builder.with_token_distribution_schedule(token_distribution_schedule);
@@ -780,6 +819,46 @@ mod test {
         // cache the digest so that the comparison succeeds.
         from_s.checkpoint_contents().digest();
         assert_eq!(genesis, from_s);
+    }
+
+    // Each validator gets the keys in its node config and registers them at genesis, unless the
+    // protocol config of the chain of the nodes does not accept them.
+    #[test]
+    fn validator_pq_keys() {
+        use crate::network_config_builder::ConfigBuilder;
+        use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+
+        let network_config = ConfigBuilder::new_with_temp_dir()
+            .with_validator_pq_keys()
+            .build();
+        let genesis = &network_config.genesis;
+        let committee = genesis
+            .sui_system_object()
+            .into_epoch_start_state_with_pq_pubkeys(&genesis.objects())
+            .unwrap()
+            .get_consensus_committee_with_pq_block_keys();
+        for config in &network_config.validator_configs {
+            assert!(config.pq_network_key().is_some());
+            let worker_key = config
+                .consensus_protocol_key_pair()
+                .pq_key()
+                .unwrap()
+                .public();
+            let (_, authority) = committee
+                .authorities()
+                .find(|(_, a)| a.authority_name.to_bytes() == config.protocol_public_key().as_ref())
+                .unwrap();
+            assert_eq!(authority.pq_protocol_key, Some(worker_key));
+        }
+
+        let network_config = ConfigBuilder::new_with_temp_dir()
+            .with_validator_pq_keys()
+            .with_chain_override(Chain::Testnet)
+            .build();
+        for config in &network_config.validator_configs {
+            assert!(config.pq_network_key().is_none());
+            assert!(config.consensus_protocol_key_pair().pq_key().is_none());
+        }
     }
 
     #[test]

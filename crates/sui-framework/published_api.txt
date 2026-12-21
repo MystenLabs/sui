@@ -1,6 +1,9 @@
 GenesisValidatorMetadata
 	public struct
 	0x3::genesis
+GenesisValidatorPqPubkey
+	public struct
+	0x3::genesis
 GenesisChainParameters
 	public struct
 	0x3::genesis
@@ -11,6 +14,9 @@ TokenAllocation
 	public struct
 	0x3::genesis
 create
+	fun
+	0x3::genesis
+create_with_pq_pubkeys
 	fun
 	0x3::genesis
 allocate_tokens

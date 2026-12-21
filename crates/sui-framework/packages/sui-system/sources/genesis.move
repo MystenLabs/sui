@@ -28,6 +28,15 @@ public struct GenesisValidatorMetadata has copy, drop {
     worker_address: vector<u8>,
 }
 
+/// A post-quantum public key that the validator with address `sui_address` registers at genesis
+/// for `role`, one of the `PQ_PUBKEY_ROLE_*` constants of `sui_system::validator`.
+public struct GenesisValidatorPqPubkey has copy, drop {
+    sui_address: address,
+    role: u8,
+    pubkey: vector<u8>,
+    proof_of_possession: vector<u8>,
+}
+
 public struct GenesisChainParameters has copy, drop {
     protocol_version: u64,
     chain_start_timestamp_ms: u64,
@@ -64,6 +73,8 @@ const ENotCalledAtGenesis: u64 = 0;
 const EDuplicateValidator: u64 = 1;
 /// The validator address is not in the validator set.
 const ENotAValidator: u64 = 2;
+/// A validator registers two post-quantum public keys for one role.
+const EDuplicatePqPubkeyRole: u64 = 3;
 
 #[allow(unused_function)]
 /// This function will be explicitly called once at genesis.
@@ -71,9 +82,32 @@ const ENotAValidator: u64 = 2;
 /// all the information we need in the system.
 fun create(
     sui_system_state_id: UID,
+    sui_supply: Balance<SUI>,
+    genesis_chain_parameters: GenesisChainParameters,
+    genesis_validators: vector<GenesisValidatorMetadata>,
+    token_distribution_schedule: TokenDistributionSchedule,
+    ctx: &mut TxContext,
+) {
+    create_with_pq_pubkeys(
+        sui_system_state_id,
+        sui_supply,
+        genesis_chain_parameters,
+        genesis_validators,
+        vector[],
+        token_distribution_schedule,
+        ctx,
+    )
+}
+
+/// `create`, where the validators also register the post-quantum public keys in
+/// `genesis_validator_pq_pubkeys`. Genesis calls this function only when a validator has such a
+/// key. Otherwise it calls `create`, which the framework of every earlier protocol version has.
+fun create_with_pq_pubkeys(
+    sui_system_state_id: UID,
     mut sui_supply: Balance<SUI>,
     genesis_chain_parameters: GenesisChainParameters,
     genesis_validators: vector<GenesisValidatorMetadata>,
+    genesis_validator_pq_pubkeys: vector<GenesisValidatorPqPubkey>,
     token_distribution_schedule: TokenDistributionSchedule,
     ctx: &mut TxContext,
 ) {
@@ -127,6 +161,19 @@ fun create(
         );
 
         validators.push_back(validator);
+    });
+
+    // The validators are candidates until they are activated below, so each key is the key that
+    // the validator uses from epoch 0. `validator_set::new` checks that no two validators share
+    // a key.
+    genesis_validator_pq_pubkeys.do!(|genesis_pq_pubkey| {
+        let GenesisValidatorPqPubkey { sui_address, role, pubkey, proof_of_possession } =
+            genesis_pq_pubkey;
+        let index = validators.find_index!(|v| v.sui_address() == sui_address);
+        assert!(index.is_some(), ENotAValidator);
+        let validator = &mut validators[index.destroy_some()];
+        let replaced = validator.update_candidate_pq_pubkey(role, pubkey, proof_of_possession);
+        assert!(replaced.is_none(), EDuplicatePqPubkeyRole);
     });
 
     let TokenDistributionSchedule {

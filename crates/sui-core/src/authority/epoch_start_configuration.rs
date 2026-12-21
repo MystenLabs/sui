@@ -36,8 +36,8 @@ use sui_types::{
 ///
 /// The keys are the latest objects of `object_store`. This returns an error if the system state
 /// in `object_store` is not of the epoch of `system_state`. The store must not change during
-/// the call: call this only when the node executes no transaction, at an epoch change or after
-/// a snapshot restore.
+/// the call: call this only when the node executes no transaction, at an epoch change, after a
+/// snapshot restore, or with the genesis objects.
 pub fn new_epoch_start_system_state(
     system_state: SuiSystemState,
     chain: Chain,

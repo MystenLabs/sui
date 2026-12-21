@@ -10,7 +10,9 @@ use crate::authority::authority_store_pruner::{
 };
 use crate::authority::authority_store_types::{StoreObject, StoreObjectWrapper, get_store_object};
 use crate::authority::epoch_marker_key::EpochMarkerKey;
-use crate::authority::epoch_start_configuration::{EpochFlag, EpochStartConfiguration};
+use crate::authority::epoch_start_configuration::{
+    EpochFlag, EpochStartConfiguration, new_epoch_start_system_state,
+};
 use crate::global_state_hasher::GlobalStateHashStore;
 use crate::transaction_outputs::TransactionOutputs;
 use fastcrypto::hash::{HashFunction, MultisetHash, Sha3_256};
@@ -137,10 +139,17 @@ impl AuthorityStore {
                 initial_epoch_flags = flags;
             });
 
+            let chain = config
+                .chain_override_for_testing
+                .unwrap_or_else(|| ChainIdentifier::from(*genesis.checkpoint().digest()).chain());
             let epoch_start_configuration = EpochStartConfiguration::new(
-                // The validators of genesis have no post-quantum public keys. A validator
-                // registers them with a transaction.
-                genesis.sui_system_object().into_epoch_start_state(),
+                // The validators of genesis can have post-quantum public keys, which the genesis
+                // objects hold.
+                new_epoch_start_system_state(
+                    genesis.sui_system_object(),
+                    chain,
+                    &genesis.objects(),
+                )?,
                 *genesis.checkpoint().digest(),
                 &genesis.objects(),
                 initial_epoch_flags,
