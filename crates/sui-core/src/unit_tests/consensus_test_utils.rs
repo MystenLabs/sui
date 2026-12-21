@@ -46,10 +46,9 @@ pub(crate) struct RecordingCheckpointService(pub(crate) Mutex<Vec<consensus_type
 impl crate::checkpoints::CheckpointServiceNotify for RecordingCheckpointService {
     fn notify_checkpoint_signature(
         &self,
-        _: &sui_types::messages_checkpoint::CheckpointSignatureMessage,
-        block_round: consensus_types::block::Round,
+        signature: crate::checkpoints::ReceivedCheckpointSignature,
     ) -> SuiResult {
-        self.0.lock().push(block_round);
+        self.0.lock().push(signature.block_round);
         Ok(())
     }
 

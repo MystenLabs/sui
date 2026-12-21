@@ -56,6 +56,7 @@ use crate::authority::authority_store_pruner::PrunerWatermarks;
 use crate::consensus_handler::SequencedConsensusTransactionKey;
 use consensus_types::block::Round;
 use rand::seq::SliceRandom;
+use shared_crypto::intent::Intent;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
@@ -70,7 +71,10 @@ use std::time::{Duration, SystemTime};
 use sui_protocol_config::ProtocolVersion;
 use sui_types::base_types::{AuthorityName, EpochId, TransactionDigest};
 use sui_types::committee::{Committee, CommitteeTrait, StakeUnit};
-use sui_types::crypto::{AuthoritySignInfo, AuthorityStrongQuorumSignInfo};
+use sui_types::crypto::{
+    AuthoritySignInfo, AuthoritySignInfoTrait, AuthorityStrongQuorumSignInfo,
+    VerificationObligation,
+};
 use sui_types::digests::{
     CheckpointContentsDigest, CheckpointDigest, Digest, TransactionEffectsDigest,
 };
@@ -80,9 +84,9 @@ use sui_types::gas::GasCostSummary;
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::{
     CertifiedCheckpointSummary, CheckpointContents, CheckpointResponseV2, CheckpointSequenceNumber,
-    CheckpointSignatureMessage, CheckpointSummary, CheckpointSummaryResponse, CheckpointTimestamp,
-    EndOfEpochData, FullCheckpointContents, TrustedCheckpoint, VerifiedCheckpoint,
-    VerifiedCheckpointContents,
+    CheckpointSignatureMessage, CheckpointSignatureMessageV3, CheckpointSummary,
+    CheckpointSummaryResponse, CheckpointTimestamp, EndOfEpochData, FullCheckpointContents,
+    TrustedCheckpoint, VerifiedCheckpoint, VerifiedCheckpointContents,
 };
 use sui_types::messages_checkpoint::{CheckpointRequestV2, SignedCheckpointSummary};
 use sui_types::messages_consensus::ConsensusTransactionKey;
@@ -1496,22 +1500,36 @@ pub struct CheckpointAggregator {
     metrics: Arc<CheckpointMetrics>,
 }
 
-/// A verified checkpoint signature from a block that the signer proposed.
+/// A checkpoint signature from a block that the signer proposed.
 #[derive(Clone, Debug)]
 pub struct ReceivedCheckpointSignature {
-    sequence_number: CheckpointSequenceNumber,
-    digest: CheckpointDigest,
-    signature: AuthoritySignInfo,
-    block_round: Round,
+    pub(crate) sequence_number: CheckpointSequenceNumber,
+    pub(crate) digest: CheckpointDigest,
+    pub(crate) signature: AuthoritySignInfo,
+    pub(crate) block_round: Round,
+    /// Consensus block verification has verified the signature. A V3 signature is verified by the
+    /// aggregator, because block verification may run before the summary is built.
+    pub(crate) verified: bool,
 }
 
 impl ReceivedCheckpointSignature {
-    fn new(message: &CheckpointSignatureMessage, block_round: Round) -> Self {
+    pub(crate) fn new(message: &CheckpointSignatureMessage, block_round: Round) -> Self {
         Self {
             sequence_number: message.summary.sequence_number,
             digest: *message.summary.digest(),
             signature: message.summary.auth_sig().clone(),
             block_round,
+            verified: true,
+        }
+    }
+
+    pub(crate) fn new_v3(message: &CheckpointSignatureMessageV3, block_round: Round) -> Self {
+        Self {
+            sequence_number: message.sequence_number,
+            digest: message.digest,
+            signature: message.bls_sig.clone(),
+            block_round,
+            verified: false,
         }
     }
 }
@@ -1565,6 +1583,8 @@ pub struct CheckpointSignatureAggregator {
     signatures: StakeAggregator<AuthoritySignInfo, true>,
     /// Signatures over other digests.
     other_signatures: LatestSignatures,
+    /// Signers that sent an invalid signature over `digest`. An honest validator never does.
+    invalid_signers: HashSet<AuthorityName>,
     /// The largest voted stake and plurality stake in a split brain report.
     reported_split_brain: (StakeUnit, StakeUnit),
     reported_remote_fork: bool,
@@ -2589,7 +2609,7 @@ impl CheckpointAggregator {
                 );
                 return Ok(result);
             };
-            for data in sigs.0 {
+            for data in current.verify(sigs.0) {
                 trace!(
                     checkpoint_seq = seq,
                     "Processing signature for checkpoint (digest: {:?}) from {:?}",
@@ -2657,12 +2677,83 @@ impl CheckpointSignatureAggregator {
             signatures: StakeAggregator::new(committee.clone()),
             committee,
             other_signatures: Default::default(),
+            invalid_signers: HashSet::new(),
             reported_split_brain: (0, 0),
             reported_remote_fork: false,
             store,
             state,
             metrics,
         }
+    }
+
+    /// Drops unverified signatures over the local digest that are invalid or repeated. Block
+    /// verification delivers signatures before consensus deduplicates them, so a validator can repeat
+    /// one many times.
+    ///
+    /// A signature over another digest cannot be verified without the other summary. It is kept for
+    /// split brain detection, which can rely on it because the signer is the block author.
+    fn verify(
+        &mut self,
+        mut signatures: Vec<ReceivedCheckpointSignature>,
+    ) -> Vec<ReceivedCheckpointSignature> {
+        let digest = self.digest;
+        let needs_verification =
+            |s: &ReceivedCheckpointSignature| !s.verified && s.digest == digest;
+
+        let mut checked: HashSet<AuthorityName> = self
+            .signatures
+            .keys()
+            .chain(&self.invalid_signers)
+            .copied()
+            .collect();
+        signatures.retain(|s| !needs_verification(s) || checked.insert(s.signature.authority));
+
+        if self
+            .verify_batch(signatures.iter().filter(|s| needs_verification(s)))
+            .is_ok()
+        {
+            return signatures;
+        }
+        signatures.retain(|s| {
+            if !needs_verification(s) {
+                return true;
+            }
+            let Err(error) = self.verify_batch(std::iter::once(s)) else {
+                return true;
+            };
+            let signer = s.signature.authority;
+            warn!(
+                checkpoint_seq = self.summary.sequence_number,
+                "Invalid checkpoint signature from validator {:?}: {error}",
+                signer.concise(),
+            );
+            self.metrics
+                .invalid_checkpoint_signatures
+                .with_label_values(&[&format!("{:?}", signer.concise())])
+                .inc();
+            self.invalid_signers.insert(signer);
+            false
+        });
+        signatures
+    }
+
+    fn verify_batch<'a>(
+        &self,
+        signatures: impl Iterator<Item = &'a ReceivedCheckpointSignature>,
+    ) -> SuiResult {
+        let mut obligation = VerificationObligation::default();
+        for s in signatures {
+            // Signatures that share a message index are checked only by their sum, so invalid ones
+            // could cancel out.
+            let index = obligation.add_message(
+                &self.summary,
+                self.committee.epoch(),
+                Intent::sui_app(CheckpointSummary::SCOPE),
+            );
+            s.signature
+                .add_to_verification_obligation(&self.committee, &mut obligation, index)?;
+        }
+        obligation.verify_all()
     }
 
     #[allow(clippy::result_unit_err)]
@@ -3036,12 +3127,8 @@ fn pending_checkpoint(
 }
 
 pub trait CheckpointServiceNotify {
-    /// `block_round` is the round of the block that has the message. The signer must be its author.
-    fn notify_checkpoint_signature(
-        &self,
-        info: &CheckpointSignatureMessage,
-        block_round: Round,
-    ) -> SuiResult;
+    /// The signer must be the author of the block that has the message.
+    fn notify_checkpoint_signature(&self, info: ReceivedCheckpointSignature) -> SuiResult;
 
     fn notify_checkpoint(&self) -> SuiResult;
 }
@@ -3336,13 +3423,9 @@ impl CheckpointService {
 }
 
 impl CheckpointServiceNotify for CheckpointService {
-    fn notify_checkpoint_signature(
-        &self,
-        info: &CheckpointSignatureMessage,
-        block_round: Round,
-    ) -> SuiResult {
-        let sequence = info.summary.sequence_number;
-        let signer = info.summary.auth_sig().authority.concise();
+    fn notify_checkpoint_signature(&self, info: ReceivedCheckpointSignature) -> SuiResult {
+        let sequence = info.sequence_number;
+        let signer = info.signature.authority.concise();
 
         if let Some(highest_verified_checkpoint) = self
             .tables
@@ -3361,17 +3444,13 @@ impl CheckpointServiceNotify for CheckpointService {
         }
         trace!(
             checkpoint_seq = sequence,
-            "Received checkpoint signature, digest {} from {}",
-            info.summary.digest(),
-            signer,
+            "Received checkpoint signature, digest {} from {}", info.digest, signer,
         );
         self.metrics
             .last_received_checkpoint_signatures
             .with_label_values(&[&signer.to_string()])
             .set(sequence as i64);
-        self.signature_sender
-            .send(ReceivedCheckpointSignature::new(info, block_round))
-            .ok();
+        self.signature_sender.send(info).ok();
         Ok(())
     }
 
@@ -3384,7 +3463,7 @@ impl CheckpointServiceNotify for CheckpointService {
 // test helper
 pub struct CheckpointServiceNoop {}
 impl CheckpointServiceNotify for CheckpointServiceNoop {
-    fn notify_checkpoint_signature(&self, _: &CheckpointSignatureMessage, _: Round) -> SuiResult {
+    fn notify_checkpoint_signature(&self, _: ReceivedCheckpointSignature) -> SuiResult {
         Ok(())
     }
 
@@ -3764,10 +3843,16 @@ mod tests {
         let c2ss = SignedCheckpointSummary::new(c2s.epoch, c2s, state.secret.deref(), state.name);
 
         checkpoint_service
-            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c2ss }, 1)
+            .notify_checkpoint_signature(ReceivedCheckpointSignature::new(
+                &CheckpointSignatureMessage { summary: c2ss },
+                1,
+            ))
             .unwrap();
         checkpoint_service
-            .notify_checkpoint_signature(&CheckpointSignatureMessage { summary: c1ss }, 1)
+            .notify_checkpoint_signature(ReceivedCheckpointSignature::new(
+                &CheckpointSignatureMessage { summary: c1ss },
+                1,
+            ))
             .unwrap();
 
         let c1sc = certified_result.recv().await.unwrap();
@@ -3919,6 +4004,88 @@ mod tests {
         }
         assert!(aggregator.run_inner().unwrap().is_empty());
         assert_eq!(aggregator.metrics.split_brain_checkpoint_forks.get(), 0);
+    }
+
+    /// A V3 signature over `test_summary(timestamp_ms)`.
+    fn test_signature_v3(
+        timestamp_ms: u64,
+        key: &AuthorityKeyPair,
+        block_round: Round,
+    ) -> ReceivedCheckpointSignature {
+        let message = CheckpointSignatureMessageV3::new(
+            0,
+            &test_summary(timestamp_ms),
+            key,
+            key.public().into(),
+        );
+        ReceivedCheckpointSignature::new_v3(&message, block_round)
+    }
+
+    #[tokio::test]
+    async fn v3_signatures_are_verified_before_aggregation() {
+        let (mut aggregator, keys) = test_aggregator().await;
+        let current = aggregator.current.as_mut().unwrap();
+        let local = test_summary(0).digest();
+        let mut invalid = test_signature_v3(1, &keys[0], 1);
+        invalid.digest = local;
+
+        // The invalid signature is dropped, and the valid one in the same batch is kept.
+        let accepted = current.verify(vec![invalid, test_signature_v3(0, &keys[1], 1)]);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].signature.authority, keys[1].public().into());
+        assert_eq!(
+            current
+                .metrics
+                .invalid_checkpoint_signatures
+                .with_label_values(&[&format!(
+                    "{:?}",
+                    AuthorityName::from(keys[0].public()).concise()
+                )])
+                .get(),
+            1
+        );
+        // The signer is not checked again for this digest. A signature over another digest is not
+        // verified.
+        let accepted = current.verify(vec![
+            test_signature_v3(0, &keys[0], 2),
+            test_signature_v3(1, &keys[0], 2),
+        ]);
+        assert_eq!(accepted.len(), 1);
+        assert_ne!(accepted[0].digest, local);
+
+        // Two invalid signatures with a valid sum are dropped.
+        let (mut first, mut second) = (
+            test_signature_v3(0, &keys[2], 1),
+            test_signature_v3(0, &keys[3], 1),
+        );
+        std::mem::swap(
+            &mut first.signature.signature,
+            &mut second.signature.signature,
+        );
+        assert!(current.verify(vec![first, second]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn v3_signatures_certify_the_checkpoint() {
+        let (mut aggregator, keys) = test_aggregator().await;
+        aggregator.add_pending(test_signature_v3(0, &keys[0], 1));
+        assert!(aggregator.run_inner().unwrap().is_empty());
+        // A signer that was aggregated is not verified again.
+        let current = aggregator.current.as_mut().unwrap();
+        assert!(
+            current
+                .verify(vec![test_signature_v3(0, &keys[0], 2)])
+                .is_empty()
+        );
+        for key in &keys[1..3] {
+            aggregator.add_pending(test_signature_v3(0, key, 1));
+        }
+        let certified = aggregator.run_inner().unwrap();
+        assert_eq!(certified.len(), 1);
+        let (committee, _) = Committee::new_simple_test_committee();
+        certified[0]
+            .verify_authority_signatures(&committee)
+            .unwrap();
     }
 
     #[tokio::test]

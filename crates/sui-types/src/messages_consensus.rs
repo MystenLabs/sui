@@ -9,6 +9,7 @@ use crate::error::{SuiError, SuiErrorKind};
 use crate::execution::ExecutionTimeObservationKey;
 use crate::messages_checkpoint::{
     CheckpointDigest, CheckpointSequenceNumber, CheckpointSignatureMessage,
+    CheckpointSignatureMessageV3,
 };
 use crate::supported_protocol_versions::{
     Chain, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
@@ -221,6 +222,9 @@ impl ConsensusTransaction {
                     data.summary.digest()
                 )
             }
+            ConsensusTransactionKind::CheckpointSignatureV3(data) => {
+                format!("CkptSigV3({}, {})", data.sequence_number, data.digest)
+            }
             ConsensusTransactionKind::EndOfPublish(..) => "EOP".to_string(),
             ConsensusTransactionKind::CapabilityNotification(..) => "Cap".to_string(),
             ConsensusTransactionKind::CapabilityNotificationV2(..) => "CapV2".to_string(),
@@ -266,6 +270,8 @@ pub enum ConsensusTransactionKey {
     RandomnessStateUpdate,
     /// `(authority, generation)` — supersede by strictly-increasing generation.
     UpdateTransactionDenyConfig(AuthorityName, u64),
+    // V3: dedup by authority + sequence + digest
+    CheckpointSignatureV3(AuthorityName, CheckpointSequenceNumber, CheckpointDigest),
 }
 
 impl Debug for ConsensusTransactionKey {
@@ -278,6 +284,13 @@ impl Debug for ConsensusTransactionKey {
             Self::CheckpointSignatureV2(name, seq, digest) => write!(
                 f,
                 "CheckpointSignatureV2({:?}, {:?}, {:?})",
+                name.concise(),
+                seq,
+                digest
+            ),
+            Self::CheckpointSignatureV3(name, seq, digest) => write!(
+                f,
+                "CheckpointSignatureV3({:?}, {:?}, {:?})",
                 name.concise(),
                 seq,
                 digest
@@ -568,6 +581,9 @@ pub enum ConsensusTransactionKind {
     /// Recommended `TransactionDenyConfig` settings broadcast by an authority for peers
     /// to use. Application of recommended rules by receiving validators is opt-in.
     UpdateTransactionDenyConfig(Box<SharedTransactionDenyConfig>),
+
+    /// Like V2, but has the digest of the checkpoint summary and not the summary.
+    CheckpointSignatureV3(Box<CheckpointSignatureMessageV3>),
 }
 
 impl ConsensusTransactionKind {
@@ -700,6 +716,16 @@ impl ConsensusTransaction {
         }
     }
 
+    pub fn new_checkpoint_signature_message_v3(data: CheckpointSignatureMessageV3) -> Self {
+        let mut hasher = DefaultHasher::new();
+        data.bls_sig.signature.hash(&mut hasher);
+        let tracking_id = hasher.finish().to_le_bytes();
+        Self {
+            tracking_id,
+            kind: ConsensusTransactionKind::CheckpointSignatureV3(Box::new(data)),
+        }
+    }
+
     pub fn new_end_of_publish(authority: AuthorityName) -> Self {
         let mut hasher = DefaultHasher::new();
         authority.hash(&mut hasher);
@@ -801,6 +827,13 @@ impl ConsensusTransaction {
                     data.summary.auth_sig().authority,
                     data.summary.sequence_number,
                     *data.summary.digest(),
+                )
+            }
+            ConsensusTransactionKind::CheckpointSignatureV3(data) => {
+                ConsensusTransactionKey::CheckpointSignatureV3(
+                    data.bls_sig.authority,
+                    data.sequence_number,
+                    data.digest,
                 )
             }
             ConsensusTransactionKind::EndOfPublish(authority) => {
