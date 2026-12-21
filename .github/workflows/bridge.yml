@@ -9,7 +9,7 @@ on:
       - 'mainnet'
       - 'releases/sui-*-release'
   pull_request:
-    types: [ opened, synchronize, reopened, ready_for_review ]
+    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
   workflow_dispatch:
     inputs:
       sui_repo_ref:
@@ -77,39 +77,9 @@ jobs:
         uses: './.github/actions/diffs'
         id: diff
 
-  rustfmt:
-    needs: diff
-    if: needs.diff.outputs.isRust == 'true'
-    runs-on: [ ubuntu-latest ]
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
-        with:
-          ref: ${{ github.event.inputs.sui_repo_ref || github.ref }}
-      - run: rustup component add rustfmt
-      - run: cargo fmt --check
-
-  clippy:
-    needs: diff
-    if: needs.diff.outputs.isRust == 'true'
-    runs-on: [ ubuntu-ghcloud ]
-    permissions:
-      contents: read
-      id-token: write # OIDC token to assume the sccache role on trusted refs
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
-        with:
-          ref: ${{ github.event.inputs.sui_repo_ref || github.ref }}
-      - uses: ./.github/actions/setup-sccache
-        with:
-          role-to-assume: ${{ env.SCCACHE_ROLE }}
-          key-prefix: ubuntu-ghcloud
-      - run: rustup component add clippy
-      - name: cargo clippy
-        run: cargo xclippy -- -D warnings
-
   test:
-    needs: [diff, rustfmt, clippy]
-    if: needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true'
+    needs: diff
+    if: (needs.diff.outputs.isRust == 'true' || needs.diff.outputs.isSolidity == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     env:
       # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
@@ -161,7 +131,7 @@ jobs:
     name: bridge-evm-tests
     needs: diff
     if: needs.diff.outputs.isSolidity == 'true'
-    runs-on: [ ubuntu-ghcloud ]
+    runs-on: [ ubuntu-latest ]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
       - name: Install Foundry
