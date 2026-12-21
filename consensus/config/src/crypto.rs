@@ -112,8 +112,8 @@ pub struct ProtocolPublicKey(ed25519::Ed25519PublicKey);
 pub struct ProtocolKeyPair(ed25519::Ed25519KeyPair, Option<PqProtocolKeyPair>);
 pub struct ProtocolKeySignature(ed25519::Ed25519Signature);
 
-/// FN-DSA-512 key that goes with the protocol key. An authority with such a key on record signs
-/// each of its blocks with both keys.
+/// FN-DSA-512 key that goes with the protocol key. An authority that has such a key in the
+/// committee signs each of its blocks with both keys.
 pub struct PqProtocolKeyPair(FNDSA512KeyPair);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

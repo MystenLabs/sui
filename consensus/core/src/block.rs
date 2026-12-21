@@ -468,7 +468,7 @@ impl SignedBlock {
     }
 
     /// Signs `block` with `protocol_keypair`. A key pair with an FN-DSA-512 key signs with both
-    /// keys, so it must have that key only when the key is on record for the author.
+    /// keys, so it must have that key only when the committee has the key for the author.
     pub(crate) fn new(block: Block, protocol_keypair: &ProtocolKeyPair) -> ConsensusResult<Self> {
         let signature = compute_block_signature(&block, protocol_keypair)?;
         Ok(Self {
@@ -551,7 +551,7 @@ fn compute_block_signature(
         .into())
 }
 
-/// The keys on record for the author decide which signatures the block must carry. The
+/// The keys of the author in the committee decide which signatures the block must carry. The
 /// signature bytes do not, so a relay cannot drop the FN-DSA-512 signature of an author that
 /// has an FN-DSA-512 key.
 fn verify_block_signature(
@@ -914,14 +914,14 @@ mod tests {
         }
     }
 
-    // The keys on record for the author decide which signatures its block must carry.
+    // The keys of the author in the committee decide which signatures its block must carry.
     #[tokio::test]
     async fn test_sign_and_verify_with_pq_protocol_key() {
         let (mut context, key_pairs) = Context::new_for_test(4);
         let mut rng = StdRng::from_seed([1; 32]);
         let pq_key = PqProtocolKeyPair::generate(&mut rng);
         let other_pq_key = PqProtocolKeyPair::generate(&mut rng);
-        // Authority 2 has an FN-DSA-512 key on record. Authority 1 does not.
+        // Authority 2 has an FN-DSA-512 key in the committee. Authority 1 does not.
         let author_two_key = &key_pairs[2].1;
         let author_two_name = context
             .committee
