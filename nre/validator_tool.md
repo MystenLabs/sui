@@ -113,7 +113,7 @@ $SUI_BINARY validator make-pq-worker-key <worker-key-path> <pq-worker-key-path>
 
    The command prints the Ed25519 public key of the new file. Check that it equals `workerPublicKey` in the output of `$SUI_BINARY validator display-metadata`. A node that loads a file made from another key, such as the network key, does not start.
 
-2. The file has mode 0600, so only its owner can read it. Make the user that runs `sui-node` its owner, for example with `sudo chown sui:sui <pq-worker-key-path>`. Point `worker-key-pair` in `validator.yaml` at `<pq-worker-key-path>` and restart the validator. Until the key takes effect, the validator signs its blocks with the Ed25519 key alone. At consensus start, the node logs `The FN-DSA-512 protocol key of this node is not on record in this epoch`, which shows that it loaded the key.
+2. The file has mode 0600, so only its owner can read it. Make the user that runs `sui-node` its owner, for example with `sudo chown sui:sui <pq-worker-key-path>`. Point `worker-key-pair` in `validator.yaml` at `<pq-worker-key-path>` and restart the validator. Until the key takes effect, the validator signs its blocks with the Ed25519 key alone. At consensus start, the node logs `The committee of this epoch has no FN-DSA-512 protocol key for this node`, which shows that it loaded the key.
 
 3. Register the key:
 
