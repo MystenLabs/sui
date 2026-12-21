@@ -1081,8 +1081,11 @@ impl FullNodeProxy {
     ///
     /// GetTransaction only serves transactions that have been checkpointed, so one that
     /// committed moments ago reads as not found. Poll until it lands or the budget expires.
-    async fn await_executed_effects(&self, digest: &TransactionDigest) -> Option<ExecutionEffects> {
-        let budget = rpc_retry_budget();
+    async fn await_executed_effects(
+        &self,
+        digest: &TransactionDigest,
+        budget: Duration,
+    ) -> Option<ExecutionEffects> {
         let start = Instant::now();
         loop {
             match self.sui_client.clone().get_transaction(digest).await {
@@ -1110,6 +1113,41 @@ fn indicates_already_executed(err: &impl std::fmt::Debug) -> bool {
         || err_str.contains("is unavailable for consumption")
 }
 
+/// Fullnodes report a signature rejection as `InvalidArgument`. Resubmission usually cannot change
+/// it, but a fullnode that has not yet applied an alias change can reject a valid signature.
+/// A resubmission can also see one after an earlier attempt executed, if the signer's alias or
+/// epoch changed in between.
+fn is_signature_rejection(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::InvalidArgument
+        && status.message().starts_with("Invalid user signature")
+}
+
+/// Marks an error that the driver reports as a permanent failure.
+const SIGNATURE_REJECTION_MARKER: &str = "was rejected for an invalid user signature";
+
+pub(crate) fn is_signature_rejection_error(error: &anyhow::Error) -> bool {
+    error.to_string().contains(SIGNATURE_REJECTION_MARKER)
+}
+
+fn signature_rejection_error(digest: &TransactionDigest, status: &tonic::Status) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Transaction {:?} {}: {}",
+        digest,
+        SIGNATURE_REJECTION_MARKER,
+        status.message()
+    )
+}
+
+/// An earlier attempt may still have executed, so this error must not carry the signature
+/// rejection marker.
+fn unknown_outcome_error(digest: &TransactionDigest, status: &tonic::Status) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Transaction {:?} outcome unknown: a resubmission was rejected with {:?}",
+        digest,
+        status.code()
+    )
+}
+
 fn is_retryable_sdk_error(err: &impl std::fmt::Debug) -> bool {
     let err_str = format!("{:?}", err);
     !(err_str.contains("Error checking transaction input objects")
@@ -1118,6 +1156,8 @@ fn is_retryable_sdk_error(err: &impl std::fmt::Debug) -> bool {
         || err_str.contains("is unavailable for consumption"))
         || err_str.contains("Transaction executed but checkpoint wait timed out")
 }
+
+const SIGNATURE_REJECTION_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 
 fn max_rpc_retries() -> usize {
     if in_antithesis() { 20 } else { 10 }
@@ -1159,8 +1199,10 @@ impl ValidatorProxy for FullNodeProxy {
                     warn!(
                         ?object_id,
                         retry_cnt,
-                        "get_object failed with err: {:?}. Sleeping for {:?} ...",
-                        err,
+                        code = ?err.code(),
+                        source = ?std::error::Error::source(&err),
+                        "get_object failed with err: {}. Sleeping for {:?} ...",
+                        err.message(),
                         delay,
                     );
                     last_err = Some(err);
@@ -1220,15 +1262,36 @@ impl ValidatorProxy for FullNodeProxy {
                     return Ok(ExecutionEffects::ExecutedTransaction(resp));
                 }
                 Err(err) => {
-                    if !is_retryable_sdk_error(&err) {
+                    if !is_retryable_sdk_error(&err) || is_signature_rejection(&err) {
                         // Only worth looking up when an earlier attempt left the outcome unknown.
                         // Workloads submit conflicting transactions on purpose, so a first-attempt
                         // rejection is the transaction being refused, not a lost response.
+                        // Workloads send transactions that must fail a signature check, so a
+                        // signature rejection gets a short lookup instead of the full budget.
+                        let lookup_budget = if indicates_already_executed(&err) {
+                            Some(rpc_retry_budget())
+                        } else if is_signature_rejection(&err) {
+                            Some(SIGNATURE_REJECTION_LOOKUP_BUDGET)
+                        } else {
+                            None
+                        };
                         if outcome_unknown
-                            && indicates_already_executed(&err)
-                            && let Some(effects) = self.await_executed_effects(&tx_digest).await
+                            && let Some(budget) = lookup_budget
+                            && let Some(effects) =
+                                self.await_executed_effects(&tx_digest, budget).await
                         {
                             return Ok(effects);
+                        }
+                        if is_signature_rejection(&err) {
+                            if outcome_unknown {
+                                warn!(
+                                    ?tx_digest,
+                                    "Resubmission rejected after an unknown outcome: {}",
+                                    err.message()
+                                );
+                                return Err(unknown_outcome_error(&tx_digest, &err));
+                            }
+                            return Err(signature_rejection_error(&tx_digest, &err));
                         }
                         return Err(anyhow::anyhow!(
                             "Transaction {:?} failed with non-retriable error: {:?}",
@@ -1241,8 +1304,9 @@ impl ValidatorProxy for FullNodeProxy {
                     warn!(
                         ?tx_digest,
                         retry_cnt,
-                        "Transaction failed with err: {:?}. Sleeping for {:?} ...",
-                        err,
+                        code = ?err.code(),
+                        "Transaction failed with err: {}. Sleeping for {:?} ...",
+                        err.message(),
                         delay,
                     );
                     retry_cnt += 1;

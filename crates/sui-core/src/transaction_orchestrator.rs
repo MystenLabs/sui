@@ -11,6 +11,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use mysten_common::{backoff, in_integration_test};
 use mysten_metrics::{TX_TYPE_SHARED_OBJ_TX, TX_TYPE_SINGLE_WRITER_TX, spawn_monitored_task};
 use mysten_metrics::{add_server_timing, spawn_logged_monitored_task};
+use parking_lot::Mutex;
 use prometheus::core::{AtomicI64, AtomicU64, GenericCounter, GenericGauge};
 use prometheus::{
     HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
@@ -585,6 +586,7 @@ where
 
         // Wait for one of the execution futures to succeed, or all of them to fail.
         let mut execution_futures = FuturesUnordered::new();
+        let latest_retriable_error = Arc::new(Mutex::new(None));
         for i in 0..num_submissions {
             // Generate jitter values outside the async block
             let should_delay = i > 0 && rand::thread_rng().gen_bool(0.8);
@@ -596,6 +598,7 @@ where
 
             let request = request.clone();
             let verified_transaction = verified_transaction.clone();
+            let latest_retriable_error = latest_retriable_error.clone();
 
             let future = async move {
                 if delay_ms > 0 {
@@ -607,6 +610,7 @@ where
                     verified_transaction,
                     client_addr,
                     Some(finality_timeout),
+                    latest_retriable_error,
                 )
                 .await
             }
@@ -694,11 +698,14 @@ where
 
                 // A timeout has occurred while waiting for finality
                 _ = &mut timeout_future => {
-                    if let Some(e) = last_execution_error {
-                        debug!("Timeout waiting for transaction finality. Last execution error: {e}");
-                    } else {
-                        debug!("Timeout waiting for transaction finality.");
-                    }
+                    let last_error = last_execution_error
+                        .map(|e| e.to_string())
+                        .or_else(|| latest_retriable_error.lock().take());
+                    info!(
+                        ?tx_digest,
+                        "Timeout waiting for transaction finality. Last error: {}",
+                        last_error.as_deref().unwrap_or("none"),
+                    );
                     self.metrics.wait_for_finality_timeout.inc();
 
                     // TODO: Return the last execution error.
@@ -715,6 +722,7 @@ where
         verified_transaction: VerifiedTransaction,
         client_addr: Option<SocketAddr>,
         finality_timeout: Option<Duration>,
+        latest_retriable_error: Arc<Mutex<Option<String>>>,
     ) -> Result<QuorumTransactionResponse, TransactionSubmissionError> {
         let timer = Instant::now() + min_timestamp_wait(verified_transaction.transaction_data());
         let tx_digest = *verified_transaction.digest();
@@ -742,6 +750,7 @@ where
                 &verified_transaction,
                 good_response_metrics,
                 finality_timeout,
+                latest_retriable_error,
             )
             .await?;
         let driver_type = "transaction_driver";
@@ -775,6 +784,7 @@ where
         verified_transaction: &VerifiedTransaction,
         good_response_metrics: &GenericCounter<AtomicU64>,
         timeout_duration: Option<Duration>,
+        latest_retriable_error: Arc<Mutex<Option<String>>>,
     ) -> Result<QuorumTransactionResponse, TransactionSubmissionError> {
         let tx_digest = *verified_transaction.digest();
         let td_response = td
@@ -784,6 +794,7 @@ where
                     forwarded_client_addr: client_addr,
                     allowed_validators: self.td_allowed_submission_list.clone(),
                     blocked_validators: self.td_blocked_submission_list.clone(),
+                    latest_retriable_error,
                 },
                 timeout_duration,
             )

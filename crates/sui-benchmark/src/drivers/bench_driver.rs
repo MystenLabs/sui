@@ -1323,9 +1323,10 @@ fn is_client_timeout(err: &anyhow::Error) -> bool {
 }
 
 fn direct_submission_error_status(error: anyhow::Error) -> BatchedTransactionStatus {
-    let is_retriable = error
-        .downcast_ref::<TransactionSubmissionError>()
-        .is_none_or(TransactionSubmissionError::is_retriable);
+    let is_retriable = match error.downcast_ref::<TransactionSubmissionError>() {
+        Some(submission_error) => submission_error.is_retriable(),
+        None => !crate::is_signature_rejection_error(&error),
+    };
     let error = format!("{error:?}");
     if is_retriable {
         BatchedTransactionStatus::RetriableFailure { error }
@@ -1606,6 +1607,30 @@ mod tests {
         assert!(!is_client_timeout(&validation));
 
         assert!(!is_client_timeout(&anyhow!("other error")));
+    }
+
+    #[test]
+    fn test_signature_rejection_is_permanent() {
+        let digest = TransactionDigest::random();
+        let status = tonic::Status::invalid_argument(
+            "Invalid user signature: Required Signature from 0x1 is absent",
+        );
+        assert!(crate::is_signature_rejection(&status));
+        assert!(!crate::is_signature_rejection(&tonic::Status::unknown(
+            "Transaction executed but checkpoint wait timed out: Invalid user signature",
+        )));
+        assert!(matches!(
+            direct_submission_error_status(crate::signature_rejection_error(&digest, &status)),
+            BatchedTransactionStatus::PermanentFailure { .. }
+        ));
+        assert!(matches!(
+            direct_submission_error_status(crate::unknown_outcome_error(&digest, &status)),
+            BatchedTransactionStatus::RetriableFailure { .. }
+        ));
+        assert!(matches!(
+            direct_submission_error_status(anyhow!("Transaction failed for 20 times")),
+            BatchedTransactionStatus::RetriableFailure { .. }
+        ));
     }
 
     #[test]
