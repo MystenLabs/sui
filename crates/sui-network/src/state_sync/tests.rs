@@ -4022,14 +4022,21 @@ async fn early_failure_status_does_not_count_as_timeout() {
     }
 }
 
-/// Peers without recent successes raise the timeout to at most twice the start timeout. A peer with
-/// them raises it up to the maximum, and then the download gives up on full contents.
+/// While another peer delivers contents, peers without recent successes raise the timeout to at
+/// most twice the start timeout. A peer with them raises it up to the maximum, and then the download
+/// gives up on full contents.
 #[tokio::test]
 async fn expired_timeouts_of_unproven_peers_escalate_once() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
     let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
     let peer = build_contents_peer(&committee, &checkpoints, &contents, 2, Duration::ZERO);
-    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1)]).await;
+    let other = build_contents_peer(&committee, &checkpoints, &contents, 2, Duration::ZERO);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1), (&other, 1)]).await;
+    client
+        .peer_heights
+        .write()
+        .unwrap()
+        .record_content_success(other.peer_id());
     let fetch = client.content_fetch_with_timeouts(
         &checkpoints[1],
         Duration::from_secs(10),
@@ -4111,6 +4118,54 @@ async fn proven_peers_expiries_at_max_timeout_give_up_on_full_contents() {
     assert!(gave_up());
 }
 
+/// A checkpoint whose paginated download failed resumes its pages on the next attempt without
+/// asking for full contents again.
+#[tokio::test]
+async fn failed_paginated_download_resumes_without_full_contents() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    for hedged in [false, true] {
+        let delay = Duration::from_secs(30);
+        let peer = build_contents_peer(&committee, &checkpoints, &contents, 2, delay);
+        let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1)]).await;
+        let running = test_running_downloads(16);
+        running.paginated.lock().unwrap().insert(
+            1,
+            super::PaginatedProgress {
+                contents: None,
+                next: 0,
+                max_items: super::MIN_RESUMED_PAGE_ITEMS,
+                last_page_len: None,
+                elapsed: Duration::ZERO,
+            },
+        );
+        let hedge = super::ContentHedge {
+            delay: Duration::from_secs(60),
+            highest_synced: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let mut fetch = client.content_fetch_with_timeouts(
+            &checkpoints[1],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        fetch.running = Some(&running);
+        let fetched = timeout(
+            Duration::from_millis(500),
+            super::get_full_checkpoint_contents(fetch, &client.store, hedged.then_some(&hedge)),
+        )
+        .await
+        .expect("pages should arrive at once");
+        assert!(fetched);
+        assert_eq!(
+            client.metrics.checkpoint_content_request_timeouts(
+                super::metrics::ContentRequestType::FullContents
+            ),
+            0
+        );
+        assert!(running.paginated.lock().unwrap().is_empty());
+    }
+}
+
 /// Two peers with recent successes time out after the maximum timeout, so the download goes to
 /// pages, which arrive fast enough that the start timeout stays.
 #[tokio::test]
@@ -4179,19 +4234,20 @@ async fn download_goes_to_pages_after_proven_peers_expire_at_max_timeout() {
 }
 
 /// With four peers, two proven peers' expiries at the maximum timeout end the full contents
-/// download. A hedged download asks a third peer after the first expiry.
+/// download. A hedged download asks a third peer after the first expiry. If no peer delivered
+/// contents recently, every peer counts as proven.
 #[tokio::test]
 async fn download_does_not_ask_more_peers_after_max_timeout() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
     let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
-    for hedged in [false, true] {
+    for (hedged, proven) in [(false, true), (true, true), (false, false), (true, false)] {
         let delay = Duration::from_secs(30);
         let peers: Vec<_> = (0..4)
             .map(|_| build_contents_peer(&committee, &checkpoints, &contents, 2, delay))
             .collect();
         let announced: Vec<_> = peers.iter().map(|peer| (peer, 1)).collect();
         let client = HedgeTestClient::new(*checkpoints[0].digest(), &announced).await;
-        for peer in &peers {
+        for peer in peers.iter().filter(|_| proven) {
             client.peer_heights.write().unwrap().record_success(
                 peer.peer_id(),
                 1000,

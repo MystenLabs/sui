@@ -2980,9 +2980,15 @@ impl ContentFetch<'_> {
 
     /// A timeout of a peer with recent successes suggests that the checkpoint needs more time. A
     /// peer without them may not answer at all, so it raises the next timeout to at most twice the
-    /// start timeout, and several such peers in a row do not raise it further.
+    /// start timeout, and several such peers in a row do not raise it further. If no peer has
+    /// delivered contents recently, as after a restart, every peer counts as having successes.
     fn record_expired_timeout(&self, peer_id: PeerId, had_successes: bool, expired: Duration) {
-        let expired = if had_successes || self.has_recent_successes(&peer_id) {
+        let counts = had_successes || {
+            let peer_heights = self.peer_heights.read().unwrap();
+            peer_heights.has_recent_content_success(&peer_id)
+                || !peer_heights.any_recent_content_success()
+        };
+        let expired = if counts {
             if expired >= self.max_timeout {
                 let mut peers = self.expired_at_max_timeout.lock().unwrap();
                 peers.insert(peer_id);
@@ -3520,9 +3526,22 @@ where
             .expect("store operation should not fail");
     };
     let mut asked = HashSet::new();
-    let outcome = match hedge {
-        None => fetch.one_peer_at_a_time(&mut asked).await,
-        Some(hedge) => fetch.hedged(hedge, &mut asked).await,
+    // A paginated download that failed before resumes at once, because full contents already
+    // failed for this checkpoint.
+    let resumes_pages = fetch.running.is_some_and(|running| {
+        running
+            .paginated
+            .lock()
+            .unwrap()
+            .contains_key(checkpoint.sequence_number())
+    });
+    let outcome = if resumes_pages {
+        FullContentsDownload::Failed
+    } else {
+        match hedge {
+            None => fetch.one_peer_at_a_time(&mut asked).await,
+            Some(hedge) => fetch.hedged(hedge, &mut asked).await,
+        }
     };
     let downloaded = match outcome {
         FullContentsDownload::Done(contents) => {
