@@ -2171,6 +2171,41 @@ async fn test_list_events_unanchored_negation() {
     assert!(digests.contains(&digest_b));
 }
 
+async fn collect_transaction_digests(
+    client: &mut LedgerServiceClient<Channel>,
+    start: u64,
+    end: u64,
+    filter: TransactionFilter,
+    page_limit: u32,
+) -> HashSet<String> {
+    let mut digests = HashSet::new();
+    let mut after: Option<Bytes> = None;
+    loop {
+        let mut req = ListTransactionsRequest::default();
+        req.read_mask = Some(FieldMask::from_paths(["digest"]));
+        req.start_checkpoint = Some(start);
+        req.end_checkpoint = Some(end);
+        req.filter = Some(filter.clone());
+        req.options = Some(query_options_maybe_after(page_limit, after.clone()));
+        let resp = list_transactions_result(client, req).await;
+        assert_transaction_cursors(&resp);
+        assert!(resp.end);
+        for digest in transaction_digest_set(&resp) {
+            assert!(digests.insert(digest), "pages must not overlap");
+        }
+        match resp.end_reason {
+            Some(QueryEndReason::ItemLimit | QueryEndReason::ScanLimit) => {
+                after = Some(transaction_end_cursor(
+                    &resp,
+                    "truncated page should carry an end cursor",
+                ));
+            }
+            _ => break,
+        }
+    }
+    digests
+}
+
 #[sim_test]
 async fn test_list_transactions_unanchored_negation() {
     let cluster = new_cluster().await;
@@ -2189,15 +2224,16 @@ async fn test_list_transactions_unanchored_negation() {
     // and every other tx in range (including system transactions), validating
     // that the synthesized TxUniverse include anchors the term so the driver
     // walks the dense tx space rather than rejecting the filter.
-    let mut req = ListTransactionsRequest::default();
-    req.read_mask = Some(FieldMask::from_paths(["digest"]));
-    req.start_checkpoint = Some(start);
-    req.end_checkpoint = Some(end);
-    req.filter = Some(tx_not_sender_only_filter(sender_b));
-    req.options = Some(query_options(100));
-    let resp = list_transactions_result(&mut client, req).await;
-    assert_transaction_cursors(&resp);
-    let digests = transaction_digest_set(&resp);
+    // Drain pages because slow state sync between tx_a and tx_b can span more
+    // than one page of system transactions.
+    let digests = collect_transaction_digests(
+        &mut client,
+        start,
+        end,
+        tx_not_sender_only_filter(sender_b),
+        500,
+    )
+    .await;
     assert!(
         digests.contains(&digest_a),
         "A tx should match unanchored NOT(Sender=B)"
@@ -2207,21 +2243,20 @@ async fn test_list_transactions_unanchored_negation() {
         "B tx should be excluded by unanchored NOT(Sender=B)"
     );
     assert!(
-        resp.transactions.len() >= 2,
+        digests.len() >= 2,
         "complement includes system transactions in range"
     );
-    assert!(resp.end);
     let full_complement = digests;
 
     // Symmetric case: `NOT sender = A` returns B's tx.
-    let mut req = ListTransactionsRequest::default();
-    req.read_mask = Some(FieldMask::from_paths(["digest"]));
-    req.start_checkpoint = Some(start);
-    req.end_checkpoint = Some(end);
-    req.filter = Some(tx_not_sender_only_filter(sender_a));
-    req.options = Some(query_options(100));
-    let resp = list_transactions_result(&mut client, req).await;
-    let digests = transaction_digest_set(&resp);
+    let digests = collect_transaction_digests(
+        &mut client,
+        start,
+        end,
+        tx_not_sender_only_filter(sender_a),
+        500,
+    )
+    .await;
     assert!(
         digests.contains(&digest_b),
         "B tx should match unanchored NOT(Sender=A)"
@@ -2234,46 +2269,33 @@ async fn test_list_transactions_unanchored_negation() {
     // DNF with two unanchored terms `NOT sender = A OR NOT sender = B` —
     // every tx satisfies at least one branch, so both digests return.
     // Confirms a multi-term exclude-only DNF survives the full stack.
-    let mut req = ListTransactionsRequest::default();
-    req.read_mask = Some(FieldMask::from_paths(["digest"]));
-    req.start_checkpoint = Some(start);
-    req.end_checkpoint = Some(end);
-    req.filter = Some(tx_or(vec![
-        vec![tx_not_sender_literal(sender_a)],
-        vec![tx_not_sender_literal(sender_b)],
-    ]));
-    req.options = Some(query_options(100));
-    let resp = list_transactions_result(&mut client, req).await;
-    let digests = transaction_digest_set(&resp);
+    let digests = collect_transaction_digests(
+        &mut client,
+        start,
+        end,
+        tx_or(vec![
+            vec![tx_not_sender_literal(sender_a)],
+            vec![tx_not_sender_literal(sender_b)],
+        ]),
+        500,
+    )
+    .await;
     assert!(digests.contains(&digest_a));
     assert!(digests.contains(&digest_b));
 
     // Pagination across the dense complement: small pages with cursor resume
-    // must cover exactly the single-shot result with no overlap.
-    let mut paged: HashSet<String> = HashSet::new();
-    let mut after: Option<Bytes> = None;
-    loop {
-        let mut req = ListTransactionsRequest::default();
-        req.read_mask = Some(FieldMask::from_paths(["digest"]));
-        req.start_checkpoint = Some(start);
-        req.end_checkpoint = Some(end);
-        req.filter = Some(tx_not_sender_only_filter(sender_b));
-        req.options = Some(query_options_maybe_after(2, after.clone()));
-        let resp = list_transactions_result(&mut client, req).await;
-        for digest in transaction_digest_set(&resp) {
-            assert!(paged.insert(digest), "pages must not overlap");
-        }
-        if resp.end_reason != Some(QueryEndReason::ItemLimit) {
-            break;
-        }
-        after = Some(transaction_end_cursor(
-            &resp,
-            "item-limited page should carry an end cursor",
-        ));
-    }
+    // must cover exactly the full complement with no overlap.
+    let paged = collect_transaction_digests(
+        &mut client,
+        start,
+        end,
+        tx_not_sender_only_filter(sender_b),
+        2,
+    )
+    .await;
     assert_eq!(
         paged, full_complement,
-        "paged union must equal the single-shot complement"
+        "paged union must equal the full complement"
     );
 }
 
