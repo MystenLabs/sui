@@ -370,17 +370,15 @@ fn malformed_certificates_are_rejected() {
     extra.schemes.push(VALIDATOR_MLDSA44_FLAG);
     extra.merkle_proofs.push(MerkleProof::default());
     extra.signatures.push(vec![0; MLDSA44Signature::LENGTH]);
-    let subcommittee = committee
-        .with_quorum(SampledQuorum {
-            size: 64,
-            threshold: 1,
-        })
-        .subcommittee(0)
-        .unwrap();
+    let wide = committee.with_quorum(SampledQuorum {
+        size: 64,
+        threshold: 1,
+    });
+    let subcommittee = wide.subcommittee(0).unwrap();
     for error in [
         extra.verify_secure(&data(), &committee).unwrap_err(),
         extra
-            .verify_secure_sampled(&data(), &committee, &subcommittee)
+            .verify_secure_sampled(&data(), &wide, &subcommittee)
             .unwrap_err(),
     ] {
         assert!(
@@ -1014,6 +1012,44 @@ fn subcommittee_depends_on_the_salt() {
     );
 }
 
+#[test]
+fn subcommittee_must_match_the_quorum() {
+    let (committee, signatures) = setup();
+    let cert = certify(&committee, &signatures);
+    let sampled = committee.with_quorum(SAMPLED);
+    let lenient = committee.with_quorum(SampledQuorum {
+        size: 4,
+        threshold: 1,
+    });
+    // This has the threshold of `SAMPLED` but another size.
+    let larger = committee.with_quorum(SampledQuorum {
+        size: 4,
+        threshold: SAMPLED.threshold,
+    });
+    let stake_only = PqCommittee {
+        sampled_quorum: None,
+        ..committee.with_quorum(SAMPLED)
+    };
+    cert.verify_secure_sampled(&data(), &sampled, &sampled.subcommittee(0).unwrap())
+        .unwrap();
+    cert.verify_secure_sampled(&data(), &stake_only, &stake_only.subcommittee(0).unwrap())
+        .unwrap();
+    for (verifier, drawer) in [
+        (&stake_only, &lenient),
+        (&sampled, &lenient),
+        (&sampled, &larger),
+        (&sampled, &stake_only),
+    ] {
+        let error = cert
+            .verify_secure_sampled(&data(), verifier, &drawer.subcommittee(0).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(error.as_inner(), SuiErrorKind::InvalidCommittee(e) if e.contains("sampled quorum")),
+            "{error:?}"
+        );
+    }
+}
+
 /// Every test committee draws with this salt, so that the pinned draws can be reproduced.
 const SALT: CheckpointDigest = CheckpointDigest::new([0x5a; 32]);
 
@@ -1249,8 +1285,13 @@ fn sampled_quorum_falls_back_to_stake() {
 
 #[test]
 fn sampled_quorum_needs_matching_epoch() {
-    let (committee, _) = setup();
+    let quorum = SampledQuorum {
+        size: 64,
+        threshold: 1,
+    };
+    let committee = setup().0.with_quorum(quorum);
     let (next_committee, signatures) = setup_with(1, &data(), vec![2500; 4]);
+    let next_committee = next_committee.with_quorum(quorum);
     let subcommittee = committee
         .with_quorum(SampledQuorum {
             size: 64,
@@ -1326,16 +1367,14 @@ fn checkpoint_subcommittee_uses_sequence_number() {
 
     // The certificate does not meet a rule that needs every seat of a larger subcommittee, which
     // draws all four members.
-    let every_seat = committee
-        .with_quorum(SampledQuorum {
-            size: 64,
-            threshold: 64,
-        })
-        .subcommittee(sequence_number)
-        .unwrap();
+    let strict = committee.with_quorum(SampledQuorum {
+        size: 64,
+        threshold: 64,
+    });
+    let every_seat = strict.subcommittee(sequence_number).unwrap();
     assert_eq!(every_seat.seats().count(), 4);
     let error = cert
-        .verify_authority_signatures_sampled(&committee, &every_seat)
+        .verify_authority_signatures_sampled(&strict, &every_seat)
         .unwrap_err();
     assert!(
         matches!(error.as_inner(), SuiErrorKind::CertificateRequiresQuorum),
@@ -1458,6 +1497,7 @@ fn sampled_quorum_seats_of_keyless_members_cannot_sign() {
         size: 8,
         threshold: 5,
     };
+    let partial = partial.with_quorum(quorum);
     let seed = (0..)
         .find(|seed| {
             let seats: BTreeMap<u32, u32> = partial
@@ -1561,6 +1601,7 @@ fn stake_fallback_threshold_is_inclusive() {
         size: 1,
         threshold: 1,
     };
+    let committee = committee.with_quorum(quorum);
     // This seed draws one seat for member 1 or 2, so members 0 and 3 hold no seat.
     let seed = (0..)
         .find(|seed| {

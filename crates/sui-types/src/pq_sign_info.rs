@@ -218,6 +218,21 @@ impl PqCommittee {
             ))
             .into()
         );
+        let size = self.sampled_quorum.map(|quorum| quorum.size).unwrap_or(0);
+        fp_ensure!(
+            subcommittee.threshold == self.sampled_quorum.map(|quorum| quorum.threshold)
+                && subcommittee
+                    .seats
+                    .values()
+                    .map(|&seats| u64::from(seats))
+                    .sum::<u64>()
+                    == u64::from(size),
+            SuiErrorKind::InvalidCommittee(format!(
+                "the subcommittee has threshold {:?}, but the committee has sampled quorum {:?}",
+                subcommittee.threshold, self.sampled_quorum
+            ))
+            .into()
+        );
         Ok(())
     }
 
