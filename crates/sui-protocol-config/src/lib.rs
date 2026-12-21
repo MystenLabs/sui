@@ -5357,14 +5357,15 @@ impl ProtocolConfig {
                                 "0xb92a037c9e0d6c822b13623f9fe43c4261a5edfc3dc10753096e755fbc1c9293",
                             )
                             .unwrap(),
+                            // Guardian 12c532b, GitHub Actions run 50894205405.
                             approved_pcrs: vec![
                                 (
                                     0,
-                                    Hex::decode("3115cd2a37a1ae8f2ef21cf708a88e02c5e188b872bcd1abd09d3b7225cb6fecd5a732eefc1944f78cc1976c20011d5e").unwrap(),
+                                    Hex::decode("f9c88dae92710f547c3f26dec7381017a37c7f983b7d3c0a44b74e520eebf8cee88a4a0066143d21b70f06c4b922482e").unwrap(),
                                 ),
                                 (
                                     1,
-                                    Hex::decode("3115cd2a37a1ae8f2ef21cf708a88e02c5e188b872bcd1abd09d3b7225cb6fecd5a732eefc1944f78cc1976c20011d5e").unwrap(),
+                                    Hex::decode("f9c88dae92710f547c3f26dec7381017a37c7f983b7d3c0a44b74e520eebf8cee88a4a0066143d21b70f06c4b922482e").unwrap(),
                                 ),
                                 (
                                     2,

@@ -22,8 +22,8 @@ const NITRO_ATTESTATION_NO_PUBLIC_KEY: &str =
 const NITRO_ATTESTATION_PCR16: &str =
     include_str!("../../sui-types/src/unit_tests/nitro_attestation_pcr16.hex");
 const GUARDIAN_ENCLAVE_ATTESTATION: &str = include_str!("zklogin_guardian_enclave_attestation.hex");
-const GUARDIAN_ENCLAVE_PUBLIC_KEY_HEX: &str = "0903c02c12b5c86c55962ada6068910f42a6d659768b20ca62f3e561e2ce14e670a8bea4bbb37eddd125c6af3df6b2da35a0";
-const GUARDIAN_ENCLAVE_CLOCK_MS: u64 = 1_797_643_600_000;
+const GUARDIAN_ENCLAVE_PUBLIC_KEY_HEX: &str = "090237218c5cb0dfda3e2e425e376b9004e973e724649e63b805b08efeeffd1d868fbb76d67b40f21c6a67d07074436bfc28";
+const GUARDIAN_ENCLAVE_CLOCK_MS: u64 = 1_797_887_111_000;
 const WEATHER_ENCLAVE_CLOCK_MS: u64 = 1_747_071_568_899;
 const PCR16_CLOCK_MS: u64 = 1_762_795_380_000;
 
@@ -64,7 +64,7 @@ fn zklogin_guardian_creation_policy_and_singleton() {
 #[test]
 fn zklogin_guardian_register_and_remove() {
     let (operator, key) = deterministic_random_account_key();
-    let (attestation, _, public_key) = guardian_fixture();
+    let (attestation, attested_pcrs, public_key) = guardian_fixture();
     let (mut sim, registry) = setup_registry(&key, &[operator], GUARDIAN_ENCLAVE_CLOCK_MS);
     // Keep the real default devnet PCR policy from ProtocolConfig untouched; only set operator.
     let devnet_pcrs = sim
@@ -74,6 +74,14 @@ fn zklogin_guardian_register_and_remove() {
         .expect("devnet protocol config must have a zklogin guardian policy")
         .approved_pcrs
         .clone();
+    // Registration alone would also succeed with a subset of the three measurements.
+    assert_eq!(devnet_pcrs.len(), attested_pcrs.len());
+    for (index, measurement) in attested_pcrs {
+        assert!(
+            devnet_pcrs.contains(&(index, measurement)),
+            "devnet policy must match attested PCR{index}"
+        );
+    }
     set_policy(&mut sim, operator, devnet_pcrs);
 
     let registered = call_guardian(
@@ -213,11 +221,14 @@ fn zklogin_guardian_pcr_rotation_preserves_registered_keys_until_removed() {
     let registered = call_guardian(&mut sim, &key, "register", register_args.clone());
     assert_guardian_event(&sim, &registered, "EnclaveKeyRegistered", 0, &public_key);
 
-    // A mismatch in one measurement must reject registration even when the other two match.
-    old_pcrs.last_mut().unwrap().1[0] ^= 1;
-    set_policy(&mut sim, operator, old_pcrs.clone());
-    let partial_match = call_guardian(&mut sim, &key, "register", register_args.clone());
-    assert_guardian_abort(&partial_match, "register_document", 1);
+    // PCR0 and PCR1 can be identical. Each index must still match independently.
+    for i in 0..old_pcrs.len() {
+        let mut mismatched = old_pcrs.clone();
+        mismatched[i].1[0] ^= 1;
+        set_policy(&mut sim, operator, mismatched);
+        let partial_match = call_guardian(&mut sim, &key, "register", register_args.clone());
+        assert_guardian_abort(&partial_match, "register_document", 1);
+    }
 
     // An all-zero approved PCR must abort in the native policy check.
     old_pcrs[0].1 = vec![0; 48];
