@@ -8211,7 +8211,7 @@ dependencies = [
 [[package]]
 name = "minibytes"
 version = "0.1.0"
-source = "git+https://github.com/mystenlabs/tidehunter.git?rev=5d001ceca1cfb1bd6fdf98cb8d611db11762d444#5d001ceca1cfb1bd6fdf98cb8d611db11762d444"
+source = "git+https://github.com/mystenlabs/tidehunter.git?rev=7941a95d8f73157bbe1b35f8686b95e9f37945fe#7941a95d8f73157bbe1b35f8686b95e9f37945fe"
 dependencies = [
  "bytes",
  "memmap2 0.7.1",
@@ -17665,7 +17665,7 @@ dependencies = [
 [[package]]
 name = "tideconsole"
 version = "0.1.0"
-source = "git+https://github.com/mystenlabs/tidehunter.git?rev=5d001ceca1cfb1bd6fdf98cb8d611db11762d444#5d001ceca1cfb1bd6fdf98cb8d611db11762d444"
+source = "git+https://github.com/mystenlabs/tidehunter.git?rev=7941a95d8f73157bbe1b35f8686b95e9f37945fe#7941a95d8f73157bbe1b35f8686b95e9f37945fe"
 dependencies = [
  "anyhow",
  "clap",
@@ -17680,7 +17680,7 @@ dependencies = [
 [[package]]
 name = "tidehunter"
 version = "0.1.0"
-source = "git+https://github.com/mystenlabs/tidehunter.git?rev=5d001ceca1cfb1bd6fdf98cb8d611db11762d444#5d001ceca1cfb1bd6fdf98cb8d611db11762d444"
+source = "git+https://github.com/mystenlabs/tidehunter.git?rev=7941a95d8f73157bbe1b35f8686b95e9f37945fe#7941a95d8f73157bbe1b35f8686b95e9f37945fe"
 dependencies = [
  "arc-swap",
  "bincode 1.3.3",
