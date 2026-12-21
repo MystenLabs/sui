@@ -469,6 +469,7 @@ const MAINNET_USDB: &str =
 //              Read the digest in `sui::tx_context::digest` through a native function, and leave
 //              the digest field of the Move `TxContext` value empty.
 //              Enable secp384r1 account signatures on devnet.
+//              Allow a network-specific zkLogin guardian policy with a devnet policy.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -1640,6 +1641,15 @@ impl ConsensusNetwork {
     }
 }
 
+/// Operator and enclave measurements approved for the active network and protocol version.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ZkLoginGuardianPolicy {
+    /// Account address authorized to manage the guardian registry.
+    pub operator: AccountAddress,
+    /// Approved (PCR index, SHA-384 measurement) pairs that must all match.
+    pub approved_pcrs: Vec<(u8, Vec<u8>)>,
+}
+
 /// Constants that change the behavior of the protocol.
 ///
 /// The value of each constant here must be fixed for a given protocol version. To change the value
@@ -2608,6 +2618,13 @@ pub struct ProtocolConfig {
     /// The maximum number of references returned over the course of the transaction. Only used
     /// when `allow_references_in_ptbs` is enabled.
     max_ptb_total_returned_references: Option<u64>,
+
+    /// Policy for creating the guardian registry and managing its keys. Unset until provisioned.
+    /// Provision each chain separately with its own operator address and approved PCRs.
+    #[skip_accessor]
+    zklogin_guardian: Option<ZkLoginGuardianPolicy>,
+    /// Base gas cost for the Move native function `zklogin_guardian::operator_policy`.
+    zklogin_guardian_operator_policy_cost_base: Option<u64>,
 }
 
 /// An aliased address.
@@ -2825,6 +2842,10 @@ impl ProtocolConfig {
 
     pub fn new_vm_enabled(&self) -> bool {
         self.execution_version.is_some_and(|v| v >= 4)
+    }
+
+    pub fn zklogin_guardian_policy(&self) -> Option<&ZkLoginGuardianPolicy> {
+        self.zklogin_guardian.as_ref()
     }
 
     pub fn gasless_allowed_token_types(&self) -> &[(String, u64)] {
@@ -3512,6 +3533,8 @@ impl ProtocolConfig {
             include_special_package_amendments: None,
             gasless_max_tx_size_bytes: None,
             gasless_max_signatures_size_bytes: None,
+            zklogin_guardian: None,
+            zklogin_guardian_operator_policy_cost_base: None,
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
         };
@@ -5324,10 +5347,32 @@ impl ProtocolConfig {
                 }
                 148 => {
                     cfg.tx_context_digest_cost_base = Some(30);
+                    cfg.zklogin_guardian_operator_policy_cost_base = Some(52);
                     cfg.feature_flags.zero_tx_context_digest = true;
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.validator_pq_pubkeys = true;
                         cfg.feature_flags.secp384r1_auth = true;
+                        cfg.zklogin_guardian = Some(ZkLoginGuardianPolicy {
+                            operator: AccountAddress::from_hex_literal(
+                                "0xb92a037c9e0d6c822b13623f9fe43c4261a5edfc3dc10753096e755fbc1c9293",
+                            )
+                            .unwrap(),
+                            // Guardian 12c532b, GitHub Actions run 50894205405.
+                            approved_pcrs: vec![
+                                (
+                                    0,
+                                    Hex::decode("f9c88dae92710f547c3f26dec7381017a37c7f983b7d3c0a44b74e520eebf8cee88a4a0066143d21b70f06c4b922482e").unwrap(),
+                                ),
+                                (
+                                    1,
+                                    Hex::decode("f9c88dae92710f547c3f26dec7381017a37c7f983b7d3c0a44b74e520eebf8cee88a4a0066143d21b70f06c4b922482e").unwrap(),
+                                ),
+                                (
+                                    2,
+                                    Hex::decode("21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a").unwrap(),
+                                ),
+                            ],
+                        });
                     }
                     if chain != Chain::Mainnet {
                         cfg.feature_flags.enable_mldsa65_verify = true;
@@ -5597,6 +5642,16 @@ impl ProtocolConfig {
         self.execution_version = Some(val);
     }
 
+    #[cfg(feature = "testing")]
+    pub fn set_zklogin_guardian_policy_for_testing(&mut self, policy: ZkLoginGuardianPolicy) {
+        self.zklogin_guardian = Some(policy);
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn clear_zklogin_guardian_policy_for_testing(&mut self) {
+        self.zklogin_guardian = None;
+    }
+
     pub fn set_per_object_congestion_control_mode_for_testing(
         &mut self,
         val: PerObjectCongestionControlMode,
@@ -5863,6 +5918,45 @@ mod test {
                     format!("{}version_{}", chain_str, cur.as_u64()),
                     ProtocolConfig::get_for_version(cur, *chain_id)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn zklogin_guardian_policy_invariants() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            let v147 = ProtocolConfig::get_for_version(ProtocolVersion::new(147), chain);
+            assert!(v147.zklogin_guardian_policy().is_none());
+
+            let v148 = ProtocolConfig::get_for_version(ProtocolVersion::new(148), chain);
+            assert_eq!(
+                v148.zklogin_guardian_policy().is_some(),
+                chain == Chain::Unknown
+            );
+
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if let Some(policy) = cfg.zklogin_guardian_policy() {
+                    assert_ne!(policy.operator, AccountAddress::ZERO);
+                    assert!(!policy.approved_pcrs.is_empty());
+                    let mut seen_indices = BTreeSet::new();
+                    for (index, measurement) in &policy.approved_pcrs {
+                        assert!(*index <= 31, "invalid Nitro PCR index {index}");
+                        assert!(
+                            seen_indices.insert(*index),
+                            "duplicate Nitro PCR index {index}"
+                        );
+                        assert_eq!(
+                            measurement.len(),
+                            48,
+                            "PCR{index} measurement must be a 48-byte SHA-384 digest"
+                        );
+                        assert!(
+                            measurement.iter().any(|&b| b != 0),
+                            "PCR{index} measurement must not be all zeros"
+                        );
+                    }
+                }
             }
         }
     }

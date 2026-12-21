@@ -92,6 +92,7 @@ vdf.json
 vec_map.json
 vec_set.json
 versioned.json
+zklogin_guardian.json
 zklogin_verified_id.json
 zklogin_verified_issuer.json
 address.json
@@ -996,6 +997,31 @@ vector.json
       {
         "module_name": "token",
         "datatype_name": "TokenPolicyCreated",
+        "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "module_name": "zklogin_guardian",
+        "datatype_name": "ZkLoginGuardianState",
+        "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "module_name": "zklogin_guardian",
+        "datatype_name": "ZkLoginGuardianStateV1",
+        "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "module_name": "zklogin_guardian",
+        "datatype_name": "GuardianStateKey",
+        "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "module_name": "zklogin_guardian",
+        "datatype_name": "EnclaveKeyRegistered",
+        "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
+      },
+      {
+        "module_name": "zklogin_guardian",
+        "datatype_name": "EnclaveKeyRemoved",
         "package": "0x0000000000000000000000000000000000000000000000000000000000000002"
       },
       {
