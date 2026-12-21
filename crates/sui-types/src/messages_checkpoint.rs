@@ -439,6 +439,8 @@ impl PQCommittee {
                 Ok(ValidatorPqPublicKey::MLDSA44(key)) => {
                     keys.insert(*name, key);
                 }
+                // The flag check above leaves only ML-DSA-44 keys.
+                Ok(ValidatorPqPublicKey::Ed25519FnDsa512(..)) => {}
                 Err(error) => warn!(
                     "post-quantum key of {} cannot be parsed and counts as missing: {error}",
                     name.concise()
