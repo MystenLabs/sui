@@ -1021,7 +1021,7 @@ fn subcommittee_must_match_the_quorum() {
         size: 4,
         threshold: 1,
     });
-    // This has the threshold of `SAMPLED` but another size.
+    // Only the size differs, so this fails if the check compares only thresholds.
     let larger = committee.with_quorum(SampledQuorum {
         size: 4,
         threshold: SAMPLED.threshold,
@@ -1486,6 +1486,27 @@ fn subcommittee_draw_is_stable() {
     };
     assert_eq!(draw(0xF00D_0000_0000_0001), vec![(1, 2), (2, 3), (3, 27)]);
     assert_eq!(draw(1), vec![(1, 5), (2, 5), (3, 22)]);
+
+    // The salt is hashed in byte order.
+    let mut salt = [0; 32];
+    for (i, byte) in salt.iter_mut().enumerate() {
+        *byte = i as u8;
+    }
+    let salted = PqCommittee {
+        salt: CheckpointDigest::new(salt),
+        ..committee.with_quorum(SampledQuorum {
+            size: 32,
+            threshold: 22,
+        })
+    };
+    assert_eq!(
+        salted
+            .subcommittee(12345)
+            .unwrap()
+            .seats()
+            .collect::<Vec<_>>(),
+        vec![(1, 10), (2, 6), (3, 16)]
+    );
 }
 
 #[test]
@@ -2085,6 +2106,66 @@ fn decoding_limits_the_number_of_keys() {
     };
     assert_eq!(decode_committee(150), (true, true));
     assert_eq!(decode_committee(151), (false, false));
+}
+
+#[test]
+fn decoding_limits_the_number_of_pq_committees() {
+    let (committee, _) = setup();
+    let pq: CheckpointCommitment = committed(&committee).into();
+    let live_objects: CheckpointCommitment = ECMHLiveObjectSetDigest {
+        digest: crate::digests::Digest::new([1; 32]),
+    }
+    .into();
+    let decodes = |summary: &CheckpointSummary| {
+        let bytes = bcs::to_bytes(summary).unwrap();
+        let json = serde_json::to_string(summary).unwrap();
+        (
+            bcs::from_bytes::<CheckpointSummary>(&bytes).is_ok(),
+            serde_json::from_str::<CheckpointSummary>(&json).is_ok(),
+        )
+    };
+
+    let mut summary = last_checkpoint(
+        &committee,
+        vec![live_objects.clone(), pq.clone(), live_objects.clone()],
+    );
+    assert_eq!(decodes(&summary), (true, true));
+    summary
+        .end_of_epoch_data
+        .as_mut()
+        .unwrap()
+        .epoch_commitments
+        .push(pq.clone());
+    assert_eq!(decodes(&summary), (false, false));
+
+    let mut summary = last_checkpoint(&committee, vec![]);
+    summary.checkpoint_commitments = vec![live_objects.clone(); 3];
+    assert_eq!(decodes(&summary), (true, true));
+    summary.checkpoint_commitments.push(pq);
+    assert_eq!(decodes(&summary), (false, false));
+}
+
+#[test]
+fn decoding_limits_the_lists_of_a_certificate() {
+    let cert = |schemes: usize, proofs: usize, signatures: usize| PqQuorumSignInfo {
+        epoch: 0,
+        signers_map: RoaringBitmap::new(),
+        schemes: vec![VALIDATOR_MLDSA44_FLAG; schemes],
+        merkle_proofs: vec![MerkleProof::default(); proofs],
+        signatures: vec![vec![]; signatures],
+    };
+    let decodes = |cert: PqQuorumSignInfo| {
+        let bytes = bcs::to_bytes(&cert).unwrap();
+        let json = serde_json::to_string(&cert).unwrap();
+        (
+            bcs::from_bytes::<PqQuorumSignInfo>(&bytes).is_ok(),
+            serde_json::from_str::<PqQuorumSignInfo>(&json).is_ok(),
+        )
+    };
+    assert_eq!(decodes(cert(150, 150, 150)), (true, true));
+    assert_eq!(decodes(cert(151, 0, 0)), (false, false));
+    assert_eq!(decodes(cert(0, 151, 0)), (false, false));
+    assert_eq!(decodes(cert(0, 0, 151)), (false, false));
 }
 
 #[test]

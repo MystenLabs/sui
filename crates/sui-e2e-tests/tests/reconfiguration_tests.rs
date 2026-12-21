@@ -290,7 +290,12 @@ async fn do_test_passive_reconfig(chain: Option<Chain>) {
                 .get_epoch_state_commitments(0)
                 .unwrap()
                 .unwrap();
-            assert_eq!(commitments.len(), 1);
+            assert!(
+                sui_types::messages_checkpoint::CheckpointCommitment::live_object_set_digest(
+                    &commitments
+                )
+                .is_some()
+            );
         });
 }
 

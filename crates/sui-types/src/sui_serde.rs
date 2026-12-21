@@ -410,7 +410,7 @@ where
                 if seq.size_hint().is_some_and(|len| len > MAX) {
                     return Err(A::Error::invalid_length(seq.size_hint().unwrap(), &self));
                 }
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
                 while let Some(value) =
                     seq.next_element::<serde_with::de::DeserializeAsWrap<T, U>>()?
                 {

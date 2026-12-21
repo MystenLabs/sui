@@ -895,7 +895,8 @@ mod tests {
         let res = validator.verify_batch(&BlockRef::MIN, &[&bytes]);
         assert!(res.is_ok(), "{res:?}");
 
-        // A summary that carries a `PQCommittee` in either list of commitments is rejected.
+        // A summary that carries a `PQCommittee` in either list of commitments is rejected. One in
+        // `checkpoint_commitments` already fails to decode.
         let pq_committee = CheckpointCommitment::PQCommittee(PQCommittee {
             public_keys: vec![],
             subcommittee_size: 0,
@@ -909,7 +910,10 @@ mod tests {
             next_epoch_protocol_version: ProtocolVersion::MAX,
             epoch_commitments: vec![pq_committee],
         });
-        for summary in [in_checkpoint, in_epoch] {
+        for (summary, message) in [
+            (in_checkpoint, "more than 0 post-quantum committees"),
+            (in_epoch, "must not carry a PQCommittee"),
+        ] {
             let signed =
                 SignedCheckpointSummary::new(epoch_store.epoch(), summary, keypair, authority);
             let tx = ConsensusTransaction::new_checkpoint_signature_message_v2(
@@ -919,7 +923,7 @@ mod tests {
             let error = validator
                 .verify_batch(&BlockRef::MIN, &[&bytes])
                 .unwrap_err();
-            assert!(error.to_string().contains("PQCommittee"), "{error}");
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 

@@ -20,7 +20,8 @@ use crate::crypto::{
 };
 use crate::digests::CheckpointDigest;
 use crate::error::{SuiError, SuiErrorKind, SuiResult};
-use crate::sui_serde::{Readable, SuiBitmap};
+use crate::governance::MAX_VALIDATOR_COUNT;
+use crate::sui_serde::{BoundedVec, Readable, SuiBitmap};
 use fastcrypto::encoding::Base64;
 use fastcrypto::hash::{Blake2b256, HashFunction};
 use fastcrypto::merkle::{MerkleProof as FastcryptoMerkleProof, Node};
@@ -313,8 +314,9 @@ const SUBCOMMITTEE_DOMAIN: &[u8] = b"sui-pq-subcommittee";
 /// A minority of stake holds `threshold` seats for some messages, so one certificate gives only a
 /// probabilistic guarantee. The salt makes the draws unknown until the committee's keys are final,
 /// so a minority cannot choose its place in the committee order to gain seats. A reader of
-/// checkpoints must verify them in order through the hash chain, so that only the sequence numbers
-/// of real checkpoints are seeds. A checkpoint commits to every checkpoint before it, so a reader
+/// checkpoints must verify them in order through the hash chain, and must check that each sequence
+/// number is one more than the previous one, so that only the sequence numbers of real checkpoints
+/// are seeds. A checkpoint commits to every checkpoint before it, so a reader
 /// that needs finality waits until the distinct signers of the certificates from a checkpoint onward
 /// hold the quorum threshold of stake. A forged chain has only byzantine signers, so it never
 /// reaches that threshold.
@@ -506,6 +508,10 @@ impl PqSignInfo {
     }
 }
 
+/// A certificate with more entries than this in a list does not decode, so that a small encoded
+/// certificate cannot decode into a large value before it is verified.
+const MAX_SIGNERS: usize = MAX_VALIDATOR_COUNT as usize;
+
 /// This holds the signatures of a quorum of authorities.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize)]
@@ -515,11 +521,13 @@ pub struct PqQuorumSignInfo {
     pub signers_map: RoaringBitmap,
     /// There is one scheme flag for each signer, in order of committee index, so that validators can
     /// move to another scheme one at a time. See `PqSignInfo::scheme`.
+    #[serde_as(as = "BoundedVec<MAX_SIGNERS>")]
     pub schemes: Vec<u8>,
     /// There is one proof for each signer, in order of committee index.
+    #[serde_as(as = "BoundedVec<MAX_SIGNERS>")]
     pub merkle_proofs: Vec<MerkleProof>,
     /// There is one signature for each signer, in order of committee index.
-    #[serde_as(as = "Vec<Readable<Base64, Bytes>>")]
+    #[serde_as(as = "BoundedVec<MAX_SIGNERS, Readable<Base64, Bytes>>")]
     pub signatures: Vec<Vec<u8>>,
 }
 
@@ -673,7 +681,7 @@ impl Debug for PqQuorumSignInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PqQuorumSignInfo")
             .field("epoch", &self.epoch)
-            .field("signers_map", &self.signers_map)
+            .field("signers", &self.signers_map.iter().collect::<Vec<_>>())
             .field("schemes", &self.schemes)
             .field("merkle_proofs", &self.merkle_proofs)
             .finish_non_exhaustive()

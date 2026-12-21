@@ -38,8 +38,9 @@ use mysten_metrics::histogram::Histogram as MystenHistogram;
 use once_cell::sync::OnceCell;
 use prometheus::Histogram;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::{Bytes, serde_as};
+use serde::de::{Error as _, SeqAccess};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{Bytes, DeserializeAs, SerializeAs, serde_as};
 use shared_crypto::intent::{Intent, IntentScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display, Formatter};
@@ -329,6 +330,61 @@ impl From<PQCommittee> for CheckpointCommitment {
 /// large value, because state sync decodes pushed summaries before it verifies them.
 const MAX_VALIDATORS: usize = MAX_VALIDATOR_COUNT as usize;
 
+/// A list of commitments with more than `MAX` `PQCommittee` entries does not decode. A `PQCommittee`
+/// with few keys decodes to about 40 times its encoded size, so a pushed summary that repeats one
+/// would use much memory before state sync verifies it. A binary without the variant decodes no
+/// `PQCommittee`, so this limit does not change which consensus blocks decode on any binary.
+struct PqCommitteeLimit<const MAX: usize>;
+
+impl<const MAX: usize> SerializeAs<Vec<CheckpointCommitment>> for PqCommitteeLimit<MAX> {
+    fn serialize_as<S: Serializer>(
+        source: &Vec<CheckpointCommitment>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        source.serialize(serializer)
+    }
+}
+
+impl<'de, const MAX: usize> DeserializeAs<'de, Vec<CheckpointCommitment>>
+    for PqCommitteeLimit<MAX>
+{
+    fn deserialize_as<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<CheckpointCommitment>, D::Error> {
+        struct Visitor<const MAX: usize>;
+
+        impl<'de, const MAX: usize> serde::de::Visitor<'de> for Visitor<MAX> {
+            type Value = Vec<CheckpointCommitment>;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    formatter,
+                    "commitments with at most {MAX} post-quantum committees"
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut commitments = Vec::new();
+                let mut pq_committees = 0;
+                while let Some(commitment) = seq.next_element::<CheckpointCommitment>()? {
+                    if matches!(commitment, CheckpointCommitment::PQCommittee(_)) {
+                        pq_committees += 1;
+                        if pq_committees > MAX {
+                            return Err(A::Error::custom(format!(
+                                "more than {MAX} post-quantum committees"
+                            )));
+                        }
+                    }
+                    commitments.push(commitment);
+                }
+                Ok(commitments)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor::<MAX>)
+    }
+}
+
 /// This is the serialized form of the post-quantum committee of the next epoch. A verifier combines
 /// it with `EndOfEpochData::next_epoch_committee` to get a `PqCommittee`, see
 /// `CheckpointSummary::next_epoch_pq_committee`.
@@ -359,7 +415,7 @@ impl PQCommittee {
     /// key cannot make the whole committee unusable. For the same reason, an N and K that are not
     /// valid for the committee give a committee whose certificates all need stake. A certificate with a signature of an unknown
     /// scheme fails to verify, so readers must know a scheme before validators sign with it.
-    pub fn to_pq_committee(
+    pub(crate) fn to_pq_committee(
         &self,
         committee: Arc<Committee>,
         salt: CheckpointDigest,
@@ -440,9 +496,12 @@ pub struct EndOfEpochData {
     pub next_epoch_protocol_version: ProtocolVersion,
 
     /// Commitments to epoch specific state (e.g. live object set)
+    #[schemars(with = "Vec<CheckpointCommitment>")]
+    #[serde_as(as = "PqCommitteeLimit<1>")]
     pub epoch_commitments: Vec<CheckpointCommitment>,
 }
 
+#[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointSummary {
     pub epoch: EpochId,
@@ -463,6 +522,7 @@ pub struct CheckpointSummary {
 
     /// Commitments to checkpoint-specific state (e.g. txns in checkpoint, objects read/written in
     /// checkpoint).
+    #[serde_as(as = "PqCommitteeLimit<0>")]
     pub checkpoint_commitments: Vec<CheckpointCommitment>,
 
     /// Present only on the final checkpoint of the epoch.
@@ -799,7 +859,8 @@ impl PqCertifiedCheckpointSummary {
 
     /// `subcommittee` must be drawn with the sequence number of the checkpoint as the seed. The
     /// caller must verify checkpoints in order through the hash chain, and must not verify a single
-    /// summary on its own. A forger chooses the sequence number of a summary, so it could search for
+    /// summary on its own. The caller must also check that the sequence number is one more than that
+    /// of the previous verified checkpoint, because `previous_digest` does not fix it. A forger chooses the sequence number of a summary, so it could search for
     /// one where its stake holds the threshold of seats. See `SampledQuorum` for the guarantee of a
     /// certificate. The last checkpoint of an epoch needs the quorum threshold of stake, because it
     /// names the next committee. A forged next committee could certify every later checkpoint, so waiting for
