@@ -5859,7 +5859,7 @@ mod tests {
         let epoch_store = state.epoch_store_for_testing().clone();
         let consensus_committee = epoch_store.epoch_start_state().get_consensus_committee();
 
-        // Another member of the committee than our test authority
+        // Use another member of the committee as the wrong authority.
         use fastcrypto::traits::KeyPair;
         use sui_types::crypto::{AuthoritySignature, Signer};
         let wrong_keypair = network_config.validator_configs()[1].protocol_key_pair();

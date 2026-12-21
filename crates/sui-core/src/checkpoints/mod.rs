@@ -2555,18 +2555,24 @@ impl CheckpointAggregator {
             .insert(signature);
     }
 
+    /// Each certificate is announced before the next checkpoint is aggregated, because aggregation
+    /// can wait for signature verification.
     async fn run_and_notify(&mut self) -> SuiResult {
-        let summaries = self.run_inner().await?;
-        for summary in summaries {
-            self.output.certified_checkpoint_created(&summary).await?;
+        loop {
+            let summaries = self.run_inner().await?;
+            if summaries.is_empty() {
+                return Ok(());
+            }
+            for summary in summaries {
+                self.output.certified_checkpoint_created(&summary).await?;
+            }
         }
-        Ok(())
     }
 
     async fn run_inner(&mut self) -> SuiResult<Vec<CertifiedCheckpointSummary>> {
         let _scope = monitored_scope("CheckpointAggregator");
         let mut result = vec![];
-        'outer: loop {
+        loop {
             let next_to_certify = self.next_checkpoint_to_certify()?;
             // Discard buffered signatures for checkpoints already certified
             // (e.g. certified via StateSync before local aggregation completed).
@@ -2640,7 +2646,7 @@ impl CheckpointAggregator {
                     );
                     result.push(summary.into_inner());
                     self.current = None;
-                    continue 'outer;
+                    return Ok(result);
                 }
             }
             current.check_for_forks();
@@ -2662,13 +2668,34 @@ impl CheckpointAggregator {
     }
 }
 
-/// Returns whether each signature over `summary` is valid. All of them are checked at once, and only
-/// if that fails is each one checked on its own.
+/// Returns whether each signature over `summary` is valid. A batch that fails is split in halves,
+/// so that k invalid signatures among n cost about 2k log n checks and not n.
 fn verify_checkpoint_signatures(
     summary: &CheckpointSummary,
     committee: &Committee,
     signatures: &[AuthoritySignInfo],
 ) -> Vec<bool> {
+    fn verify_range(
+        signatures: &[AuthoritySignInfo],
+        valid: &mut [bool],
+        check: &dyn Fn(&[&AuthoritySignInfo]) -> bool,
+    ) {
+        if signatures.is_empty() {
+            return;
+        }
+        if check(&signatures.iter().collect::<Vec<_>>()) {
+            valid.fill(true);
+            return;
+        }
+        if signatures.len() == 1 {
+            return;
+        }
+        let middle = signatures.len() / 2;
+        let (left, right) = valid.split_at_mut(middle);
+        verify_range(&signatures[..middle], left, check);
+        verify_range(&signatures[middle..], right, check);
+    }
+
     let check = |signatures: &[&AuthoritySignInfo]| {
         verify_signatures_over_one_message(
             signatures,
@@ -2678,10 +2705,9 @@ fn verify_checkpoint_signatures(
         )
         .is_ok()
     };
-    if check(&signatures.iter().collect::<Vec<_>>()) {
-        return vec![true; signatures.len()];
-    }
-    signatures.iter().map(|s| check(&[s])).collect()
+    let mut valid = vec![false; signatures.len()];
+    verify_range(signatures, &mut valid, &check);
+    valid
 }
 
 impl CheckpointSignatureAggregator {
@@ -2740,11 +2766,19 @@ impl CheckpointSignatureAggregator {
         }
         let summary = self.summary.clone();
         let committee = self.committee.clone();
-        let valid = tokio::task::spawn_blocking(move || {
+        let valid = match tokio::task::spawn_blocking(move || {
             verify_checkpoint_signatures(&summary, &committee, &unverified)
         })
         .await
-        .expect("checkpoint signature verification panicked");
+        {
+            Ok(valid) => valid,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // Only runtime shutdown cancels the task. The unverified signatures are dropped.
+            Err(_) => {
+                signatures.retain(|s| !needs_verification(s));
+                return signatures;
+            }
+        };
 
         let mut valid = valid.into_iter();
         signatures.retain(|s| {
@@ -4089,6 +4123,29 @@ mod tests {
             &mut second.signature.signature,
         );
         assert!(current.verify(vec![first, second]).await.is_empty());
+    }
+
+    #[test]
+    fn invalid_signatures_are_found_in_a_batch() {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let summary = test_summary(0);
+        let signatures: Vec<_> = keys
+            .iter()
+            .map(|key| test_signature_v3(0, key, 1).signature)
+            .collect();
+        let wrong = test_signature_v3(1, &keys[0], 1).signature;
+        for invalid in [vec![], vec![0], vec![3], vec![1, 2], vec![0, 1, 2, 3]] {
+            let mut batch = signatures.clone();
+            for i in &invalid {
+                batch[*i].signature = wrong.signature.clone();
+            }
+            let expected: Vec<_> = (0..batch.len()).map(|i| !invalid.contains(&i)).collect();
+            assert_eq!(
+                verify_checkpoint_signatures(&summary, &committee, &batch),
+                expected
+            );
+        }
+        assert!(verify_checkpoint_signatures(&summary, &committee, &[]).is_empty());
     }
 
     #[tokio::test]
