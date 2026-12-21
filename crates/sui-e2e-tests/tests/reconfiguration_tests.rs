@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use fastcrypto::traits::KeyPair as _;
+use fastcrypto::traits::{KeyPair as _, ToFromBytes as _};
 use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use futures::FutureExt;
@@ -9,8 +9,10 @@ use move_core_types::ident_str;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath};
 use sui_core::authority::AuthorityStore;
@@ -183,6 +185,102 @@ async fn validators_with_and_without_pq_keys_reach_the_next_epoch() {
         .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
         .await;
     test_cluster.trigger_reconfiguration().await;
+}
+
+static TLS_PQ_AUTH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Consensus authenticates validators with the Network keys they have on record. Every
+/// validator registers the key of its `pq-network-key`, and from the next epoch on
+/// `tls_pq_auth_only` refuses every Ed25519 cert, so consensus makes progress only on the certs
+/// of the recorded keys.
+#[sim_test]
+async fn consensus_authenticates_with_network_keys_on_record() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_tls_pq_auth_for_testing(true);
+        config.set_consensus_pq_network_keys_for_testing(true);
+        config.set_tls_pq_auth_only_for_testing(TLS_PQ_AUTH_ONLY.load(Ordering::Relaxed));
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+        let seed = SeedWithPath::new([i as u8 + 1; 32]);
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    let network = ValidatorPqPubkeyRole::Network;
+    let mut registered = BTreeMap::new();
+    for validator in test_cluster.swarm.active_validators() {
+        let (name, account_key_pair, seed) = validator.get_node_handle().unwrap().with(|node| {
+            let config = node.get_config();
+            let Some(consensus_config::PqNetworkKey::MlDsa44(seed)) = config.pq_network_key()
+            else {
+                unreachable!()
+            };
+            (
+                config.protocol_public_key(),
+                config.account_key_pair.keypair().copy(),
+                seed,
+            )
+        });
+        let address = SuiAddress::from(&account_key_pair.public());
+        let keypair = MLDSA44KeyPair::from_bytes(&seed).unwrap();
+        let (pubkey, proof_of_possession) =
+            pq_pubkey_and_proof_of_possession(&keypair, network, address);
+        let effects = execute_update_pq_pubkey(
+            &test_cluster,
+            &account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            network as u8,
+            &pubkey,
+            &proof_of_possession,
+        )
+        .await;
+        assert!(effects.status().is_ok(), "{:?}", effects.status());
+        registered.insert(name, keypair.public().as_ref().to_vec());
+    }
+
+    TLS_PQ_AUTH_ONLY.store(true, Ordering::Relaxed);
+    test_cluster.trigger_reconfiguration().await;
+
+    for validator in test_cluster.swarm.active_validators() {
+        validator.get_node_handle().unwrap().with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert!(epoch_store.protocol_config().tls_pq_auth_only());
+            let committee = epoch_store
+                .epoch_start_state()
+                .get_consensus_committee_with_pq_network_keys(epoch_store.protocol_config());
+            let recorded: BTreeMap<_, _> = committee
+                .authorities()
+                .map(|(_, authority)| {
+                    let name =
+                        AuthorityName::from_bytes(authority.authority_name.to_bytes()).unwrap();
+                    match &authority.pq_network_key {
+                        Some(consensus_config::PqNetworkPublicKey::MlDsa44(key)) => {
+                            (name, key.clone())
+                        }
+                        None => panic!("{} has no key on record", authority.hostname),
+                    }
+                })
+                .collect();
+            assert_eq!(recorded, registered);
+        });
+    }
+
+    // Both need consensus to commit in the epoch that only takes the recorded keys.
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
+        .await;
+    test_cluster.trigger_reconfiguration().await;
+    TLS_PQ_AUTH_ONLY.store(false, Ordering::Relaxed);
 }
 
 #[sim_test]
