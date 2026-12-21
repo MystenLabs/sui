@@ -4137,6 +4137,8 @@ async fn failed_paginated_download_resumes_without_full_contents() {
                 max_items: super::MIN_RESUMED_PAGE_ITEMS,
                 last_page_len: None,
                 elapsed: Duration::ZERO,
+                resume_without_full_contents: true,
+                full_contents_timed_out: true,
             },
         );
         let hedge = super::ContentHedge {
@@ -4163,7 +4165,83 @@ async fn failed_paginated_download_resumes_without_full_contents() {
             0
         );
         assert!(running.paginated.lock().unwrap().is_empty());
+        assert!(!running.start_timeout.responses.lock().unwrap().is_empty());
     }
+}
+
+/// A resumed paginated download that fails leaves the next attempt to ask for full contents.
+#[tokio::test]
+async fn failed_resumed_paginated_download_asks_for_full_contents_next() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) =
+        committee.make_random_checkpoints_with_transactions(2, None, 5);
+    let peer = build_paginated_peer(
+        &committee,
+        &checkpoints,
+        &contents,
+        usize::MAX,
+        usize::MAX,
+        true,
+    );
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1)]).await;
+    let running = test_running_downloads(16);
+    running.paginated.lock().unwrap().insert(
+        1,
+        super::PaginatedProgress {
+            contents: None,
+            next: 0,
+            max_items: super::MIN_RESUMED_PAGE_ITEMS,
+            last_page_len: None,
+            elapsed: Duration::ZERO,
+            resume_without_full_contents: true,
+            full_contents_timed_out: false,
+        },
+    );
+    for downloads in [false, true] {
+        let mut fetch = client.content_fetch(&checkpoints[1]);
+        fetch.running = Some(&running);
+        assert_eq!(
+            super::get_full_checkpoint_contents(fetch, &client.store, None).await,
+            downloads
+        );
+    }
+    assert!(client.store.inner().has_full_checkpoint_contents(1));
+}
+
+/// A disconnected peer that delivered contents recently still counts as having delivered recently.
+/// Disconnected peers without recent deliveries are forgotten.
+#[tokio::test]
+async fn disconnected_peer_keeps_its_recent_content_success() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    let proven = build_contents_peer(&committee, &checkpoints, &contents, 1, Duration::ZERO);
+    let stale = build_contents_peer(&committee, &checkpoints, &contents, 1, Duration::ZERO);
+    let failing = build_contents_peer(&committee, &checkpoints, &contents, 1, Duration::ZERO);
+    let client = HedgeTestClient::new(
+        *checkpoints[0].digest(),
+        &[(&proven, 1), (&stale, 1), (&failing, 1)],
+    )
+    .await;
+    let mut peer_heights = client.peer_heights.write().unwrap();
+    peer_heights.record_content_success(proven.peer_id());
+    peer_heights.record_failure(proven.peer_id());
+    peer_heights.record_content_success(stale.peer_id());
+    peer_heights.record_failure(failing.peer_id());
+    peer_heights.remove_peer(&stale.peer_id());
+    let window = peer_heights.peer_scoring_window;
+    peer_heights
+        .scores
+        .get_mut(&stale.peer_id())
+        .unwrap()
+        .last_content_success = StdInstant::now().checked_sub(window);
+    peer_heights.remove_peer(&proven.peer_id());
+    peer_heights.remove_peer(&failing.peer_id());
+
+    assert!(peer_heights.has_recent_content_success(&proven.peer_id()));
+    assert!(peer_heights.scores[&proven.peer_id()].failures.is_empty());
+    assert!(!peer_heights.scores.contains_key(&stale.peer_id()));
+    assert!(!peer_heights.scores.contains_key(&failing.peer_id()));
+    assert!(!peer_heights.peers.contains_key(&proven.peer_id()));
 }
 
 /// Two peers with recent successes time out after the maximum timeout, so the download goes to
@@ -4848,7 +4926,7 @@ async fn waiting_for_room_does_not_lower_peer_throughput() {
     );
     running.decrement_count();
     running.room.notify_waiters();
-    let elapsed = timeout(Duration::from_secs(20), download)
+    let (elapsed, _) = timeout(Duration::from_secs(20), download)
         .await
         .expect("the download should continue once there is room")
         .expect("the download should succeed");
@@ -5073,6 +5151,8 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
             max_items: 1,
             last_page_len: Some(1),
             elapsed: Duration::from_secs(1),
+            resume_without_full_contents: false,
+            full_contents_timed_out: false,
         },
     );
     let mut fetch = client.content_fetch(&checkpoints[1]);
@@ -5090,6 +5170,7 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
         assert_eq!(progress.max_items, super::MIN_RESUMED_PAGE_ITEMS);
         assert!(progress.contents.is_none());
         assert!(progress.elapsed >= Duration::from_secs(1));
+        assert!(progress.resume_without_full_contents);
     }
 
     client.network.connect(good.local_addr()).await.unwrap();
@@ -5097,7 +5178,7 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
     for _ in 0..4 {
         running.increment_count();
     }
-    let elapsed = super::get_paginated_checkpoint_contents(&fetch, &client.store)
+    let (elapsed, _) = super::get_paginated_checkpoint_contents(&fetch, &client.store)
         .await
         .unwrap();
     assert!(elapsed >= Duration::from_secs(1));
@@ -5113,6 +5194,8 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
             max_items: 1,
             last_page_len: None,
             elapsed: Duration::ZERO,
+            resume_without_full_contents: false,
+            full_contents_timed_out: false,
         },
     );
     let download = running.track(1, 0, Duration::ZERO, async { Ok::<(), ()>(()) });

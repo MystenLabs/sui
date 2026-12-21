@@ -757,6 +757,24 @@ impl PeerHeights {
             .is_some_and(|score| score.has_recent_content_success())
     }
 
+    /// Removes a disconnected peer. A peer that delivered contents recently keeps only the time of
+    /// its last delivery, so that it still counts as having delivered recently if it reconnects.
+    pub fn remove_peer(&mut self, peer_id: &PeerId) {
+        self.peers.remove(peer_id);
+        if let Some(at) = self
+            .scores
+            .remove(peer_id)
+            .and_then(|score| score.last_content_success)
+        {
+            let mut score = PeerScore::new(self.peer_scoring_window, self.peer_failure_rate);
+            score.last_content_success = Some(at);
+            self.scores.insert(*peer_id, score);
+        }
+        self.scores.retain(|peer_id, score| {
+            self.peers.contains_key(peer_id) || score.has_recent_content_success()
+        });
+    }
+
     pub fn record_content_success(&mut self, peer_id: PeerId) {
         if !self.peers.contains_key(&peer_id) {
             return;
@@ -1243,9 +1261,7 @@ where
                 self.spawn_get_latest_from_peer(peer_id);
             }
             Ok(PeerEvent::LostPeer(peer_id, _)) => {
-                let mut heights = self.peer_heights.write().unwrap();
-                heights.peers.remove(&peer_id);
-                heights.scores.remove(&peer_id);
+                self.peer_heights.write().unwrap().remove_peer(&peer_id);
             }
 
             Err(RecvError::Closed) => {
@@ -3526,14 +3542,15 @@ where
             .expect("store operation should not fail");
     };
     let mut asked = HashSet::new();
-    // A paginated download that failed before resumes at once, because full contents already
-    // failed for this checkpoint.
+    // A paginated download that failed after full contents failed resumes at once. The attempt
+    // after a failed resumed download asks for full contents again.
     let resumes_pages = fetch.running.is_some_and(|running| {
         running
             .paginated
             .lock()
             .unwrap()
-            .contains_key(checkpoint.sequence_number())
+            .get(checkpoint.sequence_number())
+            .is_some_and(|progress| progress.resume_without_full_contents)
     });
     let outcome = if resumes_pages {
         FullContentsDownload::Failed
@@ -3557,10 +3574,8 @@ where
             debug!("full checkpoint contents download failed, falling back to paginated download");
             let too_slow = fetch.too_slow_for_full_contents.load(Ordering::Relaxed);
             match get_paginated_checkpoint_contents(&fetch, &store).await {
-                Some(elapsed) => {
-                    if fetch.full_contents_timed_out()
-                        && let Some(running) = fetch.running
-                    {
+                Some((elapsed, full_contents_timed_out)) => {
+                    if full_contents_timed_out && let Some(running) = fetch.running {
                         running.start_timeout.record(
                             fetch.timeout,
                             (elapsed > fetch.timeout).then(|| elapsed.min(fetch.max_timeout)),
@@ -3594,12 +3609,13 @@ where
 /// and inserts each page into `store` as it arrives. Unlike full contents, this works for a
 /// checkpoint of any size, and never holds all of its transactions in memory. A peer that
 /// fails is replaced by the next one, which resumes where the failed peer stopped. If every peer
-/// fails, the next download of the checkpoint resumes there too. Returns the time that the
-/// successful requests of this and earlier attempts took if it finished.
+/// fails, the next download of the checkpoint resumes there too. If it finished, returns the time
+/// that the successful requests of this and earlier attempts took, and whether a full contents
+/// request of this or an earlier attempt timed out.
 async fn get_paginated_checkpoint_contents<S: WriteStore>(
     fetch: &ContentFetch<'_>,
     store: &S,
-) -> Option<Duration> {
+) -> Option<(Duration, bool)> {
     let peer_heights = fetch.peer_heights;
     let sequence_number = *fetch.checkpoint.sequence_number();
     let saved = fetch
@@ -3611,8 +3627,12 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         max_items: u64::MAX,
         last_page_len: None,
         elapsed: Duration::ZERO,
+        resume_without_full_contents: false,
+        full_contents_timed_out: false,
     });
     progress.last_page_len = None;
+    progress.full_contents_timed_out |= fetch.full_contents_timed_out();
+    let skipped_full_contents = progress.resume_without_full_contents;
     // A peer whose full contents request expired after the maximum timeout may have stopped
     // answering, so it is asked last.
     let expired = fetch.expired_at_max_timeout.lock().unwrap().clone();
@@ -3633,7 +3653,7 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
                     size,
                     progress.elapsed - elapsed_before,
                 );
-                return Some(progress.elapsed);
+                return Some((progress.elapsed, progress.full_contents_timed_out));
             }
             Err(e) => {
                 debug!("paginated contents download from {peer_id} failed: {e:?}");
@@ -3648,6 +3668,7 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         // The contents can be large while the checkpoint waits for its retry, so the next attempt
         // requests them again.
         progress.contents = None;
+        progress.resume_without_full_contents = !skipped_full_contents;
         running
             .paginated
             .lock()
@@ -3807,6 +3828,10 @@ struct PaginatedProgress {
     last_page_len: Option<u64>,
     /// Holds the total time of the requests that succeeded, across attempts.
     elapsed: Duration,
+    /// Records whether the next attempt pages the checkpoint without asking for full contents.
+    resume_without_full_contents: bool,
+    /// Records whether a full contents request of this or an earlier attempt timed out.
+    full_contents_timed_out: bool,
 }
 
 async fn update_checkpoint_watermark_metrics<S>(
