@@ -7,8 +7,8 @@ use std::{
 };
 
 use consensus_config::{
-    Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey, Parameters,
-    ProtocolKeyPair,
+    AuthorityIndex, Committee, ConsensusProtocolConfig, NetworkKeyPair, NetworkPublicKey,
+    Parameters, PqProtocolKeyPair, ProtocolKeyPair,
 };
 use consensus_types::block::Round;
 use itertools::Itertools;
@@ -51,6 +51,35 @@ use crate::{
     },
     transaction_vote_tracker::TransactionVoteTracker,
 };
+
+/// Returns the key pair that signs the blocks of the authority at `own_index` in this epoch. The
+/// authority signs with its FN-DSA-512 key only when the committee has that key for it. Returns
+/// an error when its key in the committee is not the key that the node loaded, because peers
+/// would reject every block that the node signs.
+fn block_signer(
+    committee: &Committee,
+    own_index: AuthorityIndex,
+    keypair: ProtocolKeyPair,
+) -> Result<ProtocolKeyPair, String> {
+    let in_committee = committee.authority(own_index).pq_protocol_key.as_ref();
+    let loaded = keypair.pq_key().map(PqProtocolKeyPair::public);
+    match (in_committee, loaded) {
+        (None, None) => Ok(keypair),
+        (None, Some(_)) => {
+            info!(
+                "The committee of this epoch has no FN-DSA-512 protocol key for this node, so its \
+                 blocks carry the Ed25519 signature alone"
+            );
+            Ok(keypair.with_pq_key(None))
+        }
+        (Some(in_committee), Some(loaded)) if *in_committee == loaded => Ok(keypair),
+        (Some(in_committee), loaded) => Err(format!(
+            "The FN-DSA-512 protocol key of this authority in the committee is {in_committee:?}, \
+             but the node loaded {loaded:?}. Load the worker key file that holds the key in the \
+             committee."
+        )),
+    }
+}
 
 /// ConsensusAuthority is used by Sui to manage the lifetime of AuthorityNode.
 /// It hides the details of the implementation from the caller, MysticetiManager.
@@ -242,6 +271,16 @@ where
             );
             None
         };
+
+        // The node stops on a mismatch, as it does above when its Ed25519 key is not in the
+        // committee. A node that proposed blocks that peers reject, for example because the
+        // blocks lack the FN-DSA-512 signature that the committee expects, would build its next
+        // blocks on them after a restart with the right key. Peers would hold those blocks until
+        // garbage collection passes the rejected rounds. Garbage collection needs commits, so
+        // this never ends if the nodes in that state hold 1/3 of the stake.
+        let protocol_keypair = protocol_keypair.zip(own_index).map(|(keypair, own_index)| {
+            block_signer(&committee, own_index, keypair).unwrap_or_else(|err| panic!("{err}"))
+        });
 
         info!(
             "Consensus authorities: {}",
@@ -730,6 +769,45 @@ mod tests {
         transaction::{NoopTransactionVerifier, Priority},
     };
 
+    // The node signs with its FN-DSA-512 key only when the committee has that key for it, and
+    // it refuses to sign when it does not hold its key in the committee.
+    #[tokio::test]
+    async fn test_block_signer_follows_pq_protocol_key_in_committee() {
+        let (committee, keypairs) = local_committee_and_keys(0, vec![1, 1]);
+        let own_index = committee.to_authority_index(0).unwrap();
+        let keypair = keypairs[own_index].1.clone();
+        let mut rng = StdRng::from_seed([2; 32]);
+        let pq_key = PqProtocolKeyPair::generate(&mut rng);
+        let other_pq_key = PqProtocolKeyPair::generate(&mut rng);
+        let with_key_in_committee = committee.clone().with_pq_protocol_keys(&BTreeMap::from([(
+            committee.authority(own_index).authority_name.clone(),
+            pq_key.public(),
+        )]));
+        let signer_pq_key = |committee: &Committee, pq_key: Option<&PqProtocolKeyPair>| {
+            let keypair = keypair.clone().with_pq_key(pq_key.cloned());
+            block_signer(committee, own_index, keypair)
+                .map(|signer| signer.pq_key().map(PqProtocolKeyPair::public))
+        };
+
+        assert_eq!(signer_pq_key(&committee, None), Ok(None));
+        assert_eq!(signer_pq_key(&committee, Some(&pq_key)), Ok(None));
+        assert_eq!(
+            signer_pq_key(&with_key_in_committee, Some(&pq_key)),
+            Ok(Some(pq_key.public()))
+        );
+        let in_committee = format!("{:?}", pq_key.public());
+        let err = signer_pq_key(&with_key_in_committee, None).unwrap_err();
+        assert!(
+            err.contains(&in_committee) && err.contains("loaded None"),
+            "{err}"
+        );
+        let err = signer_pq_key(&with_key_in_committee, Some(&other_pq_key)).unwrap_err();
+        assert!(
+            err.contains(&in_committee) && err.contains(&format!("{:?}", other_pq_key.public())),
+            "{err}"
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_authority_start_and_stop(
@@ -774,6 +852,49 @@ mod tests {
         assert_eq!(authority.context().committee.size(), 1);
 
         authority.stop().await;
+    }
+
+    // A node whose loaded FN-DSA-512 key is not its key in the committee stops before it can
+    // store or sign a block.
+    #[rstest]
+    #[tokio::test]
+    #[should_panic(expected = "The FN-DSA-512 protocol key of this authority in the committee")]
+    async fn test_authority_stops_on_pq_protocol_key_mismatch(#[values(false, true)] loaded: bool) {
+        let (committee, keypairs) = local_committee_and_keys(0, vec![1]);
+        let own_index = committee.to_authority_index(0).unwrap();
+        let mut rng = StdRng::from_seed([3; 32]);
+        let committee = committee.clone().with_pq_protocol_keys(&BTreeMap::from([(
+            committee.authority(own_index).authority_name.clone(),
+            PqProtocolKeyPair::generate(&mut rng).public(),
+        )]));
+        let protocol_keypair = keypairs[own_index]
+            .1
+            .clone()
+            .with_pq_key(loaded.then(|| PqProtocolKeyPair::generate(&mut rng)));
+        let temp_dir = TempDir::new().unwrap();
+        let parameters = Parameters {
+            db_path: temp_dir.keep(),
+            ..Default::default()
+        };
+        let (commit_consumer, _) = CommitConsumerArgs::new(0, 0);
+
+        ConsensusAuthority::start(
+            NetworkType::Tonic,
+            0,
+            committee,
+            parameters,
+            ConsensusProtocolConfig::for_testing(),
+            Some(protocol_keypair),
+            keypairs[own_index].0.clone(),
+            Arc::new(Clock::default()),
+            Arc::new(NoopTransactionVerifier {}),
+            None,
+            commit_consumer,
+            Registry::new(),
+            0,
+            None,
+        )
+        .await;
     }
 
     #[rstest]

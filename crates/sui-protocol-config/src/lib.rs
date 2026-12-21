@@ -1517,6 +1517,14 @@ struct FeatureFlags {
     // available through `sui::tx_context::digest`.
     #[serde(skip_serializing_if = "is_false")]
     zero_tx_context_digest: bool,
+
+    // If true, validators can register an Ed25519 + FN-DSA-512 key for the Worker role, and a
+    // validator with such a key on record at the start of an epoch, whose Ed25519 half is its
+    // worker key, signs each of its consensus blocks with both halves of the key. Peers reject
+    // its blocks that lack either signature, so its node must load that key before the epoch
+    // starts. A node stops if it cannot parse a Worker key on record. Read every epoch.
+    #[serde(skip_serializing_if = "is_false")]
+    consensus_pq_block_signatures: bool,
 }
 
 fn is_false(b: &bool) -> bool {

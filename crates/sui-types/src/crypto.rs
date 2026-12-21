@@ -1934,6 +1934,11 @@ pub enum SignatureScheme {
 /// has no variant for it and no variant may take this flag.
 pub const VALIDATOR_MLDSA44_FLAG: u8 = 0x0a;
 
+/// This is the scheme flag of a validator's Ed25519 + FN-DSA-512 key, with which a validator
+/// signs its consensus blocks. Like `VALIDATOR_MLDSA44_FLAG`, it is in the flag space of
+/// `SignatureScheme`, and no variant of `SignatureScheme` may take it.
+pub const VALIDATOR_ED25519_FNDSA512_FLAG: u8 = 0x0b;
+
 impl SignatureScheme {
     pub fn flag(&self) -> u8 {
         match self {
@@ -1947,6 +1952,7 @@ impl SignatureScheme {
             SignatureScheme::MLDSA65 => 0x07,
             SignatureScheme::Secp384r1 => 0x09,
             // 0x0a is reserved for `VALIDATOR_MLDSA44_FLAG`.
+            // 0x0b is reserved for `VALIDATOR_ED25519_FNDSA512_FLAG`.
         }
     }
 

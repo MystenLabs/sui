@@ -15,7 +15,8 @@ use sui_config::node::{
     CheckpointExecutorConfig, ConsensusTransactionPoolConfig, DBCheckpointConfig,
     DEFAULT_GRPC_CONCURRENCY_LIMIT, ExecutionCacheConfig, ExecutionTimeObserverConfig,
     ExpensiveSafetyCheckConfig, FundsWithdrawSchedulerType, Genesis, KeyPairWithPath,
-    StateSnapshotConfig, default_end_of_epoch_broadcast_channel_capacity,
+    StateSnapshotConfig, WorkerKeyPair, WorkerKeyPairWithPath,
+    default_end_of_epoch_broadcast_channel_capacity,
 };
 use sui_config::node::{RunWithRange, TransactionDriverConfig, default_zklogin_oauth_providers};
 use sui_config::p2p::{P2pConfig, SeedPeer, StateSyncConfig};
@@ -255,7 +256,9 @@ impl ValidatorConfigBuilder {
             network_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.network_key_pair)),
             pq_network_key: None,
             account_key_pair: KeyPairWithPath::new(validator.account_key_pair),
-            worker_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.worker_key_pair)),
+            worker_key_pair: WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519(
+                validator.worker_key_pair,
+            )),
             db_path,
             network_address,
             metrics_address: validator.metrics_address,
@@ -668,7 +671,7 @@ impl FullnodeConfigBuilder {
             address_prober: None,
             protocol_key_pair: AuthorityKeyPairWithPath::new(validator_config.key_pair),
             account_key_pair: KeyPairWithPath::new(validator_config.account_key_pair),
-            worker_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(
+            worker_key_pair: WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519(
                 validator_config.worker_key_pair,
             )),
             network_key_pair: self.network_key_pair.unwrap_or(KeyPairWithPath::new(

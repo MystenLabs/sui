@@ -31,8 +31,8 @@ use sui_types::{
 ///
 /// The state holds the post-quantum public keys of the committee if the protocol version of
 /// the epoch enables them on `chain` and a validator of the committee has one. A key that this
-/// binary cannot parse is left out, so a validator without a key in the state can have one on
-/// chain.
+/// binary cannot parse is kept as bytes. With `consensus_pq_block_signatures` on, such a key of
+/// the Worker role stops the node when consensus starts.
 ///
 /// The keys are the latest objects of `object_store`. This returns an error if the system state
 /// in `object_store` is not of the epoch of `system_state`. The store must not change during
