@@ -705,12 +705,17 @@ impl Plan {
     // A lazy consumer can finish from the prefix alone. Its registered
     // wire remains available to any subscriber that needs it first.
     fn eager_wire(&self) -> Option<&Arc<Wire>> {
-        if self.query.scope.policy.retention.is_some()
-            && matches!(self.parts.front(), Some(Part::Ready(..) | Part::Proof(_)))
-        {
-            return None;
+        let wire = self.wire.as_ref()?;
+        if self.query.scope.policy.retention.is_some() {
+            let first = self
+                .parts
+                .iter()
+                .find(|part| !matches!(part, Part::Proof(_)));
+            if matches!(first, Some(Part::Ready(..))) {
+                return None;
+            }
         }
-        self.wire.as_ref()
+        Some(wire)
     }
 
     fn commit(
@@ -842,7 +847,7 @@ impl Plan {
                 None => return Ok(None),
                 Some(Part::Continue { at, event, budget }) => {
                     // A run of certified empty bursts can stay ready indefinitely.
-                    tokio::task::consume_budget().await;
+                    tokio::task::coop::consume_budget().await;
                     let Some(scan) = scan.upgrade() else {
                         return Ok(None);
                     };

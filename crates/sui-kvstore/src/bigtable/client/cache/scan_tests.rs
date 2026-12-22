@@ -229,6 +229,76 @@ async fn a_certified_active_row_or_gap_bypasses_registration_until_refresh_or_se
 }
 
 #[tokio::test]
+async fn only_a_ready_row_after_a_leading_proof_defers_the_wire() {
+    for ready in [false, true] {
+        let f = Fixture::new([2, 3]).await;
+        assert_eq!(f.read(1, 2, false, 0).await, [2]);
+        // Evicting row 2 leaves the same certified gap [1, 2) in both cases.
+        let start = if ready {
+            Excluded(key(2))
+        } else {
+            f.evict(2, 2);
+            Included(key(2))
+        };
+        f.mock.clear_read_rows_calls().await;
+        let gate = f.mock.pause_next_read_rows(None).await;
+        let starts = f.cache().started_scans();
+        let mut rows = f.open(1, 3, false, 0);
+        if ready {
+            assert_eq!(f.cache().started_scans(), starts);
+            assert_eq!(next(&mut rows).await, 2);
+            assert_eq!(f.cache().started_scans(), starts);
+            assert!(futures::poll!(rows.next()).is_pending());
+        }
+        assert_eq!(f.cache().started_scans(), starts + 1);
+        gate.wait_for_arrival().await;
+        gate.release();
+        let expected: &[u8] = if ready { &[3] } else { &[2, 3] };
+        assert_eq!(collect(rows).await, expected);
+        let calls = f.mock.read_rows_calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].row_ranges, [row_range(start, Included(key(3)))]);
+    }
+}
+
+#[tokio::test]
+async fn a_leading_proof_allows_the_wire_to_open_while_a_joined_point_is_pending() {
+    let f = Fixture::new([2, 3]).await;
+    assert_eq!(f.read(1, 2, false, 0).await, [2]);
+    f.evict(2, 2);
+    f.mock.clear_read_rows_calls().await;
+    let mut policy = Policy::immutable(Projection::All);
+    policy.retention = Some(2);
+    policy.overrides.insert(key(2), policy.facts.clone());
+    let open = |lo, hi| {
+        f.cache().read(
+            &f.client,
+            TABLE,
+            f.request(lo, hi, false, 0),
+            policy.clone(),
+        )
+    };
+    let point = f.mock.pause_next_read_rows(None).await;
+    let narrow = open(2, 2);
+    point.wait_for_arrival().await;
+    let suffix = f.mock.pause_next_read_rows(None).await;
+    let starts = f.cache().started_scans();
+    let wide = open(1, 3);
+    assert_eq!(f.cache().started_scans(), starts + 1);
+    suffix.wait_for_arrival().await;
+    drop(narrow);
+    suffix.release();
+    point.release();
+    assert_eq!(collect(wide).await, [2, 3]);
+    let calls = f.mock.read_rows_calls().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].row_ranges,
+        [row_range(Excluded(key(2)), Included(key(3)))]
+    );
+}
+
+#[tokio::test]
 async fn a_ready_wire_result_does_not_walk_the_suffix() {
     let end = u8::try_from(PREFIX_FACTS + 8).unwrap();
     let f = Fixture::new(1..=end).await;

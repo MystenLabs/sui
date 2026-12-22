@@ -1537,6 +1537,11 @@ mod tests {
                 .await
                 .unwrap();
             gate.wait_for_arrival().await;
+            // Give any speculative ReadRows task a chance to reach the server.
+            for _ in 0..8 {
+                assert!(futures::poll!(rows.try_next()).is_pending());
+                tokio::task::yield_now().await;
+            }
             assert_eq!(client.limiter.available_permits(), 0);
             let calls = mock.read_rows_calls().await;
             assert_eq!(calls.len(), 1);

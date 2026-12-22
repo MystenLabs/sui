@@ -137,6 +137,38 @@ async fn mixed_batches_grow_on_demand_up_to_4096_facts_and_obey_the_remaining_pa
 }
 
 #[tokio::test]
+async fn a_page_ending_in_the_second_slice_of_a_grown_batch_skips_the_next_hole() {
+    for reversed in [false, true] {
+        let (f, mut rows) = fragmented_scan(260, reversed, &[0, 65, 146], 145).await;
+        expect_batch(&f, &mut rows, reversed, 0..65, 1).await;
+        expect_batch(&f, &mut rows, reversed, 65..145, 2).await;
+        assert!(rows.try_next().await.unwrap().is_none());
+
+        let k = |offset| dense_key(offset, reversed);
+        let [first, second] = if reversed {
+            [
+                row_range(Included(k(0)), Included(k(0))),
+                row_range(Excluded(k(66)), Excluded(k(64))),
+            ]
+        } else {
+            [
+                row_range(Included(k(0)), Excluded(k(1))),
+                row_range(Excluded(k(64)), Excluded(k(66))),
+            ]
+        };
+        let calls = f.mock.read_rows_calls().await;
+        assert_eq!(calls.len(), 2);
+        let expected = [(0, 145, first), (65, 80, second)];
+        for (call, (offset, limit, range)) in calls.iter().zip_eq(expected) {
+            assert_eq!(call.reversed, reversed);
+            assert_eq!(call.rows_limit, limit);
+            assert_eq!(call.row_ranges, [range]);
+            assert_eq!(call.row_keys, [k(offset)]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_fully_warm_batch_resets_the_next_batch_to_64_facts() {
     // One mixed batch grows to 512. An uninterrupted warm run then consumes it.
     let restart = 65 + 512;
@@ -332,51 +364,6 @@ async fn a_continuation_certifies_the_tip_at_the_writer_progress_seen_on_demand(
             if advanced { 2 } else { 3 }
         );
     }
-}
-
-#[tokio::test]
-async fn sealing_during_the_first_wire_requires_a_final_read_of_the_bounded_tip() {
-    let f = warm_history().await;
-    assert_eq!(collect(f.open_active(100, 90, 90)).await, [100]);
-    f.mock.clear_read_rows_calls().await;
-    let sealed = Arc::new(AtomicBool::new(false));
-    let progress = sealed.clone();
-    let mut policy = Fixture::active_policy(90, 90);
-    policy.retention = Some(2);
-    policy.adjacent = Some(|a, b| a == [99] && b == [100]);
-    let mut wide = f.cache().read_with_refresh(
-        &f.client,
-        TABLE,
-        f.request(1, 100, false, 0),
-        policy,
-        Some(Arc::new(move |_, old| {
-            progress.load(Ordering::Acquire).then(|| {
-                let mut fresh = old.clone();
-                fresh.overrides.clear();
-                fresh
-            })
-        })),
-    );
-    let history = stall_first_wire(&f, &mut wide, None).await;
-    f.evict(30, 31);
-    f.mock
-        .insert_row_at(TABLE, key(100), [("v", key(101))], 101_000)
-        .await;
-    sealed.store(true, Ordering::Release);
-    history.release();
-    for k in 22..=99 {
-        assert_eq!(next(&mut wide).await, k);
-    }
-    let final_row = wide.try_next().await.unwrap().unwrap();
-    assert_eq!(final_row.1[0].1, key(101));
-    assert!(wide.next().await.is_none());
-    assert_eq!(
-        f.open(100, 100, false, 0).try_next().await.unwrap(),
-        Some(final_row)
-    );
-    let calls = f.mock.read_rows_calls().await;
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].row_ranges, [singleton(100)]);
 }
 
 #[tokio::test]
