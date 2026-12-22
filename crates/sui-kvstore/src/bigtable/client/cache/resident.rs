@@ -752,8 +752,8 @@ impl Resident {
         let mut chances = self.lru.len().min(MAX_SECOND_CHANCES);
         let mut marked_evictions = 0;
         while !fits(self, self.capacity - self.weight) {
-            let mut slot = self.lru.lru().unwrap();
-            while chances > 0
+            let slot = self.lru.lru().unwrap();
+            if chances > 0
                 && self
                     .lru
                     .peek(slot)
@@ -765,7 +765,7 @@ impl Resident {
                 if chances == 0 {
                     stats.count("second_chance_exhausted", 1);
                 }
-                slot = self.lru.lru().unwrap();
+                continue;
             }
             if chances == 0 && self.lru.peek(slot).referenced.load(Ordering::Relaxed) {
                 marked_evictions += 1;
@@ -1119,6 +1119,40 @@ mod tests {
             cache.lookup(&all, &"k".into()).unwrap().unwrap().timestamp,
             2
         );
+    }
+
+    #[test]
+    fn multi_row_eviction_skips_interleaved_lazy_hits() {
+        let mut all = scope(Projection::All);
+        all.policy.retention = Some(2);
+        let rows = ["0", "1", "2", "3"].map(|key| row(key, 1, &[("q", "v")]));
+        let weight = Resident::metadata_weight(&all, &Projection::All) + rows[0].weight();
+        let mut cache = Resident::new(INDEX_ROOT + rows.len() * weight);
+        for row in rows {
+            cache.insert(&all, row);
+        }
+        for key in ["0", "2"] {
+            let point = Interval::point(key.into());
+            cache
+                .read_coverage(&all, &point, false, None, 1, |item| {
+                    let Coverage::Hit(_, Some(access)) = item else {
+                        panic!("expected a lazy hit")
+                    };
+                    access.mark();
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // One extra byte forces a second eviction.
+        cache.insert(&all, row("4", 1, &[("q", "vv")]));
+        for key in ["0", "2", "4"] {
+            let hit = cache.lookup(&all, &key.into());
+            assert!(matches!(hit, Some(Some(_))), "row {key}");
+        }
+        for key in ["1", "3"] {
+            assert!(cache.lookup(&all, &key.into()).is_none(), "row {key}");
+        }
     }
 
     #[test]
