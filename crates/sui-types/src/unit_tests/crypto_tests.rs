@@ -733,3 +733,54 @@ fn secp384r1_signature_pinned() {
         .concat()
     );
 }
+
+/// Verifies every vector of `secp384r1_verify_vectors.json` with both verification functions and
+/// compares the results with the file. The notice in the file describes the vectors.
+#[test]
+fn secp384r1_verify_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        comment: String,
+        pk: String,
+        msg: String,
+        sig: String,
+        verify: bool,
+        verify_also_high_s: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        vectors: Vec<Vector>,
+    }
+
+    let file: File = serde_json::from_str(include_str!("secp384r1_verify_vectors.json")).unwrap();
+    for v in &file.vectors {
+        let msg = Hex::decode(&v.msg).unwrap();
+        // A key or a signature that does not decode cannot verify.
+        let decoded = Secp384r1PublicKey::from_bytes(&Hex::decode(&v.pk).unwrap())
+            .ok()
+            .zip(Secp384r1Signature::from_bytes(&Hex::decode(&v.sig).unwrap()).ok());
+        let results = decoded.map_or((false, false), |(pk, sig)| {
+            (
+                pk.verify(&msg, &sig).is_ok(),
+                pk.verify_also_high_s(&msg, &sig).is_ok(),
+            )
+        });
+        assert_eq!(results, (v.verify, v.verify_also_high_s), "{}", v.comment);
+    }
+
+    let count = |results| {
+        file.vectors
+            .iter()
+            .filter(|v| (v.verify, v.verify_also_high_s) == results)
+            .count()
+    };
+    assert_eq!(
+        (
+            count((true, true)),
+            count((false, true)),
+            count((false, false))
+        ),
+        (187, 163, 121)
+    );
+    assert_eq!(file.vectors.len(), 471);
+}
