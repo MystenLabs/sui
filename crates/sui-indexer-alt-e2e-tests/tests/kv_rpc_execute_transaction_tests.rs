@@ -59,7 +59,8 @@ const FULL_READ_MASK: &str = "digest,transaction,signatures,effects,events,check
 const SHARED_READ_MASK: &str = "digest,transaction,signatures,effects,events,balance_changes";
 
 /// A test cluster, and kv-rpc indexing the checkpoints the cluster's fullnode writes, with
-/// `ExecuteTransaction` enabled.
+/// `ExecuteTransaction` enabled. kv-rpc reads objects from `objects_v2`, and nothing writes the
+/// `objects` table.
 struct ExecutingCluster {
     onchain: TestCluster,
     offchain: OffchainCluster,
@@ -86,6 +87,7 @@ impl ExecutingCluster {
             OffchainClusterConfig {
                 kv_rpc_config: KvRpcConfig {
                     enable_execute_transaction: Some(true),
+                    enable_objects_v2: Some(true),
                     execute_transaction_finality_timeout_ms: Some(FINALITY_TIMEOUT_MS),
                     ..Default::default()
                 },
