@@ -1223,6 +1223,9 @@ fn test_legacy_multisig_with_secp384r1_does_not_decode() {
         let multisig = legacy(sigs, p384_kp.public());
         assert!(decode(multisig.as_ref()).is_err(), "signers: {signers}");
         assert!(MultiSigLegacy::from_bytes(multisig.as_ref()).is_err());
+        // Plain BCS decoding skips the `uses_secp384r1()` check of `from_bytes`, so only the flag
+        // check in `deserialize_pk_map` refuses this valid secp384r1 key.
+        assert!(bcs::from_bytes::<MultiSigLegacy>(&multisig.as_ref()[1..]).is_err());
     }
 
     // The key bytes of this member are not a curve point.
