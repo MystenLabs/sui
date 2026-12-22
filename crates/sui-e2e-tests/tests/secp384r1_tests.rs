@@ -91,6 +91,11 @@ fn is_unsupported(err: &SuiErrorKind, needle: &str) -> bool {
     )
 }
 
+/// Whether the validator failed to decode the submitted transaction.
+fn is_not_decoded(err: &SuiErrorKind) -> bool {
+    matches!(err, SuiErrorKind::TransactionDeserializationError { .. })
+}
+
 #[sim_test]
 async fn test_secp384r1_transfer_executes() {
     let _guard = enable_secp384r1();
@@ -313,21 +318,22 @@ impl HybridCommittee {
 #[sim_test]
 async fn test_secp384r1_multisig_member_denied() {
     // Flag off: a committee with a secp384r1 member is refused before
-    // verification, in either format and whichever member signs.
+    // verification, whichever member signs. The legacy format does not decode.
     let _guard = disable_secp384r1();
     let test_cluster = TestClusterBuilder::new().build().await;
     let committee = HybridCommittee::funded(&test_cluster, 1).await;
     for signer in [&committee.p384_kp, &committee.ed_kp] {
-        for tx in committee.signed_by(&[signer]) {
-            let err = execute_tx(tx, &test_cluster).await.unwrap_err();
-            assert!(
-                is_unsupported(
-                    err.as_inner(),
-                    "secp384r1 multisig members are not enabled on this network"
-                ),
-                "{err:?}"
-            );
-        }
+        let [upgraded, legacy] = committee.signed_by(&[signer]);
+        let err = execute_tx(upgraded, &test_cluster).await.unwrap_err();
+        assert!(
+            is_unsupported(
+                err.as_inner(),
+                "secp384r1 multisig members are not enabled on this network"
+            ),
+            "{err:?}"
+        );
+        let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
+        assert!(is_not_decoded(err.as_inner()), "{err:?}");
     }
 }
 
@@ -349,18 +355,15 @@ async fn test_secp384r1_multisig_hybrid_executes() {
 
 #[sim_test]
 async fn test_secp384r1_legacy_multisig_rejected() {
-    // With the flag on, the legacy format still refuses a committee with a
-    // secp384r1 member. The upgraded format with the same signer executes.
+    // With the flag on, a legacy multisig with a secp384r1 member still does
+    // not decode. The upgraded format with the same signer executes.
     let _guard = enable_secp384r1();
     let test_cluster = TestClusterBuilder::new().build().await;
     let committee = HybridCommittee::funded(&test_cluster, 1).await;
     let [upgraded, legacy] = committee.signed_by(&[&committee.p384_kp]);
 
     let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
-    assert!(
-        is_unsupported(err.as_inner(), "legacy multisig format"),
-        "{err:?}"
-    );
+    assert!(is_not_decoded(err.as_inner()), "{err:?}");
 
     let (effects, _) = test_cluster
         .execute_transaction_return_raw_effects(upgraded)

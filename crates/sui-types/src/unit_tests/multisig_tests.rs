@@ -1181,6 +1181,90 @@ fn test_secp384r1_gated_by_protocol_config() {
     }
 }
 
+/// A legacy multisig with a secp384r1 member key or a secp384r1 signature does not decode. The
+/// flag of the member key decides this, whether or not the key bytes are a curve point.
+#[test]
+fn test_legacy_multisig_with_secp384r1_does_not_decode() {
+    use crate::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+    use fastcrypto::serde_helpers::BytesRepresentation;
+
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let r1_kp = SuiKeyPair::Secp256r1(get_key_pair().1);
+    let p384_kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let ed_sig: GenericSignature = Signature::new_secure(&msg, &ed_kp).into();
+    let r1_sig: GenericSignature = Signature::new_secure(&msg, &r1_kp).into();
+    let p384_sig: GenericSignature = Signature::new_secure(&msg, &p384_kp).into();
+
+    let legacy = |sigs: Vec<GenericSignature>, second_member: PublicKey| {
+        let committee =
+            MultiSigPublicKeyLegacy::new(vec![ed_kp.public(), second_member], vec![1, 1], 1)
+                .unwrap();
+        GenericSignature::MultiSigLegacy(MultiSigLegacy::combine(sigs, committee).unwrap())
+    };
+    // A transaction carries each signature as BCS bytes.
+    let decode = |bytes: &[u8]| bcs::from_bytes::<GenericSignature>(&bcs::to_bytes(bytes).unwrap());
+
+    // A legacy multisig with a secp256r1 member in place of the secp384r1 member decodes.
+    let control = legacy(vec![ed_sig.clone()], r1_kp.public());
+    assert_eq!(decode(control.as_ref()).unwrap(), control);
+
+    // The secp384r1 member does not sign, signs alone, or signs with the Ed25519 member.
+    for (signers, sigs) in [
+        ("Ed25519", vec![ed_sig.clone()]),
+        ("secp384r1", vec![p384_sig.clone()]),
+        ("both", vec![ed_sig.clone(), p384_sig.clone()]),
+    ] {
+        let multisig = legacy(sigs, p384_kp.public());
+        assert!(decode(multisig.as_ref()).is_err(), "signers: {signers}");
+        assert!(MultiSigLegacy::from_bytes(multisig.as_ref()).is_err());
+    }
+
+    // The key bytes of this member are not a curve point.
+    let not_a_key = PublicKey::Secp384r1(BytesRepresentation([0xff; 49]));
+    let multisig = legacy(vec![ed_sig.clone()], not_a_key);
+    assert!(decode(multisig.as_ref()).is_err());
+
+    // A secp384r1 signature on a committee with no secp384r1 member. `combine` cannot build it,
+    // so this replaces the signature list in the bytes of `control`.
+    let GenericSignature::MultiSigLegacy(inner) = &control else {
+        panic!("expected a legacy multisig");
+    };
+    let old_sigs = bcs::to_bytes(inner.get_sigs()).unwrap();
+    let (flag, rest) = control.as_ref().split_at(1);
+    let after_sigs = rest.strip_prefix(old_sigs.as_slice()).unwrap();
+    let with_sig = |sig: &GenericSignature| {
+        let sigs = bcs::to_bytes(&vec![sig.to_compressed().unwrap()]).unwrap();
+        [flag, &sigs, after_sigs].concat()
+    };
+    assert!(decode(&with_sig(&r1_sig)).is_ok());
+    assert!(decode(&with_sig(&p384_sig)).is_err());
+
+    // A zkLogin signature holds its ephemeral signature as bytes. Binaries that predate secp384r1
+    // decode one with a secp384r1 ephemeral key, so it must still decode.
+    let zklogin_sig = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+        crate::zk_login_util::get_zklogin_inputs(),
+        10,
+        Signature::new_secure(&msg, &p384_kp),
+    ));
+    assert!(decode(&with_sig(&zklogin_sig)).is_ok());
+
+    // The upgraded format with a secp384r1 member decodes.
+    let upgraded = GenericSignature::MultiSig(
+        MultiSig::combine(
+            vec![ed_sig],
+            MultiSigPublicKey::new(vec![ed_kp.public(), p384_kp.public()], vec![1, 1], 1).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(decode(upgraded.as_ref()).unwrap(), upgraded);
+}
+
 fn verify_personal_message(
     sig: impl Into<GenericSignature>,
     msg: &IntentMessage<PersonalMessage>,

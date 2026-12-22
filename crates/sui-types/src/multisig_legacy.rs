@@ -12,7 +12,7 @@ use crate::{
 };
 pub use enum_dispatch::enum_dispatch;
 use fastcrypto::{
-    encoding::Base64,
+    encoding::{Base64, Encoding},
     error::FastCryptoError,
     traits::{EncodeDecodeBase64, ToFromBytes},
 };
@@ -117,8 +117,9 @@ impl AuthenticatorTrait for MultiSigLegacy {
     where
         T: Serialize,
     {
-        // Validators refuse this shape in the validity check. This covers paths that skip that
-        // check, such as Simulacrum.
+        // A legacy multisig that uses secp384r1 does not decode, so only one that was built in
+        // memory reaches this check. The validity check refuses it as well. This check covers
+        // paths that skip the validity check, such as Simulacrum.
         if self.uses_secp384r1() {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "secp384r1 multisig members are not supported in the legacy multisig format"
@@ -264,6 +265,13 @@ impl ToFromBytes for MultiSigLegacy {
         }
         let multisig: MultiSigLegacy =
             bcs::from_bytes(&bytes[1..]).map_err(|_| FastCryptoError::InvalidInput)?;
+        // `deserialize_pk_map` refuses a secp384r1 member key. This also refuses a secp384r1
+        // signature, so a legacy multisig that uses secp384r1 does not decode. A zkLogin signature
+        // with a secp384r1 ephemeral key must still decode, because binaries that predate
+        // secp384r1 decode it.
+        if multisig.uses_secp384r1() {
+            return Err(FastCryptoError::InvalidInput);
+        }
         multisig.validate()?;
         Ok(multisig)
     }
@@ -308,8 +316,17 @@ where
     pk_weight_arr
         .into_iter()
         .map(|(s, w)| {
-            let pk = <PublicKey as EncodeDecodeBase64>::decode_base64(&s)
-                .map_err(|e| Error::custom(e.to_string()))?;
+            let bytes = Base64::decode(&s).map_err(|e| Error::custom(e.to_string()))?;
+            // The legacy format does not support secp384r1. The flag decides this before the key
+            // bytes are parsed, so the secp384r1 point parser has no effect on whether a legacy
+            // multisig decodes.
+            if bytes.first() == Some(&SignatureScheme::Secp384r1.flag()) {
+                return Err(Error::custom(
+                    "secp384r1 keys are not supported in the legacy multisig format",
+                ));
+            }
+            let pk =
+                PublicKey::from_flagged_bytes(&bytes).map_err(|e| Error::custom(e.to_string()))?;
             Ok((pk, w))
         })
         .collect()

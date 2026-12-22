@@ -1299,7 +1299,8 @@ mod tests {
     }
 
     /// Until `secp384r1_auth` is on, a block with any secp384r1 signature is invalid, except inside
-    /// the zkLogin signature of a multisig.
+    /// the zkLogin signature of a multisig. A legacy multisig that uses secp384r1 does not decode,
+    /// so a block with one is invalid whether or not the flag is on.
     #[sim_test]
     async fn test_reject_secp384r1_block_until_enabled() {
         use shared_crypto::intent::{Intent, IntentMessage};
@@ -1345,7 +1346,7 @@ mod tests {
             let members = vec![ed25519.public(), secp384r1.public()];
             // The multisigs carry only the Ed25519 signature, so the secp384r1 member alone
             // triggers the check.
-            let signatures = [
+            let gated: [GenericSignature; 3] = [
                 secp384r1_sig.clone().into(),
                 GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
                     get_zklogin_inputs(),
@@ -1359,14 +1360,14 @@ mod tests {
                     )
                     .unwrap(),
                 ),
-                GenericSignature::MultiSigLegacy(
-                    MultiSigLegacy::combine(
-                        vec![ed25519_sig],
-                        MultiSigPublicKeyLegacy::new(members, vec![1, 1], 1).unwrap(),
-                    )
-                    .unwrap(),
-                ),
             ];
+            let legacy = GenericSignature::MultiSigLegacy(
+                MultiSigLegacy::combine(
+                    vec![ed25519_sig],
+                    MultiSigPublicKeyLegacy::new(members, vec![1, 1], 1).unwrap(),
+                )
+                .unwrap(),
+            );
 
             let validator = SuiTxValidator::new(
                 state.clone(),
@@ -1374,7 +1375,7 @@ mod tests {
                 Arc::new(CheckpointServiceNoop {}),
                 SuiTxValidatorMetrics::new(&Default::default()),
             );
-            for signature in signatures {
+            let verify = |signature: GenericSignature| {
                 let mut tx = inner_tx.clone();
                 *tx.data_mut_for_testing().tx_signatures_mut_for_testing() = vec![signature];
                 let serialized_tx =
@@ -1383,9 +1384,18 @@ mod tests {
                         PlainTransactionWithClaims::from_aliases(tx, aliases.clone()),
                     ))
                     .unwrap();
-                let res = validator.verify_batch(&BlockRef::MIN, &[&serialized_tx]);
+                validator.verify_batch(&BlockRef::MIN, &[&serialized_tx])
+            };
+            for signature in gated {
+                let res = verify(signature);
                 assert_eq!(res.is_ok(), enabled, "enabled = {enabled}: {res:?}");
             }
+            let res = verify(legacy);
+            assert!(
+                matches!(&res, Err(consensus_core::ValidationError::InvalidTransaction(error))
+                    if error.contains("Failed to parse transaction bytes")),
+                "enabled = {enabled}: {res:?}"
+            );
         }
     }
 
