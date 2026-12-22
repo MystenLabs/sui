@@ -15,9 +15,12 @@ use tap::Pipe;
 
 /// Buckets for checkpoint contents download latencies. Requests to nearby peers finish in tens
 /// of milliseconds and requests to distant peers in one round trip (up to ~300 ms); the finer
-/// buckets up to 1 s separate one-round-trip responses from responses that needed several.
+/// buckets up to 1 s separate one-round-trip responses from responses that needed several. The
+/// buckets above 30 s hold downloads of lagging nodes, which wait for room under the congestion
+/// limit and whose requests can run up to the maximum timeout.
 const CHECKPOINT_CONTENT_LATENCY_SEC_BUCKETS: &[f64] = &[
     0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0,
+    60.0, 120.0, 300.0,
 ];
 
 /// Buckets for hedge timing: how long after a download's first request each peer has the

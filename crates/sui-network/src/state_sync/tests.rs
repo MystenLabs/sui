@@ -1574,50 +1574,6 @@ fn test_find_peer_to_report_respects_same_chain() {
 }
 
 #[test]
-fn test_lost_peer_clears_scores() {
-    use super::{PeerHeights, PeerStateSyncInfo};
-    use anemo::PeerId;
-
-    let mut peer_heights = PeerHeights {
-        peers: HashMap::new(),
-        unprocessed_checkpoints: HashMap::new(),
-        sequence_number_to_digest: HashMap::new(),
-        scores: HashMap::new(),
-        wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
-        peer_scoring_window: Duration::from_secs(60),
-        peer_failure_rate: 0.3,
-        checkpoint_content_timeout_min: Duration::from_secs(10),
-        checkpoint_content_timeout_max: Duration::from_secs(30),
-        exploration_probability: 0.1,
-    };
-
-    let peer_id = PeerId([1; 32]);
-    let genesis_digest = CheckpointDigest::default();
-
-    peer_heights.peers.insert(
-        peer_id,
-        PeerStateSyncInfo {
-            genesis_checkpoint_digest: genesis_digest,
-            on_same_chain_as_us: true,
-            height: 10,
-            lowest: 0,
-        },
-    );
-
-    peer_heights.record_success(peer_id, 100, Duration::from_secs(1));
-    assert!(peer_heights.scores.contains_key(&peer_id));
-
-    // Simulate LostPeer: remove both peers and scores
-    peer_heights.peers.remove(&peer_id);
-    peer_heights.scores.remove(&peer_id);
-
-    assert!(!peer_heights.peers.contains_key(&peer_id));
-    assert!(!peer_heights.scores.contains_key(&peer_id));
-    assert!(peer_heights.get_throughput(&peer_id).is_none());
-    assert!(!peer_heights.is_failing(&peer_id));
-}
-
-#[test]
 fn test_adaptive_timeout_calculation() {
     use super::compute_adaptive_timeout;
 
@@ -1651,9 +1607,14 @@ fn test_adaptive_timeout_calculation() {
     let timeout = compute_adaptive_timeout(5000, min_timeout, max_timeout);
     assert_in_range(timeout, 20.0);
 
-    // Max checkpoint with 10000 txns: base 30s ± 10%
-    let timeout = compute_adaptive_timeout(10000, min_timeout, max_timeout);
-    assert_in_range(timeout, 30.0);
+    // A checkpoint at the maximum gets exactly the maximum, and no jitter exceeds it.
+    for _ in 0..100 {
+        assert_eq!(
+            compute_adaptive_timeout(10000, min_timeout, max_timeout),
+            max_timeout
+        );
+        assert!(compute_adaptive_timeout(9500, min_timeout, max_timeout) <= max_timeout);
+    }
 
     assert_eq!(
         compute_adaptive_timeout(10000, Duration::ZERO, Duration::ZERO),
@@ -1669,7 +1630,7 @@ struct DelayedContentsServer<S> {
     delayed_digest: Option<sui_types::digests::CheckpointContentsDigest>,
     /// If this is set, v2 contents requests fail with this status after the delay.
     failure: Option<StatusCode>,
-    /// Whether requests of the paginated download fail.
+    /// Makes requests of the paginated download fail if it is set.
     pages_fail: bool,
 }
 
@@ -3460,8 +3421,8 @@ async fn contents_request_timeout_doubles_after_failed_request() {
     assert_eq!(requests(super::metrics::ContentRequestOutcome::Success), 1);
 }
 
-/// As above, in hedged mode with a hedge delay longer than the test. The first request times out
-/// after 2 s, so the request to the other peer gets 4 s and succeeds.
+/// The test above runs here in hedged mode, with a hedge delay longer than the test. The first
+/// request times out after 2 s, so the request to the other peer gets 4 s and succeeds.
 #[tokio::test]
 async fn hedged_contents_request_timeout_doubles_after_failed_request() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -3544,7 +3505,7 @@ fn test_congestion(initial: usize) -> super::ContentCongestion {
 }
 
 fn succeed(congestion: &super::ContentCongestion) {
-    congestion.on_success(congestion.mark(100), 100);
+    congestion.on_success(congestion.mark(100), 100, true);
 }
 
 fn test_running_downloads(limit: usize) -> std::sync::Arc<super::RunningDownloads> {
@@ -4169,6 +4130,101 @@ async fn failed_paginated_download_resumes_without_full_contents() {
     }
 }
 
+/// A timeout that arrives after another download finished, but before the main loop refilled its
+/// slot, sees the limit as fully used. The limit halves from the limit and leaves slow start.
+#[tokio::test]
+async fn halving_counts_downloads_that_finished_before_the_refill() {
+    let running = test_running_downloads(16);
+    for _ in 0..15 {
+        running.increment_count();
+    }
+    let mark = running.mark();
+    let finished = running.track(1, 0, Duration::ZERO, async { Ok::<(), ()>(()) });
+    assert!(finished.await.is_ok());
+    assert_eq!(running.count(), 15);
+    running.on_timeout(mark);
+    running.on_timeout(mark);
+    assert_eq!(running.congestion.limit(), 8);
+    assert!(!running.congestion.state.lock().unwrap().slow_start);
+    running.refilled();
+    assert_eq!(running.running_for_limit(), 15);
+}
+
+/// After paging fails, the peers that were never asked are tried for full contents until one of
+/// them also expires at the maximum timeout.
+#[tokio::test]
+async fn remaining_peers_stop_after_one_expires_at_max_timeout() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    let delay = Duration::from_secs(30);
+    let first = build_contents_peer(&committee, &checkpoints, &contents, 2, delay);
+    let second = build_contents_peer(&committee, &checkpoints, &contents, 2, delay);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&first, 1), (&second, 1)]).await;
+    let max_timeout = Duration::from_secs(1);
+    let fetch = client.content_fetch_with_timeouts(&checkpoints[1], max_timeout, max_timeout);
+    let contents = timeout(
+        Duration::from_millis(1800),
+        fetch.remaining_peers(&HashSet::new()),
+    )
+    .await
+    .expect("only one peer should be asked");
+    assert!(contents.is_none());
+    assert_eq!(
+        client
+            .metrics
+            .checkpoint_content_request_timeouts(super::metrics::ContentRequestType::FullContents),
+        1
+    );
+}
+
+/// A paginated download that fetched the digests before it failed makes the next attempt resume
+/// its pages without asking for full contents.
+#[tokio::test]
+async fn failed_paginated_download_with_progress_resumes_pages_next() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) =
+        committee.make_random_checkpoints_with_transactions(2, None, 5);
+    let peer = build_paginated_peer(&committee, &checkpoints, &contents, 1, usize::MAX, true);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1)]).await;
+    let running = test_running_downloads(16);
+    let mut fetch = client.content_fetch(&checkpoints[1]);
+    fetch.running = Some(&running);
+    assert!(
+        super::get_paginated_checkpoint_contents(&fetch, &client.store)
+            .await
+            .is_none()
+    );
+    assert!(running.paginated.lock().unwrap()[&1].resume_without_full_contents);
+}
+
+/// A hedged download waits for room before its first request when more downloads run than the
+/// limit allows and its checkpoint is not next to release.
+#[tokio::test]
+async fn hedged_download_waits_for_room_before_its_first_request() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(3, None);
+    let peer = build_contents_peer(&committee, &checkpoints, &contents, 3, Duration::ZERO);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 2)]).await;
+    let running = test_running_downloads(2);
+    for _ in 0..3 {
+        running.increment_count();
+    }
+    let hedge = super::ContentHedge {
+        delay: Duration::from_secs(60),
+        highest_synced: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let mut fetch = client.content_fetch(&checkpoints[2]);
+    fetch.running = Some(&running);
+    let download = super::get_full_checkpoint_contents(fetch, &client.store, Some(&hedge));
+    assert!(timeout(Duration::from_millis(500), download).await.is_err());
+    assert!(
+        client
+            .store
+            .get_checkpoint_contents_by_digest(&checkpoints[2].content_digest)
+            .is_none()
+    );
+}
+
 /// A resumed paginated download that fails leaves the next attempt to ask for full contents.
 #[tokio::test]
 async fn failed_resumed_paginated_download_asks_for_full_contents_next() {
@@ -4242,6 +4298,8 @@ async fn disconnected_peer_keeps_its_recent_content_success() {
     assert!(!peer_heights.scores.contains_key(&stale.peer_id()));
     assert!(!peer_heights.scores.contains_key(&failing.peer_id()));
     assert!(!peer_heights.peers.contains_key(&proven.peer_id()));
+    // Only connected peers count for whether any peer delivered recently.
+    assert!(!peer_heights.any_recent_content_success());
 }
 
 /// Two peers with recent successes time out after the maximum timeout, so the download goes to
@@ -4306,8 +4364,8 @@ async fn download_goes_to_pages_after_proven_peers_expire_at_max_timeout() {
             running.start_timeout.get(Duration::from_secs(1)),
             Duration::ZERO
         );
-        // The page counts as a success.
-        assert_eq!(running.congestion.state.lock().unwrap().successes, 1);
+        // The digests and the page count as successes.
+        assert_eq!(running.congestion.state.lock().unwrap().successes, 2);
     }
 }
 
@@ -4664,26 +4722,23 @@ async fn paginated_request_reports_timeouts() {
             .checkpoint_content_request_timeouts(super::metrics::ContentRequestType::Page)
     };
     let peer_id = PeerId([7; 32]);
-    let mut elapsed = Duration::ZERO;
-    let early =
-        fetch.paginated_request(&peer_id, timeout, &mut elapsed, async { Err::<(), ()>(()) });
+    let early = fetch.paginated_request(&peer_id, timeout, async { Err::<(), ()>(()) });
     assert!(early.await.is_err());
     assert_eq!(timeouts(), 0);
 
-    let late = fetch.paginated_request(&peer_id, timeout, &mut elapsed, async {
+    let late = fetch.paginated_request(&peer_id, timeout, async {
         tokio::time::sleep(timeout * 2).await;
         Err::<(), ()>(())
     });
     assert!(late.await.is_err());
     assert_eq!(timeouts(), 1);
     assert_eq!(running.congestion.state.lock().unwrap().timeouts, 1);
-    assert_eq!(elapsed, Duration::ZERO);
 
-    let success = fetch.paginated_request(&peer_id, timeout, &mut elapsed, async {
+    let success = fetch.paginated_request(&peer_id, timeout, async {
         tokio::time::sleep(timeout / 2).await;
         Ok::<(), ()>(())
     });
-    assert!(success.await.is_ok());
+    let (_, _, elapsed) = success.await.unwrap();
     assert!(elapsed >= timeout / 2);
 
     client
@@ -4754,7 +4809,7 @@ async fn limit_grows_only_for_requests_sent_while_it_was_in_use() {
         running.increment_count();
     }
     for _ in 0..10 {
-        running.on_success(running.mark());
+        running.on_success(running.mark(), true);
     }
     assert_eq!(running.congestion.limit(), 4);
     // Consumes the wakeup that the successes left behind.
@@ -4763,7 +4818,7 @@ async fn limit_grows_only_for_requests_sent_while_it_was_in_use() {
     running.increment_count();
     let marks = [running.mark(), running.mark()];
     for mark in marks {
-        running.on_success(mark);
+        running.on_success(mark, true);
     }
     assert_eq!(running.congestion.limit(), 6);
     assert!(running.finished.notified().now_or_never().is_some());
@@ -4772,7 +4827,7 @@ async fn limit_grows_only_for_requests_sent_while_it_was_in_use() {
     running
         .waiting
         .store(2, std::sync::atomic::Ordering::Relaxed);
-    running.on_success(running.mark());
+    running.on_success(running.mark(), true);
     assert_eq!(running.congestion.limit(), 7);
 }
 
@@ -4788,8 +4843,8 @@ fn successes_count_on_the_same_basis_as_timeouts() {
     assert_eq!(congestion.limit(), 16);
     let mark = congestion.mark(100);
     for _ in 0..100 {
-        congestion.on_success(old, 16);
-        congestion.on_success(mark, 2);
+        congestion.on_success(old, 16, true);
+        congestion.on_success(mark, 2, true);
     }
     assert_eq!(congestion.state.lock().unwrap().successes, 0);
     // The old successes did not grow the limit, and the new ones did.
@@ -5083,18 +5138,20 @@ async fn hedging_pauses_above_lowered_limit() {
     assert!(!later.hedging_paused());
 }
 
-/// A full-contents request timed out, so the time the pages took raises the start timeout, and the
-/// pages together count as one success. Without that timeout each page counts.
+/// A full-contents request timed out, so the time the pages took raises the start timeout. With or
+/// without that timeout, the digests and every page count as successes, and the download grows the
+/// limit once.
 #[tokio::test]
-async fn pages_that_replace_timed_out_contents_count_once() {
+async fn pages_count_as_successes_and_grow_the_limit_once() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
     let (checkpoints, contents, _, _) =
         committee.make_random_checkpoints_with_transactions(2, None, 5);
     for timed_out in [false, true] {
         let peer = build_paginated_peer(&committee, &checkpoints, &contents, 1, 1, false);
         let client = HedgeTestClient::new(*checkpoints[0].digest(), &[(&peer, 1)]).await;
-        let running = test_running_downloads(16);
-        for _ in 0..4 {
+        let running = test_running_downloads(4);
+        running.congestion.set_limiting(true);
+        for _ in 0..10 {
             running.increment_count();
         }
         let mut fetch = client.content_fetch_with_timeouts(
@@ -5108,10 +5165,8 @@ async fn pages_that_replace_timed_out_contents_count_once() {
         }
         let has_recorded_response = || !running.start_timeout.responses.lock().unwrap().is_empty();
         assert!(super::get_full_checkpoint_contents(fetch, &client.store, None).await);
-        assert_eq!(
-            running.congestion.state.lock().unwrap().successes,
-            if timed_out { 1 } else { 5 }
-        );
+        assert_eq!(running.congestion.state.lock().unwrap().successes, 6);
+        assert_eq!(running.congestion.limit(), 5);
         assert_eq!(has_recorded_response(), timed_out);
         assert_eq!(
             !running.start_timeout.get(Duration::ZERO).is_zero(),
@@ -5170,7 +5225,8 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
         assert_eq!(progress.max_items, super::MIN_RESUMED_PAGE_ITEMS);
         assert!(progress.contents.is_none());
         assert!(progress.elapsed >= Duration::from_secs(1));
-        assert!(progress.resume_without_full_contents);
+        // The attempt stored nothing, so the next attempt asks for full contents first.
+        assert!(!progress.resume_without_full_contents);
     }
 
     client.network.connect(good.local_addr()).await.unwrap();
@@ -5182,8 +5238,9 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
         .await
         .unwrap();
     assert!(elapsed >= Duration::from_secs(1));
-    // The peer sends one transaction per page, so the remaining 3 transactions take 3 pages.
-    assert_eq!(running.congestion.state.lock().unwrap().successes, 3);
+    // The peer sends one transaction per page, so the remaining 3 transactions take 3 pages, and
+    // the digests count too.
+    assert_eq!(running.congestion.state.lock().unwrap().successes, 4);
     assert!(running.paginated.lock().unwrap().get(&1).is_none());
 
     running.paginated.lock().unwrap().insert(
@@ -5240,7 +5297,7 @@ async fn peer_is_resolved_again_after_waiting_for_room() {
     }
 }
 
-/// As above, for full contents.
+/// The test above runs here for full contents.
 #[tokio::test]
 async fn full_contents_peer_is_resolved_again_after_waiting_for_room() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);

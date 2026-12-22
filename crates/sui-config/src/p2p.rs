@@ -300,6 +300,11 @@ pub struct StateSyncConfig {
     /// checkpoint. Hedges add download traffic, mostly on nodes with a slow network path to some
     /// of their peers. The exact rules are documented in `sui_network::state_sync`.
     ///
+    /// No hedges are sent while the adaptive limit on running downloads keeps downloads from
+    /// starting or continuing, or once full contents are too slow for the checkpoint and it is
+    /// downloaded in pages. While the limit applies, requests go to the peers with the highest
+    /// throughput instead of the peers expected to answer soonest.
+    ///
     /// If unspecified, `sui-node` turns hedging on for full nodes, with a hedge delay of
     /// [`DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS`], and leaves it off for nodes
     /// configured as validators, which build checkpoints from consensus output and rarely download
