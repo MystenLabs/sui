@@ -16,6 +16,7 @@ use sui_core::transaction_simulation::SimulationInputLoader;
 use sui_kvstore::ObjectStatus;
 use sui_kvstore::tables::object_versions_by_checkpoint;
 use sui_kvstore::tables::objects;
+use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc_api::RpcError;
@@ -55,8 +56,8 @@ use super::snapshot::read_until;
 use crate::bigtable_client::BigTableClient;
 use crate::bigtable_client::Metrics;
 use crate::bigtable_client::stage;
+use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
 use crate::v2::test_utils::insert_history;
-use crate::v2::test_utils::insert_object;
 
 /// The checkpoint of most tests' snapshots.
 const CHECKPOINT: u64 = 10;
@@ -182,7 +183,13 @@ fn with_version(object: Object, at: u64) -> Object {
 
 /// Write `object` as the version of its ID at the end of `checkpoint`.
 pub(super) async fn insert_live(mock: &MockBigtableServer, checkpoint: u64, object: &Object) {
-    insert_object(mock, object).await;
+    mock.insert_row_at(
+        objects_v2::NAME,
+        objects_v2::encode_key(&ObjectKey(object.id(), object.version())),
+        objects::encode(object).expect("encode the object"),
+        checkpoint_cell_timestamp_micros(checkpoint),
+    )
+    .await;
     mock.insert_row(
         object_versions_by_checkpoint::NAME,
         object_versions_by_checkpoint::encode_key(&object.id(), checkpoint),
@@ -209,18 +216,20 @@ pub(super) async fn insert_undecodable_version(
     .await;
 }
 
-/// Write an `objects` row for `id` at `at` whose object cannot be decoded.
+/// Write an `objects_v2` row for `id` at `at`, written in checkpoint 1, whose object cannot be
+/// decoded.
 async fn insert_undecodable_row(mock: &MockBigtableServer, id: ObjectID, at: u64) {
-    mock.insert_row(
-        objects::NAME,
-        objects::encode_key(&ObjectKey(id, version(at))),
+    mock.insert_row_at(
+        objects_v2::NAME,
+        objects_v2::encode_key(&ObjectKey(id, version(at))),
         [(objects::col::OBJECT, vec![1u8, 2].into())],
+        checkpoint_cell_timestamp_micros(1),
     )
     .await;
 }
 
 /// Write a version index row that names `id` live at `at` at the end of `checkpoint`, with no
-/// `objects` row.
+/// `objects_v2` row.
 async fn insert_version_only(mock: &MockBigtableServer, id: ObjectID, checkpoint: u64, at: u64) {
     mock.insert_row(
         object_versions_by_checkpoint::NAME,
@@ -562,8 +571,8 @@ async fn system_packages_are_read_at_their_version_at_the_checkpoint() {
     // Each request reads the framework's version at its checkpoint, and reads the package only if
     // no request has cached that version.
     let requests: [(u64, u64, &[&str]); 3] = [
-        (CHECKPOINT + 1, 3, &[index, objects::NAME]),
-        (CHECKPOINT, 2, &[index, objects::NAME]),
+        (CHECKPOINT + 1, 3, &[index, objects_v2::NAME]),
+        (CHECKPOINT, 2, &[index, objects_v2::NAME]),
         (CHECKPOINT, 2, &[index]),
     ];
     for (checkpoint, expected, tables) in requests {
@@ -594,9 +603,9 @@ async fn user_packages_are_cached_for_requests_that_see_them() {
     // A cached package serves requests at or above the checkpoint it was found at, and a request
     // below it reads the package at its own checkpoint.
     let requests: [(u64, [bool; 2], &[&str]); 5] = [
-        (CHECKPOINT, [true, false], &[index, objects::NAME, index]),
+        (CHECKPOINT, [true, false], &[index, objects_v2::NAME, index]),
         (CHECKPOINT, [true, false], &[index]),
-        (CHECKPOINT + 1, [true, true], &[index, objects::NAME]),
+        (CHECKPOINT + 1, [true, true], &[index, objects_v2::NAME]),
         (CHECKPOINT, [true, false], &[index]),
         (CHECKPOINT + 2, [true, true], &[]),
     ];
@@ -873,7 +882,7 @@ async fn a_failed_read_poisons_the_store_and_fails_the_request() {
         fixture.tables_read().await,
         [
             object_versions_by_checkpoint::NAME,
-            objects::NAME,
+            objects_v2::NAME,
             object_versions_by_checkpoint::NAME,
         ]
     );
@@ -1023,7 +1032,7 @@ async fn a_version_index_that_disagrees_with_objects_fails_the_request_as_intern
     let fixture = Fixture::new().await;
     let without_row = ObjectID::random();
     insert_version_only(&fixture.mock, without_row, 1, 2).await;
-    // `objects` holds a tombstone at the version the index names as live.
+    // `objects_v2` holds a tombstone at the version the index names as live.
     let with_tombstone = ObjectID::random();
     insert_history(
         &fixture.mock,
@@ -1291,7 +1300,7 @@ async fn prefetched_objects_are_read_without_blocking() {
     let index = object_versions_by_checkpoint::NAME;
     assert_eq!(
         fixture.tables_read().await,
-        [index, index, index, index, objects::NAME]
+        [index, index, index, index, objects_v2::NAME]
     );
     assert_eq!((reads.prefetch(), reads.prefetch_failures()), (5, 0));
     let used = |reads: &RequestCounts| {

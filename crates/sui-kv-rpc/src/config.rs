@@ -858,11 +858,12 @@ pub struct KvRpcConfig {
     pub execute_transaction_finality_timeout_ms: Option<u64>,
 
     /// Serve `SimulateTransaction`, which runs each transaction in the Move VM against the objects
-    /// in BigTable at the request's served checkpoint. It also needs `enable-object-at-checkpoint`,
-    /// whose version index locates each object at that checkpoint. Gas selection from owned coins
-    /// is not served: a request that needs it answers `Unimplemented` (`NOT_SERVED_HERE`, cause
-    /// `no_rpc_indexes`). This binary must support the protocol version of the served epoch. A
-    /// config that turns it on without `enable-object-at-checkpoint` fails validation.
+    /// in BigTable at the request's served checkpoint. It also needs `enable-objects-v2`: the
+    /// versions index locates each object at that checkpoint, and its row is read from
+    /// `objects_v2`. Gas selection from owned coins is not served: a request that needs it answers
+    /// `Unimplemented` (`NOT_SERVED_HERE`, cause `no_rpc_indexes`). This binary must support the
+    /// protocol version of the served epoch. A config that turns it on without
+    /// `enable-objects-v2` fails validation.
     ///
     /// When off, `SimulateTransaction` answers `Unimplemented` (`NOT_SERVED_HERE`, cause
     /// `disabled_by_config`). Defaults to `false`.
@@ -1218,9 +1219,9 @@ impl KvRpcConfig {
             "simulate_transaction_read_timeout_ms must be greater than zero",
         );
         anyhow::ensure!(
-            !self.enable_simulate_transaction() || self.alpha_features().object_at_checkpoint,
-            "enable_simulate_transaction requires enable_object_at_checkpoint, whose version index \
-             locates each object a simulation reads",
+            !self.enable_simulate_transaction() || self.alpha_features().objects_v2,
+            "enable_simulate_transaction requires enable_objects_v2, whose tables hold each object \
+             a simulation reads and its version at each checkpoint",
         );
         self.read_rows_retry().validate(self.channel_timeout())?;
         self.pool_config().validate()?;
@@ -1819,7 +1820,7 @@ render-ahead = 3
 
         let cfg: KvRpcConfig = toml::from_str(
             "enable-simulate-transaction = true\n\
-             enable-object-at-checkpoint = true\n\
+             enable-objects-v2 = true\n\
              simulate-transaction-max-concurrency = 3\n\
              simulate-transaction-timeout-ms = 2500\n\
              simulate-transaction-read-timeout-ms = 250\n\
@@ -1853,22 +1854,20 @@ render-ahead = 3
     }
 
     #[test]
-    fn validate_requires_object_at_checkpoint_for_simulate_transaction() {
+    fn validate_requires_objects_v2_for_simulate_transaction() {
         let cfg: KvRpcConfig = toml::from_str("enable-simulate-transaction = true\n").unwrap();
         let error = cfg.validate().unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("enable_simulate_transaction requires enable_object_at_checkpoint"),
+                .contains("enable_simulate_transaction requires enable_objects_v2"),
             "{error:#}"
         );
 
-        let cfg: KvRpcConfig = toml::from_str(
-            "enable-simulate-transaction = true\nenable-object-at-checkpoint = true\n",
-        )
-        .unwrap();
-        cfg.validate()
-            .expect("simulation with the version index is valid");
+        let cfg: KvRpcConfig =
+            toml::from_str("enable-simulate-transaction = true\nenable-objects-v2 = true\n")
+                .unwrap();
+        cfg.validate().expect("simulation with objects_v2 is valid");
     }
 
     #[test]

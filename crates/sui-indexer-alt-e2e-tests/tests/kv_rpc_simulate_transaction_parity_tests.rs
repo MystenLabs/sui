@@ -21,8 +21,9 @@
 //! - kv-rpc refuses an owned input at a version that a transaction consumed.
 //! - kv-rpc cannot select gas coins.
 //!
-//! kv-rpc's configuration does not validate unless `enable-object-at-checkpoint` is on when
-//! simulation is on, so no test runs a simulation without it.
+//! kv-rpc's configuration does not validate unless `enable-objects-v2` is on when simulation is
+//! on, so no test runs a simulation without it. The indexer then does not write the `objects`
+//! table, so these tests also check that no simulation reads it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -143,7 +144,7 @@ impl SimulatingCluster {
             OffchainClusterConfig {
                 kv_rpc_config: KvRpcConfig {
                     enable_simulate_transaction: Some(true),
-                    enable_object_at_checkpoint: Some(true),
+                    enable_objects_v2: Some(true),
                     ..Default::default()
                 },
                 ..Default::default()
