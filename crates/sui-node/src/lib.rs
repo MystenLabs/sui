@@ -3,8 +3,10 @@
 
 use anemo::AuthPrivateKey;
 use anemo::AuthPublicKey;
+use anemo::Authentication;
 use anemo::KnownPeers;
 use anemo::Network;
+use anemo::NetworkRef;
 use anemo::PeerId;
 use anemo_tower::callback::CallbackLayer;
 use anemo_tower::trace::DefaultMakeSpan;
@@ -30,7 +32,7 @@ use std::str::FromStr;
 #[cfg(msim)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sui_core::admission_queue::{
     AdmissionQueueContext, AdmissionQueueManager, AdmissionQueueMetrics,
 };
@@ -66,6 +68,7 @@ use sui_types::sui_system_state::SuiSystemState;
 use tap::tap::TapFallible;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tower::ServiceBuilder;
 use tracing::{Instrument, error_span, info};
 use tracing::{debug, error, warn};
@@ -140,7 +143,7 @@ use sui_network::validator::server::ServerBuilder;
 use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 use sui_snapshot::uploader::StateSnapshotUploader;
 use sui_types::base_types::{AuthorityName, EpochId};
-use sui_types::committee::Committee;
+use sui_types::committee::{Committee, CommitteeTrait};
 use sui_types::crypto::KeypairTraits;
 use sui_types::error::{SuiError, SuiResult};
 use sui_types::messages_consensus::{ConsensusTransaction, check_total_jwk_size};
@@ -279,6 +282,7 @@ pub struct SuiNode {
     metrics: Arc<SuiNodeMetrics>,
     checkpoint_metrics: Arc<CheckpointMetrics>,
 
+    p2p_network: NetworkRef,
     /// The peers of the p2p network and the keys they have to authenticate with.
     p2p_known_peers: KnownPeers,
     _discovery: discovery::Handle,
@@ -524,6 +528,7 @@ impl SuiNode {
         // Reads the seed, and the worker key of a validator, so a bad one panics here and not
         // when the node joins the committee. A full node does not use its worker key.
         let _ = config.pq_network_key();
+        let _ = config.next_pq_network_key();
         if config.intended_node_role().is_validator() {
             let _ = config.worker_key_pair.keypair();
         }
@@ -818,6 +823,12 @@ impl SuiNode {
                 .mailbox_capacity(),
         );
         let sui_node_metrics = Arc::new(SuiNodeMetrics::new(&registry_service.default_registry()));
+        sui_node_metrics
+            .binary_max_protocol_version
+            .set(ProtocolVersion::MAX.as_u64() as i64);
+        sui_node_metrics
+            .configured_max_protocol_version
+            .set(config.supported_protocol_versions.unwrap().max.as_u64() as i64);
         let p2p_auth_keys = p2p_auth_keys(
             epoch_store.epoch_start_state(),
             epoch_store.protocol_config(),
@@ -835,10 +846,20 @@ impl SuiNode {
             chain_identifier,
             randomness_tx,
             p2p_auth_keys.clone(),
+            p2p_auth_private_key(&config, epoch_store.epoch_start_state(), now_ms()),
             &prometheus_registry,
         )?;
         // The network already has these keys. Setting them again reports the skipped ones.
-        set_p2p_auth_keys(p2p_network.known_peers(), p2p_auth_keys, &sui_node_metrics);
+        set_p2p_auth_keys(
+            &config,
+            p2p_network.known_peers(),
+            p2p_auth_keys,
+            unparsed_p2p_auth_keys(
+                epoch_store.epoch_start_state(),
+                epoch_store.protocol_config(),
+            ),
+            &sui_node_metrics,
+        );
         check_own_pq_network_key(&config, epoch_store.epoch_start_state(), &sui_node_metrics);
 
         // Inject configured peer address overrides.
@@ -1006,13 +1027,6 @@ impl SuiNode {
                 known_peers,
             );
 
-        sui_node_metrics
-            .binary_max_protocol_version
-            .set(ProtocolVersion::MAX.as_u64() as i64);
-        sui_node_metrics
-            .configured_max_protocol_version
-            .set(config.supported_protocol_versions.unwrap().max.as_u64() as i64);
-
         let consensus_adapter_metrics = OnceLock::new();
         if !config
             .consensus_transaction_pool
@@ -1141,6 +1155,7 @@ impl SuiNode {
             metrics: sui_node_metrics,
             checkpoint_metrics,
 
+            p2p_network: p2p_network.downgrade(),
             p2p_known_peers: p2p_network.known_peers().clone(),
             _discovery: discovery_handle,
             _connection_monitor_handle: connection_monitor_handle,
@@ -1322,6 +1337,7 @@ impl SuiNode {
         chain_identifier: ChainIdentifier,
         randomness_tx: mpsc::Sender<(EpochId, RandomnessRound, Vec<u8>)>,
         auth_keys: Vec<(PeerId, AuthPublicKey)>,
+        auth_private_key: Option<AuthPrivateKey>,
         prometheus_registry: &Registry,
     ) -> Result<P2pComponents> {
         let mut p2p_config = config.p2p_config.clone();
@@ -1471,10 +1487,8 @@ impl SuiNode {
                 .outbound_request_layer(outbound_layer);
             // Peers without this key on record fall back to the Ed25519 key, so it is set whether
             // or not `p2p_pq_auth` is on.
-            if let Some(pq_key) = config.pq_network_key() {
-                network = network.auth_private_key(match pq_key {
-                    consensus_config::PqNetworkKey::MlDsa44(seed) => AuthPrivateKey::MlDsa44(seed),
-                });
+            if let Some(auth_private_key) = auth_private_key {
+                network = network.auth_private_key(auth_private_key);
             }
             let network = network.start(service)?;
             info!(
@@ -2211,7 +2225,41 @@ impl SuiNode {
                 }
             }
 
-            let stop_condition = checkpoint_executor.run_epoch(run_with_range).await;
+            let mut p2p_auth_key_choice = P2pAuthKeyChoice::default();
+            self.show_p2p_auth_key(
+                cur_epoch_store.epoch_start_state(),
+                cur_epoch_store.committee(),
+                &mut p2p_auth_key_choice,
+            );
+            let is_validator = self.config.intended_node_role().is_validator();
+            let checks_p2p_auth_key = is_validator
+                && !uses_peer_id_key_only(&self.config)
+                && configured_p2p_auth_private_keys(&self.config).len() > 1;
+            let mut p2p_auth_key_check = tokio::time::interval(P2P_AUTH_KEY_CHECK_INTERVAL);
+            p2p_auth_key_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let checks_next_key =
+                is_validator && cur_epoch_store.protocol_config().validator_pq_pubkeys();
+            let mut next_key_check = tokio::time::interval(NEXT_PQ_NETWORK_KEY_CHECK_INTERVAL);
+            next_key_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let stop_condition = {
+                let run_epoch = checkpoint_executor.run_epoch(run_with_range);
+                tokio::pin!(run_epoch);
+                loop {
+                    tokio::select! {
+                        stop_condition = &mut run_epoch => break stop_condition,
+                        _ = next_key_check.tick(), if checks_next_key => {
+                            self.check_own_next_pq_network_key();
+                        }
+                        _ = p2p_auth_key_check.tick(), if checks_p2p_auth_key => {
+                            self.show_p2p_auth_key(
+                                cur_epoch_store.epoch_start_state(),
+                                cur_epoch_store.committee(),
+                                &mut p2p_auth_key_choice,
+                            );
+                        }
+                    }
+                }
+            };
 
             if stop_condition == StopReason::RuntimeShutdown {
                 return Ok(());
@@ -2258,7 +2306,7 @@ impl SuiNode {
             // executed the last checkpoint of the epoch, and the current keys change only at an
             // epoch change. The keys therefore belong to the system state, and the epoch check
             // of this function cannot fail here.
-            let new_epoch_start_state = new_epoch_start_system_state(
+            let mut new_epoch_start_state = new_epoch_start_system_state(
                 latest_system_state,
                 cur_epoch_store.get_chain(),
                 self.state.get_object_store().as_ref(),
@@ -2291,10 +2339,24 @@ impl SuiNode {
                 new_epoch_start_state.protocol_version(),
                 cur_epoch_store.get_chain(),
             ) {
+                // Also if this epoch change turns the flag off: nodes that have not reached the new
+                // epoch still take only the previous key.
+                if protocol_config.p2p_pq_auth() || cur_epoch_store.protocol_config().p2p_pq_auth()
+                {
+                    new_epoch_start_state = new_epoch_start_state
+                        .with_previous_pq_network_keys(cur_epoch_store.epoch_start_state());
+                }
                 set_p2p_auth_keys(
+                    &self.config,
                     &self.p2p_known_peers,
                     p2p_auth_keys(&new_epoch_start_state, &protocol_config),
+                    unparsed_p2p_auth_keys(&new_epoch_start_state, &protocol_config),
                     &self.metrics,
+                );
+                self.show_p2p_auth_key(
+                    &new_epoch_start_state,
+                    &next_epoch_committee,
+                    &mut P2pAuthKeyChoice::default(),
                 );
             }
 
@@ -2591,6 +2653,77 @@ impl SuiNode {
         );
 
         new_epoch_store
+    }
+
+    /// Reports a Network key that takes effect for this validator in the next epoch and is not a key
+    /// of the config, so that the operator can fix it before peers start to refuse the node.
+    fn check_own_next_pq_network_key(&self) {
+        let next_key = self
+            .state
+            .get_object_cache_reader()
+            .get_sui_system_state_object_unsafe()
+            .and_then(|system_state| {
+                system_state.next_epoch_pq_network_key(
+                    self.state.get_object_store().as_ref(),
+                    &self.config.protocol_public_key(),
+                )
+            });
+        let next_key = match next_key {
+            Ok(next_key) => next_key.as_ref().and_then(to_auth_public_key),
+            Err(err) => {
+                debug!("Could not read the post-quantum Network key of the next epoch: {err}");
+                return;
+            }
+        };
+        let mismatch = next_key.is_some_and(|next_key| {
+            uses_peer_id_key_only(&self.config)
+                || configured_p2p_auth_private_keys(&self.config)
+                    .iter()
+                    .all(|key| key.public_key() != next_key)
+        });
+        let gauge = &self.metrics.p2p_pq_own_next_key_mismatch;
+        if mismatch && gauge.get() == 0 {
+            error!(
+                "The post-quantum Network key that this validator registered for the next epoch is \
+                 not its pq-network-key or next-pq-network-key, or its p2p-config sets \
+                 authentication to peer-id-key. With p2p_pq_auth on, peers start to refuse it on \
+                 the p2p network when the key takes effect, or one epoch later if the key replaces \
+                 one of its config, its network-key-pair does not change and authentication is not \
+                 peer-id-key"
+            );
+        }
+        gauge.set(mismatch as i64);
+    }
+
+    /// Makes the p2p network show the post-quantum key for this point of the epoch, or the other
+    /// key of the config if the node does not reach the committee with that one and is late or has
+    /// neither key on record.
+    fn show_p2p_auth_key(
+        &self,
+        epoch_start_state: &EpochStartSystemState,
+        committee: &Committee,
+        choice: &mut P2pAuthKeyChoice,
+    ) {
+        let Some(network) = self.p2p_network.upgrade() else {
+            return;
+        };
+        let now_ms = now_ms();
+        let configured = configured_p2p_auth_private_keys(&self.config);
+        let may_try_other_key =
+            is_late(
+                epoch_start_state.epoch_start_timestamp_ms(),
+                epoch_start_state.epoch_duration_ms(),
+                now_ms,
+            ) || !has_key_on_record(&self.config, &configured, epoch_start_state);
+        let needs_trial =
+            may_try_other_key && !reaches_committee(epoch_start_state, committee, &network.peers());
+        let key = choice.update(
+            &configured,
+            p2p_auth_private_key(&self.config, epoch_start_state, now_ms),
+            needs_trial,
+            Instant::now(),
+        );
+        network.set_auth_private_key(key);
     }
 
     pub fn get_config(&self) -> &NodeConfig {
@@ -3067,8 +3200,179 @@ fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_millis() as u64
+}
+
+/// The post-quantum keys of the config, whichever is in use.
+fn configured_p2p_auth_private_keys(config: &NodeConfig) -> Vec<AuthPrivateKey> {
+    [config.pq_network_key(), config.next_pq_network_key()]
+        .into_iter()
+        .flatten()
+        .map(|consensus_config::PqNetworkKey::MlDsa44(seed)| AuthPrivateKey::MlDsa44(seed))
+        .collect()
+}
+
+/// The post-quantum key that this node should show on the p2p network by its records.
+///
+/// In the epoch in which a new key of this validator takes effect, peers take the old one too.
+/// Nodes that have not reached that epoch take only the old one, and nodes in the epoch after it
+/// only the new one. So the node moves to the new key halfway through the epoch, by the clock.
+/// [`P2pAuthKeyChoice`] covers a node whose peers are ahead of its records.
+fn p2p_auth_private_key(
+    config: &NodeConfig,
+    epoch_start_state: &EpochStartSystemState,
+    now_ms: u64,
+) -> Option<AuthPrivateKey> {
+    let name = config.protocol_public_key();
+    let current = epoch_start_state.get_pq_public_key(&name, ValidatorPqPubkeyRole::Network);
+    let previous = epoch_start_state.get_previous_pq_network_key(&name);
+    let switch_ms = epoch_start_state
+        .epoch_start_timestamp_ms()
+        .saturating_add(epoch_start_state.epoch_duration_ms() / 2);
+    select_p2p_auth_private_key(
+        &configured_p2p_auth_private_keys(config),
+        current.and_then(to_auth_public_key),
+        previous.and_then(to_auth_public_key),
+        switch_ms,
+        now_ms,
+    )
+}
+
+/// Whether peers that are in the epoch of `epoch_start_state` take one of the `configured` keys.
+fn has_key_on_record(
+    config: &NodeConfig,
+    configured: &[AuthPrivateKey],
+    epoch_start_state: &EpochStartSystemState,
+) -> bool {
+    let name = config.protocol_public_key();
+    [
+        epoch_start_state.get_pq_public_key(&name, ValidatorPqPubkeyRole::Network),
+        epoch_start_state.get_previous_pq_network_key(&name),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(to_auth_public_key)
+    .any(|recorded| configured.iter().any(|key| key.public_key() == recorded))
+}
+
+fn select_p2p_auth_private_key(
+    configured: &[AuthPrivateKey],
+    current: Option<AuthPublicKey>,
+    previous: Option<AuthPublicKey>,
+    switch_ms: u64,
+    now_ms: u64,
+) -> Option<AuthPrivateKey> {
+    let find = |recorded: Option<AuthPublicKey>| {
+        let recorded = recorded?;
+        configured
+            .iter()
+            .find(|key| key.public_key() == recorded)
+            .cloned()
+    };
+    let (current, previous) = (find(current), find(previous));
+    if current.is_some() && previous.is_some() && now_ms < switch_ms {
+        return previous;
+    }
+    // A key that is not on record is shown too: a peer whose records are ahead may have it.
+    current.or(previous).or_else(|| configured.first().cloned())
+}
+
+const P2P_AUTH_KEY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const NEXT_PQ_NETWORK_KEY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a node goes without the committee before it tries its other key. Longer than anemo's
+/// default maximum dial backoff, so that peers dial the node while it shows each key. The node dials
+/// its peers again as soon as the key changes.
+const P2P_AUTH_KEY_TRIAL: Duration = Duration::from_secs(120);
+
+/// The post-quantum key that this node shows on the p2p network in one epoch.
+///
+/// The records of a node that is behind its peers can name a key that the peers no longer take, and
+/// without peers the node cannot get newer records. So a node that does not reach the committee
+/// tries its two keys in turn if it is late, or if neither key is on record, because then peers in
+/// the next epoch can have either one. Any other node keeps the key by its records, because an
+/// outage is the likely reason that it reaches no one. After a halt of the network that is long
+/// enough, every node is late.
+#[derive(Default)]
+struct P2pAuthKeyChoice {
+    by_record: Option<AuthPublicKey>,
+    shown: Option<AuthPrivateKey>,
+    trial_since: Option<Instant>,
+}
+
+impl P2pAuthKeyChoice {
+    fn update(
+        &mut self,
+        configured: &[AuthPrivateKey],
+        by_record: Option<AuthPrivateKey>,
+        needs_trial: bool,
+        now: Instant,
+    ) -> Option<AuthPrivateKey> {
+        let by_record_public = by_record.as_ref().map(|key| key.public_key());
+        if self.by_record != by_record_public {
+            self.by_record = by_record_public;
+            self.shown = by_record;
+            self.trial_since = None;
+        }
+        if !needs_trial {
+            self.trial_since = None;
+            return self.shown.clone();
+        }
+        let since = *self.trial_since.get_or_insert(now);
+        if now.duration_since(since) >= P2P_AUTH_KEY_TRIAL {
+            let shown = self.shown.as_ref().map(|key| key.public_key());
+            if let Some(other) = configured
+                .iter()
+                .find(|key| Some(key.public_key()) != shown)
+            {
+                warn!(
+                    "The p2p network has no connections to validators with a third of the stake of \
+                     this node's epoch. Showing the other post-quantum key on new connections"
+                );
+                self.shown = Some(other.clone());
+            }
+            self.trial_since = Some(now);
+        }
+        self.shown.clone()
+    }
+}
+
+/// Whether the epoch should have ended so long ago that this node is probably behind the network.
+fn is_late(epoch_start_ms: u64, epoch_duration_ms: u64, now_ms: u64) -> bool {
+    let late_after_ms = epoch_duration_ms.saturating_add(epoch_duration_ms / 2);
+    now_ms >= epoch_start_ms.saturating_add(late_after_ms)
+}
+
+/// Whether `peers` include validators with a third of the stake. A single validator is not enough:
+/// it can be as far behind as this node. A network that moved on has two thirds, so the validators
+/// that are behind together have less than a third.
+fn reaches_committee(
+    epoch_start_state: &EpochStartSystemState,
+    committee: &Committee,
+    peers: &[PeerId],
+) -> bool {
+    let stake: u64 = epoch_start_state
+        .get_authority_names_to_peer_ids()
+        .iter()
+        .filter(|(_, peer_id)| peers.contains(peer_id))
+        .map(|(name, _)| committee.weight(name))
+        .sum();
+    stake >= committee.validity_threshold()
+}
+
+/// Whether the p2p config makes this node use its Ed25519 key only, whatever is on record.
+fn uses_peer_id_key_only(config: &NodeConfig) -> bool {
+    let anemo_config = config.p2p_config.anemo_config.as_ref();
+    anemo_config.and_then(|config| config.authentication) == Some(Authentication::PeerIdKey)
+}
+
 /// The post-quantum keys that the validators of the epoch have to authenticate with on the p2p
-/// network, including this node's own. Empty when `p2p_pq_auth` is off.
+/// network, including this node's own. A validator that rotated its key at the start of the epoch
+/// has two. Empty when `p2p_pq_auth` is off.
 fn p2p_auth_keys(
     epoch_start_state: &EpochStartSystemState,
     protocol_config: &ProtocolConfig,
@@ -3079,19 +3383,41 @@ fn p2p_auth_keys(
     epoch_start_state
         .get_peer_ids_to_pq_network_keys()
         .into_iter()
-        .map(|(peer_id, key)| (peer_id, to_auth_public_key(key)))
+        .filter_map(|(peer_id, key)| Some((peer_id, to_auth_public_key(&key)?)))
         .collect()
 }
 
-fn to_auth_public_key(key: ValidatorPqPublicKey) -> AuthPublicKey {
+/// The number of validators with a Network key on record that this binary cannot parse, so that
+/// they connect on their Ed25519 key alone. 0 when `p2p_pq_auth` is off.
+fn unparsed_p2p_auth_keys(
+    epoch_start_state: &EpochStartSystemState,
+    protocol_config: &ProtocolConfig,
+) -> usize {
+    if !protocol_config.p2p_pq_auth() {
+        return 0;
+    }
+    let network = ValidatorPqPubkeyRole::Network;
+    epoch_start_state
+        .get_authority_names_to_peer_ids()
+        .keys()
+        .filter(|name| epoch_start_state.has_unparsed_pq_public_key(name, network))
+        .count()
+}
+
+fn to_auth_public_key(key: &ValidatorPqPublicKey) -> Option<AuthPublicKey> {
     match key {
-        ValidatorPqPublicKey::MLDSA44(key) => AuthPublicKey::MlDsa44(key.as_ref().to_vec().into()),
+        ValidatorPqPublicKey::MLDSA44(key) => {
+            Some(AuthPublicKey::MlDsa44(key.as_ref().to_vec().into()))
+        }
+        // A key of the Worker role only.
+        ValidatorPqPublicKey::Ed25519FnDsa512(..) => None,
     }
 }
 
-/// Reports a Network key on record for this node that is not the key of its `pq-network-key`.
-/// Runs whether or not `p2p_pq_auth` is on, so that the operator can fix the key before peers
-/// start to refuse the node.
+/// Reports a Network key on record for this node that is not a key of its config. Runs whether or
+/// not `p2p_pq_auth` is on, so that the operator can fix the key before the flag turns on.
+/// `SuiNode::check_own_next_pq_network_key` reports a wrong key in the epoch before it takes
+/// effect. After a rotation, peers take the previous key for one more epoch.
 fn check_own_pq_network_key(
     config: &NodeConfig,
     epoch_start_state: &EpochStartSystemState,
@@ -3102,18 +3428,37 @@ fn check_own_pq_network_key(
             &config.protocol_public_key(),
             ValidatorPqPubkeyRole::Network,
         )
-        .cloned()
-        .map(to_auth_public_key);
-    let configured = config.pq_network_key().map(|pq_key| match pq_key {
-        consensus_config::PqNetworkKey::MlDsa44(seed) => AuthPrivateKey::MlDsa44(seed).public_key(),
-    });
-    let mismatch = recorded.is_some() && recorded != configured;
+        .and_then(to_auth_public_key);
+    let configured = configured_p2p_auth_private_keys(config);
+    let is_configured =
+        |recorded: &AuthPublicKey| configured.iter().any(|key| key.public_key() == *recorded);
+    let previous = epoch_start_state
+        .get_previous_pq_network_key(&config.protocol_public_key())
+        .and_then(to_auth_public_key);
+    let has_pq_network_key = config.pq_network_key().is_some();
+    // Without a `pq-network-key`, the first configured key is the `next-pq-network-key`.
+    let is_pq_network_key =
+        |recorded: &AuthPublicKey| has_pq_network_key && configured[0].public_key() == *recorded;
+    let peer_id_key_only = uses_peer_id_key_only(config);
+    let mismatch = recorded
+        .as_ref()
+        .is_some_and(|recorded| peer_id_key_only || !is_configured(recorded));
     if mismatch {
         error!(
             epoch = epoch_start_state.epoch(),
-            has_pq_network_key = configured.is_some(),
-            "The post-quantum Network key on record for this validator is not the key of its \
-             pq-network-key. With p2p_pq_auth on, peers refuse it on the p2p network"
+            has_pq_network_key,
+            peer_id_key_only,
+            has_replaced_key = !peer_id_key_only && previous.as_ref().is_some_and(is_configured),
+            "The post-quantum Network key on record for this validator is not its pq-network-key \
+             or next-pq-network-key, or its p2p-config sets authentication to peer-id-key. With \
+             p2p_pq_auth on, peers refuse it on the p2p network, or from the next epoch on if \
+             has_replaced_key is true"
+        );
+    } else if previous.is_none() && recorded.is_some_and(|recorded| !is_pq_network_key(&recorded)) {
+        warn!(
+            epoch = epoch_start_state.epoch(),
+            "The post-quantum Network key on record for this validator is its \
+             next-pq-network-key. Make it the pq-network-key"
         );
     }
     metrics.p2p_pq_own_key_mismatch.set(mismatch as i64);
@@ -3123,21 +3468,35 @@ fn check_own_pq_network_key(
 /// this too, so that they hold validators to the keys on record. Anemo drops the open
 /// connections that the new keys do not allow.
 fn set_p2p_auth_keys(
+    config: &NodeConfig,
     known_peers: &KnownPeers,
     auth_keys: Vec<(PeerId, AuthPublicKey)>,
+    unparsed: usize,
     metrics: &SuiNodeMetrics,
 ) {
-    let total = auth_keys.len();
+    let peer_ids: HashSet<_> = auth_keys.iter().map(|(peer_id, _)| *peer_id).collect();
     let skipped = known_peers.set_auth_keys(auth_keys);
     for (peer_id, reason) in &skipped {
         error!(
             %peer_id,
             ?reason,
-            "Post-quantum p2p key of validator cannot be used, it connects on its Ed25519 key alone"
+            keys_left = known_peers.auth_keys(peer_id).len(),
+            "Post-quantum p2p key of validator cannot be used. Without another key it connects on \
+             its Ed25519 key alone"
         );
     }
-    metrics.p2p_pq_auth_keys.set((total - skipped.len()) as i64);
-    metrics.p2p_pq_auth_keys_skipped.set(skipped.len() as i64);
+    let with_key = if uses_peer_id_key_only(config) {
+        0
+    } else {
+        peer_ids
+            .iter()
+            .filter(|peer_id| !known_peers.auth_keys(peer_id).is_empty())
+            .count()
+    };
+    metrics.p2p_pq_auth_keys.set(with_key as i64);
+    metrics
+        .p2p_pq_auth_keys_skipped
+        .set((skipped.len() + unparsed) as i64);
 }
 
 /// Updates trusted peer addresses in the p2p network (for nodes configured as validators).
@@ -3594,6 +3953,72 @@ mod tests {
     use sui_types::base_types::SuiAddress;
     use sui_types::crypto::SignatureScheme;
     use sui_types::digests::{CheckpointDigest, TransactionDigest, TransactionEffectsDigest};
+
+    #[test]
+    fn p2p_auth_private_key_follows_the_record() {
+        let key = |byte| AuthPrivateKey::MlDsa44([byte; 32]);
+        let recorded = |byte| Some(key(byte).public_key());
+        let select = |configured: &[u8], current, previous, now_ms| {
+            let configured: Vec<_> = configured.iter().map(|byte| key(*byte)).collect();
+            select_p2p_auth_private_key(&configured, current, previous, 100, now_ms)
+                .map(|key| key.public_key())
+        };
+
+        // Nothing on record, or a key that is not in the config.
+        assert_eq!(select(&[], None, None, 0), None);
+        assert_eq!(select(&[1], None, None, 0), recorded(1));
+        assert_eq!(select(&[1, 2], None, None, 0), recorded(1));
+        assert_eq!(select(&[1, 2], recorded(3), None, 0), recorded(1));
+        // One key, on record.
+        assert_eq!(select(&[1], recorded(1), None, 0), recorded(1));
+        // The new key is staged, then in effect, then the only one that peers take.
+        assert_eq!(select(&[1, 2], recorded(1), None, 0), recorded(1));
+        assert_eq!(select(&[1, 2], recorded(2), recorded(1), 99), recorded(1));
+        assert_eq!(select(&[1, 2], recorded(2), recorded(1), 100), recorded(2));
+        assert_eq!(select(&[1, 2], recorded(2), None, 0), recorded(2));
+        // A node with one of the two keys shows it from the start.
+        assert_eq!(select(&[2], recorded(2), recorded(1), 0), recorded(2));
+        assert_eq!(select(&[1], recorded(2), recorded(1), 100), recorded(1));
+    }
+
+    #[test]
+    fn p2p_auth_key_choice_tries_the_other_key_of_a_late_node() {
+        let key = |byte| AuthPrivateKey::MlDsa44([byte; 32]);
+        let public = |byte| Some(key(byte).public_key());
+        let start = Instant::now();
+        let at = |trials: u32| start + P2P_AUTH_KEY_TRIAL * trials;
+        let two = [key(1), key(2)];
+
+        let mut choice = P2pAuthKeyChoice::default();
+        let mut update = |configured: &[AuthPrivateKey], by_record, needs_trial, now| {
+            choice
+                .update(configured, Some(key(by_record)), needs_trial, now)
+                .map(|key| key.public_key())
+        };
+        assert_eq!(update(&two, 1, false, at(0)), public(1));
+        assert_eq!(update(&two, 1, true, at(1)), public(1));
+        assert_eq!(update(&two, 1, true, at(2)), public(2));
+        // The other key stays while it works, and gets the same time to work.
+        assert_eq!(update(&two, 1, false, at(3)), public(2));
+        assert_eq!(update(&two, 1, true, at(4)), public(2));
+        assert_eq!(update(&two, 1, true, at(5)), public(1));
+        // A new key by the record is shown at once.
+        assert_eq!(update(&two, 2, true, at(5)), public(2));
+        assert_eq!(update(&two, 2, true, at(6)), public(1));
+
+        let mut choice = P2pAuthKeyChoice::default();
+        for trials in 0..3 {
+            let shown = choice.update(&two[..1], Some(key(1)), true, at(trials));
+            assert_eq!(shown.map(|key| key.public_key()), public(1));
+        }
+    }
+
+    #[test]
+    fn node_is_late_half_an_epoch_after_the_epoch_should_have_ended() {
+        assert!(!is_late(1_000, 100, 1_149));
+        assert!(is_late(1_000, 100, 1_150));
+        assert!(!is_late(1_000, u64::MAX, u64::MAX - 1));
+    }
 
     #[test]
     fn deny_config_broadcast_payload_decisions() {
