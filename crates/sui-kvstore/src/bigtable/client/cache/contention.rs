@@ -4,6 +4,7 @@
 //! Run with `cargo test --release -p sui-kvstore --lib cache_contention -- --ignored --nocapture`.
 //! Seed complete ranges over gRPC, then isolate cache costs from transport and server scheduling.
 //! Override the shard count with CACHE_BENCH_SHARDS and the sample duration with CACHE_BENCH_MS.
+//! For end-to-end overlap latency, replace `cache_contention` with `point_overlap_latency`.
 
 mod bitmap;
 
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use itertools::Itertools;
 use prometheus::Registry;
 use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_types::base_types::{ObjectID, SequenceNumber};
@@ -137,52 +139,49 @@ async fn cold_reads(client: &mut BigTableClient, keys: &[Vec<u8>], mock: &MockBi
     }
 }
 
-// Withhold every response until all workers have registered their misses.
+// Order the opens so one worker cannot overtake another during registration.
+// All reads stay in flight until the last worker has assembled its request.
 async fn overlapping_reads(
     client: &BigTableClient,
     keys: &[Vec<u8>],
     mock: &MockBigtableServer,
     workers: usize,
 ) {
-    let mut gates = Vec::new();
-    for _ in 0..workers {
-        gates.push(mock.pause_next_read_rows(None).await);
-    }
+    let mut gates = Vec::with_capacity(workers);
+    let mut expected = Vec::with_capacity(workers);
     let mut tasks = tokio::task::JoinSet::new();
-    for chunk in keys[VERSIONS..]
-        .as_chunks::<VERSIONS>()
-        .0
-        .iter()
-        .take(workers)
-    {
-        let mut client = client.clone();
-        let batch = [keys[..VERSIONS].to_vec(), chunk.to_vec()].concat();
+    for worker in 0..workers {
+        let tail = (worker + 1) * VERSIONS;
+        let batch: Vec<_> = keys[..VERSIONS]
+            .iter()
+            .chain(&keys[tail..tail + VERSIONS])
+            .cloned()
+            .collect();
+        // Each previous wire contributes one joinable leader until the
+        // shared prefix is exhausted. The private tail is always a miss.
+        let misses = batch[worker.min(VERSIONS)..].to_vec();
+        expected.push(client.build_multi_get_request(NAME, misses, None));
+        let gate = mock.pause_next_read_rows(None).await;
+        let client = client.clone();
         tasks.spawn(async move {
-            let rows = client.multi_get(NAME, batch, None).await.unwrap();
-            assert_eq!(rows.len(), VERSIONS * 2);
+            checked_multi_get(&client, &batch).await;
         });
-    }
-    for gate in &gates {
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_for_arrival())
-            .await
-            .unwrap();
+        gate.wait_for_arrival().await;
+        gates.push(gate);
     }
     for gate in gates {
         gate.release();
     }
     tasks.join_all().await;
-    let mut physical: Vec<_> = mock
-        .read_rows_requests()
-        .await
-        .into_iter()
-        .flat_map(|r| r.rows.unwrap().row_keys)
-        .collect();
-    physical.sort();
-    assert_eq!(physical, keys[..(workers + 1) * VERSIONS]);
+    let requests = mock.read_rows_requests().await;
+    assert_eq!(requests, expected);
+    let physical_keys: usize = requests
+        .iter()
+        .map(|r| r.rows.as_ref().unwrap().row_keys.len())
+        .sum();
     println!(
-        "Overlap workers={workers} logical_keys={} physical_keys={}",
-        workers * VERSIONS * 2,
-        physical.len()
+        "Overlap workers={workers} logical_keys={} physical_keys={physical_keys}",
+        workers * VERSIONS * 2
     );
     mock.clear_read_rows_calls().await;
 }
@@ -374,16 +373,124 @@ async fn seed(
     (client, keys, mock, server)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_cold_batches_fetch_each_shared_key_once() {
-    let (client, keys, mock, server) = seed(5).await;
-    let mut client = client.with_read_cache(16 << 20);
-    overlapping_reads(&client, &keys, &mock, 4).await;
-    for chunk in keys.as_chunks::<VERSIONS>().0 {
-        let rows = client.multi_get(NAME, chunk.to_vec(), None).await.unwrap();
-        assert_eq!(rows.len(), VERSIONS);
+async fn checked_multi_get(client: &BigTableClient, keys: &[Vec<u8>]) -> Duration {
+    let mut client = client.clone();
+    let request = keys.to_vec();
+    let start = Instant::now();
+    let rows = client.multi_get(NAME, request, None).await.unwrap();
+    let elapsed = start.elapsed();
+    let expected = [(Bytes::from_static(b"v"), Bytes::from_static(&[1; 256]))];
+    for ((key, cells), wanted) in rows.iter().zip_eq(keys) {
+        assert_eq!(key, wanted);
+        assert_eq!(cells.as_slice(), expected);
     }
+    elapsed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_batches_join_successive_leaders_then_hit_resident_rows() {
+    const WORKERS: usize = VERSIONS + 2;
+    let (client, keys, mock, server) = seed(WORKERS + 1).await;
+    let client = client.with_read_cache(16 << 20);
+    overlapping_reads(&client, &keys, &mock, WORKERS).await;
+    checked_multi_get(&client, &keys).await;
     assert!(mock.read_rows_requests().await.is_empty());
+    server.abort();
+}
+
+const BATCH_KEYS: usize = 1_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_point_finishes_while_the_batch_its_duplicate_and_its_leader_wait() {
+    let (client, keys, mock, server) = seed(BATCH_KEYS.div_ceil(VERSIONS)).await;
+    let client = client.with_read_cache(16 << 20);
+    let batch = &keys[..BATCH_KEYS];
+    let last = &batch[BATCH_KEYS - 1..];
+    let gate = mock.pause_next_read_rows(None).await;
+    tokio::join!(checked_multi_get(&client, batch), async {
+        gate.wait_for_arrival().await;
+        let mut identical = std::pin::pin!(checked_multi_get(&client, batch));
+        let mut leading = std::pin::pin!(checked_multi_get(&client, &batch[..1]));
+        assert!(futures::poll!(&mut identical).is_pending());
+        assert!(futures::poll!(&mut leading).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), checked_multi_get(&client, last))
+            .await
+            .expect("last point waited for the stalled batch");
+        assert!(futures::poll!(&mut identical).is_pending());
+        assert!(futures::poll!(&mut leading).is_pending());
+        gate.release();
+        tokio::join!(identical, leading);
+    });
+    assert_eq!(
+        mock.read_rows_requests().await,
+        [
+            client.build_multi_get_request(NAME, batch.to_vec(), None),
+            client.build_multi_get_request(NAME, last.to_vec(), None),
+        ]
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual point overlap latency benchmark"]
+async fn point_overlap_latency() {
+    const ROUNDS: usize = 100;
+    const HOLD: Duration = Duration::from_millis(10);
+    let end = BATCH_KEYS + BATCH_KEYS / 2;
+    let (client, keys, mock, server) = seed(end.div_ceil(VERSIONS)).await;
+    let batch = &keys[..BATCH_KEYS];
+    let last = &batch[BATCH_KEYS - 1..];
+    for (name, peer, fan_in) in [
+        ("identical", batch, 1),
+        ("half-overlap", &keys[BATCH_KEYS / 2..end], 1),
+        ("leading", &batch[..1], 1),
+        ("trailing", last, 1),
+        ("trailing", last, 16),
+    ] {
+        let mut samples = Vec::with_capacity(ROUNDS * fan_in);
+        let mut starts = 0;
+        let mut physical_keys = 0;
+        let mut bytes = 0;
+        for _ in 0..ROUNDS {
+            let client = client.clone().with_read_cache(16 << 20);
+            let gate = mock.pause_next_read_rows(None).await;
+            let (_, latencies) = tokio::join!(checked_multi_get(&client, batch), async {
+                gate.wait_for_arrival().await;
+                let peers = futures::future::join_all(
+                    (0..fan_in).map(|_| checked_multi_get(&client, peer)),
+                );
+                // The first poll assembles every peer before the hold starts.
+                let (latencies, ()) = tokio::join!(
+                    biased;
+                    peers,
+                    async {
+                        tokio::time::sleep(HOLD).await;
+                        gate.release();
+                    }
+                );
+                latencies
+            });
+            samples.extend(latencies);
+            let requests = mock.read_rows_requests().await;
+            starts += requests.len();
+            physical_keys += requests
+                .iter()
+                .map(|r| r.rows.as_ref().unwrap().row_keys.len())
+                .sum::<usize>();
+            bytes += mock.read_rows_bytes().await;
+            mock.clear_read_rows_calls().await;
+        }
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1].as_micros();
+        println!(
+            "PointOverlap peer={name} fan_in={fan_in} rounds={ROUNDS} hold_ms={} n={} \
+             p50_us={} p99_us={} starts={starts} physical_keys={physical_keys} response_bytes={bytes}",
+            HOLD.as_millis(),
+            samples.len(),
+            percentile(50),
+            percentile(99)
+        );
+    }
     server.abort();
 }
 

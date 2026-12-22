@@ -41,6 +41,8 @@ pub(super) struct Registration {
     read: Weak<Permit>,
     pub(super) slot: Weak<Slot>,
     scope: Weak<Scope>,
+    // Only the first physical key can be driven without reading an unrelated prefix.
+    batch: Option<Weak<Vec<Bytes>>>,
 }
 
 enum Value {
@@ -105,6 +107,15 @@ pub(super) fn pending<'a>(
     scope: &Scope,
     key: &Bytes,
 ) -> Option<&'a Weak<Slot>> {
+    pending_for(points, scope, key, |_, _| false)
+}
+
+fn pending_for<'a>(
+    points: &'a mut Points,
+    scope: &Scope,
+    key: &Bytes,
+    mut same_batch: impl FnMut(&Weak<Vec<Bytes>>, &Policy) -> bool,
+) -> Option<&'a Weak<Slot>> {
     let keys = points.get_mut(&scope.table)?;
     let std::collections::btree_map::Entry::Occupied(mut slots) = keys.entry(key.clone()) else {
         return None;
@@ -123,6 +134,10 @@ pub(super) fn pending<'a>(
         let source = entry.scope.upgrade()?;
         let offered = &source.policy;
         if source.retry == scope.retry
+            && entry
+                .batch
+                .as_ref()
+                .is_none_or(|keys| same_batch(keys, offered))
             && offered.projection.covers(&scope.policy.projection)
             && offered.facts(key).covers(scope.policy.facts(key))
         {
@@ -167,8 +182,8 @@ struct Progress {
     // Only this wire owns the read permit. All its advertisements close
     // together when it drops the permit, before per-shard failure delivery.
     registration: Option<Arc<Permit>>,
-    // Admission stops at the first saturation. Only this prefix of `slots`
-    // can be joined; the rest of the batch still uses the same request.
+    batch: Option<Arc<Vec<Bytes>>>,
+    // Registered slots form a prefix, even when admission saturates mid-read.
     registered_keys: usize,
     step: Option<Step>,
     error: Option<Status>,
@@ -251,6 +266,7 @@ impl Wire {
                 opening: step.downgrade().unwrap(),
                 state: Mutex::new(Progress {
                     registration: None,
+                    batch: None,
                     registered_keys: 0,
                     step: Some(step),
                     error: None,
@@ -335,11 +351,18 @@ impl Wire {
         .shared()
     }
 
-    pub(super) fn register(&self, cache: &Cache, priority: bool) -> bool {
+    pub(super) fn register(
+        &self,
+        cache: &Cache,
+        priority: bool,
+        batch: Option<&Arc<Vec<Bytes>>>,
+    ) -> bool {
         let Some(permit) = cache.reads.acquire(priority) else {
             return false;
         };
-        self.state.lock().unwrap().registration = Some(Arc::new(permit));
+        let mut state = self.state.lock().unwrap();
+        state.registration = Some(Arc::new(permit));
+        state.batch = batch.cloned();
         true
     }
 
@@ -372,6 +395,11 @@ impl Wire {
                     read: Arc::downgrade(progress.registration.as_ref().unwrap()),
                     slot: Arc::downgrade(&slot),
                     scope: Arc::downgrade(&self.scope),
+                    batch: if progress.slots.len() == 1 {
+                        None
+                    } else {
+                        Some(Arc::downgrade(progress.batch.as_ref().unwrap()))
+                    },
                 });
         }
         slot
@@ -565,7 +593,25 @@ impl Cache {
         let base = std::cell::LazyCell::new(|| request.encoded_len());
         keys.sort_unstable();
         keys.dedup();
-        let priority = keys.len() == 1;
+        let identity = (keys.len() > 1).then(|| Arc::new(std::mem::take(&mut keys)));
+        let keys = identity.as_deref().unwrap_or(&keys);
+        let priority = identity.is_none();
+        // Compare each encountered batch once, not once per common key. The
+        // weak reference prevents address reuse during this assembly.
+        let mut matches = HashMap::new();
+        let mut same_batch = |source: &Weak<Vec<Bytes>>, offered: &Policy| {
+            !priority
+                && matches
+                    .entry(source.as_ptr())
+                    .or_insert_with(|| {
+                        let same = offered.projection == scope.policy.projection
+                            && offered.facts.same_requirements(&scope.policy.facts)
+                            && offered.overrides == scope.policy.overrides
+                            && source.upgrade().is_some_and(|other| other.as_ref() == keys);
+                        (source.clone(), same)
+                    })
+                    .1
+        };
         enum Point {
             Ready(Arc<Row>),
             Pending(Arc<Slot>),
@@ -578,15 +624,15 @@ impl Cache {
         let mut sealed = [0u64; 3];
         let mut mutable = [0u64; 3];
         for key in keys {
-            let facts = scope.policy.facts(&key);
+            let facts = scope.policy.facts(key);
             let [hits, joins, misses] = if facts.row == Stamp::Immutable {
                 &mut sealed
             } else {
                 &mut mutable
             };
-            let index = self.shard_index(&scope, &key);
+            let index = self.shard_index(&scope, key);
             let mut state = self.shards[index].lock();
-            if let Some(row) = state.resident.lookup(&scope, &key) {
+            if let Some(row) = state.resident.lookup(&scope, key) {
                 drop(state);
                 *hits += 1;
                 if let Some(row) = row {
@@ -594,7 +640,9 @@ impl Cache {
                 }
                 continue;
             }
-            if let Some(slot) = pending(&mut state.points, &scope, &key).and_then(Weak::upgrade) {
+            if let Some(slot) =
+                pending_for(&mut state.points, &scope, key, &mut same_batch).and_then(Weak::upgrade)
+            {
                 *joins += 1;
                 slots.push(Point::Pending(slot));
                 continue;
@@ -633,16 +681,16 @@ impl Cache {
                     eager,
                 }
             });
-            // Only advertise a contiguous prefix. A volatile absence cannot
-            // satisfy a subscriber, even if the row itself is reusable.
+            // A volatile absence cannot satisfy a subscriber, even if the
+            // row itself is reusable. Never promote a later key to the lead.
             batch.registered &= facts.gap != Stamp::Volatile;
             let permit = if batch.registered {
-                let permit = self
-                    .key_permit(index, &mut state, priority)
-                    .filter(|_| !batch.keys.is_empty() || batch.wire.register(self, priority));
+                let permit = self.key_permit(index, &mut state, priority).filter(|_| {
+                    !batch.keys.is_empty() || batch.wire.register(self, priority, identity.as_ref())
+                });
                 if permit.is_none() {
                     batch.registered = false;
-                    scope.stats_for_key(&key).count("unregistered", 1);
+                    scope.stats_for_key(key).count("unregistered", 1);
                 }
                 permit
             } else {
@@ -653,7 +701,7 @@ impl Cache {
             slots.push(Point::Pending(batch.wire.subscribe(
                 &self.shards[index],
                 &mut state,
-                key,
+                key.clone(),
                 permit,
             )));
             drop(state);

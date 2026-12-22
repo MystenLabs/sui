@@ -312,7 +312,7 @@ async fn large_key_batches_split_only_at_the_wire_limit() {
     let f = Fixture::new().await;
     let request = f.client.build_multi_get_request(
         TABLE,
-        (0..=10_000u32).map(|n| n.to_be_bytes().to_vec()).collect(),
+        (0..=10_001u32).map(|n| n.to_be_bytes().to_vec()).collect(),
         None,
     );
     let gate = f.mock.pause_next_read_rows(None).await;
@@ -331,6 +331,25 @@ async fn large_key_batches_split_only_at_the_wire_limit() {
         .cache_events
         .with_label_values(&[TABLE, "batch", "sealed", "physical"]);
     assert_eq!(physical.get(), 1);
+
+    // A point subscriber can drive the second wire while the first is held.
+    let request =
+        f.client
+            .build_multi_get_request(TABLE, vec![10_000u32.to_be_bytes().to_vec()], None);
+    let mut narrow = f.cache().read(
+        &f.client,
+        TABLE,
+        request,
+        Policy::immutable(Projection::All),
+    );
+    assert!(
+        timeout(WAIT, narrow.try_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(physical.get(), 2);
     gate.release();
     assert!(rows.try_collect::<Vec<_>>().await.unwrap().is_empty());
     assert_eq!(physical.get(), 2);
@@ -339,7 +358,7 @@ async fn large_key_batches_split_only_at_the_wire_limit() {
     assert_eq!(requests[0].rows.as_ref().unwrap().row_keys.len(), 10_000);
     assert_eq!(
         requests[1].rows.as_ref().unwrap().row_keys,
-        [Bytes::copy_from_slice(&10_000u32.to_be_bytes())]
+        [10_000u32, 10_001].map(|n| Bytes::copy_from_slice(&n.to_be_bytes()))
     );
 }
 
@@ -489,71 +508,101 @@ async fn cached_only_scans_do_not_take_read_capacity_from_misses() {
 }
 
 #[tokio::test]
-async fn overlapping_batches_deliver_the_shared_prefix_without_waiting_for_the_suffix() {
+async fn overlapping_batches_fetch_unpublished_tail_keys_independently() {
+    let f = Fixture::new().await;
+    let gate = f.mock.pause_next_read_rows(None).await;
+    let a = f.open(&[1, 2, 3, 4, 5]);
+    gate.wait_for_arrival().await;
+    assert_eq!(
+        timeout(WAIT, f.batch(&[3, 4, 5, 6, 7]))
+            .await
+            .unwrap()
+            .unwrap(),
+        rows(&[3, 4, 5, 6, 7])
+    );
+    gate.release();
+    assert_eq!(
+        a.try_collect::<Vec<_>>().await.unwrap(),
+        rows(&[1, 2, 3, 4, 5])
+    );
+    f.assert_requests(&[&[1, 2, 3, 4, 5], &[3, 4, 5, 6, 7]])
+        .await;
+    assert_eq!(f.cache().registrations(), (0, 0));
+}
+
+#[tokio::test]
+async fn overlapping_batches_reuse_published_rows_without_joining_the_remaining_tail() {
     let f = Fixture::new().await;
     let gate = f.mock.pause_next_read_rows(Some(3)).await;
     let mut a = f.open(&[1, 2, 3, 4, 5]);
-    assert_eq!(next(&mut a).await, row(1));
+    for n in 1..=3 {
+        assert_eq!(next(&mut a).await, row(n));
+    }
+    gate.wait_for_arrival().await;
     let suffix = f.mock.pause_next_read_rows(None).await;
-    let mut b = f.open(&[7, 3, 6, 4, 3, 5]);
+    let mut b = f.open(&[3, 4, 5, 6, 7]);
     suffix.wait_for_arrival().await;
     assert_eq!(next(&mut b).await, row(3));
-    gate.wait_for_arrival().await;
-    f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7]]).await;
     assert!(futures::poll!(b.next()).is_pending());
-    gate.release();
     suffix.release();
-    assert_eq!(
-        b.try_collect::<Vec<_>>().await.unwrap(),
-        rows(&[4, 5, 6, 7])
-    );
-    assert_eq!(f.cache().registrations(), (0, 0));
-    for shard in &f.cache().shards {
-        shard.lock().resident.clear();
+    for n in 4..=7 {
+        assert_eq!(next(&mut b).await, row(n));
     }
-    assert_eq!(
-        a.try_collect::<Vec<_>>().await.unwrap(),
-        rows(&[2, 3, 4, 5])
-    );
-    f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7]]).await;
-    let metrics = f.client.metrics.as_ref().unwrap();
-    assert_eq!(
-        metrics
-            .cache_events
-            .with_label_values(&[TABLE, "batch", "sealed", "join"])
-            .get(),
-        3
-    );
-    assert_eq!(
-        metrics
-            .cache_latency
-            .with_label_values(&[TABLE, "batch", "sealed"])
-            .get_sample_count(),
-        2
-    );
-    let shared_bytes = f.mock.read_rows_bytes().await;
+    assert!(b.next().await.is_none());
+    gate.release();
+    assert_eq!(a.try_collect::<Vec<_>>().await.unwrap(), rows(&[4, 5]));
+    f.assert_requests(&[&[1, 2, 3, 4, 5], &[4, 5, 6, 7]]).await;
+}
 
-    f.mock.clear_read_rows_calls().await;
+#[tokio::test]
+async fn a_resident_hit_and_a_join_leave_only_the_first_wire_miss_independently_joinable() {
+    let f = Fixture::new().await;
+    assert_eq!(f.batch(&[1]).await.unwrap(), rows(&[1]));
+    let prefix = f.mock.pause_next_read_rows(None).await;
+    let pending = f.open(&[2]);
+    prefix.wait_for_arrival().await;
+    let gate = f.mock.pause_next_read_rows(Some(1)).await;
+    let batch = f.open(&[1, 2, 3, 4]);
+    gate.wait_for_arrival().await;
+
+    // The same physical misses do not make these logical batches identical.
     assert_eq!(
-        f.uncached(&[1, 2, 3, 4, 5]).await.unwrap(),
-        rows(&[1, 2, 3, 4, 5])
+        timeout(WAIT, f.batch(&[3, 4])).await.unwrap().unwrap(),
+        rows(&[3, 4])
     );
-    let first_bytes = f.mock.read_rows_bytes().await;
+    f.assert_requests(&[&[1], &[2], &[3, 4], &[4]]).await;
+    prefix.release();
+    gate.release();
+    assert_eq!(pending.try_collect::<Vec<_>>().await.unwrap(), rows(&[2]));
     assert_eq!(
-        f.uncached(&[3, 4, 5, 6, 7]).await.unwrap(),
-        rows(&[3, 4, 5, 6, 7])
-    );
-    let independent_bytes = f.mock.read_rows_bytes().await;
-    assert!(first_bytes > 0 && first_bytes < shared_bytes && shared_bytes < independent_bytes);
-    f.uncached(&[3, 4, 5]).await.unwrap();
-    assert_eq!(
-        independent_bytes - shared_bytes,
-        f.mock.read_rows_bytes().await - independent_bytes
+        batch.try_collect::<Vec<_>>().await.unwrap(),
+        rows(&[1, 2, 3, 4])
     );
 }
 
 #[tokio::test]
-async fn a_subscriber_can_drive_a_body_step_left_pending_by_an_idle_reader() {
+async fn a_volatile_leader_does_not_make_the_next_key_independently_joinable() {
+    let f = Fixture::new().await;
+    let mut policy = Policy::immutable(Projection::All);
+    policy.partition = f.partition.clone();
+    let mut leader = policy.facts.clone();
+    leader.gap = super::Stamp::Volatile;
+    policy.overrides.insert(key(1), leader);
+
+    let gate = f.mock.pause_next_read_rows(None).await;
+    let batch = f.cache().read(&f.client, TABLE, f.request(&[1, 2]), policy);
+    gate.wait_for_arrival().await;
+    assert_eq!(
+        timeout(WAIT, f.batch(&[2])).await.unwrap().unwrap(),
+        rows(&[2])
+    );
+    gate.release();
+    assert_eq!(batch.try_collect::<Vec<_>>().await.unwrap(), rows(&[1, 2]));
+    f.assert_requests(&[&[1, 2], &[2]]).await;
+}
+
+#[tokio::test]
+async fn a_reordered_duplicate_can_drive_a_body_step_left_pending_by_an_idle_reader() {
     let f = Fixture::new().await;
     let start = f.mock.pause_next_read_rows(Some(1)).await;
     f.mock
@@ -567,51 +616,62 @@ async fn a_subscriber_can_drive_a_body_step_left_pending_by_an_idle_reader() {
     start.wait_for_arrival().await;
     let mut pending = Box::pin(a.try_next());
     assert!(futures::poll!(pending.as_mut()).is_pending());
-    let suffix = f.mock.pause_next_read_rows(None).await;
-    let mut b = f.open(&[3, 4, 5, 6, 7]);
-    suffix.wait_for_arrival().await;
+    let mut b = f.open(&[5, 1, 2, 4, 3, 2]);
+    assert_eq!(next(&mut b).await, row(1));
     start.release();
+    assert_eq!(next(&mut b).await, row(2));
     assert_eq!(next(&mut b).await, row(3));
     assert!(futures::poll!(b.next()).is_pending());
     drop(b);
-    suffix.wait_for_drop().await;
+    for shard in &f.cache().shards {
+        shard.lock().resident.clear();
+    }
     assert_eq!(pending.await.unwrap(), Some(row(2)));
     assert_eq!(next(&mut a).await, row(3));
     drop(a);
     assert_eq!(f.cache().registrations(), (0, 0));
-    f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7]]).await;
+    f.assert_requests(&[&[1, 2, 3, 4, 5]]).await;
+    let metrics = f.client.metrics.as_ref().unwrap();
+    assert_eq!(
+        metrics
+            .cache_events
+            .with_label_values(&[TABLE, "batch", "sealed", "join"])
+            .get(),
+        4
+    );
+    assert_eq!(
+        metrics
+            .cache_latency
+            .with_label_values(&[TABLE, "batch", "sealed"])
+            .get_sample_count(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn cancelling_either_batch_leaves_only_the_other_subscribers_demand() {
     for cancel_first in [true, false] {
         let f = Fixture::new().await;
-        let gate = f.mock.pause_next_read_rows(Some(3)).await;
-        let mut a = f.open(&[1, 2, 3, 4, 5]);
-        assert_eq!(next(&mut a).await, row(1));
+        let gate = f.mock.pause_next_read_rows(Some(1)).await;
+        let a = f.open(&[1, 2, 3, 4, 5]);
+        gate.wait_for_arrival().await;
         let suffix = f.mock.pause_next_read_rows(None).await;
-        let mut b = f.open(&[3, 4, 5, 6, 7]);
+        let mut b = f.open(&[1, 6, 7]);
         suffix.wait_for_arrival().await;
         if cancel_first {
             drop(a);
-            assert_eq!(next(&mut b).await, row(3));
-            gate.wait_for_arrival().await;
-            gate.release();
+            assert_eq!(next(&mut b).await, row(1));
+            gate.wait_for_drop().await;
             suffix.release();
-            assert_eq!(
-                b.try_collect::<Vec<_>>().await.unwrap(),
-                rows(&[4, 5, 6, 7])
-            );
+            assert_eq!(b.try_collect::<Vec<_>>().await.unwrap(), rows(&[6, 7]));
         } else {
-            assert_eq!(next(&mut b).await, row(3));
+            assert_eq!(next(&mut b).await, row(1));
             drop(b);
             suffix.wait_for_drop().await;
-            gate.wait_for_arrival().await;
-            assert_eq!(f.cache().registrations(), (1, 2));
             gate.release();
             assert_eq!(
                 a.try_collect::<Vec<_>>().await.unwrap(),
-                rows(&[2, 3, 4, 5])
+                rows(&[1, 2, 3, 4, 5])
             );
         }
         f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7]]).await;
@@ -622,13 +682,12 @@ async fn cancelling_either_batch_leaves_only_the_other_subscribers_demand() {
 #[tokio::test]
 async fn abandoning_both_batches_cancels_both_wire_streams() {
     let f = Fixture::new().await;
-    let first = f.mock.pause_next_read_rows(Some(3)).await;
-    let mut a = f.open(&[1, 2, 3, 4, 5]);
-    assert_eq!(next(&mut a).await, row(1));
-    let second = f.mock.pause_next_read_rows(Some(0)).await;
-    let mut b = f.open(&[3, 4, 5, 6, 7]);
-    assert_eq!(next(&mut b).await, row(3));
+    let first = f.mock.pause_next_read_rows(Some(1)).await;
+    let a = f.open(&[1, 2, 3, 4, 5]);
     first.wait_for_arrival().await;
+    let second = f.mock.pause_next_read_rows(Some(0)).await;
+    let mut b = f.open(&[1, 6, 7]);
+    assert_eq!(next(&mut b).await, row(1));
     second.wait_for_arrival().await;
     assert!(futures::poll!(b.next()).is_pending());
     drop(a);
@@ -636,23 +695,23 @@ async fn abandoning_both_batches_cancels_both_wire_streams() {
     first.wait_for_drop().await;
     second.wait_for_drop().await;
     assert_eq!(f.cache().registrations(), (0, 0));
-    assert_eq!(f.batch(&[4, 5, 6, 7]).await.unwrap(), rows(&[4, 5, 6, 7]));
-    f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7], &[4, 5, 6, 7]])
+    assert_eq!(f.batch(&[2, 6]).await.unwrap(), rows(&[2, 6]));
+    f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7], &[2, 6]])
         .await;
 }
 
 #[tokio::test]
 async fn publishing_the_last_requested_key_releases_the_wire_before_the_row_is_dropped() {
     let f = Fixture::new().await;
-    let gate = f.mock.pause_next_read_rows(Some(3)).await;
+    let gate = f.mock.pause_next_read_rows(Some(1)).await;
     let a = f.open(&[1, 2, 3, 4, 5]);
-    let mut b = f.open(&[3]);
+    let mut b = f.open(&[1]);
     drop(a);
     let delivered = next(&mut b).await;
     gate.wait_for_arrival().await;
     gate.wait_for_drop().await;
     assert_eq!(f.cache().registrations(), (0, 0));
-    assert_eq!(delivered, row(3));
+    assert_eq!(delivered, row(1));
     assert!(b.next().await.is_none());
     f.assert_requests(&[&[1, 2, 3, 4, 5]]).await;
 }
@@ -781,26 +840,22 @@ async fn joined_and_independent_header_failures_follow_logical_key_order() {
         for fail_suffix_first in [false, true] {
             let f = Fixture::new().await;
             let joined = f.mock.pause_next_read_rows(None).await;
-            let parked = if join_prefix {
-                f.open(&[1])
-            } else {
-                f.open(&[2, 3])
-            };
+            let parked = f.open(&[if join_prefix { 1 } else { 2 }]);
             joined.wait_for_arrival().await;
             let independent = f.mock.pause_next_read_rows(None).await;
-            let mut mixed = f.open(&[1, 2, 3]);
+            let mut mixed = f.open(&[1, 2]);
             independent.wait_for_arrival().await;
             let (prefix, suffix) = if join_prefix {
-                f.assert_requests(&[&[1], &[2, 3]]).await;
+                f.assert_requests(&[&[1], &[2]]).await;
                 (joined, independent)
             } else {
-                f.assert_requests(&[&[2, 3], &[1]]).await;
+                f.assert_requests(&[&[2], &[1]]).await;
                 (independent, joined)
             };
             drop(parked);
             if fail_suffix_first {
                 // Publish the failure through another reader while key 1 is still pending.
-                let observer = f.open(&[3]);
+                let observer = f.open(&[2]);
                 suffix.fail(Status::permission_denied("suffix"));
                 assert_eq!(
                     terminal_error(observer).await.code(),
@@ -833,19 +888,19 @@ async fn a_pending_opener_does_not_block_other_misses_or_own_the_shared_open() {
         first.wait_for_arrival().await;
         assert!(futures::poll!(a.as_mut()).is_pending());
         let second = f.mock.pause_next_read_rows(None).await;
-        let mut b = f.open(&[3, 4, 5, 6, 7]);
+        let mut b = f.open(&[1, 6, 7]);
         second.wait_for_arrival().await;
         f.assert_requests(&[&[1, 2, 3, 4, 5], &[6, 7]]).await;
         let a = (!cancel).then_some(a);
         first.release();
-        assert_eq!(next(&mut b).await, row(3));
+        assert_eq!(next(&mut b).await, row(1));
         second.release();
         assert_eq!(
             timeout(WAIT, b.try_collect::<Vec<_>>())
                 .await
                 .unwrap()
                 .unwrap(),
-            rows(&[4, 5, 6, 7])
+            rows(&[6, 7])
         );
         if let Some(a) = a {
             assert_eq!(a.await.unwrap(), rows(&[1, 2, 3, 4, 5]));
@@ -856,17 +911,20 @@ async fn a_pending_opener_does_not_block_other_misses_or_own_the_shared_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn racing_batches_register_each_miss_once_across_shards() {
+async fn racing_identical_batches_register_each_miss_once_across_shards() {
     let f = Arc::new(Fixture::new().await);
     let barrier = Arc::new(Barrier::new(64));
     let mut readers = Vec::new();
-    for i in 0..64 {
+    for _ in 0..64 {
         let f = f.clone();
         let barrier = barrier.clone();
         readers.push(tokio::spawn(async move {
-            let keys: Vec<_> = (1..=9).filter(|k| (k + i) % 3 != 0).collect();
+            let keys = [1, 2, 3, 4, 5, 6, 7, 8, 9];
             barrier.wait().await;
-            assert_eq!(f.batch(&keys).await.unwrap(), rows(&keys));
+            let reader = f.open(&keys);
+            // No reader may publish a resident hit until all have subscribed.
+            barrier.wait().await;
+            assert_eq!(reader.try_collect::<Vec<_>>().await.unwrap(), rows(&keys));
         }));
     }
     for reader in readers {
@@ -959,8 +1017,10 @@ async fn a_joined_header_failure_during_planning_reaches_the_first_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failure_closes_all_keys_before_per_shard_delivery() {
-    let f = Arc::new(Fixture::new().await);
+async fn failure_releases_read_capacity_before_per_shard_delivery() {
+    let mut f = Fixture::new().await;
+    f.client.cache = Some(Arc::new(Cache::build(256 << 20, 256, 1, 4, 0)));
+    let f = Arc::new(f);
     let [a, b, c] = f.distinct();
     let gate = f.mock.pause_next_read_rows(None).await;
     let other = f.clone();
@@ -975,7 +1035,7 @@ async fn failure_closes_all_keys_before_per_shard_delivery() {
     });
     gate.wait_for_arrival().await;
     let release = f.block(b).await;
-    let slot = f.cache().shards[f.shard(a)].lock().points[TABLE][&key(a)][0]
+    let slot = f.cache().shards[f.shard(c)].lock().points[TABLE][&key(c)][0]
         .slot
         .upgrade()
         .unwrap();
@@ -987,13 +1047,19 @@ async fn failure_closes_all_keys_before_per_shard_delivery() {
     })
     .await
     .unwrap();
-    let fresh = timeout(WAIT, f.batch(&[c])).await;
+    // The failed wire is still delivering to b. A fresh read of c must
+    // already be able to claim the only read permit and accept a subscriber.
+    let fresh = f.open(&[c]);
+    assert_eq!(
+        timeout(WAIT, f.batch(&[c])).await.unwrap().unwrap(),
+        rows(&[c])
+    );
+    assert_eq!(fresh.try_collect::<Vec<_>>().await.unwrap(), rows(&[c]));
     drop(release);
     assert_eq!(
         status(first.await.unwrap().unwrap_err()).code(),
         Code::PermissionDenied
     );
-    assert_eq!(fresh.expect("joined a failed request").unwrap(), rows(&[c]));
     f.assert_requests(&[&[a, b, c], &[c]]).await;
 }
 
@@ -1067,14 +1133,10 @@ async fn shard_local_oversize_bypasses_even_with_idle_capacity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscriber_racing_publication_owns_its_answer_even_after_eviction() {
     let f = Arc::new(Fixture::new().await);
-    let [first, b, c] = f.distinct();
-    let target = if f.shard(b) == f.shard(0) { c } else { b };
-    let gate = f.mock.pause_next_read_rows(None).await;
-    let prefix = f.open(&[first]);
-    gate.wait_for_arrival().await;
+    let [a, b, _] = f.distinct();
+    let target = if f.shard(a) == f.shard(0) { b } else { a };
 
-    // Publishing target resolves missing key 0 first. Registering the
-    // competing batch joins first before it reaches the same blocked shard.
+    // Publishing target resolves missing key 0 before locking target's shard.
     let mut driver = f.open(&[0, target]);
     let missing = f.cache().shards[f.shard(0)].lock().points[TABLE][&key(0)][0]
         .slot
@@ -1090,9 +1152,14 @@ async fn a_subscriber_racing_publication_owns_its_answer_even_after_eviction() {
     })
     .await
     .unwrap();
+    // Hold the duplicate at key 0 on delivery. During registration it can
+    // either join the original target slot or take the resident row.
+    let gate = f.mock.pause_next_read_rows(None).await;
+    let prefix = f.open(&[0]);
+    gate.wait_for_arrival().await;
     let other = f.clone();
-    let registration = tokio::task::spawn_blocking(move || other.open(&[first, target]));
-    f.pending(first, 2).await;
+    let registration = tokio::task::spawn_blocking(move || other.open(&[0, target]));
+    f.pending(0, 2).await;
     release.send(()).unwrap();
 
     let subscriber = timeout(WAIT, registration).await.unwrap().unwrap();
@@ -1105,9 +1172,9 @@ async fn a_subscriber_racing_publication_owns_its_answer_even_after_eviction() {
     gate.release();
     assert_eq!(
         subscriber.try_collect::<Vec<_>>().await.unwrap(),
-        rows(&[first, target])
+        rows(&[target])
     );
-    f.assert_requests(&[&[first], &[0, target]]).await;
+    f.assert_requests(&[&[0, target], &[0]]).await;
     assert_eq!(f.cache().registrations(), (0, 0));
 }
 
@@ -1154,7 +1221,7 @@ async fn traversal_and_clean_eof_resolve_absent_points_only_for_existing_subscri
     let f = Fixture::new().await;
     let gate = f.mock.pause_next_read_rows(Some(1)).await;
     let a = f.open(&[0, 1, 10]);
-    let mut tail = f.open(&[10]);
+    let mut peer = f.open(&[0, 1, 10]);
     assert!(
         timeout(WAIT, f.batch(&[0]))
             .await
@@ -1163,9 +1230,10 @@ async fn traversal_and_clean_eof_resolve_absent_points_only_for_existing_subscri
             .is_empty()
     );
     gate.wait_for_arrival().await;
-    assert!(futures::poll!(tail.next()).is_pending());
+    assert_eq!(next(&mut peer).await, row(1));
+    assert!(futures::poll!(peer.next()).is_pending());
     gate.release();
-    assert!(tail.next().await.is_none());
+    assert!(peer.next().await.is_none());
     assert_eq!(a.try_collect::<Vec<_>>().await.unwrap(), rows(&[1]));
     f.mock
         .insert_row_at(TABLE, key(10), [("v", key(10))], 10_000)
@@ -1180,7 +1248,7 @@ async fn a_shared_open_failure_is_not_an_empty_stream_or_a_cached_answer() {
     let gate = f.mock.pause_next_read_rows(None).await;
     let a = f.open(&[1, 2]);
     gate.wait_for_arrival().await;
-    let mut b = f.open(&[2]);
+    let mut b = f.open(&[1, 2]);
     assert!(futures::poll!(b.next()).is_pending());
     let baseline = f.mock.pause_next_read_rows(None).await;
     let mut direct = Box::pin(f.uncached(&[1, 2]));
@@ -1207,7 +1275,7 @@ async fn a_terminal_body_stall_fails_every_outstanding_slot_after_its_prefix() {
     });
     let gate = f.mock.pause_next_read_rows(Some(1)).await;
     let mut slow = f.open(&[1, 2, 3, 4]);
-    let mut fast = f.open(&[1, 2, 3]);
+    let mut fast = f.open(&[1, 2, 3, 4]);
     assert_eq!(next(&mut fast).await, row(1));
     gate.wait_for_arrival().await;
     f.mock
@@ -1241,10 +1309,13 @@ async fn failed_resume_headers_retry_the_same_shared_suffix() {
         .await
         .fail(Status::unavailable("headers"));
     let batch = f.open(&[1, 2, 3, 4]);
-    let tail = f.open(&[3, 4]);
+    let peer = f.open(&[1, 2, 3, 4]);
     body.fail(Status::unavailable("body"));
 
-    assert_eq!(tail.try_collect::<Vec<_>>().await.unwrap(), rows(&[3, 4]));
+    assert_eq!(
+        peer.try_collect::<Vec<_>>().await.unwrap(),
+        rows(&[1, 2, 3, 4])
+    );
     assert_eq!(
         batch.try_collect::<Vec<_>>().await.unwrap(),
         rows(&[1, 2, 3, 4])
@@ -1280,10 +1351,13 @@ async fn open_body_and_reopen_errors_preserve_status_details_and_metadata() {
 
         let gate = terminal_gate().await;
         let batch = f.open(&[1, 2]);
-        let tail = f.open(&[2]);
+        let mut peer = f.open(&[1, 2]);
         gate.fail(denied.clone());
         let shared = status(batch.try_collect::<Vec<_>>().await.unwrap_err());
-        for error in [direct, shared, terminal_error(tail).await] {
+        if after_rows.is_some() || reopen {
+            assert_eq!(next(&mut peer).await, row(1));
+        }
+        for error in [direct, shared, terminal_error(peer).await] {
             assert_eq!(error.code(), denied.code());
             assert_eq!(error.message(), denied.message());
             assert_eq!(error.details(), denied.details());
@@ -1348,8 +1422,9 @@ async fn failed_reopen_stops_accepting_joins_while_subscribers_are_idle() {
         .with_label_values(&[TABLE, "batch", "sealed", "physical_error"]);
     let body = f.mock.pause_next_read_rows(Some(1)).await;
     let mut idle = f.open(&[1, 2]);
-    let mut peer = f.open(&[2]);
+    let mut peer = f.open(&[1, 2]);
     assert_eq!(next(&mut idle).await, row(1));
+    assert_eq!(next(&mut peer).await, row(1));
     body.wait_for_arrival().await;
     let retry = f.mock.pause_next_read_rows(None).await;
     body.fail(Status::unavailable("retry"));
@@ -1366,7 +1441,7 @@ async fn failed_reopen_stops_accepting_joins_while_subscribers_are_idle() {
     .await
     .unwrap();
 
-    assert_eq!(f.batch(&[2]).await.unwrap(), rows(&[2]));
+    assert_eq!(f.batch(&[1, 2]).await.unwrap(), rows(&[1, 2]));
     for reader in [&mut idle, &mut peer] {
         let error = status(reader.try_next().await.unwrap_err());
         assert_eq!(error.code(), Code::PermissionDenied);
@@ -1672,12 +1747,12 @@ async fn partial_admission_keeps_the_wire_whole_and_shares_registered_keys() {
     let batch = f.open(&[1, 2, 3, 4]);
     gate.wait_for_arrival().await;
     gate.release();
-    assert_eq!(f.batch(&[1, 2, 3]).await.unwrap(), rows(&[1, 2, 3]));
+    assert_eq!(f.batch(&[1, 2, 3, 4]).await.unwrap(), rows(&[1, 2, 3, 4]));
     assert_eq!(
         batch.try_collect::<Vec<_>>().await.unwrap(),
         rows(&[1, 2, 3, 4])
     );
-    f.assert_requests(&[&[1, 2, 3, 4], &[3]]).await;
+    f.assert_requests(&[&[1, 2, 3, 4], &[3, 4]]).await;
 }
 
 #[tokio::test]
@@ -1699,11 +1774,11 @@ async fn registration_limits_leave_room_for_the_tip_and_do_not_split_misses() {
         gate.wait_for_arrival().await;
         gate.release();
         assert_eq!(f.cache().registrations(), (2, 4));
-        let mixed = f.open(&[2, 4, 5, 6, 7, 9]);
+        let mixed = f.open(&[1, 4, 5, 6, 7, 9]);
         assert_eq!(f.cache().registrations(), (2, 4));
         assert_eq!(
             mixed.try_collect::<Vec<_>>().await.unwrap(),
-            rows(&[2, 4, 5, 6, 7, 9])
+            rows(&[1, 4, 5, 6, 7, 9])
         );
         assert_eq!(tip.try_collect::<Vec<_>>().await.unwrap(), rows(&[6]));
         assert_eq!(

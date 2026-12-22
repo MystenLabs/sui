@@ -796,7 +796,7 @@ impl Plan {
         // the scan itself cannot be advertised. Count at most one fallback.
         let point = leading
             .and_then(|_| cache.key_permit(query.shard, state.as_deref_mut().unwrap(), true))
-            .filter(|_| wire.register(cache, true));
+            .filter(|_| wire.register(cache, true, None));
         if unregistered || (leading.is_some() && point.is_none()) {
             let stats = if active_key.is_some() {
                 &scope.stats

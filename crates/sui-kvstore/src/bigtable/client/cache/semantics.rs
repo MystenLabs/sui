@@ -196,6 +196,58 @@ async fn tx_sequence_points_join_at_the_served_checkpoint_as_the_writer_advances
 }
 
 #[tokio::test]
+async fn batch_identity_uses_the_admitted_bound_not_the_latest_writer_sample() {
+    let readers = Readers::new().await;
+    let keys = [90, 95].map(checkpoints::encode_key);
+    let mut client = readers.cached.clone().with_point_read_bound(90);
+    readers.advance(crate::CHECKPOINTS_PIPELINE, 1, 90);
+    let gate = readers.mock.pause_next_read_rows(None).await;
+    let first = client
+        .multi_get_stream(checkpoints::NAME, keys.to_vec(), None)
+        .await
+        .unwrap();
+    gate.wait_for_arrival().await;
+    readers
+        .mock
+        .insert_row(
+            checkpoints::NAME,
+            keys[1].clone(),
+            [("v", Bytes::from_static(b"95"))],
+        )
+        .await;
+    readers.advance(crate::CHECKPOINTS_PIPELINE, 1, 100);
+    let peer = client
+        .multi_get_stream(checkpoints::NAME, keys.to_vec(), None)
+        .await
+        .unwrap();
+
+    let mut fresh = client.with_point_read_bound(100);
+    let rows = tokio::time::timeout(
+        Duration::from_secs(5),
+        fresh.multi_get(checkpoints::NAME, keys.to_vec(), None),
+    )
+    .await
+    .expect("fresh batch waited for an uncertified absence")
+    .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            Bytes::from(keys[1].clone()),
+            vec![(Bytes::from_static(b"v"), Bytes::from_static(b"95"))]
+        )]
+    );
+    gate.release();
+    for reader in [peer, first] {
+        assert!(reader.try_collect::<Vec<_>>().await.unwrap().is_empty());
+    }
+    let calls = readers.mock.read_rows_requests().await;
+    assert_eq!(calls.len(), 2);
+    for request in calls {
+        assert_eq!(request.rows.unwrap().row_keys, keys);
+    }
+}
+
+#[tokio::test]
 async fn dense_scans_skip_empty_intervals_between_point_hits() {
     use crate::bigtable::client::Read;
     use crate::tables::tx_seq_digest;
