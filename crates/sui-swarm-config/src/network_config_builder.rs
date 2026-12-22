@@ -560,33 +560,39 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
             .unwrap_or_else(GenesisConfig::for_local_testing);
 
         if genesis_config.validator_pq_keys {
-            // A protocol config override for testnet or mainnet turns off the flags that genesis
-            // needs for these keys. The nodes read the keys for the chain of their override.
-            let chain = self
-                .chain_override
-                .unwrap_or_else(|| ChainIdentifier::default().chain());
+            // A protocol config override for testnet or mainnet turns off the flags that these
+            // keys need. Genesis checks the keys against the protocol config of the chain that
+            // `SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE` names, and the nodes read them for the chain of
+            // their override, so both chains must accept them.
+            let genesis_chain = ChainIdentifier::default().chain();
+            let node_chain = self.chain_override.unwrap_or(genesis_chain);
             let protocol_version = genesis_config.parameters.protocol_version;
-            let accepts_pq_keys =
+            let accepts_pq_keys = |chain| {
                 ProtocolConfig::get_for_version_if_supported(protocol_version, chain).is_some_and(
                     |config| {
                         config.validator_pq_pubkeys() && config.consensus_pq_block_signatures()
                     },
-                );
-            if accepts_pq_keys {
-                for validator in &mut validators {
-                    if validator.pq_keys.is_none() {
-                        validator.pq_keys = Some(ValidatorPqKeys::generate(
-                            &validator.worker_key_pair,
-                            &mut rng,
-                        ));
+                )
+            };
+            match [genesis_chain, node_chain]
+                .into_iter()
+                .find(|chain| !accepts_pq_keys(*chain))
+            {
+                None => {
+                    for validator in &mut validators {
+                        if validator.pq_keys.is_none() {
+                            validator.pq_keys = Some(ValidatorPqKeys::generate(
+                                &validator.worker_key_pair,
+                                &mut rng,
+                            ));
+                        }
                     }
                 }
-            } else {
-                warn!(
+                Some(chain) => warn!(
                     "Genesis gives the validators no post-quantum keys: protocol version {} on \
                      {chain:?} does not accept them",
                     protocol_version.as_u64()
-                );
+                ),
             }
         }
 
@@ -823,7 +829,10 @@ mod test {
 
     // Each validator gets the keys in its node config and registers them at genesis, unless the
     // protocol config of the chain of the nodes does not accept them.
+    // `SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE`, which a CI simtest step sets to mainnet, turns the
+    // keys off for the first network.
     #[test]
+    #[cfg_attr(msim, ignore)]
     fn validator_pq_keys() {
         use crate::network_config_builder::ConfigBuilder;
         use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;

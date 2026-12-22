@@ -38,7 +38,7 @@ pub use mysten_common::assert_reachable_simtest;
 
 /// The minimum and maximum protocol versions supported by this build.
 const MIN_PROTOCOL_VERSION: u64 = 1;
-const MAX_PROTOCOL_VERSION: u64 = 148;
+const MAX_PROTOCOL_VERSION: u64 = 149;
 
 const TESTNET_USDC: &str =
     "0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC";
@@ -470,6 +470,7 @@ const MAINNET_USDB: &str =
 //              the digest field of the Move `TxContext` value empty.
 //              Enable secp384r1 account signatures on devnet.
 //              Allow a network-specific zkLogin guardian policy with a devnet policy.
+// Version 149: Sign consensus blocks with Ed25519 + FN-DSA-512 worker keys on devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -5388,6 +5389,11 @@ impl ProtocolConfig {
 
                     cfg.gasless_max_signatures_size_bytes = Some(16 * 1024);
                     cfg.gasless_max_tx_size_bytes = Some(8 * 1024);
+                }
+                149 => {
+                    if chain != Chain::Mainnet && chain != Chain::Testnet {
+                        cfg.feature_flags.consensus_pq_block_signatures = true;
+                    }
                 }
                 // Use this template when making changes:
                 //

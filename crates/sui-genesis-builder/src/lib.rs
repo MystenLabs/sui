@@ -1345,7 +1345,7 @@ mod test {
     use sui_config::local_ip_utils;
     use sui_config::node::DEFAULT_COMMISSION_RATE;
     use sui_config::node::DEFAULT_VALIDATOR_GAS_PRICE;
-    use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
+    use sui_protocol_config::ProtocolVersion;
     use sui_types::base_types::SuiAddress;
     use sui_types::crypto::{
         AccountKeyPair, AuthorityKeyPair, NetworkKeyPair, generate_proof_of_possession,
@@ -1415,7 +1415,7 @@ mod test {
         worker_key: Ed25519FnDsa512KeyPair,
     }
 
-    // A validator with an Ed25519 + FN-DSA-512 Worker key and an ML-DSA-44 Network key.
+    // Makes a validator with an Ed25519 + FN-DSA-512 Worker key and an ML-DSA-44 Network key.
     fn pq_validator(name: &str, rng: &mut StdRng) -> PqValidator {
         let network_key_seed = rng.r#gen();
         pq_validator_with_network_key(name, &network_key_seed, rng)
@@ -1489,7 +1489,6 @@ mod test {
         for validator in &validators {
             builder = builder.add_genesis_validator(validator.info.clone());
         }
-        // `validate_output` checks the keys in the epoch start state of the genesis objects.
         let genesis = builder.build_unsigned_genesis_checkpoint();
         let committee = genesis
             .sui_system_object()
@@ -1517,6 +1516,8 @@ mod test {
             let loaded = &loaded.validators()[&validator.info.info.protocol_key];
             assert_eq!(loaded.pq_pubkeys, validator.info.pq_pubkeys);
         }
+        // `build` runs `validate_output`, which checks the keys in the epoch start state of the
+        // genesis objects.
         loaded.build();
     }
 
@@ -1548,13 +1549,13 @@ mod test {
             "{err}"
         );
 
-        // The worker key of another validator.
+        // The validator takes the worker key of another validator.
         let mut info = valid.clone();
         info.info.worker_key = pq_validator("1", &mut rng).info.info.worker_key;
         let err = validate(info, max);
         assert!(err.contains("is not the worker key"), "{err}");
 
-        // Two validators with one Network key.
+        // Two validators register the same Network key.
         let network_key_seed = rng.r#gen();
         let err = format!(
             "{:#}",
@@ -1573,29 +1574,16 @@ mod test {
             "{err}"
         );
 
+        // Protocol version 148 accepts post-quantum public keys, but not Ed25519 + FN-DSA-512
+        // keys, which consensus signs with from version 149.
+        let err = validate(valid.clone(), ProtocolVersion::new(148));
+        assert!(err.contains("Ed25519 + FN-DSA-512"), "{err}");
+
         // Protocol version 147 does not accept post-quantum public keys.
         let err = validate(valid, ProtocolVersion::new(147));
         assert!(
             err.contains("does not let validators register post-quantum"),
             "{err}"
         );
-    }
-
-    // The override applies to the whole process, so it is set before the test reads a protocol
-    // config.
-    #[test]
-    #[cfg_attr(msim, ignore)]
-    fn ed25519_fndsa512_key_needs_consensus_pq_block_signatures() {
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_pq_block_signatures_for_testing(false);
-            config
-        });
-        let mut rng = StdRng::from_seed([5; 32]);
-        let err = Builder::new()
-            .add_genesis_validator(pq_validator("0", &mut rng).info)
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Ed25519 + FN-DSA-512"), "{err}");
     }
 }

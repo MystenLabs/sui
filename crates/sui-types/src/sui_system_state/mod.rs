@@ -241,8 +241,8 @@ impl SuiSystemState {
     /// `object_store` is of the same epoch. This returns an error if it is not.
     ///
     /// The store must not change during the call: call this only when the node executes no
-    /// transaction, at an epoch change or after a snapshot restore. All other code takes the
-    /// keys from `EpochStartSystemState`.
+    /// transaction, at an epoch change or after a snapshot restore, or with the genesis objects.
+    /// All other code takes the keys from `EpochStartSystemState`.
     ///
     /// A key that this binary cannot parse is kept as its stored bytes.
     pub fn into_epoch_start_state_with_pq_pubkeys(
