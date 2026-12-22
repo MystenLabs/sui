@@ -249,7 +249,7 @@ impl ValidatorConfigBuilder {
             ..Default::default()
         };
 
-        let (worker_key_pair, pq_network_key) = match validator.pq_keys {
+        let (worker_key_pair, pq_network_key) = match validator.pq_keys.map(|pq_keys| *pq_keys) {
             Some(pq_keys) => (
                 WorkerKeyPair::Ed25519FnDsa512(pq_keys.worker_key_pair),
                 Some(PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new(

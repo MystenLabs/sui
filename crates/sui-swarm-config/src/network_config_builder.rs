@@ -581,10 +581,10 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
                 None => {
                     for validator in &mut validators {
                         if validator.pq_keys.is_none() {
-                            validator.pq_keys = Some(ValidatorPqKeys::generate(
+                            validator.pq_keys = Some(Box::new(ValidatorPqKeys::generate(
                                 &validator.worker_key_pair,
                                 &mut rng,
-                            ));
+                            )));
                         }
                     }
                 }

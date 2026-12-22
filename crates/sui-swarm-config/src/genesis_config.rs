@@ -58,9 +58,10 @@ pub struct ValidatorGenesisConfig {
     /// The post-quantum keys that the validator registers at genesis. `ConfigBuilder` makes them
     /// when `GenesisConfig::validator_pq_keys` is set. They are not serialized, so the node
     /// config that `ConfigBuilder` writes is the only copy, as it is for the keys above when the
-    /// serde defaults generate them.
+    /// serde defaults generate them. The keys take about 3.8 KB, so they are boxed: debug builds
+    /// copy this config on the stack, and some tests build a cluster on a 2 MiB thread stack.
     #[serde(skip)]
-    pub pq_keys: Option<ValidatorPqKeys>,
+    pub pq_keys: Option<Box<ValidatorPqKeys>>,
 }
 
 /// The post-quantum keys that a validator registers at genesis and uses from epoch 0.
