@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future;
 use itertools::Itertools;
@@ -12,12 +13,14 @@ use rand::rngs::OsRng;
 use sui_config::node::RunWithRange;
 use sui_keys::keystore::AccountKeystore;
 use sui_macros::*;
+use sui_move_build::BuildConfig;
 use sui_node::SuiNodeHandle;
+use sui_protocol_config::ProtocolConfig;
 use sui_sdk::wallet_context::WalletContext;
 use sui_test_transaction_builder::{
     TestTransactionBuilder, batch_make_transfer_transactions, create_nft, delete_nft,
     increment_counter, publish_basics_package, publish_basics_package_and_make_counter,
-    publish_nfts_package,
+    publish_nfts_package, publish_package,
 };
 use sui_tool::restore_from_db_checkpoint;
 use sui_types::base_types::{FullObjectRef, ObjectID, SuiAddress, TransactionDigest};
@@ -25,14 +28,16 @@ use sui_types::base_types::{ObjectRef, SequenceNumber};
 use sui_types::crypto::{SuiKeyPair, get_key_pair};
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, UserInputError};
+use sui_types::execution_status::{ExecutionErrorKind, ExecutionFailure, ExecutionStatus};
 use sui_types::message_envelope::Message;
 use sui_types::messages_grpc::TransactionInfoRequest;
 use sui_types::object::{Object, ObjectRead, Owner, PastObjectRead};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
 use sui_types::storage::ObjectStore;
 use sui_types::transaction::{
-    CallArg, GasData, TEST_ONLY_GAS_UNIT_FOR_OBJECT_BASICS, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
-    TransactionData, TransactionKind,
+    CallArg, GasData, ObjectArg, TEST_ONLY_GAS_UNIT_FOR_OBJECT_BASICS,
+    TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionData, TransactionDataAPI, TransactionExpiration,
+    TransactionKind,
 };
 use sui_types::transaction_driver_types::{
     ExecuteTransactionRequestType, ExecuteTransactionRequestV3,
@@ -990,4 +995,210 @@ async fn test_validators_count_full_node_requests_by_client_type() {
             "no validator counted a {path} request from the full node after the epoch change"
         );
     }
+}
+
+// An expired Publish that runs out of gas while its inputs are charged reports
+// `InsufficientGas`, not `TransactionExpired`. Validators skip the publish charge because the
+// transaction expired. A fullnode must reach the same effects from the checkpoint. Validators now
+// reject such a transaction at signing and charge an expired one the publish charge, so the tests
+// restore the earlier behavior, under which devnet certified these transactions.
+#[sim_test]
+async fn test_full_node_executes_expired_publish_out_of_gas_on_inputs() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_timestamp_transaction_expiration_for_testing(true);
+        config.set_charge_pre_execution_on_early_error_for_testing(false);
+        config
+    });
+    execute_expired_publishes_out_of_gas_on_inputs(1).await;
+}
+
+// With a limit of one transaction per checkpoint, every consensus commit prologue is the only root
+// of its checkpoint, so every transaction follows its prologue in an earlier checkpoint.
+#[sim_test]
+async fn test_full_node_executes_expired_publishes_in_split_commits() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_timestamp_transaction_expiration_for_testing(true);
+        config.set_charge_pre_execution_on_early_error_for_testing(false);
+        config.set_randomize_checkpoint_tx_limit_in_tests_for_testing(false);
+        config.set_max_transactions_per_checkpoint_for_testing(1);
+        config
+    });
+    assert_eq!(execute_expired_publishes_out_of_gas_on_inputs(8).await, 8);
+}
+
+/// Returns how many of the transactions follow their consensus commit prologue in an earlier
+/// checkpoint.
+async fn execute_expired_publishes_out_of_gas_on_inputs(count: usize) -> usize {
+    register_fail_point_if("skip-pre-execution-charge-check", || true);
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let sender = test_cluster.get_address_0();
+    let mut gas = test_cluster
+        .wallet
+        .get_one_gas_object_owned_by_address(sender)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/move_test_code");
+    let package_id = publish_package(&test_cluster.wallet, path.clone()).await.0;
+    gas = test_cluster.wallet.get_object_ref(gas.0).await.unwrap();
+
+    let create_tx = test_cluster
+        .test_transaction_builder_with_gas_object(sender, gas)
+        .await
+        .move_call(
+            package_id,
+            "gas_test",
+            "create_frozen_object_with_size",
+            vec![CallArg::Pure(bcs::to_bytes(&100_000u64).unwrap())],
+        )
+        .with_gas_budget(5_000_000_000)
+        .build();
+    let effects = test_cluster
+        .sign_and_execute_transaction(&create_tx)
+        .await
+        .effects;
+    let big = effects
+        .created()
+        .into_iter()
+        .find(|(_, owner)| *owner == Owner::Immutable)
+        .unwrap()
+        .0;
+
+    // Coins created by a transaction carry a storage rebate. The bug needs one: with a rebate
+    // of 0, storage runs out of gas on both paths.
+    gas = test_cluster.wallet.get_object_ref(gas.0).await.unwrap();
+    let mut split_builder = test_cluster
+        .test_transaction_builder_with_gas_object(sender, gas)
+        .await;
+    split_builder
+        .ptb_builder_mut()
+        .pay_sui(vec![sender; count], vec![1_000_000_000; count])
+        .unwrap();
+    let split_tx = split_builder.build();
+    let effects = test_cluster
+        .sign_and_execute_transaction(&split_tx)
+        .await
+        .effects;
+    let coins: Vec<_> = effects
+        .created()
+        .into_iter()
+        .map(|(object_ref, _)| object_ref)
+        .collect();
+    assert_eq!(coins.len(), count);
+
+    let compiled_package = BuildConfig::new_for_testing()
+        .build_async(&path)
+        .await
+        .unwrap();
+    let epoch = test_cluster
+        .fullnode_handle
+        .sui_node
+        .with(|node| node.state().epoch_store_for_testing().epoch());
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let price = 100_000;
+    let budget = 1_000 * price + price - 1;
+    let mut txs = Vec::with_capacity(count);
+    for coin in coins {
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder.obj(ObjectArg::ImmOrOwnedObject(big)).unwrap();
+        let cap = builder.publish_upgradeable(
+            compiled_package.get_package_bytes(false),
+            compiled_package.get_dependency_storage_package_ids(),
+        );
+        builder.transfer_arg(sender, cap);
+        let mut tx_data =
+            TransactionData::new_programmable(sender, vec![coin], builder.finish(), budget, price);
+        *tx_data.expiration_mut_for_testing() = TransactionExpiration::ValidDuring {
+            min_epoch: Some(epoch),
+            max_epoch: Some(epoch),
+            min_timestamp: None,
+            max_timestamp: Some(now_secs - 2),
+            chain: test_cluster.get_chain_identifier(),
+            nonce: 0,
+        };
+        txs.push(test_cluster.sign_transaction(&tx_data).await);
+    }
+
+    let results = future::join_all(txs.into_iter().map(|tx| {
+        let test_cluster = &test_cluster;
+        async move {
+            let digest = *tx.digest();
+            let (effects, _) = test_cluster
+                .execute_transaction_return_raw_effects(tx)
+                .await
+                .unwrap();
+            (digest, effects)
+        }
+    }))
+    .await;
+
+    let mut split = 0;
+    for (digest, validator_effects) in results {
+        info!(
+            "status {:?} gas {:?}",
+            validator_effects.status(),
+            validator_effects.gas_cost_summary()
+        );
+        assert!(matches!(
+            validator_effects.status(),
+            ExecutionStatus::Failure(ExecutionFailure {
+                error: ExecutionErrorKind::InsufficientGas,
+                ..
+            })
+        ));
+        // On the validator the transaction expired, so the publish charge, which exceeds the
+        // budget, was skipped.
+        assert!(validator_effects.gas_cost_summary().computation_cost < budget);
+
+        let fullnode_effects = test_cluster
+            .fullnode_handle
+            .sui_node
+            .with_async(|node| async move {
+                node.state()
+                    .get_transaction_cache_reader()
+                    .notify_read_executed_effects("test", &[digest])
+                    .await
+                    .pop()
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(fullnode_effects.digest(), validator_effects.digest());
+
+        let follows_prologue_in_checkpoint = test_cluster.fullnode_handle.sui_node.with(|node| {
+            let state = node.state();
+            let checkpoint = state
+                .get_transaction_checkpoint_for_tests(&digest, &state.epoch_store_for_testing())
+                .unwrap()
+                .unwrap();
+            let preceding: Vec<_> = state
+                .get_checkpoint_store()
+                .get_checkpoint_contents(&checkpoint.content_digest)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|digests| digests.transaction)
+                .take_while(|tx_digest| *tx_digest != digest)
+                .collect();
+            state
+                .get_transaction_cache_reader()
+                .multi_get_transaction_blocks(&preceding)
+                .into_iter()
+                .any(|tx| {
+                    tx.unwrap()
+                        .transaction_data()
+                        .kind()
+                        .consensus_commit_prologue_timestamp_ms()
+                        .is_some()
+                })
+        });
+        if !follows_prologue_in_checkpoint {
+            split += 1;
+        }
+    }
+    split
 }
