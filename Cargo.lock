@@ -13579,6 +13579,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "consensus-config",
  "csv",
  "datatest-stable",
  "expect-test",
@@ -13613,6 +13614,7 @@ dependencies = [
  "normalize-line-endings",
  "num-bigint 0.4.6",
  "prometheus",
+ "prost-types 0.14.1",
  "rand 0.8.5",
  "regex",
  "reqwest",
@@ -13669,6 +13671,7 @@ dependencies = [
  "toml_edit 0.19.10",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

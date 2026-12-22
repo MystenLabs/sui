@@ -182,8 +182,9 @@ impl Ed25519FnDsa512KeyPair {
     /// Generates an FN-DSA-512 key to go with `ed25519`, which must be the worker key of the
     /// validator: consensus ignores a key whose Ed25519 half is not. The node can load the new
     /// key file before the key is on record, since it signs with the Ed25519 key alone until
-    /// then, unless another key made from the same worker key is in effect: then the node stops
-    /// at consensus start until it loads the key on record.
+    /// then, unless another key made from the same worker key is in effect or registered for the
+    /// next epoch: once that key is in effect, the node stops at consensus start until it loads
+    /// the key on record.
     pub fn generate_with<R: fastcrypto::traits::AllowedRng>(
         ed25519: Ed25519KeyPair,
         rng: &mut R,
