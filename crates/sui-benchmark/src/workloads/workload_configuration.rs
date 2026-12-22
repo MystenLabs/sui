@@ -30,7 +30,7 @@ use super::randomized_transaction::RandomizedTransactionWorkloadBuilder;
 use super::randomness::RandomnessWorkloadBuilder;
 use super::shared_object_deletion::SharedCounterDeletionWorkloadBuilder;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WorkloadWeights {
     pub shared_counter: u32,
     pub transfer_object: u32,
@@ -72,6 +72,32 @@ pub struct WorkloadConfig {
     pub deposit_target_addresses: Vec<SuiAddress>,
     pub deposit_seed_sui: u64,
 }
+impl WorkloadConfig {
+    /// Checks the settings that enabled workloads need. A setting of a disabled workload is not
+    /// checked. Deposit mode and a group without load build none of the checked workloads.
+    pub fn validate(&self) -> Result<()> {
+        if !self.deposit_target_addresses.is_empty()
+            || self.target_qps == 0
+            || self.num_workers == 0
+            || self.in_flight_ratio == 0
+        {
+            return Ok(());
+        }
+        if self.weights.batch_payment > 0 && self.batch_payment_size == 0 {
+            bail!("batch payment size must be at least 1");
+        }
+        if (self.weights.transfer_object > 0 || self.weights.expected_failure > 0)
+            && self.num_transfer_accounts < 2
+        {
+            bail!(
+                "transfer object and expected failure workloads need at least 2 transfer accounts, got {}",
+                self.num_transfer_accounts
+            );
+        }
+        Ok(())
+    }
+}
+
 pub struct WorkloadConfiguration;
 
 impl WorkloadConfiguration {
@@ -218,7 +244,8 @@ impl WorkloadConfiguration {
                         deposit_seed_sui,
                     };
                     let builders =
-                        Self::create_workload_builders(config, system_state_observer.clone()).await;
+                        Self::create_workload_builders(config, system_state_observer.clone())
+                            .await?;
                     workload_builders.extend(builders);
                 }
 
@@ -285,7 +312,11 @@ impl WorkloadConfiguration {
     }
 
     pub async fn create_workload_builders(
-        WorkloadConfig {
+        config: WorkloadConfig,
+        system_state_observer: Arc<SystemStateObserver>,
+    ) -> Result<Vec<Option<WorkloadBuilderInfo>>> {
+        config.validate()?;
+        let WorkloadConfig {
             group,
             num_workers,
             num_transfer_accounts,
@@ -308,9 +339,7 @@ impl WorkloadConfiguration {
             composite_config,
             deposit_target_addresses,
             deposit_seed_sui,
-        }: WorkloadConfig,
-        system_state_observer: Arc<SystemStateObserver>,
-    ) -> Vec<Option<WorkloadBuilderInfo>> {
+        } = config;
         tracing::info!(
             "Workload Configuration weights {:?} target_qps: {:?} num_workers: {:?} duration: {:?}",
             weights,
@@ -331,14 +360,14 @@ impl WorkloadConfiguration {
                 seed_amount: deposit_seed_sui * sui_types::gas_coin::MIST_PER_SUI,
                 metrics: None,
             };
-            return vec![AddrBalDepositWorkloadBuilder::build_info(
+            return Ok(vec![AddrBalDepositWorkloadBuilder::build_info(
                 config,
                 target_qps,
                 num_workers,
                 in_flight_ratio,
                 duration,
                 group,
-            )];
+            )]);
         }
 
         let total_weight = weights.shared_counter
@@ -497,6 +526,84 @@ impl WorkloadConfiguration {
             );
             workload_builders.push(composite_workload);
         }
-        workload_builders
+        Ok(workload_builders)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(
+        weights: WorkloadWeights,
+        num_transfer_accounts: u64,
+        batch_payment_size: u32,
+    ) -> WorkloadConfig {
+        WorkloadConfig {
+            group: 0,
+            num_workers: 1,
+            num_transfer_accounts,
+            weights,
+            adversarial_cfg: AdversarialPayloadCfg::from_str("0-1.0").unwrap(),
+            large_transaction_size_bytes: 0,
+            expected_failure_cfg: ExpectedFailurePayloadCfg {
+                failure_type: ExpectedFailureType::try_from(0).unwrap(),
+            },
+            batch_payment_size,
+            shared_counter_hotness_factor: 0,
+            num_shared_counters: None,
+            shared_counter_max_tip: 0,
+            shared_counter_gas_price_multiplier: 1.0,
+            num_contested_objects: 0,
+            randomized_transaction_concurrency: 1,
+            gas_double_spend_copies: 2,
+            gas_double_spend_submission: GasDoubleSpendSubmission::default(),
+            target_qps: 1,
+            in_flight_ratio: 1,
+            duration: Interval::from_str("unbounded").unwrap(),
+            composite_config: None,
+            deposit_target_addresses: vec![],
+            deposit_seed_sui: 0,
+        }
+    }
+
+    #[test]
+    fn validate_checks_settings_of_enabled_workloads_only() {
+        let transfer = || WorkloadWeights {
+            transfer_object: 1,
+            ..Default::default()
+        };
+        let expected_failure = || WorkloadWeights {
+            expected_failure: 1,
+            ..Default::default()
+        };
+        let batch_payment = || WorkloadWeights {
+            batch_payment: 1,
+            ..Default::default()
+        };
+        let shared_counter = || WorkloadWeights {
+            shared_counter: 1,
+            ..Default::default()
+        };
+
+        assert!(config(transfer(), 2, 0).validate().is_ok());
+        assert!(config(transfer(), 1, 15).validate().is_err());
+        assert!(config(expected_failure(), 1, 15).validate().is_err());
+        assert!(config(batch_payment(), 0, 1).validate().is_ok());
+        assert!(config(batch_payment(), 0, 0).validate().is_err());
+        assert!(config(shared_counter(), 0, 0).validate().is_ok());
+
+        let mut deposit = config(transfer(), 1, 0);
+        deposit.deposit_target_addresses = vec![SuiAddress::ZERO];
+        assert!(deposit.validate().is_ok());
+        let mut no_load = config(transfer(), 1, 0);
+        no_load.target_qps = 0;
+        assert!(no_load.validate().is_ok());
+        let mut no_workers = config(transfer(), 1, 0);
+        no_workers.num_workers = 0;
+        assert!(no_workers.validate().is_ok());
+        let mut no_in_flight = config(transfer(), 1, 0);
+        no_in_flight.in_flight_ratio = 0;
+        assert!(no_in_flight.validate().is_ok());
     }
 }

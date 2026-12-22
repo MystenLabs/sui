@@ -66,6 +66,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::drivers::{SubmissionAmplification, SubmissionAmplificationSample, ValidatorSelection};
 
+pub mod account_key;
 pub mod bank;
 
 /// Shared metrics for benchmark proxies that use TransactionDriver.

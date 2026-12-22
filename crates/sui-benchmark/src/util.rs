@@ -8,8 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sui_keys::keystore::{AccountKeystore, FileBasedKeystore};
 use sui_test_transaction_builder::TestTransactionBuilder;
-use sui_types::base_types::ObjectRef;
-use sui_types::crypto::{AccountKeyPair, KeypairTraits};
+use sui_types::base_types::{FullObjectRef, ObjectRef};
 use sui_types::object::Owner;
 use sui_types::transaction::{TEST_ONLY_GAS_UNIT_FOR_TRANSFER, Transaction, TransactionData};
 use sui_types::utils::to_sender_signed_transaction;
@@ -23,12 +22,68 @@ pub type UpdatedAndNewlyMintedGasCoins = Vec<Gas>;
 pub fn get_ed25519_keypair_from_keystore(
     keystore_path: PathBuf,
     requested_address: &SuiAddress,
-) -> Result<AccountKeyPair> {
+) -> Result<SuiKeyPair> {
     let keystore = FileBasedKeystore::load_or_create(&keystore_path)?;
     match keystore.export(requested_address) {
-        Ok(SuiKeyPair::Ed25519(kp)) => Ok(kp.copy()),
+        Ok(keypair @ SuiKeyPair::Ed25519(_)) => Ok(keypair.copy()),
         other => Err(anyhow::anyhow!("Invalid key type: {:?}", other)),
     }
+}
+
+pub fn make_transfer_sui_transaction(
+    gas_object: ObjectRef,
+    recipient: SuiAddress,
+    amount: Option<u64>,
+    sender: SuiAddress,
+    keypair: &SuiKeyPair,
+    gas_price: u64,
+) -> Transaction {
+    let data = TransactionData::new_transfer_sui(
+        recipient,
+        sender,
+        amount,
+        gas_object,
+        gas_price * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        gas_price,
+    );
+    to_sender_signed_transaction(data, keypair)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_pay_sui_transaction(
+    gas_object: ObjectRef,
+    coins: Vec<ObjectRef>,
+    recipients: Vec<SuiAddress>,
+    amounts: Vec<u64>,
+    sender: SuiAddress,
+    keypair: &SuiKeyPair,
+    gas_price: u64,
+    gas_budget: u64,
+) -> Transaction {
+    let data = TransactionData::new_pay_sui(
+        sender, coins, recipients, amounts, gas_object, gas_budget, gas_price,
+    )
+    .unwrap();
+    to_sender_signed_transaction(data, keypair)
+}
+
+pub fn make_transfer_object_transaction(
+    object_ref: ObjectRef,
+    gas_object: ObjectRef,
+    sender: SuiAddress,
+    keypair: &SuiKeyPair,
+    recipient: SuiAddress,
+    gas_price: u64,
+) -> Transaction {
+    let data = TransactionData::new_transfer(
+        recipient,
+        FullObjectRef::from_fastpath_ref(object_ref),
+        sender,
+        gas_object,
+        gas_price * TEST_ONLY_GAS_UNIT_FOR_TRANSFER * 10,
+        gas_price,
+    );
+    to_sender_signed_transaction(data, keypair)
 }
 
 pub fn make_pay_tx(
@@ -37,7 +92,7 @@ pub fn make_pay_tx(
     addresses: Vec<SuiAddress>,
     split_amounts: Vec<u64>,
     gas: ObjectRef,
-    keypair: &AccountKeyPair,
+    keypair: &SuiKeyPair,
     gas_price: u64,
 ) -> Result<Transaction> {
     let pay = TransactionData::new_pay(
@@ -56,7 +111,7 @@ pub async fn publish_basics_package(
     gas: ObjectRef,
     proxy: Arc<dyn ValidatorProxy + Sync + Send>,
     sender: SuiAddress,
-    keypair: &AccountKeyPair,
+    keypair: &SuiKeyPair,
     gas_price: u64,
 ) -> ObjectRef {
     let mut current_gas = gas;

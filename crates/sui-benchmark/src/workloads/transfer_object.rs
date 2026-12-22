@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use async_trait::async_trait;
 use mysten_common::ZipDebugEqIteratorExt;
 use rand::seq::IteratorRandom;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_transfer_object_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::WorkloadBuilder;
 use crate::workloads::workload::{
@@ -19,16 +21,22 @@ use crate::workloads::workload::{
 };
 use crate::workloads::{Gas, GasCoinConfig, WorkloadBuilderInfo, WorkloadParams};
 use crate::{ExecutionEffects, ValidatorProxy};
-use sui_core::test_utils::make_transfer_object_transaction;
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
-    crypto::{AccountKeyPair, get_key_pair},
+    crypto::SuiKeyPair,
     transaction::Transaction,
 };
 
 /// TODO: This should be the amount that is being transferred instead of MAX_GAS.
 /// Number of mist sent to each address on each batch transfer
 const _TRANSFER_AMOUNT: u64 = 1;
+
+/// Returns the account after `address` in `gas`, wrapping around, so that the object visits
+/// every transfer account in turn and each account signs an equal share of the transfers.
+fn next_account(gas: &[Gas], address: SuiAddress) -> SuiAddress {
+    let index = gas.iter().position(|x| x.1 == address).unwrap();
+    gas[(index + 1) % gas.len()].1
+}
 
 #[derive(Debug)]
 pub struct TransferObjectTestPayload {
@@ -46,7 +54,7 @@ impl Payload for TransferObjectTestPayload {
             error!("Transfer tx failed... Status: {:?}", effects.status());
         }
 
-        let recipient = self.gas.iter().find(|x| x.1 != self.transfer_to).unwrap().1;
+        let recipient = next_account(&self.gas, self.transfer_to);
         let updated_gas: Vec<Gas> = self
             .gas
             .iter()
@@ -95,6 +103,7 @@ impl std::fmt::Display for TransferObjectTestPayload {
 
 #[derive(Debug)]
 pub struct TransferObjectWorkloadBuilder {
+    accounts: AccountKeys,
     num_transfer_accounts: u64,
     num_payloads: u64,
 }
@@ -124,6 +133,7 @@ impl TransferObjectWorkloadBuilder {
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                 TransferObjectWorkloadBuilder {
+                    accounts: AccountKeys::new("transfer_object", group),
                     num_transfer_accounts,
                     num_payloads: max_ops,
                 },
@@ -152,8 +162,8 @@ impl WorkloadBuilder<dyn Payload> for TransferObjectWorkloadBuilder {
         // gas for payloads
         let mut payload_configs = vec![];
         for _i in 0..self.num_transfer_accounts {
-            let (address, keypair) = get_key_pair();
-            let cloned_keypair: Arc<AccountKeyPair> = Arc::new(keypair);
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
+            let cloned_keypair: Arc<SuiKeyPair> = Arc::new(keypair);
             address_map.insert(address, cloned_keypair.clone());
             for _j in 0..self.num_payloads {
                 payload_configs.push(GasCoinConfig {
@@ -223,7 +233,8 @@ impl Workload<dyn Payload> for TransferObjectWorkload {
                 .push(gas.clone());
         }
 
-        let addresses: Vec<SuiAddress> = gas_by_address.keys().cloned().collect();
+        let mut addresses: Vec<SuiAddress> = gas_by_address.keys().cloned().collect();
+        addresses.sort();
         let mut transfer_gas: Vec<Vec<Gas>> = vec![];
         for i in 0..self.num_tokens {
             let mut account_transfer_gas = vec![];
@@ -240,7 +251,7 @@ impl Workload<dyn Payload> for TransferObjectWorkload {
         refs.iter()
             .map(|(g, t)| {
                 let from = t.1;
-                let to = g.iter().find(|x| x.1 != from).unwrap().1;
+                let to = next_account(g, from);
                 Box::new(TransferObjectTestPayload {
                     transfer_object: t.0,
                     transfer_from: from,
@@ -255,5 +266,36 @@ impl Workload<dyn Payload> for TransferObjectWorkload {
 
     fn name(&self) -> &str {
         "TransferObject"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui_types::base_types::random_object_ref;
+    use sui_types::crypto::{AccountKeyPair, get_key_pair};
+
+    #[test]
+    fn next_account_visits_every_account_once_per_cycle() {
+        let keypair = Arc::new(SuiKeyPair::Ed25519(get_key_pair::<AccountKeyPair>().1));
+        let gas: Vec<Gas> = (0..5)
+            .map(|_| {
+                (
+                    random_object_ref(),
+                    SuiAddress::random_for_testing_only(),
+                    keypair.clone(),
+                )
+            })
+            .collect();
+        let mut address = gas[0].1;
+        for cycle in 0..3 {
+            let mut visited = vec![];
+            for _ in 0..gas.len() {
+                address = next_account(&gas, address);
+                visited.push(address);
+            }
+            let expected: Vec<SuiAddress> = (1..=gas.len()).map(|i| gas[i % gas.len()].1).collect();
+            assert_eq!(visited, expected, "cycle {cycle}");
+        }
     }
 }

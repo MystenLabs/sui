@@ -1,9 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::in_memory_wallet::InMemoryWallet;
 use crate::system_state_observer::SystemStateObserver;
+use crate::util::make_pay_sui_transaction;
 use crate::workloads::payload::Payload;
 use crate::workloads::workload::{ESTIMATED_COMPUTATION_COST, WorkloadBuilder};
 use crate::workloads::workload::{ExpectedFailureType, STORAGE_COST_PER_COIN, Workload};
@@ -12,14 +14,12 @@ use crate::{ExecutionEffects, ValidatorProxy};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use sui_core::test_utils::make_pay_sui_transaction;
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::digests::ObjectDigest;
 use sui_types::gas_coin::MIST_PER_SUI;
 use sui_types::object::Owner;
 use sui_types::{
     base_types::{ObjectRef, SuiAddress},
-    crypto::get_key_pair,
     transaction::Transaction,
 };
 use tracing::{debug, error};
@@ -33,6 +33,12 @@ const PRIMARY_COIN_VALUE: u64 = 100 * MIST_PER_SUI;
 const BATCH_TRANSFER_AMOUNT: u64 = 1;
 
 const DUMMY_GAS: ObjectRef = (ObjectID::ZERO, SequenceNumber::MIN, ObjectDigest::MIN);
+
+/// Each transaction adds `num_recipients` to `num_payments`, so the transaction count picks the
+/// sender and every account of the payload sends in turn.
+fn sender_index(num_payments: usize, num_recipients: usize) -> usize {
+    (num_payments / num_recipients) % num_recipients
+}
 
 #[derive(Debug)]
 pub struct BatchPaymentTestPayload {
@@ -80,7 +86,7 @@ impl Payload for BatchPaymentTestPayload {
             self.first_sender
         } else {
             // everyone has gas now, round-robin the senders
-            let addr = addrs[self.num_payments % num_recipients];
+            let addr = addrs[sender_index(self.num_payments, num_recipients)];
             debug!("New sender sending gas {}...", addr);
             addr
         };
@@ -124,6 +130,7 @@ impl Payload for BatchPaymentTestPayload {
 
 #[derive(Debug)]
 pub struct BatchPaymentWorkloadBuilder {
+    accounts: AccountKeys,
     num_payloads: u64,
     batch_size: u32,
 }
@@ -153,6 +160,7 @@ impl BatchPaymentWorkloadBuilder {
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                 BatchPaymentWorkloadBuilder {
+                    accounts: AccountKeys::new("batch_payment", group),
                     num_payloads: max_ops,
                     batch_size,
                 },
@@ -183,7 +191,7 @@ impl WorkloadBuilder<dyn Payload> for BatchPaymentWorkloadBuilder {
         );
         (0..self.num_payloads)
             .map(|_| {
-                let (address, keypair) = get_key_pair();
+                let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
                 GasCoinConfig {
                     amount,
                     address,
@@ -198,14 +206,16 @@ impl WorkloadBuilder<dyn Payload> for BatchPaymentWorkloadBuilder {
         payload_gas: Vec<Gas>,
     ) -> Box<dyn Workload<dyn Payload>> {
         Box::<dyn Workload<dyn Payload>>::from(Box::new(BatchPaymentWorkload {
+            accounts: self.accounts,
             payload_gas,
             batch_size: self.batch_size,
         }))
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BatchPaymentWorkload {
+    accounts: AccountKeys,
     payload_gas: Vec<Gas>,
     batch_size: u32,
 }
@@ -259,7 +269,7 @@ impl Workload<dyn Payload> for BatchPaymentWorkload {
             state.add_account(addr, key, gas_coin, objs);
             // add empty accounts for `addr` to transfer to
             for _ in 0..self.batch_size - 1 {
-                let (a, key) = get_key_pair();
+                let (a, key) = self.accounts.new_key_pair(AccountRole::Load);
                 // we'll replace this after the first send
                 let gas = DUMMY_GAS;
                 state.add_account(a, Arc::new(key), gas, Vec::new());
@@ -279,5 +289,22 @@ impl Workload<dyn Payload> for BatchPaymentWorkload {
 
     fn name(&self) -> &str {
         "BatchPayment"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_account_sends_in_turn() {
+        let num_recipients = 15;
+        let senders: Vec<usize> = (1..=2 * num_recipients)
+            .map(|tx| sender_index(tx * num_recipients, num_recipients))
+            .collect();
+        let expected: Vec<usize> = (1..=2 * num_recipients)
+            .map(|tx| tx % num_recipients)
+            .collect();
+        assert_eq!(senders, expected);
     }
 }

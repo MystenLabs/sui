@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::account_key::{AccountKeys, AccountRole};
 use crate::drivers::Interval;
 use crate::system_state_observer::SystemStateObserver;
 use crate::util::publish_basics_package;
@@ -18,7 +19,6 @@ use rand::Rng;
 use rand::seq::SliceRandom;
 use std::sync::Arc;
 use sui_test_transaction_builder::TestTransactionBuilder;
-use sui_types::crypto::get_key_pair;
 use sui_types::{
     base_types::{ObjectDigest, ObjectID, SequenceNumber},
     transaction::Transaction,
@@ -126,6 +126,7 @@ impl Payload for SharedCounterDeletionTestPayload {
 
 #[derive(Debug)]
 pub struct SharedCounterDeletionWorkloadBuilder {
+    accounts: AccountKeys,
     num_counters: u64,
     num_payloads: u64,
     max_tip_amount: u64,
@@ -162,6 +163,7 @@ impl SharedCounterDeletionWorkloadBuilder {
             };
             let workload_builder = Box::<dyn WorkloadBuilder<dyn Payload>>::from(Box::new(
                 SharedCounterDeletionWorkloadBuilder {
+                    accounts: AccountKeys::new("shared_object_deletion", group),
                     num_counters: num_shared_counters,
                     num_payloads: max_ops,
                     max_tip_amount: shared_counter_max_tip_amount,
@@ -183,7 +185,7 @@ impl WorkloadBuilder<dyn Payload> for SharedCounterDeletionWorkloadBuilder {
         let mut configs = vec![];
 
         // Gas coin for publishing package
-        let (address, keypair) = get_key_pair();
+        let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
         configs.push(GasCoinConfig {
             amount: MAX_GAS_FOR_TESTING,
             address,
@@ -192,7 +194,7 @@ impl WorkloadBuilder<dyn Payload> for SharedCounterDeletionWorkloadBuilder {
 
         // Gas coins for creating counters
         for _i in 0..self.num_counters {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Setup);
             configs.push(GasCoinConfig {
                 amount: MAX_GAS_FOR_TESTING,
                 address,
@@ -208,7 +210,7 @@ impl WorkloadBuilder<dyn Payload> for SharedCounterDeletionWorkloadBuilder {
             + STORAGE_COST_PER_COUNTER * self.num_counters;
         // Gas coins for running workload
         for _i in 0..self.num_payloads {
-            let (address, keypair) = get_key_pair();
+            let (address, keypair) = self.accounts.new_key_pair(AccountRole::Load);
             configs.push(GasCoinConfig {
                 amount,
                 address,

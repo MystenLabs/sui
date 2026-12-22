@@ -54,6 +54,7 @@ use tokio::sync::Barrier;
 #[tokio::main]
 async fn main() -> Result<()> {
     let opts: Opts = Opts::parse();
+    sui_benchmark::account_key::set_pq_account_fraction(opts.pq_account_fraction);
     let min_tps = opts.min_tps;
 
     // TODO: query the network for the current protocol version.
@@ -107,6 +108,14 @@ async fn main() -> Result<()> {
             "Found new state (reference gas price and/or protocol config) from system state object = {:?}",
             system_state_observer.state.borrow().reference_gas_price
         );
+        sui_benchmark::account_key::check_network_accepts_pq_accounts(
+            sui_benchmark::account_key::pq_account_fraction(),
+            system_state_observer
+                .state
+                .borrow()
+                .protocol_config
+                .as_ref(),
+        )?;
         Arc::new(system_state_observer)
     };
     let stress_stat_collection = opts.stress_stat_collection;
@@ -215,7 +224,7 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => return Err(e),
             },
             Err(e) => eprintln!("{e:?}"),
         }
