@@ -845,7 +845,8 @@ impl ConsensusAdapter {
             // in which case the signature is redundant.
             if let SequencedConsensusTransactionKey::External(
                 ConsensusTransactionKey::CheckpointSignature(_, seq)
-                | ConsensusTransactionKey::CheckpointSignatureV2(_, seq, _),
+                | ConsensusTransactionKey::CheckpointSignatureV2(_, seq, _)
+                | ConsensusTransactionKey::CheckpointSignatureV3(_, seq, _),
             ) = transaction_key
                 && let Some(synced_seq) = self
                     .checkpoint_store
@@ -894,7 +895,8 @@ impl ConsensusAdapter {
 
             let checkpoint_synced_future = if let SequencedConsensusTransactionKey::External(
                 ConsensusTransactionKey::CheckpointSignature(_, checkpoint_sequence_number)
-                | ConsensusTransactionKey::CheckpointSignatureV2(_, checkpoint_sequence_number, _),
+                | ConsensusTransactionKey::CheckpointSignatureV2(_, checkpoint_sequence_number, _)
+                | ConsensusTransactionKey::CheckpointSignatureV3(_, checkpoint_sequence_number, _),
             ) = transaction_key
             {
                 // If the transaction is a checkpoint signature, we can also wait to get notified when a checkpoint with equal or higher sequence

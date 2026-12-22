@@ -7,9 +7,11 @@ use crate::error::{SuiError, SuiErrorKind, SuiResult};
 use crate::signature::GenericSignature;
 use crate::sui_serde::{Readable, SuiBitmap};
 use anyhow::{Error, anyhow};
+use blst::MultiPoint;
 use derive_more::{AsMut, AsRef, From};
 pub use enum_dispatch::enum_dispatch;
 use eyre::eyre;
+use fastcrypto::bls12381::min_sig::DST_G1;
 use fastcrypto::bls12381::min_sig::{
     BLS12381AggregateSignature, BLS12381AggregateSignatureAsBytes, BLS12381KeyPair,
     BLS12381PrivateKey, BLS12381PublicKey, BLS12381Signature,
@@ -45,8 +47,8 @@ use fastcrypto_pq::mldsa65::{
 };
 use fastcrypto_zkp::bn254::zk_login::ZkLoginInputs;
 use fastcrypto_zkp::zk_login_utils::Bn254FrElement;
-use rand::SeedableRng;
 use rand::rngs::{OsRng, StdRng};
+use rand::{RngCore, SeedableRng};
 use roaring::RoaringBitmap;
 use schemars::JsonSchema;
 use serde::ser::Serializer;
@@ -57,6 +59,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::str::FromStr;
 use strum::EnumString;
 use tracing::{instrument, warn};
@@ -1866,6 +1869,103 @@ impl<'a> VerificationObligation<'a> {
             }
         })?;
         Ok(())
+    }
+}
+
+/// This holds signatures of authorities over one message, prepared to be verified together. The
+/// message is serialized once, and each signature is checked against the committee and the G1
+/// subgroup once. A check covers neither the stake of the signers nor whether they are distinct,
+/// so it does not replace the verification of a certificate.
+pub struct SignaturesOverOneMessage {
+    message: Vec<u8>,
+    signatures: Vec<SuiResult<(blst::min_sig::Signature, blst::min_sig::PublicKey)>>,
+}
+
+impl SignaturesOverOneMessage {
+    pub fn new<T: Serialize>(
+        signatures: &[&AuthoritySignInfo],
+        data: &T,
+        intent: Intent,
+        committee: &Committee,
+    ) -> Self {
+        let mut message = bcs::to_bytes(&IntentMessage::new(intent, data))
+            .expect("Message serialization should not fail");
+        committee.epoch().write(&mut message);
+        let signatures = signatures
+            .iter()
+            .map(|signature| Self::prepare(signature, committee))
+            .collect();
+        Self {
+            message,
+            signatures,
+        }
+    }
+
+    fn prepare(
+        signature: &AuthoritySignInfo,
+        committee: &Committee,
+    ) -> SuiResult<(blst::min_sig::Signature, blst::min_sig::PublicKey)> {
+        fp_ensure!(
+            signature.epoch == committee.epoch(),
+            SuiErrorKind::WrongEpoch {
+                expected_epoch: committee.epoch(),
+                actual_epoch: signature.epoch,
+            }
+            .into()
+        );
+        fp_ensure!(
+            committee.weight(&signature.authority) > 0,
+            SuiErrorKind::UnknownSigner {
+                signer: Some(signature.authority.concise().to_string()),
+                index: None,
+                committee: Box::new(committee.clone())
+            }
+            .into()
+        );
+        // A point outside the prime order subgroup could make the weighted sum valid.
+        signature.signature.sig.validate(true).map_err(|_| {
+            SuiError::from(SuiErrorKind::InvalidSignature {
+                error: "the signature is not in the G1 subgroup or is the identity".to_string(),
+            })
+        })?;
+        Ok((
+            signature.signature.sig,
+            committee.public_key(&signature.authority)?.pubkey,
+        ))
+    }
+
+    /// Verifies the signatures in `range` with one pairing check, so that the cost does not grow
+    /// with a pairing for each signature. Each signature and its public key are multiplied by a
+    /// random 64-bit scalar before they are summed, so signatures that are invalid on their own
+    /// pass only with probability about 2^-63, even if their plain sum is valid. An empty range is
+    /// valid.
+    pub fn verify(&self, range: Range<usize>) -> SuiResult {
+        let mut points = Vec::with_capacity(range.len());
+        let mut keys = Vec::with_capacity(range.len());
+        for prepared in &self.signatures[range] {
+            let (point, key) = prepared.as_ref().map_err(|e| e.clone())?;
+            points.push(*point);
+            keys.push(*key);
+        }
+        if points.is_empty() {
+            return Ok(());
+        }
+
+        let mut scalars = vec![0u8; 8 * points.len()];
+        OsRng.fill_bytes(&mut scalars);
+        // A zero scalar would leave its signature out of the check.
+        for scalar in scalars.chunks_mut(8) {
+            scalar[0] |= 1;
+        }
+        let signature = blst::min_sig::Signature::from_aggregate(&points.mult(&scalars, 64));
+        let key = blst::min_sig::PublicKey::from_aggregate(&keys.mult(&scalars, 64));
+        match signature.verify(false, &self.message, DST_G1, &[], &key, false) {
+            blst::BLST_ERROR::BLST_SUCCESS => Ok(()),
+            _ => Err(SuiErrorKind::InvalidSignature {
+                error: "the weighted sum of the signatures is not valid".to_string(),
+            }
+            .into()),
+        }
     }
 }
 

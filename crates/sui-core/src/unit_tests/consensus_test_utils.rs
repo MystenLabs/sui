@@ -37,19 +37,27 @@ use crate::consensus_throughput_calculator::ConsensusThroughputCalculator;
 use crate::consensus_types::consensus_output_api::{ConsensusCommitAPI, ParsedTransaction};
 use crate::mock_consensus::with_block_status;
 
-/// Records the block round of each signature.
+/// Records each delivered signature.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct RecordingCheckpointService(pub(crate) Mutex<Vec<consensus_types::block::Round>>);
+pub(crate) struct RecordingCheckpointService(
+    pub(crate) Mutex<Vec<crate::checkpoints::ReceivedCheckpointSignature>>,
+);
+
+#[cfg(test)]
+impl RecordingCheckpointService {
+    pub(crate) fn rounds(&self) -> Vec<consensus_types::block::Round> {
+        self.0.lock().iter().map(|s| s.block_round).collect()
+    }
+}
 
 #[cfg(test)]
 impl crate::checkpoints::CheckpointServiceNotify for RecordingCheckpointService {
     fn notify_checkpoint_signature(
         &self,
-        _: &sui_types::messages_checkpoint::CheckpointSignatureMessage,
-        block_round: consensus_types::block::Round,
+        signature: crate::checkpoints::ReceivedCheckpointSignature,
     ) -> SuiResult {
-        self.0.lock().push(block_round);
+        self.0.lock().push(signature);
         Ok(())
     }
 
