@@ -305,14 +305,11 @@ async fn bitmap_shard_contention() {
                             });
                         }
                         let readers = usize::from(load != Load::TipOnly);
-                        assert_eq!(
-                            calls,
-                            if load == Load::Fragmented {
-                                history.response.n
-                            } else {
-                                0
-                            }
-                        );
+                        if load == Load::Fragmented {
+                            assert!(calls >= history.response.n);
+                        } else {
+                            assert_eq!(calls, 0);
+                        }
                         println!(
                             "bitmap load={load:?} tip_workers={workers} history_workers={readers} \
                          elapsed_ms={:.1} read_rows_calls={calls}",

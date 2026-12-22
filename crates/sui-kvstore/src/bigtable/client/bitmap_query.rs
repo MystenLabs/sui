@@ -340,6 +340,7 @@ mod tests {
 
     use futures::FutureExt;
     use futures::TryStreamExt;
+    use itertools::Itertools;
     use sui_indexer_alt_framework_store_traits::CommitterWatermark;
     use sui_inverted_index::BitmapLiteral;
     use sui_inverted_index::BitmapTerm;
@@ -694,32 +695,103 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_leading_miss_batches_distant_holes_across_cached_prefix_windows() {
-        let end = 4000 * TX.bucket_size;
-        let mut index = Index::new(TX, end).await;
-        // All 4,000 rows share a dimension and must fit in one shard.
+    async fn index_with_holes(count: u64, low: u64, high: u64) -> Index {
+        let mut index = Index::new(TX, count * TX.bucket_size).await;
+        // All rows share a dimension and must fit in one shard.
         index.source.client = index.source.client.with_read_cache(2 << 30);
-        for (bucket, bit) in dense_rows(0..4000) {
+        for (bucket, bit) in dense_rows(0..count) {
             index.put(bucket, &[bit]).await;
         }
-        index.scan_dense(1..3998).await;
-        index.scan_dense(3999..4000).await;
-        index.mock.clear_read_rows_calls().await;
+        index.scan_dense(0..low).await;
+        index.scan_dense(low + 1..high).await;
+        index.scan_dense(high + 1..count).await;
+        index
+    }
 
-        index.scan_dense(0..4000).await;
-        let requests = index.mock.read_rows_requests().await;
-        assert_eq!(requests.len(), 1);
-        let rows = requests[0].rows.as_ref().unwrap();
+    fn assert_holes(
+        request: &ReadRowsRequest,
+        direction: ScanDirection,
+        count: u64,
+        holes: &[u64],
+    ) {
+        assert_eq!(request.reversed, !direction.is_ascending());
+        assert_eq!(request.rows_limit, 0);
+        let rows = request.rows.as_ref().unwrap();
         assert!(rows.row_keys.is_empty());
-        let [first, second] = rows.row_ranges.as_slice() else {
-            panic!("expected two holes, got {rows:?}");
-        };
         let key = |bucket| Bytes::from(TX.encode_row_key(&dimension(), bucket));
-        assert_eq!(first.start_key, Some(StartKey::StartKeyClosed(key(0))));
-        assert_eq!(first.end_key, Some(EndKey::EndKeyOpen(key(1))));
-        assert_eq!(second.start_key, Some(StartKey::StartKeyOpen(key(3997))));
-        assert_eq!(second.end_key, Some(EndKey::EndKeyOpen(key(3999))));
+        for (range, &bucket) in rows.row_ranges.iter().zip_eq(holes) {
+            let start = if bucket == 0 || bucket + 1 == count {
+                // An adjacent open lower bound is normalized for a leading point join.
+                StartKey::StartKeyClosed(key(bucket))
+            } else {
+                StartKey::StartKeyOpen(key(bucket - 1))
+            };
+            let end = if bucket + 1 == count {
+                EndKey::EndKeyClosed(key(bucket))
+            } else {
+                EndKey::EndKeyOpen(key(bucket + 1))
+            };
+            assert_eq!(range.start_key, Some(start));
+            assert_eq!(range.end_key, Some(end));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_after_one_shared_miss_leaves_the_distant_hole_unread() {
+        for (direction, low, high) in [(Ascending, 0, 3998), (Descending, 1, 3999)] {
+            let first = if direction.is_ascending() { low } else { high };
+            let index = index_with_holes(4000, low, high).await;
+            index.mock.clear_read_rows_calls().await;
+            let cache = index.source.client.cache.as_ref().unwrap();
+            let started = cache.started_scans();
+            let scan = || index.scan(0..4000 * TX.bucket_size, direction);
+            let mut leader = scan();
+            let gate = index.pause(&mut leader).await;
+            let mut follower = scan();
+            assert!(follower.next().now_or_never().is_none());
+            drop(leader);
+            assert_eq!(cache.started_scans(), started + 1);
+
+            gate.release();
+            consume_prefix(&mut follower, [(first, first as u32)]).await;
+            drop(follower);
+            assert_eq!(cache.started_scans(), started + 1);
+            let requests = index.mock.read_rows_requests().await;
+            assert_eq!(requests.len(), 1);
+            assert_holes(&requests[0], direction, 4000, &[first]);
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_reads_distant_holes_serially_and_batches_nearby_holes() {
+        for direction in [Ascending, Descending] {
+            for (count, high) in [(4000, 3998), (8, 6)] {
+                let index = index_with_holes(count, 0, high).await;
+                let range = 0..count * TX.bucket_size;
+                let uncached =
+                    BigTableBitmapSource::new(index.source.client.clone().with_read_cache(0), TX);
+                let expected =
+                    buckets(uncached.scan_bucket_stream(dimension(), range.clone(), direction))
+                        .await;
+                index.mock.clear_read_rows_calls().await;
+
+                assert_eq!(buckets(index.scan(range, direction)).await, expected);
+                let requests = index.mock.read_rows_requests().await;
+                if count == 8 {
+                    assert_eq!(requests.len(), 1);
+                    assert_holes(&requests[0], direction, count, &[0, high]);
+                } else {
+                    let order = if direction.is_ascending() {
+                        [0, high]
+                    } else {
+                        [high, 0]
+                    };
+                    for (request, hole) in requests.iter().zip_eq(order) {
+                        assert_holes(request, direction, count, &[hole]);
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

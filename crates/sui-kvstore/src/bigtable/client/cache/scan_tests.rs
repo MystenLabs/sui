@@ -622,8 +622,15 @@ async fn warm_continuations_preserve_the_first_read_event_across_overflow_and_wi
     assert!(fast.next().await.is_none());
     let calls = f.mock.read_rows_calls().await;
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].row_ranges.len(), 64);
-    assert_eq!(calls[1].row_ranges.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .flat_map(|call| &call.row_ranges)
+            .cloned()
+            .eq((prefix_end..tip)
+                .step_by(2)
+                .map(|n| row_range(Excluded(long(n)), Excluded(long(n + 2)))))
+    );
     assert_eq!(event("hit"), u64::from(tip / 2));
     assert_eq!(event("overflow"), 1);
     assert_eq!(event("scan_read"), 1);
@@ -644,6 +651,109 @@ async fn warm_continuations_preserve_the_first_read_event_across_overflow_and_wi
     assert_eq!(event("resume_read"), 1);
     assert_eq!(event("scan_read"), 1);
     assert_eq!(event("split_read"), 1);
+}
+
+#[tokio::test]
+async fn a_stale_only_burst_reads_through_the_first_unexamined_boundary() {
+    for reversed in [false, true] {
+        let (stale, live, cached) = if reversed { (9, 6, 3) } else { (1, 4, 7) };
+        let f = Fixture::new([live, cached]).await;
+        let expected = f.plain(1, 9, reversed, 1).await;
+        f.read(cached, cached, false, 0).await;
+        f.mock.clear_read_rows_calls().await;
+
+        let mut policy = Policy::immutable(Projection::All);
+        policy.retention = Some(2);
+        let mut scope = Scope {
+            table: TABLE.into(),
+            retry: Default::default(),
+            policy,
+            stats: Stats::default(),
+        };
+        // Both projection indexes start at the same stale boundary.
+        scope.policy.facts.gap = Stamp::Through(1, 0);
+        for projection in [Projection::All, Projection::Columns(vec!["v".into()])] {
+            scope.policy.projection = projection;
+            f.cache().shards[0]
+                .lock()
+                .resident
+                .gap(&scope, Interval::point(key(stale)));
+        }
+        scope.policy.facts.gap = Stamp::Immutable;
+        let mut request = f.request(1, 9, reversed, 0);
+        request.filter = Some(BigTableClient::column_filter(&["v"]));
+        let bounds = request
+            .rows
+            .take()
+            .unwrap()
+            .row_ranges
+            .pop()
+            .unwrap()
+            .into();
+        let query = Arc::new(Query {
+            client: f.client.clone(),
+            refresh: None,
+            shard: 0,
+            scope: Arc::new(scope),
+            request,
+        });
+        let mut plan = Plan::new(
+            query.clone(),
+            Cursor {
+                bounds,
+                left: Some(1),
+            },
+            &mut query.state(),
+            "scan_read",
+            1,
+            false,
+        );
+        let row = plan.pull(&Weak::new()).await.unwrap().unwrap();
+        assert_eq!(row.key, key(expected[0]));
+        let calls = f.mock.read_rows_calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].rows_limit, 1);
+        assert_eq!(
+            calls[0].row_ranges,
+            [if reversed {
+                row_range(Excluded(key(cached)), Included(key(stale)))
+            } else {
+                row_range(Included(key(stale)), Excluded(key(cached)))
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_bursts_of_projected_omissions_reach_the_first_match_without_io() {
+    for reversed in [false, true] {
+        let end = u8::try_from(PREFIX_FACTS * 2 + 1).unwrap();
+        let target = if reversed { 1 } else { end };
+        let f = Fixture::new([target]).await;
+        for k in (1..=end).filter(|k| *k != target) {
+            f.mock.insert_row(TABLE, key(k), [("other", key(k))]).await;
+        }
+        let mut policy = Policy::immutable(Projection::All);
+        policy.adjacent = Some(|a, b| a[0] + 1 == b[0]);
+        let warm = f.cache().read(
+            &f.client,
+            TABLE,
+            f.request(1, end, false, 0),
+            policy.clone(),
+        );
+        assert_eq!(
+            warm.try_collect::<Vec<_>>().await.unwrap().len(),
+            usize::from(end)
+        );
+        f.mock.clear_read_rows_calls().await;
+        policy.retention = Some(2);
+        policy.projection = Projection::Columns(vec!["v".into()]);
+        let mut request = f.request(1, end, reversed, 1);
+        request.filter = Some(BigTableClient::column_filter(&["v"]));
+        let rows = f.cache().read(&f.client, TABLE, request, policy);
+        assert_eq!(collect(rows).await, [target]);
+        assert!(f.mock.read_rows_calls().await.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -2440,8 +2550,8 @@ async fn shared_scans_keep_evicted_interior_hits_and_the_open_suffix() {
         for limit in [0, 70] {
             let f = Fixture::new(1..=74).await;
             let expected = f.plain(1, 74, reverse, limit).await;
-            // More than a prefix of facts follows the first hole. Both holes fit one wire.
-            f.read(20, 55, false, 0).await;
+            // Both holes and all intervening row and gap proofs fit one burst.
+            f.read(23, 52, false, 0).await;
             f.mock.clear_read_rows_calls().await;
             let mut opener = f.open(1, 74, reverse, limit);
             f.evict(30, 34);
@@ -2466,8 +2576,8 @@ async fn shared_scans_keep_evicted_interior_hits_and_the_open_suffix() {
             assert_eq!(
                 calls[0].row_ranges,
                 [
-                    row_range(Included(key(1)), Excluded(key(20))),
-                    row_range(Excluded(key(55)), Included(key(74)))
+                    row_range(Included(key(1)), Excluded(key(23))),
+                    row_range(Excluded(key(52)), Included(key(74)))
                 ]
             );
             assert_eq!(f.cache().registrations(), (0, 0));

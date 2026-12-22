@@ -6,15 +6,17 @@ use std::collections::VecDeque;
 use prost::Message;
 
 use super::super::RowRange;
+use super::resident::{Coverage, CoverageEnd};
 use super::*;
 
 #[cfg(test)]
 #[path = "scan_tests.rs"]
 mod tests;
 
-// Bound work before a lazy reader requests its first row. Once a wire read
-// is needed, batching the remaining holes takes precedence over this budget.
+// Count resident entries, not Bigtable rows. After consuming a mixed burst,
+// amortize the next round trip over more seeks if fragmentation persists.
 pub(super) const PREFIX_FACTS: usize = 64;
+const MIXED_FACTS: usize = 512;
 
 /// Logical scan identity. A detached reader keeps its own bounds and remaining
 /// limit; neither is derived from how far a physical stream has advanced.
@@ -243,6 +245,7 @@ impl Query {
             cursor.clone(),
             &mut state,
             event,
+            PREFIX_FACTS,
             share && permit.is_none(),
         );
         if matches!(demand, Demand::Initial) && plan.parts.is_empty() {
@@ -370,6 +373,7 @@ enum Part {
     Continue {
         at: Cut,
         event: &'static str,
+        budget: usize,
     },
 }
 
@@ -395,7 +399,7 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn encode(&mut self, interval: &Interval, reversed: bool) -> Option<(RowRange, usize)> {
+    fn encode(&self, interval: &Interval, reversed: bool) -> Result<(RowRange, usize), Cut> {
         let range = interval.range();
         let size = self.size + wire::framed_len(range.encoded_len());
         if !self.ranges.is_empty()
@@ -406,13 +410,9 @@ impl Chunk {
             } else {
                 &interval.start
             };
-            self.parts.push_back(Part::Continue {
-                at: cut.clone(),
-                event: "split_read",
-            });
-            return None;
+            return Err(cut.clone());
         }
-        Some((range, size))
+        Ok((range, size))
     }
 
     fn push_wire(&mut self, interval: Interval, (range, size): (RowRange, usize)) {
@@ -428,7 +428,7 @@ impl Chunk {
         points: &mut Points,
         explicit: Option<&Bytes>,
         mut interval: Interval,
-    ) -> bool {
+    ) -> Result<(), Cut> {
         let reversed = query.request.reversed;
         let scope = &query.scope;
         let policy = &scope.policy;
@@ -444,9 +444,7 @@ impl Chunk {
             };
             // Do not take ownership of the point unless this chunk reaches it.
             let prefix = if let Some(leading) = leading {
-                let Some(range) = self.encode(&leading, reversed) else {
-                    return false;
-                };
+                let range = self.encode(&leading, reversed)?;
                 Some((leading, range))
             } else {
                 None
@@ -459,19 +457,23 @@ impl Chunk {
                 self.parts.push_back(Part::Pending(slot.clone()));
                 self.hot = Some(slot);
                 let Some(trailing) = trailing else {
-                    return true;
+                    return Ok(());
                 };
                 interval = trailing;
             }
         }
-        let Some(range) = self.encode(&interval, reversed) else {
-            return false;
-        };
+        let range = self.encode(&interval, reversed)?;
         self.push_wire(interval, range);
-        true
+        Ok(())
     }
 
-    fn build(query: &Query, cursor: &Cursor, state: &mut State, event: &'static str) -> Self {
+    fn build(
+        query: &Query,
+        cursor: &Cursor,
+        state: &mut State,
+        event: &'static str,
+        budget: usize,
+    ) -> Self {
         let scope = &query.scope;
         let policy = &scope.policy;
         let bounds = &cursor.bounds;
@@ -486,67 +488,44 @@ impl Chunk {
             rows_limit: cursor.left.unwrap_or(0),
             hot: None,
         };
-        let mut at = if reversed {
-            bounds.end.clone()
+        let budget = if policy.retention.is_some() && policy.replayable() {
+            budget
         } else {
-            bounds.start.clone()
+            usize::MAX
         };
-        let lazy = policy.retention.is_some() && policy.replayable();
-        let mut accepted = 0;
-        let defer = |chunk: &Self, accepted| {
-            lazy && accepted >= PREFIX_FACTS && chunk.ranges.is_empty() && !chunk.parts.is_empty()
-        };
-        let exhausted =
+        let stop =
             state
                 .resident
-                .visit_coverage(scope, bounds, reversed, cursor.left, |range, row| {
-                    if defer(&chunk, accepted) {
-                        return false;
-                    }
-                    let gap = if reversed {
-                        policy.uncovered(&range.end, &at)
-                    } else {
-                        policy.uncovered(&at, &range.start)
-                    };
-                    if let Some(gap) = gap
-                        && !chunk.gap(query, &mut state.points, explicit, gap)
-                    {
-                        return false;
-                    }
-                    if reversed {
-                        if range.start < at {
-                            at = range.start.clone();
+                .visit_coverage(scope, bounds, reversed, cursor.left, budget, |item| {
+                    match item {
+                        Coverage::Missing(gap) => {
+                            return chunk.gap(query, &mut state.points, explicit, gap);
                         }
-                    } else if range.end > at {
-                        at = range.end.clone();
-                    }
-                    if let Some(row) = row {
-                        // Only guaranteed matches before the first hole reduce the wire limit.
-                        if chunk.ranges.is_empty() && chunk.rows_limit > 0 {
-                            chunk.rows_limit -= 1;
+                        Coverage::Hit(row) => {
+                            // Only guaranteed matches before the first wire reduce its limit.
+                            if chunk.ranges.is_empty() && chunk.rows_limit > 0 {
+                                chunk.rows_limit -= 1;
+                            }
+                            chunk.parts.push_back(Part::Ready(row.clone()));
                         }
-                        chunk.parts.push_back(Part::Ready(row.clone()));
+                        Coverage::Empty(range) => debug_assert!(range.start < range.end),
                     }
-                    accepted += 1;
-                    true
+                    Ok(())
                 });
-        if defer(&chunk, accepted) {
-            // The next fact may follow a hole. Only the frontier reached by
-            // accepted facts is safe to skip, including gaps after the last row.
-            if at > bounds.start && at < bounds.end {
-                chunk.parts.push_back(Part::Continue { at, event });
-            }
-        } else if exhausted {
-            let tail = if reversed {
-                policy.uncovered(&bounds.start, &at)
+        let (at, budget) = match stop {
+            Ok(CoverageEnd::Exhausted | CoverageEnd::PageFull) => return chunk,
+            Ok(CoverageEnd::Budget(at)) if !chunk.ranges.is_empty() => (at, MIXED_FACTS),
+            Ok(CoverageEnd::Budget(at)) | Err(at) => (at, PREFIX_FACTS),
+        };
+        chunk.parts.push_back(Part::Continue {
+            at,
+            event: if chunk.ranges.is_empty() {
+                event
             } else {
-                policy.uncovered(&at, &bounds.end)
-            };
-            if let Some(gap) = tail {
-                chunk.gap(query, &mut state.points, explicit, gap);
-            }
-        }
-
+                "split_read"
+            },
+            budget,
+        });
         chunk
     }
 }
@@ -568,6 +547,7 @@ impl Plan {
         cursor: Cursor,
         state: &mut State,
         event: &'static str,
+        budget: usize,
         unregistered: bool,
     ) -> Self {
         let Chunk {
@@ -577,7 +557,7 @@ impl Plan {
             rows_limit,
             hot,
             ..
-        } = Chunk::build(&query, &cursor, state, event);
+        } = Chunk::build(&query, &cursor, state, event, budget);
         let mut plan = Self {
             query,
             cursor,
@@ -659,7 +639,9 @@ impl Plan {
         while !self.cursor.done() {
             let row = match self.parts.pop_front() {
                 None => return Ok(None),
-                Some(Part::Continue { at, event }) => {
+                Some(Part::Continue { at, event, budget }) => {
+                    // A run of certified empty bursts can stay ready indefinitely.
+                    tokio::task::consume_budget().await;
                     let Some(scan) = scan.upgrade() else {
                         return Ok(None);
                     };
@@ -671,7 +653,7 @@ impl Plan {
                     }
                     let query = self.query.refreshed();
                     let mut state = query.registration_state(false, &cursor.bounds);
-                    let next = Self::new(query.clone(), cursor, &mut state, event, false);
+                    let next = Self::new(query.clone(), cursor, &mut state, event, budget, false);
                     scan.inner.lock().unwrap().track(&next);
                     drop(state);
                     *self = next;

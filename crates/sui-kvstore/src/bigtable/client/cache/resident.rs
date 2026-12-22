@@ -33,6 +33,30 @@ impl Drop for ProjectionIndex {
     }
 }
 
+/// Borrowed evidence in scan order. Only `Missing` needs a backend answer.
+pub(super) enum Coverage<'a> {
+    Hit(&'a Arc<Row>),
+    Empty(&'a Interval),
+    Missing(Interval),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CoverageEnd {
+    Exhausted,
+    PageFull,
+    Budget(Cut),
+}
+
+impl Interval {
+    fn near(&self, reversed: bool) -> &Cut {
+        if reversed { &self.end } else { &self.start }
+    }
+
+    fn far(&self, reversed: bool) -> &Cut {
+        self.near(!reversed)
+    }
+}
+
 enum Admission {
     Lru,
     Spare { reclaimed: usize },
@@ -228,29 +252,36 @@ impl Resident {
         limit: Option<i64>,
     ) -> Vec<(Interval, bool)> {
         let mut pieces = Vec::new();
-        self.visit_coverage(scope, interval, reversed, limit, |range, row| {
-            pieces.push((range.clone(), row.is_some()));
-            true
-        });
+        self.visit_coverage(scope, interval, reversed, limit, usize::MAX, |item| {
+            match item {
+                Coverage::Hit(row) => pieces.push((Interval::point(row.key.clone()), true)),
+                Coverage::Empty(range) => pieces.push((range.clone(), false)),
+                Coverage::Missing(_) => {}
+            }
+            Ok(())
+        })
+        .unwrap();
         pieces
     }
 
-    /// Merge the disjoint runs from each projection in scan order. Only a complete
-    /// walk needs a trailing wire range. Neither a full page nor a rejected hole
-    /// should touch the LRU for the rest of the scan.
+    /// Merge compatible projections until the page fills, the work budget runs
+    /// out, or the consumer refuses a missing span at its first unaccepted cut.
     pub(super) fn visit_coverage(
         &mut self,
         scope: &Scope,
         interval: &Interval,
         reversed: bool,
         limit: Option<i64>,
-        mut visit: impl FnMut(&Interval, Option<&Arc<Row>>) -> bool,
-    ) -> bool {
-        let Some(table) = self.tables.get(&scope.table) else {
-            return true;
-        };
-        let projection = &scope.policy.projection;
-        let runs = covering_indexes(table, projection)
+        budget: usize,
+        mut visit: impl FnMut(Coverage<'_>) -> Result<(), Cut>,
+    ) -> Result<CoverageEnd, Cut> {
+        let policy = &scope.policy;
+        let projection = &policy.projection;
+        let runs = self
+            .tables
+            .get(&scope.table)
+            .into_iter()
+            .flat_map(|table| covering_indexes(table, projection))
             .enumerate()
             .map(|(rank, index)| {
                 let first = first_cut(index, &interval.start);
@@ -285,35 +316,79 @@ impl Resident {
                 order.then_with(|| a_rank.cmp(b_rank)).is_lt()
             })
             .peekable();
+        let uncovered = |from: &Cut, to: &Cut| {
+            if reversed {
+                policy.uncovered(to, from)
+            } else {
+                policy.uncovered(from, to)
+            }
+        };
+        let start = interval.near(reversed);
+        let end = interval.far(reversed);
+        let mut at = start.clone();
         let mut remaining = limit.unwrap_or(i64::MAX);
+        let mut examined = 0;
         while let Some((range, rank, entry)) = entries.next() {
-            let entry = if rank.is_some() {
+            examined += 1;
+            let selected = if rank.is_some() {
                 let mut best = entry.select_row(scope, None);
                 while let Some((_, _, other)) =
                     entries.next_if(|(next, rank, _)| rank.is_some() && next.start == range.start)
                 {
+                    examined += 1;
                     best = other.select_row(scope, best);
                 }
-                let Some(best) = best else { continue };
                 best
-            } else if scope.policy.accepts_gap(&range, entry.stamp) {
-                entry
             } else {
-                continue;
+                policy.accepts_gap(&range, entry.stamp).then_some(entry)
             };
-            let row = entry.matching_row(projection);
-            if !visit(&range, row) {
-                return false;
-            }
-            self.lru.get_mut(entry.slot);
-            if row.is_some() {
-                remaining -= 1;
-                if remaining == 0 {
-                    return false;
+            if let Some(entry) = selected {
+                if let Some(gap) = uncovered(&at, range.near(reversed)) {
+                    visit(Coverage::Missing(gap))?;
+                }
+                let far = range.far(reversed);
+                if (reversed && far < &at) || (!reversed && far > &at) {
+                    at = far.clone();
+                }
+                let row = entry.matching_row(projection);
+                visit(row.map_or(Coverage::Empty(&range), Coverage::Hit))?;
+                self.lru.get_mut(entry.slot);
+                if row.is_some() {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Ok(CoverageEnd::PageFull);
+                    }
                 }
             }
+            if examined >= budget {
+                let next = entries
+                    .peek()
+                    .map_or(end, |(next, _, _)| next.near(reversed));
+                // Finish ties, including gaps clipped to the same boundary. A
+                // spanning proof must not skip a candidate in another index.
+                if next == range.near(reversed) {
+                    continue;
+                }
+                if &at == start {
+                    // Rejected entries prove nothing. Account for the unknown
+                    // prefix, never the far end of a rejected interval.
+                    if let Some(gap) = uncovered(start, next) {
+                        visit(Coverage::Missing(gap))?;
+                    }
+                    at = next.clone();
+                } else if (reversed && next > &at) || (!reversed && next < &at) {
+                    at = next.clone();
+                }
+                if &at != end {
+                    return Ok(CoverageEnd::Budget(at));
+                }
+                return Ok(CoverageEnd::Exhausted);
+            }
         }
-        true
+        if let Some(gap) = uncovered(&at, end) {
+            visit(Coverage::Missing(gap))?;
+        }
+        Ok(CoverageEnd::Exhausted)
     }
 
     pub(super) fn insert(&mut self, scope: &Scope, mut row: Arc<Row>) {
@@ -959,15 +1034,98 @@ mod tests {
 
         for (reversed, first) in [(false, "b"), (true, "d")] {
             let mut seen = Vec::new();
-            cache.visit_coverage(&query, &range("a", "z"), reversed, Some(1), |range, row| {
-                seen.push((range.clone(), row.cloned()));
-                true
-            });
+            cache
+                .visit_coverage(
+                    &query,
+                    &range("a", "z"),
+                    reversed,
+                    Some(1),
+                    usize::MAX,
+                    |item| {
+                        match item {
+                            Coverage::Hit(row) => {
+                                seen.push((Interval::point(row.key.clone()), Some(row.clone())))
+                            }
+                            Coverage::Empty(range) => seen.push((range.clone(), None)),
+                            Coverage::Missing(_) => {}
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
             assert_eq!(seen.len(), 2);
             assert_eq!(seen[0].0, Interval::point(first.into()));
             assert!(seen[0].1.is_none());
             assert_eq!(seen[1].0, Interval::point("c".into()));
             assert!(Arc::ptr_eq(seen[1].1.as_ref().unwrap(), &latest));
+        }
+    }
+
+    #[test]
+    fn budget_finishes_tied_projections_before_filtering() {
+        let mut cache = Resident::new(16 * 1024);
+        let mut all = scope(Projection::All);
+        all.policy.facts.row = Stamp::Through(10, 0);
+        let mut newer = columns(&["a", "b"]);
+        newer.policy.facts.row = Stamp::Through(20, 0);
+        let mut query = columns(&["a"]);
+        query.policy.facts.row = all.policy.facts.row;
+        for key in ["b", "c", "d"] {
+            cache.insert(&all, row(key, 1, &[("a", "old")]));
+            cache.insert(&newer, row(key, 2, &[("b", "other")]));
+        }
+        let bounds = Interval {
+            start: Cut::Before("b".into()),
+            end: Cut::After("d".into()),
+        };
+        for (reversed, key) in [(false, "b"), (true, "d")] {
+            let first = Interval::point(key.into());
+            for budget in [1, 2] {
+                let mut seen = Vec::new();
+                let stop = cache
+                    .visit_coverage(&query, &bounds, reversed, Some(1), budget, |item| {
+                        let Coverage::Empty(interval) = item else {
+                            panic!("stale result or wire hole")
+                        };
+                        seen.push(interval.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(seen, std::slice::from_ref(&first));
+                assert_eq!(stop, CoverageEnd::Budget(first.far(reversed).clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn budget_does_not_skip_overlapping_candidates_or_trust_a_stale_gaps_far_end() {
+        let mut cache = Resident::new(16 * 1024);
+        let mut all = scope(Projection::All);
+        all.policy.facts.gap = Stamp::Through(10, 0);
+        cache.gap(&all, range("a", "z"));
+        let mut subset = scope(Projection::Columns(vec!["v".into()]));
+        cache.gap(&subset, range("k", "m"));
+        let bounds = range("b", "y");
+        for reversed in [false, true] {
+            for stale in [false, true] {
+                subset.policy.facts.gap = Stamp::Through(if stale { 11 } else { 10 }, 0);
+                let mut missing = Vec::new();
+                let stop = cache
+                    .visit_coverage(&subset, &bounds, reversed, None, 1, |item| {
+                        if let Coverage::Missing(gap) = item {
+                            missing.push(gap);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                let prefix = if reversed {
+                    range("m", "y")
+                } else {
+                    range("b", "k")
+                };
+                assert_eq!(stop, CoverageEnd::Budget(prefix.far(reversed).clone()));
+                assert_eq!(missing, if stale { vec![prefix] } else { vec![] });
+            }
         }
     }
 

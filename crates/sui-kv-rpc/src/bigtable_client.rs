@@ -1489,6 +1489,82 @@ mod tests {
         assert_eq!(by_stage.get("objects"), Some(&1));
     }
 
+    #[tokio::test]
+    async fn one_listing_permit_covers_serial_cache_bursts_and_cancellation() {
+        use sui_indexer_alt_framework_store_traits::CommitterWatermark;
+        use sui_kvstore::ObjectStatus;
+        use sui_kvstore::tables::{objects, objects_v2};
+        use sui_kvstore::testing::MockBigtableServer;
+        use sui_types::digests::TransactionDigest;
+
+        let mock = MockBigtableServer::new();
+        let id = ObjectID::from_single_byte(42);
+        let v = SequenceNumber::from_u64;
+        let key = |n| Bytes::from(objects_v2::encode_key(&ObjectKey(id, v(n))));
+        let cells =
+            objects::encode_tombstone(ObjectStatus::Deleted, &TransactionDigest::random()).unwrap();
+        for n in 1..=130 {
+            mock.insert_row(objects_v2::NAME, key(n), cells.to_vec())
+                .await;
+        }
+        let (addr, _server) = mock.start().await.unwrap();
+        let mut inner = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".into())
+            .await
+            .unwrap()
+            .with_read_cache(64 << 20)
+            .with_cache_progress(|_| {
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: 1,
+                    epoch_hi_inclusive: 0,
+                    tx_hi: 1,
+                    timestamp_ms_hi_inclusive: 0,
+                })
+            });
+        inner
+            .object_versions_v2_stream_at_checkpoint(id, v(2)..=v(129), 128, true, true, 1)
+            .await
+            .unwrap()
+            .try_for_each(|_| async { Ok(()) })
+            .await
+            .unwrap();
+        let (metrics, registry) = Metrics::for_testing();
+        let client = BigTableClient::new(inner, 1, metrics, "list_object_versions");
+        for cancel in [true, false] {
+            mock.clear_read_rows_calls().await;
+            let gate = mock.pause_next_read_rows(None).await;
+            let mut rows = client
+                .object_versions_v2_stream(id, v(1)..=v(130), 130, true, true, 1)
+                .await
+                .unwrap();
+            gate.wait_for_arrival().await;
+            assert_eq!(client.limiter.available_permits(), 0);
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].row_keys, [key(130)]);
+            if cancel {
+                drop(rows);
+                gate.wait_for_drop().await;
+                assert_eq!(mock.read_rows_calls().await.len(), 1);
+                assert_eq!(client.limiter.available_permits(), 1);
+                continue;
+            }
+            gate.release();
+            for n in (2..=130).rev() {
+                assert_eq!(rows.try_next().await.unwrap().unwrap().0, v(n));
+            }
+            assert_eq!(mock.read_rows_calls().await.len(), 1);
+            assert_eq!(client.limiter.available_permits(), 0);
+            assert_eq!(rows.try_next().await.unwrap().unwrap().0, v(1));
+            assert!(rows.try_next().await.unwrap().is_none());
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].row_keys, [key(1)]);
+            assert_eq!(calls[1].rows_limit, 1);
+        }
+        assert_eq!(reads_finished(&registry, "cancelled"), 1);
+        assert_eq!(reads_finished(&registry, "completed"), 1);
+    }
+
     /// With `objects_v2`, the object reads find live objects in the `objects_v2` table, skip
     /// removed ones, and read nothing from `objects`, so `objects` can be dropped. That covers
     /// the reads of the transaction and checkpoint renderers, `GetPackage` and the package
