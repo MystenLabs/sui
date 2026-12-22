@@ -1187,7 +1187,13 @@ impl SuiErrorKind {
             | SuiErrorKind::SignerSignatureNumberMismatch { .. }
             | SuiErrorKind::IncorrectSigner { .. }
             | SuiErrorKind::UnknownSigner { .. }
-            | SuiErrorKind::TransactionExpired => ErrorCategory::InvalidTransaction,
+            | SuiErrorKind::TransactionExpired
+            // Validators that run the same release fail to decode the same bytes. The driver
+            // gives up only after validators with f+1 stake return a non-retriable error, so a
+            // minority of validators on an older release does not fail the submission.
+            | SuiErrorKind::TransactionDeserializationError { .. } => {
+                ErrorCategory::InvalidTransaction
+            }
 
             SuiErrorKind::ObjectLockConflict { .. } => ErrorCategory::LockConflict,
 

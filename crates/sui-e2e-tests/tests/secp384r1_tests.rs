@@ -367,8 +367,20 @@ async fn test_secp384r1_legacy_multisig_rejected() {
     let committee = HybridCommittee::funded(&test_cluster, 1).await;
     let [upgraded, legacy] = committee.signed_by(&[&committee.p384_kp]);
 
-    let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
+    let err = execute_tx(legacy.clone(), &test_cluster).await.unwrap_err();
     assert!(is_not_decoded(err.as_inner()), "{err:?}");
+
+    // The transaction driver stops once validators with f+1 stake fail to decode the
+    // transaction. It does not retry until it times out.
+    let err = test_cluster
+        .execute_transaction_return_raw_effects(legacy)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("rejected as invalid by more than 1/3 of validators"),
+        "{err}"
+    );
 
     let (effects, _) = test_cluster
         .execute_transaction_return_raw_effects(upgraded)
