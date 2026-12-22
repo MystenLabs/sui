@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Not;
 use std::str::FromStr;
 use std::vec;
@@ -572,7 +572,7 @@ impl Operations {
             Some(amounts)
         }
         fn transfer_object(
-            aggregated_recipients: &mut HashMap<SuiAddress, u64>,
+            aggregated_recipients: &mut BTreeMap<SuiAddress, u64>,
             inputs: &[Input],
             known_results: &[Vec<KnownValue>],
             objs: &[Argument],
@@ -629,7 +629,7 @@ impl Operations {
             }
         }
         fn send_funds_transfer(
-            aggregated_recipients: &mut HashMap<SuiAddress, u64>,
+            aggregated_recipients: &mut BTreeMap<SuiAddress, u64>,
             inputs: &[Input],
             known_results: &[Vec<KnownValue>],
             call: &MoveCall,
@@ -758,7 +758,7 @@ impl Operations {
         let inputs = &pt.inputs;
         let commands = &pt.commands;
         let mut known_results: Vec<Vec<KnownValue>> = vec![];
-        let mut aggregated_recipients: HashMap<SuiAddress, u64> = HashMap::new();
+        let mut aggregated_recipients: BTreeMap<SuiAddress, u64> = BTreeMap::new();
         let mut needs_generic = false;
         let mut operations = vec![];
         let mut stake_ids = vec![];
@@ -1658,7 +1658,7 @@ impl Operations {
         gas_used: i128,
         balance_changes: &[(BalanceChange, Currency)],
         status: Option<OperationStatus>,
-        balances: HashMap<(SuiAddress, Currency), i128>,
+        balances: BTreeMap<(SuiAddress, Currency), i128>,
     ) -> impl Iterator<Item = Operation> {
         let mut balances =
             balance_changes
@@ -1735,7 +1735,7 @@ impl Operations {
     /// elsewhere (parsed PTB operations and unstake principal/reward).
     fn validate_operations(
         initial_balance_changes: &[(BalanceChange, Currency)],
-        accounted_balances: &HashMap<(SuiAddress, Currency), i128>,
+        accounted_balances: &BTreeMap<(SuiAddress, Currency), i128>,
         new_operations: &[Operation],
     ) -> Result<(), anyhow::Error> {
         let mut expected_balances = initial_balance_changes.iter().fold(
@@ -1754,7 +1754,7 @@ impl Operations {
         // Net-zero entries produce no balance-change operation.
         expected_balances.retain(|_, amount| *amount != 0);
 
-        let mut new_balances: HashMap<(SuiAddress, Currency), i128> = HashMap::new();
+        let mut new_balances: BTreeMap<(SuiAddress, Currency), i128> = BTreeMap::new();
         for op in new_operations {
             if let Some(Amount {
                 currency, value, ..
@@ -1800,7 +1800,7 @@ impl Operations {
         new_gas_owner: SuiAddress,
         gas_used: i128,
         initial_balance_changes: &[(BalanceChange, Currency)],
-        accounted_balances: &HashMap<(SuiAddress, Currency), i128>,
+        accounted_balances: &BTreeMap<(SuiAddress, Currency), i128>,
     ) -> Result<Vec<Operation>, anyhow::Error> {
         let mut operations = vec![];
         if is_gascoin_transfer && prev_gas_owner != new_gas_owner {
@@ -1911,7 +1911,7 @@ impl Operations {
         let mut accounted_balances =
             ops.as_ref()
                 .iter()
-                .fold(HashMap::new(), |mut balances, op| {
+                .fold(BTreeMap::new(), |mut balances, op| {
                     if let (Some(acc), Some(amount), Some(OperationStatus::Success)) =
                         (&op.account, &op.amount, &op.status)
                     {
@@ -2002,12 +2002,12 @@ impl Operations {
         // In this case we remove any irrelevant, SUI specific operation entries that sum up to 0 balance changes per address
         // and keep only the actual entries for the right coin type transfers, as they have been extracted from the transaction's
         // balance changes section.
-        let mutually_cancelling_balances: HashMap<_, _> = ops
+        let mutually_cancelling_balances: BTreeMap<_, _> = ops
             .clone()
             .into_iter()
             .fold(
-                HashMap::new(),
-                |mut balances: HashMap<(SuiAddress, Currency), i128>, op| {
+                BTreeMap::new(),
+                |mut balances: BTreeMap<(SuiAddress, Currency), i128>, op| {
                     if let (Some(acc), Some(amount), Some(OperationStatus::Success)) =
                         (&op.account, &op.amount, &op.status)
                         && op.type_ != OperationType::Gas
@@ -2367,6 +2367,7 @@ mod tests {
     use super::*;
     use crate::types::ConstructionMetadata;
     use crate::types::internal_operation::{consolidate_to_fungible_pt, merge_and_redeem_fss_pt};
+    use std::collections::HashMap;
     use sui_rpc::proto::sui::rpc::v2::Transaction;
     use sui_types::Identifier;
     use sui_types::base_types::{ObjectDigest, ObjectID, ObjectRef, SequenceNumber, SuiAddress};
@@ -4777,5 +4778,253 @@ mod tests {
         let ops = reconstruct_operations(&proto, &AuxData::None, None)
             .expect("PaySui reconstructs with no aux data");
         assert!(ops.0.iter().any(|op| op.type_ == OperationType::PaySui));
+    }
+
+    // ==============================================================================
+    // Deterministic operation ordering tests
+    // ==============================================================================
+
+    fn test_address(last_byte: u8) -> SuiAddress {
+        SuiAddress::from_str(&format!("0x{:064x}", last_byte)).unwrap()
+    }
+
+    fn make_balance_change(addr: SuiAddress, amount: i128) -> BalanceChange {
+        let mut bc = BalanceChange::default();
+        bc.address = Some(addr.to_string());
+        bc.amount = Some(amount.to_string());
+        bc
+    }
+
+    fn parse_pt_with_currency(
+        sender: SuiAddress,
+        pt: ProgrammableTransaction,
+        payment: PaymentCurrency,
+    ) -> Vec<Operation> {
+        let gas = random_object_ref();
+        let gas_price = 10;
+        let data = TransactionData::new_programmable(
+            sender,
+            vec![gas],
+            pt,
+            TEST_ONLY_GAS_UNIT_FOR_TRANSFER * gas_price,
+            gas_price,
+        );
+        let proto_tx: Transaction = data.into();
+        let tx_kind = proto_tx.kind.expect("tx missing kind");
+        Operations::from_transaction(tx_kind, sender, None, payment).expect("parse failed")
+    }
+
+    #[test]
+    fn test_process_balance_change_deterministic_ordering() {
+        let addr_a = test_address(0x01);
+        let addr_b = test_address(0x02);
+        let addr_c = test_address(0x03);
+        let gas_owner = test_address(0x04);
+
+        let ccy_aaa = Currency {
+            symbol: "AAA".to_string(),
+            decimals: 6,
+            metadata: CurrencyMetadata {
+                coin_type: "0x111::aaa::AAA".to_string(),
+            },
+        };
+        let ccy_usdc = Currency {
+            symbol: "USDC".to_string(),
+            decimals: 6,
+            metadata: CurrencyMetadata {
+                coin_type: "0x222::usdc::USDC".to_string(),
+            },
+        };
+
+        let entries_forward = vec![
+            (make_balance_change(addr_c, 300), ccy_usdc.clone()),
+            (make_balance_change(addr_a, 100), SUI.clone()),
+            (make_balance_change(addr_b, -50), ccy_aaa.clone()),
+            (make_balance_change(addr_a, 200), ccy_aaa.clone()),
+            (make_balance_change(addr_b, 50), ccy_aaa.clone()), // cancels to 0
+            (make_balance_change(addr_c, 400), ccy_aaa.clone()),
+            (make_balance_change(gas_owner, -1000), SUI.clone()),
+        ];
+        let mut entries_reversed = entries_forward.clone();
+        entries_reversed.reverse();
+
+        let gas_used = -1000;
+        let baseline = Operations::new(
+            Operations::process_balance_change(
+                gas_owner,
+                gas_used,
+                &entries_forward,
+                Some(OperationStatus::Success),
+                BTreeMap::new(),
+            )
+            .collect(),
+        );
+
+        // Repeated runs and reversed input order must yield identical operations and indices.
+        for _ in 0..20 {
+            let ops_fwd = Operations::new(
+                Operations::process_balance_change(
+                    gas_owner,
+                    gas_used,
+                    &entries_forward,
+                    Some(OperationStatus::Success),
+                    BTreeMap::new(),
+                )
+                .collect(),
+            );
+            let ops_rev = Operations::new(
+                Operations::process_balance_change(
+                    gas_owner,
+                    gas_used,
+                    &entries_reversed,
+                    Some(OperationStatus::Success),
+                    BTreeMap::new(),
+                )
+                .collect(),
+            );
+            assert_eq!(ops_fwd, baseline);
+            assert_eq!(ops_rev, baseline);
+        }
+
+        // Expected sorted order by (SuiAddress, Currency), with Gas trailing.
+        // addr_b's AAA cancels to 0 and gas_owner's SUI (-1000 - -1000 = 0) cancels to 0.
+        assert_eq!(baseline.0.len(), 5);
+        let keys: Vec<(SuiAddress, String, i128)> = baseline.0[..4]
+            .iter()
+            .map(|op| {
+                assert_eq!(op.type_, OperationType::SuiBalanceChange);
+                let amount = op.amount.as_ref().unwrap();
+                (
+                    op.account.as_ref().unwrap().address,
+                    amount.currency.symbol.clone(),
+                    amount.value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (addr_a, "AAA".to_string(), 200),
+                (addr_a, "SUI".to_string(), 100),
+                (addr_c, "AAA".to_string(), 400),
+                (addr_c, "USDC".to_string(), 300),
+            ]
+        );
+        assert_eq!(baseline.0[4].type_, OperationType::Gas);
+        assert_eq!(baseline.0[4].account.as_ref().unwrap().address, gas_owner);
+        assert_eq!(baseline.0[4].amount.as_ref().unwrap().value, gas_used);
+    }
+
+    #[test]
+    fn test_aggregated_recipients_pay_sui_deterministic_ordering() {
+        let sender = test_address(0x01);
+        let r1 = test_address(0x10);
+        let r2 = test_address(0x20);
+        let r3 = test_address(0x30);
+        let r4 = test_address(0x40);
+
+        let build_pay_sui = |recipients: Vec<SuiAddress>, amounts: Vec<u64>| {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            builder.pay_sui(recipients, amounts).unwrap();
+            Operations::new(parse_pt(sender, builder.finish()))
+        };
+
+        let baseline = build_pay_sui(vec![r3, r1, r4, r2, r1], vec![300, 100, 400, 200, 50]);
+        let permuted = build_pay_sui(vec![r4, r2, r1, r3, r1], vec![400, 200, 50, 300, 100]);
+        assert_eq!(baseline, permuted);
+
+        for _ in 0..20 {
+            let repeated = build_pay_sui(vec![r3, r1, r4, r2, r1], vec![300, 100, 400, 200, 50]);
+            assert_eq!(repeated, baseline);
+        }
+
+        let summary: Vec<(OperationIdentifier, SuiAddress, i128)> = baseline
+            .0
+            .iter()
+            .map(|op| {
+                assert_eq!(op.type_, OperationType::PaySui);
+                (
+                    op.operation_identifier.clone(),
+                    op.account.as_ref().unwrap().address,
+                    op.amount.as_ref().unwrap().value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0u64.into(), r1, 150),
+                (1u64.into(), r2, 200),
+                (2u64.into(), r3, 300),
+                (3u64.into(), r4, 400),
+                (4u64.into(), sender, -1050),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_aggregated_recipients_pay_coin_deterministic_ordering() {
+        let sender = test_address(0x01);
+        let r1 = test_address(0x10);
+        let r2 = test_address(0x20);
+        let r3 = test_address(0x30);
+        let coin = random_object_ref();
+        let custom_currency = Currency {
+            symbol: "USDC".to_string(),
+            decimals: 6,
+            metadata: CurrencyMetadata {
+                coin_type: "0x222::usdc::USDC".to_string(),
+            },
+        };
+
+        let build_pay_coin = |recipients: Vec<SuiAddress>, amounts: Vec<u64>| {
+            let pt = pay_coin_pt(
+                sender,
+                recipients,
+                amounts,
+                &[coin],
+                &[],
+                0,
+                &custom_currency,
+            )
+            .unwrap();
+            Operations::new(parse_pt_with_currency(
+                sender,
+                pt,
+                PaymentCurrency::NonSui(custom_currency.clone()),
+            ))
+        };
+
+        let baseline = build_pay_coin(vec![r3, r1, r2, r2], vec![300, 100, 150, 50]);
+        let permuted = build_pay_coin(vec![r2, r3, r1, r2], vec![50, 300, 100, 150]);
+        assert_eq!(baseline, permuted);
+
+        for _ in 0..20 {
+            let repeated = build_pay_coin(vec![r3, r1, r2, r2], vec![300, 100, 150, 50]);
+            assert_eq!(repeated, baseline);
+        }
+
+        let summary: Vec<(OperationIdentifier, SuiAddress, i128)> = baseline
+            .0
+            .iter()
+            .map(|op| {
+                assert_eq!(op.type_, OperationType::PayCoin);
+                assert_eq!(op.amount.as_ref().unwrap().currency, custom_currency);
+                (
+                    op.operation_identifier.clone(),
+                    op.account.as_ref().unwrap().address,
+                    op.amount.as_ref().unwrap().value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0u64.into(), r1, 100),
+                (1u64.into(), r2, 200),
+                (2u64.into(), r3, 300),
+                (3u64.into(), sender, -600),
+            ]
+        );
     }
 }

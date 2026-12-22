@@ -100,7 +100,7 @@ impl From<SuiAddress> for AccountIdentifier {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Currency {
     pub symbol: String,
     pub decimals: u64,
@@ -108,7 +108,7 @@ pub struct Currency {
     pub metadata: CurrencyMetadata,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct CurrencyMetadata {
     pub coin_type: String,
 }
