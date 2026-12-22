@@ -6,13 +6,14 @@ use crate::validator_commands::{
     check_pq_worker_key_features, get_validator_summary,
 };
 use anyhow::Ok;
+use clap::Parser;
 use consensus_config::PqProtocolPublicKey;
 use fastcrypto::encoding::{Base64, Encoding};
 use fastcrypto::traits::{KeyPair, ToFromBytes};
 use shared_crypto::intent::{Intent, IntentMessage};
 use std::path::Path;
-use sui_config::node::WorkerKeyPair;
-use sui_keys::keypair_file::write_keypair_to_file;
+use sui_config::node::{SeedWithPath, WorkerKeyPair};
+use sui_keys::keypair_file::{write_authority_keypair_to_file, write_keypair_to_file};
 use sui_keys::keystore::AccountKeystore;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc::proto::sui::rpc::v2 as proto;
@@ -133,9 +134,10 @@ async fn register_pq_worker_key(
     .await
 }
 
-fn read_staged_pq_worker_key(
+fn read_staged_pq_key(
     test_cluster: &TestCluster,
     address: SuiAddress,
+    role: ValidatorPqPubkeyRole,
 ) -> Option<ValidatorPqPublicKey> {
     test_cluster.fullnode_handle.sui_node.with(|node| {
         let validators = match node
@@ -157,7 +159,7 @@ fn read_staged_pq_worker_key(
         get_validator_next_epoch_pq_public_key(
             state.get_object_store().as_ref(),
             &validator.metadata,
-            ValidatorPqPubkeyRole::Worker,
+            role,
         )
         .unwrap()
     })
@@ -280,7 +282,11 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
     );
     context.config.active_address = Some(validator_address);
     assert_eq!(
-        read_staged_pq_worker_key(&test_cluster, validator_address),
+        read_staged_pq_key(
+            &test_cluster,
+            validator_address,
+            ValidatorPqPubkeyRole::Worker
+        ),
         None
     );
 
@@ -299,7 +305,11 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
         response.effects.status()
     );
     assert_eq!(
-        read_staged_pq_worker_key(&test_cluster, validator_address),
+        read_staged_pq_key(
+            &test_cluster,
+            validator_address,
+            ValidatorPqPubkeyRole::Worker
+        ),
         Some(pq_worker_key.public())
     );
 
@@ -340,6 +350,140 @@ async fn test_make_and_register_pq_worker_key() -> Result<(), anyhow::Error> {
     assert!(
         err.to_string()
             .contains("Register the file after that key takes effect"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+async fn make_pq_network_key(
+    context: &mut WalletContext,
+    output_path: &Path,
+) -> anyhow::Result<SuiValidatorCommandResponse> {
+    let path = output_path.to_str().unwrap();
+    SuiValidatorCommand::try_parse_from(["validator", "make-pq-network-key", path])?
+        .execute(context)
+        .await
+}
+
+async fn register_pq_network_key(
+    context: &mut WalletContext,
+    file: &Path,
+) -> anyhow::Result<SuiValidatorCommandResponse> {
+    let path = file.to_str().unwrap();
+    let args = ["validator", "update-metadata", "pq-network-pub-key", path];
+    SuiValidatorCommand::try_parse_from(args)?
+        .execute(context)
+        .await
+}
+
+// A validator makes an ML-DSA-44 network key and registers it for the next epoch.
+#[tokio::test]
+async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        // An ML-DSA-44 key doesn't need this one.
+        config.set_consensus_pq_block_signatures_for_testing(false);
+        config
+    });
+    let network = ValidatorPqPubkeyRole::Network;
+    let (mut test_cluster, validator_address, dir) = cluster_with_validator_wallet().await;
+    let key_path = dir.path().join("network-pq.key");
+    let context = &mut test_cluster.wallet;
+
+    make_pq_network_key(context, &key_path).await?;
+    let seed = SeedWithPath::read_from_file(&key_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // The command does not overwrite a file, and makes a new key each time.
+    let err = make_pq_network_key(context, &key_path).await.unwrap_err();
+    assert!(err.to_string().contains("Cannot create"), "{err:#}");
+    assert_eq!(SeedWithPath::read_from_file(&key_path)?, seed);
+    let other_key_path = dir.path().join("network-pq-2.key");
+    make_pq_network_key(context, &other_key_path).await?;
+    assert_ne!(SeedWithPath::read_from_file(&other_key_path)?, seed);
+
+    // An Ed25519 key file holds a scheme flag next to the 32 bytes of the key.
+    let err = register_pq_network_key(context, &dir.path().join("worker.key"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("expected 32 bytes, got 33"),
+        "{err:#}"
+    );
+    // A protocol key file holds the 32 bytes alone, like a seed.
+    let protocol_key_path = dir.path().join("protocol.key");
+    let validator_config = &test_cluster.swarm.config().validator_configs[0];
+    write_authority_keypair_to_file(validator_config.protocol_key_pair(), &protocol_key_path)?;
+    let err = register_pq_network_key(context, &protocol_key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("holds the protocol key"),
+        "{err:#}"
+    );
+    // The sender must be a validator.
+    let other_address = context
+        .config
+        .keystore
+        .addresses()
+        .into_iter()
+        .find(|address| *address != validator_address)
+        .unwrap();
+    context.config.active_address = Some(other_address);
+    let err = register_pq_network_key(context, &key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("is not an active validator"),
+        "{err:#}"
+    );
+    context.config.active_address = Some(validator_address);
+    assert_eq!(
+        read_staged_pq_key(&test_cluster, validator_address, network),
+        None
+    );
+
+    let response = register_pq_network_key(&mut test_cluster.wallet, &key_path).await?;
+    let SuiValidatorCommandResponse::UpdateMetadata {
+        response: Some(response),
+        ..
+    } = response
+    else {
+        panic!("expected an executed UpdateMetadata transaction");
+    };
+    assert!(
+        response.effects.status().is_ok(),
+        "{:?}",
+        response.effects.status()
+    );
+    // The key on chain is the one that a node with this file shows in TLS.
+    let sui_tls::AuthPublicKey::MlDsa44(tls_key) =
+        sui_tls::AuthPrivateKey::MlDsa44(seed).public_key();
+    let staged = read_staged_pq_key(&test_cluster, validator_address, network).unwrap();
+    assert_eq!(staged.to_bytes()[1..], tls_key);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_register_pq_network_key_needs_validator_pq_pubkeys() -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(false);
+        config
+    });
+    let (mut test_cluster, _, dir) = cluster_with_validator_wallet().await;
+    let key_path = dir.path().join("network-pq.key");
+    let context = &mut test_cluster.wallet;
+    make_pq_network_key(context, &key_path).await?;
+    let err = register_pq_network_key(context, &key_path)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not accept ML-DSA-44 network keys: the protocol feature validator_pq_pubkeys is off"),
         "{err:#}"
     );
     Ok(())

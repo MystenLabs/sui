@@ -13656,6 +13656,7 @@ dependencies = [
  "sui-swarm",
  "sui-swarm-config",
  "sui-test-transaction-builder",
+ "sui-tls",
  "sui-transaction-builder",
  "sui-types",
  "tabled",

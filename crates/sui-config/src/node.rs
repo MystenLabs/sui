@@ -2147,8 +2147,9 @@ impl AuthorityKeyPairWithPath {
 
 /// The variant names the scheme.
 // ML-DSA-44 is the one scheme for now. Another one is a new variant here, in
-// `consensus_config::PqNetworkKey` and in `sui_tls::AuthPrivateKey`. The scheme must also be one
-// that `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` accepts.
+// `consensus_config::PqNetworkKey` and in `sui_tls::AuthPrivateKey`, and an option in the
+// `sui validator` commands that make and register the key. The scheme must also be one that
+// `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` accepts.
 #[derive(Clone, Deserialize, Serialize)]
 pub enum PqNetworkKeyWithPath {
     /// Base64 of the 32-byte ML-DSA-44 (FIPS 204) seed, in place or in a file.
@@ -2192,24 +2193,27 @@ impl SeedWithPath {
         }
     }
 
+    /// Reads a file that holds a seed as base64.
+    pub fn read_from_file(path: &Path) -> Result<[u8; 32]> {
+        decode_seed(&Zeroizing::new(std::fs::read_to_string(path)?))
+    }
+
     pub fn seed(&self) -> [u8; 32] {
         // Keep the value out of the panic messages.
         *self.seed.get_or_init(|| match &self.location {
             SeedLocation::InPlace { value } => {
                 decode_seed(value).unwrap_or_else(|e| panic!("Invalid seed: {e}"))
             }
-            SeedLocation::File { path } => std::fs::read_to_string(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|contents| decode_seed(&contents))
+            SeedLocation::File { path } => Self::read_from_file(path)
                 .unwrap_or_else(|e| panic!("Invalid seed file at path {:?}: {e}", path)),
         })
     }
 }
 
 fn decode_seed(base64: &str) -> Result<[u8; 32]> {
-    let bytes = Base64::decode(base64.trim()).map_err(|e| anyhow::anyhow!(e))?;
-    <[u8; 32]>::try_from(bytes)
-        .map_err(|bytes| anyhow::anyhow!("expected 32 bytes, got {}", bytes.len()))
+    let bytes = Zeroizing::new(Base64::decode(base64.trim()).map_err(|e| anyhow::anyhow!(e))?);
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| anyhow::anyhow!("expected 32 bytes, got {}", bytes.len()))
 }
 
 /// Configurations which determine how we dump state debug info.
