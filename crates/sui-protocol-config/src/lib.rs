@@ -1516,9 +1516,10 @@ struct FeatureFlags {
     tls_pq_auth_only: bool,
 
     // If true, the sui-node p2p network (state sync, discovery, randomness) takes from each
-    // validator with a Network post-quantum key on record only the certificate of that key. A
-    // peer without a key on record still connects on the certificate of its network key. Read
-    // every epoch, so a version that turns this off returns every peer to the network keys.
+    // validator with a Network post-quantum key on record only the certificate of that key, or of
+    // the key it replaced at the start of the epoch. A peer without a key on record still connects
+    // on the certificate of its network key. Read every epoch, so a version that turns this off
+    // returns every peer to the network keys.
     // Without `validator_pq_pubkeys` no key is on record and this has no effect. Separate from
     // `tls_pq_auth` so that p2p and consensus roll out and roll back on their own.
     #[serde(skip_serializing_if = "is_false")]

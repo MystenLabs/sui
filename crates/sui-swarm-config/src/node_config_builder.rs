@@ -265,6 +265,7 @@ impl ValidatorConfigBuilder {
             protocol_key_pair: AuthorityKeyPairWithPath::new(validator.key_pair),
             network_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.network_key_pair)),
             pq_network_key,
+            next_pq_network_key: None,
             account_key_pair: KeyPairWithPath::new(validator.account_key_pair),
             worker_key_pair: WorkerKeyPairWithPath::new(worker_key_pair),
             db_path,
@@ -686,6 +687,7 @@ impl FullnodeConfigBuilder {
                 SuiKeyPair::Ed25519(validator_config.network_key_pair),
             )),
             pq_network_key: None,
+            next_pq_network_key: None,
             db_path: self
                 .db_path
                 .unwrap_or(config_directory.join(FULL_NODE_DB_PATH).join(key_path)),

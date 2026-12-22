@@ -3,7 +3,11 @@
 
 use self::sui_system_state_inner_v1::{SuiSystemStateInnerV1, ValidatorV1};
 use self::sui_system_state_summary::{SuiSystemStateSummary, SuiValidatorSummary};
-use self::validator_pq_pubkey::{CommitteePqPublicKeys, get_validator_pq_public_keys};
+use self::validator_pq_pubkey::{
+    CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+    get_validator_next_epoch_pq_public_key, get_validator_pq_public_key,
+    get_validator_pq_public_keys,
+};
 use crate::base_types::{AuthorityName, ObjectID};
 use crate::collection_types::Bag;
 use crate::committee::CommitteeWithNetworkMetadata;
@@ -230,6 +234,48 @@ impl SuiSystemState {
 
     pub fn version(&self) -> u64 {
         self.system_state_version()
+    }
+
+    /// The post-quantum Network key that takes effect for the validator `authority` in the next
+    /// epoch: the one that it staged, or the key on record of a validator that is about to join.
+    /// Like the other keys it is a dynamic field, read from the latest objects of `object_store`,
+    /// so this can fail or return the key of another epoch while an epoch change executes.
+    pub fn next_epoch_pq_network_key(
+        &self,
+        object_store: &dyn ObjectStore,
+        authority: &AuthorityName,
+    ) -> Result<Option<ValidatorPqPublicKey>, SuiError> {
+        let validators = match self {
+            Self::V1(state) => &state.validators,
+            Self::V2(state) => &state.validators,
+            // The simtest system states come from framework packages without post-quantum
+            // public keys.
+            #[cfg(msim)]
+            _ => return Ok(None),
+        };
+        let network = ValidatorPqPubkeyRole::Network;
+        let is_authority = |validator: &&ValidatorV1| {
+            validator.metadata.protocol_pubkey_bytes == authority.as_ref()
+        };
+        if let Some(validator) = validators.active_validators.iter().find(is_authority) {
+            return get_validator_next_epoch_pq_public_key(
+                object_store,
+                &validator.metadata,
+                network,
+            );
+        }
+        let pending = &validators.pending_active_validators.contents;
+        let pending: Vec<ValidatorV1> =
+            get_validators_from_table_vec(object_store, pending.id, pending.size)?;
+        let Some(validator) = pending.iter().find(is_authority) else {
+            return Ok(None);
+        };
+        let staged =
+            get_validator_next_epoch_pq_public_key(object_store, &validator.metadata, network)?;
+        if staged.is_some() {
+            return Ok(staged);
+        }
+        get_validator_pq_public_key(object_store, &validator.metadata, network)
     }
 
     /// Converts this state into the epoch start state like `into_epoch_start_state`, and adds

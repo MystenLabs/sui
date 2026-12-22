@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "anemo"
 version = "0.0.0"
-source = "git+https://github.com/mystenlabs/anemo.git?rev=2a4fce85f6e2b94d581818c3fa3a013898ae6512#2a4fce85f6e2b94d581818c3fa3a013898ae6512"
+source = "git+https://github.com/mystenlabs/anemo.git?rev=ac3c3e6e98f69a0ed7ec060a38cc444712835c3e#ac3c3e6e98f69a0ed7ec060a38cc444712835c3e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -920,7 +920,7 @@ dependencies = [
 [[package]]
 name = "anemo-build"
 version = "0.0.0"
-source = "git+https://github.com/mystenlabs/anemo.git?rev=2a4fce85f6e2b94d581818c3fa3a013898ae6512#2a4fce85f6e2b94d581818c3fa3a013898ae6512"
+source = "git+https://github.com/mystenlabs/anemo.git?rev=ac3c3e6e98f69a0ed7ec060a38cc444712835c3e#ac3c3e6e98f69a0ed7ec060a38cc444712835c3e"
 dependencies = [
  "prettyplease",
  "proc-macro2",
@@ -931,7 +931,7 @@ dependencies = [
 [[package]]
 name = "anemo-cli"
 version = "0.0.0"
-source = "git+https://github.com/mystenlabs/anemo.git?rev=2a4fce85f6e2b94d581818c3fa3a013898ae6512#2a4fce85f6e2b94d581818c3fa3a013898ae6512"
+source = "git+https://github.com/mystenlabs/anemo.git?rev=ac3c3e6e98f69a0ed7ec060a38cc444712835c3e#ac3c3e6e98f69a0ed7ec060a38cc444712835c3e"
 dependencies = [
  "anemo",
  "anemo-tower",
@@ -947,7 +947,7 @@ dependencies = [
 [[package]]
 name = "anemo-tower"
 version = "0.0.0"
-source = "git+https://github.com/mystenlabs/anemo.git?rev=2a4fce85f6e2b94d581818c3fa3a013898ae6512#2a4fce85f6e2b94d581818c3fa3a013898ae6512"
+source = "git+https://github.com/mystenlabs/anemo.git?rev=ac3c3e6e98f69a0ed7ec060a38cc444712835c3e#ac3c3e6e98f69a0ed7ec060a38cc444712835c3e"
 dependencies = [
  "anemo",
  "bytes",

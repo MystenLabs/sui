@@ -188,7 +188,7 @@ async fn validators_with_and_without_pq_keys_reach_the_next_epoch() {
     test_cluster.trigger_reconfiguration().await;
 }
 
-// The connection monitor that these tests read exists only in simulator builds.
+// The accessor for the connection monitor that these tests read exists only in simulator builds.
 #[cfg(msim)]
 mod p2p_pq_auth {
     use super::*;
@@ -208,14 +208,30 @@ mod p2p_pq_auth {
         })
     }
 
-    /// Four validators, each with a `pq-network-key`, and none of the keys on record yet.
+    /// Four validators, each with only a `pq-network-key`, and none of the keys on record yet.
     async fn cluster_with_pq_network_keys() -> TestCluster {
-        let mut network_config = ConfigBuilder::new_with_temp_dir()
-            .committee_size(NonZeroUsize::new(4).unwrap())
-            .build();
+        cluster_with_pq_network_keys_and_epoch_duration(None).await
+    }
+
+    /// With an `epoch_duration`, the validators also have a `next-pq-network-key`.
+    async fn cluster_with_pq_network_keys_and_epoch_duration(
+        epoch_duration: Option<Duration>,
+    ) -> TestCluster {
+        let mut builder =
+            ConfigBuilder::new_with_temp_dir().committee_size(NonZeroUsize::new(4).unwrap());
+        if let Some(epoch_duration) = epoch_duration {
+            // A validator that falls behind needs the checkpoints of several epochs.
+            builder = builder.with_num_unpruned_validators(4);
+            builder = builder.with_epoch_duration(epoch_duration.as_millis() as u64);
+        }
+        let rotates = epoch_duration.is_some();
+        let mut network_config = builder.build();
         for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
-            let seed = SeedWithPath::new([i as u8 + 1; 32]);
-            config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+            let key = |seed| Some(PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new(seed)));
+            config.pq_network_key = key([i as u8 + 1; 32]);
+            if rotates {
+                config.next_pq_network_key = key([i as u8 + 101; 32]);
+            }
         }
         TestClusterBuilder::new()
             .set_network_config(network_config)
@@ -255,6 +271,17 @@ mod p2p_pq_auth {
             .collect()
     }
 
+    /// The key of the `next-pq-network-key` of the validator with `peer_id`.
+    fn next_network_key(test_cluster: &TestCluster, peer_id: PeerId) -> MLDSA44KeyPair {
+        let Some(consensus_config::PqNetworkKey::MlDsa44(seed)) =
+            validator_node(test_cluster, peer_id)
+                .with(|node| node.get_config().next_pq_network_key())
+        else {
+            unreachable!()
+        };
+        MLDSA44KeyPair::from_bytes(&seed).unwrap()
+    }
+
     /// Registers `keypair` as the Network key of the validator with `peer_id` from the next epoch.
     async fn register_network_key(
         test_cluster: &TestCluster,
@@ -284,23 +311,53 @@ mod p2p_pq_auth {
     }
 
     /// Asserts that every node, the validators and the full node, holds each validator to the
-    /// expected key on the p2p network.
-    fn assert_p2p_auth_keys(
-        test_cluster: &TestCluster,
-        expected: &[(PeerId, Option<AuthPublicKey>)],
-    ) {
+    /// expected keys on the p2p network.
+    fn assert_p2p_auth_keys(test_cluster: &TestCluster, expected: &[(PeerId, Vec<AuthPublicKey>)]) {
         for node in test_cluster.all_node_handles() {
-            node.with(|node| {
-                let known_peers = node.p2p_known_peers_for_testing();
-                for (peer_id, key) in expected {
-                    assert_eq!(&known_peers.auth_key(peer_id), key, "{peer_id}");
-                }
-            });
+            assert_node_p2p_auth_keys(&node, expected);
         }
     }
 
-    fn no_p2p_auth_keys(peer_ids: &[PeerId]) -> Vec<(PeerId, Option<AuthPublicKey>)> {
-        peer_ids.iter().map(|peer_id| (*peer_id, None)).collect()
+    fn assert_node_p2p_auth_keys(node: &SuiNodeHandle, expected: &[(PeerId, Vec<AuthPublicKey>)]) {
+        node.with(|node| {
+            let known_peers = node.p2p_known_peers_for_testing();
+            for (peer_id, keys) in expected {
+                assert_eq!(&known_peers.auth_keys(peer_id), keys, "{peer_id}");
+            }
+        });
+    }
+
+    fn no_p2p_auth_keys(peer_ids: &[PeerId]) -> Vec<(PeerId, Vec<AuthPublicKey>)> {
+        peer_ids.iter().map(|peer_id| (*peer_id, vec![])).collect()
+    }
+
+    /// Restarts the validator with `peer_id`, so that it starts with the keys on record.
+    async fn restart_validator(test_cluster: &TestCluster, peer_id: PeerId) {
+        let name = validator_node(test_cluster, peer_id).with(|node| node.state().name);
+        test_cluster.stop_node(&name);
+        sleep(Duration::from_secs(5)).await;
+        test_cluster.start_node(&name).await;
+    }
+
+    fn own_key_mismatch(test_cluster: &TestCluster, peer_id: PeerId) -> bool {
+        is_gauge_set(test_cluster, peer_id, "p2p_pq_own_key_mismatch")
+    }
+
+    fn own_next_key_mismatch(test_cluster: &TestCluster, peer_id: PeerId) -> bool {
+        is_gauge_set(test_cluster, peer_id, "p2p_pq_own_next_key_mismatch")
+    }
+
+    fn is_gauge_set(test_cluster: &TestCluster, peer_id: PeerId, name: &str) -> bool {
+        validator_node(test_cluster, peer_id).with(|node| {
+            node.prometheus_metrics_for_testing()
+                .into_iter()
+                .find(|family| family.name() == name)
+                .unwrap()
+                .get_metric()[0]
+                .get_gauge()
+                .value()
+                == 1.0
+        })
     }
 
     fn connected_p2p_peers(test_cluster: &TestCluster, peer_id: PeerId) -> Vec<PeerId> {
@@ -318,33 +375,29 @@ mod p2p_pq_auth {
     }
 
     /// Waits until the validators in `connected` are all connected to each other on the p2p
-    /// network, then asserts that no validator is connected to one in `refused`.
+    /// network and no validator is connected to one in `refused`. Connections from before the
+    /// keys changed can take a moment to drop.
     async fn wait_for_p2p_validator_connections(
         test_cluster: &TestCluster,
         connected: &[PeerId],
         refused: &[PeerId],
     ) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            while !connected.iter().all(|peer_id| {
+            while !(connected.iter().all(|peer_id| {
                 let peers = connected_p2p_peers(test_cluster, *peer_id);
                 connected
                     .iter()
                     .all(|other| other == peer_id || peers.contains(other))
-            }) {
+                    && refused.iter().all(|other| !peers.contains(other))
+            }) && refused.iter().all(|peer_id| {
+                let peers = connected_p2p_peers(test_cluster, *peer_id);
+                connected.iter().all(|other| !peers.contains(other))
+            })) {
                 sleep(Duration::from_secs(1)).await;
             }
         })
         .await
-        .expect("validators with matching keys did not connect on the p2p network");
-        for peer_id in connected.iter().chain(refused) {
-            let peers = connected_p2p_peers(test_cluster, *peer_id);
-            for other in refused {
-                assert!(
-                    other == peer_id || !peers.contains(other),
-                    "{peer_id} is connected to {other}, whose key does not match its record"
-                );
-            }
-        }
+        .expect("the p2p connections do not match the keys on record");
     }
 
     /// The full node gets checkpoints through state sync, and randomness needs the p2p network
@@ -385,10 +438,16 @@ mod p2p_pq_auth {
 
         let recorded: Vec<_> = validators
             .iter()
-            .map(|(peer_id, keypair)| (*peer_id, Some(auth_public_key(keypair))))
+            .map(|(peer_id, keypair)| (*peer_id, vec![auth_public_key(keypair)]))
             .collect();
         assert_p2p_auth_keys(&test_cluster, &recorded);
         wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+
+        restart_validator(&test_cluster, peer_ids[0]).await;
+        assert_p2p_auth_keys(&test_cluster, &recorded);
+        assert!(!own_key_mismatch(&test_cluster, peer_ids[0]));
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+
         assert_p2p_liveness(&test_cluster).await;
         assert_p2p_auth_keys(&test_cluster, &recorded);
 
@@ -399,8 +458,9 @@ mod p2p_pq_auth {
         assert_p2p_liveness(&test_cluster).await;
     }
 
-    /// A validator whose key on record is not its `pq-network-key` is refused on the p2p network,
-    /// and the rest of the network stays live.
+    /// A validator that registers a key other than its `pq-network-key` reports it in the epoch
+    /// before the key takes effect. From the next epoch on it is refused on the p2p network, and the
+    /// rest of the network stays live.
     #[sim_test]
     async fn p2p_refuses_validator_whose_network_key_does_not_match_record() {
         let _guard = enable_p2p_pq_auth(true);
@@ -413,13 +473,20 @@ mod p2p_pq_auth {
         for (peer_id, keypair) in &validators[1..] {
             register_network_key(&test_cluster, *peer_id, keypair).await;
         }
+        // Longer than the interval of the check, so every node has seen the registered keys.
+        sleep(Duration::from_secs(70)).await;
+        for (peer_id, _) in &validators {
+            let mismatch = own_next_key_mismatch(&test_cluster, *peer_id);
+            assert_eq!(mismatch, *peer_id == mismatched, "{peer_id}");
+            assert!(!own_key_mismatch(&test_cluster, *peer_id));
+        }
         test_cluster.trigger_reconfiguration().await;
 
-        let mut recorded = vec![(mismatched, Some(auth_public_key(&other_key)))];
+        let mut recorded = vec![(mismatched, vec![auth_public_key(&other_key)])];
         recorded.extend(
             validators[1..]
                 .iter()
-                .map(|(peer_id, keypair)| (*peer_id, Some(auth_public_key(keypair)))),
+                .map(|(peer_id, keypair)| (*peer_id, vec![auth_public_key(keypair)])),
         );
         assert_p2p_auth_keys(&test_cluster, &recorded);
         let matching: Vec<_> = validators[1..]
@@ -429,44 +496,258 @@ mod p2p_pq_auth {
         wait_for_p2p_validator_connections(&test_cluster, &matching, &[mismatched]).await;
 
         for (peer_id, _) in &validators {
-            let mismatch = validator_node(&test_cluster, *peer_id).with(|node| {
-                node.prometheus_metrics_for_testing()
-                    .into_iter()
-                    .find(|family| family.name() == "p2p_pq_own_key_mismatch")
-                    .unwrap()
-                    .get_metric()[0]
-                    .get_gauge()
-                    .value()
-            });
-            assert_eq!(
-                mismatch,
-                (*peer_id == mismatched) as i64 as f64,
-                "{peer_id}"
-            );
+            let mismatch = own_key_mismatch(&test_cluster, *peer_id);
+            assert_eq!(mismatch, *peer_id == mismatched, "{peer_id}");
         }
 
+        restart_validator(&test_cluster, mismatched).await;
+        assert_p2p_auth_keys(&test_cluster, &recorded);
+        for (peer_id, _) in &validators {
+            let mismatch = own_key_mismatch(&test_cluster, *peer_id);
+            assert_eq!(mismatch, *peer_id == mismatched, "{peer_id}");
+        }
+        // Long enough for the restarted validator to dial its peers.
+        sleep(Duration::from_secs(20)).await;
+        wait_for_p2p_validator_connections(&test_cluster, &matching, &[mismatched]).await;
+
         // Without the p2p network the refused validator gets neither the randomness of the other
-        // validators nor their checkpoints, so it falls behind once a transaction uses randomness.
+        // validators nor their checkpoints, so it stops building checkpoints at the first
+        // randomness round of the epoch.
         // The other validators hold a quorum and reach the next epoch without it.
         execute_randomness_transaction(&test_cluster).await;
-        let epoch = test_cluster
-            .fullnode_handle
-            .sui_node
-            .with(|node| node.state().epoch_store_for_testing().epoch());
-        for peer_id in &matching {
-            validator_node(&test_cluster, *peer_id)
+        reconfigure_with(&test_cluster, &matching).await;
+    }
+
+    /// Closes the epoch on the validators in `live`, which hold a quorum, and waits until they and
+    /// the full node are in the next one.
+    async fn reconfigure_with(test_cluster: &TestCluster, live: &[PeerId]) {
+        let epoch = node_epoch(&test_cluster.fullnode_handle.sui_node);
+        for peer_id in live {
+            validator_node(test_cluster, *peer_id)
                 .with_async(|node| async move { node.close_epoch_for_testing().await.unwrap() })
                 .await;
         }
-        let live_nodes = matching
+        let live_nodes = live
             .iter()
-            .map(|peer_id| validator_node(&test_cluster, *peer_id))
+            .map(|peer_id| validator_node(test_cluster, *peer_id))
             .chain([test_cluster.fullnode_handle.sui_node.clone()]);
         for node in live_nodes {
-            test_cluster
-                .wait_for_epoch_on_node(&node, Some(epoch + 1), Duration::from_secs(120))
-                .await;
+            wait_for_epoch(&node, epoch + 1).await;
         }
+    }
+
+    /// Polls, because a node announces the epoch change before it swaps in the new epoch store. A
+    /// subscriber that starts in between misses it.
+    async fn wait_for_epoch(node: &SuiNodeHandle, epoch: u64) {
+        tokio::time::timeout(Duration::from_secs(900), async {
+            while node_epoch(node) < epoch {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the node did not reach epoch {epoch}"));
+    }
+
+    fn node_epoch(node: &SuiNodeHandle) -> u64 {
+        node.with(|node| node.state().epoch_store_for_testing().epoch())
+    }
+
+    const ROTATION_EPOCH_DURATION: Duration = Duration::from_secs(240);
+
+    /// A cluster in the epoch in which the first of `validators` moves to its next key. Also
+    /// returns the old and the new key of that validator, and when the epoch started.
+    async fn cluster_in_rotation_epoch() -> (
+        TestCluster,
+        Vec<PeerId>,
+        AuthPublicKey,
+        AuthPublicKey,
+        Instant,
+    ) {
+        let (test_cluster, validators, new_key) = cluster_before_rotation_epoch().await;
+        let peer_ids: Vec<_> = validators.iter().map(|(peer_id, _)| *peer_id).collect();
+        test_cluster.trigger_reconfiguration().await;
+        let epoch_start = Instant::now();
+
+        let old_key = auth_public_key(&validators[0].1);
+        (test_cluster, peer_ids, old_key, new_key, epoch_start)
+    }
+
+    /// A cluster in which every validator has its key on record, and the first one has its next key
+    /// registered for the next epoch. Also returns that key.
+    async fn cluster_before_rotation_epoch()
+    -> (TestCluster, Vec<(PeerId, MLDSA44KeyPair)>, AuthPublicKey) {
+        let test_cluster =
+            cluster_with_pq_network_keys_and_epoch_duration(Some(ROTATION_EPOCH_DURATION)).await;
+        let validators = validator_peer_ids_and_pq_keys(&test_cluster);
+        for (peer_id, keypair) in &validators {
+            register_network_key(&test_cluster, *peer_id, keypair).await;
+        }
+        test_cluster.trigger_reconfiguration().await;
+
+        let rotated = validators[0].0;
+        let new_key = next_network_key(&test_cluster, rotated);
+        register_network_key(&test_cluster, rotated, &new_key).await;
+        (test_cluster, validators, auth_public_key(&new_key))
+    }
+
+    /// Makes the validators other than `peer_id` take only `key` from it.
+    fn hold_to_one_key(
+        test_cluster: &TestCluster,
+        peer_ids: &[PeerId],
+        peer_id: PeerId,
+        key: &AuthPublicKey,
+    ) {
+        for other in peer_ids.iter().filter(|other| **other != peer_id) {
+            validator_node(test_cluster, *other).with(|node| {
+                let known_peers = node.p2p_known_peers_for_testing();
+                let keys: Vec<_> = peer_ids
+                    .iter()
+                    .filter(|recorded| **recorded != peer_id)
+                    .flat_map(|recorded| {
+                        let keys = known_peers.auth_keys(recorded);
+                        keys.into_iter().map(|key| (*recorded, key))
+                    })
+                    .chain([(peer_id, key.clone())])
+                    .collect();
+                assert!(known_peers.set_auth_keys(keys).is_empty());
+            });
+        }
+    }
+
+    /// In the epoch in which a validator moves to a new key, peers take the old and the new one,
+    /// also after a restart. The validator moves to the new key halfway through the epoch without
+    /// a restart, so it is connected in the epoch after it, in which peers take only the new key.
+    #[sim_test]
+    async fn p2p_validator_rotates_its_network_key() {
+        let _guard = enable_p2p_pq_auth(true);
+        let (test_cluster, peer_ids, old_key, new_key, epoch_start) =
+            cluster_in_rotation_epoch().await;
+        let (rotated, others) = (peer_ids[0], &peer_ids[1..]);
+
+        let overlap = [(rotated, vec![new_key.clone(), old_key.clone()])];
+        assert_p2p_auth_keys(&test_cluster, &overlap);
+        assert!(!own_key_mismatch(&test_cluster, rotated));
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+
+        restart_validator(&test_cluster, others[0]).await;
+        assert_node_p2p_auth_keys(&validator_node(&test_cluster, others[0]), &overlap);
+        restart_validator(&test_cluster, rotated).await;
+        assert_node_p2p_auth_keys(&validator_node(&test_cluster, rotated), &overlap);
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+
+        // Peers that take one of the keys show which one the validator uses.
+        hold_to_one_key(&test_cluster, &peer_ids, rotated, &old_key);
+        sleep(Duration::from_secs(5)).await;
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        assert!(epoch_start.elapsed() < ROTATION_EPOCH_DURATION / 2);
+        // The node checks its key every 10 seconds.
+        let switched = ROTATION_EPOCH_DURATION / 2 + Duration::from_secs(15);
+        sleep(switched.saturating_sub(epoch_start.elapsed())).await;
+        hold_to_one_key(&test_cluster, &peer_ids, rotated, &new_key);
+        sleep(Duration::from_secs(5)).await;
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+
+        test_cluster.trigger_reconfiguration().await;
+        assert_p2p_auth_keys(&test_cluster, &[(rotated, vec![new_key.clone()])]);
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        restart_validator(&test_cluster, rotated).await;
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+        assert_p2p_liveness(&test_cluster).await;
+    }
+
+    /// A validator that is down from the epoch of its rotation into the next one starts with peers
+    /// that take only its new key. From the middle of the epoch that it is in, it connects and
+    /// catches up.
+    #[sim_test]
+    async fn p2p_validator_that_fell_behind_in_its_rotation_epoch_catches_up() {
+        let _guard = enable_p2p_pq_auth(true);
+        let (test_cluster, peer_ids, _, new_key, epoch_start) = cluster_in_rotation_epoch().await;
+        let (rotated, others) = (peer_ids[0], &peer_ids[1..]);
+        let name = validator_node(&test_cluster, rotated).with(|node| node.state().name);
+        let epoch = node_epoch(&test_cluster.fullnode_handle.sui_node);
+
+        test_cluster.stop_node(&name);
+        reconfigure_with(&test_cluster, others).await;
+        for other in others {
+            assert_node_p2p_auth_keys(
+                &validator_node(&test_cluster, *other),
+                &[(rotated, vec![new_key.clone()])],
+            );
+        }
+
+        test_cluster.start_node(&name).await;
+        let node = validator_node(&test_cluster, rotated);
+        assert_eq!(node_epoch(&node), epoch);
+        wait_for_epoch(&node, epoch + 1).await;
+        // Before the node is late, so the switch in the middle of the epoch connected it.
+        assert!(epoch_start.elapsed() < ROTATION_EPOCH_DURATION * 3 / 2);
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+    }
+
+    /// A validator registers its `next-pq-network-key` as its first key, and is down while the
+    /// network enters the epoch in which that key takes effect. It has neither key on record and
+    /// its peers take only the registered one. It tries that key, connects and catches up.
+    #[sim_test]
+    async fn p2p_validator_behind_the_epoch_of_its_first_key_catches_up() {
+        let _guard = enable_p2p_pq_auth(true);
+        let test_cluster =
+            cluster_with_pq_network_keys_and_epoch_duration(Some(ROTATION_EPOCH_DURATION)).await;
+        let start = Instant::now();
+        let validators = validator_peer_ids_and_pq_keys(&test_cluster);
+        let peer_ids: Vec<_> = validators.iter().map(|(peer_id, _)| *peer_id).collect();
+        let (behind, others) = (peer_ids[0], &peer_ids[1..]);
+        let next_key = next_network_key(&test_cluster, behind);
+        register_network_key(&test_cluster, behind, &next_key).await;
+        for (peer_id, keypair) in &validators[1..] {
+            register_network_key(&test_cluster, *peer_id, keypair).await;
+        }
+        let name = validator_node(&test_cluster, behind).with(|node| node.state().name);
+        let epoch = node_epoch(&test_cluster.fullnode_handle.sui_node);
+
+        test_cluster.stop_node(&name);
+        reconfigure_with(&test_cluster, others).await;
+        for other in others {
+            assert_node_p2p_auth_keys(
+                &validator_node(&test_cluster, *other),
+                &[(behind, vec![auth_public_key(&next_key)])],
+            );
+        }
+
+        test_cluster.start_node(&name).await;
+        let node = validator_node(&test_cluster, behind);
+        assert_eq!(node_epoch(&node), epoch);
+        wait_for_epoch(&node, epoch + 1).await;
+        assert!(start.elapsed() < ROTATION_EPOCH_DURATION * 3 / 2);
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
+    }
+
+    /// A validator that is down from the epoch before its rotation until after the overlap epoch
+    /// has only its old key on record. Its peers take only the new one. Once it is late, it tries
+    /// that key, connects and catches up.
+    #[sim_test]
+    async fn p2p_validator_that_missed_its_rotation_epoch_catches_up() {
+        let _guard = enable_p2p_pq_auth(true);
+        let (test_cluster, validators, new_key) = cluster_before_rotation_epoch().await;
+        let peer_ids: Vec<_> = validators.iter().map(|(peer_id, _)| *peer_id).collect();
+        let (rotated, others) = (peer_ids[0], &peer_ids[1..]);
+        let name = validator_node(&test_cluster, rotated).with(|node| node.state().name);
+        let epoch = node_epoch(&test_cluster.fullnode_handle.sui_node);
+
+        test_cluster.stop_node(&name);
+        reconfigure_with(&test_cluster, others).await;
+        reconfigure_with(&test_cluster, others).await;
+        for other in others {
+            assert_node_p2p_auth_keys(
+                &validator_node(&test_cluster, *other),
+                &[(rotated, vec![new_key.clone()])],
+            );
+        }
+
+        test_cluster.start_node(&name).await;
+        let node = validator_node(&test_cluster, rotated);
+        assert_eq!(node_epoch(&node), epoch);
+        wait_for_epoch(&node, epoch + 2).await;
+        wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
     }
 
     /// With `p2p_pq_auth` off, the keys on record are not used on the p2p network.
@@ -1811,6 +2092,21 @@ fn assert_abort(effects: &TransactionEffects, module: &str, code: u64) {
     );
 }
 
+fn next_epoch_pq_network_key(
+    test_cluster: &TestCluster,
+    authority: &AuthorityName,
+) -> Option<Vec<u8>> {
+    test_cluster.fullnode_handle.sui_node.with(|node| {
+        let state = node.state();
+        state
+            .get_sui_system_state_object_for_testing()
+            .unwrap()
+            .next_epoch_pq_network_key(state.get_object_store().as_ref(), authority)
+            .unwrap()
+            .map(|pubkey| pubkey.to_bytes())
+    })
+}
+
 fn read_pq_pubkey(
     test_cluster: &TestCluster,
     address: SuiAddress,
@@ -2840,6 +3136,23 @@ async fn test_validator_candidate_pq_pubkey() {
     .await;
     assert!(effects.status().is_ok(), "{:?}", effects.status());
 
+    let network = ValidatorPqPubkeyRole::Network;
+    let network_keypair = MLDSA44KeyPair::generate(&mut rand::thread_rng());
+    let (network_pubkey, network_pop) =
+        pq_pubkey_and_proof_of_possession(&network_keypair, network, address);
+    let effects = execute_update_pq_pubkey(
+        &test_cluster,
+        &new_validator.account_key_pair,
+        CANDIDATE_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &network_pubkey,
+        &network_pop,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let authority = AuthorityName::from(new_validator.key_pair.public());
+    assert_eq!(next_epoch_pq_network_key(&test_cluster, &authority), None);
+
     // The stake is about 0.2% of the voting power, which is enough to join the committee.
     execute_add_stake_transaction(
         &mut test_cluster,
@@ -2850,6 +3163,11 @@ async fn test_validator_candidate_pq_pubkey() {
         .await
         .unwrap();
     assert!(effects.status().is_ok(), "{:?}", effects.status());
+    // The key of a candidate that is about to join takes effect in the next epoch.
+    assert_eq!(
+        next_epoch_pq_network_key(&test_cluster, &authority),
+        Some(network_pubkey.clone())
+    );
     test_cluster.trigger_reconfiguration().await;
 
     assert_eq!(
@@ -2857,6 +3175,5 @@ async fn test_validator_candidate_pq_pubkey() {
         Some(pubkey.clone())
     );
     // The epoch in which the candidate joins the committee starts with its key.
-    let authority = AuthorityName::from(new_validator.key_pair.public());
     assert_epoch_start_pq_pubkey(&test_cluster, &authority, protocol, Some(&pubkey));
 }

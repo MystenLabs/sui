@@ -78,9 +78,23 @@ pub struct NodeConfig {
     /// Post-quantum key that goes with `network-key-pair`. Keep it as safe as that key: with it,
     /// anyone who has seen this node's post-quantum cert can connect as this node wherever that
     /// cert is taken. Until peers record this key, replacing it doesn't revoke the old one:
-    /// rotating `network-key-pair` on chain does.
+    /// rotating `network-key-pair` on chain does. Once p2p peers record it, they take a replaced
+    /// key for one more epoch, unless `network-key-pair` is rotated at the same epoch change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_network_key: Option<PqNetworkKeyWithPath>,
+    /// Second post-quantum key, set to rotate `pq-network-key` on the p2p network. Set it before
+    /// the new key is registered on chain. The node shows the key that is on record for it, and
+    /// moves to the new one by itself in the epoch in which the new key takes effect. A node
+    /// that is more than half an epoch late, or has neither key on record, tries its other key too
+    /// if it cannot reach the committee.
+    /// If the epoch closes early and peers refuse the node, restart it with the new key as its only
+    /// key. After that epoch, make the new key the `pq-network-key` and remove it here.
+    ///
+    /// Consensus uses `pq-network-key` only, and takes no replaced key. Once it holds validators to
+    /// the keys on record, swap the two keys and restart when the new key takes effect. The p2p
+    /// network works with either order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pq_network_key: Option<PqNetworkKeyWithPath>,
 
     pub db_path: PathBuf,
     #[serde(default = "default_grpc_address")]
@@ -1162,11 +1176,15 @@ impl NodeConfig {
     }
 
     pub fn pq_network_key(&self) -> Option<consensus_config::PqNetworkKey> {
-        self.pq_network_key.as_ref().map(|key| match key {
-            PqNetworkKeyWithPath::MlDsa44(seed) => {
-                consensus_config::PqNetworkKey::MlDsa44(seed.seed())
-            }
-        })
+        self.pq_network_key
+            .as_ref()
+            .map(PqNetworkKeyWithPath::network_key)
+    }
+
+    pub fn next_pq_network_key(&self) -> Option<consensus_config::PqNetworkKey> {
+        self.next_pq_network_key
+            .as_ref()
+            .map(PqNetworkKeyWithPath::network_key)
     }
 
     pub fn protocol_public_key(&self) -> AuthorityPublicKeyBytes {
@@ -2156,6 +2174,14 @@ pub enum PqNetworkKeyWithPath {
     MlDsa44(SeedWithPath),
 }
 
+impl PqNetworkKeyWithPath {
+    fn network_key(&self) -> consensus_config::PqNetworkKey {
+        match self {
+            Self::MlDsa44(seed) => consensus_config::PqNetworkKey::MlDsa44(seed.seed()),
+        }
+    }
+}
+
 // By hand so the seed never gets printed: the admin endpoint returns the node config's Debug.
 impl std::fmt::Debug for PqNetworkKeyWithPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2599,6 +2625,18 @@ mod tests {
                 .unwrap()
                 .contains("pq-network-key")
         );
+    }
+
+    #[test]
+    fn next_pq_network_key_yaml() {
+        let config = fullnode_template_with(&format!(
+            "next-pq-network-key:\n  ml-dsa-44:\n    value: {PQ_SEED}\n"
+        ));
+        assert_eq!(pq_seed(&config), None);
+        let Some(PqNetworkKey::MlDsa44(seed)) = config.next_pq_network_key() else {
+            panic!("the next key is not read");
+        };
+        assert_eq!(seed, super::decode_seed(PQ_SEED).unwrap());
     }
 
     #[test]

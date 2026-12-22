@@ -515,7 +515,6 @@ pub(crate) fn get_validator_pq_public_keys(
 /// Reads the post-quantum public key that the validator with `metadata` uses for `role`. `None`
 /// means that the validator registered no key for `role`, or that this binary cannot parse the
 /// stored key.
-#[cfg(feature = "testing")]
 pub fn get_validator_pq_public_key(
     object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
@@ -526,7 +525,6 @@ pub fn get_validator_pq_public_key(
 
 /// Reads the post-quantum public key that the validator with `metadata` staged for `role`. The
 /// validator does not use this key before the next epoch.
-#[cfg(feature = "testing")]
 pub fn get_validator_next_epoch_pq_public_key(
     object_store: &dyn ObjectStore,
     metadata: &ValidatorMetadataV1,
