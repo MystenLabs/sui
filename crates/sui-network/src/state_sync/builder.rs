@@ -102,6 +102,14 @@ where
                 )),
             );
         }
+        if let Some(limit) = state_sync_config.get_checkpoint_pq_signatures_rate_limit {
+            state_sync_server = state_sync_server.add_layer_for_get_checkpoint_pq_signatures(
+                InboundRequestLayer::new(rate_limit::RateLimitLayer::new(
+                    governor::Quota::per_second(limit),
+                    rate_limit::WaitMode::Block,
+                )),
+            );
+        }
         if let Some(limit) = state_sync_config.get_checkpoint_contents_rate_limit {
             state_sync_server = state_sync_server.add_layer_for_get_checkpoint_contents(
                 InboundRequestLayer::new(rate_limit::RateLimitLayer::new(
@@ -162,6 +170,7 @@ where
             peers: HashMap::new(),
             unprocessed_checkpoints: HashMap::new(),
             sequence_number_to_digest: HashMap::new(),
+            unprocessed_pq_signatures: HashMap::new(),
             scores: HashMap::new(),
             wait_interval_when_no_peer_to_sync_content: config
                 .wait_interval_when_no_peer_to_sync_content(),
@@ -250,6 +259,7 @@ where
                 sync_checkpoint_from_archive_task: None,
                 archive_config,
                 discovery_sender,
+                pq_committees: Default::default(),
             },
             handle,
         )

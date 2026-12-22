@@ -56,7 +56,7 @@ use rand::Rng;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -64,13 +64,14 @@ use std::{
 use sui_config::p2p::StateSyncConfig;
 use sui_types::{
     base_types::VerifiedExecutionData,
-    committee::Committee,
+    committee::{Committee, EpochId},
     digests::CheckpointDigest,
     messages_checkpoint::{
-        CertifiedCheckpointSummary as Checkpoint, CheckpointContents, CheckpointSequenceNumber,
-        EndOfEpochData, VerifiedCheckpoint, VerifiedCheckpointContents,
-        VersionedFullCheckpointContents,
+        CertifiedCheckpointSummary as Checkpoint, CheckpointCommitment, CheckpointContents,
+        CheckpointSequenceNumber, EndOfEpochData, PqCertifiedCheckpointSummary, VerifiedCheckpoint,
+        VerifiedCheckpointContents, VersionedFullCheckpointContents,
     },
+    pq_sign_info::{PqCommittee, PqQuorumSignInfo},
     storage::WriteStore,
 };
 use tap::Pipe;
@@ -466,6 +467,9 @@ struct PeerHeights {
     peers: HashMap<PeerId, PeerStateSyncInfo>,
     unprocessed_checkpoints: HashMap<CheckpointDigest, Checkpoint>,
     sequence_number_to_digest: HashMap<CheckpointSequenceNumber, CheckpointDigest>,
+    /// Post-quantum signatures fetched for the summaries in `unprocessed_checkpoints` and not yet
+    /// verified, with the peer that served each.
+    unprocessed_pq_signatures: HashMap<CheckpointSequenceNumber, (PqQuorumSignInfo, PeerId)>,
     scores: HashMap<PeerId, PeerScore>,
 
     wait_interval_when_no_peer_to_sync_content: Duration,
@@ -592,6 +596,8 @@ impl PeerHeights {
             .retain(|_digest, checkpoint| *checkpoint.sequence_number() > sequence_number);
         self.sequence_number_to_digest
             .retain(|&s, _digest| s > sequence_number);
+        self.unprocessed_pq_signatures
+            .retain(|&s, _signatures| s > sequence_number);
     }
 
     /// Inserts a checkpoint into the unprocessed checkpoints store.
@@ -626,7 +632,32 @@ impl PeerHeights {
         if let Some(checkpoint) = self.unprocessed_checkpoints.remove(digest) {
             self.sequence_number_to_digest
                 .remove(checkpoint.sequence_number());
+            self.unprocessed_pq_signatures
+                .remove(checkpoint.sequence_number());
         }
+    }
+
+    pub fn insert_pq_signatures(
+        &mut self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: PqQuorumSignInfo,
+        peer_id: PeerId,
+    ) {
+        self.unprocessed_pq_signatures
+            .insert(sequence_number, (signatures, peer_id));
+    }
+
+    /// Removes the unverified post-quantum signatures that `peer_id` served.
+    pub fn remove_pq_signatures_from(&mut self, peer_id: PeerId) {
+        self.unprocessed_pq_signatures
+            .retain(|_sequence_number, (_signatures, served_by)| *served_by != peer_id);
+    }
+
+    pub fn get_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<&(PqQuorumSignInfo, PeerId)> {
+        self.unprocessed_pq_signatures.get(&sequence_number)
     }
 
     pub fn get_checkpoint_by_sequence_number(
@@ -962,12 +993,39 @@ struct StateSyncEventLoop<S> {
     sync_checkpoint_from_archive_task: Option<AbortHandle>,
     archive_config: Option<ArchiveReaderConfig>,
     discovery_sender: Option<crate::discovery::Sender>,
+    pq_committees: Arc<Mutex<PqCommittees>>,
 }
 
 impl<S> StateSyncEventLoop<S>
 where
     S: WriteStore + Clone + Send + Sync + 'static,
 {
+    /// Starts the loop that syncs checkpoint contents from the archive, unless post-quantum
+    /// certificates are required.
+    fn maybe_start_archive_sync_task(&mut self) {
+        // TODO: Consider switching to sync from archive only on startup.
+        // Right now because the peer set is fixed at startup, a node may eventually
+        // end up with peers who have all purged their local state. In such a scenario it will be
+        // stuck until restart when it ends up with a different set of peers. Once the discovery
+        // mechanism can dynamically identify and connect to other peers on the network, we will rely
+        // on sync from archive as a fall back.
+        // The archive has no post-quantum certificates, and archive sync advances the highest
+        // verified checkpoint.
+        if self.config.require_pq_checkpoint_certificates() {
+            info!("Not syncing from the archive, because post-quantum certificates are required");
+        } else {
+            let task = sync_checkpoint_contents_from_archive(
+                self.network.clone(),
+                self.archive_config.clone(),
+                self.store.clone(),
+                self.peer_heights.clone(),
+                self.metrics.clone(),
+            );
+            let task_handle = self.tasks.spawn(task);
+            self.sync_checkpoint_from_archive_task = Some(task_handle);
+        }
+    }
+
     // Note: A great deal of care is taken to ensure that all event handlers are non-asynchronous
     // and that the only "await" points are from the select macro picking which event to handle.
     // This ensures that the event loop is able to process events at a high speed and reduce the
@@ -1015,22 +1073,7 @@ where
         let task_handle = self.tasks.spawn(task);
         self.sync_checkpoint_contents_task = Some(task_handle);
 
-        // Start archive based checkpoint content sync loop.
-        // TODO: Consider switching to sync from archive only on startup.
-        // Right now because the peer set is fixed at startup, a node may eventually
-        // end up with peers who have all purged their local state. In such a scenario it will be
-        // stuck until restart when it ends up with a different set of peers. Once the discovery
-        // mechanism can dynamically identify and connect to other peers on the network, we will rely
-        // on sync from archive as a fall back.
-        let task = sync_checkpoint_contents_from_archive(
-            self.network.clone(),
-            self.archive_config.clone(),
-            self.store.clone(),
-            self.peer_heights.clone(),
-            self.metrics.clone(),
-        );
-        let task_handle = self.tasks.spawn(task);
-        self.sync_checkpoint_from_archive_task = Some(task_handle);
+        self.maybe_start_archive_sync_task();
 
         // Start main loop.
         loop {
@@ -1323,18 +1366,30 @@ where
                 self.config.pinned_checkpoints.clone(),
                 self.config.checkpoint_header_download_concurrency(),
                 self.config.timeout(),
+                self.config.require_pq_checkpoint_certificates(),
+                self.pq_committees.clone(),
                 limited_target,
             )
-            .map(move |result| match result {
-                Ok(()) => {
-                    // If we limited the sync range, immediately trigger
-                    // another sync to continue catching up.
-                    if was_limited && let Some(sender) = weak_sender.upgrade() {
-                        let _ = sender.try_send(StateSyncMessage::StartSyncJob);
+            .then(move |result| async move {
+                match result {
+                    Ok(()) => {
+                        // If we limited the sync range, immediately trigger
+                        // another sync to continue catching up.
+                        if was_limited && let Some(sender) = weak_sender.upgrade() {
+                            let _ = sender.try_send(StateSyncMessage::StartSyncJob);
+                        }
                     }
-                }
-                Err(e) => {
-                    debug!("error syncing checkpoint {e}");
+                    Err(e) => {
+                        debug!("error syncing checkpoint {e:#}");
+                        if e.is::<PqCertificateFailure>() {
+                            // Wakes the event loop so that contents sync starts for the
+                            // checkpoints this job verified. No job starts while this one runs.
+                            if let Some(sender) = weak_sender.upgrade() {
+                                let _ = sender.try_send(StateSyncMessage::StartSyncJob);
+                            }
+                            tokio::time::sleep(PQ_CERTIFICATE_RETRY_DELAY).await;
+                        }
+                    }
                 }
             });
             let task_handle = self.tasks.spawn(task);
@@ -1622,6 +1677,8 @@ async fn sync_to_checkpoint<S>(
     pinned_checkpoints: Vec<(CheckpointSequenceNumber, CheckpointDigest)>,
     checkpoint_header_download_concurrency: usize,
     timeout: Duration,
+    require_pq_certificates: bool,
+    pq_committees: Arc<Mutex<PqCommittees>>,
     target_sequence_number: CheckpointSequenceNumber,
 ) -> Result<()>
 where
@@ -1645,14 +1702,38 @@ where
         peer_heights.clone(),
         PeerCheckpointRequestType::Summary,
     );
+    // Certificates are pruned with checkpoint contents, so peers are chosen by content range.
+    let pq_peer_balancer = require_pq_certificates.then(|| {
+        PeerBalancer::new(
+            &network,
+            peer_heights.clone(),
+            PeerCheckpointRequestType::Content,
+        )
+    });
+    let pq_unavailable = Mutex::new(HashMap::new());
+    // This is the epoch of the checkpoint after the highest verified one. Its committee is known.
+    let next_epoch = if current.end_of_epoch_data.is_some() {
+        current.epoch() + 1
+    } else {
+        current.epoch()
+    };
+    let next_epoch_has_pq_committee =
+        require_pq_certificates && may_have_pq_committee(&store, &pq_committees, false, next_epoch);
     // range of the next sequence_numbers to fetch
     let mut request_stream = (current.sequence_number().checked_add(1).unwrap()
         ..=target_sequence_number)
         .map(|next| {
             let peers = peer_balancer.clone().with_checkpoint(next);
+            let pq_peers = pq_peer_balancer
+                .clone()
+                .map(|balancer| balancer.with_checkpoint(next));
+            let pq_committees = &pq_committees;
+            let pq_unavailable = &pq_unavailable;
             let peer_heights = peer_heights.clone();
+            let pq_peer_heights = peer_heights.clone();
             let pinned_checkpoints = &pinned_checkpoints;
-            async move {
+            let store = &store;
+            let summary = async move {
                 if let Some(checkpoint) = peer_heights
                     .read()
                     .unwrap()
@@ -1735,76 +1816,371 @@ where
                     return (Some(checkpoint), next, Some(peer_id));
                 }
                 (None, next, None)
+            };
+            async move {
+                let (checkpoint, next, peer_id) = summary.await;
+                let pq_signatures = match (&checkpoint, pq_peers) {
+                    (Some(checkpoint), Some(pq_peers))
+                        if pinned_checkpoints
+                            .binary_search_by_key(&next, |(seq_num, _digest)| *seq_num)
+                            .is_err()
+                            && may_have_pq_committee(
+                                store,
+                                pq_committees,
+                                next_epoch_has_pq_committee,
+                                checkpoint.epoch(),
+                            ) =>
+                    {
+                        match fetch_pq_signatures(
+                            pq_peers,
+                            &pq_peer_heights,
+                            pq_unavailable,
+                            next,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Some((signatures, peer_id)) => PqSignatures::Found(signatures, peer_id),
+                            None => PqSignatures::NotFound,
+                        }
+                    }
+                    _ => PqSignatures::NotFetched,
+                };
+                (checkpoint, next, peer_id, pq_signatures)
             }
         })
         .pipe(futures::stream::iter)
         .buffered(checkpoint_header_download_concurrency);
 
-    while let Some((maybe_checkpoint, next, maybe_peer_id)) = request_stream.next().await {
-        assert_eq!(
-            current
-                .sequence_number()
-                .checked_add(1)
-                .expect("exhausted u64"),
-            next
-        );
-
-        // Verify the checkpoint
-        let checkpoint = 'cp: {
-            let checkpoint = maybe_checkpoint.ok_or_else(|| {
-                anyhow::anyhow!("no peers were able to help sync checkpoint {next}")
-            })?;
-            // Skip verification for manually pinned checkpoints.
-            if pinned_checkpoints
-                .binary_search_by_key(checkpoint.sequence_number(), |(seq_num, _digest)| *seq_num)
-                .is_ok()
-            {
-                break 'cp VerifiedCheckpoint::new_unchecked(checkpoint);
-            }
-            match verify_checkpoint(&current, &store, checkpoint) {
-                Ok(verified_checkpoint) => verified_checkpoint,
-                Err(checkpoint) => {
-                    let mut peer_heights = peer_heights.write().unwrap();
-                    // Remove the checkpoint from our temporary store so that we can try querying
-                    // another peer for a different one
-                    peer_heights.remove_checkpoint(checkpoint.digest());
-
-                    // Mark peer as not on the same chain as us
-                    if let Some(peer_id) = maybe_peer_id {
-                        peer_heights.mark_peer_as_not_on_same_chain(peer_id);
-                    }
-
-                    return Err(anyhow::anyhow!(
-                        "unable to verify checkpoint {checkpoint:?}"
-                    ));
-                }
-            }
-        };
-
-        debug!(checkpoint_seq = ?checkpoint.sequence_number(), "verified checkpoint summary");
-        if let Some((checkpoint_summary_age_metric, checkpoint_summary_age_metric_deprecated)) =
-            metrics.checkpoint_summary_age_metrics()
+    // Run the loop in a block so that the summary cache is cleaned up on every exit, including
+    // failed jobs, which are routine while post-quantum certificates are missing.
+    let result: Result<()> = async {
+        while let Some((maybe_checkpoint, next, maybe_peer_id, pq_signatures)) =
+            request_stream.next().await
         {
-            checkpoint.report_checkpoint_age(
-                checkpoint_summary_age_metric,
-                checkpoint_summary_age_metric_deprecated,
+            assert_eq!(
+                current
+                    .sequence_number()
+                    .checked_add(1)
+                    .expect("exhausted u64"),
+                next
             );
+
+            // Verify the checkpoint
+            let (checkpoint, pinned) = 'cp: {
+                let checkpoint = maybe_checkpoint.ok_or_else(|| {
+                    anyhow::anyhow!("no peers were able to help sync checkpoint {next}")
+                })?;
+                // Skip verification for manually pinned checkpoints.
+                if pinned_checkpoints
+                    .binary_search_by_key(checkpoint.sequence_number(), |(seq_num, _digest)| {
+                        *seq_num
+                    })
+                    .is_ok()
+                {
+                    break 'cp (VerifiedCheckpoint::new_unchecked(checkpoint), true);
+                }
+                match verify_checkpoint(&current, &store, checkpoint) {
+                    Ok(verified_checkpoint) => (verified_checkpoint, false),
+                    Err(checkpoint) => {
+                        let mut peer_heights = peer_heights.write().unwrap();
+                        // Remove the checkpoint from our temporary store so that we can try querying
+                        // another peer for a different one
+                        peer_heights.remove_checkpoint(checkpoint.digest());
+
+                        // Mark peer as not on the same chain as us
+                        if let Some(peer_id) = maybe_peer_id {
+                            peer_heights.mark_peer_as_not_on_same_chain(peer_id);
+                        }
+
+                        return Err(anyhow::anyhow!(
+                            "unable to verify checkpoint {checkpoint:?}"
+                        ));
+                    }
+                }
+            };
+
+            if require_pq_certificates && !pinned {
+                verify_pq_certificate(
+                    &store,
+                    &peer_heights,
+                    &pq_committees,
+                    &checkpoint,
+                    pq_signatures,
+                )
+                .map_err(|e| e.context(PqCertificateFailure(next)))?;
+            }
+
+            debug!(checkpoint_seq = ?checkpoint.sequence_number(), "verified checkpoint summary");
+            if let Some((checkpoint_summary_age_metric, checkpoint_summary_age_metric_deprecated)) =
+                metrics.checkpoint_summary_age_metrics()
+            {
+                checkpoint.report_checkpoint_age(
+                    checkpoint_summary_age_metric,
+                    checkpoint_summary_age_metric_deprecated,
+                );
+            }
+
+            // Insert the newly verified checkpoint into our store, which will bump our highest
+            // verified checkpoint watermark as well.
+            store
+                .insert_checkpoint(&checkpoint)
+                .expect("store operation should not fail");
+
+            current = checkpoint;
         }
-
-        // Insert the newly verified checkpoint into our store, which will bump our highest
-        // verified checkpoint watermark as well.
-        store
-            .insert_checkpoint(&checkpoint)
-            .expect("store operation should not fail");
-
-        current = checkpoint;
+        Ok(())
     }
+    .await;
 
     peer_heights
         .write()
         .unwrap()
         .cleanup_old_checkpoints(*current.sequence_number());
 
+    result
+}
+
+/// Post-quantum committee facts derived from verified checkpoints in the store, kept across sync
+/// jobs.
+#[derive(Default)]
+pub(super) struct PqCommittees {
+    /// Whether each epoch has a post-quantum committee.
+    has_committee: HashMap<EpochId, bool>,
+    /// The committee of the most recent epoch that a certificate was verified in.
+    committee: Option<(EpochId, Option<Arc<PqCommittee>>)>,
+}
+
+/// Returns whether the epoch may have a post-quantum committee, which is committed to by the last
+/// checkpoint of the previous epoch. When that checkpoint is not in the store yet, this returns
+/// `if_unknown`, which is whether the epoch of the checkpoint after the highest verified one has a
+/// committee, because once an epoch has a committee every later epoch is assumed to have one. The
+/// first epoch with a committee therefore fails one sync job for lack of certificates. Answers
+/// from a stored checkpoint are cached in `committees`.
+fn may_have_pq_committee<S: WriteStore>(
+    store: &S,
+    committees: &Mutex<PqCommittees>,
+    if_unknown: bool,
+    epoch: EpochId,
+) -> bool {
+    let Some(previous_epoch) = epoch.checked_sub(1) else {
+        return false;
+    };
+    if let Some(has_committee) = committees.lock().unwrap().has_committee.get(&epoch) {
+        return *has_committee;
+    }
+    let Some(checkpoint) = store.get_epoch_last_checkpoint(previous_epoch) else {
+        return if_unknown;
+    };
+    let has_committee = checkpoint.end_of_epoch_data.as_ref().is_some_and(|data| {
+        data.epoch_commitments
+            .iter()
+            .any(|c| matches!(c, CheckpointCommitment::PQCommittee(_)))
+    });
+    committees
+        .lock()
+        .unwrap()
+        .has_committee
+        .insert(epoch, has_committee);
+    has_committee
+}
+
+/// Returns the post-quantum committee of `epoch`, or `None` if the epoch has none. The last
+/// checkpoint of the previous epoch must be verified and in the store.
+fn pq_committee_for_epoch<S: WriteStore>(
+    store: &S,
+    committees: &Mutex<PqCommittees>,
+    epoch: EpochId,
+) -> Result<Option<Arc<PqCommittee>>> {
+    let mut committees = committees.lock().unwrap();
+    if let Some((cached_epoch, committee)) = &committees.committee
+        && *cached_epoch == epoch
+    {
+        return Ok(committee.clone());
+    }
+    let Some(previous_epoch) = epoch.checked_sub(1) else {
+        return Ok(None);
+    };
+    let last_checkpoint = store
+        .get_epoch_last_checkpoint(previous_epoch)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the last checkpoint of epoch {previous_epoch} is not in the store, so the \
+                 post-quantum committee of epoch {epoch} is unknown"
+            )
+        })?;
+    let committee = last_checkpoint.next_epoch_pq_committee()?.map(Arc::new);
+    committees.committee = Some((epoch, committee.clone()));
+    Ok(committee)
+}
+
+/// The outcome of fetching the post-quantum signatures of a checkpoint.
+enum PqSignatures {
+    /// The fetch stage did not ask for them, because the checkpoint is pinned or its epoch was
+    /// not known to have a post-quantum committee.
+    NotFetched,
+    /// No peer served them.
+    NotFound,
+    /// Signatures that have not been verified, with the peer that served them.
+    Found(PqQuorumSignInfo, PeerId),
+}
+
+/// Returns the post-quantum signatures of a checkpoint from the cache in `peer_heights`, or else
+/// asks `peers` in turn and caches and returns the first signatures served, with the peer that
+/// served them. The cache keeps signatures that a failed job fetched past the checkpoint it
+/// failed at, as for summaries.
+///
+/// `unavailable` holds, for each peer, the lowest sequence number in this job for which the peer
+/// answered without signatures or with NotFound. The peer is not asked for later checkpoints in
+/// the job, because nodes that sync certificates store them in order; if one is skipped wrongly,
+/// the job fails at that checkpoint and a later job asks again. Without this, a job whose range has no certificates, as
+/// during an outage of certificate production, would ask every peer for every checkpoint in the
+/// range.
+///
+/// Errors and timeouts count as peer failures, as on the summary path. Peers that answer without
+/// signatures or with NotFound are not penalized. A peer that has the checkpoint may lack its
+/// certificate, because the certificate is formed after the checkpoint is certified, and because
+/// nodes that do not require certificates do not sync them. A peer on an older version lacks the
+/// route and answers NotFound.
+async fn fetch_pq_signatures(
+    peers: PeerBalancer,
+    peer_heights: &RwLock<PeerHeights>,
+    unavailable: &Mutex<HashMap<PeerId, CheckpointSequenceNumber>>,
+    sequence_number: CheckpointSequenceNumber,
+    timeout: Duration,
+) -> Option<(PqQuorumSignInfo, PeerId)> {
+    if let Some(cached) = peer_heights
+        .read()
+        .unwrap()
+        .get_pq_signatures(sequence_number)
+    {
+        return Some(cached.clone());
+    }
+    for mut peer in peers {
+        let peer_id = peer.inner().peer_id();
+        if unavailable
+            .lock()
+            .unwrap()
+            .get(&peer_id)
+            .is_some_and(|lowest| *lowest < sequence_number)
+        {
+            continue;
+        }
+        let request = Request::new(sequence_number).with_timeout(timeout);
+        let start = Instant::now();
+        let result = peer.get_checkpoint_pq_signatures(request).await;
+        let elapsed = start.elapsed();
+        match result {
+            Ok(response) => {
+                if let Some(signatures) = response.into_inner() {
+                    let size = bcs::serialized_size(&signatures)
+                        .expect("serialization should not fail")
+                        as u64;
+                    let mut peer_heights = peer_heights.write().unwrap();
+                    peer_heights.record_success(peer_id, size, elapsed);
+                    peer_heights.insert_pq_signatures(sequence_number, signatures.clone(), peer_id);
+                    return Some((signatures, peer_id));
+                }
+            }
+            Err(e) if e.status() == anemo::types::response::StatusCode::NotFound => {
+                trace!("post-quantum signatures request failed: {e:?}");
+            }
+            Err(e) => {
+                trace!("post-quantum signatures request failed: {e:?}");
+                peer_heights.write().unwrap().record_failure(peer_id);
+                continue;
+            }
+        }
+        unavailable
+            .lock()
+            .unwrap()
+            .entry(peer_id)
+            .and_modify(|lowest| *lowest = (*lowest).min(sequence_number))
+            .or_insert(sequence_number);
+    }
+    None
+}
+
+/// A sync job failed because the post-quantum certificate of a checkpoint could not be fetched
+/// or verified. Used as context on the underlying error.
+#[derive(Debug)]
+struct PqCertificateFailure(CheckpointSequenceNumber);
+
+impl std::fmt::Display for PqCertificateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no valid post-quantum certificate for checkpoint {}",
+            self.0
+        )
+    }
+}
+
+/// How long a sync job that failed for want of a post-quantum certificate waits before it ends.
+/// Certificates are formed after checkpoints are certified, so such failures are routine, and
+/// the event loop starts the next job as soon as one ends.
+const PQ_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Verifies and stores the post-quantum certificate of `checkpoint`, whose summary must already be
+/// verified, from the prefetched `signatures`. Does nothing if the epoch of the checkpoint has no
+/// post-quantum committee. An error ends the sync job, and a later job fetches the certificate
+/// again.
+fn verify_pq_certificate<S: WriteStore>(
+    store: &S,
+    peer_heights: &Arc<RwLock<PeerHeights>>,
+    pq_committees: &Mutex<PqCommittees>,
+    checkpoint: &VerifiedCheckpoint,
+    signatures: PqSignatures,
+) -> Result<()> {
+    let epoch = checkpoint.epoch();
+    let sequence_number = *checkpoint.sequence_number();
+    let committee = pq_committee_for_epoch(store, pq_committees, epoch).inspect_err(|e| {
+        // A missing or malformed committee does not clear when the job is retried.
+        warn!("cannot derive the post-quantum committee of epoch {epoch}: {e}");
+    })?;
+    let Some(committee) = committee else {
+        return Ok(());
+    };
+    let (sig_info, peer_id) = match signatures {
+        PqSignatures::Found(sig_info, peer_id) => (sig_info, peer_id),
+        PqSignatures::NotFound => {
+            return Err(anyhow::anyhow!(
+                "no peer served the post-quantum certificate of checkpoint {sequence_number}"
+            ));
+        }
+        PqSignatures::NotFetched => {
+            return Err(anyhow::anyhow!(
+                "the post-quantum certificate of checkpoint {sequence_number} was not fetched, \
+                 because the committee of epoch {epoch} was unknown when its summary arrived"
+            ));
+        }
+    };
+    let subcommittee = committee.subcommittee(sequence_number)?;
+    let certificate =
+        PqCertifiedCheckpointSummary::new_from_data_and_sig(checkpoint.data().clone(), sig_info);
+    if let Err(e) = certificate.verify_authority_signatures_sampled(&committee, &subcommittee) {
+        warn!(
+            checkpoint_seq = sequence_number,
+            ?peer_id,
+            "invalid post-quantum certificate: {e}"
+        );
+        // Honest nodes store only verified certificates, so the peer is treated like one that
+        // serves an invalid summary.
+        let mut peer_heights = peer_heights.write().unwrap();
+        peer_heights.remove_pq_signatures_from(peer_id);
+        peer_heights.mark_peer_as_not_on_same_chain(peer_id);
+        return Err(anyhow::anyhow!(
+            "invalid post-quantum certificate of checkpoint {sequence_number}"
+        ));
+    }
+
+    store
+        .insert_checkpoint_pq_signatures(sequence_number, certificate.auth_sig())
+        .expect("store operation should not fail");
+    debug!(
+        checkpoint_seq = sequence_number,
+        "verified post-quantum certificate"
+    );
     Ok(())
 }
 

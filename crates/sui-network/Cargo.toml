@@ -69,6 +69,7 @@ anemo-build.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]
+fastcrypto-pq.workspace = true
 sui-macros.workspace = true
 telemetry-subscribers.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

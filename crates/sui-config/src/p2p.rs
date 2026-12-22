@@ -186,6 +186,12 @@ pub struct StateSyncConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub get_checkpoint_contents_rate_limit: Option<NonZeroU32>,
 
+    /// Per-peer rate-limit (in requests/sec) for the GetCheckpointPqSignatures RPC.
+    ///
+    /// If unspecified, this will default to no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub get_checkpoint_pq_signatures_rate_limit: Option<NonZeroU32>,
+
     /// Per-peer inflight limit for the GetCheckpointContents RPC.
     ///
     /// If unspecified, this will default to no limit.
@@ -292,9 +298,31 @@ pub struct StateSyncConfig {
     /// are then tried one at a time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_hedge_delay_ms: Option<u64>,
+
+    /// If true, state sync advances the highest verified checkpoint past a checkpoint downloaded
+    /// from peers only after it has downloaded and verified the post-quantum certificate of that
+    /// checkpoint. This applies to every epoch whose post-quantum committee was committed to by
+    /// the last checkpoint of the previous epoch. Checkpoints of other epochs have no post-quantum
+    /// certificate. The node also stops syncing checkpoints from the archive, which has no
+    /// post-quantum certificates. Checkpoints that a node builds from consensus output, as
+    /// validators and consensus observers do, are not checked.
+    ///
+    /// Rollout requirements: an epoch's post-quantum committee must not be committed to before
+    /// validators produce certificates for that epoch, or every node with this option stops
+    /// advancing at the start of the epoch. A node with this option also needs peers that store
+    /// certificates, which are validators and other nodes with this option. Consensus observers
+    /// do not store certificates for the checkpoints they build.
+    ///
+    /// If unspecified, this will default to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_pq_checkpoint_certificates: Option<bool>,
 }
 
 impl StateSyncConfig {
+    pub fn require_pq_checkpoint_certificates(&self) -> bool {
+        self.require_pq_checkpoint_certificates.unwrap_or(false)
+    }
+
     pub fn interval_period(&self) -> Duration {
         const INTERVAL_PERIOD_MS: u64 = 5_000; // 5 seconds
 

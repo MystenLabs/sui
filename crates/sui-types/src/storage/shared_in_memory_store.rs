@@ -12,6 +12,7 @@ use crate::messages_checkpoint::{
     CheckpointContents, CheckpointSequenceNumber, VerifiedCheckpoint, VerifiedCheckpointContents,
     VersionedFullCheckpointContents,
 };
+use crate::pq_sign_info::PqQuorumSignInfo;
 use crate::storage::{ReadStore, WriteStore};
 use crate::transaction::VerifiedTransaction;
 use std::collections::HashMap;
@@ -197,6 +198,35 @@ impl WriteStore for SharedInMemoryStore {
         self.inner_mut().insert_committee(new_committee);
         Ok(())
     }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()> {
+        self.inner_mut()
+            .checkpoint_pq_signatures
+            .insert(sequence_number, signatures.clone());
+        Ok(())
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        self.inner()
+            .checkpoint_pq_signatures
+            .get(&sequence_number)
+            .cloned()
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        let inner = self.inner();
+        let sequence_number = *inner.epoch_last_checkpoint.get(&epoch)?;
+        inner
+            .get_checkpoint_by_sequence_number(sequence_number)
+            .cloned()
+    }
 }
 
 impl SharedInMemoryStore {
@@ -219,6 +249,8 @@ pub struct InMemoryStore {
     events: HashMap<TransactionDigest, TransactionEvents>,
 
     epoch_to_committee: Vec<Committee>,
+    epoch_last_checkpoint: HashMap<EpochId, CheckpointSequenceNumber>,
+    checkpoint_pq_signatures: HashMap<CheckpointSequenceNumber, PqQuorumSignInfo>,
 
     lowest_checkpoint_number: CheckpointSequenceNumber,
 }
@@ -407,6 +439,8 @@ impl InMemoryStore {
             let committee =
                 Committee::new(checkpoint.epoch().checked_add(1).unwrap(), next_committee);
             self.insert_committee(committee);
+            self.epoch_last_checkpoint
+                .insert(checkpoint.epoch(), sequence_number);
         }
 
         self.checkpoints.insert(digest, checkpoint.clone());
@@ -685,5 +719,25 @@ impl WriteStore for SingleCheckpointSharedInMemoryStore {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         self.0.insert_committee(new_committee)
+    }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()> {
+        self.0
+            .insert_checkpoint_pq_signatures(sequence_number, signatures)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        self.0.get_checkpoint_pq_signatures(sequence_number)
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        self.0.get_epoch_last_checkpoint(epoch)
     }
 }

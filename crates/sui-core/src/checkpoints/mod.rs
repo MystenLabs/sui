@@ -46,6 +46,7 @@ use sui_types::execution::ExecutionTimeObservationKey;
 use sui_types::messages_checkpoint::{
     CheckpointArtifacts, CheckpointCommitment, VersionedFullCheckpointContents,
 };
+use sui_types::pq_sign_info::PqQuorumSignInfo;
 use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
 use tokio::sync::{mpsc, watch};
 #[cfg(not(tidehunter))]
@@ -224,6 +225,10 @@ pub struct CheckpointStoreTables {
 
     /// Stores checkpoint fork detection information, including the binary version that forked.
     pub(crate) checkpoint_fork_detected: DBMap<u8, CheckpointForkInfo>,
+
+    /// Stores the verified post-quantum signatures of certified checkpoints. Entries are pruned
+    /// with checkpoint contents.
+    pub(crate) checkpoint_pq_signatures: DBMap<CheckpointSequenceNumber, PqQuorumSignInfo>,
 }
 
 #[cfg(not(tidehunter))]
@@ -350,6 +355,15 @@ impl CheckpointStoreTables {
                 "full_checkpoint_content_v2",
                 config_u64.clone().with_config(apply_relocation_filter(
                     override_dirty_keys_config.clone(),
+                    pruner_watermarks.checkpoint_id.clone(),
+                    |sequence_number: CheckpointSequenceNumber| sequence_number,
+                    true,
+                )),
+            ),
+            (
+                "checkpoint_pq_signatures",
+                config_u64.clone().with_config(apply_relocation_filter(
+                    KeySpaceConfig::default(),
                     pruner_watermarks.checkpoint_id.clone(),
                     |sequence_number: CheckpointSequenceNumber| sequence_number,
                     true,
@@ -1125,6 +1139,23 @@ impl CheckpointStore {
     ) -> Result<(), TypedStoreError> {
         self.tables.full_checkpoint_content.remove(&seq)?;
         self.tables.full_checkpoint_content_v2.remove(&seq)
+    }
+
+    pub fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<(), TypedStoreError> {
+        self.tables
+            .checkpoint_pq_signatures
+            .insert(&sequence_number, signatures)
+    }
+
+    pub fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Result<Option<PqQuorumSignInfo>, TypedStoreError> {
+        self.tables.checkpoint_pq_signatures.get(&sequence_number)
     }
 
     pub fn get_epoch_last_checkpoint(

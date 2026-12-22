@@ -32,6 +32,7 @@ use sui_types::messages_checkpoint::VerifiedCheckpointContents;
 use sui_types::messages_checkpoint::VersionedFullCheckpointContents;
 use sui_types::object::Object;
 use sui_types::object::Owner;
+use sui_types::pq_sign_info::PqQuorumSignInfo;
 use sui_types::storage::BalanceInfo;
 use sui_types::storage::BalanceIterator;
 use sui_types::storage::CoinInfo;
@@ -485,6 +486,31 @@ impl WriteStore for RocksDbStore {
             .insert_new_committee(&new_committee)
             .unwrap();
         Ok(())
+    }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<(), sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .insert_checkpoint_pq_signatures(sequence_number, signatures)
+            .map_err(Into::into)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        self.checkpoint_store
+            .get_checkpoint_pq_signatures(sequence_number)
+            .expect("db error")
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        self.checkpoint_store
+            .get_epoch_last_checkpoint(epoch)
+            .expect("db error")
     }
 }
 

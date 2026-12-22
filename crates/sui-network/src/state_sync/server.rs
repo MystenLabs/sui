@@ -17,6 +17,7 @@ use sui_types::{
         CertifiedCheckpointSummary as Checkpoint, CheckpointContents, CheckpointSequenceNumber,
         FullCheckpointContents, VerifiedCheckpoint,
     },
+    pq_sign_info::PqQuorumSignInfo,
     storage::WriteStore,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -142,6 +143,15 @@ where
         .map(VerifiedCheckpoint::into_inner);
 
         Ok(Response::new(checkpoint))
+    }
+
+    async fn get_checkpoint_pq_signatures(
+        &self,
+        request: Request<CheckpointSequenceNumber>,
+    ) -> Result<Response<Option<PqQuorumSignInfo>>, Status> {
+        Ok(Response::new(
+            self.store.get_checkpoint_pq_signatures(*request.inner()),
+        ))
     }
 
     async fn get_checkpoint_availability(
