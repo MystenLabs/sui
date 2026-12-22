@@ -168,84 +168,63 @@ async fn collect(rows: Rows) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn only_delivered_rows_earn_planning_work_during_a_stall() {
-    for (prefix, allowance) in [(0, 0), (1, 8), (4, 32), (64, 512), (576, 4096)] {
-        let mut f = Fixture::new([]).await;
-        f.client.cache = Some(Arc::new(Cache::with_limits(8 << 20, 128, 1024, 0)));
-        let k = |n: usize| Bytes::copy_from_slice(&n.to_be_bytes());
-        let burst = (prefix / PREFIX_FACTS + 1) * PREFIX_FACTS;
-        let planned = burst + allowance;
-        let end = planned + PREFIX_FACTS;
-        f.mock.insert_row(TABLE, k(prefix), [("v", key(0))]).await;
-        let mut policy = Policy::immutable(Projection::All);
-        policy.retention = Some(2);
-        policy.adjacent = Some(|a, b| {
-            usize::from_be_bytes(a.try_into().unwrap()) + 1
-                == usize::from_be_bytes(b.try_into().unwrap())
-        });
-        let scope = Scope {
-            table: TABLE.into(),
-            policy,
-            retry: Default::default(),
-            stats: Stats::default(),
+async fn a_certified_page_bypasses_registration_but_a_warm_continuation_is_joinable() {
+    for reverse in [false, true] {
+        let f = Fixture::new(1..=120).await;
+        let (lo, hi, expected) = if reverse {
+            (117, 120, [120, 119, 118])
+        } else {
+            (1, 4, [1, 2, 3])
         };
-        let refs: Vec<_> = {
-            let mut state = f.cache().shards[0].lock();
-            (0..=end)
-                .filter(|&i| i != prefix)
-                .map(|i| {
-                    let row = Row::new((k(i), vec![("v".into(), key(1))], 0), &scope.stats);
-                    let weak = Arc::downgrade(&row);
-                    state.resident.insert(&scope, row);
-                    weak
-                })
-                .collect()
-        };
-        let request =
-            f.client
-                .range_scan_request(TABLE, Included(k(0)), Included(k(end)), 0, false, None);
+        f.read(lo, hi, false, 0).await;
+        f.mock.clear_read_rows_calls().await;
+        let mut page = f.open(1, 120, reverse, 3);
+        assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 0);
+        assert_eq!(next(&mut page).await, expected[0]);
+        f.evict(lo, hi);
+        assert_eq!(collect(page).await, expected[1..]);
+        assert!(f.mock.read_rows_calls().await.is_empty());
+
+        f.read(1, 120, false, 0).await;
+        f.mock.clear_read_rows_calls().await;
+        let mut wide = f.open(1, 120, reverse, 0);
+        let mut peer = f.open(1, 120, reverse, 0);
+        assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 1);
+        assert_eq!(next(&mut wide).await, expected[0]);
+        assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 0);
+        assert_eq!(next(&mut peer).await, expected[0]);
+        assert!(f.mock.read_rows_calls().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_certified_active_row_or_gap_bypasses_registration_until_refresh_or_seal() {
+    for present in [false, true] {
+        let f = Fixture::new(present.then_some(100)).await;
+        let expected = if present { vec![100] } else { vec![] };
+        assert_eq!(collect(f.open_active(100, 90, 90)).await, expected);
+        f.mock.clear_read_rows_calls().await;
+
+        let covered = f.open_active(100, 100, 90);
+        assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 0);
+        assert_eq!(f.cache().registrations(), (0, 0));
+        assert_eq!(collect(covered).await, expected);
+        assert!(f.mock.read_rows_calls().await.is_empty());
+
         let gate = f.mock.pause_next_read_rows(None).await;
-        let mut rows = f
-            .cache()
-            .read(&f.client, TABLE, request.clone(), scope.policy.clone());
-        let mut peer = f.cache().read(&f.client, TABLE, request, scope.policy);
-        for i in 0..prefix {
-            for reader in [&mut rows, &mut peer] {
-                assert_eq!(reader.try_next().await.unwrap().unwrap().0, k(i));
-            }
-        }
-        assert_eq!(refs[burst].strong_count(), 1);
-        assert!(futures::poll!(rows.next()).is_pending());
+        let refresh = f.open_active(100, 100, 100);
         gate.wait_for_arrival().await;
-        timeout(
-            WAIT,
-            std::future::poll_fn(|cx| {
-                assert!(rows.poll_next_unpin(cx).is_pending());
-                if refs[planned - 1].strong_count() == 2 {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }),
-        )
-        .await
-        .unwrap();
-        for _ in 0..4 {
-            assert!(futures::poll!(peer.next()).is_pending());
-            assert!(futures::poll!(rows.next()).is_pending());
-        }
-        assert_eq!(refs[planned].strong_count(), 1);
-        assert_eq!(f.cache().started_scans(), 1);
-        f.cache().shards[0].lock().resident.clear();
-        assert_eq!(refs[planned].strong_count(), 0);
+        let peer = f.active_scan(100, 100, 100, true);
         gate.release();
-        for i in prefix..=planned {
-            assert_eq!(rows.try_next().await.unwrap().unwrap().0, k(i));
-        }
-        drop(rows);
-        drop(peer);
-        assert!(refs.iter().all(|row| row.strong_count() == 0));
-        assert_eq!(f.mock.read_rows_requests().await.len(), 1);
+        assert_eq!(collect(peer).await, expected);
+        assert_eq!(collect(refresh).await, expected);
+        assert_eq!(f.mock.read_rows_calls().await.len(), 1);
+
+        assert_eq!(f.read(100, 100, false, 0).await, expected);
+        let sealed = f.open(100, 100, true, 0);
+        assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 0);
+        assert_eq!(collect(sealed).await, expected);
+        assert_eq!(f.mock.read_rows_calls().await.len(), 2);
     }
 }
 
@@ -268,7 +247,7 @@ async fn a_ready_wire_result_does_not_walk_the_suffix() {
     collect(open(2, end)).await;
     f.mock.clear_read_rows_calls().await;
     let mut wide = open(1, end);
-    // The narrow subscriber supplies the wide scan's lookahead before it polls.
+    // The narrow subscriber drives the first wire before the wide scan polls.
     assert_eq!(collect(open(1, 1)).await, [1]);
     assert_eq!(next(&mut wide).await, 1);
     f.evict(end, end);
@@ -811,17 +790,12 @@ async fn a_stale_only_burst_reads_through_the_first_unexamined_boundary() {
             scope: Arc::new(scope),
             request,
         });
-        let mut plan = Plan::new(
-            query.clone(),
-            Cursor {
-                bounds,
-                left: Some(1),
-            },
-            &mut query.state(),
-            "scan_read",
-            1,
-            false,
-        );
+        let cursor = Cursor {
+            bounds,
+            left: Some(1),
+        };
+        let chunk = Chunk::read(&query, &cursor, "scan_read", 1);
+        let mut plan = Plan::commit(query, cursor, None, "scan_read", false, chunk);
         let row = plan.pull(&Weak::new()).await.unwrap().unwrap();
         assert_eq!(row.key, key(expected[0]));
         let calls = f.mock.read_rows_calls().await;
@@ -1196,21 +1170,107 @@ async fn mixed_scans_can_replace_unrelated_rows_on_a_full_shard() {
             if reverse {
                 expected.reverse();
             }
-            // Planning touches the history, so the unrelated row is the LRU
-            // victim even when it was the last row inserted.
-            f.mock.clear_read_rows_calls().await;
-            for _ in 0..2 {
-                let scan = f.cache().read(
+            // The leading miss can evict an unread hit. The current drain owns
+            // that row, but the next drain has to fetch it again.
+            let scan = || {
+                f.cache().read(
                     &f.client,
                     TABLE,
                     f.request(2, 6, reverse, 0),
                     policy.clone(),
-                );
-                assert_eq!(collect(scan).await, expected);
-            }
+                )
+            };
+            f.mock.clear_read_rows_calls().await;
+            assert_eq!(collect(scan()).await, expected);
             let calls = f.mock.read_rows_calls().await;
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].row_keys, [key(tip)]);
+
+            f.mock.clear_read_rows_calls().await;
+            assert_eq!(collect(scan()).await, expected);
+            let calls = f.mock.read_rows_calls().await;
+            if unrelated_oldest {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].row_keys, [key(if reverse { 2 } else { 3 })]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn second_chances_protect_consumed_rows_but_not_an_abandoned_suffix() {
+    for reverse in [false, true] {
+        for drain in [false, true] {
+            let f = Fixture::new(1..=5).await;
+            let (first, last) = if reverse { (3, 1) } else { (1, 3) };
+            // The two ends of the scan are the oldest eviction candidates.
+            for k in [first, last, 2, 4] {
+                f.read(k, k, false, 0).await;
+            }
+            f.cache().shards[0]
+                .lock()
+                .resident
+                .limit_to_current_weight();
+            let mut policy = Policy::immutable(Projection::All);
+            policy.retention = Some(2);
+            policy.adjacent = Some(|a, b| a[0] + 1 == b[0]);
+            let mut rows = f
+                .cache()
+                .read(&f.client, TABLE, f.request(1, 3, reverse, 0), policy);
+            assert_eq!(next(&mut rows).await, first);
+            if drain {
+                assert_eq!(collect(rows).await, [2, last]);
+            } else {
+                drop(rows);
+            }
+            f.read(5, 5, false, 0).await;
+            f.mock.clear_read_rows_calls().await;
+            assert_eq!(f.read(first, first, false, 0).await, [first]);
+            assert_eq!(f.read(last, last, false, 0).await, [last]);
+            let calls = f.mock.read_rows_calls().await;
+            if drain {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].row_keys, [key(last)]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gap_or_projected_omission_gets_a_second_chance_only_when_consumed() {
+    for omission in [false, true] {
+        for consume in [false, true] {
+            let f = Fixture::new(if omission { 1..=4 } else { 2..=4 }).await;
+            for k in 1..=3 {
+                f.read(k, k, false, 0).await;
+            }
+            f.cache().shards[0]
+                .lock()
+                .resident
+                .limit_to_current_weight();
+            let proof = if omission {
+                let mut request = f.request(1, 1, false, 0);
+                request.filter = Some(BigTableClient::column_filter(&["absent"]));
+                let mut policy = Policy::immutable(Projection::Columns(vec!["absent".into()]));
+                policy.retention = Some(2);
+                f.cache().read(&f.client, TABLE, request, policy)
+            } else {
+                f.open(1, 1, false, 0)
+            };
+            if consume {
+                assert!(collect(proof).await.is_empty());
+            } else {
+                drop(proof);
+            }
+            f.read(4, 4, false, 0).await;
+            f.mock.clear_read_rows_calls().await;
+            let expected = if omission { vec![1] } else { vec![] };
+            assert_eq!(f.read(1, 1, false, 0).await, expected);
+            assert_eq!(f.mock.read_rows_calls().await.len(), usize::from(!consume));
         }
     }
 }
@@ -1769,6 +1829,31 @@ async fn detached_after_two(f: &Fixture, hi: u8) -> Rows {
 }
 
 #[tokio::test]
+async fn a_fully_covered_resume_needs_no_registration_even_under_pressure() {
+    let mut f = Fixture::new(1..=6).await;
+    f.client.cache = Some(Arc::new(Cache::with_limits(1 << 20, 1, 1, 0)));
+    let metrics = KvMetrics::new(&prometheus::Registry::new());
+    f.client.metrics = Some(metrics.clone());
+    let slow = detached_after_two(&f, 5).await;
+    assert_eq!(f.read(4, 5, false, 0).await, [4, 5]);
+    let gate = f.mock.pause_next_read_rows(None).await;
+    let _held = f.open(6, 6, false, 0);
+    gate.wait_for_arrival().await;
+    assert_eq!(f.cache().scans.used.load(Ordering::Relaxed), 1);
+    assert_eq!(collect(slow).await, [3, 4, 5]);
+    let event = |name| {
+        metrics
+            .cache_events
+            .with_label_values(&[TABLE, "scan", "sealed", name])
+            .get()
+    };
+    assert_eq!(event("resume"), 1);
+    assert_eq!(event("unregistered"), 0);
+    assert_eq!(event("resume_read"), 0);
+    gate.release();
+}
+
+#[tokio::test]
 async fn overflowed_replay_does_not_keep_a_stalled_suffix_open() {
     let f = Fixture::new(1..=7).await;
     let mut slow = detached_after_two(&f, 7).await;
@@ -2274,7 +2359,7 @@ async fn a_page_keeps_its_evicted_boundary_without_searching_past_it() {
 }
 
 #[tokio::test]
-async fn one_lookahead_crosses_multiple_holes_and_releases_the_last_wire() {
+async fn one_wire_row_crosses_multiple_holes_and_releases_the_last_wire() {
     for reversed in [false, true] {
         let f = Fixture::new([2, 4, 6, if reversed { 1 } else { 7 }]).await;
         for n in [2, 4, 6] {
@@ -2324,7 +2409,7 @@ async fn parallel_scan_readers_handle_eviction_and_overflow_after_cancellation()
 }
 
 #[tokio::test]
-async fn sparse_ordering_lookahead_satisfies_the_page_without_another_poll() {
+async fn a_later_wire_row_proves_earlier_holes_empty_without_another_poll() {
     for reverse in [false, true] {
         let f = Fixture::new(if reverse { [10, 20, 25] } else { [25, 30, 40] }).await;
         let expected = f.plain(1, 50, reverse, 2).await;
@@ -2409,9 +2494,13 @@ async fn saturated_scan_counts_one_fallback_and_still_advertises_a_leading_key_i
         if cached {
             assert_eq!(f.read(1, 1, false, 1).await, [1]);
         }
-        // A scan without a leading key leaves point capacity free, hit or miss.
+        // Only a cold scan occupies the scan permit. Neither needs a point permit.
         let gate = f.mock.pause_next_read_rows(None).await;
         let _other = f.open(1, 1, false, 1);
+        assert_eq!(
+            f.cache().scans.used.load(Ordering::Relaxed),
+            usize::from(!cached)
+        );
         let gate = if cached {
             gate
         } else {
@@ -2424,10 +2513,11 @@ async fn saturated_scan_counts_one_fallback_and_still_advertises_a_leading_key_i
             metrics
                 .cache_events
                 .with_label_values(&[TABLE, "scan", "active", "unregistered"]);
-        assert_eq!(fallback.get(), 1);
+        assert_eq!(fallback.get(), u64::from(!cached));
         gate.wait_for_arrival().await;
+        // Different directions can share only the advertised point.
+        let mut peer = f.active_scan(100, 100, 100, true);
         gate.release();
-        let mut peer = f.open_active(100, 100, 100);
         assert_eq!(next(&mut peer).await, 100);
         assert_eq!(f.mock.read_rows_requests().await.len(), 2);
     }
@@ -2700,7 +2790,7 @@ async fn shared_scans_keep_evicted_interior_hits_and_the_open_suffix() {
 }
 
 #[tokio::test]
-async fn shared_scans_deliver_planned_hits_while_the_shard_is_busy() {
+async fn direct_and_shared_scans_deliver_planned_hits_while_the_shard_is_busy() {
     fn drain(rows: Rows) -> Vec<u8> {
         rows.map_ok(value)
             .try_collect()
@@ -2722,8 +2812,8 @@ async fn shared_scans_deliver_planned_hits_while_the_shard_is_busy() {
         let slow = open();
         assert_eq!(next(&mut fast).await, 1);
 
-        // First publication closed the registration. Neither the remaining
-        // deliveries nor the slow reader's buffered prefix needs the shard.
+        // The drainer's first publication closes registration. Direct readers
+        // hold their own plans. Neither delivery path needs the shard here.
         let (send, receive) = std::sync::mpsc::channel();
         let result = std::thread::scope(|scope| {
             let shard = f.cache().shards[0].lock();

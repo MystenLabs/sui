@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use itertools::Itertools;
@@ -35,9 +36,33 @@ impl Drop for ProjectionIndex {
 
 /// Borrowed evidence in scan order. Only `Missing` needs a backend answer.
 pub(super) enum Coverage<'a> {
-    Hit(&'a Arc<Row>),
-    Empty(&'a Interval),
+    Hit(&'a Arc<Row>, Option<Access>),
+    Empty(&'a Interval, Option<Access>),
     Missing(Interval),
+}
+
+/// A scan can outlive the fact and its slab slot. A delayed mark affects
+/// only the original allocation, never a replacement in the same slot.
+#[derive(Debug)]
+pub(super) struct Access(Arc<AtomicBool>);
+
+impl Access {
+    pub(super) fn mark(self) {
+        // This is a recency hint, not a publication barrier for the fact.
+        if !self.0.load(Ordering::Relaxed) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+enum Recency<'a> {
+    Immediate(&'a mut LruSlab<Key>),
+    OnDemand(&'a LruSlab<Key>),
+}
+
+struct CoverageWalk<'a> {
+    table: Option<&'a Table>,
+    recency: Recency<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,7 +121,10 @@ struct Key {
     table: Arc<str>,
     projection: Arc<Projection>,
     start: Cut,
+    referenced: Arc<AtomicBool>,
 }
+
+const MAX_SECOND_CHANCES: u32 = 16;
 
 // Each occupied slab slot stores the shared key and two list links.
 const SLOT_WEIGHT: usize = size_of::<(Option<Key>, u32, u32)>();
@@ -254,8 +282,8 @@ impl Resident {
         let mut pieces = Vec::new();
         self.visit_coverage(scope, interval, reversed, limit, usize::MAX, |item| {
             match item {
-                Coverage::Hit(row) => pieces.push((Interval::point(row.key.clone()), true)),
-                Coverage::Empty(range) => pieces.push((range.clone(), false)),
+                Coverage::Hit(row, _) => pieces.push((Interval::point(row.key.clone()), true)),
+                Coverage::Empty(range, _) => pieces.push((range.clone(), false)),
                 Coverage::Missing(_) => {}
             }
             Ok(())
@@ -264,10 +292,48 @@ impl Resident {
         pieces
     }
 
-    /// Merge compatible projections until the page fills, the work budget runs
-    /// out, or the consumer refuses a missing span at its first unaccepted cut.
     pub(super) fn visit_coverage(
         &mut self,
+        scope: &Scope,
+        interval: &Interval,
+        reversed: bool,
+        limit: Option<i64>,
+        budget: usize,
+        visit: impl FnMut(Coverage<'_>) -> Result<(), Cut>,
+    ) -> Result<CoverageEnd, Cut> {
+        if scope.policy.lazy_replayable() {
+            return self.read_coverage(scope, interval, reversed, limit, budget, visit);
+        }
+        CoverageWalk {
+            table: self.tables.get(&scope.table),
+            recency: Recency::Immediate(&mut self.lru),
+        }
+        .walk(scope, interval, reversed, limit, budget, visit)
+    }
+
+    pub(super) fn read_coverage(
+        &self,
+        scope: &Scope,
+        interval: &Interval,
+        reversed: bool,
+        limit: Option<i64>,
+        budget: usize,
+        visit: impl FnMut(Coverage<'_>) -> Result<(), Cut>,
+    ) -> Result<CoverageEnd, Cut> {
+        debug_assert!(scope.policy.lazy_replayable());
+        CoverageWalk {
+            table: self.tables.get(&scope.table),
+            recency: Recency::OnDemand(&self.lru),
+        }
+        .walk(scope, interval, reversed, limit, budget, visit)
+    }
+}
+
+impl CoverageWalk<'_> {
+    /// Merge compatible projections until the page fills, the work budget runs
+    /// out, or the consumer refuses a missing span at its first unaccepted cut.
+    fn walk(
+        mut self,
         scope: &Scope,
         interval: &Interval,
         reversed: bool,
@@ -278,8 +344,7 @@ impl Resident {
         let policy = &scope.policy;
         let projection = &policy.projection;
         let runs = self
-            .tables
-            .get(&scope.table)
+            .table
             .into_iter()
             .flat_map(|table| covering_indexes(table, projection))
             .enumerate()
@@ -347,12 +412,26 @@ impl Resident {
                     visit(Coverage::Missing(gap))?;
                 }
                 let far = range.far(reversed);
-                if (reversed && far < &at) || (!reversed && far > &at) {
+                let advances = if reversed { far < &at } else { far > &at };
+                if advances {
                     at = far.clone();
                 }
                 let row = entry.matching_row(projection);
-                visit(row.map_or(Coverage::Empty(&range), Coverage::Hit))?;
-                self.lru.get_mut(entry.slot);
+                // A nested proof adds no coverage, but a matching row always
+                // contributes to delivery, even inside a spanning proof.
+                let access = match &self.recency {
+                    Recency::OnDemand(lru) if advances || row.is_some() => {
+                        Some(Access(lru.peek(entry.slot).referenced.clone()))
+                    }
+                    _ => None,
+                };
+                visit(match row {
+                    Some(row) => Coverage::Hit(row, access),
+                    None => Coverage::Empty(&range, access),
+                })?;
+                if let Recency::Immediate(lru) = &mut self.recency {
+                    lru.get_mut(entry.slot);
+                }
                 if row.is_some() {
                     remaining -= 1;
                     if remaining == 0 {
@@ -390,7 +469,9 @@ impl Resident {
         }
         Ok(CoverageEnd::Exhausted)
     }
+}
 
+impl Resident {
     pub(super) fn insert(&mut self, scope: &Scope, mut row: Arc<Row>) {
         let stamp = scope.policy.facts(&row.key).row.certified();
         if stamp == Stamp::Volatile {
@@ -612,8 +693,10 @@ impl Resident {
         // Charge index and LRU slots, table and projection metadata, and their
         // backing storage. The row already charges the key shared by both slots.
         size_of::<(Cut, Entry)>()
-            + SLOT_WEIGHT
-            + size_of::<(Arc<str>, Table)>()
+             + SLOT_WEIGHT
+             // The slot stores the Arc pointer. Its allocation holds both counts and the bit.
+             + size_of::<(usize, usize, AtomicBool)>()
+             + size_of::<(Arc<str>, Table)>()
             + scope.table.len()
             + size_of::<(Arc<Projection>, ProjectionIndex)>()
             + size_of::<Projection>()
@@ -663,8 +746,34 @@ impl Resident {
         for slot in replaced {
             self.remove(slot, false);
         }
+        // Consumers can re-mark a fact during eviction. Bound the extra probes
+        // across all victims of this admission, even if every fact is hot.
+        let stats = scope.stats.for_stamp(stamp);
+        let mut chances = self.lru.len().min(MAX_SECOND_CHANCES);
+        let mut marked_evictions = 0;
         while !fits(self, self.capacity - self.weight) {
-            self.remove(self.lru.lru().unwrap(), true);
+            let mut slot = self.lru.lru().unwrap();
+            while chances > 0
+                && self
+                    .lru
+                    .peek(slot)
+                    .referenced
+                    .swap(false, Ordering::Relaxed)
+            {
+                self.lru.get_mut(slot);
+                chances -= 1;
+                if chances == 0 {
+                    stats.count("second_chance_exhausted", 1);
+                }
+                slot = self.lru.lru().unwrap();
+            }
+            if chances == 0 && self.lru.peek(slot).referenced.load(Ordering::Relaxed) {
+                marked_evictions += 1;
+            }
+            self.remove(slot, true);
+        }
+        if marked_evictions != 0 {
+            stats.count("marked_eviction", marked_evictions);
         }
         let (start, fact) = match fact {
             Fact::Row(row) => {
@@ -687,9 +796,9 @@ impl Resident {
             table: scope.table.clone(),
             projection: projection.clone(),
             start: start.clone(),
+            referenced: Arc::new(AtomicBool::new(false)),
         });
         self.weight += weight;
-        let stats = scope.stats.for_stamp(stamp);
         stats.resident(weight as i64);
         let index = table.entry(projection).or_insert_with(|| {
             self.weight += INDEX_ROOT;
@@ -852,6 +961,235 @@ mod tests {
             cache.insert(&all, row("c", 1, &[("q", "1")]));
             assert!(cache.lookup(&all, &"a".into()).is_some());
             assert!(cache.lookup(&all, &"b".into()).is_none());
+        }
+    }
+
+    #[test]
+    fn lazy_matches_and_omissions_get_a_second_chance_only_on_demand() {
+        let all = scope(Projection::All);
+        for column in ["q", "absent"] {
+            let mut query = scope(Projection::Columns(vec![column.into()]));
+            query.policy.retention = Some(2);
+            for demand in [false, true] {
+                let mut cache = Resident::new(8192);
+                for key in ["a", "b"] {
+                    cache.insert(&all, row(key, 1, &[("q", "1")]));
+                }
+                cache.limit_to_current_weight();
+                let first = Interval::point("a".into());
+                cache
+                    .visit_coverage(&query, &first, false, None, 1, |item| {
+                        let access = match item {
+                            Coverage::Hit(_, Some(access)) if column == "q" => access,
+                            Coverage::Empty(_, Some(access)) if column == "absent" => access,
+                            _ => panic!("expected a lazy match or omission proof"),
+                        };
+                        if demand {
+                            access.mark();
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                cache.insert(&all, row("c", 1, &[("q", "1")]));
+                assert_eq!(cache.lookup(&all, &"a".into()).is_some(), demand);
+                assert_eq!(cache.lookup(&all, &"b".into()).is_some(), !demand);
+            }
+        }
+    }
+
+    #[test]
+    fn only_advancing_gap_proofs_offer_access() {
+        let mut cache = Resident::new(8192);
+        let mut all = scope(Projection::All);
+        all.policy.facts.gap = Stamp::Through(10, 0);
+        let mut query = scope(Projection::Columns(vec!["v".into()]));
+        query.policy.retention = Some(2);
+        let outer = range("a", "z");
+        let inner = range("k", "m");
+        cache.gap(&all, outer.clone());
+        cache.gap(&query, inner.clone());
+        for reversed in [false, true] {
+            for required in [10, 11] {
+                query.policy.facts.gap = Stamp::Through(required, 0);
+                let mut proofs = Vec::new();
+                cache
+                    .read_coverage(&query, &outer, reversed, None, 16, |item| {
+                        if let Coverage::Empty(range, access) = item {
+                            proofs.push((range.clone(), access.is_some()));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                if required == 10 {
+                    assert_eq!(proofs, [(outer.clone(), true), (inner.clone(), false)]);
+                } else {
+                    assert_eq!(proofs, [(inner.clone(), true)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_marks_do_not_follow_gap_merges_splits_or_reused_slots() {
+        let mut cache = Resident::new(8192);
+        let mut early = scope(Projection::All);
+        early.policy.retention = Some(2);
+        early.policy.facts.gap = Stamp::Through(10, 0);
+        let proof = |cache: &Resident, interval: Interval| {
+            let mut handle = None;
+            cache
+                .read_coverage(&early, &interval, false, None, 1, |item| {
+                    let Coverage::Empty(_, Some(access)) = item else {
+                        panic!("expected a gap proof")
+                    };
+                    handle = Some(access);
+                    Ok(())
+                })
+                .unwrap();
+            handle.unwrap()
+        };
+        cache.gap(&early, range("a", "c"));
+        let slot = cache.lru.lru().unwrap();
+        let old = proof(&cache, range("a", "c"));
+        cache.gap(&early, range("c", "z"));
+        assert_eq!(cache.lru.lru(), Some(slot));
+        old.mark();
+        let merged = proof(&cache, range("a", "z"));
+        assert!(!merged.0.load(Ordering::Relaxed));
+
+        let mut later = scope(Projection::All);
+        later.policy.facts.gap = Stamp::Through(20, 0);
+        cache.gap(&later, range("c", "m"));
+        merged.mark();
+        let left = proof(&cache, range("a", "c"));
+        let middle = proof(&cache, range("c", "m"));
+        let right = proof(&cache, range("m", "z"));
+        assert!(!left.0.load(Ordering::Relaxed));
+        assert!(!middle.0.load(Ordering::Relaxed));
+        assert!(!right.0.load(Ordering::Relaxed));
+        proof(&cache, range("d", "f")).mark();
+        assert!(middle.0.load(Ordering::Relaxed));
+        assert!(!left.0.load(Ordering::Relaxed));
+        assert!(!right.0.load(Ordering::Relaxed));
+
+        cache.insert(&early, row("k", 1, &[("q", "v")]));
+        let index = cache.index(&early, &Projection::All).unwrap();
+        assert_eq!(index[&Cut::Before("k".into())].slot, slot);
+        middle.mark();
+        assert!(!cache.lru.peek(slot).referenced.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_row_refresh_replaces_the_access_bit_and_its_resident_charge() {
+        let mut cache = Resident::new(8192);
+        let mut all = scope(Projection::All);
+        all.policy.retention = Some(2);
+        all.policy.facts.row = Stamp::Through(10, 0);
+        let point = Interval::point("k".into());
+        let old = row("k", 1, &[("q", "1")]);
+        let payload = old.weight();
+        cache.insert(&all, old);
+        let slot = cache.lru.lru().unwrap();
+        let mut pending = None;
+        cache
+            .read_coverage(&all, &point, false, None, 1, |item| {
+                let Coverage::Hit(_, Some(access)) = item else {
+                    panic!("expected a lazy hit")
+                };
+                pending = Some(access);
+                Ok(())
+            })
+            .unwrap();
+
+        // Each Arc allocation includes two reference counts in addition to
+        // its contents. The bit allocation is padded to word alignment.
+        let table = size_of::<(Arc<str>, Table)>() + all.table.len();
+        let projection = size_of::<(Arc<Projection>, ProjectionIndex)>() + size_of::<Projection>();
+        let metadata = table + projection + size_of::<(Cut, Entry)>() + SLOT_WEIGHT;
+        let minimum = INDEX_ROOT + payload + metadata + 7 * size_of::<usize>();
+        assert!(cache.weight() >= minimum);
+        cache.limit_to_current_weight();
+        all.policy.facts.row = Stamp::Through(20, 0);
+        cache.insert(&all, row("k", 2, &[("q", "2")]));
+        assert_eq!(cache.weight(), cache.capacity);
+        assert_eq!(cache.lru.lru(), Some(slot));
+        pending.unwrap().mark();
+        assert!(!cache.lru.peek(slot).referenced.load(Ordering::Relaxed));
+        assert_eq!(
+            cache.lookup(&all, &"k".into()).unwrap().unwrap().timestamp,
+            2
+        );
+    }
+
+    #[test]
+    fn second_chances_are_bounded_per_admission_across_all_victims() {
+        // Each case starts with every resident marked. A small list makes
+        // one revolution; a large list skips exactly the first sixteen.
+        for (count, victims, first_victim) in [(4u8, 1, 0), (64, 1, 16), (64, 12, 16)] {
+            let mut cache = Resident::new(1 << 20);
+            let metrics = super::super::KvMetrics::new(&prometheus::Registry::new());
+            let mut all = scope(Projection::All);
+            all.policy.retention = Some(2);
+            all.stats = Stats(Some(Arc::new(super::super::Labels {
+                metrics: metrics.clone(),
+                table: all.table.clone(),
+                sealed: Default::default(),
+                shape: "scan",
+                freshness: "sealed",
+            })));
+            let events = |name| {
+                metrics
+                    .cache_events
+                    .with_label_values(&["table", "scan", "sealed", name])
+                    .get()
+            };
+            let key = |i| Bytes::from(vec![i]);
+            let item = |i, bytes| {
+                let cells = vec![("q".into(), Bytes::from(vec![0; bytes]))];
+                Row::new((key(i), cells, 1), &all.stats)
+            };
+            for i in 0..count {
+                cache.insert(&all, item(i, 1));
+            }
+            cache.limit_to_current_weight();
+            let bounds = Interval {
+                start: Cut::Min,
+                end: Cut::Max,
+            };
+            cache
+                .read_coverage(&all, &bounds, false, None, usize::MAX, |evidence| {
+                    if let Coverage::Hit(_, Some(access)) = evidence {
+                        access.mark();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            // Size the incoming row to displace an exact number of facts.
+            let weight = (cache.weight() - INDEX_ROOT) / usize::from(count);
+            cache.insert(&all, item(count, 1 + (usize::from(victims) - 1) * weight));
+            assert_eq!(cache.weight(), cache.capacity);
+            assert_eq!(events("second_chance_exhausted"), 1);
+            assert_eq!(events("eviction"), u64::from(victims));
+            let marked = if first_victim == 0 { 0 } else { victims };
+            assert_eq!(events("marked_eviction"), u64::from(marked));
+            let evicted = first_victim..first_victim + victims;
+            let index = cache.index(&all, &Projection::All).unwrap();
+            for i in 0..=count {
+                let entry = index.get(&Cut::Before(key(i)));
+                assert_eq!(entry.is_none(), evicted.contains(&i), "row {i}");
+                if let Some(entry) = entry {
+                    assert_eq!(
+                        cache
+                            .lru
+                            .peek(entry.slot)
+                            .referenced
+                            .load(Ordering::Relaxed),
+                        i >= 16 && i < count,
+                        "row {i}"
+                    );
+                }
+            }
         }
     }
 
@@ -1043,10 +1381,10 @@ mod tests {
                     usize::MAX,
                     |item| {
                         match item {
-                            Coverage::Hit(row) => {
+                            Coverage::Hit(row, _) => {
                                 seen.push((Interval::point(row.key.clone()), Some(row.clone())))
                             }
-                            Coverage::Empty(range) => seen.push((range.clone(), None)),
+                            Coverage::Empty(range, _) => seen.push((range.clone(), None)),
                             Coverage::Missing(_) => {}
                         }
                         Ok(())
@@ -1084,7 +1422,7 @@ mod tests {
                 let mut seen = Vec::new();
                 let stop = cache
                     .visit_coverage(&query, &bounds, reversed, Some(1), budget, |item| {
-                        let Coverage::Empty(interval) = item else {
+                        let Coverage::Empty(interval, None) = item else {
                             panic!("stale result or wire hole")
                         };
                         seen.push(interval.clone());

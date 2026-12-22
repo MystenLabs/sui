@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::State;
@@ -25,43 +24,39 @@ pub(super) fn finish() -> Vec<(u64, u64)> {
     SAMPLES.take().unwrap()
 }
 
-pub(super) struct ShardGuard<'a> {
-    guard: Option<MutexGuard<'a, State>>,
+pub(super) type ShardGuard<'a> = Timed<parking_lot::RwLockWriteGuard<'a, State>>;
+
+pub(super) struct Timed<G> {
+    guard: Option<G>,
     times: Option<(Instant, Instant)>,
 }
 
-pub(super) fn lock(state: &Mutex<State>) -> ShardGuard<'_> {
-    let start = SAMPLES.with_borrow(|samples| samples.is_some().then(Instant::now));
-    timed(state.lock().unwrap(), start)
+pub(super) fn begin() -> Option<Instant> {
+    SAMPLES.with_borrow(|samples| samples.is_some().then(Instant::now))
 }
 
-pub(super) fn try_lock(state: &Mutex<State>) -> Option<ShardGuard<'_>> {
-    let start = SAMPLES.with_borrow(|samples| samples.is_some().then(Instant::now));
-    Some(timed(state.try_lock().ok()?, start))
-}
-
-fn timed(guard: MutexGuard<'_, State>, start: Option<Instant>) -> ShardGuard<'_> {
-    ShardGuard {
+pub(super) fn timed<G>(guard: G, start: Option<Instant>) -> Timed<G> {
+    Timed {
         guard: Some(guard),
         times: start.map(|start| (start, Instant::now())),
     }
 }
 
-impl Deref for ShardGuard<'_> {
-    type Target = State;
+impl<G: Deref> Deref for Timed<G> {
+    type Target = G::Target;
 
-    fn deref(&self) -> &State {
+    fn deref(&self) -> &Self::Target {
         self.guard.as_deref().unwrap()
     }
 }
 
-impl DerefMut for ShardGuard<'_> {
-    fn deref_mut(&mut self) -> &mut State {
+impl<G: DerefMut> DerefMut for Timed<G> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         self.guard.as_deref_mut().unwrap()
     }
 }
 
-impl Drop for ShardGuard<'_> {
+impl<G> Drop for Timed<G> {
     fn drop(&mut self) {
         let Some((start, acquired)) = self.times else {
             return;
@@ -72,4 +67,39 @@ impl Drop for ShardGuard<'_> {
         let sample = (wait.as_nanos() as u64, held.as_nanos() as u64);
         SAMPLES.with_borrow_mut(|samples| samples.as_mut().unwrap().push(sample));
     }
+}
+
+#[test]
+fn contention_counts_waiters_by_mode() {
+    use std::thread;
+    use std::time::Duration;
+
+    let metrics = super::KvMetrics::new(&prometheus::Registry::new());
+    let cache = super::Cache::new(1 << 20, Some(&metrics));
+    let shard = &cache.shards[0];
+    let reads = metrics.cache_lock_contentions.with_label_values(&["read"]);
+    let writes = metrics.cache_lock_contentions.with_label_values(&["write"]);
+
+    start();
+    drop(shard.read());
+    drop(shard.lock());
+    assert_eq!(finish().len(), 2);
+    assert_eq!((reads.get(), writes.get()), (0, 0));
+
+    let wait_for_contention = |counter: &prometheus::IntCounter| {
+        let start = Instant::now();
+        while counter.get() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    thread::scope(|threads| {
+        let _held = shard.lock();
+        threads.spawn(|| drop(shard.read()));
+        wait_for_contention(&reads);
+        assert_eq!(writes.get(), 0);
+        threads.spawn(|| drop(shard.lock()));
+        wait_for_contention(&writes);
+    });
+    assert_eq!((reads.get(), writes.get()), (1, 1));
 }

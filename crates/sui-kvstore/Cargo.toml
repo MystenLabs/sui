@@ -36,6 +36,7 @@ itertools.workspace = true
 lru-slab.workspace = true
 mysten-common.workspace = true
 num_cpus.workspace = true
+parking_lot.workspace = true
 prometheus.workspace = true
 rand.workspace = true
 prost.workspace = true

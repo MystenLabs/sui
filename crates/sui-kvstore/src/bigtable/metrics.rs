@@ -15,6 +15,7 @@ use prometheus::register_int_counter_vec_with_registry;
 
 pub(crate) struct KvMetrics {
     pub cache_events: IntCounterVec,
+    pub cache_lock_contentions: IntCounterVec,
     pub cache_wire_bytes: IntCounterVec,
     pub cache_bytes: GaugeVec,
     pub cache_latency: HistogramVec,
@@ -62,6 +63,15 @@ impl KvMetrics {
                     "Hit/miss count distinct point keys or delivered scan rows; empty_hit counts initial scans proven empty by cache coverage; physical counts ReadRows attempts",
                 ),
                 &["table", "shape", "freshness", "event"],
+                registry,
+            )
+            .unwrap(),
+            cache_lock_contentions: register_int_counter_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_lock_contentions_total",
+                    "Cache shard lock acquisitions that could not proceed immediately, by requested mode",
+                ),
+                &["mode"],
                 registry,
             )
             .unwrap(),

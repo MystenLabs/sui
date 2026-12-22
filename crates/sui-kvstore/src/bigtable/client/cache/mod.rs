@@ -37,6 +37,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
 use futures::stream::BoxStream;
+use parking_lot::RwLock;
+use prometheus::IntCounter;
 use tonic::Status;
 
 use super::BigTableClient;
@@ -242,6 +244,10 @@ impl Policy {
 
     fn replayable(&self) -> bool {
         self.facts.gap != Stamp::Volatile
+    }
+
+    fn lazy_replayable(&self) -> bool {
+        self.retention.is_some() && self.replayable()
     }
 
     fn facts(&self, key: &Bytes) -> &Facts {
@@ -646,8 +652,15 @@ impl Drop for Permit {
     }
 }
 
+#[derive(Clone)]
+struct LockContentions {
+    read: IntCounter,
+    write: IntCounter,
+}
+
 struct Shard {
-    state: Mutex<State>,
+    state: RwLock<State>,
+    contentions: Option<LockContentions>,
     // A pressure sweep can skip clean shards without touching their locks.
     cancelled: Arc<AtomicBool>,
     // A parked scan can outlive a failed input without ever publishing a row.
@@ -665,18 +678,35 @@ struct State {
 }
 
 #[cfg(not(test))]
-type ShardGuard<'a> = std::sync::MutexGuard<'a, State>;
+type ShardGuard<'a> = parking_lot::RwLockWriteGuard<'a, State>;
 
 impl Shard {
     fn lock(&self) -> ShardGuard<'_> {
-        #[cfg(not(test))]
-        {
-            self.state.lock().unwrap()
-        }
         #[cfg(test)]
-        {
-            timing::lock(&self.state)
-        }
+        let start = timing::begin();
+        let guard = self.state.try_write().unwrap_or_else(|| {
+            if let Some(contentions) = &self.contentions {
+                contentions.write.inc();
+            }
+            self.state.write()
+        });
+        #[cfg(test)]
+        let guard = timing::timed(guard, start);
+        guard
+    }
+
+    fn read(&self) -> impl std::ops::Deref<Target = State> {
+        #[cfg(test)]
+        let start = timing::begin();
+        let guard = self.state.try_read().unwrap_or_else(|| {
+            if let Some(contentions) = &self.contentions {
+                contentions.read.inc();
+            }
+            self.state.read()
+        });
+        #[cfg(test)]
+        let guard = timing::timed(guard, start);
+        guard
     }
 
     fn reclaim(&self, state: &mut State) {
@@ -694,10 +724,23 @@ impl Shard {
 }
 
 impl Cache {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize, metrics: Option<&KvMetrics>) -> Self {
         // Avoid fragmenting small budgets into shards too small to cache individual rows.
         let shards = (capacity >> 20).clamp(1, 256);
-        Self::sharded(capacity, shards)
+        Self::sharded(capacity, shards).with_metrics(metrics)
+    }
+
+    fn with_metrics(mut self, metrics: Option<&KvMetrics>) -> Self {
+        if let Some(metrics) = metrics {
+            let contentions = LockContentions {
+                read: metrics.cache_lock_contentions.with_label_values(&["read"]),
+                write: metrics.cache_lock_contentions.with_label_values(&["write"]),
+            };
+            for shard in &mut self.shards {
+                shard.contentions = Some(contentions.clone());
+            }
+        }
+        self
     }
 
     fn sharded(capacity: usize, count: usize) -> Self {
@@ -722,11 +765,12 @@ impl Cache {
         assert!(count > 0);
         let shards = (0..count)
             .map(|i| Shard {
-                state: Mutex::new(State {
+                state: RwLock::new(State {
                     resident: Resident::new(capacity / count + usize::from(i < capacity % count)),
                     points: HashMap::new(),
                     scans: Vec::new(),
                 }),
+                contentions: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 failed_scans: AtomicBool::new(false),
             })
@@ -770,7 +814,7 @@ impl Cache {
                     shard.reclaim_failed_scans();
                 }
                 if shard.cancelled.load(Ordering::Acquire)
-                    && let Ok(mut state) = shard.state.try_lock()
+                    && let Some(mut state) = shard.state.try_write()
                 {
                     shard.reclaim(&mut state);
                 }

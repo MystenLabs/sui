@@ -49,7 +49,8 @@ impl BigTableClient {
     /// Keep the Tokio runtime driving the client and its subscribers alive for the lifetime
     /// of shared reads. Each opening runs on the runtime of the subscriber that starts it.
     pub fn with_read_cache(mut self, capacity_bytes: usize) -> Self {
-        self.cache = (capacity_bytes != 0).then(|| Arc::new(Cache::new(capacity_bytes)));
+        self.cache = (capacity_bytes != 0)
+            .then(|| Arc::new(Cache::new(capacity_bytes, self.metrics.as_deref())));
         self
     }
 
