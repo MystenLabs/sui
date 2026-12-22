@@ -2218,6 +2218,7 @@ where
         largest_expired_timeout: Mutex::new(Duration::ZERO),
         too_slow_for_full_contents: AtomicBool::new(false),
         expired_at_max_timeout: Mutex::new(HashSet::new()),
+        last_counted_timeout: Mutex::new(None),
         peer_heights: &peer_heights,
         checkpoint: &checkpoint,
         use_get_checkpoint_contents_v2,
@@ -2740,6 +2741,8 @@ struct ContentFetch<'a> {
     too_slow_for_full_contents: AtomicBool,
     /// Holds the peers with recent successes whose requests timed out after `max_timeout`.
     expired_at_max_timeout: Mutex<HashSet<PeerId>>,
+    /// Records when a timeout of this download last counted toward the congestion limit.
+    last_counted_timeout: Mutex<Option<Instant>>,
     /// This is `None` in tests that call the download directly.
     running: Option<&'a RunningDownloads>,
     peer_heights: &'a Arc<RwLock<PeerHeights>>,
@@ -3066,6 +3069,14 @@ impl ContentFetch<'_> {
                 || peer_heights.has_recent_content_success(peer_id)
                 || !peer_heights.any_recent_content_success()
             {
+                // A request and its hedge that time out together are one congestion signal, so a
+                // request that was running when another request of this download timed out does
+                // not count again.
+                let mut last = self.last_counted_timeout.lock().unwrap();
+                if last.is_some_and(|at| mark.start < at) {
+                    return;
+                }
+                *last = Some(Instant::now());
                 running.on_timeout(mark);
             }
         }
@@ -3366,6 +3377,18 @@ impl ContentFetch<'_> {
                             .expect("every request in flight is tracked");
                         let (peer_id, elapsed) = (response.peer_id, response.elapsed);
                         let Some((contents, size)) = self.record_response(response) else {
+                            // Once full contents are too slow for the checkpoint, the download
+                            // moves to pages without waiting for the request still running.
+                            if self.too_slow_for_full_contents.load(Ordering::Relaxed) {
+                                for (peer_id, request) in in_flight_requests {
+                                    self.metrics.record_checkpoint_content_peer_request(
+                                        &content_metrics_peer_label(self.network, peer_id),
+                                        ContentRequestOutcome::Cancelled,
+                                        request.start.elapsed(),
+                                    );
+                                }
+                                return FullContentsDownload::Failed;
+                            }
                             // The request still running, if any, is now the latest one: hedge it
                             // once it has run for its own hedge delay, which may already have
                             // passed.

@@ -1964,6 +1964,7 @@ impl HedgeTestClient {
             largest_expired_timeout: std::sync::Mutex::new(Duration::ZERO),
             too_slow_for_full_contents: std::sync::atomic::AtomicBool::new(false),
             expired_at_max_timeout: std::sync::Mutex::new(HashSet::new()),
+            last_counted_timeout: std::sync::Mutex::new(None),
             running: None,
             peer_heights: &self.peer_heights,
             checkpoint,
@@ -4425,8 +4426,9 @@ async fn download_goes_to_pages_after_proven_peers_expire_at_max_timeout() {
 }
 
 /// With four peers, two proven peers' expiries at the maximum timeout end the full contents
-/// download. A hedged download asks a third peer after the first expiry. If no peer delivered
-/// contents recently, every peer counts as proven.
+/// download. A hedged download asks a third peer after the first expiry, and cancels that request
+/// when the second expiry ends the download. If no peer delivered contents recently, every peer
+/// counts as proven.
 #[tokio::test]
 async fn download_does_not_ask_more_peers_after_max_timeout() {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -4468,9 +4470,39 @@ async fn download_does_not_ask_more_peers_after_max_timeout() {
                 "other",
                 super::metrics::ContentRequestOutcome::Failure
             ),
-            if hedged { 3 } else { 2 }
+            2
+        );
+        assert_eq!(
+            client.metrics.checkpoint_content_peer_requests(
+                "other",
+                super::metrics::ContentRequestOutcome::Cancelled
+            ),
+            if hedged { 1 } else { 0 }
         );
     }
+}
+
+/// Requests of one download that time out together, such as a request and its hedge, count as one
+/// timeout for the congestion limit. A request sent after that timeout counts again.
+#[tokio::test]
+async fn overlapping_timeouts_of_one_download_count_once() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, _, _, _) = committee.make_random_checkpoints(2, None);
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &[]).await;
+    let running = test_running_downloads(64);
+    for _ in 0..64 {
+        running.increment_count();
+    }
+    let mut fetch = client.content_fetch(&checkpoints[1]);
+    fetch.running = Some(&running);
+    let peer = PeerId([1; 32]);
+    let timeouts = || running.congestion.state.lock().unwrap().timeouts;
+    let mark = Some(running.mark());
+    fetch.report_timeout(&peer, true, mark);
+    fetch.report_timeout(&peer, true, mark);
+    assert_eq!(timeouts(), 1);
+    fetch.report_timeout(&peer, true, Some(running.mark()));
+    assert_eq!(timeouts(), 2);
 }
 
 /// A response that needed an escalated timeout raises the start timeout of the next download, and
@@ -4964,6 +4996,8 @@ async fn limit_falls_to_minimum_in_a_long_collapse() {
     }
     let mut fetch = client.content_fetch(&checkpoints[1]);
     fetch.running = Some(&running);
+    let mut other = client.content_fetch(&checkpoints[1]);
+    other.running = Some(&running);
     let peer = PeerId([1; 32]);
     client.announce(peer, 1);
     client
@@ -4977,7 +5011,7 @@ async fn limit_falls_to_minimum_in_a_long_collapse() {
         let mark = Some(running.mark());
         client.peer_heights.write().unwrap().scores.clear();
         fetch.report_timeout(&peer, had_successes, mark);
-        fetch.report_timeout(&peer, had_successes, mark);
+        other.report_timeout(&peer, had_successes, mark);
     }
     assert_eq!(
         running.congestion.limit(),
