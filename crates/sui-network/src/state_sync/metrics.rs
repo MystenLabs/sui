@@ -40,7 +40,8 @@ pub(super) enum ContentRequestOutcome {
     /// The request failed or timed out, or the peer returned no contents or contents that do
     /// not match the digest.
     Failure,
-    /// The request was dropped because another peer's response for the same checkpoint won.
+    /// The request was dropped because another peer's response for the same checkpoint won, or
+    /// because full contents were too slow for the checkpoint and the download moved to pages.
     Cancelled,
 }
 

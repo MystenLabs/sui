@@ -2447,8 +2447,9 @@ impl RunningDownloads {
         }
     }
 
-    fn on_timeout(&self, mark: RequestMark) {
-        self.congestion.on_timeout(mark, self.running_for_limit());
+    /// Returns whether the timeout counted toward the limit.
+    fn on_timeout(&self, mark: RequestMark) -> bool {
+        self.congestion.on_timeout(mark, self.running_for_limit())
     }
 
     /// Downloads that wait for room count as running, because they take back their slot before
@@ -2628,11 +2629,11 @@ impl ContentCongestion {
     }
 
     /// `running` is the number of downloads that run now. Halving starts from it when it is below
-    /// the limit, because the limit was not in use.
-    fn on_timeout(&self, mark: RequestMark, running: usize) {
+    /// the limit, because the limit was not in use. Returns whether the timeout counted.
+    fn on_timeout(&self, mark: RequestMark, running: usize) -> bool {
         let mut state = self.state.lock().unwrap();
         if running as f64 <= self.min || state.last_decrease.is_some_and(|last| mark.start < last) {
-            return;
+            return false;
         }
         state.timeouts += 1;
         let timeouts = state.timeouts - mark.timeouts;
@@ -2640,7 +2641,7 @@ impl ContentCongestion {
         if timeouts < Self::DECREASE_MIN_TIMEOUTS
             || (timeouts as f64) < Self::DECREASE_TIMEOUT_SHARE * finished as f64
         {
-            return;
+            return true;
         }
         let limit_in_use = running >= state.limit as usize;
         state.limit = (state.limit.min(running as f64) / 2.0).max(self.min);
@@ -2648,6 +2649,7 @@ impl ContentCongestion {
         state.last_decrease = Some(Instant::now());
         self.metrics
             .set_checkpoint_content_download_limit(state.limit as usize);
+        true
     }
 }
 
@@ -3076,8 +3078,9 @@ impl ContentFetch<'_> {
                 if last.is_some_and(|at| mark.start < at) {
                     return;
                 }
-                *last = Some(Instant::now());
-                running.on_timeout(mark);
+                if running.on_timeout(mark) {
+                    *last = Some(Instant::now());
+                }
             }
         }
     }
@@ -3218,18 +3221,19 @@ impl ContentFetch<'_> {
     /// Tries the peers that had the checkpoint when the download started, one at a time.
     async fn one_peer_at_a_time(&self, asked: &mut HashSet<PeerId>) -> FullContentsDownload {
         let mut kind = ContentRequestKind::First;
-        for mut peer in self.candidates() {
+        for peer in self.candidates() {
+            if kind == ContentRequestKind::Fallback
+                && self.too_slow_for_full_contents.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            let Some(peer) = self
+                .wait_for_room_and_reconnect(&peer.inner().peer_id())
+                .await
+            else {
+                continue;
+            };
             if kind == ContentRequestKind::Fallback {
-                if self.too_slow_for_full_contents.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Some(current) = self
-                    .wait_for_room_and_reconnect(&peer.inner().peer_id())
-                    .await
-                else {
-                    continue;
-                };
-                peer = current;
                 self.metrics.inc_checkpoint_content_fallback_requests();
             }
             asked.insert(peer.inner().peer_id());
@@ -3291,7 +3295,14 @@ impl ContentFetch<'_> {
     /// that have announced the checkpoint at the time each request is sent, not when the download
     /// started. The first valid response wins, and the other request is cancelled.
     ///
-    /// A download near the release frontier when it starts sends its first request, hedges after
+    /// Before each first or fallback request, it waits for room under the congestion limit (see
+    /// [`RunningDownloads::wait_for_room`]). Hedges pause while the limit keeps downloads from
+    /// starting or continuing, except for the next checkpoint to release (see
+    /// [`Self::hedging_paused`]). Once full contents are too slow for the checkpoint, the download
+    /// cancels the request still in flight and returns, so that the checkpoint is paged.
+    ///
+    /// A download near the release frontier, when it starts or after it waited for room, sends its
+    /// first request, hedges after
     /// the hedge delay, and requests after every request failed to the peer with the lowest
     /// [`expected_response_time`], preferring peers that are not slow from this node (see
     /// [`Self::closest_unasked_peer`]). From its first request until it ends, it checks every
@@ -3307,7 +3318,7 @@ impl ContentFetch<'_> {
         asked: &mut HashSet<PeerId>,
     ) -> FullContentsDownload {
         let sequence_number = *self.checkpoint.sequence_number();
-        let near_frontier = hedge.covers(sequence_number);
+        let mut near_frontier = hedge.covers(sequence_number);
         let wait_interval = self
             .peer_heights
             .read()
@@ -3337,6 +3348,8 @@ impl ContentFetch<'_> {
                 let wait_start = tokio::time::Instant::now();
                 self.wait_for_room().await;
                 download_start += wait_start.elapsed();
+                // A download can become the next checkpoint to release while it waits.
+                near_frontier = near_frontier || hedge.covers(sequence_number);
                 if let Some(peer) = self.candidate(asked, near_frontier && !self.is_limited()) {
                     let kind = if asked.is_empty() {
                         ContentRequestKind::First
@@ -3381,6 +3394,8 @@ impl ContentFetch<'_> {
                             // moves to pages without waiting for the request still running.
                             if self.too_slow_for_full_contents.load(Ordering::Relaxed) {
                                 for (peer_id, request) in in_flight_requests {
+                                    // The peer had too little time to count as asked.
+                                    asked.remove(&peer_id);
                                     self.metrics.record_checkpoint_content_peer_request(
                                         &content_metrics_peer_label(self.network, peer_id),
                                         ContentRequestOutcome::Cancelled,

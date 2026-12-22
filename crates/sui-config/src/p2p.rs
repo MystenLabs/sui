@@ -308,7 +308,8 @@ pub struct StateSyncConfig {
     /// No hedges are sent while the adaptive limit on running downloads keeps downloads from
     /// starting or continuing, or once full contents are too slow for the checkpoint and it is
     /// downloaded in pages. While the limit applies, requests go to the peers with the highest
-    /// throughput instead of the peers expected to answer soonest.
+    /// throughput instead of the peers expected to answer soonest. The next checkpoint to release
+    /// is exempt from both rules, because every other checkpoint waits for it.
     ///
     /// If unspecified, `sui-node` turns hedging on for full nodes, with a hedge delay of
     /// [`DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS`], and leaves it off for nodes
