@@ -839,5 +839,11 @@ fn sec1_point_decoding_vectors() {
     for vectors in [&file.secp384r1, &file.secp256r1] {
         let accepted = vectors.iter().filter(|v| v.point.is_some()).count();
         assert_eq!((vectors.len(), accepted), (37, 10));
+        // A copied vector would keep the counts and test one case less.
+        let distinct: std::collections::HashSet<Vec<u8>> = vectors
+            .iter()
+            .map(|v| Hex::decode(&v.encoded).unwrap())
+            .collect();
+        assert_eq!(distinct.len(), vectors.len());
     }
 }
