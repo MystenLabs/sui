@@ -24,17 +24,31 @@ if [ -z "$RELEASED_COMMIT" ]; then
 
   case "$NETWORK" in
     devnet)
-      URL="https://$API_USER:$API_KEY@gateway.mimir.sui.io/prometheus/api/v1/query"
+      URL="https://gateway.mimir.sui.io/prometheus/api/v1/query"
       ;;
     testnet)
-      URL="http://$API_USER:$API_KEY@metrics-gw-2.testnet.sui.io/prometheus/api/v1/query"
+      URL="https://metrics-gw-2.testnet.sui.io/prometheus/api/v1/query"
       ;;
     mainnet)
-      URL="https://$API_USER:$API_KEY@metrics-gw-2.mainnet.sui.io/prometheus/api/v1/query"
+      URL="https://metrics-gw-2.mainnet.sui.io/prometheus/api/v1/query"
       ;;
   esac
 
-  VERSIONS=$(curl -s -G -k "$URL" --data-urlencode "query=uptime{network=\"$NETWORK\"}" | jq -r '.data.result[].metric.version' | sort | uniq -c | sort -rn)
+  # Keep credentials out of $URL: it is printed on failure.
+  if ! RESPONSE=$(curl -sS --fail -G --user "$API_USER:$API_KEY" "$URL" --data-urlencode "query=uptime{network=\"$NETWORK\"}" -w '\n%{http_code}'); then
+    echo "Error: failed to query $NETWORK node versions from $URL"
+    exit 1
+  fi
+  # --fail accepts redirects, so check the status that -w appended.
+  HTTP_STATUS=${RESPONSE##*$'\n'}
+  if [[ "$HTTP_STATUS" != 2?? ]]; then
+    echo "Error: querying $NETWORK node versions from $URL returned HTTP $HTTP_STATUS"
+    exit 1
+  fi
+  if ! VERSIONS=$(set -o pipefail; jq -r '.data.result[].metric.version' <<< "${RESPONSE%$'\n'*}" | sort | uniq -c | sort -rn); then
+    echo "Error: unexpected response to the $NETWORK node version query"
+    exit 1
+  fi
   TOP_VERSION=$(echo "$VERSIONS" | head -n 1 | awk '{print $2}')
 
   echo "Found following versions on $NETWORK:"
