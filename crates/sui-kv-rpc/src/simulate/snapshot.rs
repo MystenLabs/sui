@@ -13,7 +13,7 @@
 //! Every read is bounded by C:
 //!
 //! - The latest version of an object is its version at C in `object_versions_by_checkpoint`, read
-//!   from `objects`.
+//!   from `objects_v2`.
 //! - A version is visible only if it is at or below the object's version at C. A version written
 //!   after C can name children and packages that BigTable does not hold yet.
 //! - A child read clamps the VM's version bound to the child's version at C.
@@ -176,10 +176,10 @@ struct Inner {
 /// An object's version and status at the end of C, or `None` if it did not exist yet.
 type VersionAtCheckpoint = Option<(SequenceNumber, ObjectStatus)>;
 
-/// The newest `objects` row of an object at or below a version, and that row's version.
+/// The newest `objects_v2` row of an object at or below a version, and that row's version.
 type NewestRow = Option<(SequenceNumber, Row)>;
 
-/// An `objects` row, read with its contents.
+/// An `objects_v2` row, read with its contents.
 #[derive(Clone)]
 enum Row {
     Live(Object),
@@ -371,11 +371,14 @@ impl SnapshotStore {
         // Each row is cached as it arrives, so the rows before a row that does not decode, or
         // before `until`, stay cached.
         let read_rows = async {
-            let mut rows = inner.client.get_object_rows_stream(unread, true).await?;
+            let mut rows = inner
+                .client
+                .get_objects_v2_rows_stream(unread, Some(checkpoint), true)
+                .await?;
             while let Some(row) = rows.next().await {
                 let decoded = row
                     .map_err(|error| error.to_string())
-                    .and_then(|(key, row)| match Row::from_read(row) {
+                    .and_then(|(key, row)| match Row::from_read(row.row) {
                         Ok(row) => Ok((key, row)),
                         Err(error) => Err(format!("{}@{}: {error}", key.0, key.1)),
                     });
@@ -396,7 +399,7 @@ impl SnapshotStore {
                             .fetch_add(1, Ordering::Relaxed);
                         debug!(
                             checkpoint,
-                            "reading a prefetched objects row failed: {error}"
+                            "reading a prefetched objects_v2 row failed: {error}"
                         );
                     }
                 }
@@ -408,7 +411,7 @@ impl SnapshotStore {
                 .counts
                 .prefetch_failures
                 .fetch_add(1, Ordering::Relaxed);
-            debug!(checkpoint, "prefetching objects rows failed: {error}");
+            debug!(checkpoint, "prefetching objects_v2 rows failed: {error}");
         }
         found
     }
@@ -598,7 +601,7 @@ impl Row {
             ObjectVersionRow::Live(Some(object)) => Ok(Row::Live(object)),
             ObjectVersionRow::Live(None) => Err(RpcError::new(
                 Code::Internal,
-                "a live objects row read with its contents has none",
+                "a live objects_v2 row read with its contents has none",
             )),
             ObjectVersionRow::Tombstone(_) => Ok(Row::Removed),
         }
@@ -705,24 +708,24 @@ impl BlockingSnapshot<'_> {
         Ok(version)
     }
 
-    /// The `objects` row at `key`, if there is one.
+    /// The `objects_v2` row at `key`, if one was written by the end of C.
     fn row(&self, key: ObjectKey) -> Result<Option<Row>, Poisoned> {
         let inner = self.inner;
         if let Some(row) = inner.rows.lock().expect("rows lock poisoned").get(&key) {
             return Ok(row.clone());
         }
         let row = self.block_on(
-            || format!("the objects row of {} at version {}", key.0, key.1),
+            || format!("the objects_v2 row of {} at version {}", key.0, key.1),
             async {
                 let rows: Vec<_> = inner
                     .client
-                    .get_object_rows_stream(vec![key], true)
+                    .get_objects_v2_rows_stream(vec![key], Some(inner.checkpoint), true)
                     .await?
                     .try_collect()
                     .await?;
                 rows.into_iter()
                     .find(|(found, _)| *found == key)
-                    .map(|(_, row)| Row::from_read(row))
+                    .map(|(_, row)| Row::from_read(row.row))
                     .transpose()
             },
         )?;
@@ -734,7 +737,8 @@ impl BlockingSnapshot<'_> {
         Ok(row)
     }
 
-    /// The newest `objects` row of `id` at or below `bound`, and its version.
+    /// The newest `objects_v2` row of `id` at or below `bound` written by the end of C, and its
+    /// version.
     fn newest_row(&self, id: ObjectID, bound: SequenceNumber) -> Result<NewestRow, Poisoned> {
         let inner = self.inner;
         let key = (id, bound);
@@ -747,17 +751,13 @@ impl BlockingSnapshot<'_> {
             return Ok(row.clone());
         }
         let row = self.block_on(
-            || format!("the newest objects row of {id} at or below version {bound}"),
+            || format!("the newest objects_v2 row of {id} at or below version {bound}"),
             async {
-                let rows: Vec<_> = inner
+                inner
                     .client
-                    .object_versions_stream(id, SequenceNumber::MIN..=bound, 1, true, true)
+                    .get_newest_object_v2(id, bound, Some(inner.checkpoint), true)
                     .await?
-                    .try_collect()
-                    .await?;
-                rows.into_iter()
-                    .next()
-                    .map(|(version, row)| Ok((version, Row::from_read(row)?)))
+                    .map(|(version, row)| Ok((version, Row::from_read(row.row)?)))
                     .transpose()
             },
         )?;
@@ -771,7 +771,7 @@ impl BlockingSnapshot<'_> {
 
     /// `id` at `version`, where the version index says it was `status` at the end of C: the
     /// object if it was live, and `None` if it was removed. A live version without a live row
-    /// means that the index and `objects` disagree, which poisons the store.
+    /// means that the index and `objects_v2` disagree, which poisons the store.
     fn indexed(
         &self,
         id: ObjectID,
@@ -785,7 +785,7 @@ impl BlockingSnapshot<'_> {
             Some(Row::Live(object)) => Ok(Some(object)),
             _ => Err(self.inner.inconsistent(format!(
                 "object_versions_by_checkpoint names {id} at version {version} as live at \
-                 checkpoint {}, but objects has no live row for it",
+                 checkpoint {}, but objects_v2 has no live row for it",
                 self.inner.checkpoint
             ))),
         }

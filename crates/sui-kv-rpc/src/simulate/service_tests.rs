@@ -18,7 +18,7 @@ use move_core_types::account_address::AccountAddress;
 use mysten_common::ZipDebugEqIteratorExt;
 use prometheus::Registry;
 use sui_kvstore::tables::object_versions_by_checkpoint;
-use sui_kvstore::tables::objects;
+use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc::field::FieldMask;
@@ -97,8 +97,7 @@ use crate::clever_error::testing::move_abort;
 use crate::served_height::ServedHeight;
 use crate::tests::local_address;
 use crate::transaction_driver::tests::insert_epoch;
-use crate::v2::test_utils::OBJECT_AT_CHECKPOINT;
-use crate::v2::test_utils::insert_object;
+use crate::v2::test_utils::OBJECTS_V2;
 use crate::v2::test_utils::start_kv_rpc;
 
 /// The checkpoint that [`start_kv_rpc`] serves.
@@ -261,7 +260,7 @@ impl Fixture {
     }
 
     async fn simulating() -> Self {
-        Self::new(OBJECT_AT_CHECKPOINT, Some(config())).await
+        Self::new(OBJECTS_V2, Some(config())).await
     }
 
     /// A gas coin that the sender owns at genesis.
@@ -596,10 +595,10 @@ async fn refuses_coin_selection_as_no_rpc_indexes() {
     assert_not_served_here(&status, "no_rpc_indexes");
 }
 
-/// The snapshot locates objects through the version index, so a replica without it refuses even
-/// with simulation enabled.
+/// The snapshot locates objects through the version index and reads them from `objects_v2`, so a
+/// replica without them refuses even with simulation enabled.
 #[tokio::test]
-async fn refuses_without_object_at_checkpoint() {
+async fn refuses_without_objects_v2() {
     let fixture = Fixture::new(AlphaFeatures::default(), Some(config())).await;
     let transaction = fixture.transfer(
         SuiAddress::random_for_testing_only(),
@@ -609,10 +608,7 @@ async fn refuses_without_object_at_checkpoint() {
     let status = fixture.simulate(request(transaction)).await.unwrap_err();
 
     assert_not_served_here(&status, "disabled_by_config");
-    assert!(
-        status.message().contains("enable-object-at-checkpoint"),
-        "{status:?}"
-    );
+    assert!(status.message().contains("enable-objects-v2"), "{status:?}");
 }
 
 /// An invalid read mask, or a missing transaction, is refused before the served height is needed,
@@ -957,7 +953,7 @@ async fn a_request_that_gets_no_permit_in_time_answers_unavailable() {
     // it, which loads and verifies the framework packages, and which took over 2 s while the rest
     // of the suite ran alongside.
     let fixture = Fixture::new(
-        OBJECT_AT_CHECKPOINT,
+        OBJECTS_V2,
         Some(SimulateTransactionConfig {
             max_concurrency: 1,
             timeout: Duration::from_secs(10),
@@ -1008,7 +1004,7 @@ async fn a_request_that_gets_no_permit_in_time_answers_unavailable() {
 #[tokio::test]
 async fn a_request_that_runs_past_its_timeout_answers_deadline_exceeded() {
     let fixture = Fixture::new(
-        OBJECT_AT_CHECKPOINT,
+        OBJECTS_V2,
         Some(SimulateTransactionConfig {
             timeout: Duration::from_millis(200),
             ..config()
@@ -1071,7 +1067,7 @@ async fn a_request_that_ends_early_records_its_reads() {
 #[tokio::test]
 async fn a_simulation_that_outlives_its_request_records_its_failure() {
     let fixture = Fixture::new(
-        OBJECT_AT_CHECKPOINT,
+        OBJECTS_V2,
         Some(SimulateTransactionConfig {
             prefetch: false,
             ..config()
@@ -1114,7 +1110,7 @@ async fn a_simulation_that_outlives_its_request_records_its_failure() {
 /// `start_service` refuses a simulation config that allows no request to run.
 #[tokio::test]
 async fn start_service_refuses_an_invalid_simulation_config() {
-    let fixture = Fixture::new(OBJECT_AT_CHECKPOINT, None).await;
+    let fixture = Fixture::new(OBJECTS_V2, None).await;
 
     let Err(error) = fixture
         .server
@@ -1224,7 +1220,7 @@ async fn a_failed_read_of_a_system_object_stops_the_request_before_the_core_runs
                 .into_iter()
                 .map(|call| call.table)
                 .filter(|table| {
-                    table == objects::NAME || table == object_versions_by_checkpoint::NAME
+                    table == objects_v2::NAME || table == object_versions_by_checkpoint::NAME
                 })
                 .collect();
             assert_eq!(object_reads, [object_versions_by_checkpoint::NAME]);
@@ -1245,7 +1241,7 @@ async fn an_estimation_failure_renders_its_clever_error() {
         [],
     )
     .expect("build the package");
-    insert_object(&fixture.mock, &package).await;
+    insert_live(&fixture.mock, 1, &package).await;
     let ExecutionStatus::Failure(failure) = move_abort(package.id(), clever_abort_code()) else {
         panic!("a Move abort is a failure");
     };
@@ -1299,7 +1295,7 @@ async fn an_estimation_failure_renders_its_clever_error() {
 /// Both listeners serve simulations when `start_service` is configured to.
 #[tokio::test]
 async fn start_service_serves_simulations_on_both_listeners() {
-    let fixture = Fixture::new(OBJECT_AT_CHECKPOINT, None).await;
+    let fixture = Fixture::new(OBJECTS_V2, None).await;
     let transaction = fixture.transfer(
         SuiAddress::random_for_testing_only(),
         vec![fixture.gas_coin().clone()],

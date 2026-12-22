@@ -22,7 +22,8 @@
 //! `SimulateTransaction` runs the simulate core against a snapshot of BigTable at the request's
 //! served checkpoint (see [`crate::simulate`]), when [`crate::KvRpcServer::start_service`] starts
 //! its service with `enable-simulate-transaction` on. The snapshot reads each object at that
-//! checkpoint through the version index, so the method also needs `enable-object-at-checkpoint`.
+//! checkpoint through the version index and `objects_v2`, so the method also needs
+//! `enable-objects-v2`.
 //! Without either, it refuses as `ExecuteTransaction` does without a driver.
 
 use std::collections::HashMap;
@@ -100,11 +101,10 @@ impl TransactionExecutionService for KvRpcServer {
             )
             .into());
         };
-        if !self.alpha_features.object_at_checkpoint {
+        if !self.alpha_features.objects_v2 {
             return Err(not_served_here(
                 NotServedHereCause::DisabledByConfig,
-                "SimulateTransaction needs enable-object-at-checkpoint, which is not enabled on \
-                 this instance",
+                "SimulateTransaction needs enable-objects-v2, which is not enabled on this instance",
             )
             .into());
         }
