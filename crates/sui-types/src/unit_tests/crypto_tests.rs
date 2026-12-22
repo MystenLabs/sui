@@ -784,3 +784,60 @@ fn secp384r1_verify_vectors() {
     );
     assert_eq!(file.vectors.len(), 471);
 }
+
+/// Decodes every encoding of `sec1_point_decoding_vectors.json` as a public key and compares the
+/// result with the file. Nitro attestation decodes the P-384 key of a certificate with
+/// `p384::ecdsa::VerifyingKey::from_sec1_bytes`, and fastcrypto decodes a secp256r1 key with the
+/// same function of `p256`. The results must not depend on the versions of the `primeorder` and
+/// `sec1` crates, which hold the decoding code of both curves.
+#[test]
+fn sec1_point_decoding_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        comment: String,
+        encoded: String,
+        point: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        secp384r1: Vec<Vector>,
+        secp256r1: Vec<Vector>,
+    }
+
+    let file: File =
+        serde_json::from_str(include_str!("sec1_point_decoding_vectors.json")).unwrap();
+    let expected = |v: &Vector| v.point.as_ref().map(|point| Hex::decode(point).unwrap());
+
+    for v in &file.secp384r1 {
+        let encoded = Hex::decode(&v.encoded).unwrap();
+        let point = p384::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+            .ok()
+            .map(|key| key.to_encoded_point(true).as_bytes().to_vec());
+        assert_eq!(point, expected(v), "secp384r1: {}", v.comment);
+        // A Sui secp384r1 key is the compressed encoding only.
+        assert_eq!(
+            Secp384r1PublicKey::from_bytes(&encoded).is_ok(),
+            point.is_some() && matches!(encoded[0], 0x02 | 0x03),
+            "secp384r1: {}",
+            v.comment
+        );
+    }
+    for v in &file.secp256r1 {
+        let encoded = Hex::decode(&v.encoded).unwrap();
+        let point = p256::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+            .ok()
+            .map(|key| key.to_encoded_point(true).as_bytes().to_vec());
+        assert_eq!(point, expected(v), "secp256r1: {}", v.comment);
+        assert_eq!(
+            Secp256r1PublicKey::from_bytes(&encoded).is_ok(),
+            point.is_some(),
+            "secp256r1: {}",
+            v.comment
+        );
+    }
+
+    for vectors in [&file.secp384r1, &file.secp256r1] {
+        let accepted = vectors.iter().filter(|v| v.point.is_some()).count();
+        assert_eq!((vectors.len(), accepted), (37, 10));
+    }
+}
