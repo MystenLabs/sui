@@ -5,9 +5,7 @@ use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::render::{ExecutedAt, RenderContext};
-use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
-use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::merge::Merge;
 use sui_rpc::proto::google::rpc::bad_request::FieldViolation;
 use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionRequest;
@@ -76,12 +74,25 @@ pub const EXECUTE_TRANSACTION_READ_MASK_DEFAULT: &str =
 // one for the sender and one for an optional sponsor
 const MAX_NUMBER_OF_SIGNATURES: usize = 2;
 
-#[tracing::instrument(skip(service, executor))]
-pub async fn execute_transaction(
-    service: &RpcService,
-    executor: &std::sync::Arc<dyn TransactionExecutor>,
+/// An `ExecuteTransactionRequest` that passed [`validate_execute_request`].
+#[derive(Debug)]
+pub struct ValidatedExecuteRequest {
+    /// The transaction as the client sent it, for rendering the response.
+    pub transaction: sui_sdk_types::Transaction,
+    /// The client's user signatures, for rendering the response.
+    pub signatures: Vec<sui_sdk_types::UserSignature>,
+    /// The transaction with its signatures, for submission.
+    pub signed_transaction: sui_types::transaction::Transaction,
+    /// The request's read mask, or [`EXECUTE_TRANSACTION_READ_MASK_DEFAULT`] if it has none.
+    pub read_mask: FieldMaskTree,
+}
+
+/// Decode `request` and check its transaction, its signatures (at most two: the sender's and an
+/// optional sponsor's), and its read mask. An invalid field is `InvalidArgument` with a
+/// `BadRequest` field violation. Signatures are decoded but not verified.
+pub fn validate_execute_request(
     request: ExecuteTransactionRequest,
-) -> Result<ExecuteTransactionResponse, RpcError> {
+) -> Result<ValidatedExecuteRequest, RpcError> {
     let transaction = request
         .transaction
         .as_ref()
@@ -122,22 +133,34 @@ pub async fn execute_transaction(
         signatures: signatures.clone(),
     };
 
-    let read_mask = {
-        let read_mask = request
-            .read_mask
-            .unwrap_or_else(|| FieldMask::from_str(EXECUTE_TRANSACTION_READ_MASK_DEFAULT));
-        read_mask
-            .validate::<ExecutedTransaction>()
-            .map_err(|path| {
-                FieldViolation::new("read_mask")
-                    .with_description(format!("invalid read_mask path: {path}"))
-                    .with_reason(ErrorReason::FieldInvalid)
-            })?;
-        FieldMaskTree::from(read_mask)
-    };
+    let read_mask = crate::read_mask_defaults::validate_read_mask::<ExecutedTransaction>(
+        request.read_mask,
+        EXECUTE_TRANSACTION_READ_MASK_DEFAULT,
+    )?;
+
+    Ok(ValidatedExecuteRequest {
+        transaction,
+        signatures,
+        signed_transaction: signed_transaction.try_into()?,
+        read_mask,
+    })
+}
+
+#[tracing::instrument(skip(service, executor))]
+async fn execute_transaction(
+    service: &RpcService,
+    executor: &std::sync::Arc<dyn TransactionExecutor>,
+    request: ExecuteTransactionRequest,
+) -> Result<ExecuteTransactionResponse, RpcError> {
+    let ValidatedExecuteRequest {
+        transaction,
+        signatures,
+        signed_transaction,
+        read_mask,
+    } = validate_execute_request(request)?;
 
     let request = sui_types::transaction_driver_types::ExecuteTransactionRequestV3 {
-        transaction: signed_transaction.try_into()?,
+        transaction: signed_transaction,
         include_events: read_mask.contains(ExecutedTransaction::EVENTS_FIELD.name),
         include_input_objects: read_mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD.name)
             || read_mask.contains(ExecutedTransaction::OBJECTS_FIELD.name)
@@ -266,4 +289,183 @@ pub async fn execute_transaction(
     };
 
     Ok(ExecuteTransactionResponse::default().with_transaction(executed_transaction))
+}
+
+#[cfg(test)]
+mod tests {
+    use prost_types::FieldMask;
+    use sui_rpc::field::FieldMaskUtil;
+    use sui_rpc::proto::google::rpc::BadRequest;
+    use sui_types::crypto::AccountKeyPair;
+    use sui_types::crypto::SuiKeyPair;
+    use sui_types::crypto::get_key_pair;
+
+    use super::*;
+
+    /// A transfer signed by its sender.
+    fn signed_transfer() -> sui_types::transaction::Transaction {
+        let (sender, key): (_, AccountKeyPair) = get_key_pair();
+        sui_types::utils::make_transaction(sender, &SuiKeyPair::Ed25519(key))
+    }
+
+    /// A request to execute `transaction` with `signatures`.
+    fn request(
+        transaction: &sui_types::transaction::Transaction,
+        signatures: &[sui_sdk_types::UserSignature],
+    ) -> ExecuteTransactionRequest {
+        let signed = sui_sdk_types::SignedTransaction::try_from(transaction.clone()).unwrap();
+        let mut request = ExecuteTransactionRequest::default();
+        request.transaction = Some(signed.transaction.into());
+        request.signatures = signatures.iter().cloned().map(Into::into).collect();
+        request
+    }
+
+    fn sdk_signatures(
+        transaction: &sui_types::transaction::Transaction,
+    ) -> Vec<sui_sdk_types::UserSignature> {
+        sui_sdk_types::SignedTransaction::try_from(transaction.clone())
+            .unwrap()
+            .signatures
+    }
+
+    /// Asserts `error` is `InvalidArgument` with exactly one field violation, for `field` with
+    /// `reason`.
+    fn assert_field_violation(error: RpcError, field: &str, reason: ErrorReason) {
+        let status = error.into_status_proto();
+        assert_eq!(
+            status.code,
+            tonic::Code::InvalidArgument as i32,
+            "{status:?}"
+        );
+        let violations: Vec<FieldViolation> = status
+            .details
+            .iter()
+            .filter_map(|detail| detail.to_msg::<BadRequest>().ok())
+            .flat_map(|bad_request| bad_request.field_violations)
+            .collect();
+        let [violation] = violations.as_slice() else {
+            panic!("expected exactly one field violation in {status:?}");
+        };
+        assert_eq!(violation.field, field, "{status:?}");
+        assert_eq!(violation.reason, reason.as_str_name(), "{status:?}");
+    }
+
+    #[test]
+    fn decodes_a_signed_transaction_with_the_default_read_mask() {
+        let transaction = signed_transfer();
+        let signatures = sdk_signatures(&transaction);
+
+        let validated = validate_execute_request(request(&transaction, &signatures)).unwrap();
+
+        let sdk = sui_sdk_types::SignedTransaction::try_from(transaction.clone()).unwrap();
+        assert_eq!(validated.transaction, sdk.transaction);
+        assert_eq!(validated.signatures, signatures);
+        assert_eq!(validated.signed_transaction, transaction);
+        assert!(
+            validated
+                .read_mask
+                .contains(ExecutedTransaction::EFFECTS_FIELD)
+        );
+        assert!(
+            !validated
+                .read_mask
+                .contains(ExecutedTransaction::EVENTS_FIELD)
+        );
+    }
+
+    #[test]
+    fn keeps_an_explicit_read_mask() {
+        let transaction = signed_transfer();
+        let mut request = request(&transaction, &sdk_signatures(&transaction));
+        request.read_mask = Some(FieldMask::from_paths(["digest", "events"]));
+
+        let validated = validate_execute_request(request).unwrap();
+
+        assert!(
+            validated
+                .read_mask
+                .contains(ExecutedTransaction::DIGEST_FIELD)
+        );
+        assert!(
+            validated
+                .read_mask
+                .contains(ExecutedTransaction::EVENTS_FIELD)
+        );
+        assert!(
+            !validated
+                .read_mask
+                .contains(ExecutedTransaction::EFFECTS_FIELD)
+        );
+    }
+
+    /// A sender and a sponsor signature are accepted. They are decoded but not verified, so a
+    /// repeated signature passes.
+    #[test]
+    fn accepts_two_signatures() {
+        let transaction = signed_transfer();
+        let [signature] = sdk_signatures(&transaction).try_into().unwrap();
+        let signatures = [signature.clone(), signature];
+
+        let validated = validate_execute_request(request(&transaction, &signatures)).unwrap();
+
+        assert_eq!(validated.signatures, signatures);
+        assert_eq!(
+            validated.signed_transaction.tx_signatures().len(),
+            signatures.len()
+        );
+    }
+
+    #[test]
+    fn rejects_each_invalid_field() {
+        let transaction = signed_transfer();
+        let [signature] = sdk_signatures(&transaction).try_into().unwrap();
+        let valid = request(&transaction, std::slice::from_ref(&signature));
+        let invalid = |change: fn(&mut ExecuteTransactionRequest)| {
+            let mut request = valid.clone();
+            change(&mut request);
+            request
+        };
+
+        let cases = [
+            (
+                "missing transaction",
+                invalid(|request| request.transaction = None),
+                "transaction",
+                ErrorReason::FieldMissing,
+            ),
+            (
+                "undecodable transaction",
+                invalid(|request| request.transaction = Some(Transaction::default())),
+                "transaction",
+                ErrorReason::FieldInvalid,
+            ),
+            (
+                "three signatures",
+                invalid(|request| request.signatures = vec![request.signatures[0].clone(); 3]),
+                "signatures",
+                ErrorReason::FieldInvalid,
+            ),
+            (
+                "undecodable second signature",
+                invalid(|request| request.signatures.push(UserSignature::default())),
+                "signatures[1]",
+                ErrorReason::FieldInvalid,
+            ),
+            (
+                "unknown read mask path",
+                invalid(|request| {
+                    request.read_mask = Some(FieldMask::from_paths(["no_such_field"]))
+                }),
+                "read_mask",
+                ErrorReason::FieldInvalid,
+            ),
+        ];
+
+        for (case, request, field, reason) in cases {
+            let error = validate_execute_request(request)
+                .map(|validated| panic!("{case}: accepted as {validated:?}"))
+                .unwrap_err();
+            assert_field_violation(error, field, reason);
+        }
+    }
 }

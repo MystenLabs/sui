@@ -23,6 +23,7 @@ use sui_rpc::proto::sui::rpc::v2::{
 use sui_rpc_api::RpcError;
 use sui_rpc_api::proto::timestamp_ms_to_proto;
 use sui_types::TypeTag;
+use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 use sui_types::effects::TransactionEffectsAPI;
@@ -149,7 +150,7 @@ pub(crate) async fn render_full_checkpoint(
         .summary
         .ok_or_else(|| RpcError::new(tonic::Code::Internal, "checkpoint summary column missing"))?;
     let executed_at = ExecutedAt {
-        checkpoint: summary.sequence_number,
+        checkpoint: Some(summary.sequence_number),
         epoch: summary.epoch,
     };
     let cp_seq = summary.sequence_number;
@@ -286,49 +287,18 @@ pub(crate) async fn transaction_to_response(
     }
 
     if let Some(submask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD.name)
-        && let Some(effects) = source.effects
+        && let Some(effects) = &source.effects
     {
         let executed_at = ExecutedAt {
-            checkpoint: source.checkpoint_number,
+            checkpoint: Some(source.checkpoint_number),
             epoch: effects.executed_epoch(),
         };
-        let mut effects = TransactionEffects::merge_from(&effects, &submask);
-        if submask.contains(TransactionEffects::UNCHANGED_LOADED_RUNTIME_OBJECTS_FIELD.name) {
-            effects.unchanged_loaded_runtime_objects = source
-                .unchanged_loaded_runtime_objects
-                .iter()
-                .map(Into::into)
-                .collect();
-        }
-        for changed_object in effects.changed_objects.iter_mut() {
-            let Ok(object_id) = changed_object.object_id().parse::<ObjectID>() else {
-                warn!(
-                    object_id = changed_object.object_id(),
-                    "failed to parse object_id in changed_objects"
-                );
-                continue;
-            };
-            let version = changed_object
-                .input_version_opt()
-                .unwrap_or_else(|| changed_object.output_version());
-            if let Some(object) = objects.get(&ObjectKey(object_id, version.into())) {
-                changed_object.set_object_type(object_type_to_string(object.into()));
-            }
-        }
-
-        for unchanged in effects.unchanged_consensus_objects.iter_mut() {
-            let Ok(object_id) = unchanged.object_id().parse::<ObjectID>() else {
-                warn!(
-                    object_id = unchanged.object_id(),
-                    "failed to parse object_id in unchanged_consensus_objects"
-                );
-                continue;
-            };
-            if let Some(object) = objects.get(&ObjectKey(object_id, unchanged.version().into())) {
-                unchanged.set_object_type(object_type_to_string(object.into()));
-            }
-        }
-
+        let mut effects = effects_to_response(
+            effects,
+            &source.unchanged_loaded_runtime_objects,
+            &submask,
+            |key| objects.get(key),
+        );
         clever_errors
             .render(&mut effects, &submask, executed_at)
             .await;
@@ -338,20 +308,7 @@ pub(crate) async fn transaction_to_response(
     if let Some(submask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD.name)
         && let Some(events) = &source.events
     {
-        message.events = Some(TransactionEvents::merge_from(events, &submask));
-
-        if let Some(event_mask) = submask.subtree(TransactionEvents::EVENTS_FIELD.name)
-            && event_mask.contains(Event::JSON_FIELD.name)
-            && let Some(proto_events) = message.events.as_mut()
-        {
-            for (proto_event, sui_event) in
-                proto_events.events.iter_mut().zip_debug_eq(&events.data)
-            {
-                proto_event.json = render_json(resolver, &sui_event.type_, &sui_event.contents)
-                    .await
-                    .map(Box::new);
-            }
-        }
+        message.events = Some(events_to_response(events, &submask, resolver).await);
     }
     if mask.contains(ExecutedTransaction::CHECKPOINT_FIELD.name) {
         message.checkpoint = Some(source.checkpoint_number);
@@ -380,6 +337,161 @@ pub(crate) async fn transaction_to_response(
     }
 
     Ok(message)
+}
+
+/// A transaction that validators executed, which kv-rpc has not indexed yet.
+pub(crate) struct UnindexedTransaction {
+    /// The transaction with its user signatures.
+    pub(crate) transaction: sui_types::transaction::Transaction,
+    pub(crate) effects: sui_types::effects::TransactionEffects,
+    pub(crate) events: Option<sui_types::effects::TransactionEvents>,
+    /// The objects the transaction modified, at their input versions, and the objects it wrote,
+    /// as validators returned them.
+    pub(crate) objects: ObjectSet,
+}
+
+/// Render `source` into the proto `ExecutedTransaction`, as a fullnode renders the transaction it
+/// executed. The response lists `source.objects` in (id, version) order and derives its balance
+/// changes from them. `read_only_objects` holds whichever read-only consensus inputs were found,
+/// which only type their unchanged consensus entries in the effects. An effects entry without its
+/// object stays untyped. `clever_errors` renders the clever error of a Move abort in the effects
+/// as of `executed_at`. `checkpoint` and `timestamp` stay unset, because no indexed checkpoint
+/// holds the transaction.
+pub(crate) async fn unindexed_transaction_to_response(
+    source: &UnindexedTransaction,
+    read_only_objects: &HashMap<ObjectKey, Object>,
+    mask: &FieldMaskTree,
+    resolver: &PackageResolver,
+    clever_errors: &CleverErrorResolver,
+    executed_at: ExecutedAt,
+) -> ExecutedTransaction {
+    let mut message = ExecutedTransaction::default();
+
+    if mask.contains(ExecutedTransaction::DIGEST_FIELD.name) {
+        message.digest = Some(source.transaction.digest().to_string());
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::TRANSACTION_FIELD.name) {
+        message.transaction = Some(Transaction::merge_from(
+            source.transaction.transaction_data(),
+            &submask,
+        ));
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::SIGNATURES_FIELD.name) {
+        message.signatures = source
+            .transaction
+            .tx_signatures()
+            .iter()
+            .map(|signature| UserSignature::merge_from(signature, &submask))
+            .collect();
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD.name) {
+        let mut effects = effects_to_response(&source.effects, &[], &submask, |key| {
+            source
+                .objects
+                .get(key)
+                .or_else(|| read_only_objects.get(key))
+        });
+        clever_errors
+            .render(&mut effects, &submask, executed_at)
+            .await;
+        message.effects = Some(effects);
+    }
+
+    if let Some(submask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD.name)
+        && let Some(events) = &source.events
+    {
+        message.events = Some(events_to_response(events, &submask, resolver).await);
+    }
+
+    if mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD.name) {
+        message.balance_changes = derive_balance_changes_2(&source.effects, &source.objects)
+            .into_iter()
+            .map(Into::into)
+            .collect();
+    }
+
+    if let Some(object_mask) = mask
+        .subtree(ExecutedTransaction::OBJECTS_FIELD.name)
+        .and_then(|object_set_mask| object_set_mask.subtree(ProtoObjectSet::OBJECTS_FIELD.name))
+    {
+        let mut rendered_objects = Vec::with_capacity(source.objects.len());
+        for object in source.objects.iter() {
+            rendered_objects.push(object_to_response(object, &object_mask, resolver).await);
+        }
+        message.objects = Some(ProtoObjectSet::default().with_objects(rendered_objects));
+    }
+
+    message
+}
+
+/// Render `effects` under `mask`. `object` finds the object whose type annotates a changed or
+/// unchanged consensus entry, by its input version or else its output version. An entry whose
+/// object it does not find stays untyped.
+fn effects_to_response<'o>(
+    effects: &sui_types::effects::TransactionEffects,
+    unchanged_loaded_runtime_objects: &[ObjectKey],
+    mask: &FieldMaskTree,
+    object: impl Fn(&ObjectKey) -> Option<&'o Object>,
+) -> TransactionEffects {
+    let mut message = TransactionEffects::merge_from(effects, mask);
+    if mask.contains(TransactionEffects::UNCHANGED_LOADED_RUNTIME_OBJECTS_FIELD.name) {
+        message.unchanged_loaded_runtime_objects = unchanged_loaded_runtime_objects
+            .iter()
+            .map(Into::into)
+            .collect();
+    }
+    for changed_object in message.changed_objects.iter_mut() {
+        let Ok(object_id) = changed_object.object_id().parse::<ObjectID>() else {
+            warn!(
+                object_id = changed_object.object_id(),
+                "failed to parse object_id in changed_objects"
+            );
+            continue;
+        };
+        let version = changed_object
+            .input_version_opt()
+            .unwrap_or_else(|| changed_object.output_version());
+        if let Some(object) = object(&ObjectKey(object_id, version.into())) {
+            changed_object.set_object_type(object_type_to_string(object.into()));
+        }
+    }
+
+    for unchanged in message.unchanged_consensus_objects.iter_mut() {
+        let Ok(object_id) = unchanged.object_id().parse::<ObjectID>() else {
+            warn!(
+                object_id = unchanged.object_id(),
+                "failed to parse object_id in unchanged_consensus_objects"
+            );
+            continue;
+        };
+        if let Some(object) = object(&ObjectKey(object_id, unchanged.version().into())) {
+            unchanged.set_object_type(object_type_to_string(object.into()));
+        }
+    }
+    message
+}
+
+/// Render `events` under `mask`, with each event's JSON from `resolver` when the mask asks for
+/// it.
+async fn events_to_response(
+    events: &sui_types::effects::TransactionEvents,
+    mask: &FieldMaskTree,
+    resolver: &PackageResolver,
+) -> TransactionEvents {
+    let mut message = TransactionEvents::merge_from(events, mask);
+    if let Some(event_mask) = mask.subtree(TransactionEvents::EVENTS_FIELD.name)
+        && event_mask.contains(Event::JSON_FIELD.name)
+    {
+        for (proto_event, sui_event) in message.events.iter_mut().zip_debug_eq(&events.data) {
+            proto_event.json = render_json(resolver, &sui_event.type_, &sui_event.contents)
+                .await
+                .map(Box::new);
+        }
+    }
+    message
 }
 
 fn object_type_to_string(object_type: sui_types::base_types::ObjectType) -> String {

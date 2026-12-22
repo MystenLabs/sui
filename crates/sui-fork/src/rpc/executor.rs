@@ -67,7 +67,7 @@ impl TransactionExecutor for ForkedTransactionExecutor {
                 let (effects, exec_error) = sim
                     .execute_transaction_impersonating(transaction)
                     .map_err(into_submission_error)?;
-                Ok((effects, exec_error))
+                Ok::<_, TransactionSubmissionError>((effects, exec_error))
             })
             .await?;
         let checkpoint_seq = checkpoint_metadata.sequence_number;
