@@ -161,6 +161,14 @@ public(package) fun new(
         at_risk_validators: vec_map::empty(),
         extra_fields: bag::new(ctx),
     };
+    // The validators of genesis can have post-quantum public keys. The registry makes each key
+    // unique among the validators.
+    validators.active_validators.length().do!(|i| {
+        let validator = &validators.active_validators[i];
+        let pubkeys = validator.pq_pubkeys();
+        let validator_address = validator.sui_address();
+        pubkeys.do!(|pubkey| validators.register_pq_pubkey(pubkey, validator_address));
+    });
     voting_power::set_voting_power(&mut validators.active_validators, total_stake);
     validators
 }

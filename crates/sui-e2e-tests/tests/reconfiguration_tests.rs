@@ -7,6 +7,7 @@ use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use futures::FutureExt;
 use move_core_types::ident_str;
 use move_core_types::language_storage::{StructTag, TypeTag};
+use mysten_common::ZipDebugEqIteratorExt;
 use rand::rngs::OsRng;
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,7 @@ use sui_types::sui_system_state::sui_system_state_inner_v1::ValidatorMetadataV1;
 use sui_types::sui_system_state::validator_pq_pubkey::{
     Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
     generate_pq_proof_of_possession, get_validator_next_epoch_pq_public_key,
-    get_validator_pq_public_key,
+    get_validator_pq_public_key, mldsa44_pubkey_with_proof_of_possession,
 };
 use sui_types::sui_system_state::{
     SuiSystemState, SuiSystemStateTrait, get_validator_from_table,
@@ -1830,7 +1831,11 @@ async fn test_validator_pq_pubkey_is_released_on_departure() {
 
 #[sim_test]
 async fn test_validator_pq_pubkey_invalid_registration() {
-    let _guard = enable_validator_pq_pubkeys(true);
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_consensus_pq_block_signatures_for_testing(false);
+        config
+    });
     let test_cluster = TestClusterBuilder::new().build().await;
     let account_key_pair = validator_account_key_pair(&test_cluster);
     let address = SuiAddress::from(&account_key_pair.public());
@@ -1851,7 +1856,8 @@ async fn test_validator_pq_pubkey_invalid_registration() {
             .as_ref(),
     ]
     .concat();
-    // An Ed25519 + FN-DSA-512 Worker key needs `consensus_pq_block_signatures`, which is off.
+    // An Ed25519 + FN-DSA-512 Worker key needs `consensus_pq_block_signatures`, which the
+    // override turns off.
     let double_key = Ed25519FnDsa512KeyPair::generate_with(
         fastcrypto::ed25519::Ed25519KeyPair::generate(&mut rand::thread_rng()),
         &mut rand::thread_rng(),
@@ -2079,6 +2085,113 @@ async fn test_consensus_pq_block_signatures() {
             .await;
     }
     test_cluster.wait_for_epoch_all_nodes(2).await;
+}
+
+// Validators that register their post-quantum keys at genesis use them from epoch 0: each
+// signs its blocks with both halves of its Worker key, and peers verify both signatures. The
+// genesis keys are in the registry that keeps each key unique.
+#[sim_test]
+async fn test_validator_pq_pubkeys_at_genesis() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_consensus_pq_block_signatures_for_testing(true);
+        config
+    });
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .with_validator_pq_keys()
+        .build()
+        .await;
+
+    let network = ValidatorPqPubkeyRole::Network;
+    let mut validators = vec![];
+    let mut expected = vec![];
+    for config in &test_cluster.swarm.config().validator_configs {
+        let worker_key = config
+            .consensus_protocol_key_pair()
+            .pq_key()
+            .expect("the node config has the FN-DSA-512 key")
+            .public();
+        let Some(consensus_config::PqNetworkKey::MlDsa44(seed)) = config.pq_network_key() else {
+            panic!("the node config has the ML-DSA-44 network key");
+        };
+        let account_key_pair = config.account_key_pair.keypair().copy();
+        let sui_address = SuiAddress::from(&account_key_pair.public());
+        let (network_key, _) = mldsa44_pubkey_with_proof_of_possession(&seed, network, sui_address);
+        validators.push((seed, account_key_pair));
+        expected.push((config.protocol_public_key(), worker_key, network_key));
+    }
+
+    let check_epoch_start_state = |expected: &[(AuthorityName, _, ValidatorPqPublicKey)]| {
+        for node in test_cluster.all_node_handles() {
+            let (committee, network_keys) = node.with(|node| {
+                let epoch_store = node.state().epoch_store_for_testing();
+                let epoch_start_state = epoch_store.epoch_start_state();
+                let network_keys: Vec<_> = expected
+                    .iter()
+                    .map(|(name, _, _)| epoch_start_state.get_pq_public_key(name, network).cloned())
+                    .collect();
+                (
+                    epoch_start_state.get_consensus_committee_with_pq_block_keys(),
+                    network_keys,
+                )
+            });
+            for ((name, worker_key, network_key), onchain_network_key) in
+                expected.iter().zip_debug_eq(network_keys)
+            {
+                let (_, authority) = committee
+                    .authorities()
+                    .find(|(_, authority)| authority.authority_name.to_bytes() == name.as_ref())
+                    .unwrap();
+                assert_eq!(authority.pq_protocol_key.as_ref(), Some(worker_key));
+                assert_eq!(onchain_network_key.as_ref(), Some(network_key));
+            }
+        }
+    };
+    // `seed` is the seed of the Network key, and the validator with `account_key_pair` stages it.
+    let stage_network_key = async |seed: &[u8; 32], account_key_pair: &SuiKeyPair| {
+        let address = SuiAddress::from(&account_key_pair.public());
+        let (pubkey, pop) = mldsa44_pubkey_with_proof_of_possession(seed, network, address);
+        execute_update_pq_pubkey(
+            &test_cluster,
+            account_key_pair,
+            NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+            network as u8,
+            &pubkey.to_bytes(),
+            &pop,
+        )
+        .await
+    };
+
+    // Every validator has its keys on record in epoch 0, so a transaction finalizes only if
+    // peers verify both signatures of each block.
+    check_epoch_start_state(&expected);
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
+        .await;
+
+    let (genesis_seed, first_validator) = &validators[0];
+    let second_validator = &validators[1].1;
+    let effects = stage_network_key(genesis_seed, second_validator).await;
+    assert_abort(&effects, "validator_set", E_DUPLICATE_PQ_PUBKEY);
+
+    // The first validator replaces its genesis Network key at the epoch change, which frees the
+    // genesis key.
+    let new_seed = [7; 32];
+    let effects = stage_network_key(&new_seed, first_validator).await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    test_cluster.trigger_reconfiguration().await;
+    expected[0].2 = mldsa44_pubkey_with_proof_of_possession(
+        &new_seed,
+        network,
+        SuiAddress::from(&first_validator.public()),
+    )
+    .0;
+    check_epoch_start_state(&expected);
+    let effects = stage_network_key(genesis_seed, second_validator).await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
 }
 
 // The epoch start state of every node holds the keys that the committee uses in the epoch.

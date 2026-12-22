@@ -748,6 +748,14 @@ A validator already has the post-quantum public key, as a current key or as a st
         at_risk_validators: vec_map::empty(),
         extra_fields: bag::new(ctx),
     };
+    // The validators of <a href="../sui_system/genesis.md#sui_system_genesis">genesis</a> can have post-quantum <b>public</b> keys. The registry makes each key
+    // unique among the validators.
+    validators.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>.length().do!(|i| {
+        <b>let</b> <a href="../sui_system/validator.md#sui_system_validator">validator</a> = &validators.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>[i];
+        <b>let</b> pubkeys = <a href="../sui_system/validator.md#sui_system_validator">validator</a>.pq_pubkeys();
+        <b>let</b> validator_address = <a href="../sui_system/validator.md#sui_system_validator">validator</a>.sui_address();
+        pubkeys.do!(|pubkey| validators.<a href="../sui_system/validator_set.md#sui_system_validator_set_register_pq_pubkey">register_pq_pubkey</a>(pubkey, validator_address));
+    });
     <a href="../sui_system/voting_power.md#sui_system_voting_power_set_voting_power">voting_power::set_voting_power</a>(&<b>mut</b> validators.<a href="../sui_system/validator_set.md#sui_system_validator_set_active_validators">active_validators</a>, <a href="../sui_system/validator_set.md#sui_system_validator_set_total_stake">total_stake</a>);
     validators
 }

@@ -424,6 +424,7 @@ impl SuiValidatorCommand {
                         project_url,
                     },
                     proof_of_possession: pop,
+                    pq_pubkeys: vec![],
                 };
                 // TODO set key files permission
                 let validator_info_file_name = dir.join("validator.info");

@@ -1586,6 +1586,13 @@ impl TestClusterBuilder {
         self
     }
 
+    /// Gives each validator post-quantum keys that it registers at genesis. See
+    /// `GenesisConfig::validator_pq_keys`.
+    pub fn with_validator_pq_keys(mut self) -> Self {
+        self.get_or_init_genesis_config().validator_pq_keys = true;
+        self
+    }
+
     pub fn with_stake_subsidy_start_epoch(mut self, stake_subsidy_start_epoch: u64) -> Self {
         self.get_or_init_genesis_config()
             .parameters

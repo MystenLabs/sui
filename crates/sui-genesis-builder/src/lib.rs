@@ -45,11 +45,17 @@ use sui_types::messages_checkpoint::{
 use sui_types::metrics::ExecutionMetrics;
 use sui_types::object::{Object, Owner};
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
+use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+use sui_types::sui_system_state::validator_pq_pubkey::{
+    ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+};
 use sui_types::sui_system_state::{SuiSystemState, SuiSystemStateTrait, get_sui_system_state};
 use sui_types::transaction::{CallArg, CheckedInputObjects, Transaction};
 use sui_types::{BRIDGE_ADDRESS, SUI_BRIDGE_OBJECT_ID, SUI_FRAMEWORK_ADDRESS, SUI_SYSTEM_ADDRESS};
 use tracing::trace;
-use validator_info::{GenesisValidatorInfo, GenesisValidatorMetadata, ValidatorInfo};
+use validator_info::{
+    GenesisValidatorInfo, GenesisValidatorMetadata, GenesisValidatorPqPubkey, ValidatorInfo,
+};
 
 pub mod validator_info;
 
@@ -118,17 +124,21 @@ impl Builder {
     }
 
     pub fn add_validator(
-        mut self,
+        self,
         validator: ValidatorInfo,
         proof_of_possession: AuthoritySignature,
     ) -> Self {
-        self.validators.insert(
-            validator.protocol_key(),
-            GenesisValidatorInfo {
-                info: validator,
-                proof_of_possession,
-            },
-        );
+        self.add_genesis_validator(GenesisValidatorInfo {
+            info: validator,
+            proof_of_possession,
+            pq_pubkeys: vec![],
+        })
+    }
+
+    /// Adds a validator, with the post-quantum public keys that it uses from epoch 0.
+    pub fn add_genesis_validator(mut self, validator: GenesisValidatorInfo) -> Self {
+        self.validators
+            .insert(validator.info.protocol_key(), validator);
         self
     }
 
@@ -267,6 +277,52 @@ impl Builder {
             })?;
         }
 
+        // The Move code that registers the post-quantum public keys checks the protocol flags and
+        // that each key is unique, but its abort does not name the cause.
+        let mut pq_pubkeys = BTreeMap::new();
+        for validator in self.validators.values() {
+            for pq_pubkey in &validator.pq_pubkeys {
+                let owner = (validator.info.name(), pq_pubkey.role);
+                if let Some((other, other_role)) =
+                    pq_pubkeys.insert(pq_pubkey.pubkey.as_slice(), owner)
+                {
+                    bail!(
+                        "validator {} registers the post-quantum public key of role {} that \
+                         validator {other} registers for role {other_role}",
+                        validator.info.name(),
+                        pq_pubkey.role
+                    );
+                }
+            }
+        }
+        if !pq_pubkeys.is_empty() {
+            let version = self.parameters.protocol_version;
+            let protocol_config = ProtocolConfig::get_for_version_if_supported(
+                version,
+                ChainIdentifier::default().chain(),
+            )
+            .with_context(|| format!("protocol version {} is not supported", version.as_u64()))?;
+            if !protocol_config.validator_pq_pubkeys() {
+                bail!(
+                    "protocol version {} does not let validators register post-quantum public keys",
+                    version.as_u64()
+                );
+            }
+            let has_ed25519_fndsa512 = pq_pubkeys.keys().any(|pubkey| {
+                matches!(
+                    ValidatorPqPublicKey::from_bytes(pubkey),
+                    Ok(ValidatorPqPublicKey::Ed25519FnDsa512(..))
+                )
+            });
+            if has_ed25519_fndsa512 && !protocol_config.consensus_pq_block_signatures() {
+                bail!(
+                    "protocol version {} does not let validators register an Ed25519 + FN-DSA-512 \
+                     key",
+                    version.as_u64()
+                );
+            }
+        }
+
         if let Some(token_distribution_schedule) = &self.token_distribution_schedule {
             token_distribution_schedule.validate();
             token_distribution_schedule.check_all_stake_operations_are_for_valid_validators(
@@ -380,6 +436,25 @@ impl Builder {
                 validator.info.commission_rate,
                 onchain_validator.commission_rate
             );
+        }
+
+        // A node reads the post-quantum public keys of epoch 0 from the genesis objects.
+        let epoch_start_state = unsigned_genesis
+            .sui_system_object()
+            .into_epoch_start_state_with_pq_pubkeys(&unsigned_genesis.objects())
+            .unwrap();
+        for validator in self.validators.values() {
+            for role in ValidatorPqPubkeyRole::ALL {
+                let expected = validator
+                    .pq_pubkeys
+                    .iter()
+                    .find(|pq_pubkey| pq_pubkey.role == role as u8)
+                    .map(|pq_pubkey| pq_pubkey.pubkey.clone());
+                let onchain = epoch_start_state
+                    .get_pq_public_key(&validator.info.protocol_key(), role)
+                    .map(ValidatorPqPublicKey::to_bytes);
+                assert_eq!(onchain, expected, "{} {role:?}", validator.info.name());
+            }
         }
 
         assert_eq!(system_state.epoch, 0);
@@ -685,6 +760,7 @@ impl Builder {
 fn create_genesis_digest(
     genesis_chain_parameters: &GenesisChainParameters,
     genesis_validators: &[GenesisValidatorMetadata],
+    genesis_validator_pq_pubkeys: &[GenesisValidatorPqPubkey],
     token_distribution_schedule: &TokenDistributionSchedule,
     system_packages: &[SystemPackage],
 ) -> TransactionDigest {
@@ -692,6 +768,10 @@ fn create_genesis_digest(
     hasher.update(b"sui-genesis");
     bcs::serialize_into(&mut hasher, genesis_chain_parameters).unwrap();
     bcs::serialize_into(&mut hasher, genesis_validators).unwrap();
+    // The digest of a genesis without these keys stays the same.
+    if !genesis_validator_pq_pubkeys.is_empty() {
+        bcs::serialize_into(&mut hasher, genesis_validator_pq_pubkeys).unwrap();
+    }
     bcs::serialize_into(&mut hasher, token_distribution_schedule).unwrap();
     for system_package in system_packages {
         bcs::serialize_into(&mut hasher, &system_package.bytes).unwrap();
@@ -729,6 +809,10 @@ fn build_unsigned_genesis_data(
         .cloned()
         .map(GenesisValidatorMetadata::from)
         .collect::<Vec<_>>();
+    let genesis_validator_pq_pubkeys = validators
+        .iter()
+        .flat_map(GenesisValidatorInfo::genesis_validator_pq_pubkeys)
+        .collect::<Vec<_>>();
 
     token_distribution_schedule.validate();
     token_distribution_schedule.check_all_stake_operations_are_for_valid_validators(
@@ -751,6 +835,7 @@ fn build_unsigned_genesis_data(
     let genesis_digest = create_genesis_digest(
         &genesis_chain_parameters,
         &genesis_validators,
+        &genesis_validator_pq_pubkeys,
         token_distribution_schedule,
         &system_packages,
     );
@@ -764,6 +849,7 @@ fn build_unsigned_genesis_data(
         &genesis_digest,
         objects,
         &genesis_validators,
+        &genesis_validator_pq_pubkeys,
         &genesis_chain_parameters,
         token_distribution_schedule,
         system_packages,
@@ -960,15 +1046,17 @@ fn create_genesis_objects(
     genesis_digest: &TransactionDigest,
     input_objects: &[Object],
     validators: &[GenesisValidatorMetadata],
+    validator_pq_pubkeys: &[GenesisValidatorPqPubkey],
     parameters: &GenesisChainParameters,
     token_distribution_schedule: &TokenDistributionSchedule,
     system_packages: Vec<SystemPackage>,
     metrics: Arc<ExecutionMetrics>,
 ) -> Vec<Object> {
     let mut store = InMemoryStorage::new(Vec::new());
-    // We don't know the chain ID here since we haven't yet created the genesis checkpoint.
-    // However since we know there are no chain specific protool config options in genesis,
-    // we use Chain::Unknown here.
+    // We don't know the chain ID here since we haven't yet created the genesis checkpoint, so
+    // we use Chain::Unknown here. This config only picks the executor: the genesis transaction
+    // runs with the config of `ChainIdentifier::default().chain()`, which
+    // `generate_genesis_system_object` reads.
     let protocol_config = ProtocolConfig::get_for_version(
         ProtocolVersion::new(parameters.protocol_version),
         Chain::Unknown,
@@ -992,6 +1080,7 @@ fn create_genesis_objects(
         &mut store,
         executor.as_ref(),
         validators,
+        validator_pq_pubkeys,
         epoch_data,
         genesis_digest,
         parameters,
@@ -1036,6 +1125,7 @@ pub fn generate_genesis_system_object(
     store: &mut InMemoryStorage,
     executor: &dyn Executor,
     genesis_validators: &[GenesisValidatorMetadata],
+    genesis_validator_pq_pubkeys: &[GenesisValidatorPqPubkey],
     epoch_data: &EpochData,
     genesis_digest: &TransactionDigest,
     genesis_chain_parameters: &GenesisChainParameters,
@@ -1186,20 +1276,33 @@ pub fn generate_genesis_system_object(
         // Step 5: Run genesis.
         // The first argument is the system state uid we got from step 1 and the second one is the SUI supply we
         // got from step 3.
+        // The framework of an earlier protocol version has no `create_with_pq_pubkeys`, so a
+        // genesis without post-quantum public keys calls `create`.
         let mut arguments = vec![sui_system_state_uid, sui_supply];
-        let mut call_arg_arguments = vec![
+        let mut call_args = vec![
             CallArg::Pure(bcs::to_bytes(&genesis_chain_parameters).unwrap()),
             CallArg::Pure(bcs::to_bytes(&genesis_validators).unwrap()),
-            CallArg::Pure(bcs::to_bytes(&token_distribution_schedule).unwrap()),
-        ]
-        .into_iter()
-        .map(|a| builder.input(a))
-        .collect::<anyhow::Result<_, _>>()?;
+        ];
+        let function = if genesis_validator_pq_pubkeys.is_empty() {
+            ident_str!("create")
+        } else {
+            call_args.push(CallArg::Pure(
+                bcs::to_bytes(&genesis_validator_pq_pubkeys).unwrap(),
+            ));
+            ident_str!("create_with_pq_pubkeys")
+        };
+        call_args.push(CallArg::Pure(
+            bcs::to_bytes(&token_distribution_schedule).unwrap(),
+        ));
+        let mut call_arg_arguments = call_args
+            .into_iter()
+            .map(|a| builder.input(a))
+            .collect::<anyhow::Result<_, _>>()?;
         arguments.append(&mut call_arg_arguments);
         builder.programmable_move_call(
             SUI_SYSTEM_ADDRESS.into(),
             ident_str!("genesis").to_owned(),
-            ident_str!("create").to_owned(),
+            function.to_owned(),
             vec![],
             arguments,
         );
@@ -1235,16 +1338,22 @@ pub fn generate_genesis_system_object(
 #[cfg(test)]
 mod test {
     use crate::Builder;
-    use crate::validator_info::ValidatorInfo;
+    use crate::validator_info::{GenesisPqPubkey, GenesisValidatorInfo, ValidatorInfo};
     use fastcrypto::traits::KeyPair;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
     use sui_config::genesis::*;
     use sui_config::local_ip_utils;
     use sui_config::node::DEFAULT_COMMISSION_RATE;
     use sui_config::node::DEFAULT_VALIDATOR_GAS_PRICE;
+    use sui_protocol_config::ProtocolVersion;
     use sui_types::base_types::SuiAddress;
     use sui_types::crypto::{
         AccountKeyPair, AuthorityKeyPair, NetworkKeyPair, generate_proof_of_possession,
         get_key_pair_from_rng,
+    };
+    use sui_types::sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait;
+    use sui_types::sui_system_state::validator_pq_pubkey::{
+        Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole, mldsa44_pubkey_with_proof_of_possession,
     };
 
     #[test]
@@ -1298,5 +1407,183 @@ mod test {
         }
         builder.save(dir.path()).unwrap();
         Builder::load(dir.path()).unwrap();
+    }
+
+    struct PqValidator {
+        info: GenesisValidatorInfo,
+        key: AuthorityKeyPair,
+        worker_key: Ed25519FnDsa512KeyPair,
+    }
+
+    // Makes a validator with an Ed25519 + FN-DSA-512 Worker key and an ML-DSA-44 Network key.
+    fn pq_validator(name: &str, rng: &mut StdRng) -> PqValidator {
+        let network_key_seed = rng.r#gen();
+        pq_validator_with_network_key(name, &network_key_seed, rng)
+    }
+
+    fn pq_validator_with_network_key(
+        name: &str,
+        network_key_seed: &[u8; 32],
+        rng: &mut StdRng,
+    ) -> PqValidator {
+        let key: AuthorityKeyPair = get_key_pair_from_rng(rng).1;
+        let account_key: AccountKeyPair = get_key_pair_from_rng(rng).1;
+        let network_key: NetworkKeyPair = get_key_pair_from_rng(rng).1;
+        let worker_key = Ed25519FnDsa512KeyPair::generate_with(get_key_pair_from_rng(rng).1, rng);
+        let sui_address = SuiAddress::from(account_key.public());
+        let (network_pq_pubkey, network_proof_of_possession) =
+            mldsa44_pubkey_with_proof_of_possession(
+                network_key_seed,
+                ValidatorPqPubkeyRole::Network,
+                sui_address,
+            );
+        let info = ValidatorInfo {
+            name: name.into(),
+            protocol_key: key.public().into(),
+            worker_key: worker_key.ed25519().public().clone(),
+            account_address: sui_address,
+            network_key: network_key.public().clone(),
+            gas_price: DEFAULT_VALIDATOR_GAS_PRICE,
+            commission_rate: DEFAULT_COMMISSION_RATE,
+            network_address: local_ip_utils::new_local_tcp_address_for_testing(),
+            p2p_address: local_ip_utils::new_local_udp_address_for_testing(),
+            narwhal_primary_address: local_ip_utils::new_local_udp_address_for_testing(),
+            narwhal_worker_address: local_ip_utils::new_local_udp_address_for_testing(),
+            description: String::new(),
+            image_url: String::new(),
+            project_url: String::new(),
+        };
+        let pq_pubkeys = vec![
+            GenesisPqPubkey::new(
+                ValidatorPqPubkeyRole::Network,
+                &network_pq_pubkey,
+                network_proof_of_possession,
+            ),
+            GenesisPqPubkey::new(
+                ValidatorPqPubkeyRole::Worker,
+                &worker_key.public(),
+                worker_key.proof_of_possession(sui_address),
+            ),
+        ];
+        let proof_of_possession = generate_proof_of_possession(&key, sui_address);
+        PqValidator {
+            info: GenesisValidatorInfo {
+                info,
+                proof_of_possession,
+                pq_pubkeys,
+            },
+            key,
+            worker_key,
+        }
+    }
+
+    // The validators use their post-quantum public keys from epoch 0, and the keys survive a save
+    // and a load of the ceremony.
+    #[test]
+    #[cfg_attr(msim, ignore)]
+    fn ceremony_with_pq_pubkeys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut rng = StdRng::from_seed([3; 32]);
+        let validators = [pq_validator("0", &mut rng), pq_validator("1", &mut rng)];
+        let mut builder = Builder::new();
+        for validator in &validators {
+            builder = builder.add_genesis_validator(validator.info.clone());
+        }
+        let genesis = builder.build_unsigned_genesis_checkpoint();
+        let committee = genesis
+            .sui_system_object()
+            .into_epoch_start_state_with_pq_pubkeys(&genesis.objects())
+            .unwrap()
+            .get_consensus_committee_with_pq_block_keys();
+        for validator in &validators {
+            let (_, authority) = committee
+                .authorities()
+                .find(|(_, a)| {
+                    a.authority_name.to_bytes() == validator.info.info.protocol_key.as_ref()
+                })
+                .unwrap();
+            assert_eq!(
+                authority.pq_protocol_key.as_ref().map(|key| key.to_bytes()),
+                Some(validator.worker_key.fndsa512().public().as_ref())
+            );
+        }
+        for validator in &validators {
+            builder = builder.add_validator_signature(&validator.key);
+        }
+        builder.save(dir.path()).unwrap();
+        let loaded = Builder::load(dir.path()).unwrap();
+        for validator in &validators {
+            let loaded = &loaded.validators()[&validator.info.info.protocol_key];
+            assert_eq!(loaded.pq_pubkeys, validator.info.pq_pubkeys);
+        }
+        // `build` runs `validate_output`, which checks the keys in the epoch start state of the
+        // genesis objects.
+        loaded.build();
+    }
+
+    #[test]
+    #[cfg_attr(msim, ignore)]
+    fn invalid_pq_pubkeys_are_rejected() {
+        let mut rng = StdRng::from_seed([4; 32]);
+        let validate = |info: GenesisValidatorInfo, version: ProtocolVersion| {
+            let err = Builder::new()
+                .with_protocol_version(version)
+                .add_genesis_validator(info)
+                .validate()
+                .unwrap_err();
+            format!("{err:#}")
+        };
+        let valid = pq_validator("0", &mut rng).info;
+        let max = ProtocolVersion::MAX;
+
+        let mut info = valid.clone();
+        info.pq_pubkeys[1].proof_of_possession = info.pq_pubkeys[0].proof_of_possession.clone();
+        let err = validate(info, max);
+        assert!(err.contains("role 2: InvalidProofOfPossession"), "{err}");
+
+        let mut info = valid.clone();
+        info.pq_pubkeys.push(info.pq_pubkeys[1].clone());
+        let err = validate(info, max);
+        assert!(
+            err.contains("two post-quantum public keys have the role 2"),
+            "{err}"
+        );
+
+        // The validator takes the worker key of another validator.
+        let mut info = valid.clone();
+        info.info.worker_key = pq_validator("1", &mut rng).info.info.worker_key;
+        let err = validate(info, max);
+        assert!(err.contains("is not the worker key"), "{err}");
+
+        // Two validators register the same Network key.
+        let network_key_seed = rng.r#gen();
+        let err = format!(
+            "{:#}",
+            Builder::new()
+                .add_genesis_validator(
+                    pq_validator_with_network_key("0", &network_key_seed, &mut rng).info
+                )
+                .add_genesis_validator(
+                    pq_validator_with_network_key("1", &network_key_seed, &mut rng).info
+                )
+                .validate()
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("registers the post-quantum public key of role 1 that validator"),
+            "{err}"
+        );
+
+        // Protocol version 148 accepts post-quantum public keys, but not Ed25519 + FN-DSA-512
+        // keys, which consensus signs with from version 149.
+        let err = validate(valid.clone(), ProtocolVersion::new(148));
+        assert!(err.contains("Ed25519 + FN-DSA-512"), "{err}");
+
+        // Protocol version 147 does not accept post-quantum public keys.
+        let err = validate(valid, ProtocolVersion::new(147));
+        assert!(
+            err.contains("does not let validators register post-quantum"),
+            "{err}"
+        );
     }
 }

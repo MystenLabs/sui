@@ -15,7 +15,7 @@ use sui_config::node::{
     CheckpointExecutorConfig, ConsensusTransactionPoolConfig, DBCheckpointConfig,
     DEFAULT_GRPC_CONCURRENCY_LIMIT, ExecutionCacheConfig, ExecutionTimeObserverConfig,
     ExpensiveSafetyCheckConfig, FundsWithdrawSchedulerType, Genesis, KeyPairWithPath,
-    StateSnapshotConfig, WorkerKeyPair, WorkerKeyPairWithPath,
+    PqNetworkKeyWithPath, SeedWithPath, StateSnapshotConfig, WorkerKeyPair, WorkerKeyPairWithPath,
     default_end_of_epoch_broadcast_channel_capacity,
 };
 use sui_config::node::{RunWithRange, TransactionDriverConfig, default_zklogin_oauth_providers};
@@ -249,16 +249,24 @@ impl ValidatorConfigBuilder {
             ..Default::default()
         };
 
+        let (worker_key_pair, pq_network_key) = match validator.pq_keys.map(|pq_keys| *pq_keys) {
+            Some(pq_keys) => (
+                WorkerKeyPair::Ed25519FnDsa512(pq_keys.worker_key_pair),
+                Some(PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new(
+                    pq_keys.network_key_seed,
+                ))),
+            ),
+            None => (WorkerKeyPair::Ed25519(validator.worker_key_pair), None),
+        };
+
         NodeConfig {
             recent_submission_dedup_window_ms: None,
             address_prober: None,
             protocol_key_pair: AuthorityKeyPairWithPath::new(validator.key_pair),
             network_key_pair: KeyPairWithPath::new(SuiKeyPair::Ed25519(validator.network_key_pair)),
-            pq_network_key: None,
+            pq_network_key,
             account_key_pair: KeyPairWithPath::new(validator.account_key_pair),
-            worker_key_pair: WorkerKeyPairWithPath::new(WorkerKeyPair::Ed25519(
-                validator.worker_key_pair,
-            )),
+            worker_key_pair: WorkerKeyPairWithPath::new(worker_key_pair),
             db_path,
             network_address,
             metrics_address: validator.metrics_address,

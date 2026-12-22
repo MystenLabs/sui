@@ -417,6 +417,23 @@ pub fn generate_pq_proof_of_possession(
     ))
 }
 
+/// The ML-DSA-44 public key made from the 32-byte `seed`, and the proof that the validator with
+/// address `sui_address` holds it, which it registers for `role`. A node config holds its
+/// ML-DSA-44 network key as such a seed.
+pub fn mldsa44_pubkey_with_proof_of_possession(
+    seed: &[u8; 32],
+    role: ValidatorPqPubkeyRole,
+    sui_address: SuiAddress,
+) -> (ValidatorPqPublicKey, Vec<u8>) {
+    use fastcrypto::traits::{KeyPair as _, ToFromBytes as _};
+    let keypair = MLDSA44KeyPair::from_bytes(seed).expect("a seed is any 32 bytes");
+    let proof_of_possession = generate_pq_proof_of_possession(&keypair, role, sui_address);
+    (
+        ValidatorPqPublicKey::MLDSA44(keypair.public().clone()),
+        proof_of_possession.as_ref().to_vec(),
+    )
+}
+
 /// Why a validator cannot register a post-quantum public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PqPubkeyRegistrationError {
