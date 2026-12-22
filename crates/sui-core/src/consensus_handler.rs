@@ -250,7 +250,7 @@ mod additional_consensus_state {
                     protocol_config.min_checkpoint_interval_ms(),
                 ));
 
-            info!("estimated commit rate: {:?}", estimated_commit_period);
+            debug!("estimated commit rate: {:?}", estimated_commit_period);
 
             self.commit_info_impl(
                 epoch_start_time,

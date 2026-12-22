@@ -79,6 +79,10 @@ pub struct SubmitTransactionOptions {
     /// When submitting a transaction, the validators in the blocked validator list cannot be used to submit the transaction to.
     /// When the blocked validator list is empty, no restrictions are applied.
     pub blocked_validators: Vec<String>,
+
+    /// The driver records its latest retriable error here, so that a caller that drops the
+    /// driver future on its own timeout can still report the error.
+    pub latest_retriable_error: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,13 +357,15 @@ where
                             return Err(e);
                         }
                         if request.transaction.is_some() {
-                            tracing::info!(
+                            tracing::debug!(
                                 "User transaction failed to finalize (attempt {}): {} ({}). Retrying ...",
                                 attempts,
                                 e,
                                 Into::<&str>::into(e.categorize())
                             );
                         }
+                        *options.latest_retriable_error.lock() =
+                            Some(format!("attempt {attempts}: {e}"));
                         // Buffer the latest retriable error to be returned in case of timeout
                         latest_retriable_error = Some(e);
                     }

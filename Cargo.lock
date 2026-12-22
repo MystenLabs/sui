@@ -14000,6 +14000,7 @@ dependencies = [
  "test-cluster",
  "tokio",
  "tokio-util 0.7.18",
+ "tonic 0.14.9",
  "tracing",
  "typed-store",
  "zstd 0.13.2",
