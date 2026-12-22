@@ -1597,6 +1597,49 @@ mod tests {
     /// When a tasked indexer is initialized such that a tasked pipeline is run with a
     /// `first_checkpoint` less than the main pipeline's reader_lo, the indexer will correctly skip
     /// committing checkpoints less than the main pipeline's reader watermark.
+    /// A concurrent pipeline whose ingestion cohort starts below its own watermark (because a
+    /// sibling pipeline is further behind) must not re-commit checkpoints it has already
+    /// committed. Those rows may already have been pruned, and nothing would prune them again.
+    #[tokio::test]
+    async fn test_concurrent_pipeline_skips_checkpoints_below_its_watermark() {
+        let registry = Registry::new();
+        let store = FallibleMockStore::default();
+
+        test_pipeline!(A, "concurrent_a");
+        test_pipeline!(B, "concurrent_b");
+
+        // B has committed up to 10 and pruned below 8, while A is still at 2, so the shared
+        // cohort ingests from checkpoint 3.
+        let mut conn = store.connect().await.unwrap();
+        set_committer_watermark(&mut conn, A::NAME, 2).await;
+        set_committer_watermark(&mut conn, B::NAME, 10).await;
+        conn.set_reader_watermark(B::NAME, 8).await.unwrap();
+        conn.set_pruner_watermark(B::NAME, 8).await.unwrap();
+
+        let indexer_args = IndexerArgs {
+            last_checkpoint: Some(15),
+            ..Default::default()
+        };
+        let (mut indexer, _temp_dir) =
+            create_test_indexer(store.clone(), indexer_args, &registry, Some((16, 1))).await;
+        add_concurrent(&mut indexer, A).await;
+        add_concurrent(&mut indexer, B).await;
+        indexer.run().await.unwrap().join().await.unwrap();
+
+        let a_rows = store.data.get(A::NAME).unwrap();
+        let mut a_keys: Vec<u64> = a_rows.iter().map(|e| *e.key()).collect();
+        a_keys.sort();
+        assert_eq!(a_keys, (3..=15).collect::<Vec<_>>());
+
+        let b_rows = store.data.get(B::NAME).unwrap();
+        let mut b_keys: Vec<u64> = b_rows.iter().map(|e| *e.key()).collect();
+        b_keys.sort();
+        assert_eq!(b_keys, (11..=15).collect::<Vec<_>>());
+
+        let watermark = conn.committer_watermark(B::NAME).await.unwrap().unwrap();
+        assert_eq!(watermark.checkpoint_hi_inclusive, 15);
+    }
+
     #[tokio::test]
     async fn test_tasked_pipelines_ignore_below_main_reader_lo() {
         let registry = Registry::new();
