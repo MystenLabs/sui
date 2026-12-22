@@ -21,6 +21,8 @@ clap.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 http.workspace = true
+# Bounds the process-wide cache of the packages that simulations load.
+moka.workspace = true
 move-command-line-common.workspace = true
 move-core-types.workspace = true
 mysten-common.workspace = true
@@ -35,8 +37,12 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 strum.workspace = true
+# Defines the transaction deny and verifier configs that simulations run under.
+sui-config.workspace = true
 # Submits transactions to validators with the TransactionDriver.
 sui-core.workspace = true
+# Builds the executor that simulates transactions in each epoch.
+sui-execution.workspace = true
 sui-futures.workspace = true
 sui-indexer-alt-framework-store-traits.workspace = true
 sui-inverted-index.workspace = true
@@ -45,6 +51,7 @@ sui-package-resolver.workspace = true
 sui-protocol-config.workspace = true
 sui-rpc.workspace = true
 sui-rpc-api.workspace = true
+sui-sdk-types.workspace = true
 sui-types.workspace = true
 telemetry-subscribers.workspace = true
 # Holds the transaction driver's committee store.
