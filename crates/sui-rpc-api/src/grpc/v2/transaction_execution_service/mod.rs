@@ -23,6 +23,7 @@ use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::Transact
 use sui_types::balance_change::derive_balance_changes_2;
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::effects::UnchangedConsensusKind;
+use sui_types::signature::GenericSignature;
 use sui_types::storage::ObjectKey;
 use sui_types::transaction_executor::TransactionExecutor;
 use tap::Pipe;
@@ -109,11 +110,19 @@ pub async fn execute_transaction(
         .iter()
         .enumerate()
         .map(|(i, signature)| {
-            sui_sdk_types::UserSignature::try_from(signature).map_err(|e| {
+            let invalid = |e: String| {
                 FieldViolation::new_at("signatures", i)
                     .with_description(format!("invalid signature: {e}"))
                     .with_reason(ErrorReason::FieldInvalid)
-            })
+            };
+            let signature = sui_sdk_types::UserSignature::try_from(signature)
+                .map_err(|e| invalid(e.to_string()))?;
+            // sui-sdk-types decodes some signatures that sui-types refuses, such as a legacy
+            // multisig with a secp384r1 member signature. This conversion reports them as an
+            // invalid argument. The conversion of the whole transaction below would report them
+            // as an internal error.
+            GenericSignature::try_from(signature.clone()).map_err(|e| invalid(e.to_string()))?;
+            Ok::<_, FieldViolation>(signature)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
