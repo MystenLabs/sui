@@ -1339,7 +1339,8 @@ struct FeatureFlags {
     validator_pq_pubkeys: bool,
 
     // If true, validators send `CheckpointSignatureV3`, which has the digest of the checkpoint
-    // summary and not the summary.
+    // summary and not the summary, and block verification accepts it. If false, a block that
+    // carries a `CheckpointSignatureV3` is invalid.
     #[serde(skip_serializing_if = "is_false")]
     checkpoint_signature_v3: bool,
 

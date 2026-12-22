@@ -5815,17 +5815,27 @@ mod tests {
         );
         let message =
             ConsensusTransaction::new_checkpoint_signature_message_v2(CheckpointSignatureMessage {
-                summary: SignedCheckpointSummary::new(epoch, summary, &*state.secret, state.name),
+                summary: SignedCheckpointSummary::new(
+                    epoch,
+                    summary.clone(),
+                    &*state.secret,
+                    state.name,
+                ),
             });
-        let block = VerifiedBlock::new_for_test(
-            TestBlock::new(98, 0)
-                .set_transactions(vec![Transaction::new(bcs::to_bytes(&message).unwrap())])
-                .build(),
+        let message_v3 = ConsensusTransaction::new_checkpoint_signature_message_v3(
+            CheckpointSignatureMessageV3::new(epoch, &summary, &*state.secret, state.name),
         );
+        let block = |round, message: &ConsensusTransaction| {
+            VerifiedBlock::new_for_test(
+                TestBlock::new(round, 0)
+                    .set_transactions(vec![Transaction::new(bcs::to_bytes(message).unwrap())])
+                    .build(),
+            )
+        };
         let leader = VerifiedBlock::new_for_test(TestBlock::new(100, 0).build());
         let commit = CommittedSubDag::new(
             leader.reference(),
-            vec![block, leader.clone()],
+            vec![block(98, &message), block(99, &message_v3), leader.clone()],
             leader.timestamp_ms(),
             CommitRef::new(10, CommitDigest::MIN),
         );
@@ -5840,7 +5850,15 @@ mod tests {
             .consensus_handler
             .handle_consensus_commit_for_test(commit)
             .await;
-        assert_eq!(*checkpoint_service.0.lock(), [98]);
+        assert_eq!(checkpoint_service.rounds(), [98, 99]);
+        let delivered = checkpoint_service.0.lock();
+        assert!(delivered[0].verified);
+        // Only the aggregator can verify a V3 signature, because it has the local summary.
+        assert!(!delivered[1].verified);
+        for signature in delivered.iter() {
+            assert_eq!(signature.sequence_number, 42);
+            assert_eq!(signature.digest, summary.digest());
+        }
     }
 
     #[sim_test]

@@ -948,7 +948,7 @@ mod tests {
             let res = validator.verify_batch(&block, &[&bytes]);
             assert!(res.is_ok(), "{res:?}");
         }
-        assert_eq!(*checkpoint_service.0.lock(), [7]);
+        assert_eq!(checkpoint_service.rounds(), [7]);
     }
 
     #[sim_test]
@@ -1025,7 +1025,12 @@ mod tests {
                 assert!(verify(invalid).is_err());
             }
             let delivered: &[Round] = if enabled { &[1] } else { &[] };
-            assert_eq!(*checkpoint_service.0.lock(), delivered);
+            assert_eq!(checkpoint_service.rounds(), delivered);
+            for signature in checkpoint_service.0.lock().iter() {
+                assert!(!signature.verified);
+                assert_eq!(signature.sequence_number, summary.sequence_number);
+                assert_eq!(signature.digest, valid.digest);
+            }
         }
     }
 

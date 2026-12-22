@@ -270,7 +270,6 @@ pub enum ConsensusTransactionKey {
     RandomnessStateUpdate,
     /// `(authority, generation)` — supersede by strictly-increasing generation.
     UpdateTransactionDenyConfig(AuthorityName, u64),
-    // V3: dedup by authority + sequence + digest
     CheckpointSignatureV3(AuthorityName, CheckpointSequenceNumber, CheckpointDigest),
 }
 
@@ -582,7 +581,7 @@ pub enum ConsensusTransactionKind {
     /// to use. Application of recommended rules by receiving validators is opt-in.
     UpdateTransactionDenyConfig(Box<SharedTransactionDenyConfig>),
 
-    /// Like V2, but has the digest of the checkpoint summary and not the summary.
+    /// This is like V2, but it has the digest of the checkpoint summary and not the summary.
     CheckpointSignatureV3(Box<CheckpointSignatureMessageV3>),
 }
 

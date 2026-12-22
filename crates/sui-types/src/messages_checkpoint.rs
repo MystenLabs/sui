@@ -618,7 +618,7 @@ pub struct CheckpointSignatureMessageV3 {
     /// This signs the summary and not its digest, so only a receiver that has the summary can
     /// verify it.
     pub bls_sig: AuthoritySignInfo,
-    /// `None` if the validator has no post-quantum protocol key.
+    /// This is `None` if the validator has no post-quantum protocol key.
     pub pq_sig: Option<PqSignInfo>,
 }
 
