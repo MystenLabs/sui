@@ -260,6 +260,11 @@ pub struct StateSyncConfig {
 
     /// Time window for peer scoring samples.
     ///
+    /// A peer that delivered checkpoint contents within this window counts as having delivered
+    /// recently. The timeouts of such peers lower the limit on running content downloads, escalate
+    /// request timeouts to the maximum, and move a download to pages. A disconnected peer keeps its
+    /// last delivery for this long.
+    ///
     /// If unspecified, this will default to `60,000` milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_scoring_window_ms: Option<u64>,

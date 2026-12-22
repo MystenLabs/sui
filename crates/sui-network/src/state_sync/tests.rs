@@ -4150,6 +4150,23 @@ async fn halving_counts_downloads_that_finished_before_the_refill() {
     assert_eq!(running.running_for_limit(), 15);
 }
 
+/// A download that gave up its slot and waits for room counts as running when the limit halves.
+#[tokio::test]
+async fn halving_counts_downloads_that_wait_for_room() {
+    let running = test_running_downloads(16);
+    for _ in 0..15 {
+        running.increment_count();
+    }
+    running
+        .waiting
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let mark = running.mark();
+    running.on_timeout(mark);
+    running.on_timeout(mark);
+    assert_eq!(running.congestion.limit(), 8);
+    assert!(!running.congestion.state.lock().unwrap().slow_start);
+}
+
 /// After paging fails, the peers that were never asked are tried for full contents until one of
 /// them also expires at the maximum timeout.
 #[tokio::test]
@@ -4174,6 +4191,44 @@ async fn remaining_peers_stop_after_one_expires_at_max_timeout() {
             .metrics
             .checkpoint_content_request_timeouts(super::metrics::ContentRequestType::FullContents),
         1
+    );
+}
+
+/// While another peer has delivered recently, one remaining peer without recent deliveries that
+/// expires at the maximum timeout does not end the search, and a second one does.
+#[tokio::test]
+async fn remaining_peers_stop_after_two_unproven_peers_expire() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (checkpoints, contents, _, _) = committee.make_random_checkpoints(2, None);
+    let delay = Duration::from_secs(30);
+    let proven = build_contents_peer(&committee, &checkpoints, &contents, 2, Duration::ZERO);
+    let silent: Vec<_> = (0..3)
+        .map(|_| build_contents_peer(&committee, &checkpoints, &contents, 2, delay))
+        .collect();
+    let peers: Vec<_> = std::iter::once(&proven)
+        .chain(&silent)
+        .map(|peer| (peer, 1))
+        .collect();
+    let client = HedgeTestClient::new(*checkpoints[0].digest(), &peers).await;
+    client
+        .peer_heights
+        .write()
+        .unwrap()
+        .record_content_success(proven.peer_id());
+    let max_timeout = Duration::from_secs(1);
+    let fetch = client.content_fetch_with_timeouts(&checkpoints[1], max_timeout, max_timeout);
+    let contents = timeout(
+        Duration::from_millis(2800),
+        fetch.remaining_peers(&HashSet::from([proven.peer_id()])),
+    )
+    .await
+    .expect("only two peers should be asked");
+    assert!(contents.is_none());
+    assert_eq!(
+        client
+            .metrics
+            .checkpoint_content_request_timeouts(super::metrics::ContentRequestType::FullContents),
+        2
     );
 }
 
@@ -5136,6 +5191,12 @@ async fn hedging_pauses_above_lowered_limit() {
     assert!(later.hedging_paused());
     running.decrement_count();
     assert!(!later.hedging_paused());
+    // A download that gave up its slot and waits for room also pauses hedging.
+    running
+        .waiting
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(later.hedging_paused());
+    assert!(!head.hedging_paused());
 }
 
 /// A full-contents request timed out, so the time the pages took raises the start timeout. With or
@@ -5201,7 +5262,7 @@ async fn paginated_progress_carries_over_to_the_next_attempt() {
     running.paginated.lock().unwrap().insert(
         1,
         super::PaginatedProgress {
-            contents: Some(contents[1].clone().into_checkpoint_contents()),
+            contents: None,
             next: 2,
             max_items: 1,
             last_page_len: Some(1),

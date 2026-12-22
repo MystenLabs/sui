@@ -2450,8 +2450,10 @@ impl RunningDownloads {
         self.congestion.on_timeout(mark, self.running_for_limit());
     }
 
+    /// Downloads that wait for room count as running, because they take back their slot before
+    /// new downloads start.
     fn running_for_limit(&self) -> usize {
-        self.count() + self.finished_since_refill.load(Ordering::Relaxed)
+        self.in_use() + self.finished_since_refill.load(Ordering::Relaxed)
     }
 
     fn refilled(&self) {
@@ -2517,10 +2519,11 @@ impl Drop for RunningDownloads {
 /// whose response cannot arrive within its timeout is cancelled and its partial response is
 /// discarded, so running more downloads than the node's bandwidth delivers in time makes every
 /// download fail. The limit grows only while it keeps downloads from starting, and only for
-/// requests that were sent while it was fully used. In slow start it
-/// grows by one per successful request, which doubles it every round of requests. Otherwise it
-/// grows by about one per round. When a request times out, the limit halves if at least a quarter
-/// of the requests that finished since that request was sent timed out. Requests sent before the
+/// requests that were sent while it was fully used. In slow start it grows by one per download that
+/// succeeds, which doubles it every round of downloads. Otherwise it grows by about one per round.
+/// When a request times out, the limit halves if at least a quarter of the requests that finished
+/// since that request was sent timed out. Every request counts here, including each page of a
+/// paginated download. Requests sent before the
 /// last decrease do not count, whether they succeed or time out, because one burst of competing downloads times out together.
 /// Halving ends slow start, unless the limit was not fully used or falls to the minimum. Responses
 /// that are slow although the node has spare bandwidth also lower the limit while timeouts adapt to
@@ -3108,7 +3111,9 @@ impl ContentFetch<'_> {
     /// checkpoint to release is exempt, because every other checkpoint waits for it.
     fn is_limited(&self) -> bool {
         self.running.is_some_and(|running| {
-            (running.congestion.is_limiting() || running.is_above_limit())
+            (running.congestion.is_limiting()
+                || running.is_above_limit()
+                || running.waiting.load(Ordering::Relaxed) > 0)
                 && !running.is_next_to_release(*self.checkpoint.sequence_number())
         })
     }
@@ -3235,11 +3240,10 @@ impl ContentFetch<'_> {
         &self,
         asked: &HashSet<PeerId>,
     ) -> Option<VersionedFullCheckpointContents> {
+        let mut expired = 0;
         for peer in self.candidates().excluding(asked) {
-            let Some(peer) = self
-                .wait_for_room_and_reconnect(&peer.inner().peer_id())
-                .await
-            else {
+            let peer_id = peer.inner().peer_id();
+            let Some(peer) = self.wait_for_room_and_reconnect(&peer_id).await else {
                 continue;
             };
             self.metrics.inc_checkpoint_content_fallback_requests();
@@ -3248,9 +3252,20 @@ impl ContentFetch<'_> {
             if let Some((contents, _size)) = self.record_response(response) {
                 return Some(contents);
             }
-            // Another peer that cannot deliver within the maximum timeout shows that the checkpoint
-            // is too slow for full contents, so the attempt ends and is retried.
-            if expired_at_max {
+            if !expired_at_max {
+                continue;
+            }
+            expired += 1;
+            // A peer with recent deliveries that cannot deliver within the maximum timeout shows that
+            // the checkpoint is too slow for full contents, so the attempt ends and is retried. A peer
+            // without them may only have stopped answering, so the attempt ends after a second one.
+            if expired >= 2
+                || self
+                    .expired_at_max_timeout
+                    .lock()
+                    .unwrap()
+                    .contains(&peer_id)
+            {
                 break;
             }
         }
@@ -3661,7 +3676,6 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
     progress.full_contents_timed_out |= fetch.full_contents_timed_out();
     let skipped_full_contents = progress.resume_without_full_contents;
     let next_before = progress.next;
-    let had_contents = progress.contents.is_some();
     // A peer whose full contents request expired after the maximum timeout may have stopped
     // answering, so it is asked last.
     let expired = fetch.expired_at_max_timeout.lock().unwrap().clone();
@@ -3696,8 +3710,7 @@ async fn get_paginated_checkpoint_contents<S: WriteStore>(
         progress.max_items = progress.max_items.max(MIN_RESUMED_PAGE_ITEMS);
         // Pages that make no progress, such as from peers that do not serve them, are not worth
         // skipping full contents for.
-        let made_progress =
-            (!had_contents && progress.contents.is_some()) || progress.next > next_before;
+        let made_progress = progress.contents.is_some() || progress.next > next_before;
         progress.resume_without_full_contents = made_progress && !skipped_full_contents;
         // The contents can be large while the checkpoint waits for its retry, so the next attempt
         // requests them again.
