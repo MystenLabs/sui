@@ -162,6 +162,20 @@ impl AuthenticatorTrait for MultiSig {
             .into());
         }
 
+        // Every secp384r1 member key must be a valid key, including the key of a member that does
+        // not sign. The loop below parses a key only when its member signs. The older schemes
+        // keep that behavior, because a committee with such a member may already exist for them.
+        for (pk, _) in &self.multisig_pk.pk_map {
+            if let PublicKey::Secp384r1(pk) = pk
+                && Secp384r1PublicKey::from_bytes(&pk.0).is_err()
+            {
+                return Err(SuiErrorKind::InvalidSignature {
+                    error: "Invalid secp384r1 member key in multisig".to_string(),
+                }
+                .into());
+            }
+        }
+
         // zkLogin never accepts a secp384r1 ephemeral key, so this does not depend on
         // `accept_secp384r1`. The loop below does not reach a signature that the bitmap does not
         // mark, and `strict_multisig_signature_count` may be off. Older binaries fail to parse such

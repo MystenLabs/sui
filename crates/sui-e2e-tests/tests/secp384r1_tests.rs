@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use fastcrypto::encoding::{Encoding, Hex};
+use fastcrypto::serde_helpers::BytesRepresentation;
 use fastcrypto::traits::ToFromBytes;
 use shared_crypto::intent::{Intent, IntentMessage};
 use std::net::SocketAddr;
@@ -10,7 +11,7 @@ use sui_macros::sim_test;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::{Signature, SignatureScheme, SuiKeyPair, get_key_pair};
+use sui_types::crypto::{PublicKey, Signature, SignatureScheme, SuiKeyPair, get_key_pair};
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::messages_grpc::SubmitTxRequest;
@@ -51,7 +52,11 @@ async fn execute_tx(tx: Transaction, test_cluster: &TestCluster) -> SuiResult {
 
 /// Fund the keypair's address and build an unsigned transfer from it.
 async fn funded_transfer(test_cluster: &TestCluster, kp: &SuiKeyPair) -> TransactionData {
-    let sender = SuiAddress::from(&kp.public());
+    funded_transfer_from(test_cluster, SuiAddress::from(&kp.public())).await
+}
+
+/// Fund the address and build an unsigned transfer from it.
+async fn funded_transfer_from(test_cluster: &TestCluster, sender: SuiAddress) -> TransactionData {
     let rgp = test_cluster.get_reference_gas_price().await;
     let gas = test_cluster
         .fund_address_and_return_gas(rgp, Some(20000000000), sender)
@@ -370,4 +375,42 @@ async fn test_secp384r1_legacy_multisig_rejected() {
         .await
         .unwrap();
     assert!(effects.status().is_ok(), "{:?}", effects.status());
+}
+
+#[sim_test]
+async fn test_secp384r1_multisig_invalid_member_key_rejected() {
+    // A member whose bytes are not a secp384r1 key makes the multisig invalid,
+    // even when the other member signs and meets the threshold alone.
+    let _guard = enable_secp384r1();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    // No point on the curve has x = 1.
+    let mut not_a_key = [0u8; 49];
+    not_a_key[0] = 0x02;
+    not_a_key[48] = 0x01;
+    let multisig_pk = MultiSigPublicKey::new(
+        vec![
+            ed_kp.public(),
+            PublicKey::Secp384r1(BytesRepresentation(not_a_key)),
+        ],
+        vec![1, 1],
+        1,
+    )
+    .unwrap();
+
+    let tx_data = funded_transfer_from(&test_cluster, SuiAddress::from(&multisig_pk)).await;
+    let intent_msg = IntentMessage::new(Intent::sui_transaction(), tx_data);
+    let sig = Signature::new_secure(&intent_msg, &ed_kp).into();
+    let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![sig], multisig_pk).unwrap());
+    let tx = Transaction::from_generic_sig_data(intent_msg.value, vec![multisig]);
+
+    let err = execute_tx(tx, &test_cluster).await.unwrap_err();
+    assert!(
+        matches!(
+            err.as_inner(),
+            SuiErrorKind::InvalidSignature { error }
+                if error.contains("Invalid secp384r1 member key in multisig")
+        ),
+        "{err:?}"
+    );
 }

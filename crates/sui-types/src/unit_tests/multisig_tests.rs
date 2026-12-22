@@ -1265,6 +1265,85 @@ fn test_legacy_multisig_with_secp384r1_does_not_decode() {
     assert_eq!(decode(upgraded.as_ref()).unwrap(), upgraded);
 }
 
+/// Signature verification rejects a multisig with a secp384r1 member whose bytes are not a
+/// secp384r1 key, including when that member does not sign. Such a multisig still decodes.
+#[test]
+fn test_multisig_rejects_invalid_secp384r1_member_key() {
+    use fastcrypto::encoding::Hex;
+    use fastcrypto::serde_helpers::BytesRepresentation;
+
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let p384_kp = SuiKeyPair::Secp384r1(get_key_pair().1);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        PersonalMessage {
+            message: "Hello".as_bytes().to_vec(),
+        },
+    );
+    let ed_sig: GenericSignature = Signature::new_secure(&msg, &ed_kp).into();
+    let on = VerifyParams::default();
+    let off = VerifyParams::default().with_secp384r1(false);
+
+    // Only the Ed25519 member signs, and its weight meets the threshold.
+    let verify = |member: [u8; 49], params: &VerifyParams| {
+        let committee = MultiSigPublicKey::new(
+            vec![
+                ed_kp.public(),
+                PublicKey::Secp384r1(BytesRepresentation(member)),
+            ],
+            vec![1, 1],
+            1,
+        )
+        .unwrap();
+        let multisig = GenericSignature::MultiSig(
+            MultiSig::combine(vec![ed_sig.clone()], committee.clone()).unwrap(),
+        );
+        let GenericSignature::MultiSig(decoded) =
+            GenericSignature::from_bytes(multisig.as_ref()).unwrap()
+        else {
+            panic!("expected a multisig");
+        };
+        verify_multisig(&decoded, &msg, SuiAddress::from(&committee), params)
+    };
+
+    let valid: [u8; 49] = p384_kp.public().as_ref().try_into().unwrap();
+    verify(valid, &on).unwrap();
+
+    let mut uncompressed_tag = valid;
+    uncompressed_tag[0] = 0x04;
+    let mut compact_tag = valid;
+    compact_tag[0] = 0x05;
+    // No point on the curve has x = 1.
+    let mut no_point = [0u8; 49];
+    no_point[0] = 0x02;
+    no_point[48] = 0x01;
+    // x is the field modulus, so it is not reduced.
+    let x_not_reduced: [u8; 49] = Hex::decode(
+        "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    for member in [
+        uncompressed_tag,
+        compact_tag,
+        no_point,
+        x_not_reduced,
+        [0xff; 49],
+        [0; 49],
+    ] {
+        assert_invalid_signature(
+            verify(member, &on),
+            "Invalid secp384r1 member key in multisig",
+        );
+        // With `accept_secp384r1` off, the secp384r1 member alone rejects the multisig.
+        assert_invalid_signature(
+            verify(member, &off),
+            "secp384r1 member not supported inside multisig",
+        );
+    }
+}
+
 fn verify_personal_message(
     sig: impl Into<GenericSignature>,
     msg: &IntentMessage<PersonalMessage>,
