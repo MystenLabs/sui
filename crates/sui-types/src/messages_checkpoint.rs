@@ -331,8 +331,8 @@ impl From<PQCommittee> for CheckpointCommitment {
 const MAX_VALIDATORS: usize = MAX_VALIDATOR_COUNT as usize;
 
 /// A list of commitments with more than `MAX` `PQCommittee` entries does not decode. A `PQCommittee`
-/// with few keys decodes to about 40 times its encoded size, so a pushed summary that repeats one
-/// would use much memory before state sync verifies it. A binary without the variant decodes no
+/// decodes to up to about 24 times its encoded size, so a pushed summary that repeats one would use
+/// much memory before state sync verifies it. A binary without the variant decodes no
 /// `PQCommittee`, so this limit does not change which consensus blocks decode on any binary.
 struct PqCommitteeLimit<const MAX: usize>;
 
