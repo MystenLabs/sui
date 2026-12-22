@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
+use std::task::Poll;
 
 use prost::Message;
 
@@ -17,6 +18,9 @@ mod tests;
 // amortize the next round trip over more seeks if fragmentation persists.
 pub(super) const PREFIX_FACTS: usize = 64;
 const MIXED_FACTS: usize = 512;
+// A slow server is not evidence that a caller will read a long page.
+const LOOKAHEAD_PER_ROW: usize = 8;
+const MAX_LOOKAHEAD: usize = 4096;
 
 /// Logical scan identity. A detached reader keeps its own bounds and remaining
 /// limit; neither is derived from how far a physical stream has advanced.
@@ -40,6 +44,14 @@ impl Cursor {
         self.bounds.advance(key, reversed);
         if let Some(left) = &mut self.left {
             *left -= 1;
+        }
+    }
+
+    fn seek(&mut self, at: Cut, reversed: bool) {
+        if reversed {
+            self.bounds.end = at;
+        } else {
+            self.bounds.start = at;
         }
     }
 
@@ -176,6 +188,14 @@ impl Query {
 
     fn state(&self) -> ShardGuard<'_> {
         self.cache().shards[self.shard].lock()
+    }
+
+    fn try_state(&self) -> Option<ShardGuard<'_>> {
+        let state = &self.cache().shards[self.shard].state;
+        #[cfg(not(test))]
+        return state.try_lock().ok();
+        #[cfg(test)]
+        timing::try_lock(state)
     }
 
     fn registration_state(&self, share: bool, bounds: &Interval) -> ShardGuard<'_> {
@@ -377,6 +397,93 @@ enum Part {
     },
 }
 
+// Only ordinary certified coverage can be acquired early. An explicit point,
+// including its absence, must be resolved under the policy at dispatch.
+enum Prepared {
+    Hit(Arc<Row>),
+    Missing(Interval),
+}
+
+struct Ahead {
+    items: Vec<Prepared>,
+    cursor: Cursor,
+    examined: usize,
+    stop: Option<Result<CoverageEnd, Cut>>,
+}
+
+impl Ahead {
+    fn new(mut cursor: Cursor, at: Cut, reversed: bool) -> Self {
+        cursor.seek(at, reversed);
+        Self {
+            items: Vec::new(),
+            cursor,
+            examined: 0,
+            stop: None,
+        }
+    }
+
+    // Return true only when another poll could make more progress. On contention
+    // the wire's waker, not a spin loop, supplies the next opportunity.
+    fn collect(&mut self, query: &Query, allowance: usize) -> bool {
+        if self.examined >= allowance || self.stop.is_some() {
+            return false;
+        }
+        let Some(mut state) = query.try_state() else {
+            return false;
+        };
+        let reversed = query.request.reversed;
+        let policy = &query.scope.policy;
+        let explicit = policy.explicit_key(&self.cursor.bounds);
+        let result = state.resident.visit_coverage(
+            &query.scope,
+            &self.cursor.bounds,
+            reversed,
+            self.cursor.left,
+            (allowance - self.examined).min(PREFIX_FACTS),
+            |item| {
+                match item {
+                    Coverage::Hit(row) => {
+                        if explicit == Some(&row.key) {
+                            return Err(if reversed {
+                                Cut::After(row.key.clone())
+                            } else {
+                                Cut::Before(row.key.clone())
+                            });
+                        }
+                        self.items.push(Prepared::Hit(row.clone()));
+                        if let Some(left) = &mut self.cursor.left {
+                            *left -= 1;
+                        }
+                    }
+                    Coverage::Empty(range) => {
+                        if explicit.is_some_and(|key| range.contains(key)) {
+                            return Err(range.near(reversed).clone());
+                        }
+                    }
+                    Coverage::Missing(range) => {
+                        if explicit.is_some_and(|key| range.contains(key)) {
+                            return Err(range.near(reversed).clone());
+                        }
+                        self.items.push(Prepared::Missing(range));
+                    }
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(CoverageEnd::Budget(at, examined)) => {
+                self.cursor.seek(at, reversed);
+                self.examined += examined;
+                self.examined < allowance
+            }
+            end => {
+                self.stop = Some(end);
+                false
+            }
+        }
+    }
+}
+
 struct Plan {
     query: Arc<Query>,
     cursor: Cursor,
@@ -384,6 +491,8 @@ struct Plan {
     wire: Option<Arc<Wire>>,
     wire_ranges: usize,
     hot: Option<Arc<Slot>>,
+    ahead: Option<Box<Ahead>>,
+    allowance: usize,
 }
 
 /// Build the ordered merge and the physical request together. A split stores
@@ -395,6 +504,7 @@ struct Chunk {
     base: usize,
     size: usize,
     rows_limit: i64,
+    remaining: Option<i64>,
     hot: Option<Arc<Slot>>,
 }
 
@@ -467,66 +577,95 @@ impl Chunk {
         Ok(())
     }
 
-    fn build(
-        query: &Query,
-        cursor: &Cursor,
-        state: &mut State,
-        event: &'static str,
-        budget: usize,
-    ) -> Self {
-        let scope = &query.scope;
-        let policy = &scope.policy;
-        let bounds = &cursor.bounds;
-        let explicit = policy.explicit_key(bounds);
-        let reversed = query.request.reversed;
-        let mut chunk = Self {
+    fn new(query: &Query, cursor: &Cursor) -> Self {
+        Self {
             parts: VecDeque::new(),
             ranges: Vec::new(),
             intervals: VecDeque::new(),
             base: query.request.encoded_len(),
             size: 0,
             rows_limit: cursor.left.unwrap_or(0),
+            remaining: cursor.left,
             hot: None,
-        };
-        let budget = if policy.retention.is_some() && policy.replayable() {
-            budget
-        } else {
-            usize::MAX
-        };
-        let stop =
-            state
-                .resident
-                .visit_coverage(scope, bounds, reversed, cursor.left, budget, |item| {
-                    match item {
-                        Coverage::Missing(gap) => {
-                            return chunk.gap(query, &mut state.points, explicit, gap);
-                        }
-                        Coverage::Hit(row) => {
-                            // Only guaranteed matches before the first wire reduce its limit.
-                            if chunk.ranges.is_empty() && chunk.rows_limit > 0 {
-                                chunk.rows_limit -= 1;
-                            }
-                            chunk.parts.push_back(Part::Ready(row.clone()));
-                        }
-                        Coverage::Empty(range) => debug_assert!(range.start < range.end),
+        }
+    }
+
+    fn hit(&mut self, row: Arc<Row>) {
+        if let Some(left) = &mut self.remaining {
+            *left -= 1;
+        }
+        // Pending answers and matches after the first hole cannot reduce its limit.
+        if self.ranges.is_empty() && self.rows_limit > 0 {
+            self.rows_limit -= 1;
+        }
+        self.parts.push_back(Part::Ready(row));
+    }
+
+    fn collect(
+        &mut self,
+        query: &Query,
+        state: &mut State,
+        bounds: &Interval,
+        explicit: Option<&Bytes>,
+        budget: usize,
+    ) -> Result<CoverageEnd, Cut> {
+        state.resident.visit_coverage(
+            &query.scope,
+            bounds,
+            query.request.reversed,
+            self.remaining,
+            budget,
+            |item| {
+                match item {
+                    Coverage::Missing(gap) => {
+                        return self.gap(query, &mut state.points, explicit, gap);
                     }
-                    Ok(())
-                });
+                    Coverage::Hit(row) => self.hit(row.clone()),
+                    Coverage::Empty(range) => debug_assert!(range.start < range.end),
+                }
+                Ok(())
+            },
+        )
+    }
+
+    // Retained rows need no lock. Recheck only provisional holes, one bounded
+    // walk at a time; another reader may have filled them during the wait.
+    fn apply(&mut self, query: &Query, items: Vec<Prepared>) -> Result<CoverageEnd, Cut> {
+        for item in items {
+            match item {
+                Prepared::Hit(row) => {
+                    self.hit(row);
+                    if self.remaining == Some(0) {
+                        return Ok(CoverageEnd::PageFull);
+                    }
+                }
+                Prepared::Missing(range) => {
+                    let mut state = query.state();
+                    match self.collect(query, &mut state, &range, None, PREFIX_FACTS) {
+                        Ok(CoverageEnd::Exhausted) => {}
+                        stop => return stop,
+                    }
+                }
+            }
+        }
+        Ok(CoverageEnd::Exhausted)
+    }
+
+    fn finish(&mut self, stop: Result<CoverageEnd, Cut>, event: &'static str) {
         let (at, budget) = match stop {
-            Ok(CoverageEnd::Exhausted | CoverageEnd::PageFull) => return chunk,
-            Ok(CoverageEnd::Budget(at)) if !chunk.ranges.is_empty() => (at, MIXED_FACTS),
-            Ok(CoverageEnd::Budget(at)) | Err(at) => (at, PREFIX_FACTS),
+            Ok(CoverageEnd::Exhausted | CoverageEnd::PageFull) => return,
+            Ok(CoverageEnd::Budget(at, _)) if !self.ranges.is_empty() => (at, MIXED_FACTS),
+            Ok(CoverageEnd::Budget(at, _)) | Err(at) => (at, PREFIX_FACTS),
         };
-        chunk.parts.push_back(Part::Continue {
+        self.parts.push_back(Part::Continue {
             at,
-            event: if chunk.ranges.is_empty() {
+            event: if self.ranges.is_empty() {
                 event
             } else {
                 "split_read"
             },
             budget,
         });
-        chunk
     }
 }
 
@@ -550,6 +689,32 @@ impl Plan {
         budget: usize,
         unregistered: bool,
     ) -> Self {
+        let mut chunk = Chunk::new(&query, &cursor);
+        let policy = &query.scope.policy;
+        let budget = if policy.retention.is_some() && policy.replayable() {
+            budget
+        } else {
+            usize::MAX
+        };
+        let stop = chunk.collect(
+            &query,
+            state,
+            &cursor.bounds,
+            policy.explicit_key(&cursor.bounds),
+            budget,
+        );
+        chunk.finish(stop, event);
+        Self::commit(query, cursor, state, event, unregistered, chunk)
+    }
+
+    fn commit(
+        query: Arc<Query>,
+        cursor: Cursor,
+        state: &mut State,
+        event: &'static str,
+        unregistered: bool,
+        chunk: Chunk,
+    ) -> Self {
         let Chunk {
             parts,
             mut ranges,
@@ -557,7 +722,7 @@ impl Plan {
             rows_limit,
             hot,
             ..
-        } = Chunk::build(&query, &cursor, state, event, budget);
+        } = chunk;
         let mut plan = Self {
             query,
             cursor,
@@ -565,6 +730,8 @@ impl Plan {
             wire: None,
             wire_ranges: ranges.len(),
             hot,
+            ahead: None,
+            allowance: 0,
         };
         let query = &plan.query;
         let Some(first) = intervals.front() else {
@@ -635,6 +802,90 @@ impl Plan {
         plan
     }
 
+    fn resume(&mut self, scan: &Scan, at: Cut, event: &'static str, budget: usize) {
+        let query = self.query.refreshed();
+        let mut cursor = self.cursor.clone();
+        cursor.seek(at, query.request.reversed);
+        let mut chunk = Chunk::new(&query, &cursor);
+        let mut rest = cursor.clone();
+        let mut budget = budget;
+        let stop = self.ahead.take().and_then(|ahead| {
+            let ahead = *ahead;
+            match chunk.apply(&query, ahead.items) {
+                Ok(CoverageEnd::Exhausted) => {}
+                stopped => return Some(stopped),
+            }
+            rest = ahead.cursor;
+            match ahead.stop {
+                // Explicit points are resolved atomically with registration.
+                Some(Err(at)) => rest.seek(at, query.request.reversed),
+                Some(end) => return Some(end),
+                None if ahead.examined >= budget => {
+                    let at = rest.bounds.near(query.request.reversed);
+                    return Some(Ok(CoverageEnd::Budget(at.clone(), ahead.examined)));
+                }
+                None => budget -= ahead.examined,
+            }
+            None
+        });
+        let mut state = query.registration_state(false, &cursor.bounds);
+        let stop = stop.unwrap_or_else(|| {
+            let policy = &query.scope.policy;
+            let budget = if policy.replayable() && policy.retention.is_some() {
+                budget
+            } else {
+                usize::MAX
+            };
+            chunk.collect(
+                &query,
+                &mut state,
+                &rest.bounds,
+                policy.explicit_key(&cursor.bounds),
+                budget,
+            )
+        });
+        chunk.finish(stop, event);
+        let mut next = Self::commit(query.clone(), cursor, &mut state, event, false, chunk);
+        next.allowance = self.allowance;
+        scan.inner.lock().unwrap().track(&next);
+        drop(state);
+        *self = next;
+        if let Some(wire) = self.eager_wire() {
+            wire.start();
+        }
+    }
+
+    async fn take(&mut self) -> Result<(Option<Arc<Row>>, bool), Status> {
+        let wire = self.wire.as_ref().unwrap();
+        let mut take = std::pin::pin!(wire.take(self.wire_ranges));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = take.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            let query = &self.query;
+            let policy = &query.scope.policy;
+            if self.allowance > 0
+                && policy.retention.is_some()
+                && policy.replayable()
+                && let Some(Part::Continue { at, .. }) = self.parts.back()
+                && self
+                    .ahead
+                    .get_or_insert_with(|| {
+                        Box::new(Ahead::new(
+                            self.cursor.clone(),
+                            at.clone(),
+                            query.request.reversed,
+                        ))
+                    })
+                    .collect(query, self.allowance)
+            {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
     async fn pull(&mut self, scan: &Weak<Scan>) -> Answer {
         while !self.cursor.done() {
             let row = match self.parts.pop_front() {
@@ -645,26 +896,11 @@ impl Plan {
                     let Some(scan) = scan.upgrade() else {
                         return Ok(None);
                     };
-                    let mut cursor = self.cursor.clone();
-                    if self.query.request.reversed {
-                        cursor.bounds.end = at;
-                    } else {
-                        cursor.bounds.start = at;
-                    }
-                    let query = self.query.refreshed();
-                    let mut state = query.registration_state(false, &cursor.bounds);
-                    let next = Self::new(query.clone(), cursor, &mut state, event, budget, false);
-                    scan.inner.lock().unwrap().track(&next);
-                    drop(state);
-                    *self = next;
-                    if let Some(wire) = self.eager_wire() {
-                        wire.start();
-                    }
+                    self.resume(&scan, at, event, budget);
                     continue;
                 }
                 Some(Part::Wire) => {
-                    let (result, exhausted) =
-                        self.wire.as_ref().unwrap().take(self.wire_ranges).await?;
+                    let (result, exhausted) = self.take().await?;
                     if exhausted {
                         self.wire_ranges -= 1;
                         if self.wire_ranges == 0 {
@@ -688,6 +924,8 @@ impl Plan {
                     row
                 }
             };
+            // Credit the merged stream once, before fanout to subscribers.
+            self.allowance = (self.allowance + LOOKAHEAD_PER_ROW).min(MAX_LOOKAHEAD);
             self.advance(&row.key);
             return Ok(Some(row));
         }

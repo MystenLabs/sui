@@ -44,11 +44,11 @@ pub(super) enum Coverage<'a> {
 pub(super) enum CoverageEnd {
     Exhausted,
     PageFull,
-    Budget(Cut),
+    Budget(Cut, usize),
 }
 
 impl Interval {
-    fn near(&self, reversed: bool) -> &Cut {
+    pub(super) fn near(&self, reversed: bool) -> &Cut {
         if reversed { &self.end } else { &self.start }
     }
 
@@ -380,7 +380,7 @@ impl Resident {
                     at = next.clone();
                 }
                 if &at != end {
-                    return Ok(CoverageEnd::Budget(at));
+                    return Ok(CoverageEnd::Budget(at, examined));
                 }
                 return Ok(CoverageEnd::Exhausted);
             }
@@ -1092,7 +1092,7 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!(seen, std::slice::from_ref(&first));
-                assert_eq!(stop, CoverageEnd::Budget(first.far(reversed).clone()));
+                assert_eq!(stop, CoverageEnd::Budget(first.far(reversed).clone(), 2));
             }
         }
     }
@@ -1123,7 +1123,7 @@ mod tests {
                 } else {
                     range("b", "k")
                 };
-                assert_eq!(stop, CoverageEnd::Budget(prefix.far(reversed).clone()));
+                assert_eq!(stop, CoverageEnd::Budget(prefix.far(reversed).clone(), 1));
                 assert_eq!(missing, if stale { vec![prefix] } else { vec![] });
             }
         }

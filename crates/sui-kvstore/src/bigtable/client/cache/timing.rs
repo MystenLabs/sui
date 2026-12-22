@@ -32,7 +32,15 @@ pub(super) struct ShardGuard<'a> {
 
 pub(super) fn lock(state: &Mutex<State>) -> ShardGuard<'_> {
     let start = SAMPLES.with_borrow(|samples| samples.is_some().then(Instant::now));
-    let guard = state.lock().unwrap();
+    timed(state.lock().unwrap(), start)
+}
+
+pub(super) fn try_lock(state: &Mutex<State>) -> Option<ShardGuard<'_>> {
+    let start = SAMPLES.with_borrow(|samples| samples.is_some().then(Instant::now));
+    Some(timed(state.try_lock().ok()?, start))
+}
+
+fn timed(guard: MutexGuard<'_, State>, start: Option<Instant>) -> ShardGuard<'_> {
     ShardGuard {
         guard: Some(guard),
         times: start.map(|start| (start, Instant::now())),

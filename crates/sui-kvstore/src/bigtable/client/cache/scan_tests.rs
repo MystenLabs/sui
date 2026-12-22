@@ -7,6 +7,9 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use tokio::time::timeout;
 
+#[path = "scan_tests/overlap.rs"]
+mod overlap;
+
 use super::*;
 use crate::bigtable::client::{ReadRowsRetryConfig, row_range};
 use crate::bigtable::mock_server::{MockBigtableServer, ReadRowsFault, ReadRowsInterruption};
@@ -162,6 +165,117 @@ async fn collect(rows: Rows) -> Vec<u8> {
         .await
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn only_delivered_rows_earn_planning_work_during_a_stall() {
+    for (prefix, allowance) in [(0, 0), (1, 8), (4, 32), (64, 512), (576, 4096)] {
+        let mut f = Fixture::new([]).await;
+        f.client.cache = Some(Arc::new(Cache::with_limits(8 << 20, 128, 1024, 0)));
+        let k = |n: usize| Bytes::copy_from_slice(&n.to_be_bytes());
+        let burst = (prefix / PREFIX_FACTS + 1) * PREFIX_FACTS;
+        let planned = burst + allowance;
+        let end = planned + PREFIX_FACTS;
+        f.mock.insert_row(TABLE, k(prefix), [("v", key(0))]).await;
+        let mut policy = Policy::immutable(Projection::All);
+        policy.retention = Some(2);
+        policy.adjacent = Some(|a, b| {
+            usize::from_be_bytes(a.try_into().unwrap()) + 1
+                == usize::from_be_bytes(b.try_into().unwrap())
+        });
+        let scope = Scope {
+            table: TABLE.into(),
+            policy,
+            retry: Default::default(),
+            stats: Stats::default(),
+        };
+        let refs: Vec<_> = {
+            let mut state = f.cache().shards[0].lock();
+            (0..=end)
+                .filter(|&i| i != prefix)
+                .map(|i| {
+                    let row = Row::new((k(i), vec![("v".into(), key(1))], 0), &scope.stats);
+                    let weak = Arc::downgrade(&row);
+                    state.resident.insert(&scope, row);
+                    weak
+                })
+                .collect()
+        };
+        let request =
+            f.client
+                .range_scan_request(TABLE, Included(k(0)), Included(k(end)), 0, false, None);
+        let gate = f.mock.pause_next_read_rows(None).await;
+        let mut rows = f
+            .cache()
+            .read(&f.client, TABLE, request.clone(), scope.policy.clone());
+        let mut peer = f.cache().read(&f.client, TABLE, request, scope.policy);
+        for i in 0..prefix {
+            for reader in [&mut rows, &mut peer] {
+                assert_eq!(reader.try_next().await.unwrap().unwrap().0, k(i));
+            }
+        }
+        assert_eq!(refs[burst].strong_count(), 1);
+        assert!(futures::poll!(rows.next()).is_pending());
+        gate.wait_for_arrival().await;
+        timeout(
+            WAIT,
+            std::future::poll_fn(|cx| {
+                assert!(rows.poll_next_unpin(cx).is_pending());
+                if refs[planned - 1].strong_count() == 2 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            assert!(futures::poll!(peer.next()).is_pending());
+            assert!(futures::poll!(rows.next()).is_pending());
+        }
+        assert_eq!(refs[planned].strong_count(), 1);
+        assert_eq!(f.cache().started_scans(), 1);
+        f.cache().shards[0].lock().resident.clear();
+        assert_eq!(refs[planned].strong_count(), 0);
+        gate.release();
+        for i in prefix..=planned {
+            assert_eq!(rows.try_next().await.unwrap().unwrap().0, k(i));
+        }
+        drop(rows);
+        drop(peer);
+        assert!(refs.iter().all(|row| row.strong_count() == 0));
+        assert_eq!(f.mock.read_rows_requests().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_ready_wire_result_does_not_walk_the_suffix() {
+    let end = u8::try_from(PREFIX_FACTS + 8).unwrap();
+    let f = Fixture::new(1..=end).await;
+    let mut policy = Policy::immutable(Projection::All);
+    policy.overrides.insert(key(1), policy.facts.clone());
+    policy.retention = Some(2);
+    policy.adjacent = Some(|a, b| a[0] + 1 == b[0]);
+    let open = |lo, hi| {
+        f.cache().read(
+            &f.client,
+            TABLE,
+            f.request(lo, hi, false, 0),
+            policy.clone(),
+        )
+    };
+    collect(open(2, end)).await;
+    f.mock.clear_read_rows_calls().await;
+    let mut wide = open(1, end);
+    // The narrow subscriber supplies the wide scan's lookahead before it polls.
+    assert_eq!(collect(open(1, 1)).await, [1]);
+    assert_eq!(next(&mut wide).await, 1);
+    f.evict(end, end);
+    assert_eq!(collect(wide).await, (2..=end).collect::<Vec<_>>());
+    let calls = f.mock.read_rows_calls().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].row_keys, [key(end)]);
 }
 
 #[tokio::test]
