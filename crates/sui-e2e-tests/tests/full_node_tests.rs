@@ -999,11 +999,14 @@ async fn test_validators_count_full_node_requests_by_client_type() {
 
 // An expired Publish that runs out of gas while its inputs are charged reports
 // `InsufficientGas`, not `TransactionExpired`. Validators skip the publish charge because the
-// transaction expired. A fullnode must reach the same effects from the checkpoint.
+// transaction expired. A fullnode must reach the same effects from the checkpoint. Validators now
+// reject such a transaction at signing and charge an expired one the publish charge, so the tests
+// restore the earlier behavior, under which devnet certified these transactions.
 #[sim_test]
 async fn test_full_node_executes_expired_publish_out_of_gas_on_inputs() {
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_enable_timestamp_transaction_expiration_for_testing(true);
+        config.set_charge_pre_execution_on_early_error_for_testing(false);
         config
     });
     execute_expired_publishes_out_of_gas_on_inputs(1).await;
@@ -1015,6 +1018,7 @@ async fn test_full_node_executes_expired_publish_out_of_gas_on_inputs() {
 async fn test_full_node_executes_expired_publishes_in_split_commits() {
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
         config.set_enable_timestamp_transaction_expiration_for_testing(true);
+        config.set_charge_pre_execution_on_early_error_for_testing(false);
         config.set_randomize_checkpoint_tx_limit_in_tests_for_testing(false);
         config.set_max_transactions_per_checkpoint_for_testing(1);
         config
@@ -1025,6 +1029,7 @@ async fn test_full_node_executes_expired_publishes_in_split_commits() {
 /// Returns how many of the transactions follow their consensus commit prologue in an earlier
 /// checkpoint.
 async fn execute_expired_publishes_out_of_gas_on_inputs(count: usize) -> usize {
+    register_fail_point_if("skip-pre-execution-charge-check", || true);
     let test_cluster = TestClusterBuilder::new().build().await;
     let sender = test_cluster.get_address_0();
     let mut gas = test_cluster

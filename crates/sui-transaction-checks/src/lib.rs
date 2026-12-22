@@ -375,6 +375,14 @@ mod checked {
         transaction: &TransactionData,
         protocol_config: &ProtocolConfig,
     ) -> UserInputResult {
+        #[cfg(msim)]
+        {
+            let mut skip = false;
+            sui_macros::fail_point_if!("skip-pre-execution-charge-check", || skip = true);
+            if skip {
+                return Ok(());
+            }
+        }
         let charge = pre_execution::charge(transaction.kind(), protocol_config);
         if charge == 0 {
             return Ok(());
