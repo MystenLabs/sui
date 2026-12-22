@@ -9,6 +9,7 @@ use crate::authority::{
 };
 
 use move_core_types::language_storage::TypeTag;
+use sui_macros::sim_test;
 
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::{
@@ -16,8 +17,7 @@ use sui_types::{
     crypto::{AccountKeyPair, get_key_pair},
 };
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_same_module_type_param() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
@@ -73,8 +73,7 @@ async fn test_same_module_type_param() {
     assert!(effects.status().is_ok());
 }
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_different_module_type_param() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
@@ -132,8 +131,7 @@ async fn test_different_module_type_param() {
     assert!(effects.status().is_ok());
 }
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_nested_type_param() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
@@ -197,8 +195,7 @@ async fn test_nested_type_param() {
     assert!(effects.status().is_ok());
 }
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_nested_type_param_different_module() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
@@ -262,8 +259,7 @@ async fn test_nested_type_param_different_module() {
     assert!(effects.status().is_ok());
 }
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_different_package_type_param() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
@@ -331,8 +327,7 @@ async fn test_different_package_type_param() {
     assert!(effects.status().is_ok());
 }
 
-#[tokio::test]
-#[cfg_attr(msim, ignore)]
+#[sim_test]
 async fn test_nested_type_param_different_package() {
     let (sender, sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas = ObjectID::random();
