@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use sui_inverted_index::SkipPolicy;
 use sui_kvstore::BitmapSchema;
+use sui_kvstore::DiskCacheConfig;
 use sui_kvstore::PoolConfig;
 use sui_kvstore::ReadRowsRetryConfig;
 use sui_types::traffic_control::ClientIdSource;
@@ -628,6 +629,11 @@ pub struct ReadCacheConfig {
     /// progress. Restart the reader after a watermark rewind. This setting
     /// has no effect when `capacity-bytes` is zero.
     pub consistent_reads: bool,
+
+    /// Optional disk tier. Requires a nonzero `bigtable-read-cache.capacity-bytes` and
+    /// does not change the routing requirements for `consistent-reads`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskCacheConfig>,
 }
 
 /// Root archival KV RPC config, deserialized from TOML by `--config`.
@@ -1089,6 +1095,14 @@ impl KvRpcConfig {
         );
         self.read_rows_retry().validate(self.channel_timeout())?;
         self.pool_config().validate()?;
+        let read_cache = self.read_cache();
+        if let Some(disk) = read_cache.disk {
+            anyhow::ensure!(
+                read_cache.capacity_bytes > 0,
+                "bigtable-read-cache.disk requires nonzero bigtable-read-cache.capacity-bytes",
+            );
+            disk.validate()?;
+        }
         let stages = self.stages();
         for stage in [
             PipelineStage::TxSeqDigest,
@@ -1407,6 +1421,66 @@ client-id-source = { x-forwarded-for = 2 }
         let schema = KvRpcConfig::schema_json().unwrap();
         assert!(schema.contains("\"socket-addr\""), "{schema}");
         assert!(schema.contains("\"x-forwarded-for\""), "{schema}");
+    }
+
+    #[test]
+    fn schema_describes_shadow_disk_cache() {
+        let schema: serde_json::Value =
+            serde_json::from_str(&KvRpcConfig::schema_json().unwrap()).unwrap();
+        let definitions = &schema["definitions"];
+        assert!(definitions["ReadCacheConfig"]["properties"]["disk"].is_object());
+        let disk = &definitions["DiskCacheConfig"];
+        for field in ["mode", "capacity-bytes", "index-capacity-bytes"] {
+            assert!(
+                disk["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == field)
+            );
+        }
+        assert_eq!(
+            definitions["DiskCacheMode"]["enum"],
+            serde_json::json!(["shadow"])
+        );
+    }
+
+    #[test]
+    fn disk_cache_budgets_are_independent_of_read_cache_capacity() {
+        let mut cfg: KvRpcConfig = toml::from_str(
+            r#"
+[bigtable-read-cache]
+capacity-bytes = 4294967296
+[bigtable-read-cache.disk]
+mode = "shadow"
+capacity-bytes = 536870912000
+index-capacity-bytes = 2147483648
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let cache = cfg.bigtable_read_cache.as_mut().unwrap();
+        assert_eq!(cache.capacity_bytes, 4 << 30);
+        let disk = cache.disk.as_mut().unwrap();
+        assert_eq!(disk.capacity_bytes, 500 << 30);
+        assert_eq!(disk.index_capacity_bytes, 2 << 30);
+        disk.index_capacity_bytes = 63;
+        cfg.validate()
+            .expect_err("a directory must fit at least one set");
+    }
+
+    #[test]
+    fn disk_cache_requires_explicit_shadow_mode_without_a_path() {
+        for options in [
+            "",
+            "mode = \"serve\"",
+            "mode = \"shadow\"\npath = \"/tmp/cache\"",
+        ] {
+            let toml = format!(
+                "[bigtable-read-cache.disk]\ncapacity-bytes = 4096\nindex-capacity-bytes = 64\n{options}"
+            );
+            toml::from_str::<KvRpcConfig>(&toml).expect_err(&toml);
+        }
     }
 
     #[test]

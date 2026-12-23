@@ -15,6 +15,9 @@ use prometheus::register_int_counter_vec_with_registry;
 
 pub(crate) struct KvMetrics {
     pub cache_events: IntCounterVec,
+    pub disk_events: IntCounterVec,
+    pub disk_state: GaugeVec,
+    pub disk_record_bytes: HistogramVec,
     pub cache_lock_contentions: IntCounterVec,
     pub cache_wire_bytes: IntCounterVec,
     pub cache_bytes: GaugeVec,
@@ -57,6 +60,35 @@ impl KvMetrics {
         let cache_opts =
             |name: &str, help: &str| Opts::new(name, help).const_label("client", client_name);
         Arc::new(Self {
+            disk_events: register_int_counter_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_disk_events_total",
+                    "Point tier events; row bytes count keys, qualifiers and values, not wire bytes. Shadow savings are estimates on completed physical demands.",
+                ),
+                &["mode", "event"],
+                registry,
+            )
+            .unwrap(),
+            disk_state: register_gauge_vec_with_registry!(
+                cache_opts(
+                    "kv_bt_cache_disk_state",
+                    "Point tier resources; occupied slots include expired records until their set is reclaimed",
+                ),
+                &["mode", "state"],
+                registry,
+            )
+            .unwrap(),
+            disk_record_bytes: register_histogram_vec_with_registry!(
+                HistogramOpts::new(
+                    "kv_bt_cache_disk_record_bytes",
+                    "Encoded record bytes including alignment on eligible positive admissions",
+                )
+                .const_label("client", client_name)
+                .buckets(prometheus::exponential_buckets(64., 2., 15).unwrap()),
+                &["mode"],
+                registry,
+            )
+            .unwrap(),
             cache_events: register_int_counter_vec_with_registry!(
                 cache_opts(
                     "kv_bt_cache_events_total",

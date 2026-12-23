@@ -59,6 +59,8 @@ use channel_pool::is_quarantine_cancellation;
 use flow_control::BatchWriteFlowController;
 use flow_control::WriteAdmission;
 use flow_control::is_overload_error;
+pub use policy::DiskCacheConfig;
+pub use policy::DiskCacheMode;
 use policy::Read;
 pub use read_rows_retry::ReadRowsRetryConfig;
 use read_rows_retry::ResumableReadRows;

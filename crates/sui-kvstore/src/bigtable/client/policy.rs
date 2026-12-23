@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use bytes::Bytes;
 use futures::Stream;
@@ -32,6 +33,29 @@ use super::cache::Refresh;
 use super::cache::Stamp;
 use crate::tables;
 
+/// Disk tier for immutable point reads that miss the in-memory read cache.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DiskCacheConfig {
+    /// `shadow` estimates hits without storing values, accessing a volume or serving reads.
+    pub mode: DiskCacheMode,
+
+    /// Simulated file size in bytes, including record overhead and padding. Must be a
+    /// multiple of 64 between 64 bytes and 1 TiB inclusive.
+    pub capacity_bytes: u64,
+
+    /// RAM budget for the directory at 8 bytes per slot, with at least one 64-byte set.
+    /// Shadow mode uses 16 bytes per slot for stronger tags, so allow twice this much RAM
+    /// in addition to the in-memory read cache.
+    pub index_capacity_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskCacheMode {
+    Shadow,
+}
+
 pub(super) type Progress = Arc<dyn Fn(&str) -> Option<CommitterWatermark> + Send + Sync>;
 
 pub(super) enum Read {
@@ -52,6 +76,18 @@ impl BigTableClient {
         self.cache = (capacity_bytes != 0)
             .then(|| Arc::new(Cache::new(capacity_bytes, self.metrics.as_deref())));
         self
+    }
+
+    /// Configure the disk tier after [`Self::with_read_cache`] and before sharing the cache.
+    pub fn with_disk_cache(mut self, config: DiskCacheConfig) -> Result<Self> {
+        let cache = self
+            .cache
+            .as_mut()
+            .context("disk cache requires a nonzero read cache capacity")?;
+        let cache = Arc::get_mut(cache)
+            .context("configure the disk cache before sharing the read cache")?;
+        cache.enable_disk(config, self.metrics.as_deref())?;
+        Ok(self)
     }
 
     /// Supply monotonically advancing writer samples by pipeline name. Only supply samples
@@ -442,6 +478,28 @@ fn deterministic(filter: &RowFilter, stable_timestamps: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disk_cache_requires_exclusive_access_to_the_read_cache() {
+        let mock = crate::bigtable::mock_server::MockBigtableServer::new();
+        let (addr, _server) = mock.start().await.unwrap();
+        let client = BigTableClient::new_local(addr.to_string(), "test".into())
+            .await
+            .unwrap()
+            .with_read_cache(1024);
+        let config = DiskCacheConfig {
+            mode: DiskCacheMode::Shadow,
+            capacity_bytes: 4096,
+            index_capacity_bytes: 64,
+        };
+        let error = client
+            .clone()
+            .with_disk_cache(config)
+            .err()
+            .expect("cannot configure a shared cache");
+        assert!(error.to_string().contains("before sharing"), "{error}");
+        client.with_disk_cache(config).unwrap();
+    }
 
     #[test]
     fn a_trailing_latest_cell_filter_cannot_make_version_counts_reusable() {

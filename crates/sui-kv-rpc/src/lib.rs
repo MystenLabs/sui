@@ -15,6 +15,8 @@ use prometheus::register_int_gauge_vec_with_registry;
 use prometheus::register_int_gauge_with_registry;
 use sui_kvstore::BigTableClient;
 pub use sui_kvstore::ChannelHealthConfig;
+pub use sui_kvstore::DiskCacheConfig;
+pub use sui_kvstore::DiskCacheMode;
 pub use sui_kvstore::PoolConfig;
 pub use sui_kvstore::ReadRowsRetryConfig;
 use sui_kvstore::tables::checkpoints;
@@ -566,6 +568,9 @@ impl KvRpcServer {
 
         let cache = Arc::new(watch::Sender::<Option<ServedWatermarks>>::new(None));
         let mut client = client.with_read_cache(read_cache.capacity_bytes);
+        if let Some(disk) = read_cache.disk {
+            client = client.with_disk_cache(disk)?;
+        }
         let read_cache_uses_progress = read_cache.capacity_bytes > 0 && read_cache.consistent_reads;
         if read_cache_uses_progress {
             let served = cache.subscribe();
@@ -1005,7 +1010,7 @@ mod tests {
         addr: SocketAddr,
         cfg: &KvRpcConfig,
         source: WatermarkSource,
-    ) -> KvRpcServer {
+    ) -> anyhow::Result<KvRpcServer> {
         KvRpcServer::new_local_with_config(
             addr.to_string(),
             "test".into(),
@@ -1019,7 +1024,35 @@ mod tests {
             cfg.alpha_features(),
         )
         .await
-        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn disk_cache_requires_a_nonzero_read_cache() {
+        let cfg: KvRpcConfig = toml::from_str(
+            r#"
+[bigtable-read-cache.disk]
+mode = "shadow"
+capacity-bytes = 4096
+index-capacity-bytes = 64
+"#,
+        )
+        .unwrap();
+        let error = cfg.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("bigtable-read-cache.capacity-bytes"),
+            "{error}"
+        );
+
+        // Callers can construct a server directly, without validating a config file.
+        let mock = MockBigtableServer::new();
+        let (addr, _mock_server) = mock.start().await.unwrap();
+        let error = server_with_cache(addr, &cfg, WatermarkSource::IndexerStreams(vec![]))
+            .await
+            .err()
+            .expect("disk cache without a read cache");
+        assert!(error.to_string().contains("nonzero read cache"), "{error}");
     }
 
     #[tokio::test]
@@ -1027,8 +1060,9 @@ mod tests {
         let mock = MockBigtableServer::new();
         let (addr, _mock_server) = mock.start().await.unwrap();
         let gate = mock.pause_next_read_rows(None).await;
-        let server =
-            server_with_cache(addr, &KvRpcConfig::default(), WatermarkSource::Bigtable).await;
+        let server = server_with_cache(addr, &KvRpcConfig::default(), WatermarkSource::Bigtable)
+            .await
+            .unwrap();
         let peer = server.clone();
         let mut updates = server.cache.subscribe();
         drop(server);
@@ -1057,10 +1091,13 @@ mod tests {
                 bigtable_read_cache: Some(ReadCacheConfig {
                     capacity_bytes,
                     consistent_reads,
+                    disk: None,
                 }),
                 ..Default::default()
             };
-            let server = server_with_cache(addr, &cfg, WatermarkSource::Bigtable).await;
+            let server = server_with_cache(addr, &cfg, WatermarkSource::Bigtable)
+                .await
+                .unwrap();
             seed_watermarks(&mut client, &server.served_pipelines, |_| 20).await;
             wait_for_served_checkpoint(&server, 20).await;
 
@@ -1121,6 +1158,18 @@ mod tests {
             ),
             ("[bigtable-read-cache]\ncapacity-bytes = 1048576", 1, 2),
             (
+                r#"
+[bigtable-read-cache]
+capacity-bytes = 1048576
+[bigtable-read-cache.disk]
+mode = "shadow"
+capacity-bytes = 4096
+index-capacity-bytes = 64
+"#,
+                1,
+                2,
+            ),
+            (
                 "[bigtable-read-cache]\ncapacity-bytes = 1048576\nconsistent-reads = true",
                 1,
                 1,
@@ -1128,8 +1177,9 @@ mod tests {
         ] {
             let cfg: KvRpcConfig = toml::from_str(toml).unwrap();
             cfg.validate().unwrap();
-            let server =
-                server_with_cache(addr, &cfg, WatermarkSource::IndexerStreams(vec![])).await;
+            let server = server_with_cache(addr, &cfg, WatermarkSource::IndexerStreams(vec![]))
+                .await
+                .unwrap();
             let publish = |end| {
                 let samples = server
                     .served_pipelines

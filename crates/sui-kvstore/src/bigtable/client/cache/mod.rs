@@ -4,6 +4,7 @@
 //! Read subscriptions above the resumable transport. The client supplies all facts about
 //! the data. The cache only orders byte keys, compares certificates and projects cells.
 
+mod disk;
 mod interval;
 mod resident;
 mod scan;
@@ -16,6 +17,8 @@ pub(super) const LAZY_RETENTION: usize = 2;
 mod contention;
 #[cfg(test)]
 mod semantics;
+#[cfg(test)]
+mod ssd_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -600,6 +603,7 @@ type Answer = Result<Option<Arc<Row>>, Status>;
 type Rows = BoxStream<'static, Result<TimestampedRow>>;
 
 pub(super) struct Cache {
+    disk: Option<disk::Shadow>,
     hash: RandomState,
     shards: Box<[Shard]>,
     reads: Arc<Limit>,
@@ -776,6 +780,7 @@ impl Cache {
             })
             .collect();
         Self {
+            disk: None,
             hash: RandomState::new(),
             shards,
             reads: Limit::new(reads, reserved),

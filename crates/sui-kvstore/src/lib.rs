@@ -65,6 +65,8 @@ use sui_types::transaction::Transaction;
 
 pub use crate::bigtable::client::BigTableClient;
 pub use crate::bigtable::client::ChannelHealthConfig;
+pub use crate::bigtable::client::DiskCacheConfig;
+pub use crate::bigtable::client::DiskCacheMode;
 pub use crate::bigtable::client::PoolConfig;
 pub use crate::bigtable::client::ReadRowsRetryConfig;
 pub use crate::bigtable::client::bitmap_query::BigTableBitmapSource;

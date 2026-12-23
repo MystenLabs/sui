@@ -185,6 +185,7 @@ pub(super) struct Wire {
 }
 
 struct Progress {
+    demand: Option<Box<disk::Demand>>,
     // Only this wire owns the read permit. All its advertisements close
     // together when it drops the permit, before per-shard failure delivery.
     registration: Option<Arc<Permit>>,
@@ -259,6 +260,15 @@ impl Wire {
                 // A joiner can poll during batch assembly. Don't let its
                 // runtime cancel the opening while slots are still being added.
                 let request = request.await;
+                // Sample only opened physical demands, once across all resumptions.
+                if scan_shard.is_none()
+                    && let Some(shadow) = &cache.disk
+                    && let Some(wire) = weak.upgrade()
+                {
+                    let demand =
+                        shadow.probe(&wire.scope, &request.rows.as_ref().unwrap().row_keys);
+                    wire.state.lock().unwrap().demand = Some(demand);
+                }
                 Self::open(weak, cache, open(request)).await
             }
             .boxed()
@@ -271,6 +281,7 @@ impl Wire {
                 scan_shard,
                 opening: step.downgrade().unwrap(),
                 state: Mutex::new(Progress {
+                    demand: None,
                     registration: None,
                     batch: None,
                     registered_keys: 0,
@@ -467,6 +478,7 @@ impl Wire {
             }
         }
         let row = answer.as_ref().ok().and_then(Option::as_ref);
+        let mut demand = state.demand.take();
         while let Some((key, _)) = state.slots.front() {
             if let Some(row) = row
                 && (if self.reversed {
@@ -493,6 +505,11 @@ impl Wire {
                 resolve(shard);
             } else {
                 drop(state);
+                if let Some(demand) = &mut demand
+                    && answer.is_ok()
+                {
+                    demand.resolve(cache.disk.as_ref().unwrap(), row.filter(|r| r.key == key));
+                }
                 let partition = &cache.shards[cache.shard_index(&self.scope, &key)];
                 let mut shard = partition.lock();
                 if answer.is_err() {
@@ -508,6 +525,7 @@ impl Wire {
                 state = self.state.lock().unwrap();
             }
         }
+        state.demand = demand;
         if state.registered_keys == 0 {
             state.registration = None;
         }
