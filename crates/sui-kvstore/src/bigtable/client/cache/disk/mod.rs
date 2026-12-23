@@ -5,11 +5,11 @@
 //! never evidence for this tier, irrespective of its L1 gap certificate.
 
 mod directory;
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 mod record;
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 mod store;
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 pub(super) use store::{Load, READS, Store};
 #[cfg(test)]
 mod tests;
@@ -40,7 +40,10 @@ impl DiskCacheConfig {
                 ensure!(self.path.is_none(), "shadow disk cache does not use a path")
             }
             DiskCacheMode::Serve => {
-                ensure!(cfg!(unix), "serving from disk requires Unix positional I/O");
+                ensure!(
+                    cfg!(disk_cache_serve),
+                    "disk serving requires Unix positional I/O and file preallocation"
+                );
                 ensure!(
                     self.path.as_ref().is_some_and(|p| p.is_absolute()),
                     "serve mode requires an absolute disk cache directory"
@@ -72,15 +75,15 @@ impl Cache {
                     metrics,
                 })));
             }
-            #[cfg(unix)]
+            #[cfg(disk_cache_serve)]
             DiskCacheMode::Serve => {
                 self.disk = Some(Disk::Serve(Arc::new(store::Store::new(
                     config,
                     Metrics::new(metrics, "serve"),
                 )?)));
             }
-            #[cfg(not(unix))]
-            DiskCacheMode::Serve => anyhow::bail!("serving from disk requires Unix positional I/O"),
+            #[cfg(not(disk_cache_serve))]
+            DiskCacheMode::Serve => unreachable!("unsupported disk mode rejected by validate"),
         }
         Ok(())
     }
@@ -88,13 +91,13 @@ impl Cache {
 
 pub(super) enum Disk {
     Shadow(Arc<Shadow>),
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     Serve(Arc<store::Store>),
 }
 
 pub(super) enum Observation {
     Shadow(Arc<Shadow>, Demand),
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     Serve(Arc<store::Store>, Bytes),
 }
 
@@ -102,7 +105,7 @@ impl Disk {
     pub(super) fn observe(&self, scope: &Scope, keys: &[Bytes]) -> Box<Observation> {
         Box::new(match self {
             Self::Shadow(shadow) => Observation::Shadow(shadow.clone(), shadow.probe(scope, keys)),
-            #[cfg(unix)]
+            #[cfg(disk_cache_serve)]
             Self::Serve(store) => Observation::Serve(store.clone(), namespace(scope)),
         })
     }
@@ -112,7 +115,7 @@ impl Observation {
     pub(super) fn resolve(&mut self, scope: &Scope, key: &Bytes, row: Option<&Arc<Row>>) {
         match self {
             Self::Shadow(shadow, demand) => demand.resolve(shadow, row),
-            #[cfg(unix)]
+            #[cfg(disk_cache_serve)]
             Self::Serve(store, namespace) => {
                 if scope.policy.facts(key).row == Stamp::Immutable {
                     if let Some(row) = row {

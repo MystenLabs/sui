@@ -1476,7 +1476,10 @@ index-capacity-bytes = 2147483648
             ("mode = \"serve\"", false),
             ("mode = \"serve\"\npath = \"relative\"", false),
             ("mode = \"shadow\"\npath = \"/tmp/cache\"", false),
-            ("mode = \"serve\"\npath = \"/mnt/local\"", cfg!(unix)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ("mode = \"serve\"\npath = \"/mnt/local\"", true),
+            #[cfg(any(not(unix), target_os = "netbsd", target_os = "openbsd"))]
+            ("mode = \"serve\"\npath = \"/mnt/local\"", false),
         ] {
             let toml = format!(
                 "[bigtable-read-cache]\ncapacity-bytes = 1024\n[bigtable-read-cache.disk]\ncapacity-bytes = 4096\nindex-capacity-bytes = 64\n{options}"

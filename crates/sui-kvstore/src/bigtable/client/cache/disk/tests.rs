@@ -66,7 +66,7 @@ async fn oversize_rows_do_not_consume_shadow_capacity() {
     assert_eq!((count("oversize"), count("inserts")), (2, 0));
 }
 
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 #[tokio::test]
 async fn corrupt_or_misaddressed_records_cannot_answer() {
     let mut scope = scope();

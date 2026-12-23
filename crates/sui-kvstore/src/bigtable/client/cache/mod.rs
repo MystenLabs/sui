@@ -604,7 +604,7 @@ type Rows = BoxStream<'static, Result<TimestampedRow>>;
 
 pub(super) struct Cache {
     disk: Option<disk::Disk>,
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     disk_read_timeout: std::time::Duration,
     hash: RandomState,
     shards: Box<[Shard]>,
@@ -783,7 +783,7 @@ impl Cache {
             .collect();
         Self {
             disk: None,
-            #[cfg(unix)]
+            #[cfg(disk_cache_serve)]
             disk_read_timeout: std::time::Duration::from_millis(10),
             hash: RandomState::new(),
             shards,

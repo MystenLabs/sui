@@ -58,7 +58,7 @@ struct Storage {
 struct Device {
     file: File,
     directory: Mutex<Directory<()>>,
-    readers: tokio::runtime::Handle,
+    readers: rayon::ThreadPool,
 }
 
 #[derive(Default)]
@@ -101,8 +101,7 @@ impl Load {
 
 pub(in crate::bigtable::client::cache) struct Busy;
 
-/// The blocking closure owns cleanup, including when its runtime discards it
-/// before polling. Neither timing out nor dropping a subscriber frees capacity.
+/// The reader owns cleanup. Neither timing out nor dropping a subscriber frees capacity.
 struct Read {
     storage: Arc<Storage>,
     locator: Locator,
@@ -141,12 +140,18 @@ impl Store {
         });
         let path = config.path.unwrap();
         let (writer, receiver) = sync_channel(WRITE_QUEUE);
-        let worker = storage.clone();
+        let worker = Arc::downgrade(&storage);
         // A stuck mount must not delay client construction or Bigtable reads.
         if let Err(error) = std::thread::Builder::new()
             .name("kv-cache-writer".into())
             .spawn(move || {
-                if let Err(error) = worker.run(&path, config.index_capacity_bytes, receiver) {
+                let file = open(&path, capacity);
+                // Opening or preallocating can outlive the client. Only start
+                // workers and allocate the index if the client still exists.
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
+                if let Err(error) = worker.run(file, config.index_capacity_bytes, receiver) {
                     worker.metrics.count("open_errors", 1);
                     tracing::warn!(%error, path = %path.display(), "Disk cache unavailable");
                 }
@@ -252,7 +257,7 @@ impl Store {
             row: None,
         };
         let stats = stats.clone();
-        device.readers.spawn_blocking(move || {
+        device.readers.spawn(move || {
             read.row = read.storage.read(hash, locator, &namespace, &key, &stats);
             drop(read);
         });
@@ -287,59 +292,34 @@ fn open(path: &Path, capacity: u64) -> io::Result<File> {
     if file.metadata()?.nlink() != 0 {
         return Err(io::Error::other("cache file is still linked"));
     }
-    preallocate(&file, capacity)?;
+    rustix::io::retry_on_intr(|| {
+        rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, capacity)
+    })?;
     Ok(file)
 }
 
-#[cfg(not(any(
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    target_os = "espidf",
-    target_os = "horizon",
-    target_os = "nto",
-    target_os = "redox",
-    target_os = "vita",
-)))]
-fn preallocate(file: &File, capacity: u64) -> io::Result<()> {
-    rustix::io::retry_on_intr(|| {
-        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, capacity)
-    })?;
-    Ok(())
-}
-
-#[cfg(any(
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    target_os = "espidf",
-    target_os = "horizon",
-    target_os = "nto",
-    target_os = "redox",
-    target_os = "vita",
-))]
-fn preallocate(_: &File, _: u64) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
 impl Storage {
-    fn run(&self, path: &Path, budget: usize, receiver: Receiver<Write>) -> anyhow::Result<()> {
-        let file = open(path, self.capacity)?;
-        // Own a lazy blocking pool on the writer thread. A stalled pread must
-        // not hold the application's runtime open on shutdown.
-        let readers = tokio::runtime::Builder::new_current_thread()
-            .thread_name("kv-cache-reader")
-            .max_blocking_threads(READS)
+    fn run(
+        &self,
+        file: io::Result<File>,
+        budget: usize,
+        receiver: Receiver<Write>,
+    ) -> anyhow::Result<()> {
+        let file = file?;
+        // Start every worker fallibly before publishing the device. Reads
+        // never spawn threads or depend on the request runtime's shutdown.
+        let readers = rayon::ThreadPoolBuilder::new()
+            .thread_name(|_| "kv-cache-reader".into())
+            .num_threads(READS)
             .build()?;
         let directory = Directory::new(self.capacity, budget, &self.metrics)?;
         let device = self.device.get_or_init(|| Device {
             file,
             directory: Mutex::new(directory),
-            readers: readers.handle().clone(),
+            readers,
         });
         self.metrics.set("ready", 1);
         self.write_loop(device, receiver);
-        readers.shutdown_background();
         Ok(())
     }
 

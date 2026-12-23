@@ -718,14 +718,14 @@ impl Cache {
             timer,
             counts: Counts::default(),
         };
-        #[cfg(unix)]
+        #[cfg(disk_cache_serve)]
         if let Some(disk::Disk::Serve(store)) = &self.disk {
             return self.resolve_disk(client, plan, store);
         }
         self.assemble(client, plan, Vec::new())
     }
 
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     fn resolve_disk(
         self: &Arc<Self>,
         client: &BigTableClient,
@@ -758,6 +758,8 @@ impl Cache {
                     // A wide batch can reuse its own read slots. Keep only
                     // indices into the original keys, not queued I/O jobs.
                     deferred.push_back(i);
+                } else if Instant::now() >= deadline {
+                    store.count("deadline_skips", 1);
                 } else {
                     match store.load(
                         namespace.get_or_insert_with(|| disk::namespace(&plan.scope)),

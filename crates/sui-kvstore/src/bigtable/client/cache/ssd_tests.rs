@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ const WAIT: Duration = Duration::from_secs(5);
 const MODES: &[Option<DiskCacheMode>] = &[
     None,
     Some(Shadow),
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     Some(Serve),
 ];
 
@@ -77,12 +77,12 @@ impl Fixture {
     async fn with_l1(mode: Option<DiskCacheMode>, active_epoch: u64, capacity: usize) -> Self {
         let mut fixture = Self::with_device(mode, active_epoch, capacity, true).await;
         // A stalled read can span several independent mock and subscriber waits.
-        #[cfg(unix)]
+        #[cfg(disk_cache_serve)]
         fixture.set_disk_read_timeout(Duration::from_secs(60));
         fixture
     }
 
-    #[cfg(unix)]
+    #[cfg(disk_cache_serve)]
     fn set_disk_read_timeout(&mut self, timeout: Duration) {
         let cache = Arc::get_mut(self.client.cache.as_mut().unwrap()).unwrap();
         cache.disk_read_timeout = timeout;
@@ -397,7 +397,7 @@ async fn a_failed_suffix_is_not_an_absence_and_retries_resume_the_physical_batch
     }
 }
 
-#[cfg(unix)]
+#[cfg(disk_cache_serve)]
 mod serve {
     use std::ops::Bound::{Excluded, Included};
     use std::time::Instant;
@@ -482,6 +482,18 @@ mod serve {
         for reader in [lead, overlap] {
             assert_eq!(reader.try_collect::<Vec<_>>().await.unwrap(), [row(3)]);
         }
+    }
+
+    #[tokio::test]
+    async fn expired_batch_budget_skips_even_the_first_disk_candidate() {
+        let mut f = Fixture::new(Some(Serve), 5).await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        f.set_disk_read_timeout(Duration::ZERO);
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        assert_eq!(f.event("deadline_skips"), 1);
+        assert_eq!(f.event("reads"), 0);
+        f.assert_requests(&[&[1], &[1]]).await;
     }
 
     #[tokio::test]
