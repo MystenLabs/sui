@@ -312,8 +312,15 @@ impl RandomnessRoundReceiver {
             // We set a very long timeout so that in case this gets stuck for some reason, the
             // validator will eventually crash rather than continuing in a zombie mode.
             const RANDOMNESS_STATE_UPDATE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(300);
+            let execution_timeout = if mysten_common::in_antithesis() {
+                // Antithesis can kill and throttle validators across long recovery windows,
+                // leaving an unkilled observer waiting past 300s without quorum.
+                Duration::from_secs(600)
+            } else {
+                RANDOMNESS_STATE_UPDATE_EXECUTION_TIMEOUT
+            };
             let result = tokio::time::timeout(
-                RANDOMNESS_STATE_UPDATE_EXECUTION_TIMEOUT,
+                execution_timeout,
                 authority_state
                     .get_transaction_cache_reader()
                     .notify_read_executed_effects(
