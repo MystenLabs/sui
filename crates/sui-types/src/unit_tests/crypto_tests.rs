@@ -733,3 +733,76 @@ fn secp384r1_signature_pinned() {
         .concat()
     );
 }
+
+#[test]
+fn signatures_over_one_message_are_verified_together() {
+    let (committee, keys) = Committee::new_simple_test_committee();
+    let intent = Intent::sui_app(IntentScope::CheckpointSummary);
+    let data = Foo("data".to_string());
+    let sign = |i: usize, data: &Foo| {
+        AuthoritySignInfo::new(
+            committee.epoch(),
+            data,
+            intent.clone(),
+            keys[i].public().into(),
+            &keys[i],
+        )
+    };
+    let verify = |signatures: &[AuthoritySignInfo]| {
+        let signatures: Vec<_> = signatures.iter().collect();
+        SignaturesOverOneMessage::new(&signatures, &data, intent.clone(), &committee)
+            .verify(0..signatures.len())
+    };
+
+    let valid: Vec<_> = (0..4).map(|i| sign(i, &data)).collect();
+    verify(&valid).unwrap();
+    verify(&valid[..1]).unwrap();
+    verify(&[]).unwrap();
+
+    let mut other_message = valid.clone();
+    other_message[2] = sign(2, &Foo("other".to_string()));
+    verify(&other_message).unwrap_err();
+
+    let mut wrong_signer = valid.clone();
+    wrong_signer[1].authority = keys[0].public().into();
+    verify(&wrong_signer).unwrap_err();
+
+    let mut wrong_epoch = valid.clone();
+    wrong_epoch[0].epoch += 1;
+    verify(&wrong_epoch).unwrap_err();
+
+    // Swapped signatures keep a valid plain sum, but each one is invalid.
+    let mut swapped = valid.clone();
+    let signature = swapped[0].signature.clone();
+    swapped[0].signature = swapped[1].signature.clone();
+    swapped[1].signature = signature;
+    verify(&swapped).unwrap_err();
+    for signature in &swapped[..2] {
+        signature
+            .verify_secure(&data, intent.clone(), &committee)
+            .unwrap_err();
+    }
+
+    // The identity, and the point with x = 4, are on the curve but are not valid signatures. The
+    // second point is outside G1.
+    let mut outside_g1 = [0u8; 48];
+    outside_g1[0] = 0x80;
+    outside_g1[47] = 4;
+    let mut identity = [0u8; 48];
+    identity[0] = 0xc0;
+    for bytes in [outside_g1, identity] {
+        let mut invalid = valid.clone();
+        invalid[3].signature = AuthoritySignature::from_bytes(&bytes).unwrap();
+        let signatures: Vec<_> = invalid.iter().collect();
+        let batch = SignaturesOverOneMessage::new(&signatures, &data, intent.clone(), &committee);
+        batch.verify(0..3).unwrap();
+        for range in [0..4, 3..4] {
+            let error = batch.verify(range).unwrap_err().to_string();
+            assert!(error.contains("G1 subgroup"), "{error}");
+        }
+    }
+    let signatures: Vec<_> = valid.iter().collect();
+    SignaturesOverOneMessage::new(&signatures, &data, intent.clone(), &committee)
+        .verify(1..3)
+        .unwrap();
+}

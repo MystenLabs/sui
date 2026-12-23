@@ -10,8 +10,8 @@ use sui_types::base_types::AuthorityName;
 use sui_types::error::SuiResult;
 use sui_types::message_envelope::Message;
 use sui_types::messages_checkpoint::{
-    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage, CheckpointSummary,
-    SignedCheckpointSummary, VerifiedCheckpoint,
+    CertifiedCheckpointSummary, CheckpointContents, CheckpointSignatureMessage,
+    CheckpointSignatureMessageV3, CheckpointSummary, SignedCheckpointSummary, VerifiedCheckpoint,
 };
 use sui_types::messages_consensus::ConsensusTransaction;
 use tracing::{debug, info, instrument, trace};
@@ -94,20 +94,28 @@ impl<T: SubmitToConsensus> CheckpointOutput for SubmitCheckpointToConsensus<T> {
                 "Sending checkpoint signature at sequence {checkpoint_seq} to consensus, timestamp {checkpoint_timestamp}",
             );
 
-            let summary = SignedCheckpointSummary::new(
-                epoch_store.epoch(),
-                summary.clone(),
-                &*self.signer,
-                self.authority,
-            );
-
-            let message = CheckpointSignatureMessage { summary };
-            assert!(
-                epoch_store
-                    .protocol_config()
-                    .consensus_checkpoint_signature_key_includes_digest()
-            );
-            let transaction = ConsensusTransaction::new_checkpoint_signature_message_v2(message);
+            let protocol_config = epoch_store.protocol_config();
+            assert!(protocol_config.consensus_checkpoint_signature_key_includes_digest());
+            let transaction = if protocol_config.checkpoint_signature_v3() {
+                ConsensusTransaction::new_checkpoint_signature_message_v3(
+                    CheckpointSignatureMessageV3::new(
+                        epoch_store.epoch(),
+                        summary,
+                        &*self.signer,
+                        self.authority,
+                    ),
+                )
+            } else {
+                let summary = SignedCheckpointSummary::new(
+                    epoch_store.epoch(),
+                    summary.clone(),
+                    &*self.signer,
+                    self.authority,
+                );
+                ConsensusTransaction::new_checkpoint_signature_message_v2(
+                    CheckpointSignatureMessage { summary },
+                )
+            };
             self.sender
                 .submit_to_consensus(&[transaction], epoch_store)?;
             self.log_checkpoint_output
@@ -213,5 +221,73 @@ impl CertifiedCheckpointOutput for SendCheckpointToStateSync {
             .await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use crate::consensus_adapter::MockSubmitToConsensus;
+    use sui_protocol_config::ProtocolConfig;
+    use sui_types::base_types::ExecutionDigests;
+    use sui_types::gas::GasCostSummary;
+    use sui_types::messages_consensus::ConsensusTransactionKind;
+
+    #[tokio::test]
+    async fn checkpoint_signature_version_follows_the_protocol_flag() {
+        for enabled in [true, false] {
+            let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+            config.set_checkpoint_signature_v3_for_testing(enabled);
+            let contents =
+                CheckpointContents::new_with_digests_only_for_tests([ExecutionDigests::random()]);
+            let summary = CheckpointSummary::new(
+                &config,
+                0,
+                1,
+                0,
+                &contents,
+                None,
+                GasCostSummary::default(),
+                None,
+                0,
+                Vec::new(),
+                Vec::new(),
+            );
+            let state = TestAuthorityBuilder::new()
+                .with_protocol_config(config)
+                .build()
+                .await;
+
+            let mut sender = MockSubmitToConsensus::new();
+            let expected = summary.digest();
+            sender
+                .expect_submit_to_consensus()
+                .once()
+                .withf(move |transactions, _| match &transactions[0].kind {
+                    ConsensusTransactionKind::CheckpointSignatureV3(message) => {
+                        enabled && message.sequence_number == 1 && message.digest == expected
+                    }
+                    ConsensusTransactionKind::CheckpointSignatureV2(message) => {
+                        !enabled && *message.summary.digest() == expected
+                    }
+                    _ => false,
+                })
+                .returning(|_, _| Ok(()));
+            SubmitCheckpointToConsensus::new(
+                sender,
+                state.secret.clone(),
+                state.name,
+                CheckpointMetrics::new_for_tests(),
+            )
+            .checkpoint_created(
+                &summary,
+                &contents,
+                &state.epoch_store_for_testing(),
+                &CheckpointStore::new_for_tests(),
+            )
+            .await
+            .unwrap();
+        }
     }
 }

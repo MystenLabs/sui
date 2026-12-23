@@ -16,6 +16,7 @@ anyhow.workspace = true
 bincode.workspace = true
 base64.workspace = true
 bcs.workspace = true
+blst.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
