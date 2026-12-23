@@ -27,7 +27,7 @@ use prometheus::{GaugeVec, Histogram, IntCounterVec};
 
 use super::{Cache, KvMetrics, Projection, Row, Scope, Stamp};
 use crate::{DiskCacheConfig, DiskCacheMode};
-use directory::{Directory, MAX_RECORD, UNIT};
+use directory::{Directory, UNIT};
 
 // Fixed test placement keeps accidental 8-bit collisions reproducible.
 #[cfg(test)]
@@ -291,9 +291,7 @@ impl Demand {
             (Probe::Miss { hash, tag }, Some(row)) => {
                 let len = encoded_len(&self.namespace, payload, row.cells.len());
                 let mut directory = shadow.directory.lock();
-                if len > MAX_RECORD || len as u64 > directory.capacity {
-                    metrics.count("oversize", 1);
-                } else if let Some(locator) = directory.reserve(hash, len, metrics) {
+                if let Some(locator) = directory.reserve(hash, len, metrics) {
                     directory.publish(hash, tag, locator, metrics);
                 }
             }

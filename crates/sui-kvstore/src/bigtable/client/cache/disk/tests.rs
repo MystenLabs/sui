@@ -48,6 +48,24 @@ async fn shadow_hits_do_not_move_the_cursor_or_refresh_a_record() {
     }
 }
 
+#[tokio::test]
+async fn oversize_rows_do_not_consume_shadow_capacity() {
+    let metrics = KvMetrics::new(&prometheus::Registry::new());
+    for (capacity, size) in [(128, 128), (4 << 20, directory::MAX_RECORD)] {
+        let shadow = shadow(capacity, Metrics::new(Some(&metrics), "shadow"));
+        let row = row(1, size);
+        let mut demand = shadow.probe(&scope(), std::slice::from_ref(&row.key));
+        demand.resolve(&shadow, Some(&row));
+    }
+    let count = |event| {
+        metrics
+            .disk_events
+            .with_label_values(&["shadow", event])
+            .get()
+    };
+    assert_eq!((count("oversize"), count("inserts")), (2, 0));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn corrupt_or_misaddressed_records_cannot_answer() {

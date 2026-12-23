@@ -38,9 +38,8 @@ struct Entry<Tag> {
 
 pub(super) struct Directory<Tag> {
     sets: Vec<[Entry<Tag>; WAYS]>,
-    pub(super) capacity: u64,
+    capacity: u64,
     cursor: u64,
-    occupied: usize,
 }
 
 pub(super) fn validate(capacity: u64, budget: usize) -> Result<()> {
@@ -67,12 +66,12 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
             (sets.capacity() * size_of::<[Entry<Tag>; WAYS]>()) as u64,
         );
         metrics.set("slots", (count * WAYS) as u64);
+        metrics.set("occupied_slots", 0);
         metrics.set("capacity_bytes", capacity);
         Ok(Self {
             sets,
             capacity,
             cursor: UNIT,
-            occupied: 0,
         })
     }
 
@@ -83,11 +82,9 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
     pub(super) fn lookup(&self, hash: u64, tag: Tag) -> Option<Locator> {
         self.sets[self.index(hash)]
             .iter()
-            .filter(|entry| entry.locator.0 as u8 == hash as u8 && self.live(entry.locator))
-            .max_by_key(|entry| entry.locator.position())
-            // Serving reads only the newest candidate. The shadow tag models
-            // verification of that record, not a search through older matches.
-            .filter(|entry| entry.tag == tag)
+            .find(|entry| {
+                entry.locator.0 as u8 == hash as u8 && entry.tag == tag && self.live(entry.locator)
+            })
             .map(|entry| entry.locator)
     }
 
@@ -98,11 +95,12 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
     /// Reserve before touching the file. Even a failed write permanently retires
     /// overlapping records. No record straddles the physical end of the file.
     pub(super) fn reserve(&mut self, hash: u64, len: usize, metrics: &Metrics) -> Option<Locator> {
-        debug_assert!(len > 0 && len <= MAX_RECORD && len.is_multiple_of(UNIT as usize));
-        let len = len as u64;
-        if len > self.capacity {
+        debug_assert!(len > 0 && len.is_multiple_of(UNIT as usize));
+        if len > MAX_RECORD || len as u64 > self.capacity {
+            metrics.count("oversize", 1);
             return None;
         }
+        let len = len as u64;
         let tail = self.capacity - self.cursor % self.capacity;
         let padding = if len > tail { tail } else { 0 };
         let position = self.cursor + padding;
@@ -132,16 +130,20 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
                 expired += 1;
             }
         }
-        self.occupied -= expired;
-        metrics.count("expired_slots", expired as u64);
-        let victim = set.iter_mut().min_by_key(|e| e.locator.position()).unwrap();
-        if victim.locator.0 == 0 {
-            self.occupied += 1;
-        } else {
-            metrics.count("displacements", 1);
-        }
+        metrics.count("expired_slots", expired);
+        // Only one candidate per fingerprint is reachable, even in the shadow.
+        // Replace it before consuming a free slot or evicting the oldest record.
+        let victim = set
+            .iter_mut()
+            .min_by_key(|entry| {
+                let loc = entry.locator;
+                (loc.0 == 0 || loc.0 as u8 != hash as u8, loc.position())
+            })
+            .unwrap();
+        let displaced = victim.locator.0 != 0;
         *victim = Entry { locator, tag };
-        metrics.set("occupied_slots", self.occupied as u64);
+        metrics.count("displacements", displaced.into());
+        metrics.add("occupied_slots", i64::from(!displaced) - expired as i64);
         metrics.count("inserts", 1);
         metrics.record(locator.len());
     }
@@ -188,6 +190,25 @@ mod tests {
         assert!(dir.lookup(2, 2).is_some());
         dir.reserve(2, 64, &metrics).unwrap();
         assert!(dir.lookup(2, 2).is_none());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_fingerprint_keeps_every_other_live_slot() {
+        let metrics = Metrics::default();
+        let mut directory = Directory::new(1024, 64, &metrics).unwrap();
+        for key in 0..8 {
+            let locator = directory.reserve(key, 64, &metrics).unwrap();
+            directory.publish(key, key, locator, &metrics);
+        }
+        for key in [7, 263] {
+            let locator = directory.reserve(key, 64, &metrics).unwrap();
+            directory.publish(key, key, locator, &metrics);
+            assert_eq!(directory.lookup(key, key), Some(locator));
+            for other in 0..7 {
+                assert!(directory.lookup(other, other).is_some());
+            }
+        }
+        assert!(directory.lookup(7, 7).is_none());
     }
 
     #[tokio::test]
