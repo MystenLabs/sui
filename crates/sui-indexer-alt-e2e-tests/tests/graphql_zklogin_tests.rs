@@ -24,10 +24,8 @@ use sui_swarm_config::genesis_config::AccountConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::Signature;
-use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
 use sui_types::utils::TestZkLoginGuardian;
-use sui_types::utils::guardian_test_objects;
 use sui_types::utils::load_test_vectors;
 use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
 use tempfile::TempDir;
@@ -64,16 +62,11 @@ struct ZkLoginResult {
 
 impl FullCluster {
     async fn new() -> anyhow::Result<Self> {
-        Self::with_objects(vec![]).await
-    }
-
-    async fn with_objects(objects: Vec<Object>) -> anyhow::Result<Self> {
         let temp_dir = TempDir::new()?;
         let ingestion_dir = temp_dir.path().to_path_buf();
 
         let onchain = TestClusterBuilder::new()
             .with_num_validators(1)
-            .with_objects(objects)
             .with_data_ingestion_dir(ingestion_dir.clone())
             .with_epoch_duration_ms(300_000) // 5 minutes
             .with_accounts(vec![
@@ -263,7 +256,7 @@ async fn test_verify_personal_message() {
 }
 
 #[tokio::test]
-async fn test_guardian_registry_errors() {
+async fn test_missing_guardian_registry() {
     let guardian = TestZkLoginGuardian::new(7);
     let personal = PersonalMessage {
         message: b"guardian".to_vec(),
@@ -271,29 +264,17 @@ async fn test_guardian_registry_errors() {
     let signature =
         guardian.sign_intent(&IntentMessage::new(Intent::personal_message(), &personal));
     let author = SuiAddress::from(&guardian.user_pk);
-    let [wrapper, _] = guardian_test_objects(&guardian.snapshot().active_enclave_public_keys, 1);
-
-    // A missing registry is a verification failure. A missing field on an existing
-    // registry means the indexed state is incomplete.
-    for (objects, code) in [
-        (vec![], "BAD_USER_INPUT"),
-        (vec![wrapper], "INTERNAL_SERVER_ERROR"),
-    ] {
-        let cluster = FullCluster::with_objects(objects).await.unwrap();
-        let response =
-            verify_personal_message(&cluster, &personal.message, &signature, author).await;
-        let errors = response["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 2, "{response}");
-        for field in ["verifySignature", "verifyZkLoginSignature"] {
-            let error = errors.iter().find(|e| e["path"][0] == field).unwrap();
-            assert_eq!(error["extensions"]["code"], code, "{response}");
-            if code == "BAD_USER_INPUT" {
-                assert_eq!(
-                    error["message"],
-                    "Verification failed: missing guardian registry"
-                );
-            }
-        }
+    let cluster = FullCluster::new().await.unwrap();
+    let response = verify_personal_message(&cluster, &personal.message, &signature, author).await;
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{response}");
+    for field in ["verifySignature", "verifyZkLoginSignature"] {
+        let error = errors.iter().find(|e| e["path"][0] == field).unwrap();
+        assert_eq!(error["extensions"]["code"], "BAD_USER_INPUT", "{response}");
+        assert_eq!(
+            error["message"],
+            "Verification failed: missing guardian registry"
+        );
     }
 }
 

@@ -559,11 +559,13 @@ impl MultiSig {
 
     /// Returns whether any committee key or signature is zkLogin V2.
     pub fn uses_zklogin_v2(&self) -> bool {
-        self.multisig_pk.has_zklogin_v2_member()
-            || self
-                .sigs
-                .iter()
-                .any(|s| matches!(s, CompressedSignature::ZkLoginV2(_)))
+        self.multisig_pk.has_zklogin_v2_member() || self.has_zklogin_v2_sig()
+    }
+
+    pub fn has_zklogin_v2_sig(&self) -> bool {
+        self.sigs
+            .iter()
+            .any(|s| matches!(s, CompressedSignature::ZkLoginV2(_)))
     }
 
     fn has_zklogin_sig_with_secp384r1_key(&self) -> bool {

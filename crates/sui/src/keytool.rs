@@ -59,7 +59,7 @@ use sui_types::signature::{GenericSignature, VerifyParams};
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::transaction::{TransactionData, TransactionDataAPI};
 use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
-use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_ids};
+use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_field_id};
 use tabled::builder::Builder;
 use tabled::settings::Rotate;
 use tabled::settings::{Modify, Width, object::Rows};
@@ -1343,9 +1343,8 @@ impl KeyToolCommand {
                 };
                 let guardian = if signature.uses_guardian()? {
                     let mut rpc = network.create_grpc_client()?;
-                    let [id, child] = guardian_object_ids();
-                    let objects = [rpc.get_object(id).await?, rpc.get_object(child).await?];
-                    Some(GuardianSnapshot::load(&objects.as_slice())?)
+                    let field = rpc.get_object(guardian_field_id()).await?;
+                    Some(GuardianSnapshot::load(&[field].as_slice())?)
                 } else {
                     None
                 };
@@ -1353,8 +1352,8 @@ impl KeyToolCommand {
                     oidc_provider_jwks: parsed,
                     zk_login_env,
                     guardian,
-                    zklogin_v2_auth: true,
                     zklogin_max_epoch_upper_bound_delta: Some(2),
+                    zklogin_v2_max_epoch_upper_bound_delta: Some(7),
                     ..VerifyParams::default()
                 };
                 let cache = Arc::new(VerifiedDigestCache::new_empty());

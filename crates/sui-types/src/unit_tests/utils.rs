@@ -422,10 +422,10 @@ mod guardian {
         use crate::digests::TransactionDigest;
         use crate::dynamic_field::DynamicFieldInfo;
         use crate::object::{MoveObject, OBJECT_START_VERSION, Owner};
-        use crate::zklogin_guardian::guardian_object_ids;
+        use crate::zklogin_guardian::{guardian_field_id, guardian_object_id};
         use move_core_types::language_storage::{StructTag, TypeTag};
 
-        let [id, child] = guardian_object_ids();
+        let id = guardian_object_id();
         let inner = "0x2::zklogin_guardian::ZkLoginGuardianStateV1"
             .parse()
             .unwrap();
@@ -455,7 +455,7 @@ mod guardian {
             ),
             object(
                 DynamicFieldInfo::dynamic_field_type(TypeTag::U64, inner),
-                bcs::to_bytes(&(child, 1u64, keys)).unwrap(),
+                bcs::to_bytes(&(guardian_field_id(), 1u64, keys)).unwrap(),
                 Owner::ObjectOwner(id.into()),
             ),
         ]

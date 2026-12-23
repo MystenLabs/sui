@@ -326,6 +326,50 @@ async fn zklogin_v2_enabled_with_address_alias() -> anyhow::Result<()> {
 
 #[cfg(msim)]
 #[sim_test]
+async fn zklogin_v2_multisig_personal_message() -> anyhow::Result<()> {
+    use shared_crypto::intent::PersonalMessage;
+    use sui_sdk::verify_personal_message_signature::verify_personal_message_signature;
+    use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+    use sui_types::utils::load_zklogin_v2_test_vector;
+    use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
+
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+    // The pinned proof has max_epoch = 10.
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
+    let (signer, pk, inputs, jwk) = load_zklogin_v2_test_vector();
+    let cluster = zklogin_v2_cluster(TestClusterBuilder::new(), jwk).await?;
+    let client = cluster.grpc_client().into_inner();
+    let message = PersonalMessage {
+        message: b"hello".to_vec(),
+    };
+    let intent = IntentMessage::new(Intent::personal_message(), &message);
+    let signature = ZkLoginWithEnclave::new(inputs, Signature::new_secure(&intent, &signer))?;
+    let committee = MultiSigPublicKey::new(vec![pk], vec![1], 1)?;
+    let address = SuiAddress::from(&committee);
+    let multisig =
+        GenericSignature::MultiSig(MultiSig::combine(vec![signature.into()], committee)?);
+    verify_personal_message_signature(
+        multisig.clone(),
+        &message.message,
+        address,
+        Some(client.clone()),
+    )
+    .await?;
+    assert!(
+        verify_personal_message_signature(multisig, b"wrong message", address, Some(client))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(msim)]
+#[sim_test]
 async fn test_guardian_claim_submission() -> anyhow::Result<()> {
     use sui_types::effects::TransactionEffectsAPI;
     use sui_types::utils::{

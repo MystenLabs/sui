@@ -7,11 +7,8 @@ use crate::{
     crypto::DefaultHash,
     derived_object,
     digests::ZkLoginGuardianKeysDigest,
-    dynamic_field::{
-        DynamicFieldObject, derive_dynamic_field_id, get_dynamic_field_object_from_store,
-    },
+    dynamic_field::{DynamicFieldObject, derive_dynamic_field_id},
     error::{SuiErrorKind, SuiResult},
-    id::UID,
     storage::ObjectStore,
 };
 use fastcrypto::hash::HashFunction;
@@ -22,18 +19,8 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Deserialize)]
-struct ZkLoginGuardianState {
-    _id: UID,
-    version: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ZkLoginGuardianStateV1 {
-    active_enclave_public_keys: Vec<Option<Vec<u8>>>,
-}
-
-#[derive(Clone, Debug)]
+/// Move's `ZkLoginGuardianStateV1` dynamic field value.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuardianSnapshot {
     pub active_enclave_public_keys: Vec<Option<Vec<u8>>>,
 }
@@ -50,12 +37,10 @@ pub fn guardian_object_id() -> ObjectID {
         .expect("static guardian key")
 }
 
-/// Registry wrapper and V1 dynamic field for clients fetching a snapshot over RPC.
-pub fn guardian_object_ids() -> [ObjectID; 2] {
-    let id = guardian_object_id();
-    let child = derive_dynamic_field_id(id, &TypeTag::U64, &1u64.to_le_bytes())
-        .expect("static guardian field key");
-    [id, child]
+/// V1 is the only registry layout. Revisit the field selection before a schema upgrade.
+pub fn guardian_field_id() -> ObjectID {
+    derive_dynamic_field_id(guardian_object_id(), &TypeTag::U64, &1u64.to_le_bytes())
+        .expect("static guardian field key")
 }
 
 impl GuardianSnapshot {
@@ -85,30 +70,11 @@ impl GuardianSnapshot {
     }
 
     pub fn load(store: &dyn ObjectStore) -> SuiResult<Self> {
-        let id = guardian_object_id();
-        let object = store
-            .get_object(&id)
-            .ok_or_else(|| SuiErrorKind::InvalidSignature {
+        let field = store.get_object(&guardian_field_id()).ok_or_else(|| {
+            SuiErrorKind::InvalidSignature {
                 error: "missing guardian registry".into(),
-            })?;
-        let state = object
-            .to_rust::<ZkLoginGuardianState>()
-            .filter(|s| s.version == 1)
-            .ok_or_else(|| {
-                SuiErrorKind::DynamicFieldReadError("unsupported guardian registry".into())
-            })?;
-        let child = get_dynamic_field_object_from_store(store, id, &state.version)?;
-        // An aborted transaction can advance the shared wrapper alone. A newer
-        // child, however, means a key change raced the wrapper read.
-        if child.version() > object.version() {
-            return Err(SuiErrorKind::DynamicFieldReadError(
-                "guardian registry changed during verification".into(),
-            )
-            .into());
-        }
-        let inner = DynamicFieldObject::<u64>::new(child).load_value::<ZkLoginGuardianStateV1>()?;
-        Ok(Self {
-            active_enclave_public_keys: inner.active_enclave_public_keys,
-        })
+            }
+        })?;
+        DynamicFieldObject::<u64>::new(field).load_value()
     }
 }

@@ -28,7 +28,7 @@ use sui_types::signature::VerifyParams;
 use sui_types::signature_verification::VerifiedDigestCache;
 use sui_types::transaction::TransactionData;
 use sui_types::zklogin_guardian::GuardianSnapshot;
-use sui_types::zklogin_guardian::guardian_object_ids;
+use sui_types::zklogin_guardian::guardian_field_id;
 use tracing::warn;
 
 use crate::api::scalars::base64::Base64;
@@ -138,9 +138,7 @@ pub(crate) async fn fetch_guardian(
         return Ok(None);
     }
 
-    let scope = scope.without_root_bound();
-    let [wrapper_id, inner_id] = guardian_object_ids();
-    let wrapper = Object::latest(ctx, scope.clone(), wrapper_id.into())
+    let field = Object::latest(ctx, scope.without_root_bound(), guardian_field_id().into())
         .await
         .map_err(upcast)?
         .ok_or_else(|| {
@@ -148,24 +146,14 @@ pub(crate) async fn fetch_guardian(
                 "missing guardian registry".into(),
             ))
         })?;
-    let inner = Object::latest(ctx, scope, inner_id.into())
+    let contents = field
+        .contents(ctx)
         .await
         .map_err(upcast)?
-        .context("Guardian registry inner field missing")?;
-
-    let mut objects = Vec::with_capacity(2);
-    for object in [wrapper, inner] {
-        objects.push(
-            object
-                .contents(ctx)
-                .await
-                .map_err(upcast)?
-                .context("Guardian registry contents missing")?
-                .clone(),
-        );
-    }
+        .context("Guardian registry contents missing")?;
     Ok(Some(
-        GuardianSnapshot::load(&objects.as_slice()).context("Invalid guardian registry")?,
+        GuardianSnapshot::load(&std::slice::from_ref(contents))
+            .context("Invalid guardian registry")?,
     ))
 }
 

@@ -8,11 +8,10 @@ use move_core_types::identifier::Identifier;
 use rand::{SeedableRng, rngs::StdRng};
 use sui_protocol_config::{Chain, ZkLoginGuardianPolicy};
 use sui_types::crypto::{deterministic_random_account_key, get_key_pair_from_rng};
-use sui_types::dynamic_field::get_dynamic_field_object_from_store;
 use sui_types::execution_status::ExecutionErrorKind;
 use sui_types::nitro_attestation::parse_nitro_attestation;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
-use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_ids};
+use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_id};
 use sui_types::{SUI_FRAMEWORK_PACKAGE_ID, SUI_SYSTEM_PACKAGE_ID};
 
 use super::*;
@@ -371,12 +370,10 @@ fn expected_keys(occupied: &[(usize, &[u8])]) -> Vec<Option<Vec<u8>>> {
 }
 
 fn active_enclave_keys(sim: &Simulacrum<StdRng>, registry: ObjectArg) -> Vec<Option<Vec<u8>>> {
-    let [id, child] = guardian_object_ids();
-    assert_eq!(registry.id(), id);
-    let snapshot = GuardianSnapshot::load(sim.store()).unwrap();
-    let inner = get_dynamic_field_object_from_store(sim.store(), registry.id(), &1u64).unwrap();
-    assert_eq!(child, inner.id());
-    snapshot.active_enclave_public_keys
+    assert_eq!(registry.id(), guardian_object_id());
+    GuardianSnapshot::load(sim.store())
+        .unwrap()
+        .active_enclave_public_keys
 }
 
 fn set_policy(sim: &mut Simulacrum<StdRng>, operator: SuiAddress, approved_pcrs: PcrMeasurements) {

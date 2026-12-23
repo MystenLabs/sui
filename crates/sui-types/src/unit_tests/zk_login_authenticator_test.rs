@@ -859,9 +859,9 @@ fn zklogin_v2_rejects_invalid_ephemeral_scheme_provider_and_jwk() {
 
 #[test]
 fn guardian_keys_digest_binds_referenced_slots_and_keys() {
-    let mut snapshot = GuardianSnapshot {
-        active_enclave_public_keys: vec![Some(vec![9, 1]), Some(vec![7, 2]), None],
-    };
+    let keys = [Some(vec![9, 1]), Some(vec![7, 2]), None];
+    let [_, field] = crate::utils::guardian_test_objects(&keys, 1);
+    let mut snapshot = GuardianSnapshot::load(&[field].as_slice()).unwrap();
     let indices = BTreeSet::from([0, 1]);
     let original = snapshot.keys_digest(&indices).unwrap();
 
