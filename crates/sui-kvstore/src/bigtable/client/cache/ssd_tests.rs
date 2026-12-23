@@ -665,6 +665,25 @@ mod serve {
     }
 
     #[tokio::test]
+    async fn cancelling_during_disk_wait_keeps_the_served_prefix_hit() {
+        let mut f = Fixture::with_l1(Some(Serve), 5, 64 << 10).await;
+        assert_eq!(f.read(&[1, 3]).await, [row(1), row(3)]);
+        f.wait_for_inserts(2).await;
+        f.evict(epochs::NAME, &row(3).0);
+        let (mut rows, release) = f.stall_read(&[1, 3]).await;
+        assert_eq!(rows.try_next().await.unwrap(), Some(row(1)));
+        drop(rows);
+        let events = &f.client.metrics.as_ref().unwrap().cache_events;
+        assert_eq!(
+            events
+                .with_label_values(&[epochs::NAME, "batch", "sealed", "hit"])
+                .get(),
+            1
+        );
+        drop(release);
+    }
+
+    #[tokio::test]
     async fn promotion_uses_the_same_resident_budget_and_preserves_a_ready_prefix() {
         // Only one of the rows fits in L1.
         let mut f = Fixture::with_l1(Some(Serve), 5, 16 << 10).await;

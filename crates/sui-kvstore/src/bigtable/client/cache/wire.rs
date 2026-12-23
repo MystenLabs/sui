@@ -650,6 +650,20 @@ struct Counts {
 }
 
 impl Counts {
+    fn record(self, stats: &Stats) {
+        let record = |stats: &Stats, [hits, joins, misses]: [u64; 3]| {
+            for (event, count) in [("hit", hits), ("join", joins), ("miss", misses)] {
+                if count > 0 {
+                    stats.count(event, count);
+                }
+            }
+        };
+        record(stats, self.mutable);
+        if self.sealed != [0; 3] {
+            record(stats.for_stamp(Stamp::Immutable), self.sealed);
+        }
+    }
+
     fn lookup(
         &mut self,
         scope: &Scope,
@@ -780,6 +794,9 @@ impl Cache {
             return self.assemble(client, plan, resolved);
         }
 
+        // A consumer can take the ready prefix and cancel before assembly.
+        std::mem::take(&mut plan.counts).record(&plan.scope.stats);
+
         // Only the disk wait runs ahead of consumption. Keep a ready prefix
         // available immediately, and do not rely on its consumer to start the
         // residual ReadRows. Dropping the stream aborts the planner, not I/O.
@@ -802,7 +819,7 @@ impl Cache {
                     break;
                 };
                 if let Some((row, promote)) = result {
-                    plan.counts.sealed[0] += 1;
+                    plan.scope.stats.for_stamp(Stamp::Immutable).count("hit", 1);
                     store.count("hit_keys", 1);
                     store.count("hit_row_bytes", disk::row_bytes(&row) as u64);
                     if promote {
@@ -952,17 +969,7 @@ impl Cache {
         if let Some(batch) = batch {
             batch.finish(&request);
         }
-        let record = |stats: &Stats, [hits, joins, misses]: [u64; 3]| {
-            for (event, count) in [("hit", hits), ("join", joins), ("miss", misses)] {
-                if count > 0 {
-                    stats.count(event, count);
-                }
-            }
-        };
-        record(&scope.stats, plan.counts.mutable);
-        if plan.counts.sealed != [0; 3] {
-            record(scope.stats.for_stamp(Stamp::Immutable), plan.counts.sealed);
-        }
+        plan.counts.record(&scope.stats);
         let timer = plan.timer;
         // Only a successful row carries the remaining subscriptions forward.
         // A terminal error releases them before it reaches the caller.

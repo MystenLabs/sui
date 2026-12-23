@@ -114,7 +114,7 @@ fn file_size_limit_disables_cache_without_a_signal() {
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
@@ -131,7 +131,10 @@ fn file_size_limit_disables_cache_without_a_signal() {
     let above_limit = open(dir.path(), 8192);
     setrlimit(Resource::Fsize, original).unwrap();
     at_limit.unwrap();
-    assert_eq!(above_limit.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+    let error = above_limit.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    // With SIGXFSZ ignored, the kernel also reports FileTooLarge (EFBIG).
+    assert_eq!(error.raw_os_error(), None);
 }
 
 #[tokio::test]
