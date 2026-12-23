@@ -19,11 +19,15 @@ use sui_indexer_alt_framework::ingestion::ingestion_client::IngestionClientArgs;
 use sui_indexer_alt_graphql::config::RpcConfig as GraphQlConfig;
 use sui_indexer_alt_graphql::config::ZkLoginConfig;
 use sui_indexer_alt_graphql::config::ZkLoginEnv;
+use sui_protocol_config::ProtocolConfig;
 use sui_swarm_config::genesis_config::AccountConfig;
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
 use sui_types::crypto::Signature;
+use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
+use sui_types::utils::TestZkLoginGuardian;
+use sui_types::utils::guardian_test_objects;
 use sui_types::utils::load_test_vectors;
 use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
 use tempfile::TempDir;
@@ -60,11 +64,16 @@ struct ZkLoginResult {
 
 impl FullCluster {
     async fn new() -> anyhow::Result<Self> {
+        Self::with_objects(vec![]).await
+    }
+
+    async fn with_objects(objects: Vec<Object>) -> anyhow::Result<Self> {
         let temp_dir = TempDir::new()?;
         let ingestion_dir = temp_dir.path().to_path_buf();
 
         let onchain = TestClusterBuilder::new()
             .with_num_validators(1)
+            .with_objects(objects)
             .with_data_ingestion_dir(ingestion_dir.clone())
             .with_epoch_duration_ms(300_000) // 5 minutes
             .with_accounts(vec![
@@ -206,47 +215,29 @@ async fn test_verify_transaction() {
 
 #[tokio::test]
 async fn test_verify_personal_message() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(false);
+        config
+    });
     let cluster = FullCluster::new().await.unwrap();
 
-    let (kp, pk, inputs) =
-        &load_test_vectors("../sui-types/src/unit_tests/zklogin_test_vectors.json")[1];
-
-    let addr = pk.into();
-    let personal = b"Hello, World!".to_vec();
-
-    let message = IntentMessage::new(
-        Intent::personal_message(),
-        PersonalMessage {
-            message: personal.clone(),
-        },
+    assert!(
+        !cluster
+            .onchain
+            .fullnode_handle
+            .sui_node
+            .state()
+            .epoch_store_for_testing()
+            .protocol_config()
+            .zklogin_v2_auth()
     );
 
-    let signature = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
-        inputs.clone(),
-        2,
-        Signature::new_secure(&message, kp),
-    ));
-
-    let result = cluster
-        .verify_zklogin(
-            personal,
-            signature.as_ref().to_owned(),
-            "PERSONAL_MESSAGE",
-            addr,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(result, ZkLoginResult { success: true });
-}
-
-#[tokio::test]
-async fn test_verify_v1_signature() {
-    let cluster = FullCluster::new().await.unwrap();
+    // These fixtures contain v1 proofs. RPC verification should remain independent of
+    // the V2 feature flag.
     let (kp, pk, inputs) =
         &load_test_vectors("../sui-types/src/unit_tests/zklogin_test_vectors.json")[1];
     let author: SuiAddress = pk.into();
-    let personal = b"Verify a v1 proof".to_vec();
+    let personal = b"Verify a v1 proof with V2 disabled".to_vec();
     let message = IntentMessage::new(
         Intent::personal_message(),
         PersonalMessage {
@@ -259,7 +250,60 @@ async fn test_verify_v1_signature() {
         Signature::new_secure(&message, kp),
     ));
 
-    let response: serde_json::Value = reqwest::Client::new()
+    let response = verify_personal_message(&cluster, &personal, &signature, author).await;
+    assert_eq!(
+        response,
+        json!({
+            "data": {
+                "verifySignature": { "success": true },
+                "verifyZkLoginSignature": { "success": true },
+            },
+        }),
+    );
+}
+
+#[tokio::test]
+async fn test_guardian_registry_errors() {
+    let guardian = TestZkLoginGuardian::new(7);
+    let personal = PersonalMessage {
+        message: b"guardian".to_vec(),
+    };
+    let signature =
+        guardian.sign_intent(&IntentMessage::new(Intent::personal_message(), &personal));
+    let author = SuiAddress::from(&guardian.user_pk);
+    let [wrapper, _] = guardian_test_objects(&guardian.snapshot().active_enclave_public_keys, 1);
+
+    // A missing registry is a verification failure. A missing field on an existing
+    // registry means the indexed state is incomplete.
+    for (objects, code) in [
+        (vec![], "BAD_USER_INPUT"),
+        (vec![wrapper], "INTERNAL_SERVER_ERROR"),
+    ] {
+        let cluster = FullCluster::with_objects(objects).await.unwrap();
+        let response =
+            verify_personal_message(&cluster, &personal.message, &signature, author).await;
+        let errors = response["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{response}");
+        for field in ["verifySignature", "verifyZkLoginSignature"] {
+            let error = errors.iter().find(|e| e["path"][0] == field).unwrap();
+            assert_eq!(error["extensions"]["code"], code, "{response}");
+            if code == "BAD_USER_INPUT" {
+                assert_eq!(
+                    error["message"],
+                    "Verification failed: missing guardian registry"
+                );
+            }
+        }
+    }
+}
+
+async fn verify_personal_message(
+    cluster: &FullCluster,
+    personal: &[u8],
+    signature: &GenericSignature,
+    author: SuiAddress,
+) -> serde_json::Value {
+    reqwest::Client::new()
         .post(cluster.offchain.graphql_url().as_str())
         .json(&json!({
             "query": r#"
@@ -285,17 +329,7 @@ async fn test_verify_v1_signature() {
         .unwrap()
         .json()
         .await
-        .unwrap();
-
-    assert_eq!(
-        response,
-        json!({
-            "data": {
-                "verifySignature": { "success": true },
-                "verifyZkLoginSignature": { "success": true },
-            },
-        }),
-    );
+        .unwrap()
 }
 
 #[tokio::test]
