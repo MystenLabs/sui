@@ -175,7 +175,11 @@ pub(crate) async fn fetch_guardian(
 pub(crate) fn verification_params(
     config: &ZkLoginConfig,
     jwks: HashMap<fastcrypto_zkp::bn254::zk_login::JwkId, fastcrypto_zkp::bn254::zk_login::JWK>,
+    signature: &GenericSignature,
 ) -> VerifyParams {
+    // V2 became available after both checks were enabled by validators. Keep older
+    // signature verification compatible with the rules in effect when it was signed.
+    let uses_v2 = signature.uses_zklogin_v2();
     VerifyParams::new(
         jwks,
         vec![],
@@ -192,6 +196,8 @@ pub(crate) fn verification_params(
     .with_zklogin_v2_max_epoch_upper_bound_delta(config.v2_max_epoch_upper_bound_delta)
     .with_mldsa65_in_multisig(true)
     .with_secp384r1(true)
+    .with_secp256r1_strict_public_keys(uses_v2)
+    .with_strict_multisig_signature_count(uses_v2)
 }
 
 /// Verify any supported signature type locally.
@@ -241,7 +247,7 @@ pub(crate) async fn verify_signature(
         None => author.into(),
     };
 
-    let mut params = verification_params(config, jwks);
+    let mut params = verification_params(config, jwks, &sig);
     params.guardian = guardian?;
 
     match intent_scope {
@@ -316,7 +322,9 @@ mod tests {
     use sui_types::crypto::SuiKeyPair;
     use sui_types::multisig::MultiSig;
     use sui_types::multisig::MultiSigPublicKey;
+    use sui_types::utils::load_zklogin_v2_test_vector;
     use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+    use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
     use sui_types::zk_login_util::get_zklogin_inputs;
 
     use super::*;
@@ -353,11 +361,12 @@ mod tests {
                 /* bitmap = */ 0b1,
                 committee.clone(),
             );
-            GenericSignature::MultiSig(multisig).verify_authenticator(
+            let signature = GenericSignature::MultiSig(multisig);
+            signature.verify_authenticator(
                 &message,
                 author,
                 /* epoch = */ 0,
-                &verification_params(&ZkLoginConfig::default(), HashMap::new()),
+                &verification_params(&ZkLoginConfig::default(), HashMap::new(), &signature),
                 Arc::new(VerifiedDigestCache::new_empty()),
             )
         };
@@ -370,5 +379,68 @@ mod tests {
                 .contains("secp384r1 ephemeral key not supported inside multisig"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn v2_multisig_requires_matching_signature_count() {
+        let message = IntentMessage::new(
+            Intent::personal_message(),
+            PersonalMessage { message: vec![] },
+        );
+        let ed25519 = SuiKeyPair::from_bytes(
+            &[&[SignatureScheme::ED25519.flag()][..], &[8; 32][..]].concat(),
+        )
+        .unwrap();
+        let (_, v2_key, _, _) = load_zklogin_v2_test_vector();
+        let committee =
+            MultiSigPublicKey::new(vec![ed25519.public(), v2_key], vec![1, 1], 1).unwrap();
+        let ed_signature = GenericSignature::Signature(Signature::new_secure(&message, &ed25519));
+        let multisig = MultiSig::insecure_new(
+            vec![ed_signature.to_compressed().unwrap(); 2],
+            0b01,
+            committee.clone(),
+        );
+        let signature = GenericSignature::MultiSig(multisig);
+        let params = verification_params(&ZkLoginConfig::default(), HashMap::new(), &signature);
+        assert!(params.strict_multisig_signature_count);
+        assert!(params.secp256r1_strict_public_keys);
+        let error = signature
+            .verify_authenticator(
+                &message,
+                NativeSuiAddress::from(&committee),
+                0,
+                &params,
+                Arc::new(VerifiedDigestCache::new_empty()),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match bitmap member count"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn v2_standalone_uses_strict_p256_keys_without_changing_v1() {
+        let message = IntentMessage::new(
+            Intent::personal_message(),
+            PersonalMessage { message: vec![] },
+        );
+        let (signer, _, inputs, _) = load_zklogin_v2_test_vector();
+        let v2 = GenericSignature::from(
+            ZkLoginWithEnclave::new(inputs, Signature::new_secure(&message, &signer)).unwrap(),
+        );
+        let v1 = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+            get_zklogin_inputs(),
+            10,
+            Signature::new_secure(&message, &signer),
+        ));
+        let v1_params = verification_params(&ZkLoginConfig::default(), HashMap::new(), &v1);
+        assert!(!v1_params.secp256r1_strict_public_keys);
+        assert!(!v1_params.strict_multisig_signature_count);
+        let v2_params = verification_params(&ZkLoginConfig::default(), HashMap::new(), &v2);
+        assert!(v2_params.secp256r1_strict_public_keys);
+        assert!(v2_params.strict_multisig_signature_count);
     }
 }

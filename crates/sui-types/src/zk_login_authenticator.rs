@@ -416,7 +416,7 @@ impl AuthenticatorTrait for ZkLoginWithEnclave {
         }
 
         let mut hasher = DefaultHash::default();
-        hasher.update(b"Sui zkLogin v2 proof");
+        hasher.update(b"Sui zkLogin v2 proof cache key");
         bcs::serialize_into(
             &mut hasher,
             &(&self.inputs, eph_hash, jwk, params.zk_login_env),

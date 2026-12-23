@@ -75,7 +75,7 @@ pub(crate) async fn verify_signature(
         fetch_jwks(ctx, scope.clone()),
         fetch_guardian(ctx, scope, &sig)
     );
-    let mut params = verification_params(config, jwks.map_err(upcast)?);
+    let mut params = verification_params(config, jwks.map_err(upcast)?, &sig);
     params.guardian = guardian?;
 
     match intent_scope {

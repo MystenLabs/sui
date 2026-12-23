@@ -56,7 +56,7 @@ pub struct VerifyParams {
 }
 
 /// For verifiers with no protocol config, like keytool. Every bool flag is on except
-/// `zklogin_v2_auth`, `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
+/// `secp256r1_strict_public_keys` and `strict_multisig_signature_count`. A pass does not
 /// mean that a network accepts the signature: the scheme may be disabled, and a multisig
 /// may carry signatures that its bitmap does not mark and that go unverified. A zkLogin
 /// proof still cannot verify with these alone, since the JWK map is empty. Validators take
@@ -68,7 +68,7 @@ impl Default for VerifyParams {
             supported_providers: Default::default(),
             zk_login_env: Default::default(),
             guardian: None,
-            zklogin_v2_auth: false,
+            zklogin_v2_auth: true,
             verify_legacy_zklogin_address: true,
             accept_zklogin_in_multisig: true,
             accept_passkey_in_multisig: true,
