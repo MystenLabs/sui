@@ -97,9 +97,10 @@ pub(crate) async fn get_object(
 ///    exact version names its row, and a latest lookup reads its object with one reverse scan of
 ///    `objects`. With `objects_v2`, every lookup is bounded by the served height and planned as
 ///    [`BoundedReads`] says: a `version` lookup names its row, which counts only if it was
-///    written by its `at_checkpoint`, or by the served height; a latest or `max_version` lookup
-///    is answered by one scan of `objects_v2`; and an `at_checkpoint` lookup alone reads
-///    `object_versions_by_checkpoint` (see [`AtCheckpointReads`]) for the row that answers it.
+///    written by its `at_checkpoint`, or by the served height. A latest or `max_version` lookup
+///    scans `objects_v2`. With a progress-aware cache, latest scans leave live object contents
+///    to the keyed reads so they can be reused across heights. An `at_checkpoint` lookup alone
+///    reads `object_versions_by_checkpoint` (see [`AtCheckpointReads`]) for the row that answers it.
 ///    The scans run in groups of at most the `objects` stage's `max-seeks-per-read`, each group
 ///    one read of a [`pipelined_chunks`] stage, at most the stage's `concurrency` groups at a
 ///    time. Groups are taken in order; within the group being taken, each lookup's answer moves
@@ -108,9 +109,8 @@ pub(crate) async fn get_object(
 ///    lookups arrive, by [`pipelined_keyed_batches`] under the `objects` stage
 ///    ([`crate::config::StagesConfig::objects`]): reads of at most `max-seeks-per-read` keys, at
 ///    most `concurrency` of them at a time, and each row at most once per request. A lookup whose
-///    row is missing is `NOT_FOUND`, unless the version index named the row: then the index and
-///    `objects_v2` disagree, and the lookup is `INTERNAL`, as it is when the row is not the live
-///    object or the tombstone the index records. A lookup whose row is a tombstone is otherwise
+///    row is missing is `NOT_FOUND`, unless a scan already found that version. A missing row or
+///    a status that disagrees with the scan then means `INTERNAL`. A tombstone is otherwise
 ///    `NOT_FOUND`, with an `OBJECT_REMOVED` detail with `objects_v2` (see [`respond`]).
 /// 3. Each lookup is rendered once, at most `DEFAULT_RENDER_AHEAD` at a time (the list endpoints'
 ///    default render-ahead), and every request for it gets the result.
@@ -324,11 +324,9 @@ struct Bounds {
     height: u64,
 }
 
-/// The entry the version index records at `key`, with `status`, from `row`, the object row a read
-/// found for it: the live object at `key`'s version if `status` is `Live`, else the tombstone of a
-/// removal of that kind at that version. Anything else, no row included, means the index and the
-/// rows' table diverged, which is `INTERNAL`.
-fn indexed_entry(
+/// A version found by the version index or a stripped scan must have a matching object row.
+/// A missing row or a different version or status means the reads disagree, which is `INTERNAL`.
+fn check_known_version(
     key: ObjectKey,
     status: ObjectStatus,
     row: Option<&Found>,
@@ -343,10 +341,7 @@ fn indexed_entry(
         Some(found) if found.version() == key.1 && agrees(found) => Ok(found.clone()),
         _ => Err(RpcError::new(
             tonic::Code::Internal,
-            format!(
-                "object_versions_by_checkpoint names {key:?} as {status:?}, but the object rows \
-                 have no such row"
-            ),
+            format!("scan found {key:?} as {status:?}, but objects_v2 has no matching row"),
         )),
     }
 }
@@ -459,6 +454,7 @@ fn plan_selector(
     selector: ObjectSelector,
     bounded_reads: Option<&BoundedReads>,
 ) -> Result<LookupPlan, RpcError> {
+    let latest = matches!(selector, ObjectSelector::Latest);
     let selector = match (selector, bounded_reads) {
         (ObjectSelector::Latest, Some(_)) => ObjectSelector::MaxVersion {
             max_version: u64::MAX,
@@ -513,9 +509,11 @@ fn plan_selector(
             max_version,
             at_checkpoint,
         } => {
-            let served_checkpoint = bounded(at_checkpoint)?.served_height.checkpoint;
+            let reads = bounded(at_checkpoint)?;
+            let served_checkpoint = reads.served_height.checkpoint;
             LookupPlan::NeedsScan(Scan::NewestWrittenBy {
                 object_id,
+                split_contents: latest && reads.split_latest,
                 bounds: Bounds {
                     max_version,
                     checkpoint: at_checkpoint.unwrap_or(served_checkpoint),
@@ -537,35 +535,51 @@ enum Scan {
     /// without `objects_v2` reads it: with it, a latest read is bounded by the served height.
     Latest(ObjectID),
     /// An `at_checkpoint` read alone: the object's version at the end of `checkpoint`, from the
-    /// version index, names the `objects_v2` row that answers it (see [`indexed_entry`]).
+    /// version index, names the `objects_v2` row that answers it (see [`check_known_version`]).
     AtCheckpoint {
         reads: Arc<AtCheckpointReads>,
         object_id: ObjectID,
         checkpoint: u64,
     },
-    /// A `max_version` read: the newest row at or below `bounds.max_version` written by the end
-    /// of `bounds.height`, from one scan of `objects_v2`, answers it if it was written by the end
-    /// of `bounds.checkpoint`. Nothing answers otherwise.
-    NewestWrittenBy { object_id: ObjectID, bounds: Bounds },
+    /// A latest or `max_version` scan selects the newest row at or below `bounds.max_version`
+    /// written by `bounds.height`. It answers only if written by `bounds.checkpoint`.
+    NewestWrittenBy {
+        object_id: ObjectID,
+        bounds: Bounds,
+        split_contents: bool,
+    },
 }
 
 impl Scan {
     async fn run(self, objects: &ObjectReads) -> Result<ObjectsStageInput, RpcError> {
         Ok(match self {
             Scan::Latest(object_id) => ObjectsStageInput::Scanned(objects.latest(object_id).await?),
-            Scan::NewestWrittenBy { object_id, bounds } => ObjectsStageInput::Scanned(
-                objects
+            Scan::NewestWrittenBy {
+                object_id,
+                bounds,
+                split_contents,
+            } => {
+                let found = objects
                     .client
                     .get_newest_object_v2(
                         object_id,
                         bounds.max_version.into(),
                         Some(bounds.height),
-                        !objects.version_only,
+                        !objects.version_only && !split_contents,
                     )
                     .await?
                     .filter(|(_, row)| row.checkpoint <= bounds.checkpoint)
-                    .map(|(version, row)| Found::from_row(version, row.row)),
-            ),
+                    .map(|(version, row)| Found::from_row(version, row.row));
+                match found {
+                    Some(Found::Version(version)) if !objects.version_only => {
+                        ObjectsStageInput::KnownVersion {
+                            key: ObjectKey(object_id, version),
+                            status: ObjectStatus::Live,
+                        }
+                    }
+                    _ => ObjectsStageInput::Scanned(found),
+                }
+            }
             Scan::AtCheckpoint {
                 reads,
                 object_id,
@@ -578,7 +592,7 @@ impl Scan {
                 Some((version, ObjectStatus::Live)) if objects.version_only => {
                     ObjectsStageInput::Scanned(Some(Found::Version(version)))
                 }
-                Some((version, status)) => ObjectsStageInput::Indexed {
+                Some((version, status)) => ObjectsStageInput::KnownVersion {
                     key: ObjectKey(object_id, version),
                     status,
                 },
@@ -596,9 +610,8 @@ enum ObjectsStageInput {
     /// A `version` lookup bounded by a checkpoint: the `objects_v2` row at `key` answers it if it
     /// was written by the end of `checkpoint`.
     WrittenByCheckpoint { key: ObjectKey, checkpoint: u64 },
-    /// The row at this key, which the version index names as live or as a removal, as `status`
-    /// says, answers the lookup (see [`indexed_entry`]).
-    Indexed {
+    /// A scan found a version whose row must agree with `status` (see [`check_known_version`]).
+    KnownVersion {
         key: ObjectKey,
         status: ObjectStatus,
     },
@@ -614,7 +627,7 @@ impl ObjectsStageInput {
         match self {
             ObjectsStageInput::RequestedRow(key)
             | ObjectsStageInput::WrittenByCheckpoint { key, .. }
-            | ObjectsStageInput::Indexed { key, .. } => Some(*key),
+            | ObjectsStageInput::KnownVersion { key, .. } => Some(*key),
             ObjectsStageInput::Scanned(_) | ObjectsStageInput::Failed(_) => None,
         }
     }
@@ -634,8 +647,8 @@ impl ObjectsStageInput {
                 .get(&key)
                 .filter(|row| row.written_at.is_some_and(|cp| cp <= checkpoint))
                 .map(|row| row.found.clone())),
-            ObjectsStageInput::Indexed { key, status } => {
-                indexed_entry(key, status, found(&key)).map(Some)
+            ObjectsStageInput::KnownVersion { key, status } => {
+                check_known_version(key, status, found(&key)).map(Some)
             }
             ObjectsStageInput::Scanned(found) => Ok(found),
             ObjectsStageInput::Failed(err) => Err(err),
@@ -735,6 +748,9 @@ impl CacheFetcher<ObjectKey, FoundRow> for ObjectReads {
 /// version index, which is keyed by checkpoint, and then reads that row.
 pub(super) struct BoundedReads {
     served_height: ServedHeight,
+    /// Split latest discovery from contents only when a second read can reuse the point
+    /// cache and is guaranteed to see the same committed versions as the first.
+    split_latest: bool,
     /// The version index, for the lookups that read it; `None` when no lookup of the request
     /// does.
     version_index: Option<Arc<AtCheckpointReads>>,
@@ -787,6 +803,7 @@ impl KvRpcServer {
         let served_height = self.objects_v2_served_height(served_height)?;
         Ok(Some(BoundedReads {
             served_height,
+            split_latest: self.read_cache_uses_progress,
             version_index: reads_version_index
                 .then(|| Arc::new(AtCheckpointReads::new(client, served_height))),
         }))
@@ -887,6 +904,7 @@ mod tests {
     use std::time::Duration;
 
     use mysten_common::ZipDebugEqIteratorExt;
+    use sui_indexer_alt_framework_store_traits::CommitterWatermark;
     use sui_kvstore::tables::object_versions_by_checkpoint;
     use sui_kvstore::tables::objects;
     use sui_kvstore::tables::objects_v2;
@@ -918,6 +936,170 @@ mod tests {
             .filter(|call| call.table == table)
             .map(|call| call.values_stripped_in == [objects::col::OBJECT.as_bytes()])
             .collect()
+    }
+
+    #[tokio::test]
+    async fn latest_contents_stay_in_one_scan_without_consistent_reads() {
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.unwrap();
+        let mut server = start_kv_rpc(addr, StagesConfig::default(), OBJECTS_V2).await;
+        server.client = server.client.with_read_cache(1 << 20);
+        let id = ObjectID::random();
+        insert_history(&mock, id, &[(1, 2, ObjectStatus::Live)]).await;
+        let mut req = selector_request(id, None, None, None);
+        req.read_mask = Some(mask(&["contents"]));
+        let response = get_object(&server, server.admitted_request(req))
+            .await
+            .unwrap();
+        assert!(response.object.unwrap().contents.is_some());
+        assert_eq!(row_reads_stripped(&mock, objects_v2::NAME).await, [false]);
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn latest_contents_reuse_exact_rows_across_served_heights() {
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.unwrap();
+        let id = ObjectID::random();
+        let other = ObjectID::random();
+        insert_history(
+            &mock,
+            id,
+            &[
+                (1, 2, ObjectStatus::Live),
+                (3, 5, ObjectStatus::Live),
+                (4, 6, ObjectStatus::Deleted),
+            ],
+        )
+        .await;
+        insert_history(&mock, other, &[(1, 7, ObjectStatus::Live)]).await;
+        let server = KvRpcServer::new_local_with_config(
+            addr.to_string(),
+            "test".into(),
+            None,
+            crate::ReadCacheConfig {
+                capacity_bytes: 1 << 20,
+                consistent_reads: true,
+            },
+            crate::LedgerHistoryConfig::default(),
+            1,
+            Duration::from_secs(1),
+            StagesConfig::default(),
+            crate::WatermarkSource::IndexerStreams(vec![]),
+            OBJECTS_V2,
+        )
+        .await
+        .unwrap();
+        let advance = |height| {
+            let watermarks = server
+                .served_pipelines
+                .watermarks(|_| {
+                    Some(CommitterWatermark {
+                        checkpoint_hi_inclusive: height,
+                        timestamp_ms_hi_inclusive: height * 1000,
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            server.publish_watermarks(watermarks);
+        };
+        let contents = mask(&["object_id", "version", "contents"]);
+        let latest = |id| selector_request(id, None, None, None);
+        let get = async |mut req: GetObjectRequest| {
+            mock.clear_read_rows_calls().await;
+            req.read_mask = Some(contents.clone());
+            get_object(&server, server.admitted_request(req)).await
+        };
+        let key =
+            |id, version| objects_v2::encode_key(&ObjectKey(id, SequenceNumber::from_u64(version)));
+        let table = objects_v2::NAME;
+
+        advance(1);
+        let cold = get(latest(id)).await.unwrap().object.unwrap();
+        assert_eq!(cold.version, Some(2));
+        assert!(cold.contents.is_some());
+        assert_eq!(row_reads_stripped(&mock, table).await, [true, false]);
+        let calls = mock.read_rows_calls().await;
+        assert_eq!(calls[0].row_ranges.len(), 1);
+        assert_eq!(calls[0].rows_limit, 1);
+        assert_eq!(calls[1].row_keys, [key(id, 2)]);
+        for req in [latest(id), selector_request(id, Some(2), None, None)] {
+            assert_eq!(get(req).await.unwrap().object.as_ref(), Some(&cold));
+            assert!(mock.read_rows_calls().await.is_empty());
+        }
+
+        // Advancing the bound invalidates the latest answer, not version 2's contents.
+        advance(2);
+        assert_eq!(get(latest(id)).await.unwrap().object.as_ref(), Some(&cold));
+        assert_eq!(row_reads_stripped(&mock, table).await, [true]);
+
+        // A version-only lookup discovers the mutation without fetching its contents.
+        advance(3);
+        mock.clear_read_rows_calls().await;
+        let mut req = latest(id);
+        req.read_mask = Some(mask(&["version"]));
+        assert_eq!(
+            single_outcome(get_object(&server, server.admitted_request(req)).await),
+            Ok(5)
+        );
+        assert_eq!(row_reads_stripped(&mock, table).await, [true]);
+
+        // One permit, duplicate latest lookups, and an exact lookup of the same live version.
+        mock.clear_read_rows_calls().await;
+        let mut batch = BatchGetObjectsRequest::default();
+        batch.read_mask = Some(contents.clone());
+        batch.requests = vec![
+            latest(id),
+            latest(other),
+            latest(id),
+            selector_request(id, Some(5), None, None),
+        ];
+        let items = batch_get_objects(&server, server.admitted_request(batch))
+            .await
+            .unwrap()
+            .objects;
+        for (item, version) in items.iter().zip_debug_eq([5, 7, 5, 5]) {
+            assert_eq!(item.object().version, Some(version));
+            assert!(item.object().contents.is_some());
+        }
+        let calls = mock.read_rows_calls().await;
+        let mut keys = Vec::new();
+        let mut scans = 0;
+        for call in calls {
+            assert_eq!(call.table, table);
+            if call.row_ranges.is_empty() {
+                assert!(call.values_stripped_in.is_empty());
+                keys.extend(call.row_keys);
+            } else {
+                assert_eq!(call.values_stripped_in, [objects::col::OBJECT.as_bytes()]);
+                scans += 1;
+            }
+        }
+        assert_eq!(scans, 1);
+        keys.sort();
+        let mut expected = [key(id, 5), key(other, 7)];
+        expected.sort();
+        assert_eq!(keys, expected);
+
+        // An explicit version ceiling still gets its contents directly from the scan.
+        let bounded = get(selector_request(id, None, Some(4), None))
+            .await
+            .unwrap();
+        assert_eq!(bounded.object.as_ref(), Some(&cold));
+        assert_eq!(row_reads_stripped(&mock, table).await, [false]);
+
+        advance(4);
+        assert_eq!(
+            single_removal_outcome(get(latest(id)).await),
+            Err(Some((6, "DELETED".into())))
+        );
+        assert_eq!(row_reads_stripped(&mock, table).await, [true]);
+        assert_eq!(
+            single_removal_outcome(get(latest(ObjectID::random())).await),
+            Err(None)
+        );
+        assert_eq!(row_reads_stripped(&mock, table).await, [true]);
+        mock_server.abort();
     }
 
     /// A read mask that asks for no field beyond `object_id` and `version`, including one that
