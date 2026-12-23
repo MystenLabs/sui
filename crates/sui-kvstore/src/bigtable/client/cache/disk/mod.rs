@@ -5,8 +5,6 @@
 //! never evidence for this tier, irrespective of its L1 gap certificate.
 
 mod directory;
-#[cfg(all(test, unix))]
-mod experiment;
 #[cfg(unix)]
 mod record;
 #[cfg(unix)]

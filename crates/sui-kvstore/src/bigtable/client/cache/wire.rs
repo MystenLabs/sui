@@ -725,11 +725,6 @@ impl Cache {
         self.assemble(client, plan, Vec::new())
     }
 
-    #[cfg(test)]
-    pub(super) fn set_disk_read_timeout(&mut self, timeout: std::time::Duration) {
-        self.disk_read_timeout = Some(timeout);
-    }
-
     #[cfg(unix)]
     fn resolve_disk(
         self: &Arc<Self>,
@@ -738,12 +733,9 @@ impl Cache {
         store: &Arc<disk::Store>,
     ) -> Rows {
         use futures::stream::FuturesUnordered;
-        use tokio::time::{Duration, Instant, timeout_at};
+        use tokio::time::{Instant, timeout_at};
 
-        let timeout = Duration::from_millis(10);
-        #[cfg(test)]
-        let timeout = self.disk_read_timeout.unwrap_or(timeout);
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + self.disk_read_timeout;
         let mut loads = FuturesUnordered::new();
         let receive = |index, load: disk::Load| async move { (index, load.receive().await) };
         let mut deferred = VecDeque::new();

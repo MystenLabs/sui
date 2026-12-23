@@ -75,6 +75,25 @@ impl Fixture {
     }
 
     async fn with_l1(mode: Option<DiskCacheMode>, active_epoch: u64, capacity: usize) -> Self {
+        let mut fixture = Self::with_device(mode, active_epoch, capacity, true).await;
+        // A stalled read can span several independent mock and subscriber waits.
+        #[cfg(unix)]
+        fixture.set_disk_read_timeout(Duration::from_secs(60));
+        fixture
+    }
+
+    #[cfg(unix)]
+    fn set_disk_read_timeout(&mut self, timeout: Duration) {
+        let cache = Arc::get_mut(self.client.cache.as_mut().unwrap()).unwrap();
+        cache.disk_read_timeout = timeout;
+    }
+
+    async fn with_device(
+        mode: Option<DiskCacheMode>,
+        active_epoch: u64,
+        capacity: usize,
+        available: bool,
+    ) -> Self {
         let mock = MockBigtableServer::new();
         for epoch in [1, 3] {
             mock.insert_row_at(
@@ -93,27 +112,23 @@ impl Fixture {
         client = client.with_read_cache(capacity);
         if let Some(mode) = mode {
             let directory = matches!(mode, Serve).then(|| tempfile::tempdir().unwrap());
+            let subdirectory = if available { "" } else { "missing" };
             client = client
                 .with_disk_cache(DiskCacheConfig {
                     mode,
-                    path: directory.as_ref().map(|dir| dir.path().to_owned()),
-                    capacity_bytes: 4096,
+                    path: directory.as_ref().map(|dir| dir.path().join(subdirectory)),
+                    capacity_bytes: 4 << 20,
                     index_capacity_bytes: 64 << 10,
                 })
                 .unwrap();
-            #[cfg(unix)]
             if directory.is_some() {
-                // A stalled read can span several independent mock and subscriber waits.
-                Arc::get_mut(client.cache.as_mut().unwrap())
-                    .unwrap()
-                    .set_disk_read_timeout(Duration::from_secs(60));
-                let ready = client
-                    .metrics
-                    .as_ref()
-                    .unwrap()
-                    .disk_state
-                    .with_label_values(&["serve", "ready"]);
-                wait_for(|| ready.get() == 1.0).await;
+                let metrics = client.metrics.as_ref().unwrap();
+                let ready = metrics.disk_state.with_label_values(&["serve", "ready"]);
+                let failed = metrics
+                    .disk_events
+                    .with_label_values(&["serve", "open_errors"]);
+                wait_for(|| ready.get() == 1.0 || failed.get() == 1).await;
+                assert_eq!(failed.get(), u64::from(!available));
             }
         }
         let mode = match mode {
@@ -385,8 +400,13 @@ async fn a_failed_suffix_is_not_an_absence_and_retries_resume_the_physical_batch
 #[cfg(unix)]
 mod serve {
     use std::ops::Bound::{Excluded, Included};
+    use std::time::Instant;
+
+    use futures::FutureExt;
+    use prost::Message;
     use tokio::sync::oneshot;
 
+    use super::super::{Policy, Projection};
     use super::*;
     use crate::tables::packages;
 
@@ -523,9 +543,7 @@ mod serve {
     #[tokio::test]
     async fn stalled_load_falls_back_without_waiting_for_disk_and_cancellation_stops_the_wire() {
         let mut f = Fixture::new(Some(Serve), 5).await;
-        Arc::get_mut(f.client.cache.as_mut().unwrap())
-            .unwrap()
-            .set_disk_read_timeout(Duration::from_millis(10));
+        f.set_disk_read_timeout(Duration::from_millis(10));
         assert_eq!(f.read(&[1]).await, [row(1)]);
         f.wait_for_inserts(1).await;
         let gate = f.mock.pause_next_read_rows(Some(1)).await;
@@ -623,5 +641,178 @@ mod serve {
         f.wait_for_inserts(3).await;
         assert_eq!(f.mock.read_rows_requests().await, [suffix, request, cold]);
         assert_eq!(f.event("reads"), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_device_keeps_bigtable_available() {
+        let mut f = Fixture::with_device(Some(Serve), 5, 1, false).await;
+        for _ in 0..2 {
+            assert_eq!(f.read(&[1]).await, [row(1)]);
+        }
+        f.assert_requests(&[&[1], &[1]]).await;
+        assert_eq!(f.event("write_drops"), 2);
+        for gauge in ["directory_bytes", "slots", "ready"] {
+            let state = &f.client.metrics.as_ref().unwrap().disk_state;
+            assert_eq!(state.with_label_values(&["serve", gauge]).get(), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn promotion_uses_the_same_resident_budget_and_preserves_a_ready_prefix() {
+        // Only one of the rows fits in L1.
+        let mut f = Fixture::with_l1(Some(Serve), 5, 16 << 10).await;
+        for epoch in [1, 3] {
+            let value = Bytes::from(vec![0; 9000]);
+            f.mock
+                .insert_row(epochs::NAME, epochs::encode_key(epoch), [("v", value)])
+                .await;
+        }
+        let third = f.read(&[3]).await;
+        let first = f.read(&[1]).await;
+        f.wait_for_inserts(2).await;
+        let (mut rows, release) = f.stall_read(&[1, 3]).await;
+        let prefix = rows.try_next().now_or_never();
+        drop(release);
+        assert_eq!(prefix.unwrap().unwrap().as_ref(), first.first());
+        assert_eq!(rows.try_collect::<Vec<_>>().await.unwrap(), third);
+        assert_eq!(f.read(&[3]).await, third);
+        assert_eq!(f.event("reads"), 1);
+        f.assert_requests(&[&[3], &[1]]).await;
+    }
+
+    #[tokio::test]
+    async fn a_hundred_resident_keys_can_eliminate_one_wire_with_32_read_slots() {
+        let mut f = Fixture::new(Some(Serve), 100).await;
+        let ids: Vec<_> = (0..100).collect();
+        for &epoch in &ids {
+            let key = epochs::encode_key(epoch);
+            f.mock
+                .insert_row(epochs::NAME, key.clone(), [("v", key.into())])
+                .await;
+        }
+        let cold = f.read(&ids).await;
+        assert_eq!(cold.len(), 100);
+        f.wait_for_inserts(100).await;
+        assert_eq!(f.read(&ids).await, cold);
+        f.assert_requests(&[&ids]).await;
+        assert_eq!(f.event("read_drops"), 0);
+        assert_eq!(f.event("hit_keys"), 100);
+    }
+
+    #[tokio::test]
+    async fn residual_splits_respect_both_wire_limits() {
+        for (count, size) in [(10_002u32, 4), (8_300, 61)] {
+            let f = Fixture::new(Some(Serve), 5).await;
+            let keys: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut key = vec![0; size];
+                    key[..4].copy_from_slice(&i.to_be_bytes());
+                    key
+                })
+                .collect();
+            f.mock
+                .insert_row("rows", keys[0].clone(), [("v", "first".into())])
+                .await;
+            let first = f
+                .open_raw(vec![keys[0].clone()])
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            f.wait_for_inserts(1).await;
+            f.mock.clear_read_rows_calls().await;
+            assert_eq!(
+                f.open_raw(keys.clone())
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+                first
+            );
+            let requests = f.mock.read_rows_requests().await;
+            assert_eq!(requests.len(), 2);
+            for request in &requests {
+                let count = request.rows.as_ref().unwrap().row_keys.len();
+                assert!((1..=10_000).contains(&count));
+                assert_eq!(request.rows_limit, count as i64);
+                assert!(request.encoded_len() <= 512 * 1024);
+            }
+            assert!(
+                requests
+                    .into_iter()
+                    .flat_map(|r| r.rows.unwrap().row_keys)
+                    .eq(keys.into_iter().skip(1))
+            );
+        }
+    }
+
+    impl Fixture {
+        fn open_raw(&self, keys: Vec<Vec<u8>>) -> Rows {
+            let request = self.client.build_multi_get_request("rows", keys, None);
+            self.client.cache.as_ref().unwrap().read(
+                &self.client,
+                "rows",
+                request,
+                Policy::immutable(Projection::All),
+            )
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Loopback mock and page cache; not a device benchmark"]
+    async fn disk_overhead() {
+        for (name, mode, available, ram, width) in [
+            ("RAM-only", None, true, 1, 4),
+            ("shadow", Some(Shadow), true, 1, 4),
+            ("disk", Some(Serve), true, 1, 4),
+            ("partial", Some(Serve), true, 1, 5),
+            ("unavailable", Some(Serve), false, 1, 4),
+            ("L1", None, true, 1 << 20, 4),
+            ("L1+disk", Some(Serve), true, 1 << 20, 4),
+        ] {
+            let f = Fixture::with_device(mode, 5, ram, available).await;
+            for key in 0..4 {
+                f.mock
+                    .insert_row("rows", vec![key], [("v", Bytes::from(vec![key; 2000]))])
+                    .await;
+            }
+            let mut first = Vec::new();
+            let mut total = Vec::new();
+            for i in 0..=200 {
+                let keys = (0..width).map(|key| vec![key]).collect();
+                let start = Instant::now();
+                let mut rows = f.open_raw(keys);
+                assert_eq!(rows.try_next().await.unwrap().unwrap().0, &[0u8][..]);
+                let head = start.elapsed();
+                assert_eq!(rows.try_collect::<Vec<_>>().await.unwrap().len(), 3);
+                let elapsed = start.elapsed();
+                if i == 0 {
+                    if available {
+                        f.wait_for_inserts(4).await;
+                    }
+                    f.mock.clear_read_rows_calls().await;
+                    continue;
+                }
+                first.push(head);
+                total.push(elapsed);
+            }
+            first.sort_unstable();
+            total.sort_unstable();
+            let calls = f.mock.read_rows_requests().await;
+            let seeks = calls
+                .iter()
+                .map(|r| r.rows.as_ref().unwrap().row_keys.len())
+                .sum::<usize>();
+            println!(
+                "{name}: first p50/p99 {:?}/{:?}, total {:?}/{:?}, calls={} seeks={seeks} disk reads={} hits={} timeouts={} writes={} bytes",
+                first[99],
+                first[197],
+                total[99],
+                total[197],
+                calls.len(),
+                f.event("reads"),
+                f.event("hit_keys"),
+                f.event("timeouts"),
+                f.event("written_bytes")
+            );
+        }
     }
 }
