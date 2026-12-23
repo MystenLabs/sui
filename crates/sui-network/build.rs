@@ -232,6 +232,15 @@ fn build_anemo_services(out_dir: &Path) {
         )
         .method(
             anemo_build::manual::Method::builder()
+                .name("get_checkpoint_pq_signatures")
+                .route_name("GetCheckpointPqSignatures")
+                .request_type("sui_types::messages_checkpoint::CheckpointSequenceNumber")
+                .response_type("Option<sui_types::pq_sign_info::PqQuorumSignInfo>")
+                .codec_path(codec_path)
+                .build(),
+        )
+        .method(
+            anemo_build::manual::Method::builder()
                 .name("get_checkpoint_availability")
                 .route_name("GetCheckpointAvailability")
                 .request_type("()")

@@ -20,6 +20,7 @@ use std::{
 use sui_config::node::ArchiveReaderConfig;
 use sui_config::object_storage_config::ObjectStoreConfig;
 use sui_config::p2p::StateSyncConfig;
+use sui_macros::sim_test;
 use sui_rpc::field::{FieldMask, FieldMaskUtil};
 use sui_rpc::merge::Merge;
 use sui_rpc::proto::sui::rpc;
@@ -433,6 +434,32 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn archive_is_not_used_when_pq_certificates_are_required() {
+    for require_pq_checkpoint_certificates in [false, true] {
+        let (builder, _) = Builder::new()
+            .store(SharedInMemoryStore::default())
+            .config(StateSyncConfig {
+                require_pq_checkpoint_certificates: Some(require_pq_checkpoint_certificates),
+                ..StateSyncConfig::randomized_for_testing()
+            })
+            .archive_config(Some(ArchiveReaderConfig {
+                remote_store_config: ObjectStoreConfig::default(),
+                download_concurrency: NonZeroUsize::new(1).unwrap(),
+                ingestion_url: None,
+                remote_store_options: vec![],
+                remote_store_headers: vec![],
+            }))
+            .build();
+        let (mut event_loop, _handle) = builder.build(build_network(|router| router));
+        event_loop.maybe_start_archive_sync_task();
+        assert_eq!(
+            event_loop.sync_checkpoint_from_archive_task.is_some(),
+            !require_pq_checkpoint_certificates
+        );
+    }
 }
 
 #[tokio::test]
@@ -1228,6 +1255,7 @@ fn test_peer_heights_score_recording() {
         )]),
         unprocessed_checkpoints: HashMap::new(),
         sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
         scores: HashMap::new(),
         wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
         peer_scoring_window: Duration::from_secs(60),
@@ -1287,6 +1315,7 @@ async fn test_peer_balancer_sorts_by_throughput() {
         peers: HashMap::new(),
         unprocessed_checkpoints: HashMap::new(),
         sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
         scores: HashMap::new(),
         wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
         peer_scoring_window: Duration::from_secs(60),
@@ -1427,6 +1456,7 @@ fn test_find_peer_to_report_for_failure() {
         peers: HashMap::new(),
         unprocessed_checkpoints: HashMap::new(),
         sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
         scores: HashMap::new(),
         wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
         peer_scoring_window: Duration::from_secs(60),
@@ -1511,6 +1541,7 @@ fn test_find_peer_to_report_respects_same_chain() {
         peers: HashMap::new(),
         unprocessed_checkpoints: HashMap::new(),
         sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
         scores: HashMap::new(),
         wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
         peer_scoring_window: Duration::from_secs(60),
@@ -1580,6 +1611,7 @@ fn test_lost_peer_clears_scores() {
         peers: HashMap::new(),
         unprocessed_checkpoints: HashMap::new(),
         sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
         scores: HashMap::new(),
         wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
         peer_scoring_window: Duration::from_secs(60),
@@ -1659,6 +1691,20 @@ fn test_adaptive_timeout_calculation() {
 struct DelayedContentsServer<S> {
     inner: super::server::Server<S>,
     delay: Duration,
+    /// If false, the server answers checkpoint summary requests with an error.
+    serves_summaries: bool,
+    /// If false, the server answers post-quantum signature requests the way a server without the
+    /// route does.
+    serves_pq_signatures: bool,
+    pq_signatures_delay: Duration,
+    /// The server answers post-quantum signature requests as if it had none until the given
+    /// duration after the job start time is set.
+    pq_signatures_available_after: Option<(
+        std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
+        Duration,
+    )>,
+    /// Counts the post-quantum signature requests the server receives, by sequence number.
+    pq_signature_requests: std::sync::Arc<std::sync::Mutex<HashMap<u64, usize>>>,
 }
 
 #[anemo::async_trait]
@@ -1680,6 +1726,11 @@ where
         anemo::Response<Option<sui_types::messages_checkpoint::CertifiedCheckpointSummary>>,
         anemo::rpc::Status,
     > {
+        if !self.serves_summaries {
+            return Err(anemo::rpc::Status::new(
+                anemo::types::response::StatusCode::NotFound,
+            ));
+        }
         self.inner.get_checkpoint_summary(request).await
     }
 
@@ -1688,6 +1739,33 @@ where
         request: Request<()>,
     ) -> Result<anemo::Response<super::GetCheckpointAvailabilityResponse>, anemo::rpc::Status> {
         self.inner.get_checkpoint_availability(request).await
+    }
+
+    async fn get_checkpoint_pq_signatures(
+        &self,
+        request: Request<sui_types::messages_checkpoint::CheckpointSequenceNumber>,
+    ) -> Result<
+        anemo::Response<Option<sui_types::pq_sign_info::PqQuorumSignInfo>>,
+        anemo::rpc::Status,
+    > {
+        *self
+            .pq_signature_requests
+            .lock()
+            .unwrap()
+            .entry(*request.inner())
+            .or_default() += 1;
+        tokio::time::sleep(self.pq_signatures_delay).await;
+        if !self.serves_pq_signatures {
+            return Err(anemo::rpc::Status::new(
+                anemo::types::response::StatusCode::NotFound,
+            ));
+        }
+        if let Some((job_start, after)) = &self.pq_signatures_available_after
+            && job_start.get().is_none_or(|start| start.elapsed() < *after)
+        {
+            return Ok(anemo::Response::new(None));
+        }
+        self.inner.get_checkpoint_pq_signatures(request).await
     }
 
     async fn get_checkpoint_contents(
@@ -1766,6 +1844,11 @@ fn build_contents_peer(
         anemo::Router::new().add_rpc_service(super::StateSyncServer::new(DelayedContentsServer {
             inner: server,
             delay: contents_delay,
+            serves_summaries: true,
+            serves_pq_signatures: true,
+            pq_signatures_delay: Duration::ZERO,
+            pq_signatures_available_after: None,
+            pq_signature_requests: Default::default(),
         }));
     build_network(|r| r.merge(router))
 }
@@ -3051,6 +3134,16 @@ where
         self.inner.get_checkpoint_availability(request).await
     }
 
+    async fn get_checkpoint_pq_signatures(
+        &self,
+        request: Request<sui_types::messages_checkpoint::CheckpointSequenceNumber>,
+    ) -> Result<
+        anemo::Response<Option<sui_types::pq_sign_info::PqQuorumSignInfo>>,
+        anemo::rpc::Status,
+    > {
+        self.inner.get_checkpoint_pq_signatures(request).await
+    }
+
     async fn get_checkpoint_contents(
         &self,
         request: Request<sui_types::digests::CheckpointContentsDigest>,
@@ -3335,4 +3428,940 @@ async fn paginated_checkpoints_exceeding_transaction_budget_keep_syncing() {
         store.get_highest_synced_checkpoint().unwrap().digest(),
         checkpoints[2].digest()
     );
+}
+
+/// A chain whose epoch 0 has checkpoints 0 and 1, and whose epoch 1 has the following checkpoints.
+/// Checkpoint 1 is the last checkpoint of epoch 0.
+struct PqChain {
+    checkpoints: Vec<sui_types::messages_checkpoint::VerifiedCheckpoint>,
+    pq_signatures: HashMap<
+        sui_types::messages_checkpoint::CheckpointSequenceNumber,
+        sui_types::pq_sign_info::PqQuorumSignInfo,
+    >,
+    committee: sui_types::committee::Committee,
+    pq_committee: Option<sui_types::pq_sign_info::PqCommittee>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PqCertificates {
+    /// No post-quantum committee is committed to.
+    None,
+    /// Every certificate is signed by the whole committee.
+    Stake,
+    /// Every certificate is signed by only the seated members of a subcommittee of 2 seats with a
+    /// threshold of 2, which hold less than the quorum threshold of stake.
+    Sampled,
+}
+
+/// Checkpoint 1 is the last checkpoint of epoch 0, and the rest of the chain is in epoch 1.
+fn make_pq_chain(epoch_1_checkpoints: usize, certificates: PqCertificates) -> PqChain {
+    make_multi_epoch_pq_chain(epoch_1_checkpoints, 1, certificates)
+}
+
+/// Checkpoint 1 is the last checkpoint of epoch 0. Each of the epochs 1 to `last_epoch` has
+/// `checkpoints_per_epoch` checkpoints, and each epoch before the last also has an end-of-epoch
+/// checkpoint. Every epoch after epoch 0 has its own post-quantum keys.
+fn make_multi_epoch_pq_chain(
+    checkpoints_per_epoch: usize,
+    last_epoch: u64,
+    certificates: PqCertificates,
+) -> PqChain {
+    use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
+    use sui_types::crypto::KeypairTraits;
+    use sui_types::messages_checkpoint::{
+        CheckpointCommitment, EndOfEpochData, PQCommittee, PqCertifiedCheckpointSummary,
+    };
+    use sui_types::pq_sign_info::{MerkleProof, PqQuorumSignInfo, PqSignInfo};
+    use sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey;
+    use sui_types::supported_protocol_versions::ProtocolVersion;
+
+    let fixture = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let committee = fixture.committee().clone();
+    let (mut checkpoints, _, _, _) = fixture.make_empty_checkpoints(1, None);
+    let (subcommittee_size, subcommittee_threshold) = match certificates {
+        PqCertificates::Sampled => (2, 2),
+        _ => (4, 3),
+    };
+
+    // Each entry holds the keys of an epoch after epoch 0, in order of committee index, and the
+    // epoch's committee.
+    let mut epoch_keys = Vec::new();
+    // Each entry holds a checkpoint of an epoch after epoch 0 and the checkpoint's epoch.
+    let mut to_sign = Vec::new();
+    let mut previous = checkpoints[0].clone();
+    for epoch in 0..last_epoch {
+        let pq_keys: Vec<_> = committee
+            .names()
+            .map(|_| MLDSA44KeyPair::generate(&mut rand::thread_rng()))
+            .collect();
+        let epoch_commitments = if certificates == PqCertificates::None {
+            vec![]
+        } else {
+            vec![CheckpointCommitment::PQCommittee(PQCommittee {
+                public_keys: pq_keys
+                    .iter()
+                    .map(|key| Some(ValidatorPqPublicKey::MLDSA44(key.public().clone()).to_bytes()))
+                    .collect(),
+                subcommittee_size,
+                subcommittee_threshold,
+            })]
+        };
+        let (_, _, end_of_epoch) = fixture.with_epoch(epoch).make_end_of_epoch_checkpoint(
+            previous.clone(),
+            Some(EndOfEpochData {
+                next_epoch_committee: committee.voting_rights.clone(),
+                next_epoch_protocol_version: ProtocolVersion::MAX,
+                epoch_commitments,
+            }),
+        );
+        if epoch > 0 {
+            to_sign.push((end_of_epoch.clone(), epoch));
+        }
+        checkpoints.push(end_of_epoch.clone());
+        epoch_keys.push((pq_keys, end_of_epoch.next_epoch_pq_committee().unwrap()));
+        let (next_epoch_checkpoints, _, _, _) = fixture
+            .with_epoch(epoch + 1)
+            .make_empty_checkpoints(checkpoints_per_epoch, Some(end_of_epoch));
+        previous = next_epoch_checkpoints.last().unwrap().clone();
+        to_sign.extend(
+            next_epoch_checkpoints
+                .iter()
+                .map(|c| (c.clone(), epoch + 1)),
+        );
+        checkpoints.extend(next_epoch_checkpoints);
+    }
+
+    let mut pq_signatures = HashMap::new();
+    for (checkpoint, epoch) in &to_sign {
+        let (pq_keys, pq_committee) = &epoch_keys[*epoch as usize - 1];
+        let Some(pq_committee) = pq_committee else {
+            continue;
+        };
+        let sign = |index: u32| {
+            PqSignInfo::new_mldsa44(
+                *epoch,
+                checkpoint.data(),
+                MerkleProof::default(),
+                index,
+                &pq_keys[index as usize],
+            )
+            .unwrap()
+        };
+        let signatures = if certificates == PqCertificates::Sampled {
+            let subcommittee = pq_committee
+                .subcommittee(checkpoint.sequence_number)
+                .unwrap();
+            let sign_infos = subcommittee.seats().map(|(index, _)| sign(index)).collect();
+            let certificate = PqCertifiedCheckpointSummary::new_sampled(
+                checkpoint.data().clone(),
+                sign_infos,
+                pq_committee,
+                &subcommittee,
+            )
+            .unwrap();
+            // The certificate passes only the sampled rule.
+            assert!(
+                certificate
+                    .verify_authority_signatures(pq_committee)
+                    .is_err()
+            );
+            certificate.auth_sig().clone()
+        } else {
+            let sign_infos = (0..pq_keys.len() as u32).map(sign).collect();
+            PqQuorumSignInfo::new_from_sign_infos(sign_infos, pq_committee).unwrap()
+        };
+        pq_signatures.insert(checkpoint.sequence_number, signatures);
+    }
+
+    PqChain {
+        checkpoints,
+        pq_signatures,
+        committee,
+        pq_committee: epoch_keys.swap_remove(0).1,
+    }
+}
+
+/// A peer that holds every checkpoint of a `PqChain` and the given post-quantum signatures. If
+/// `serves_pq_signatures` is false, the peer does not have the route that serves them.
+struct PqPeer {
+    pq_signatures: HashMap<
+        sui_types::messages_checkpoint::CheckpointSequenceNumber,
+        sui_types::pq_sign_info::PqQuorumSignInfo,
+    >,
+    serves_pq_signatures: bool,
+    serves_summaries: bool,
+    pq_signatures_delay: Duration,
+    /// How long after the job starts the peer begins to serve its signatures.
+    pq_signatures_available_after: Duration,
+    /// If true, node 1 starts with the peer marked as failing, so the peer is asked last.
+    failing: bool,
+}
+
+impl PqPeer {
+    fn new(
+        pq_signatures: HashMap<
+            sui_types::messages_checkpoint::CheckpointSequenceNumber,
+            sui_types::pq_sign_info::PqQuorumSignInfo,
+        >,
+    ) -> Self {
+        Self {
+            pq_signatures,
+            serves_pq_signatures: true,
+            serves_summaries: true,
+            pq_signatures_delay: Duration::ZERO,
+            pq_signatures_available_after: Duration::ZERO,
+            failing: false,
+        }
+    }
+
+    /// A peer that answers post-quantum signature requests only after the request timeout.
+    fn unresponsive(chain: &PqChain) -> Self {
+        Self {
+            pq_signatures_delay: Duration::from_secs(60),
+            ..Self::new(chain.pq_signatures.clone())
+        }
+    }
+}
+
+struct PqSyncResult {
+    store: SharedInMemoryStore,
+    /// The number of sync jobs that ran.
+    jobs: usize,
+    /// The number of post-quantum signature requests the peers received, by sequence number.
+    pq_signature_requests: HashMap<u64, usize>,
+    peer_heights: std::sync::Arc<std::sync::RwLock<super::PeerHeights>>,
+    peer_ids: Vec<anemo::PeerId>,
+}
+
+impl PqSyncResult {
+    fn failures(&self, peer: usize) -> usize {
+        self.peer_heights
+            .read()
+            .unwrap()
+            .scores
+            .get(&self.peer_ids[peer])
+            .map_or(0, |score| score.failures.len())
+    }
+
+    fn successes(&self, peer: usize) -> usize {
+        self.peer_heights
+            .read()
+            .unwrap()
+            .scores
+            .get(&self.peer_ids[peer])
+            .map_or(0, |score| score.successes.len())
+    }
+
+    fn total_pq_signature_requests(&self) -> usize {
+        self.pq_signature_requests.values().sum()
+    }
+
+    fn on_same_chain(&self, peer: usize) -> bool {
+        self.peer_heights.read().unwrap().peers[&self.peer_ids[peer]].on_same_chain_as_us
+    }
+}
+
+/// Node 1 runs up to three summary sync jobs against `peers` and the result is returned. The first
+/// job may stop at a checkpoint of epoch 1, the first epoch with a post-quantum committee, whose
+/// certificate it did not prefetch. Tests that expect at most two jobs can check `jobs`.
+async fn run_pq_sync_job_with_peers(
+    chain: &PqChain,
+    peers: Vec<PqPeer>,
+    require_pq_checkpoint_certificates: bool,
+) -> PqSyncResult {
+    run_pq_sync_jobs(
+        chain,
+        peers,
+        require_pq_checkpoint_certificates,
+        Duration::from_millis(500),
+        3,
+    )
+    .await
+}
+
+/// Node 1 runs sync jobs one after another against `peers`, until it has verified the whole chain,
+/// no job can start, or `max_jobs` jobs have run.
+async fn run_pq_sync_jobs(
+    chain: &PqChain,
+    peers: Vec<PqPeer>,
+    require_pq_checkpoint_certificates: bool,
+    timeout: Duration,
+    max_jobs: usize,
+) -> PqSyncResult {
+    run_pq_sync(
+        chain,
+        peers,
+        require_pq_checkpoint_certificates,
+        timeout,
+        PqRun::Jobs(max_jobs),
+    )
+    .await
+}
+
+/// How node 1 syncs in `run_pq_sync`.
+enum PqRun {
+    /// Start jobs by hand, one after another, up to this many.
+    Jobs(usize),
+    /// Run the event loop for this long.
+    EventLoop(Duration),
+}
+
+async fn run_pq_sync(
+    chain: &PqChain,
+    peers: Vec<PqPeer>,
+    require_pq_checkpoint_certificates: bool,
+    timeout: Duration,
+    run: PqRun,
+) -> PqSyncResult {
+    run_pq_sync_with_config(
+        chain,
+        peers,
+        StateSyncConfig {
+            require_pq_checkpoint_certificates: Some(require_pq_checkpoint_certificates),
+            timeout_ms: Some(timeout.as_millis() as u64),
+            ..StateSyncConfig::randomized_for_testing()
+        },
+        run,
+    )
+    .await
+}
+
+async fn run_pq_sync_with_config(
+    chain: &PqChain,
+    peers: Vec<PqPeer>,
+    config: StateSyncConfig,
+    run: PqRun,
+) -> PqSyncResult {
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(config.clone())
+        .build();
+    let network_1 = build_network(|router| router.merge(state_sync_router));
+    let (mut event_loop_1, _handle_1) = builder.build(network_1.clone());
+
+    let genesis = chain.checkpoints[0].clone();
+    event_loop_1.store.inner_mut().insert_genesis_state(
+        genesis.clone(),
+        empty_contents(),
+        chain.committee.clone(),
+    );
+    let last = chain.checkpoints.last().unwrap();
+    let job_start = std::sync::Arc::new(std::sync::OnceLock::new());
+    let pq_signature_requests = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut peer_ids = Vec::new();
+    let mut peer_networks = Vec::new();
+    for peer in peers {
+        let store = SharedInMemoryStore::default();
+        store.inner_mut().insert_genesis_state(
+            genesis.clone(),
+            empty_contents(),
+            chain.committee.clone(),
+        );
+        for checkpoint in &chain.checkpoints {
+            store.inner_mut().insert_checkpoint(checkpoint);
+        }
+        for (sequence_number, signatures) in &peer.pq_signatures {
+            store
+                .insert_checkpoint_pq_signatures(*sequence_number, signatures)
+                .unwrap();
+        }
+        let (_state_sync, server) = Builder::new().store(store).build_internal();
+        let router = anemo::Router::new().add_rpc_service(super::StateSyncServer::new(
+            DelayedContentsServer {
+                inner: server,
+                delay: Duration::ZERO,
+                serves_summaries: peer.serves_summaries,
+                serves_pq_signatures: peer.serves_pq_signatures,
+                pq_signatures_delay: peer.pq_signatures_delay,
+                pq_signatures_available_after: Some((
+                    job_start.clone(),
+                    peer.pq_signatures_available_after,
+                )),
+                pq_signature_requests: pq_signature_requests.clone(),
+            },
+        ));
+        let network = build_network(|r| r.merge(router));
+        network_1.connect(network.local_addr()).await.unwrap();
+        event_loop_1.peer_heights.write().unwrap().peers.insert(
+            network.peer_id(),
+            PeerStateSyncInfo {
+                genesis_checkpoint_digest: *genesis.digest(),
+                on_same_chain_as_us: true,
+                height: last.sequence_number,
+                lowest: 0,
+            },
+        );
+        if peer.failing {
+            let mut peer_heights = event_loop_1.peer_heights.write().unwrap();
+            for _ in 0..20 {
+                peer_heights.record_failure(network.peer_id());
+            }
+            assert!(peer_heights.is_failing(&network.peer_id()));
+        }
+        peer_ids.push(network.peer_id());
+        peer_networks.push(network);
+    }
+    event_loop_1
+        .peer_heights
+        .write()
+        .unwrap()
+        .insert_checkpoint(last.clone().into_inner());
+
+    let store = event_loop_1.store.clone();
+    let peer_heights = event_loop_1.peer_heights.clone();
+    job_start.set(std::time::Instant::now()).unwrap();
+    let mut jobs = 0;
+    match run {
+        PqRun::Jobs(max_jobs) => {
+            while jobs < max_jobs && highest_verified(&store) < last.sequence_number {
+                if jobs > 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                event_loop_1.maybe_start_checkpoint_summary_sync_task();
+                // No job starts once no peer on the same chain is ahead of node 1.
+                if event_loop_1.sync_checkpoint_summaries_task.is_none() {
+                    break;
+                }
+                event_loop_1.tasks.join_next().await.unwrap().unwrap();
+                event_loop_1.sync_checkpoint_summaries_task = None;
+                jobs += 1;
+            }
+        }
+        PqRun::EventLoop(duration) => {
+            let event_loop = tokio::spawn(event_loop_1.start());
+            tokio::time::sleep(duration).await;
+            event_loop.abort();
+        }
+    }
+    PqSyncResult {
+        store,
+        jobs,
+        pq_signature_requests: pq_signature_requests.lock().unwrap().clone(),
+        peer_heights,
+        peer_ids,
+    }
+}
+
+/// Node 1 runs up to two summary sync jobs against a single peer that holds `pq_signatures`, and its
+/// store is returned.
+async fn run_pq_sync_job(
+    chain: &PqChain,
+    pq_signatures: HashMap<
+        sui_types::messages_checkpoint::CheckpointSequenceNumber,
+        sui_types::pq_sign_info::PqQuorumSignInfo,
+    >,
+    require_pq_checkpoint_certificates: bool,
+) -> SharedInMemoryStore {
+    run_pq_sync_job_with_peers(
+        chain,
+        vec![PqPeer::new(pq_signatures)],
+        require_pq_checkpoint_certificates,
+    )
+    .await
+    .store
+}
+
+fn highest_verified(store: &SharedInMemoryStore) -> u64 {
+    store
+        .get_highest_verified_checkpoint()
+        .unwrap()
+        .sequence_number
+}
+
+#[sim_test]
+async fn pq_certificates_are_synced_when_required() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let result =
+        run_pq_sync_job_with_peers(&chain, vec![PqPeer::new(chain.pq_signatures.clone())], true)
+            .await;
+    let store = result.store;
+
+    // Epoch 0 has no committee, so the first job fetches certificates only for the epoch 1
+    // checkpoints whose summaries arrive after checkpoint 1 is verified, and may stop at the first
+    // checkpoint it did not fetch. The second job knows the committee.
+    assert_eq!(highest_verified(&store), 11);
+    assert!((1..=2).contains(&result.jobs), "took {} jobs", result.jobs);
+    for checkpoint in &chain.checkpoints {
+        let stored = store.get_checkpoint_pq_signatures(checkpoint.sequence_number);
+        assert_eq!(stored.is_some(), checkpoint.epoch == 1);
+    }
+}
+
+#[sim_test]
+async fn sampled_pq_certificates_are_accepted() {
+    let chain = make_pq_chain(10, PqCertificates::Sampled);
+    let store = run_pq_sync_job(&chain, chain.pq_signatures.clone(), true).await;
+
+    assert_eq!(highest_verified(&store), 11);
+    let pq_committee = chain.pq_committee.as_ref().unwrap();
+    for checkpoint in &chain.checkpoints[2..] {
+        let stored = store
+            .get_checkpoint_pq_signatures(checkpoint.sequence_number)
+            .unwrap();
+        let seated: Vec<u32> = pq_committee
+            .subcommittee(checkpoint.sequence_number)
+            .unwrap()
+            .seats()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(stored.signers_map.iter().collect::<Vec<_>>(), seated);
+    }
+}
+
+#[sim_test]
+async fn missing_pq_certificate_stops_verified_watermark() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    signatures.remove(&6);
+
+    let result =
+        run_pq_sync_job_with_peers(&chain, vec![PqPeer::new(signatures.clone())], true).await;
+    assert_eq!(highest_verified(&result.store), 5);
+    assert!(result.store.get_checkpoint_pq_signatures(6).is_none());
+    // A peer without the certificate is not penalized.
+    assert_eq!(result.failures(0), 0);
+    assert!(result.on_same_chain(0));
+
+    // A node that does not require certificates neither waits for nor syncs them.
+    let store = run_pq_sync_job(&chain, signatures, false).await;
+    assert_eq!(highest_verified(&store), 11);
+    assert!(store.get_checkpoint_pq_signatures(5).is_none());
+}
+
+#[sim_test]
+async fn peer_without_pq_route_is_not_penalized() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let peer = PqPeer {
+        serves_pq_signatures: false,
+        ..PqPeer::new(chain.pq_signatures.clone())
+    };
+    let result = run_pq_sync_job_with_peers(&chain, vec![peer], true).await;
+
+    // Checkpoint 2 is the first checkpoint of epoch 1, which needs a certificate.
+    assert_eq!(highest_verified(&result.store), 1);
+    assert_eq!(result.failures(0), 0);
+    assert!(result.on_same_chain(0));
+}
+
+#[sim_test]
+async fn invalid_pq_certificate_stops_verified_watermark() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    let other = signatures[&7].clone();
+    signatures.insert(6, other);
+
+    let result = run_pq_sync_job_with_peers(&chain, vec![PqPeer::new(signatures)], true).await;
+    assert_eq!(highest_verified(&result.store), 5);
+    assert!(result.store.get_checkpoint_pq_signatures(6).is_none());
+    assert!(!result.on_same_chain(0));
+    // The summary is not kept, so a later job fetches it again.
+    assert!(
+        result
+            .peer_heights
+            .read()
+            .unwrap()
+            .get_checkpoint_by_sequence_number(6)
+            .is_none()
+    );
+}
+
+#[sim_test]
+async fn valid_pq_certificate_is_found_despite_invalid_peer() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    // Each checkpoint's certificate is served for the previous checkpoint, so every one is invalid.
+    let invalid = chain
+        .pq_signatures
+        .iter()
+        .map(|(sequence_number, signatures)| (sequence_number - 1, signatures.clone()))
+        .collect();
+    // The first job stops at epoch 1. A later job ends at the first invalid certificate, and the
+    // invalid peer is not asked again.
+    let result = run_pq_sync_jobs(
+        &chain,
+        vec![
+            PqPeer::new(invalid),
+            // The valid peer starts as failing so that the invalid peer is asked first.
+            PqPeer {
+                failing: true,
+                ..PqPeer::new(chain.pq_signatures.clone())
+            },
+        ],
+        true,
+        Duration::from_millis(500),
+        50,
+    )
+    .await;
+
+    assert_eq!(highest_verified(&result.store), 11);
+    assert!(result.jobs <= 3, "took {} jobs", result.jobs);
+    assert!(!result.on_same_chain(0));
+    assert!(result.on_same_chain(1));
+}
+
+#[sim_test]
+async fn served_pq_certificates_count_as_peer_successes() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let summaries_only = PqPeer {
+        serves_pq_signatures: false,
+        ..PqPeer::new(HashMap::new())
+    };
+    let pq_only = PqPeer {
+        serves_summaries: false,
+        ..PqPeer::new(chain.pq_signatures.clone())
+    };
+    let result = run_pq_sync_job_with_peers(&chain, vec![summaries_only, pq_only], true).await;
+
+    assert_eq!(highest_verified(&result.store), 11);
+    assert!(result.successes(1) > 0);
+}
+
+#[sim_test]
+async fn unresponsive_pq_peer_is_penalized() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    // The outer timeout fails the test if requests to the peer have no timeout of their own.
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_pq_sync_job_with_peers(&chain, vec![PqPeer::unresponsive(&chain)], true),
+    )
+    .await
+    .expect("sync waited on an unresponsive peer");
+
+    assert_eq!(highest_verified(&result.store), 1);
+    assert!(result.failures(0) > 0);
+    assert!(result.on_same_chain(0));
+}
+
+#[sim_test]
+async fn unresponsive_pq_peer_does_not_stall_sync() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_pq_sync_job_with_peers(
+            &chain,
+            vec![
+                PqPeer::unresponsive(&chain),
+                PqPeer::new(chain.pq_signatures.clone()),
+            ],
+            true,
+        ),
+    )
+    .await
+    .expect("sync waited on an unresponsive peer");
+
+    assert_eq!(highest_verified(&result.store), 11);
+}
+
+#[sim_test]
+async fn pq_certificate_is_found_at_the_last_peer_asked() {
+    let chain = make_pq_chain(2, PqCertificates::Stake);
+    // Failing peers are asked last, so the peer with the certificate is asked after the others.
+    let mut peers: Vec<_> = (0..4).map(|_| PqPeer::new(HashMap::new())).collect();
+    peers.push(PqPeer {
+        failing: true,
+        ..PqPeer::new(chain.pq_signatures.clone())
+    });
+    let result = run_pq_sync_job_with_peers(&chain, peers, true).await;
+
+    // A job that fetches the certificates asks every peer, so no third job is needed.
+    assert_eq!(highest_verified(&result.store), 3);
+    assert!((1..=2).contains(&result.jobs), "took {} jobs", result.jobs);
+}
+
+#[sim_test]
+async fn late_pq_certificates_are_synced_by_a_later_job() {
+    let chain = make_pq_chain(5, PqCertificates::Stake);
+    // The first job may stop at epoch 1 without asking and then waits the retry delay, so the
+    // certificates appear after the second job has asked.
+    let peer = PqPeer {
+        pq_signatures_available_after: Duration::from_secs(1),
+        ..PqPeer::new(chain.pq_signatures.clone())
+    };
+    let result = run_pq_sync_jobs(&chain, vec![peer], true, Duration::from_millis(500), 50).await;
+
+    assert_eq!(highest_verified(&result.store), 6);
+    // The peer answered at least one request before it had the certificates.
+    assert!(
+        result.total_pq_signature_requests() > 5,
+        "{} requests",
+        result.total_pq_signature_requests()
+    );
+    assert_eq!(result.failures(0), 0);
+}
+
+#[sim_test]
+async fn missing_pq_certificate_retries_are_paced() {
+    let chain = make_pq_chain(2, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    signatures.remove(&3);
+    let result = run_pq_sync(
+        &chain,
+        vec![PqPeer::new(signatures)],
+        true,
+        Duration::from_millis(500),
+        PqRun::EventLoop(Duration::from_secs(5)),
+    )
+    .await;
+
+    assert_eq!(highest_verified(&result.store), 2);
+    // Each job that fails for lack of the certificate waits before the event loop starts the next.
+    assert!(
+        result.total_pq_signature_requests() <= 15,
+        "{} requests",
+        result.total_pq_signature_requests()
+    );
+}
+
+#[sim_test]
+async fn prefetched_pq_certificates_are_not_fetched_again() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    signatures.remove(&6);
+    // Every peer is asked for the missing certificate, so the request for it fails after the
+    // requests for later certificates succeed.
+    let peers = (0..3).map(|_| PqPeer::new(signatures.clone())).collect();
+    let result = run_pq_sync(
+        &chain,
+        peers,
+        true,
+        Duration::from_millis(500),
+        PqRun::EventLoop(Duration::from_secs(5)),
+    )
+    .await;
+
+    assert_eq!(highest_verified(&result.store), 5);
+    let requests = |sequence_number| {
+        result
+            .pq_signature_requests
+            .get(&sequence_number)
+            .copied()
+            .unwrap_or(0)
+    };
+    // Every job fails at checkpoint 6 after asking all three peers, and the certificates after it
+    // stay cached. Without the cache every job would also fetch the five later certificates. A job
+    // can end while a request for a later certificate is in flight, so that one is asked again.
+    let missing = requests(6);
+    let later: usize = (7..=11).map(requests).sum();
+    assert!(
+        missing >= 9,
+        "{missing} requests for the missing certificate"
+    );
+    assert!(
+        later < missing,
+        "{later} requests for later certificates, {missing} for the missing one"
+    );
+}
+
+#[sim_test]
+async fn pq_certificate_outage_does_not_multiply_requests() {
+    const PEERS: usize = 8;
+    let chain = make_pq_chain(50, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    for sequence_number in 6..=51 {
+        signatures.remove(&sequence_number);
+    }
+    let peers = (0..PEERS)
+        .map(|_| PqPeer::new(signatures.clone()))
+        .collect();
+    // With lower concurrency, few fetches run ahead of the job's failure at checkpoint 6, and the
+    // test cannot tell whether peers are skipped.
+    let result = run_pq_sync_with_config(
+        &chain,
+        peers,
+        StateSyncConfig {
+            require_pq_checkpoint_certificates: Some(true),
+            timeout_ms: Some(500),
+            checkpoint_header_download_concurrency: Some(100),
+            ..StateSyncConfig::randomized_for_testing()
+        },
+        PqRun::EventLoop(Duration::from_secs(5)),
+    )
+    .await;
+
+    assert_eq!(highest_verified(&result.store), 5);
+    let requests = |sequence_number| {
+        result
+            .pq_signature_requests
+            .get(&sequence_number)
+            .copied()
+            .unwrap_or(0)
+    };
+    // Each job asks every peer for checkpoint 6, which gives the number of jobs. A peer without a
+    // certificate is not asked for later checkpoints in the same job, so each later checkpoint
+    // draws a few requests per job rather than one per peer.
+    let jobs = requests(6) / PEERS;
+    let later: usize = (7..=51).map(requests).sum();
+    assert!(jobs >= 3, "{jobs} jobs");
+    assert!(
+        later <= 4 * 45 * jobs,
+        "{later} requests for later certificates in {jobs} jobs"
+    );
+}
+
+#[sim_test]
+async fn pq_certificates_are_synced_across_pq_epochs() {
+    let chain = make_multi_epoch_pq_chain(5, 2, PqCertificates::Stake);
+    let last = chain.checkpoints.last().unwrap().sequence_number;
+    let result =
+        run_pq_sync_job_with_peers(&chain, vec![PqPeer::new(chain.pq_signatures.clone())], true)
+            .await;
+
+    // Once the job is in epoch 1, it assumes that epoch 2 has a committee before the last
+    // checkpoint of epoch 1 is verified, so certificates of epoch 2 are prefetched. Epoch 2 has
+    // its own keys, so they verify only against its own committee.
+    assert_eq!(highest_verified(&result.store), last);
+    assert!((1..=2).contains(&result.jobs), "took {} jobs", result.jobs);
+    for checkpoint in &chain.checkpoints {
+        let stored = result
+            .store
+            .get_checkpoint_pq_signatures(checkpoint.sequence_number);
+        assert_eq!(stored.is_some(), checkpoint.epoch > 0);
+    }
+}
+
+#[sim_test]
+async fn epoch_without_pq_committee_needs_no_certificate() {
+    let chain = make_pq_chain(10, PqCertificates::None);
+    let result = run_pq_sync_job_with_peers(&chain, vec![PqPeer::new(HashMap::new())], true).await;
+    assert_eq!(highest_verified(&result.store), 11);
+    assert_eq!(result.jobs, 1);
+    // No certificate is fetched across the epoch boundary, though the job starts before the last
+    // checkpoint of epoch 0 is verified.
+    assert_eq!(result.total_pq_signature_requests(), 0);
+}
+
+#[test]
+fn pq_signature_cache_is_cleaned_with_checkpoints() {
+    use super::PeerHeights;
+
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let peer_id = anemo::PeerId([1; 32]);
+    let mut peer_heights = PeerHeights {
+        peers: HashMap::new(),
+        unprocessed_checkpoints: HashMap::new(),
+        sequence_number_to_digest: HashMap::new(),
+        unprocessed_pq_signatures: HashMap::new(),
+        scores: HashMap::new(),
+        wait_interval_when_no_peer_to_sync_content: Duration::from_secs(1),
+        peer_scoring_window: Duration::from_secs(60),
+        peer_failure_rate: 0.3,
+        checkpoint_content_timeout_min: Duration::from_secs(10),
+        checkpoint_content_timeout_max: Duration::from_secs(30),
+        exploration_probability: 0.1,
+    };
+    for checkpoint in &chain.checkpoints {
+        peer_heights.insert_checkpoint(checkpoint.clone().into_inner());
+        if let Some(signatures) = chain.pq_signatures.get(&checkpoint.sequence_number) {
+            peer_heights.insert_pq_signatures(
+                checkpoint.sequence_number,
+                signatures.clone(),
+                peer_id,
+            );
+        }
+    }
+    let last = chain.checkpoints.last().unwrap().sequence_number;
+    assert!(peer_heights.get_pq_signatures(last).is_some());
+
+    peer_heights.cleanup_old_checkpoints(last - 2);
+    assert!(peer_heights.get_pq_signatures(last - 2).is_none());
+    assert!(peer_heights.get_pq_signatures(last - 1).is_some());
+
+    peer_heights.remove_checkpoint(chain.checkpoints.last().unwrap().digest());
+    assert!(peer_heights.get_pq_signatures(last).is_none());
+    assert!(peer_heights.get_pq_signatures(last - 1).is_some());
+}
+
+#[test]
+fn pq_committee_is_unknown_without_the_last_checkpoint_of_the_previous_epoch() {
+    use super::{PqCommittees, pq_committee_for_epoch};
+
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let store = SharedInMemoryStore::default();
+    store.inner_mut().insert_genesis_state(
+        chain.checkpoints[0].clone(),
+        empty_contents(),
+        chain.committee.clone(),
+    );
+    let committees = std::sync::Mutex::new(PqCommittees::default());
+    assert!(pq_committee_for_epoch(&store, &committees, 1).is_err());
+
+    for checkpoint in &chain.checkpoints {
+        store.inner_mut().insert_checkpoint(checkpoint);
+    }
+    assert!(
+        pq_committee_for_epoch(&store, &committees, 1)
+            .unwrap()
+            .is_some()
+    );
+}
+
+// The rate limiter reads the real clock, so this is not a sim test. It calls the router directly,
+// as the rate limiter's own tests do, and no request crosses the network.
+#[tokio::test]
+async fn pq_signatures_route_is_rate_limited_per_peer() {
+    use anemo::rpc::codec::{Codec, Encoder};
+    use tower::ServiceExt;
+
+    let (_, router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig {
+            get_checkpoint_pq_signatures_rate_limit: Some(std::num::NonZeroU32::new(1).unwrap()),
+            ..StateSyncConfig::randomized_for_testing()
+        })
+        .build();
+    let request = |peer: u8| {
+        let body = mysten_network::codec::anemo::BcsSnappyCodec::<u64, u64>::default()
+            .encoder()
+            .encode(1)
+            .unwrap();
+        anemo::Request::new(body)
+            .with_route("/sui.StateSync/GetCheckpointPqSignatures")
+            .with_extension(PeerId([peer; 32]))
+    };
+    let blocked = Duration::from_millis(200);
+
+    let response = router.clone().oneshot(request(1)).await.unwrap();
+    assert_eq!(
+        response.status(),
+        anemo::types::response::StatusCode::Success
+    );
+    // With one request per second, the second request from the same peer waits.
+    assert!(
+        timeout(blocked, router.clone().oneshot(request(1)))
+            .await
+            .is_err()
+    );
+    // Another peer has its own limit, so its first request does not wait.
+    timeout(blocked, router.clone().oneshot(request(2)))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[sim_test]
+async fn pinned_checkpoint_needs_no_pq_certificate() {
+    let chain = make_pq_chain(10, PqCertificates::Stake);
+    let mut signatures = chain.pq_signatures.clone();
+    signatures.remove(&6);
+    let pinned = &chain.checkpoints[6];
+    assert_eq!(pinned.sequence_number, 6);
+    let result = run_pq_sync_with_config(
+        &chain,
+        vec![PqPeer::new(signatures)],
+        StateSyncConfig {
+            require_pq_checkpoint_certificates: Some(true),
+            timeout_ms: Some(500),
+            pinned_checkpoints: vec![(6, *pinned.digest())],
+            ..StateSyncConfig::randomized_for_testing()
+        },
+        PqRun::Jobs(3),
+    )
+    .await;
+
+    assert_eq!(
+        highest_verified(&result.store),
+        chain.checkpoints.last().unwrap().sequence_number
+    );
+    assert!(result.store.get_checkpoint_pq_signatures(6).is_none());
+    assert!(result.store.get_checkpoint_pq_signatures(7).is_some());
+    assert_eq!(result.pq_signature_requests.get(&6), None);
 }
