@@ -126,7 +126,8 @@ pub fn to_sender_signed_transaction_with_multi_signers(
 }
 
 mod zk_login {
-    use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId, ZkLoginInputs};
+    use fastcrypto::traits::ToFromBytes;
+    use fastcrypto_zkp::bn254::zk_login::{JWK, VersionedZkLoginInputs, ZkLoginInputs};
     use shared_crypto::intent::PersonalMessage;
 
     use crate::{crypto::PublicKey, zk_login_util::get_zklogin_inputs};
@@ -137,35 +138,11 @@ mod zk_login {
     pub static SHORT_ADDRESS_SEED: &str =
         "380704556853533152350240698167704405529973457670972223618755249929828551006";
 
-    // Fixed v1 proof (from prover-dev, over a TestIssuer JWT) and a v2 proof (from
-    // prover-dev-v2, over a TestIssuerKey8192 JWT to also cover 8192-bit keys), both with
-    // ephemeral key seed [0; 32], max_epoch 10, and the same address seed. The JWKs they
-    // verify against are pinned alongside, as (JwkId, JWK) JSON pairs.
+    // V1 proof from prover-dev for TestIssuer with seed [0; 32] and max_epoch 10.
     pub const PINNED_V1_PROOF_JSON: &str = r#"{"proofPoints":{"a":["3010136044534492475575413496484577590932720513683681989179363462925612714982","5652552440722407852175866026012563042753395701135168680885840271325003476209","1"],"b":[["4134651808856881772397689190468686413285935393238712522589459332601848471034","20925849764837854473271908435319609501643424506601952398791677633465938999818"],["16706593113195287380129955552431425955520047611810267551522210853347280177225","8975261226848675342214968602342036744422056685641356205140655491003281432470"],["1","0"]],"c":["14516934896859103165306714687867025901326990259356520077875194067697843674675","12419034695817580775970400081639888434145575090674091981609146109263143679873","1"]},"issBase64Details":{"value":"wiaXNzIjoiaHR0cHM6Ly9vYXV0aC5zdWkuaW8iLC","indexMod4":2},"headerBase64":"eyJraWQiOiJzdWkta2V5LWlkIiwidHlwIjoiSldUIiwiYWxnIjoiUlMyNTYifQ"}"#;
-    pub const PINNED_V2_PROOF_JSON: &str = r#"{"proofPoints":{"a":["1196606770525215684005153107144777498805170220097429434831920313045456601201","12179604550391958402064140905626249965332220880273006237147777805794555109178","1"],"b":[["2867422670961812355927424887039874328392132099061053171527677307835826785059","21069121535897658430838519598011013778783748530977557044863095703790014222475"],["7761878561959550140671631078560940566857966745057970629501124515944950252612","11667975399178278610409636317720361296492034026647286314138223981138222684539"],["1","0"]],"c":["7267382401430896840051704748957422679929733654473237280230677867882432265412","8831904029257029836814087286833666048486094475676466814882186711028958151945","1"]},"issBase64Details":{"value":"wiaXNzIjoiaHR0cHM6Ly9qd3QtdGVzdGVyLm15c3RlbmxhYnMuY29tIiw","indexMod4":2},"headerBase64":"eyJraWQiOiJzdWkta2V5LWlkLTgxOTIiLCJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9"}"#;
     pub const PINNED_PROOF_ADDRESS_SEED: &str =
         "1930628255822123795956154519923524356793387287437090556144422698180443693114";
     pub const PINNED_V1_JWK_ID_JSON: &str = r#"{"iss":"https://oauth.sui.io","kid":"sui-key-id"}"#;
-    pub const PINNED_V1_JWK_JSON: &str = r#"{"kty":"RSA","e":"AQAB","n":"wdar6dBP7b88u6o190uXBK4yPS76OxFjiHDPwOyJwJiiAE3YRq8y_pfyQVua9nEasgrPfEBzVoC5QCld8NAC88uvbNKyoLZ6w5KlFjp88q2Sfy7nAzh3I-AnjsL6zl43NZrKep4_Nmb5nJeafcEi6B5MsYYDWW1Nn26O7ob9IWRNWcaTKhOhqDzbiN_66azN-NgaP_uHjlu1xuMV0kRt-luLSTXJS3S2n8PVNCxr3Gr2oViUpP8kSa-0i5vsg3gNtSfBY97AbChwOnyazj_PoaVD6zbEC4L5gvRZJA6vyoAWF_ZumvkwC3fxcFIBnSKMlGzS_Z-bUyQDCQy_BG9AOw","alg":"RS256"}"#;
-    pub const PINNED_V2_JWK_ID_JSON: &str =
-        r#"{"iss":"https://jwt-tester.mystenlabs.com","kid":"sui-key-id-8192"}"#;
-    pub const PINNED_V2_JWK_JSON: &str = r#"{"kty":"RSA","e":"AQAB","n":"lViYJOuLB6EZenCimgyWrwOH_QBEkCZxSIEfcQgP5MrZkRlohbrTAN1YpXGRaqugp9A4mRzCmi9ddXscpRBSsLefdPJJLG8lQZ2qrw6X2-6HD5kDFd6-K7JZS-_GOEfr5xGEDm8_MS_SorbmneKspL0n4MPYWH8qke4OBFCwL6WzGBU9rqDuvhYmafmkvVvOtHIqekBxNrCud7Spv43BHdiBM0V-jUquuNM3oK97i_GVLjGfwrGRpR3tK4nva_ryiHh9Ajs68If7-ZhIoLJ05lRsHJJpqsloiEqlCZwhge9zEMnNkoaIzdQr-xLy0GPnr5W0gikjlSGYiInfx9ITADwK3W33xdOB7npM7lqJY73Njbuw8hBQicU8t0M0gvvWfmh1KDeA5IqffZgue-ka9Jj1nrYmZtd0JimQpPDUiGbLv69gQJZcLVQWf9z6mVC4gNm8VU2OafssnolrvNndC3wIm8AgqzVzn_DIOcMQdhIe8jTF3hu1_6R4Id3KoA5Hb3uI2H86-8RjhSG2wKb3zi44yKSmxEDhzl7i450PQX64JK4ftv5jb9vSw5unpikmVvGlGsuvrqWFuWKBcrcXLgyar8pGvRO8fR9ifDHSj-D2fBiLnhK0-iqsJeU8XnfJhUvKxSjXejwsoQeLqlgq9-PgCDP3dE61fkqGpJ1UZjZ44Q9Vh4YLCPAO6oX8btXSkwreuP5m0UtWgFsc-ynWbt6NYS7JlsMtJNWybM4_auqRdil_cPMwFsUgjocztGLeG304YH-GehmyBJyGKuDIiXL9RfLoZ35jKawrWJb4UqckKWV5kOKeXsXdKtMw96ABFumcnhrzxAsqwshS5a2lT8P7Cdd9g3T1JXI7JM1AnJU9_gPXmJoc3yEFNf-JxEf00URoy2xUusyyxYdTswLJp3NQP4VjrAGwnsp7gHKC-V-mJ21FpQCHsV0JQ-1x-E3du9hkpsjTtGkffetEsV8k9enbkudox7WIlsnPcA8y7aY4lnaBqLLSzaj2GOf4KTN4cRpcPzOmSvgcVVYYQXDjRw45X86P1WJG8UDl6Wkl044tAdQRuIxW8QVzBFWWxeXcoagOBKn1_DV0RKUX9Ud4LLauy81rUNfoAcnolz9nippTBEZA_4OOBvXhdngCYaoZyjAkmYdPhKIkghGhKoVVKiEJ1Ua6nUr3zB9WFlTO9lODeV9h0tgKGtKGu3UBeaRCQSMv9gZK-eGIpcqjsqK_rEf4htdDZUBzfOJ0VtCiFYUUBPiuJNuIf9xQGVDE7qZufK1irvGug8jvWSWzB4pGLP75PnPH7B9axnXrxssaIR90Y3Vr9ih_ptzcfNrwD_wiGHUTy698FHu2fXp51HbSEQ","alg":"RS256"}"#;
-
-    /// Both pinned JWKs, indexed by (iss, kid).
-    pub fn pinned_jwks() -> imbl::HashMap<JwkId, JWK> {
-        [
-            (PINNED_V1_JWK_ID_JSON, PINNED_V1_JWK_JSON),
-            (PINNED_V2_JWK_ID_JSON, PINNED_V2_JWK_JSON),
-        ]
-        .into_iter()
-        .map(|(id, jwk)| {
-            (
-                serde_json::from_str(id).unwrap(),
-                serde_json::from_str(jwk).unwrap(),
-            )
-        })
-        .collect()
-    }
 
     pub fn load_test_vectors(path: &str) -> Vec<(SuiKeyPair, PublicKey, ZkLoginInputs)> {
         // read in test files that has a list of matching zklogin_inputs and its ephemeral private keys.
@@ -182,6 +159,37 @@ mod zk_login {
         }
         res
     }
+    /// V2 fixture and matching ephemeral signer from fastcrypto and the Rust SDK.
+    pub fn load_zklogin_v2_test_vector() -> (SuiKeyPair, PublicKey, VersionedZkLoginInputs, JWK) {
+        #[derive(Deserialize)]
+        struct TestVector {
+            response: sui_sdk_types::ZkLoginInputsV2,
+            jwk: JWK,
+        }
+
+        let fixture: TestVector =
+            serde_json::from_str(include_str!("zklogin_v2_test_vector.json")).unwrap();
+        let inputs: VersionedZkLoginInputs =
+            bcs::from_bytes(fixture.response.zkp_bundle_bcs()).unwrap();
+        let key = SuiKeyPair::Ed25519(
+            Ed25519KeyPair::from_bytes(&[
+                155, 244, 154, 106, 7, 85, 249, 83, 129, 31, 206, 18, 95, 38, 131, 213, 4, 41, 195,
+                187, 73, 224, 116, 20, 126, 0, 137, 165, 46, 174, 21, 95,
+            ])
+            .unwrap(),
+        );
+        let (iss, _) = inputs.parse_iss_and_kid().unwrap();
+        let id = sui_sdk_types::ZkLoginPublicIdentifierV2::new(
+            iss,
+            *inputs.address_seed_sha256(),
+            sui_sdk_types::ZkLoginSecondSignatureKind::None,
+        )
+        .unwrap();
+        let public_key =
+            PublicKey::ZkLoginV2(sui_sdk_types::VersionedZkLoginPublicIdentifier::V2(id).into());
+        (key, public_key, inputs, fixture.jwk)
+    }
+
     pub fn get_one_zklogin_inputs(path: &str) -> String {
         let file = std::fs::File::open(path).expect("Unable to open file");
 
@@ -316,3 +324,143 @@ mod zk_login {
     }
 }
 pub use zk_login::*;
+
+#[cfg(any(test, feature = "testing"))]
+mod guardian {
+    use super::*;
+    use crate::crypto::PublicKey;
+    use crate::zklogin_guardian::GuardianSnapshot;
+
+    /// A guardian for the pinned V2 proof. The statement is independent of the transaction.
+    pub struct TestZkLoginGuardian {
+        pub index: u8,
+        pub key: Vec<u8>,
+        pub user_pk: PublicKey,
+        pub signature: sui_sdk_types::Secp384r1Signature,
+    }
+
+    impl TestZkLoginGuardian {
+        pub fn new(index: u8) -> Self {
+            use fastcrypto::secp384r1::{Secp384r1KeyPair, Secp384r1Signature};
+            use fastcrypto::traits::Signer as _;
+            use sui_sdk_types::{
+                VersionedZkLoginPublicIdentifier, ZkLoginGuardianStatement,
+                ZkLoginPublicIdentifierV2, ZkLoginSecondSignatureKind,
+            };
+
+            let (user, _, inputs, jwk) = load_zklogin_v2_test_vector();
+            let (iss, _) = inputs.parse_iss_and_kid().unwrap();
+            let guardian = Secp384r1KeyPair::generate(&mut StdRng::from_seed([index; 32]));
+            let mut key = vec![SignatureScheme::Secp384r1.flag()];
+            key.extend_from_slice(guardian.public().as_ref());
+            let eph = user.public();
+            let statement = ZkLoginGuardianStatement {
+                eph_pk_hash: DefaultHash::digest([&[eph.flag()][..], eph.as_ref()].concat()).digest,
+                max_epoch: inputs.max_epoch(),
+                address_seed: *inputs.address_seed_sha256(),
+                iss: &iss,
+                modulus: &jwk.decode_modulus_v2().unwrap(),
+            }
+            .to_bytes()
+            .unwrap();
+            let sig: Secp384r1Signature = guardian.sign(&statement);
+            let id = ZkLoginPublicIdentifierV2::new(
+                iss,
+                *inputs.address_seed_sha256(),
+                ZkLoginSecondSignatureKind::EnokiEnclave,
+            )
+            .unwrap();
+            Self {
+                index,
+                key,
+                user_pk: PublicKey::ZkLoginV2(VersionedZkLoginPublicIdentifier::V2(id).into()),
+                signature: sui_sdk_types::Secp384r1Signature::from_bytes(sig.as_ref()).unwrap(),
+            }
+        }
+
+        pub fn snapshot(&self) -> GuardianSnapshot {
+            let mut keys = vec![None; 128];
+            keys[self.index as usize] = Some(self.key.clone());
+            GuardianSnapshot {
+                active_enclave_public_keys: keys,
+            }
+        }
+
+        pub fn sign(&self, tx: &TransactionData) -> GenericSignature {
+            self.sign_intent(&IntentMessage::new(Intent::sui_transaction(), tx))
+        }
+
+        pub fn sign_intent<T: serde::Serialize>(
+            &self,
+            intent: &IntentMessage<T>,
+        ) -> GenericSignature {
+            use crate::zk_login_authenticator::ZkLoginWithEnclave;
+            use sui_sdk_types::{
+                IndexedSignature, VersionedEnclaveSignature, ZkLoginSecondSignature,
+            };
+
+            let (user, _, inputs, _) = load_zklogin_v2_test_vector();
+            let enclave = VersionedEnclaveSignature::EnclaveSignatureV0 {
+                index: self.index,
+                sig: IndexedSignature::P384 {
+                    sig: self.signature,
+                },
+            };
+            ZkLoginWithEnclave::with_second_signature(
+                inputs,
+                Signature::new_secure(intent, &user),
+                ZkLoginSecondSignature::EnokiEnclave(enclave),
+            )
+            .unwrap()
+            .into()
+        }
+    }
+
+    /// Seed the registry wrapper and its version-1 dynamic field without a Nitro attestation.
+    pub fn guardian_test_objects(keys: &[Option<Vec<u8>>], version: u64) -> [Object; 2] {
+        use crate::base_types::SequenceNumber;
+        use crate::digests::TransactionDigest;
+        use crate::dynamic_field::DynamicFieldInfo;
+        use crate::object::{MoveObject, OBJECT_START_VERSION, Owner};
+        use crate::zklogin_guardian::{guardian_field_id, guardian_object_id};
+        use move_core_types::language_storage::{StructTag, TypeTag};
+
+        let id = guardian_object_id();
+        let inner = "0x2::zklogin_guardian::ZkLoginGuardianStateV1"
+            .parse()
+            .unwrap();
+        let object = |tag: StructTag, bytes: Vec<u8>, owner| {
+            // SAFETY: Neither the shared registry nor a dynamic field has public transfer.
+            let data = unsafe {
+                MoveObject::new_from_execution_with_limit(
+                    tag.into(),
+                    false,
+                    SequenceNumber::from_u64(version),
+                    bytes,
+                    u64::MAX,
+                )
+                .unwrap()
+            };
+            Object::new_move(data, owner, TransactionDigest::genesis_marker())
+        };
+        [
+            object(
+                "0x2::zklogin_guardian::ZkLoginGuardianState"
+                    .parse()
+                    .unwrap(),
+                bcs::to_bytes(&(id, 1u64)).unwrap(),
+                Owner::Shared {
+                    initial_shared_version: OBJECT_START_VERSION,
+                },
+            ),
+            object(
+                DynamicFieldInfo::dynamic_field_type(TypeTag::U64, inner),
+                bcs::to_bytes(&(guardian_field_id(), 1u64, keys)).unwrap(),
+                Owner::ObjectOwner(id.into()),
+            ),
+        ]
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub use guardian::{TestZkLoginGuardian, guardian_test_objects};

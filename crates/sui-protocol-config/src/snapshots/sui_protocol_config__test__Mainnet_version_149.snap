@@ -69,6 +69,7 @@ feature_flags:
   consensus_network: Tonic
   correct_gas_payment_limit_check: true
   zklogin_max_epoch_upper_bound_delta: 30
+  zklogin_v2_max_epoch_upper_bound_delta: 7
   mysticeti_leader_scoring_and_schedule: true
   reshare_at_same_initial_version: true
   resolve_abort_locations_to_package_id: true

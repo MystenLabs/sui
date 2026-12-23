@@ -25,7 +25,7 @@ use crate::crypto::{
     SuiSignatureInner, ToFromBytes, default_hash,
 };
 use crate::digests::{AdditionalConsensusStateDigest, SenderSignedDataDigest};
-use crate::digests::{ChainIdentifier, ConsensusCommitDigest};
+use crate::digests::{ChainIdentifier, ConsensusCommitDigest, ZkLoginGuardianKeysDigest};
 use crate::execution::{ExecutionTimeObservationKey, SharedInput};
 use crate::funds_accumulator::{FUNDS_ACCUMULATOR_MODULE_NAME, WITHDRAWAL_SPLIT_FUNC_NAME};
 use crate::gas::minimum_gas_budget;
@@ -4489,14 +4489,18 @@ impl SenderSignedData {
         &mut self.inner_mut().tx_signatures
     }
 
-    /// Includes alias_versions to ensure cache invalidation when aliases change.
-    pub fn full_message_digest_with_alias_versions(
+    /// Bind cached verification to the aliases and guardian keys used by this transaction.
+    pub fn full_message_digest_with_claims(
         &self,
-        alias_versions: &Vec<(SuiAddress, Option<SequenceNumber>)>,
+        alias_versions: &[(SuiAddress, Option<SequenceNumber>)],
+        guardian_keys: Option<ZkLoginGuardianKeysDigest>,
     ) -> SenderSignedDataDigest {
         let mut digest = DefaultHash::default();
         bcs::serialize_into(&mut digest, self).expect("serialization should not fail");
         bcs::serialize_into(&mut digest, alias_versions).expect("serialization should not fail");
+        if let Some(keys) = guardian_keys {
+            digest.update(keys.inner());
+        }
         let hash = digest.finalize();
         SenderSignedDataDigest::new(hash.into())
     }
@@ -4507,6 +4511,12 @@ impl SenderSignedData {
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
         for sig in &self.inner().tx_signatures {
+            if !config.zklogin_v2_auth() && sig.uses_zklogin_v2() {
+                return Err(UserInputError::Unsupported(
+                    "zkLogin v2 is not enabled on this network".into(),
+                )
+                .into());
+            }
             match sig {
                 GenericSignature::MultiSig(multisig) => {
                     if !config.upgraded_multisig_supported() {
@@ -4534,6 +4544,7 @@ impl SenderSignedData {
                         .into());
                     }
                 }
+                GenericSignature::VersionedZkLoginAuthenticator(_) => {}
                 GenericSignature::PasskeyAuthenticator(_) => {
                     if !config.passkey_auth() {
                         return Err(SuiErrorKind::UserInputError {
@@ -4557,6 +4568,12 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::MultiSigLegacy(multisig) => {
+                    if multisig.uses_zklogin_v2() {
+                        return Err(UserInputError::Unsupported(
+                            "zkLogin v2 is not supported in the legacy multisig format".into(),
+                        )
+                        .into());
+                    }
                     if multisig.uses_mldsa65() {
                         if !config.mldsa65_auth() {
                             return Err(mldsa65_multisig_unsupported());
@@ -5256,6 +5273,8 @@ pub enum TransactionClaim {
     /// Length must equal the number of `required_signers`. Each element maps the corresponding
     /// signer to the signature index and alias object version (if any) used to verify it.
     AddressAliasesV2(#[serde(with = "nonempty_as_vec")] NonEmpty<(u8, Option<SequenceNumber>)>),
+    /// Digest of the distinct guardian slots and flagged public keys used by this transaction.
+    ZkLoginGuardianKeysDigest(ZkLoginGuardianKeysDigest),
 }
 
 /// A transaction with attached claims that have been verified by voting validators.
@@ -5312,6 +5331,20 @@ impl<T> TransactionWithClaims<T> {
                 _ => None,
             })
             .cloned()
+    }
+
+    pub fn guardian_keys_digest(&self) -> SuiResult<Option<ZkLoginGuardianKeysDigest>> {
+        let mut digest = None;
+        for claim in &self.claims {
+            if let TransactionClaim::ZkLoginGuardianKeysDigest(keys) = claim
+                && digest.replace(*keys).is_some()
+            {
+                return Err(
+                    SuiErrorKind::InvalidRequest("duplicate guardian keys claim".into()).into(),
+                );
+            }
+        }
+        Ok(digest)
     }
 
     /// Get the immutable input objects claim. Returns empty vector if not present.

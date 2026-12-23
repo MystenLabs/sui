@@ -1,0 +1,14 @@
+{
+  "ephemeralPublicKey": "ALnG7hYw7z5xEUSmSNsGu7IoT3J0z77lP/zuUDzBpJIA",
+  "issuer": "https://oauth.sui.io",
+  "jwk": {
+    "kid": "sui-key-id",
+    "kty": "RSA",
+    "e": "AQAB",
+    "n": "wdar6dBP7b88u6o190uXBK4yPS76OxFjiHDPwOyJwJiiAE3YRq8y_pfyQVua9nEasgrPfEBzVoC5QCld8NAC88uvbNKyoLZ6w5KlFjp88q2Sfy7nAzh3I-AnjsL6zl43NZrKep4_Nmb5nJeafcEi6B5MsYYDWW1Nn26O7ob9IWRNWcaTKhOhqDzbiN_66azN-NgaP_uHjlu1xuMV0kRt-luLSTXJS3S2n8PVNCxr3Gr2oViUpP8kSa-0i5vsg3gNtSfBY97AbChwOnyazj_PoaVD6zbEC4L5gvRZJA6vyoAWF_ZumvkwC3fxcFIBnSKMlGzS_Z-bUyQDCQy_BG9AOw",
+    "alg": "RS256"
+  },
+  "response": {
+    "zkpBundleBcs": "AGsINwmxd627Wzz1TQPx5Tgnb6eqd4CQzxRbR+DX6oSBjLYv/g4lSlYL13otHXVSsoTtvxtXzcs16Z1hEYBSGyaaG9nbTgznkQLIhgGoA5N9BdrGJla+69o33cPutMXFi4578d+5+vq1vgeAr9kC00iB4hdWYifghe3lkSqdvz+SHSJpc3MiOiJodHRwczovL29hdXRoLnN1aS5pbyIsLnsia2lkIjoic3VpLWtleS1pZCIsInR5cCI6IkpXVCIsImFsZyI6IlJTMjU2In080QojCqcqqF92r7pjeFpGwz78TbY/HORiHQ4x8EYW5woAAAAAAAAA"
+  }
+}

@@ -1925,5 +1925,47 @@ ZkLoginSignature.inputs
 ZkLoginSignature.jwkId
   => {}
 
+ZkLoginV2Inputs.compressedProof
+  => {}
+
+ZkLoginV2Inputs.extIssAscii
+  => {}
+
+ZkLoginV2Inputs.headerJson
+  => {}
+
+ZkLoginV2Inputs.addressSeedSha256
+  => {}
+
+ZkLoginV2PublicIdentifier.iss
+  => {}
+
+ZkLoginV2PublicIdentifier.addressSeedSha256
+  => {}
+
+ZkLoginV2PublicIdentifier.secondSignatureKind
+  => {}
+
+ZkLoginV2Signature.maxEpoch
+  => {}
+
+ZkLoginV2Signature.signature
+  => {}
+
+ZkLoginV2Signature.publicIdentifier
+  => {}
+
+ZkLoginV2Signature.jwkId
+  => {}
+
+ZkLoginV2Signature.keyIndex
+  => {}
+
+ZkLoginV2Signature.zkpBundleBcs
+  => {}
+
+ZkLoginV2Signature.inputs
+  => {}
+
 ZkLoginVerifyResult.success
   => {}

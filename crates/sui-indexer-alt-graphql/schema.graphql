@@ -3119,7 +3119,7 @@ type MultisigMember {
 """
 A multisig member's public key, varying by scheme.
 """
-union MultisigMemberPublicKey = Ed25519PublicKey | Secp256K1PublicKey | Secp256R1PublicKey | PasskeyPublicKey | ZkLoginPublicIdentifier | MlDsa65PublicKey | Secp384R1PublicKey
+union MultisigMemberPublicKey = Ed25519PublicKey | Secp256K1PublicKey | Secp256R1PublicKey | PasskeyPublicKey | ZkLoginPublicIdentifier | ZkLoginV2PublicIdentifier | MlDsa65PublicKey | Secp384R1PublicKey
 
 """
 An aggregated multisig signature.
@@ -4389,7 +4389,7 @@ type SharedInput {
 """
 The structured details of a signature, varying by scheme.
 """
-union SignatureScheme = Ed25519Signature | Secp256K1Signature | Secp256R1Signature | MultisigSignature | ZkLoginSignature | PasskeySignature | MlDsa65Signature | Secp384R1Signature
+union SignatureScheme = Ed25519Signature | Secp256K1Signature | Secp256R1Signature | MultisigSignature | ZkLoginSignature | PasskeySignature | MlDsa65Signature | Secp384R1Signature | ZkLoginV2Signature
 
 """
 The result of signature verification.
@@ -5119,6 +5119,14 @@ type ZkLoginPublicIdentifier {
 	iss: String
 }
 
+"""
+Second signer committed to by a zkLogin V2 address.
+"""
+enum ZkLoginSecondSignatureKind {
+	NONE
+	ENOKI_ENCLAVE
+}
+
 type ZkLoginSignature {
 	"""
 	The zkLogin inputs including proof, claim details, and JWT header.
@@ -5140,6 +5148,77 @@ type ZkLoginSignature {
 	The inner user signature (ed25519/secp256k1/secp256r1).
 	"""
 	signature: SignatureScheme
+}
+
+"""
+The zkLogin V2 proof inputs.
+"""
+type ZkLoginV2Inputs {
+	"""
+	The 32-byte SHA-256 address seed as a 0x-prefixed hexadecimal string.
+	"""
+	addressSeedSha256: String
+	"""
+	The compressed zero-knowledge proof, encoded as Base64.
+	"""
+	compressedProof: Base64
+	"""
+	The extended issuer claim in ASCII.
+	"""
+	extIssAscii: String
+	"""
+	The JWT header as a JSON string.
+	"""
+	headerJson: String
+}
+
+"""
+A zkLogin V2 public identifier.
+"""
+type ZkLoginV2PublicIdentifier {
+	"""
+	The 32-byte SHA-256 address seed as a 0x-prefixed hexadecimal string.
+	"""
+	addressSeedSha256: String
+	"""
+	The OAuth provider issuer string.
+	"""
+	iss: String
+	"""
+	The second signer required by the V2 address.
+	"""
+	secondSignatureKind: ZkLoginSecondSignatureKind
+}
+
+type ZkLoginV2Signature {
+	"""
+	The zkLogin V2 proof inputs.
+	"""
+	inputs: ZkLoginV2Inputs
+	"""
+	The JWK identifier used to verify the zkLogin proof.
+	"""
+	jwkId: ZkLoginJwkId
+	"""
+	Guardian slot used for this signature, if present.
+	"""
+	keyIndex: Int
+	"""
+	The maximum epoch for which this signature is valid.
+	"""
+	maxEpoch: UInt53
+	"""
+	The issuer, address seed and second signer committed to by the V2 address.
+	"""
+	publicIdentifier: ZkLoginV2PublicIdentifier
+	"""
+	The inner user signature.
+	"""
+	signature: SignatureScheme
+	"""
+	The Base64-encoded BCS proof bundle, including its version and maximum epoch.
+	"""
+	zkpBundleBcs: Base64
 }
 
 """

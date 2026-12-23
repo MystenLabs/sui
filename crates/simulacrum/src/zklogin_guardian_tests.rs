@@ -11,6 +11,7 @@ use sui_types::crypto::{deterministic_random_account_key, get_key_pair_from_rng}
 use sui_types::execution_status::ExecutionErrorKind;
 use sui_types::nitro_attestation::parse_nitro_attestation;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability};
+use sui_types::zklogin_guardian::{GuardianSnapshot, guardian_object_id};
 use sui_types::{SUI_FRAMEWORK_PACKAGE_ID, SUI_SYSTEM_PACKAGE_ID};
 
 use super::*;
@@ -295,6 +296,10 @@ fn setup_registry(
     timestamp_ms: u64,
 ) -> (Simulacrum<StdRng>, ObjectArg) {
     let mut sim = setup_sim(accounts, timestamp_ms);
+    assert!(matches!(
+        GuardianSnapshot::load(sim.store()).unwrap_err().as_inner(),
+        sui_types::error::SuiErrorKind::InvalidSignature { .. }
+    ));
     let created = create_registry(&mut sim, key);
     created.status().unwrap();
     let (id, initial_shared_version) = created
@@ -365,11 +370,10 @@ fn expected_keys(occupied: &[(usize, &[u8])]) -> Vec<Option<Vec<u8>>> {
 }
 
 fn active_enclave_keys(sim: &Simulacrum<StdRng>, registry: ObjectArg) -> Vec<Option<Vec<u8>>> {
-    let state = SimulatorStore::get_object(sim.store(), &registry.id()).unwrap();
-    let (id, version): (ObjectID, u64) =
-        bcs::from_bytes(state.data.try_as_move().unwrap().contents()).unwrap();
-    assert_eq!(version, 1);
-    sui_types::dynamic_field::get_dynamic_field_from_store(sim.store(), id, &version).unwrap()
+    assert_eq!(registry.id(), guardian_object_id());
+    GuardianSnapshot::load(sim.store())
+        .unwrap()
+        .active_enclave_public_keys
 }
 
 fn set_policy(sim: &mut Simulacrum<StdRng>, operator: SuiAddress, approved_pcrs: PcrMeasurements) {

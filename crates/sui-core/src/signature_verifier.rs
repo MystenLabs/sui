@@ -11,16 +11,17 @@ use nonempty::NonEmpty;
 use parking_lot::RwLock;
 use prometheus::{IntCounter, Registry, register_int_counter_with_registry};
 use shared_crypto::intent::Intent;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use sui_types::address_alias;
 use sui_types::base_types::{SequenceNumber, SuiAddress};
-use sui_types::digests::SenderSignedDataDigest;
-use sui_types::digests::ZKLoginInputsDigest;
+use sui_types::digests::{SenderSignedDataDigest, ZKLoginInputsDigest, ZkLoginGuardianKeysDigest};
 use sui_types::signature_verification::{
     VerifiedDigestCache, verify_sender_signed_data_message_signatures,
 };
 use sui_types::storage::ObjectStore;
 use sui_types::transaction::{SenderSignedData, TransactionDataAPI};
+use sui_types::zklogin_guardian::GuardianSnapshot;
 use sui_types::{
     committee::Committee,
     crypto::{AuthoritySignInfoTrait, VerificationObligation},
@@ -30,6 +31,12 @@ use sui_types::{
     signature::VerifyParams,
 };
 use tracing::debug;
+
+pub struct VerifiedSignatureClaims {
+    /// Signature index and alias object version for each required signer, in signer order.
+    pub aliases: NonEmpty<(u8, Option<SequenceNumber>)>,
+    pub guardian_keys_digest: Option<ZkLoginGuardianKeysDigest>,
+}
 
 /// Verifies signatures in ways that are faster than verifying each signature individually.
 /// - BLS signatures (checkpoints) - batch verification.
@@ -63,6 +70,7 @@ struct ZkLoginParams {
     pub supported_providers: Vec<OIDCProvider>,
     /// The environment (prod/test) the code runs in. It decides which verifying key to use in fastcrypto.
     pub env: ZkLoginEnv,
+    pub zklogin_v2_auth: bool,
     /// Flag to determine whether legacy address (derived from padded address seed) should be verified.
     pub verify_legacy_zklogin_address: bool,
     // Flag to determine whether zkLogin inside multisig is accepted.
@@ -76,6 +84,8 @@ struct ZkLoginParams {
     pub accept_secp384r1: bool,
     /// Value that sets the upper bound for max_epoch in zkLogin signature.
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
+    /// Value that sets the upper bound for max_epoch in zkLogin V2 signature.
+    pub zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
     /// Flag to determine whether additional multisig checks are performed.
     pub additional_multisig_checks: bool,
     /// Flag to determine whether additional zkLogin public identifier structure is validated.
@@ -94,12 +104,14 @@ impl SignatureVerifier {
         metrics: Arc<SignatureVerifierMetrics>,
         supported_providers: Vec<OIDCProvider>,
         zklogin_env: ZkLoginEnv,
+        zklogin_v2_auth: bool,
         verify_legacy_zklogin_address: bool,
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,
         accept_mldsa65_in_multisig: bool,
         accept_secp384r1: bool,
         zklogin_max_epoch_upper_bound_delta: Option<u64>,
+        zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
         additional_multisig_checks: bool,
         validate_zklogin_public_identifier: bool,
         secp256r1_strict_public_keys: bool,
@@ -125,12 +137,14 @@ impl SignatureVerifier {
             zk_login_params: ZkLoginParams {
                 supported_providers,
                 env: zklogin_env,
+                zklogin_v2_auth,
                 verify_legacy_zklogin_address,
                 accept_zklogin_in_multisig,
                 accept_passkey_in_multisig,
                 accept_mldsa65_in_multisig,
                 accept_secp384r1,
                 zklogin_max_epoch_upper_bound_delta,
+                zklogin_v2_max_epoch_upper_bound_delta,
                 additional_multisig_checks,
                 validate_zklogin_public_identifier,
                 secp256r1_strict_public_keys,
@@ -163,12 +177,10 @@ impl SignatureVerifier {
         self.jwks.read().clone()
     }
 
-    // For each required signer in the transaction, returns the signature index and
-    // version of the AddressAliases object used to verify it.
-    pub fn verify_tx_with_current_aliases(
+    pub fn verify_tx_with_claims(
         &self,
         signed_tx: &SenderSignedData,
-    ) -> SuiResult<NonEmpty<(u8, Option<SequenceNumber>)>> {
+    ) -> SuiResult<VerifiedSignatureClaims> {
         let mut alias_versions_by_signer = Vec::new();
         let mut aliases = Vec::new();
 
@@ -203,8 +215,22 @@ impl SignatureVerifier {
             }
         }
 
-        // Verify and get the signature indices for each required signer.
-        let sig_indices = self.verify_tx(signed_tx, &alias_versions_by_signer, aliases)?;
+        // Resolve every referenced key before any cache hit, from the same snapshot
+        // that will be used for signature verification on a miss.
+        let mut indices = BTreeSet::new();
+        for signature in signed_tx.tx_signatures() {
+            signature.collect_guardian_indices(&mut indices)?;
+        }
+        let (guardian, guardian_keys) = if indices.is_empty() {
+            (None, None)
+        } else {
+            let snapshot = GuardianSnapshot::load(&self.object_store)?;
+            let digest = snapshot.keys_digest(&indices)?;
+            (Some(snapshot), Some(digest))
+        };
+        let cache_key =
+            signed_tx.full_message_digest_with_claims(&alias_versions_by_signer, guardian_keys);
+        let sig_indices = self.verify_tx(signed_tx, cache_key, aliases, guardian)?;
 
         // Combine signature indices with alias versions.
         let result: Vec<(u8, Option<SequenceNumber>)> = sig_indices
@@ -212,12 +238,21 @@ impl SignatureVerifier {
             .zip_eq(alias_versions_by_signer.into_iter().map(|(_, seq)| seq))
             .collect();
 
-        Ok(NonEmpty::from_vec(result).expect("must have at least one required_signer"))
+        Ok(VerifiedSignatureClaims {
+            aliases: NonEmpty::from_vec(result).expect("must have at least one required_signer"),
+            guardian_keys_digest: guardian_keys,
+        })
     }
 
     pub fn verify_tx_require_no_aliases(&self, signed_tx: &SenderSignedData) -> SuiResult {
-        let current_aliases = self.verify_tx_with_current_aliases(signed_tx)?;
-        for (_, version) in current_aliases {
+        let claims = self.verify_tx_with_claims(signed_tx)?;
+        if claims.guardian_keys_digest.is_some() {
+            return Err(SuiErrorKind::InvalidRequest(
+                "guardian signature requires a consensus claim".into(),
+            )
+            .into());
+        }
+        for (_, version) in claims.aliases {
             if version.is_some() {
                 return Err(SuiErrorKind::AliasesChanged.into());
             }
@@ -228,17 +263,16 @@ impl SignatureVerifier {
     fn verify_tx(
         &self,
         signed_tx: &SenderSignedData,
-        alias_versions: &Vec<(SuiAddress, Option<SequenceNumber>)>,
+        digest: SenderSignedDataDigest,
         aliased_addresses: Vec<(SuiAddress, NonEmpty<SuiAddress>)>,
+        guardian: Option<GuardianSnapshot>,
     ) -> SuiResult<Vec<u8>> {
-        let digest = signed_tx.full_message_digest_with_alias_versions(alias_versions);
-
         if let Some(indices) = self.signed_data_cache.get_cached(&digest) {
             return Ok(indices);
         }
 
         let jwks = self.jwks.read().clone();
-        let verify_params = VerifyParams::new(
+        let mut verify_params = VerifyParams::new(
             jwks,
             self.zk_login_params.supported_providers.clone(),
             self.zk_login_params.env,
@@ -249,10 +283,15 @@ impl SignatureVerifier {
             self.zk_login_params.additional_multisig_checks,
             self.zk_login_params.validate_zklogin_public_identifier,
         )
+        .with_zklogin_v2_auth(self.zk_login_params.zklogin_v2_auth)
+        .with_zklogin_v2_max_epoch_upper_bound_delta(
+            self.zk_login_params.zklogin_v2_max_epoch_upper_bound_delta,
+        )
         .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
         .with_secp384r1(self.zk_login_params.accept_secp384r1)
         .with_secp256r1_strict_public_keys(self.zk_login_params.secp256r1_strict_public_keys)
         .with_strict_multisig_signature_count(self.zk_login_params.strict_multisig_signature_count);
+        verify_params.guardian = guardian;
         let indices = verify_sender_signed_data_message_signatures(
             signed_tx,
             self.committee.epoch(),
