@@ -145,6 +145,7 @@ fn compressed_signature_to_scheme(sig: &CompressedSignature) -> Option<Signature
                 .ok()
                 .map(|native| SignatureScheme::ZkLogin(ZkLoginSignature { native }))
         }
+        CompressedSignature::ZkLoginV2(_) => None,
         CompressedSignature::Passkey(b) => {
             bcs::from_bytes::<sui_types::passkey_authenticator::PasskeyAuthenticator>(&b.0)
                 .ok()
@@ -204,6 +205,7 @@ impl From<&PublicKey> for MultisigMemberPublicKey {
                         .unwrap_or_default(),
                 )
             }
+            PublicKey::ZkLoginV2(_) => MultisigMemberPublicKey::ZkLogin(Default::default()),
             PublicKey::MLDSA65(_) => MultisigMemberPublicKey::MlDsa65(MlDsa65PublicKey {
                 bytes: Some(Base64(pk.as_ref().to_vec())),
             }),

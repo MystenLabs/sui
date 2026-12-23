@@ -63,6 +63,7 @@ struct ZkLoginParams {
     pub supported_providers: Vec<OIDCProvider>,
     /// The environment (prod/test) the code runs in. It decides which verifying key to use in fastcrypto.
     pub env: ZkLoginEnv,
+    pub zklogin_v2_auth: bool,
     /// Flag to determine whether legacy address (derived from padded address seed) should be verified.
     pub verify_legacy_zklogin_address: bool,
     // Flag to determine whether zkLogin inside multisig is accepted.
@@ -76,6 +77,8 @@ struct ZkLoginParams {
     pub accept_secp384r1: bool,
     /// Value that sets the upper bound for max_epoch in zkLogin signature.
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
+    /// Value that sets the upper bound for max_epoch in zkLogin V2 signature.
+    pub zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
     /// Flag to determine whether additional multisig checks are performed.
     pub additional_multisig_checks: bool,
     /// Flag to determine whether additional zkLogin public identifier structure is validated.
@@ -94,12 +97,14 @@ impl SignatureVerifier {
         metrics: Arc<SignatureVerifierMetrics>,
         supported_providers: Vec<OIDCProvider>,
         zklogin_env: ZkLoginEnv,
+        zklogin_v2_auth: bool,
         verify_legacy_zklogin_address: bool,
         accept_zklogin_in_multisig: bool,
         accept_passkey_in_multisig: bool,
         accept_mldsa65_in_multisig: bool,
         accept_secp384r1: bool,
         zklogin_max_epoch_upper_bound_delta: Option<u64>,
+        zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
         additional_multisig_checks: bool,
         validate_zklogin_public_identifier: bool,
         secp256r1_strict_public_keys: bool,
@@ -125,12 +130,14 @@ impl SignatureVerifier {
             zk_login_params: ZkLoginParams {
                 supported_providers,
                 env: zklogin_env,
+                zklogin_v2_auth,
                 verify_legacy_zklogin_address,
                 accept_zklogin_in_multisig,
                 accept_passkey_in_multisig,
                 accept_mldsa65_in_multisig,
                 accept_secp384r1,
                 zklogin_max_epoch_upper_bound_delta,
+                zklogin_v2_max_epoch_upper_bound_delta,
                 additional_multisig_checks,
                 validate_zklogin_public_identifier,
                 secp256r1_strict_public_keys,
@@ -248,6 +255,10 @@ impl SignatureVerifier {
             self.zk_login_params.zklogin_max_epoch_upper_bound_delta,
             self.zk_login_params.additional_multisig_checks,
             self.zk_login_params.validate_zklogin_public_identifier,
+        )
+        .with_zklogin_v2_auth(self.zk_login_params.zklogin_v2_auth)
+        .with_zklogin_v2_max_epoch_upper_bound_delta(
+            self.zk_login_params.zklogin_v2_max_epoch_upper_bound_delta,
         )
         .with_mldsa65_in_multisig(self.zk_login_params.accept_mldsa65_in_multisig)
         .with_secp384r1(self.zk_login_params.accept_secp384r1)

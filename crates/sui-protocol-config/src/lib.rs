@@ -471,6 +471,9 @@ const MAINNET_USDB: &str =
 //              Enable secp384r1 account signatures on devnet.
 //              Allow a network-specific zkLogin guardian policy with a devnet policy.
 // Version 149: Sign consensus blocks with Ed25519 + FN-DSA-512 worker keys on devnet.
+//              Enable versioned zkLogin V2 authenticators on devnet, set the V2 max_epoch
+//              upper-bound delta to 7, and reset the deprecated zklogin_circuit_mode to 0 on
+//              devnet.
 
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
@@ -633,7 +636,7 @@ struct FeatureFlags {
     // Enable zklogin auth
     #[serde(skip_serializing_if = "is_false")]
     zklogin_auth: bool,
-    // DEPRECATED: zkLogin V1 now verifies V1 proofs only, and V2 will use a standalone
+    // DEPRECATED: zkLogin V1 now verifies V1 proofs only, and V2 uses a standalone
     // authenticator. Kept for historical protocol config snapshots.
     #[serde(skip_serializing_if = "is_zero")]
     zklogin_circuit_mode: u64,
@@ -823,6 +826,13 @@ struct FeatureFlags {
     // Set the upper bound allowed for max_epoch in zklogin signature.
     #[serde(skip_serializing_if = "Option::is_none")]
     zklogin_max_epoch_upper_bound_delta: Option<u64>,
+
+    // Enable versioned zkLogin authenticators (flag 0x08).
+    #[serde(skip_serializing_if = "is_false")]
+    zklogin_v2_auth: bool,
+    // Set the upper bound allowed for max_epoch in zklogin v2 signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zklogin_v2_max_epoch_upper_bound_delta: Option<u64>,
 
     // Controls leader scoring & schedule change in Mysticeti consensus.
     #[serde(skip_serializing_if = "is_false")]
@@ -2729,6 +2739,10 @@ impl ProtocolConfig {
 
     pub fn zklogin_max_epoch_upper_bound_delta(&self) -> Option<u64> {
         self.feature_flags.zklogin_max_epoch_upper_bound_delta
+    }
+
+    pub fn zklogin_v2_max_epoch_upper_bound_delta(&self) -> Option<u64> {
+        self.feature_flags.zklogin_v2_max_epoch_upper_bound_delta
     }
 
     pub fn enable_allowances(&self) -> bool {
@@ -5391,8 +5405,11 @@ impl ProtocolConfig {
                     cfg.gasless_max_tx_size_bytes = Some(8 * 1024);
                 }
                 149 => {
+                    cfg.feature_flags.zklogin_v2_max_epoch_upper_bound_delta = Some(7);
                     if chain != Chain::Mainnet && chain != Chain::Testnet {
                         cfg.feature_flags.consensus_pq_block_signatures = true;
+                        cfg.feature_flags.zklogin_circuit_mode = 0;
+                        cfg.feature_flags.zklogin_v2_auth = true;
                     }
                 }
                 // Use this template when making changes:
@@ -5677,6 +5694,10 @@ impl ProtocolConfig {
         self.feature_flags.zklogin_max_epoch_upper_bound_delta = val
     }
 
+    pub fn set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(&mut self, val: Option<u64>) {
+        self.feature_flags.zklogin_v2_max_epoch_upper_bound_delta = val
+    }
+
     pub fn set_mysticeti_num_leaders_per_round_for_testing(&mut self, val: Option<usize>) {
         self.feature_flags.mysticeti_num_leaders_per_round = val;
     }
@@ -5935,10 +5956,17 @@ mod test {
             assert!(v147.zklogin_guardian_policy().is_none());
 
             let v148 = ProtocolConfig::get_for_version(ProtocolVersion::new(148), chain);
+            assert!(!v148.zklogin_v2_auth());
+            assert_eq!(v148.zklogin_v2_max_epoch_upper_bound_delta(), None);
             assert_eq!(
                 v148.zklogin_guardian_policy().is_some(),
                 chain == Chain::Unknown
             );
+
+            let v149 = ProtocolConfig::get_for_version(ProtocolVersion::new(149), chain);
+            assert_eq!(v149.zklogin_v2_auth(), chain == Chain::Unknown);
+            assert_eq!(v149.zklogin_max_epoch_upper_bound_delta(), Some(30));
+            assert_eq!(v149.zklogin_v2_max_epoch_upper_bound_delta(), Some(7));
 
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
                 let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);

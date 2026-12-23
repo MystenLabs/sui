@@ -4507,6 +4507,12 @@ impl SenderSignedData {
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
         for sig in &self.inner().tx_signatures {
+            if !config.zklogin_v2_auth() && sig.uses_zklogin_v2() {
+                return Err(UserInputError::Unsupported(
+                    "zkLogin v2 is not enabled on this network".into(),
+                )
+                .into());
+            }
             match sig {
                 GenericSignature::MultiSig(multisig) => {
                     if !config.upgraded_multisig_supported() {
@@ -4534,6 +4540,7 @@ impl SenderSignedData {
                         .into());
                     }
                 }
+                GenericSignature::VersionedZkLoginAuthenticator(_) => {}
                 GenericSignature::PasskeyAuthenticator(_) => {
                     if !config.passkey_auth() {
                         return Err(SuiErrorKind::UserInputError {
@@ -4557,6 +4564,12 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::MultiSigLegacy(multisig) => {
+                    if multisig.uses_zklogin_v2() {
+                        return Err(UserInputError::Unsupported(
+                            "zkLogin v2 is not supported in the legacy multisig format".into(),
+                        )
+                        .into());
+                    }
                     if multisig.uses_mldsa65() {
                         if !config.mldsa65_auth() {
                             return Err(mldsa65_multisig_unsupported());

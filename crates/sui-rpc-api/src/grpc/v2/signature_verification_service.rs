@@ -1,12 +1,14 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use sui_crypto::Verifier;
+use sui_crypto::zklogin::{GuardianPublicKey, ZkloginVerifier};
 use sui_protocol_config::ProtocolConfig;
 use sui_sdk_types::Jwk;
 use sui_sdk_types::JwkId;
 use sui_types::signature::{AuthenticatorTrait, GenericSignature};
+use sui_types::zklogin_guardian::GuardianSnapshot;
 use tap::Pipe;
 
 use crate::ErrorReason;
@@ -46,11 +48,11 @@ fn verify_signature(
                 .with_reason(ErrorReason::FieldInvalid)
         })?;
 
+    let bcs = request
+        .message
+        .as_ref()
+        .ok_or_else(|| FieldViolation::new("message").with_reason(ErrorReason::FieldMissing))?;
     let signing_digest = {
-        let bcs = request
-            .message
-            .ok_or_else(|| FieldViolation::new("message").with_reason(ErrorReason::FieldMissing))?;
-
         let personal_message_digest = || {
             bcs.deserialize::<&[u8]>()
                 .map(|slice| sui_sdk_types::PersonalMessage(slice.into()).signing_digest())
@@ -128,6 +130,9 @@ fn verify_signature(
                     Some(id.derive_address_unpadded()),
                 ]
             }
+            sui_sdk_types::UserSignature::VersionedZkLogin(z) => {
+                [Some(z.public_identifier().derive_address()), None]
+            }
             sui_sdk_types::UserSignature::Passkey(p) => {
                 [Some(p.public_key().derive_address()), None]
             }
@@ -197,12 +202,19 @@ fn verify_signature(
         if let Err(error) = authenticator.verify_user_authenticator_epoch(
             system_state.epoch,
             protocol_config.zklogin_max_epoch_upper_bound_delta(),
+            protocol_config.zklogin_v2_max_epoch_upper_bound_delta(),
         ) {
             message.is_valid = Some(false);
             message.reason = Some(error.to_string());
             return Ok(message);
         }
-        verifier.with_zklogin_verifier(build_zklogin_verifier(service, &request.jwks)?);
+        let mut zklogin = build_zklogin_verifier(service, &request.jwks)?;
+        if let Err(error) = load_guardian_keys(service, &authenticator, &mut zklogin) {
+            message.is_valid = Some(false);
+            message.reason = Some(error.to_string());
+            return Ok(message);
+        }
+        verifier.with_zklogin_verifier(zklogin);
     }
 
     match verifier.verify(&signing_digest, &signature) {
@@ -214,6 +226,33 @@ fn verify_signature(
     }
 
     Ok(message)
+}
+
+fn load_guardian_keys(
+    service: &RpcService,
+    authenticator: &GenericSignature,
+    verifier: &mut ZkloginVerifier,
+) -> anyhow::Result<()> {
+    let mut indices = BTreeSet::new();
+    authenticator.collect_guardian_indices(&mut indices)?;
+    if indices.is_empty() {
+        return Ok(());
+    }
+
+    // Unrelated slots may use key schemes this node does not yet support.
+    let snapshot = GuardianSnapshot::load(service.reader.inner())?;
+    for index in indices {
+        if let Some(bytes) = snapshot
+            .active_enclave_public_keys
+            .get(usize::from(index))
+            .and_then(Option::as_deref)
+        {
+            verifier
+                .enclave_keys_mut()
+                .insert(index, GuardianPublicKey::from_registry_bytes(bytes)?);
+        }
+    }
+    Ok(())
 }
 
 /// A configured alias set replaces `address`; without one, `address` is its own sole alias.
@@ -235,12 +274,14 @@ fn address_aliases(
 
 fn signature_may_contain_zklogin(signature: &sui_sdk_types::UserSignature) -> bool {
     match signature {
-        sui_sdk_types::UserSignature::ZkLogin(_) => true,
+        sui_sdk_types::UserSignature::ZkLogin(_)
+        | sui_sdk_types::UserSignature::VersionedZkLogin(_) => true,
         sui_sdk_types::UserSignature::Multisig(multisig) => {
             multisig.committee().members().iter().any(|member| {
                 matches!(
                     member.public_key(),
                     sui_sdk_types::MultisigMemberPublicKey::ZkLogin(_)
+                        | sui_sdk_types::MultisigMemberPublicKey::VersionedZkLogin(_)
                 )
             })
         }
@@ -251,7 +292,7 @@ fn signature_may_contain_zklogin(signature: &sui_sdk_types::UserSignature) -> bo
 fn build_zklogin_verifier(
     service: &RpcService,
     request_jwks: &[sui_rpc::proto::sui::rpc::v2::ActiveJwk],
-) -> Result<sui_crypto::zklogin::ZkloginVerifier> {
+) -> Result<ZkloginVerifier> {
     // If jwks from the request is empty we load the current set of active jwks that are onchain
     let jwks = {
         let mut jwks = request_jwks
@@ -282,12 +323,13 @@ fn build_zklogin_verifier(
         jwks
     };
 
+    // The pinned SDK only has a V2 proof verifying key for the test environment.
     let chain = service.chain_id().chain();
     let mut zklogin_verifier = match chain {
         sui_protocol_config::Chain::Mainnet | sui_protocol_config::Chain::Testnet => {
-            sui_crypto::zklogin::ZkloginVerifier::new_mainnet()
+            ZkloginVerifier::new_mainnet()
         }
-        sui_protocol_config::Chain::Unknown => sui_crypto::zklogin::ZkloginVerifier::new_dev(),
+        sui_protocol_config::Chain::Unknown => ZkloginVerifier::new_dev(),
     };
 
     *zklogin_verifier.jwks_mut() = jwks;

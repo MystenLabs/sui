@@ -11,13 +11,14 @@ use rand::rngs::StdRng;
 use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
 use sui_keys::keystore::AccountKeystore;
 use sui_macros::sim_test;
+use sui_protocol_config::ProtocolConfig;
 use sui_rpc::proto::google::rpc::BadRequest;
+use sui_rpc::proto::sui::rpc::v2::ActiveJwk;
 use sui_rpc::proto::sui::rpc::v2::Bcs;
 use sui_rpc::proto::sui::rpc::v2::UserSignature;
 use sui_rpc::proto::sui::rpc::v2::VerifySignatureRequest;
 use sui_rpc::proto::sui::rpc::v2::VerifySignatureResponse;
 use sui_rpc::proto::sui::rpc::v2::signature_verification_service_client::SignatureVerificationServiceClient;
-use sui_rpc::proto::sui::rpc::v2::{ActiveJwk, Jwk, JwkId};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::address_alias::get_address_alias_state_obj_initial_shared_version;
 use sui_types::base_types::{ObjectDigest, ObjectID, SequenceNumber, SuiAddress};
@@ -29,9 +30,10 @@ use sui_types::signature::GenericSignature;
 use sui_types::sui_system_state::SuiSystemStateTrait;
 use sui_types::transaction::{CallArg, ObjectArg, SharedObjectMutability, TransactionData};
 use sui_types::utils::{
-    PINNED_PROOF_ADDRESS_SEED, PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON, pinned_jwks,
+    PINNED_PROOF_ADDRESS_SEED, PINNED_V1_JWK_ID_JSON, PINNED_V1_PROOF_JSON,
+    load_zklogin_v2_test_vector,
 };
-use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
+use sui_types::zk_login_authenticator::{ZkLoginAuthenticator, ZkLoginWithEnclave};
 use sui_types::{SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, SUI_FRAMEWORK_PACKAGE_ID};
 use test_cluster::{TestCluster, TestClusterBuilder};
 use tonic::transport::Channel;
@@ -41,6 +43,27 @@ async fn test_verify_signature_zklogin() -> Result<(), anyhow::Error> {
     if sui_simulator::has_mainnet_protocol_config_override() {
         return Ok(());
     }
+
+    // The pinned V2 test vector uses max_epoch = 10 at epoch 0.
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
+
+    verify_signature_zklogin().await
+}
+
+#[sim_test]
+async fn test_verify_signature_zklogin_with_v2_disabled() -> Result<(), anyhow::Error> {
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(false);
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
 
     verify_signature_zklogin().await
 }
@@ -257,6 +280,134 @@ async fn test_verify_signature_secp384r1() {
     }
 }
 
+fn pinned_jwk(jwk: fastcrypto_zkp::bn254::zk_login::JWK) -> ActiveJwk {
+    sui_types::authenticator_state::ActiveJwk {
+        jwk_id: serde_json::from_str(PINNED_V1_JWK_ID_JSON).unwrap(),
+        jwk,
+        epoch: 0,
+    }
+    .into()
+}
+
+fn guardian_request(message: Bcs, signature: &GenericSignature) -> VerifySignatureRequest {
+    let mut request = VerifySignatureRequest::default();
+    request.message = Some(message);
+    request.signature =
+        Some(UserSignature::default().with_bcs(Bcs::from(signature.as_ref().to_vec())));
+    request.address = Some(SuiAddress::try_from(signature).unwrap().to_string());
+    request.jwks = vec![pinned_jwk(load_zklogin_v2_test_vector().3)];
+    request
+}
+
+#[sim_test]
+async fn test_verify_guardian_signature() -> anyhow::Result<()> {
+    use sui_types::utils::{TestZkLoginGuardian, guardian_test_objects, make_transaction_data};
+
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
+    let guardian = TestZkLoginGuardian::new(7);
+    let mut snapshot = guardian.snapshot();
+    // A future scheme in an unrelated slot must not affect the referenced key.
+    snapshot.active_enclave_public_keys[0] = Some(vec![0xff]);
+    let cluster = TestClusterBuilder::new()
+        .with_num_validators(1)
+        .with_objects(guardian_test_objects(
+            &snapshot.active_enclave_public_keys,
+            1,
+        ))
+        .build()
+        .await;
+    let mut client =
+        SignatureVerificationServiceClient::connect(cluster.rpc_url().to_owned()).await?;
+    let tx = make_transaction_data(SuiAddress::from(&guardian.user_pk));
+    let personal = PersonalMessage {
+        message: b"guardian".to_vec(),
+    };
+    let personal_signature =
+        guardian.sign_intent(&IntentMessage::new(Intent::personal_message(), &personal));
+    let committee = MultiSigPublicKey::new(vec![guardian.user_pk.clone()], vec![1], 1)?;
+    for (message, signature) in [
+        (
+            Bcs::from(bcs::to_bytes(&tx)?).with_name("TransactionData"),
+            guardian.sign(&tx),
+        ),
+        (
+            Bcs::from(bcs::to_bytes(&personal)?).with_name("PersonalMessage"),
+            personal_signature,
+        ),
+    ] {
+        let multi = MultiSig::combine(vec![signature.clone()], committee.clone())?;
+        for sig in [signature, GenericSignature::MultiSig(multi)] {
+            let response = client
+                .verify_signature(guardian_request(message.clone(), &sig))
+                .await?
+                .into_inner();
+            assert_eq!(response.is_valid, Some(true), "{response:?}");
+            assert_eq!(response.reason, None);
+        }
+    }
+
+    let signature = guardian.sign(&tx);
+    let invalid = MultiSig::insecure_new(vec![signature.to_compressed()?], 0, committee);
+    let mut request = guardian_request(
+        Bcs::from(bcs::to_bytes(&tx)?).with_name("TransactionData"),
+        &signature,
+    );
+    request.address = None;
+    request.signature =
+        Some(UserSignature::default().with_bcs(Bcs::from(invalid.as_ref().to_vec())));
+    let response = client.verify_signature(request).await?.into_inner();
+    assert_eq!(response.is_valid, Some(false));
+    assert!(response.reason().contains("bitmap"), "{response:?}");
+    Ok(())
+}
+
+#[sim_test]
+async fn test_verify_guardian_signature_invalid_registry() -> anyhow::Result<()> {
+    use sui_types::utils::{TestZkLoginGuardian, guardian_test_objects, make_transaction_data};
+
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
+    let guardian = TestZkLoginGuardian::new(7);
+    let tx = make_transaction_data(SuiAddress::from(&guardian.user_pk));
+    let request = guardian_request(
+        Bcs::from(bcs::to_bytes(&tx)?).with_name("TransactionData"),
+        &guardian.sign(&tx),
+    );
+    for (case, registry) in [
+        ("missing", None),
+        ("inactive", Some(None)),
+        ("rotated", Some(Some(TestZkLoginGuardian::new(8).key))),
+    ] {
+        let mut builder = TestClusterBuilder::new().with_num_validators(1);
+        if let Some(key) = registry {
+            let mut snapshot = guardian.snapshot();
+            snapshot.active_enclave_public_keys[guardian.index as usize] = key;
+            builder = builder.with_objects(guardian_test_objects(
+                &snapshot.active_enclave_public_keys,
+                1,
+            ));
+        }
+        let cluster = builder.build().await;
+        let mut client =
+            SignatureVerificationServiceClient::connect(cluster.rpc_url().to_owned()).await?;
+        let response = client.verify_signature(request.clone()).await?.into_inner();
+        assert_eq!(response.is_valid, Some(false), "{case}: {response:?}");
+        assert!(!response.reason().is_empty(), "{case}: {response:?}");
+    }
+    Ok(())
+}
+
 async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
     let test_cluster = TestClusterBuilder::new()
         .with_num_validators(1)
@@ -414,55 +565,45 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
     assert_eq!(response.is_valid, Some(false));
     assert!(response.reason.is_some());
 
-    // Existing authenticators accept only V1 proofs, even with caller-supplied JWKs.
-    let jwks: Vec<ActiveJwk> = pinned_jwks()
-        .into_iter()
-        .map(|(id, jwk)| {
-            let mut active = ActiveJwk::default();
-            active.id = Some({
-                let mut proto = JwkId::default();
-                proto.iss = Some(id.iss);
-                proto.kid = Some(id.kid);
-                proto
-            });
-            active.jwk = Some({
-                let mut proto = Jwk::default();
-                proto.kty = Some(jwk.kty);
-                proto.e = Some(jwk.e);
-                proto.n = Some(jwk.n);
-                proto.alg = Some(jwk.alg);
-                proto
-            });
-            active.epoch = Some(0);
-            active
-        })
-        .collect();
+    // Verify zklogin signatures carrying the pinned v1 and v2 circuit proofs, with the
+    // matching test-issuer JWKs supplied in the request. Both proofs should verify regardless
+    // of the network's circuit activation rules.
+    let (v2_signer, v2_key, v2_inputs, v2_jwk) = load_zklogin_v2_test_vector();
+    let jwks = vec![pinned_jwk(v2_jwk)];
 
-    for proof_json in [PINNED_V1_PROOF_JSON, PINNED_V2_PROOF_JSON] {
-        // Both pinned proofs use ephemeral key seed [0; 32] and max_epoch 10.
-        let inputs = ZkLoginInputs::from_json(proof_json, PINNED_PROOF_ADDRESS_SEED)?;
-        let eph_kp = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
-        let zklogin_addr = SuiAddress::from(&PublicKey::from_zklogin_inputs(&inputs)?);
-
+    let sign_transaction = |address, signer: &SuiKeyPair| -> anyhow::Result<_> {
         let gas_ref = (ObjectID::random(), 1.into(), ObjectDigest::random());
         let tx_data = TransactionData::new_transfer_sui(
             SuiAddress::ZERO,
-            zklogin_addr,
+            address,
             Some(1),
             gas_ref,
             5_000_000,
             1000,
         );
-        let msg = IntentMessage::new(Intent::sui_transaction(), tx_data.clone());
-        let eph_sig = Signature::new_secure(&msg, &eph_kp);
-        let generic_sig =
-            GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(inputs, 10, eph_sig));
+        let msg = IntentMessage::new(Intent::sui_transaction(), &tx_data);
+        let mut message = Bcs::from(bcs::to_bytes(&tx_data)?);
+        message.name = Some("TransactionData".to_string());
+        Ok((message, Signature::new_secure(&msg, signer)))
+    };
 
-        let message = {
-            let mut bcs = Bcs::from(bcs::to_bytes(&tx_data)?);
-            bcs.name = Some("TransactionData".to_string());
-            bcs
-        };
+    // The pinned v1 proof uses ephemeral key seed [0; 32] and max_epoch 10.
+    let v1_inputs = ZkLoginInputs::from_json(PINNED_V1_PROOF_JSON, PINNED_PROOF_ADDRESS_SEED)?;
+    let v1_signer = SuiKeyPair::Ed25519(Ed25519KeyPair::generate(&mut StdRng::from_seed([0; 32])));
+    let v1_address = SuiAddress::from(&PublicKey::from_zklogin_inputs(&v1_inputs)?);
+    let (v1_message, v1_eph_sig) = sign_transaction(v1_address, &v1_signer)?;
+    let v1_sig = GenericSignature::ZkLoginAuthenticator(ZkLoginAuthenticator::new(
+        v1_inputs, 10, v1_eph_sig,
+    ));
+
+    let v2_address = SuiAddress::from(&v2_key);
+    let (v2_message, v2_eph_sig) = sign_transaction(v2_address, &v2_signer)?;
+    let v2_sig = GenericSignature::from(ZkLoginWithEnclave::new(v2_inputs, v2_eph_sig)?);
+
+    for (message, generic_sig, address) in [
+        (v1_message, v1_sig, v1_address),
+        (v2_message, v2_sig, v2_address),
+    ] {
         let signature = {
             let mut signature = UserSignature::default();
             signature.bcs = Some(Bcs::from(generic_sig.as_ref().to_owned()));
@@ -474,18 +615,13 @@ async fn verify_signature_zklogin() -> Result<(), anyhow::Error> {
                 let mut request = VerifySignatureRequest::default();
                 request.message = Some(message);
                 request.signature = Some(signature.clone());
-                request.address = Some(zklogin_addr.to_string());
+                request.address = Some(address.to_string());
                 request.jwks = jwks.clone();
                 request
             })
             .await
             .unwrap()
             .into_inner();
-        if proof_json == PINNED_V2_PROOF_JSON {
-            assert_eq!(response.is_valid, Some(false));
-            assert!(response.reason.is_some());
-            continue;
-        }
         assert_eq!(response.reason, None);
         assert_eq!(response.is_valid, Some(true));
 

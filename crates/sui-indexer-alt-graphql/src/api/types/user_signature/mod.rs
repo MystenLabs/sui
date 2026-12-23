@@ -56,6 +56,7 @@ impl UserSignature {
                     native: z.clone(),
                 }))
             }
+            GenericSignature::VersionedZkLoginAuthenticator(_) => None,
             GenericSignature::PasskeyAuthenticator(p) => {
                 Some(SignatureScheme::Passkey(PasskeySignature {
                     native: p.clone(),
