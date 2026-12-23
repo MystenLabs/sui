@@ -163,6 +163,22 @@ impl SuiTxValidator {
                         }
                     }
 
+                    // Older nodes reject an entire block containing a V2 signature, committee
+                    // key or guardian claim at decode time. Match that before activation, even
+                    // for a guardian claim attached to an otherwise ordinary transaction.
+                    if !epoch_store.protocol_config().zklogin_v2_auth()
+                        && (tx.guardian_keys_digest()?.is_some()
+                            || tx
+                                .tx()
+                                .tx_signatures()
+                                .iter()
+                                .any(|sig| sig.uses_zklogin_v2()))
+                    {
+                        return Err(SuiErrorKind::UnexpectedMessage(
+                            "UserTransactionV2 uses zkLogin v2, which is not enabled on this network".into(),
+                        ).into());
+                    }
+
                     // Older binaries cannot decode secp384r1 and reject the whole block. Until the
                     // flag is on, newer binaries reject it too, so all validators agree.
                     if !epoch_store.protocol_config().secp384r1_auth()
@@ -323,6 +339,7 @@ impl SuiTxValidator {
         tx: PlainTransactionWithClaims,
     ) -> SuiResult<()> {
         // Extract claims before consuming the transaction
+        let claimed_guardian = tx.guardian_keys_digest()?;
         let aliases_v2 = tx.aliases();
         let aliases_v1 = tx.aliases_v1();
         let claimed_immutable_ids = tx.get_immutable_objects();
@@ -350,8 +367,12 @@ impl SuiTxValidator {
             }
         );
 
-        let verified_tx = epoch_store.verify_transaction_with_current_aliases(inner_tx)?;
+        let verified = epoch_store.verify_transaction_with_claims(inner_tx)?;
+        if claimed_guardian != verified.guardian_keys_digest {
+            return Err(SuiErrorKind::InvalidRequest("guardian keys claim mismatch".into()).into());
+        }
 
+        let verified_tx = verified.transaction;
         // aliases must have data when address_aliases() is enabled.
         if epoch_store.protocol_config().address_aliases() {
             let aliases_match = if epoch_store
@@ -599,14 +620,17 @@ mod tests {
     use sui_macros::sim_test;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::crypto::deterministic_random_account_key;
+    use sui_types::digests::ZkLoginGuardianKeysDigest;
     use sui_types::error::{SuiErrorKind, UserInputError};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
     use sui_types::messages_checkpoint::{
         CheckpointContents, CheckpointSignatureMessage, CheckpointSummary, SignedCheckpointSummary,
     };
     use sui_types::messages_consensus::ConsensusPosition;
+    use sui_types::utils::{TestZkLoginGuardian, guardian_test_objects};
+    use sui_types::zklogin_guardian::GuardianSnapshot;
     use sui_types::{
-        base_types::{ExecutionDigests, ObjectID, ObjectRef},
+        base_types::{ExecutionDigests, ObjectID, ObjectRef, SuiAddress},
         crypto::Ed25519SuiSignature,
         effects::TransactionEffectsAPI as _,
         messages_consensus::{
@@ -616,7 +640,8 @@ mod tests {
         object::Object,
         signature::GenericSignature,
         transaction::{
-            AllowedProposers, PlainTransactionWithClaims, Transaction, TransactionDataAPI as _,
+            AllowedProposers, PlainTransactionWithClaims, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+            Transaction, TransactionClaim, TransactionData, TransactionDataAPI as _,
             TransactionExpiration,
         },
     };
@@ -778,7 +803,6 @@ mod tests {
         )
         .await;
 
-        // Now create the vector with the transactions and serialize them.
         let transactions = vec![valid_transaction, invalid_transaction];
         let serialized_transactions: Vec<_> = transactions
             .into_iter()
@@ -1384,6 +1408,294 @@ mod tests {
                     ))
                     .unwrap();
                 let res = validator.verify_batch(&BlockRef::MIN, &[&serialized_tx]);
+                assert_eq!(res.is_ok(), enabled, "enabled = {enabled}: {res:?}");
+            }
+        }
+    }
+
+    async fn guardian_validator(snapshot: &GuardianSnapshot) -> SuiTxValidator {
+        use sui_protocol_config::Chain;
+        use sui_types::utils::{PINNED_V1_JWK_ID_JSON, load_zklogin_v2_test_vector};
+
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+            config.set_zklogin_v2_auth_for_testing(true);
+            config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+            config
+        });
+        let state = TestAuthorityBuilder::new()
+            .with_chain_override(Chain::Unknown)
+            .build()
+            .await;
+        state.insert_genesis_objects(&guardian_test_objects(
+            &snapshot.active_enclave_public_keys,
+            1,
+        ));
+        let epoch = state.epoch_store_for_testing().clone();
+        let (_, _, _, jwk) = load_zklogin_v2_test_vector();
+        epoch
+            .signature_verifier
+            .insert_jwk(&serde_json::from_str(PINNED_V1_JWK_ID_JSON).unwrap(), &jwk);
+        SuiTxValidator::new(
+            state,
+            epoch,
+            Arc::new(CheckpointServiceNoop {}),
+            SuiTxValidatorMetrics::new(&Default::default()),
+        )
+    }
+
+    fn guardian_transfer(
+        validator: &SuiTxValidator,
+        sender: SuiAddress,
+        sponsor: SuiAddress,
+    ) -> TransactionData {
+        let state = &validator.authority_state;
+        let gas = Object::with_owner_for_testing(sponsor);
+        let gas_ref = gas.compute_object_reference();
+        state.insert_genesis_object(gas);
+        let price = state.reference_gas_price_for_testing().unwrap();
+        TransactionData::new_transfer_sui_allow_sponsor(
+            SuiAddress::ZERO,
+            sender,
+            Some(1),
+            gas_ref,
+            price * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+            price,
+            sponsor,
+        )
+    }
+
+    fn guardian_transaction(
+        validator: &SuiTxValidator,
+        guardian: &TestZkLoginGuardian,
+    ) -> Transaction {
+        let sender = SuiAddress::from(&guardian.user_pk);
+        let data = guardian_transfer(validator, sender, sender);
+        let signature = guardian.sign(&data);
+        Transaction::from_generic_sig_data(data, vec![signature])
+    }
+
+    #[sim_test]
+    async fn test_vote_guardian_claim() {
+        let guardian = TestZkLoginGuardian::new(0);
+        let snapshot = guardian.snapshot();
+        let validator = guardian_validator(&snapshot).await;
+        let tx = guardian_transaction(&validator, &guardian);
+        let digest = snapshot.keys_digest(&[0].into()).unwrap();
+        let (sender, keypair) = deterministic_random_account_key();
+        let plain = Transaction::from_data_and_signer(
+            guardian_transfer(&validator, sender, sender),
+            vec![&keypair],
+        );
+
+        // All entries have valid signatures and aliases. Only the guardian claims differ.
+        let encode = |tx: &Transaction, digests: &[ZkLoginGuardianKeysDigest]| {
+            let aliases = nonempty::nonempty![(0, None)];
+            let mut claims = vec![TransactionClaim::AddressAliasesV2(aliases)];
+            claims.extend(
+                digests
+                    .iter()
+                    .copied()
+                    .map(TransactionClaim::ZkLoginGuardianKeysDigest),
+            );
+            bcs::to_bytes(&ConsensusTransaction::new_user_transaction_v2_message(
+                &validator.authority_state.name,
+                PlainTransactionWithClaims::new(tx.clone(), claims),
+            ))
+            .unwrap()
+        };
+        let batch = [
+            encode(&tx, &[digest]),
+            encode(&tx, &[]),
+            encode(&tx, &[ZkLoginGuardianKeysDigest::ZERO]),
+            encode(&tx, &[digest, digest]),
+            encode(&plain, &[digest]),
+            encode(&plain, &[]),
+        ];
+        let batch: Vec<_> = batch.iter().map(Vec::as_slice).collect();
+        let rejected = validator
+            .verify_and_vote_batch(&BlockRef::MAX, &batch)
+            .unwrap();
+        assert_eq!(rejected, vec![1, 2, 3, 4]);
+        for (index, reason) in [
+            (1, "guardian keys claim mismatch"),
+            (2, "guardian keys claim mismatch"),
+            (3, "duplicate guardian keys claim"),
+            (4, "guardian keys claim mismatch"),
+        ] {
+            let err = validator
+                .epoch_store
+                .get_rejection_vote_reason(ConsensusPosition {
+                    epoch: validator.epoch_store.epoch(),
+                    block: BlockRef::MAX,
+                    index,
+                })
+                .unwrap();
+            assert!(err.to_string().contains(reason), "entry {index}: {err}");
+        }
+    }
+
+    #[sim_test]
+    async fn test_vote_guardian_key_rotation() {
+        let guardian = TestZkLoginGuardian::new(0);
+        let mut snapshot = guardian.snapshot();
+        let validator = guardian_validator(&snapshot).await;
+        let epoch = &validator.epoch_store;
+        let tx = guardian_transaction(&validator, &guardian);
+        // Submission verifies the signature and populates the signed transaction cache.
+        let verified = epoch.verify_transaction_with_claims(tx.clone()).unwrap();
+        let claimed = PlainTransactionWithClaims::new(
+            tx,
+            vec![
+                TransactionClaim::AddressAliasesV2(verified.transaction.into_aliases()),
+                TransactionClaim::ZkLoginGuardianKeysDigest(verified.guardian_keys_digest.unwrap()),
+            ],
+        );
+        let metrics = &epoch.signature_verifier.metrics;
+        let counts = || {
+            (
+                metrics.signed_data_cache_hits.get(),
+                metrics.signed_data_cache_misses.get(),
+            )
+        };
+        assert_eq!(counts(), (0, 1));
+        let vote = |snapshot: &GuardianSnapshot, version| {
+            validator
+                .authority_state
+                .insert_genesis_objects(&guardian_test_objects(
+                    &snapshot.active_enclave_public_keys,
+                    version,
+                ));
+            validator.vote_transaction(epoch, claimed.clone())
+        };
+
+        // Updating a different slot preserves both the claim and the cached verification.
+        snapshot.active_enclave_public_keys[1] = Some(TestZkLoginGuardian::new(1).key);
+        vote(&snapshot, 2).unwrap();
+        assert_eq!(counts(), (1, 1));
+
+        // A different key of the same scheme must force signature verification again.
+        snapshot.active_enclave_public_keys[0] = Some(TestZkLoginGuardian::new(2).key);
+        let err = vote(&snapshot, 3).unwrap_err();
+        assert!(
+            matches!(err.as_inner(), SuiErrorKind::InvalidSignature { .. }),
+            "{err}"
+        );
+        assert_eq!(counts(), (1, 2));
+
+        // An inactive slot fails before looking up the cache.
+        snapshot.active_enclave_public_keys[0] = None;
+        let err = vote(&snapshot, 4).unwrap_err();
+        assert!(err.to_string().contains("inactive guardian key"), "{err}");
+        assert_eq!(counts(), (1, 2));
+    }
+
+    #[sim_test]
+    async fn test_guardian_claim_with_multisig() {
+        use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+
+        let first = TestZkLoginGuardian::new(0);
+        let second = TestZkLoginGuardian::new(1);
+        let mut snapshot = first.snapshot();
+        snapshot.active_enclave_public_keys[1] = Some(second.key.clone());
+        let validator = guardian_validator(&snapshot).await;
+        let epoch = &validator.epoch_store;
+        let committee = MultiSigPublicKey::new(vec![first.user_pk.clone()], vec![1], 1).unwrap();
+        let sender = SuiAddress::from(&committee);
+        let sponsor = SuiAddress::from(&first.user_pk);
+
+        // A guardian can appear both inside the multisig and as the sponsor's guardian.
+        for member in [&first, &second] {
+            let data = guardian_transfer(&validator, sender, sponsor);
+            let multi = MultiSig::combine(vec![member.sign(&data)], committee.clone()).unwrap();
+            let signatures = vec![GenericSignature::MultiSig(multi), first.sign(&data)];
+            let tx = Transaction::from_generic_sig_data(data, signatures);
+            let expected = snapshot
+                .keys_digest(&[first.index, member.index].into())
+                .unwrap();
+            let verified = epoch.verify_transaction_with_claims(tx.clone()).unwrap();
+            assert_eq!(verified.guardian_keys_digest, Some(expected));
+            let claimed = PlainTransactionWithClaims::new(
+                tx,
+                vec![
+                    TransactionClaim::AddressAliasesV2(verified.transaction.into_aliases()),
+                    TransactionClaim::ZkLoginGuardianKeysDigest(expected),
+                ],
+            );
+            validator.vote_transaction(epoch, claimed).unwrap();
+        }
+    }
+
+    #[sim_test]
+    async fn test_reject_zklogin_v2_block_until_enabled() {
+        use sui_types::crypto::Signature;
+        use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+        use sui_types::multisig_legacy::{MultiSigLegacy, MultiSigPublicKeyLegacy};
+        use sui_types::utils::{load_zklogin_v2_test_vector, make_transaction_data};
+        use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
+
+        let (sender, keypair) = deterministic_random_account_key();
+        let tx = Transaction::from_data_and_signer(make_transaction_data(sender), vec![&keypair]);
+        let ed25519 = tx.tx_signatures()[0].clone();
+        let (signer, public_key, inputs, _) = load_zklogin_v2_test_vector();
+        let zk_sig = ZkLoginWithEnclave::new(
+            inputs,
+            Signature::new_secure(tx.data().intent_message(), &signer),
+        )
+        .unwrap();
+        // A non-signing V2 member also requires V2 decoding support.
+        let members = vec![ed25519.to_public_key().unwrap(), public_key];
+        let multisig = MultiSig::combine(
+            vec![ed25519.clone()],
+            MultiSigPublicKey::new(members.clone(), vec![1, 1], 1).unwrap(),
+        )
+        .unwrap();
+        let legacy = MultiSigLegacy::combine(
+            vec![ed25519],
+            MultiSigPublicKeyLegacy::new(members, vec![1, 1], 1).unwrap(),
+        )
+        .unwrap();
+        let aliases = nonempty::nonempty![(0u8, None)];
+        let mut cases = vec![PlainTransactionWithClaims::new(
+            tx.clone(),
+            vec![
+                TransactionClaim::AddressAliasesV2(aliases.clone()),
+                TransactionClaim::ZkLoginGuardianKeysDigest(ZkLoginGuardianKeysDigest::ZERO),
+            ],
+        )];
+        for signature in [
+            GenericSignature::from(zk_sig),
+            GenericSignature::MultiSig(multisig),
+            GenericSignature::MultiSigLegacy(legacy),
+        ] {
+            let signed = Transaction::from_generic_sig_data(
+                tx.data().transaction_data().clone(),
+                vec![signature],
+            );
+            cases.push(PlainTransactionWithClaims::from_aliases(
+                signed,
+                aliases.clone(),
+            ));
+        }
+
+        for enabled in [false, true] {
+            let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut c| {
+                c.set_zklogin_v2_auth_for_testing(enabled);
+                c
+            });
+            let state = TestAuthorityBuilder::new().build().await;
+            let validator = SuiTxValidator::new(
+                state.clone(),
+                state.epoch_store_for_testing().clone(),
+                Arc::new(CheckpointServiceNoop {}),
+                SuiTxValidatorMetrics::new(&Default::default()),
+            );
+            for case in &cases {
+                let bytes = bcs::to_bytes(&ConsensusTransaction::new_user_transaction_v2_message(
+                    &state.name,
+                    case.clone(),
+                ))
+                .unwrap();
+                let res = validator.verify_batch(&BlockRef::MIN, &[&bytes]);
                 assert_eq!(res.is_ok(), enabled, "enabled = {enabled}: {res:?}");
             }
         }

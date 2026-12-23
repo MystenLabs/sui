@@ -326,6 +326,37 @@ async fn zklogin_v2_enabled_with_address_alias() -> anyhow::Result<()> {
 
 #[cfg(msim)]
 #[sim_test]
+async fn test_guardian_claim_submission() -> anyhow::Result<()> {
+    use sui_types::effects::TransactionEffectsAPI;
+    use sui_types::utils::{
+        TestZkLoginGuardian, guardian_test_objects, load_zklogin_v2_test_vector,
+    };
+
+    if sui_simulator::has_mainnet_protocol_config_override() {
+        return Ok(());
+    }
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_zklogin_v2_auth_for_testing(true);
+        config.set_zklogin_v2_max_epoch_upper_bound_delta_for_testing(Some(10));
+        config
+    });
+    let guardian = TestZkLoginGuardian::new(7);
+    let mut keys = vec![None; 128];
+    keys[guardian.index as usize] = Some(guardian.key.clone());
+    let builder = TestClusterBuilder::new().with_objects(guardian_test_objects(&keys, 1));
+    let (_, _, _, jwk) = load_zklogin_v2_test_vector();
+    let cluster = zklogin_v2_cluster(builder, jwk).await?;
+    let data = build_funded_transfer(&cluster, SuiAddress::from(&guardian.user_pk)).await;
+    let signature = guardian.sign(&data);
+    let tx = Transaction::from_generic_sig_data(data, vec![signature]);
+    let (digest, effects) = cluster.execute_transaction_directly(&tx).await?;
+    assert!(effects.status().is_ok(), "{effects:?}");
+    cluster.wait_for_tx_settlement(&[digest]).await;
+    Ok(())
+}
+
+#[cfg(msim)]
+#[sim_test]
 async fn zklogin_v2_disabled() -> anyhow::Result<()> {
     if sui_simulator::has_mainnet_protocol_config_override() {
         return Ok(());

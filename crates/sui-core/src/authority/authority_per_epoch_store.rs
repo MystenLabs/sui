@@ -45,7 +45,7 @@ use sui_types::base_types::{ConciseableName, ObjectRef};
 use sui_types::committee::Committee;
 use sui_types::committee::CommitteeTrait;
 use sui_types::crypto::{AuthoritySignInfo, RandomnessRound};
-use sui_types::digests::{ChainIdentifier, TransactionEffectsDigest};
+use sui_types::digests::{ChainIdentifier, TransactionEffectsDigest, ZkLoginGuardianKeysDigest};
 use sui_types::dynamic_field::get_dynamic_field_from_store;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{SuiError, SuiErrorKind, SuiResult, UserInputError};
@@ -341,6 +341,11 @@ pub(crate) fn gas_price_band(gas_price: u64, reference_gas_price: u64) -> &'stat
     } else {
         "ge_20x"
     }
+}
+
+pub struct VerifiedTransactionWithClaims {
+    pub transaction: VerifiedTransactionWithAliases,
+    pub guardian_keys_digest: Option<ZkLoginGuardianKeysDigest>,
 }
 
 pub struct AuthorityPerEpochStore {
@@ -3134,11 +3139,21 @@ impl AuthorityPerEpochStore {
         &self,
         tx: Transaction,
     ) -> SuiResult<VerifiedTransactionWithAliases> {
-        self.signature_verifier
-            .verify_tx_with_current_aliases(tx.data())
-            .map(|aliases_used| {
-                WithAliases::new(VerifiedTransaction::new_from_verified(tx), aliases_used)
-            })
+        Ok(self.verify_transaction_with_claims(tx)?.transaction)
+    }
+
+    pub fn verify_transaction_with_claims(
+        &self,
+        tx: Transaction,
+    ) -> SuiResult<VerifiedTransactionWithClaims> {
+        let claims = self.signature_verifier.verify_tx_with_claims(tx.data())?;
+        Ok(VerifiedTransactionWithClaims {
+            transaction: WithAliases::new(
+                VerifiedTransaction::new_from_verified(tx),
+                claims.aliases,
+            ),
+            guardian_keys_digest: claims.guardian_keys_digest,
+        })
     }
 
     #[instrument(level = "trace", skip_all)]

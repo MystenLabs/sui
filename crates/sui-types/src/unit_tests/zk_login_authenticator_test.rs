@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -854,4 +855,38 @@ fn zklogin_v2_rejects_invalid_ephemeral_scheme_provider_and_jwk() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn guardian_keys_digest_binds_referenced_slots_and_keys() {
+    let mut snapshot = GuardianSnapshot {
+        active_enclave_public_keys: vec![Some(vec![9, 1]), Some(vec![7, 2]), None],
+    };
+    let indices = BTreeSet::from([0, 1]);
+    let original = snapshot.keys_digest(&indices).unwrap();
+
+    // Moving the same flagged key to another slot must change the digest.
+    snapshot.active_enclave_public_keys.swap(1, 2);
+    assert_ne!(
+        snapshot.keys_digest(&BTreeSet::from([0, 2])).unwrap(),
+        original
+    );
+    snapshot.active_enclave_public_keys.swap(1, 2);
+
+    // Registering an unrelated key leaves the digest unchanged.
+    snapshot.active_enclave_public_keys[2] = Some(vec![9, 3]);
+    assert_eq!(snapshot.keys_digest(&indices).unwrap(), original);
+    assert_ne!(
+        snapshot.keys_digest(&BTreeSet::from([0])).unwrap(),
+        original
+    );
+
+    // Changing the key bytes or just the scheme flag must change the digest.
+    snapshot.active_enclave_public_keys[1] = Some(vec![7, 4]);
+    assert_ne!(snapshot.keys_digest(&indices).unwrap(), original);
+    snapshot.active_enclave_public_keys[1] = Some(vec![9, 2]);
+    assert_ne!(snapshot.keys_digest(&indices).unwrap(), original);
+    snapshot.active_enclave_public_keys[0] = None;
+    assert!(snapshot.keys_digest(&indices).is_err());
+    assert!(snapshot.keys_digest(&BTreeSet::from([3])).is_err());
 }

@@ -4,7 +4,9 @@
 use crate::{
     SUI_FRAMEWORK_ADDRESS, SUI_SYSTEM_STATE_OBJECT_ID,
     base_types::ObjectID,
+    crypto::DefaultHash,
     derived_object,
+    digests::ZkLoginGuardianKeysDigest,
     dynamic_field::{
         DynamicFieldObject, derive_dynamic_field_id, get_dynamic_field_object_from_store,
     },
@@ -12,11 +14,13 @@ use crate::{
     id::UID,
     storage::ObjectStore,
 };
+use fastcrypto::hash::HashFunction;
 use move_core_types::{
     ident_str,
     language_storage::{StructTag, TypeTag},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 struct ZkLoginGuardianState {
@@ -55,6 +59,19 @@ pub fn guardian_object_ids() -> [ObjectID; 2] {
 }
 
 impl GuardianSnapshot {
+    /// Commit to each referenced slot and its flagged key in ascending slot order.
+    /// BCS frames variable-length keys so the pairs have an unambiguous encoding.
+    pub fn keys_digest(&self, indices: &BTreeSet<u8>) -> SuiResult<ZkLoginGuardianKeysDigest> {
+        let mut hash = DefaultHash::default();
+        hash.update(b"Sui zkLogin guardian keys");
+        for &index in indices {
+            let key = self.active_key(index)?;
+            bcs::serialize_into(&mut hash, &(index, key))
+                .expect("registry key has a BCS representation");
+        }
+        Ok(ZkLoginGuardianKeysDigest::new(hash.finalize().digest))
+    }
+
     pub(crate) fn active_key(&self, index: u8) -> SuiResult<&[u8]> {
         self.active_enclave_public_keys
             .get(index as usize)
