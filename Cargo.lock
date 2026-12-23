@@ -15860,6 +15860,7 @@ dependencies = [
  "ed25519-consensus",
  "eyre",
  "fastcrypto",
+ "fastcrypto-pq",
  "fastcrypto-threshold",
  "futures",
  "governor",

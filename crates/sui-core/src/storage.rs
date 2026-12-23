@@ -32,6 +32,7 @@ use sui_types::messages_checkpoint::VerifiedCheckpointContents;
 use sui_types::messages_checkpoint::VersionedFullCheckpointContents;
 use sui_types::object::Object;
 use sui_types::object::Owner;
+use sui_types::pq_sign_info::PqQuorumSignInfo;
 use sui_types::storage::BalanceInfo;
 use sui_types::storage::BalanceIterator;
 use sui_types::storage::CoinInfo;
@@ -485,6 +486,31 @@ impl WriteStore for RocksDbStore {
             .insert_new_committee(&new_committee)
             .unwrap();
         Ok(())
+    }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<(), sui_types::storage::error::Error> {
+        self.checkpoint_store
+            .insert_checkpoint_pq_signatures(sequence_number, signatures)
+            .map_err(Into::into)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        self.checkpoint_store
+            .get_checkpoint_pq_signatures(sequence_number)
+            .expect("db error")
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        self.checkpoint_store
+            .get_epoch_last_checkpoint(epoch)
+            .expect("db error")
     }
 }
 
@@ -1854,5 +1880,65 @@ mod tests {
         assert!(may_be_below(Some((LAST_PRUNED + 1, 6))));
         assert!(may_be_below(Some((LAST_PRUNED, 4))));
         assert!(may_be_below(None));
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+    use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use sui_swarm_config::test_utils::CommitteeFixture;
+    use sui_types::messages_checkpoint::EndOfEpochData;
+    use sui_types::storage::WriteStore;
+    use sui_types::supported_protocol_versions::ProtocolVersion;
+
+    #[tokio::test]
+    async fn pq_signatures_and_epoch_last_checkpoint_round_trip() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let store = RocksDbStore::new(
+            state.execution_cache_trait_pointers_for_testing().clone(),
+            state.committee_store().clone(),
+            CheckpointStore::new_for_tests(),
+        );
+        let fixture = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+        let (checkpoints, _, _, _) = fixture.make_empty_checkpoints(2, None);
+        let (_, _, end_of_epoch) = fixture.make_end_of_epoch_checkpoint(
+            checkpoints.last().unwrap().clone(),
+            Some(EndOfEpochData {
+                next_epoch_committee: fixture.committee().voting_rights.clone(),
+                next_epoch_protocol_version: ProtocolVersion::MAX,
+                epoch_commitments: vec![],
+            }),
+        );
+        for checkpoint in checkpoints.iter().chain([&end_of_epoch]) {
+            store.insert_checkpoint(checkpoint).unwrap();
+        }
+
+        assert_eq!(
+            store.get_epoch_last_checkpoint(0).unwrap().digest(),
+            end_of_epoch.digest()
+        );
+        assert!(store.get_epoch_last_checkpoint(1).is_none());
+
+        let signatures = PqQuorumSignInfo {
+            epoch: 0,
+            signers_map: Default::default(),
+            schemes: vec![],
+            merkle_proofs: vec![],
+            signatures: vec![],
+        };
+        store
+            .insert_checkpoint_pq_signatures(end_of_epoch.sequence_number, &signatures)
+            .unwrap();
+        assert!(
+            store
+                .get_checkpoint_pq_signatures(end_of_epoch.sequence_number)
+                .is_some()
+        );
+        assert!(
+            store
+                .get_checkpoint_pq_signatures(end_of_epoch.sequence_number - 1)
+                .is_none()
+        );
     }
 }

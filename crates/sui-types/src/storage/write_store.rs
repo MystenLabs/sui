@@ -6,9 +6,11 @@ use std::sync::Arc;
 use super::error::Result;
 use crate::base_types::VerifiedExecutionData;
 use crate::committee::Committee;
+use crate::committee::EpochId;
 use crate::messages_checkpoint::{
-    CheckpointContents, VerifiedCheckpoint, VerifiedCheckpointContents,
+    CheckpointContents, CheckpointSequenceNumber, VerifiedCheckpoint, VerifiedCheckpointContents,
 };
+use crate::pq_sign_info::PqQuorumSignInfo;
 use crate::storage::ReadStore;
 
 pub trait WriteStore: ReadStore {
@@ -35,6 +37,21 @@ pub trait WriteStore: ReadStore {
     ) -> Result<()>;
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()>;
+
+    /// Stores the post-quantum signatures of a checkpoint. The caller must have verified them
+    /// against the checkpoint summary.
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()>;
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo>;
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint>;
 }
 
 impl<T: WriteStore + ?Sized> WriteStore for &T {
@@ -72,6 +89,25 @@ impl<T: WriteStore + ?Sized> WriteStore for &T {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (*self).insert_committee(new_committee)
+    }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()> {
+        (*self).insert_checkpoint_pq_signatures(sequence_number, signatures)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        (*self).get_checkpoint_pq_signatures(sequence_number)
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        (*self).get_epoch_last_checkpoint(epoch)
     }
 }
 
@@ -111,6 +147,25 @@ impl<T: WriteStore + ?Sized> WriteStore for Box<T> {
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (**self).insert_committee(new_committee)
     }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()> {
+        (**self).insert_checkpoint_pq_signatures(sequence_number, signatures)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        (**self).get_checkpoint_pq_signatures(sequence_number)
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        (**self).get_epoch_last_checkpoint(epoch)
+    }
 }
 
 impl<T: WriteStore + ?Sized> WriteStore for Arc<T> {
@@ -148,5 +203,24 @@ impl<T: WriteStore + ?Sized> WriteStore for Arc<T> {
 
     fn insert_committee(&self, new_committee: Committee) -> Result<()> {
         (**self).insert_committee(new_committee)
+    }
+
+    fn insert_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+        signatures: &PqQuorumSignInfo,
+    ) -> Result<()> {
+        (**self).insert_checkpoint_pq_signatures(sequence_number, signatures)
+    }
+
+    fn get_checkpoint_pq_signatures(
+        &self,
+        sequence_number: CheckpointSequenceNumber,
+    ) -> Option<PqQuorumSignInfo> {
+        (**self).get_checkpoint_pq_signatures(sequence_number)
+    }
+
+    fn get_epoch_last_checkpoint(&self, epoch: EpochId) -> Option<VerifiedCheckpoint> {
+        (**self).get_epoch_last_checkpoint(epoch)
     }
 }

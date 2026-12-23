@@ -415,6 +415,12 @@ impl AuthorityStorePruner {
             &checkpoint_db.tables.checkpoint_by_digest,
             checkpoints_to_prune,
         )?;
+        // The end of the range is exclusive.
+        checkpoints_batch.schedule_delete_range(
+            &checkpoint_db.tables.checkpoint_pq_signatures,
+            &0,
+            &checkpoint_number.saturating_add(1),
+        )?;
 
         checkpoints_batch.insert_batch(
             &checkpoint_db.tables.watermarks,
@@ -1660,5 +1666,55 @@ mod tests {
             reader.get_lowest_available_checkpoint().unwrap(),
             pruned_checkpoint + 1,
         );
+    }
+
+    // TideHunter deletes pruned keys through its relocation filter, not through range deletes.
+    #[cfg(not(tidehunter))]
+    #[tokio::test]
+    async fn pruning_checkpoints_deletes_their_pq_signatures() {
+        use crate::authority::test_authority_builder::TestAuthorityBuilder;
+        use sui_types::pq_sign_info::PqQuorumSignInfo;
+
+        let state = TestAuthorityBuilder::new().build().await;
+        let perpetual_db = state.database_for_testing().perpetual_tables.clone();
+        let checkpoint_store = state.get_checkpoint_store().clone();
+        let signatures = PqQuorumSignInfo {
+            epoch: 0,
+            signers_map: Default::default(),
+            schemes: vec![],
+            merkle_proofs: vec![],
+            signatures: vec![],
+        };
+        for sequence_number in 0..=6 {
+            checkpoint_store
+                .insert_checkpoint_pq_signatures(sequence_number, &signatures)
+                .unwrap();
+        }
+
+        let (_, checkpoints_batch) = AuthorityStorePruner::checkpoint_prune_batches(
+            &perpetual_db,
+            &checkpoint_store,
+            5,
+            vec![],
+            vec![],
+            &vec![],
+        )
+        .unwrap();
+        checkpoints_batch.write().unwrap();
+        // Reads ignore range deletions until compaction removes the deleted keys.
+        let table = &checkpoint_store.tables.checkpoint_pq_signatures;
+        table.flush().unwrap();
+        table.compact_range(&0u64, &7u64).unwrap();
+
+        for sequence_number in 0..=6 {
+            assert_eq!(
+                checkpoint_store
+                    .get_checkpoint_pq_signatures(sequence_number)
+                    .unwrap()
+                    .is_some(),
+                sequence_number == 6,
+                "checkpoint {sequence_number}"
+            );
+        }
     }
 }

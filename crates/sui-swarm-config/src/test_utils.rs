@@ -87,6 +87,21 @@ impl CommitteeFixture {
         &self.committee
     }
 
+    /// Returns a fixture with the same validators, keys and stakes for `epoch`.
+    pub fn with_epoch(&self, epoch: EpochId) -> Self {
+        let mut committee = self.committee.clone();
+        committee.epoch = epoch;
+        Self {
+            epoch,
+            validators: self
+                .validators
+                .iter()
+                .map(|(name, (key, stake))| (*name, (key.copy(), *stake)))
+                .collect(),
+            committee,
+        }
+    }
+
     fn create_root_checkpoint(&self) -> (VerifiedCheckpoint, VerifiedCheckpointContents) {
         assert_eq!(self.epoch, 0, "root checkpoint must be epoch 0");
         let checkpoint = CheckpointSummary {
