@@ -113,7 +113,9 @@ impl Drop for Read {
         let mut flights = self.storage.flights.lock();
         let flight = flights.active.remove(&self.locator.position()).unwrap();
         flights.bytes -= self.locator.len();
-        self.storage.metrics.set("read_bytes", flights.bytes as u64);
+        self.storage
+            .metrics
+            .add("read_bytes", -(self.locator.len() as i64));
         drop(flights);
         if let Some(row) = self.row.take() {
             let _ = flight.result.send(Some(Hit {
@@ -241,7 +243,7 @@ impl Store {
         let key = Bytes::copy_from_slice(key);
         let namespace = namespace.clone();
         flights.bytes += len;
-        storage.metrics.set("read_bytes", flights.bytes as u64);
+        storage.metrics.add("read_bytes", len as i64);
         flights.active.insert(
             locator.position(),
             Flight {
@@ -287,6 +289,18 @@ impl super::Cache {
 }
 
 fn open(path: &Path, capacity: u64) -> io::Result<File> {
+    // Extending a file past the soft limit can deliver SIGXFSZ before
+    // fallocate returns an error. Rustix omits getrlimit on Fuchsia.
+    #[cfg(not(target_os = "fuchsia"))]
+    if rustix::process::getrlimit(rustix::process::Resource::Fsize)
+        .current
+        .is_some_and(|limit| capacity > limit)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "disk cache capacity exceeds RLIMIT_FSIZE",
+        ));
+    }
     let file = tempfile::tempfile_in(path)?;
     // tempfile's named fallback can succeed even if unlink failed.
     if file.metadata()?.nlink() != 0 {
@@ -318,8 +332,9 @@ impl Storage {
             directory: Mutex::new(directory),
             readers,
         });
-        self.metrics.set("ready", 1);
+        self.metrics.add("ready", 1);
         self.write_loop(device, receiver);
+        self.metrics.add("ready", -1);
         Ok(())
     }
 
@@ -376,10 +391,7 @@ impl Storage {
         while let Ok(first) = receiver.recv() {
             for write in std::iter::once(first).chain(receiver.try_iter().take(31)) {
                 let hash = self.hash.hash_one((&write.namespace, &write.row.key));
-                let locator = device
-                    .directory
-                    .lock()
-                    .reserve(hash, write.len, &self.metrics);
+                let locator = device.directory.lock().reserve(hash, write.len);
                 if let Some(locator) = locator {
                     let offset = locator.position() % self.capacity;
                     if !pending.is_empty() && (offset == 0 || buffer.len() + write.len > MAX_RECORD)
@@ -418,7 +430,7 @@ impl Storage {
         self.metrics.count("written_bytes", buffer.len() as u64);
         let mut directory = self.device.get().unwrap().directory.lock();
         for &(hash, locator) in pending {
-            directory.publish(hash, (), locator, &self.metrics);
+            directory.publish(hash, (), locator);
         }
     }
 }

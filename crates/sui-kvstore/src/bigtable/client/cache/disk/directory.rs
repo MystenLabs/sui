@@ -40,6 +40,29 @@ pub(super) struct Directory<Tag> {
     sets: Vec<[Entry<Tag>; WAYS]>,
     capacity: u64,
     cursor: u64,
+    occupied: i64,
+    metrics: Metrics,
+}
+
+impl<Tag> Directory<Tag> {
+    // A client and its replacement can overlap while outstanding I/O drains.
+    fn account_capacity(&self, delta: i64) {
+        let bytes = self.sets.capacity() * size_of::<[Entry<Tag>; WAYS]>();
+        self.metrics
+            .add("capacity_bytes", delta * self.capacity as i64);
+        self.metrics
+            .add("slots", delta * (self.sets.len() * WAYS) as i64);
+        self.metrics.add("directory_bytes", delta * bytes as i64);
+    }
+}
+
+impl<Tag> Drop for Directory<Tag> {
+    fn drop(&mut self) {
+        self.metrics.add("occupied_slots", -self.occupied);
+        self.metrics
+            .add("logical_bytes", -((self.cursor - UNIT) as i64));
+        self.account_capacity(-1);
+    }
 }
 
 pub(super) fn validate(capacity: u64, budget: usize) -> Result<()> {
@@ -61,18 +84,15 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
         let mut sets = Vec::new();
         sets.try_reserve_exact(count)?;
         sets.resize(count, [Entry::default(); WAYS]);
-        metrics.set(
-            "directory_bytes",
-            (sets.capacity() * size_of::<[Entry<Tag>; WAYS]>()) as u64,
-        );
-        metrics.set("slots", (count * WAYS) as u64);
-        metrics.set("occupied_slots", 0);
-        metrics.set("capacity_bytes", capacity);
-        Ok(Self {
+        let directory = Self {
             sets,
             capacity,
             cursor: UNIT,
-        })
+            occupied: 0,
+            metrics: metrics.clone(),
+        };
+        directory.account_capacity(1);
+        Ok(directory)
     }
 
     fn index(&self, hash: u64) -> usize {
@@ -94,7 +114,8 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
 
     /// Reserve before touching the file. Even a failed write permanently retires
     /// overlapping records. No record straddles the physical end of the file.
-    pub(super) fn reserve(&mut self, hash: u64, len: usize, metrics: &Metrics) -> Option<Locator> {
+    pub(super) fn reserve(&mut self, hash: u64, len: usize) -> Option<Locator> {
+        let metrics = &self.metrics;
         debug_assert!(len > 0 && len.is_multiple_of(UNIT as usize));
         if len > MAX_RECORD || len as u64 > self.capacity {
             metrics.count("oversize", 1);
@@ -109,14 +130,15 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
             return None;
         }
         self.cursor = position + len;
-        metrics.set("logical_bytes", self.cursor - UNIT);
+        metrics.add("logical_bytes", (len + padding) as i64);
         metrics.count("padding_bytes", padding);
         Some(Locator(
             ((position / UNIT) << (LENGTH_BITS + 8)) | (((len / UNIT) - 1) << 8) | (hash & 255),
         ))
     }
 
-    pub(super) fn publish(&mut self, hash: u64, tag: Tag, locator: Locator, metrics: &Metrics) {
+    pub(super) fn publish(&mut self, hash: u64, tag: Tag, locator: Locator) {
+        let metrics = &self.metrics;
         if !self.live(locator) {
             return;
         }
@@ -143,7 +165,9 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
         let displaced = victim.locator.0 != 0;
         *victim = Entry { locator, tag };
         metrics.count("displacements", displaced.into());
-        metrics.add("occupied_slots", i64::from(!displaced) - expired as i64);
+        let delta = i64::from(!displaced) - expired as i64;
+        self.occupied += delta;
+        metrics.add("occupied_slots", delta);
         metrics.count("inserts", 1);
         metrics.record(locator.len());
     }
@@ -163,14 +187,14 @@ mod tests {
         assert!(Directory::<()>::new(64, 63, &metrics).is_err());
         let mut dir = Directory::new(500 << 30, 64, &metrics).unwrap();
         assert!(dir.lookup(0, ()).is_none());
-        let first = dir.reserve(0, 64, &metrics).unwrap();
-        dir.publish(0, (), first, &metrics);
+        let first = dir.reserve(0, 64).unwrap();
+        dir.publish(0, (), first);
         assert_eq!(dir.lookup(0, ()).unwrap().len(), 64);
         dir.cursor = END - MAX_RECORD as u64;
-        let last = dir.reserve(255, MAX_RECORD, &metrics).unwrap();
+        let last = dir.reserve(255, MAX_RECORD).unwrap();
         assert_eq!(last.position(), END - MAX_RECORD as u64);
         assert_eq!(last.len(), MAX_RECORD);
-        assert!(dir.reserve(0, 64, &metrics).is_none());
+        assert!(dir.reserve(0, 64).is_none());
         assert!(dir.lookup(0, ()).is_none());
     }
 
@@ -179,16 +203,16 @@ mod tests {
         let metrics = Metrics::default();
         let mut dir = Directory::new(12 * UNIT, 64, &metrics).unwrap();
         for tag in 0..9 {
-            let loc = dir.reserve(tag, 64, &metrics).unwrap();
-            dir.publish(tag, tag, loc, &metrics);
+            let loc = dir.reserve(tag, 64).unwrap();
+            dir.publish(tag, tag, loc);
         }
         assert!(dir.lookup(0, 0).is_none());
         assert!(dir.lookup(1, 1).is_some());
-        let next = dir.reserve(2, 192, &metrics).unwrap();
+        let next = dir.reserve(2, 192).unwrap();
         assert_eq!(next.position(), 12 * UNIT);
         assert!(dir.lookup(1, 1).is_none());
         assert!(dir.lookup(2, 2).is_some());
-        dir.reserve(2, 64, &metrics).unwrap();
+        dir.reserve(2, 64).unwrap();
         assert!(dir.lookup(2, 2).is_none());
     }
 
@@ -197,12 +221,12 @@ mod tests {
         let metrics = Metrics::default();
         let mut directory = Directory::new(1024, 64, &metrics).unwrap();
         for key in 0..8 {
-            let locator = directory.reserve(key, 64, &metrics).unwrap();
-            directory.publish(key, key, locator, &metrics);
+            let locator = directory.reserve(key, 64).unwrap();
+            directory.publish(key, key, locator);
         }
         for key in [7, 263] {
-            let locator = directory.reserve(key, 64, &metrics).unwrap();
-            directory.publish(key, key, locator, &metrics);
+            let locator = directory.reserve(key, 64).unwrap();
+            directory.publish(key, key, locator);
             assert_eq!(directory.lookup(key, key), Some(locator));
             for other in 0..7 {
                 assert!(directory.lookup(other, other).is_some());
@@ -215,10 +239,10 @@ mod tests {
     async fn newer_fingerprint_collision_masks_a_live_shadow_hit() {
         let metrics = Metrics::default();
         let mut directory = Directory::new(1024, 64, &metrics).unwrap();
-        let first = directory.reserve(1, 64, &metrics).unwrap();
-        directory.publish(1, 10, first, &metrics);
-        let second = directory.reserve(257, 64, &metrics).unwrap();
-        directory.publish(257, 20, second, &metrics);
+        let first = directory.reserve(1, 64).unwrap();
+        directory.publish(1, 10, first);
+        let second = directory.reserve(257, 64).unwrap();
+        directory.publish(257, 20, second);
         assert!(directory.live(first));
         assert_eq!(directory.lookup(1, 10), None);
         assert_eq!(directory.lookup(257, 20), Some(second));

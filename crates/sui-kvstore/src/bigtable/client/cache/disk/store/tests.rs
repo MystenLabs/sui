@@ -99,6 +99,61 @@ impl Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn file_size_limit_disables_cache_without_a_signal() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    // The file-size limit is process-wide, and SIGXFSZ can kill the test runner.
+    const CHILD: &str = "KVSTORE_TEST_FILE_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        // Inherited log files may already exceed the child's soft limit.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("file_size_limit_disables_cache_without_a_signal")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let original = getrlimit(Resource::Fsize);
+    let mut limit = original;
+    limit.current = Some(4096);
+    setrlimit(Resource::Fsize, limit).unwrap();
+    let at_limit = open(dir.path(), 4096);
+    let above_limit = open(dir.path(), 8192);
+    setrlimit(Resource::Fsize, original).unwrap();
+    at_limit.unwrap();
+    assert_eq!(above_limit.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+}
+
+#[tokio::test]
+async fn dropping_a_cache_releases_its_reported_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 128).await;
+    f.put(&row(1, 1)).await;
+    let state = f.metrics.disk_state.clone();
+    let gauge = |name: &str| state.with_label_values(&["serve", name]).get();
+    assert_eq!(gauge("occupied_slots"), 1.0);
+    drop(f);
+    let resources = [
+        "ready",
+        "capacity_bytes",
+        "slots",
+        "directory_bytes",
+        "logical_bytes",
+        "occupied_slots",
+    ];
+    until(|| resources.iter().all(|name| gauge(name) == 0.0)).await;
+}
+
 #[tokio::test]
 async fn seeded_trace_returns_only_exact_immutable_rows_across_wraps() {
     let dir = tempfile::tempdir().unwrap();
@@ -264,11 +319,7 @@ async fn failed_partial_overwrite_retires_old_bytes_without_publishing() {
     let storage = &f.store.storage;
     let hash = storage.hash.hash_one((&NS, &new.key));
     let device = storage.device.get().unwrap();
-    let locator = device
-        .directory
-        .lock()
-        .reserve(hash, 64, &storage.metrics)
-        .unwrap();
+    let locator = device.directory.lock().reserve(hash, 64).unwrap();
     let mut buffer = Vec::new();
     record::encode(&mut buffer, &storage.checksum, locator, &NS, &new);
     // Write a real prefix, then force a positional write error with a read-only descriptor.

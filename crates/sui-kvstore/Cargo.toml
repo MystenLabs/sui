@@ -68,7 +68,7 @@ tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rayon.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 move-core-types.workspace = true

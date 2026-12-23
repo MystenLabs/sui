@@ -112,12 +112,12 @@ impl Disk {
 }
 
 impl Observation {
-    pub(super) fn resolve(&mut self, scope: &Scope, key: &Bytes, row: Option<&Arc<Row>>) {
+    pub(super) fn resolve(&mut self, _scope: &Scope, _key: &Bytes, row: Option<&Arc<Row>>) {
         match self {
             Self::Shadow(shadow, demand) => demand.resolve(shadow, row),
             #[cfg(disk_cache_serve)]
             Self::Serve(store, namespace) => {
-                if scope.policy.facts(key).row == Stamp::Immutable {
+                if _scope.policy.facts(_key).row == Stamp::Immutable {
                     if let Some(row) = row {
                         store.admit(namespace, row);
                     } else {
@@ -129,9 +129,10 @@ impl Observation {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Metrics(Option<Handles>);
 
+#[derive(Clone)]
 struct Handles {
     mode: &'static str,
     events: IntCounterVec,
@@ -160,12 +161,6 @@ impl Metrics {
     fn add(&self, name: &str, delta: i64) {
         if let Some(m) = &self.0 {
             m.state.with_label_values(&[m.mode, name]).add(delta as f64);
-        }
-    }
-
-    fn set(&self, name: &str, value: u64) {
-        if let Some(m) = &self.0 {
-            m.state.with_label_values(&[m.mode, name]).set(value as f64);
         }
     }
 
@@ -215,6 +210,7 @@ pub(super) fn row_bytes(row: &Row) -> usize {
     row.key.len() + Row::cell_bytes(&row.cells)
 }
 
+#[cfg(any(disk_cache_serve, test))]
 fn record_len(namespace: &[u8], row: &Row) -> usize {
     encoded_len(namespace, row_bytes(row), row.cells.len())
 }
@@ -292,8 +288,8 @@ impl Demand {
             (Probe::Miss { hash, tag }, Some(row)) => {
                 let len = encoded_len(&self.namespace, payload, row.cells.len());
                 let mut directory = shadow.directory.lock();
-                if let Some(locator) = directory.reserve(hash, len, metrics) {
-                    directory.publish(hash, tag, locator, metrics);
+                if let Some(locator) = directory.reserve(hash, len) {
+                    directory.publish(hash, tag, locator);
                 }
             }
         }

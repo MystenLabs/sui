@@ -83,8 +83,8 @@ async fn corrupt_or_misaddressed_records_cannot_answer() {
     );
     let len = record_len(&ns, &row);
     let mut directory = Directory::<()>::new(4096, 64, &Metrics::default()).unwrap();
-    let loc = directory.reserve(0, len, &Metrics::default()).unwrap();
-    let other = directory.reserve(0, len, &Metrics::default()).unwrap();
+    let loc = directory.reserve(0, len).unwrap();
+    let other = directory.reserve(0, len).unwrap();
     let checksum = RandomState::new();
     let mut buffer = Vec::new();
     record::encode(&mut buffer, &checksum, loc, &ns, &row);

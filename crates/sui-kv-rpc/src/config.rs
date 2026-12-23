@@ -1450,7 +1450,7 @@ client-id-source = { x-forwarded-for = 2 }
         let mut cfg: KvRpcConfig = toml::from_str(
             r#"
 [bigtable-read-cache]
-capacity-bytes = 4294967296
+capacity-bytes = 1073741824
 [bigtable-read-cache.disk]
 mode = "shadow"
 capacity-bytes = 536870912000
@@ -1460,7 +1460,7 @@ index-capacity-bytes = 2147483648
         .unwrap();
         cfg.validate().unwrap();
         let cache = cfg.bigtable_read_cache.as_mut().unwrap();
-        assert_eq!(cache.capacity_bytes, 4 << 30);
+        assert_eq!(cache.capacity_bytes, 1 << 30);
         let disk = cache.disk.as_mut().unwrap();
         assert_eq!(disk.capacity_bytes, 500 << 30);
         assert_eq!(disk.index_capacity_bytes, 2 << 30);

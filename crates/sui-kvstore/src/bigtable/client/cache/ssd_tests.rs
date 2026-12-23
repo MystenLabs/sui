@@ -75,7 +75,8 @@ impl Fixture {
     }
 
     async fn with_l1(mode: Option<DiskCacheMode>, active_epoch: u64, capacity: usize) -> Self {
-        let mut fixture = Self::with_device(mode, active_epoch, capacity, true).await;
+        let mut fixture = Self::with_device(mode, capacity, true).await;
+        fixture.advance(active_epoch);
         // A stalled read can span several independent mock and subscriber waits.
         #[cfg(disk_cache_serve)]
         fixture.set_disk_read_timeout(Duration::from_secs(60));
@@ -88,12 +89,7 @@ impl Fixture {
         cache.disk_read_timeout = timeout;
     }
 
-    async fn with_device(
-        mode: Option<DiskCacheMode>,
-        active_epoch: u64,
-        capacity: usize,
-        available: bool,
-    ) -> Self {
+    async fn with_device(mode: Option<DiskCacheMode>, capacity: usize, available: bool) -> Self {
         let mock = MockBigtableServer::new();
         for epoch in [1, 3] {
             mock.insert_row_at(
@@ -136,15 +132,13 @@ impl Fixture {
             Some(Shadow) => "shadow",
             Some(Serve) => "serve",
         };
-        let mut fixture = Self {
+        Self {
             mock,
             server,
             client,
             mode,
             columns: None,
-        };
-        fixture.advance(active_epoch);
-        fixture
+        }
     }
 
     fn advance(&mut self, epoch: u64) {
@@ -657,7 +651,8 @@ mod serve {
 
     #[tokio::test]
     async fn missing_device_keeps_bigtable_available() {
-        let mut f = Fixture::with_device(Some(Serve), 5, 1, false).await;
+        let mut f = Fixture::with_device(Some(Serve), 1, false).await;
+        f.advance(5);
         for _ in 0..2 {
             assert_eq!(f.read(&[1]).await, [row(1)]);
         }
@@ -780,7 +775,7 @@ mod serve {
             ("L1", None, true, 1 << 20, 4),
             ("L1+disk", Some(Serve), true, 1 << 20, 4),
         ] {
-            let f = Fixture::with_device(mode, 5, ram, available).await;
+            let f = Fixture::with_device(mode, ram, available).await;
             for key in 0..4 {
                 f.mock
                     .insert_row("rows", vec![key], [("v", Bytes::from(vec![key; 2000]))])
