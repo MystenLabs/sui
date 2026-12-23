@@ -980,6 +980,7 @@ mod tests {
             crate::ReadCacheConfig {
                 capacity_bytes: 1 << 20,
                 consistent_reads: true,
+                disk: None,
             },
             crate::LedgerHistoryConfig::default(),
             1,
