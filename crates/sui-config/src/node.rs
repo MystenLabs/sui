@@ -32,6 +32,7 @@ use sui_types::crypto::AuthorityPublicKeyBytes;
 use sui_types::crypto::KeypairTraits;
 use sui_types::crypto::NetworkKeyPair;
 use sui_types::crypto::SuiKeyPair;
+use sui_types::crypto::VALIDATOR_MLDSA44_FLAG;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::node_role::{FullNodeSyncMode, NodeRole};
 use sui_types::sui_system_state::validator_pq_pubkey::Ed25519FnDsa512KeyPair;
@@ -77,8 +78,9 @@ pub struct NodeConfig {
     pub network_key_pair: KeyPairWithPath,
     /// Post-quantum key that goes with `network-key-pair`. Keep it as safe as that key: with it,
     /// anyone who has seen this node's post-quantum cert can connect as this node wherever that
-    /// cert is taken. Until peers record this key, replacing it doesn't revoke the old one:
-    /// rotating `network-key-pair` on chain does.
+    /// cert is taken. Replacing it here doesn't revoke the old one. Until peers record this key,
+    /// rotating `network-key-pair` on chain does. Once they do, registering a new key with
+    /// `sui validator update-metadata pq-network-pub-key` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_network_key: Option<PqNetworkKeyWithPath>,
 
@@ -2152,7 +2154,7 @@ impl AuthorityKeyPairWithPath {
 // `sui_types::sui_system_state::validator_pq_pubkey::ValidatorPqPublicKey` accepts.
 #[derive(Clone, Deserialize, Serialize)]
 pub enum PqNetworkKeyWithPath {
-    /// Base64 of the 32-byte ML-DSA-44 (FIPS 204) seed, in place or in a file.
+    /// An ML-DSA-44 (FIPS 204) seed, in place or in a file.
     #[serde(rename = "ml-dsa-44")]
     MlDsa44(SeedWithPath),
 }
@@ -2166,7 +2168,9 @@ impl std::fmt::Debug for PqNetworkKeyWithPath {
     }
 }
 
-/// A 32-byte seed as base64, either in place (`value`) or in a file (`path`).
+/// Base64 of `VALIDATOR_MLDSA44_FLAG || 32-byte seed`, either in place (`value`) or in a file
+/// (`path`). Protocol and bridge authority key files hold 32 bytes without a flag, so the flag
+/// keeps one kind of file from being read as the other.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SeedWithPath {
     #[serde(flatten)]
@@ -2187,14 +2191,19 @@ impl SeedWithPath {
     pub fn new(seed: [u8; 32]) -> Self {
         Self {
             location: SeedLocation::InPlace {
-                value: Base64::encode(seed),
+                value: Self::encode(&seed).to_string(),
             },
             seed: OnceCell::with_value(seed),
         }
     }
 
-    /// Reads a file that holds a seed as base64.
-    pub fn read_from_file(path: &Path) -> Result<[u8; 32]> {
+    /// What a file that holds `seed` contains.
+    pub fn encode(seed: &[u8; 32]) -> Zeroizing<String> {
+        let bytes = Zeroizing::new([&[VALIDATOR_MLDSA44_FLAG], seed.as_slice()].concat());
+        Zeroizing::new(Base64::encode(&bytes))
+    }
+
+    pub fn read_from_file(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         decode_seed(&Zeroizing::new(std::fs::read_to_string(path)?))
     }
 
@@ -2202,18 +2211,28 @@ impl SeedWithPath {
         // Keep the value out of the panic messages.
         *self.seed.get_or_init(|| match &self.location {
             SeedLocation::InPlace { value } => {
-                decode_seed(value).unwrap_or_else(|e| panic!("Invalid seed: {e}"))
+                *decode_seed(value).unwrap_or_else(|e| panic!("Invalid seed: {e}"))
             }
-            SeedLocation::File { path } => Self::read_from_file(path)
+            SeedLocation::File { path } => *Self::read_from_file(path)
                 .unwrap_or_else(|e| panic!("Invalid seed file at path {:?}: {e}", path)),
         })
     }
 }
 
-fn decode_seed(base64: &str) -> Result<[u8; 32]> {
+fn decode_seed(base64: &str) -> Result<Zeroizing<[u8; 32]>> {
     let bytes = Zeroizing::new(Base64::decode(base64.trim()).map_err(|e| anyhow::anyhow!(e))?);
-    <[u8; 32]>::try_from(bytes.as_slice())
-        .map_err(|_| anyhow::anyhow!("expected 32 bytes, got {}", bytes.len()))
+    let mut seed = Zeroizing::new([0; 32]);
+    match bytes.split_first() {
+        Some((&VALIDATOR_MLDSA44_FLAG, key)) if key.len() == seed.len() => {
+            seed.copy_from_slice(key)
+        }
+        // Don't print the first byte: in a file without a flag it is part of the key.
+        _ => anyhow::bail!(
+            "not an ML-DSA-44 key, which is the flag {VALIDATOR_MLDSA44_FLAG:#04x} and a 32-byte \
+             seed. Make one with `sui validator make-pq-network-key`"
+        ),
+    }
+    Ok(seed)
 }
 
 /// Configurations which determine how we dump state debug info.
@@ -2294,10 +2313,11 @@ mod tests {
         AuthorityStorePruningConfig, ConsensusTransactionPoolConfig,
         DEFAULT_MAX_PENDING_USER_BYTES, DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
         Ed25519FnDsa512KeyPair, ExecutionTimeObserverConfig, Genesis, OnceCell,
-        PqNetworkKeyWithPath, SeedWithPath, StateArchiveConfig, WorkerKeyPair,
-        WorkerKeyPairLocation, WorkerKeyPairWithPath,
+        PqNetworkKeyWithPath, SeedWithPath, StateArchiveConfig, VALIDATOR_MLDSA44_FLAG,
+        WorkerKeyPair, WorkerKeyPairLocation, WorkerKeyPairWithPath, decode_seed,
     };
     use crate::NodeConfig;
+    use fastcrypto::encoding::{Base64, Encoding};
     use fastcrypto::traits::EncodeDecodeBase64;
 
     #[test]
@@ -2552,8 +2572,8 @@ mod tests {
         );
     }
 
-    // Base64 of [7; 32].
-    const PQ_SEED: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    // Base64 of the flag 0x0a and [7; 32].
+    const PQ_SEED: &str = "CgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
 
     fn fullnode_template_with(yaml: &str) -> NodeConfig {
         const TEMPLATE: &str = include_str!("../data/fullnode-template.yaml");
@@ -2603,6 +2623,26 @@ mod tests {
                 .unwrap()
                 .contains("pq-network-key")
         );
+    }
+
+    // The keys of a node are in files next to each other. No other one reads as an ML-DSA-44 key.
+    #[test]
+    fn pq_network_key_refuses_other_key_files() {
+        let mut rng = StdRng::from_seed([5; 32]);
+        let protocol_key: AuthorityKeyPair = get_key_pair_from_rng(&mut rng).1;
+        let network_key: NetworkKeyPair = get_key_pair_from_rng(&mut rng).1;
+        for key in [
+            protocol_key.encode_base64(),
+            SuiKeyPair::Ed25519(network_key).encode_base64(),
+            double_worker_key().encode_base64().to_string(),
+            Base64::encode([VALIDATOR_MLDSA44_FLAG; 32]),
+            String::new(),
+        ] {
+            let err = decode_seed(&key).unwrap_err().to_string();
+            assert!(err.contains("not an ML-DSA-44 key"), "{err}");
+        }
+        assert!(AuthorityKeyPair::decode_base64(PQ_SEED).is_err());
+        assert!(SuiKeyPair::decode_base64(PQ_SEED).is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@ use anyhow::Ok;
 use clap::Parser;
 use consensus_config::PqProtocolPublicKey;
 use fastcrypto::encoding::{Base64, Encoding};
+use fastcrypto::hash::{Blake2b256, HashFunction};
 use fastcrypto::traits::{KeyPair, ToFromBytes};
 use shared_crypto::intent::{Intent, IntentMessage};
 use std::path::Path;
@@ -18,7 +19,7 @@ use sui_keys::keystore::AccountKeystore;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc::proto::sui::rpc::v2 as proto;
 use sui_sdk::wallet_context::WalletContext;
-use sui_types::crypto::{NetworkKeyPair, SuiKeyPair};
+use sui_types::crypto::{NetworkKeyPair, SuiKeyPair, get_key_pair};
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::sui_system_state::SuiSystemState;
 use sui_types::sui_system_state::validator_pq_pubkey::{
@@ -390,7 +391,13 @@ async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
     let key_path = dir.path().join("network-pq.key");
     let context = &mut test_cluster.wallet;
 
-    make_pq_network_key(context, &key_path).await?;
+    let response = make_pq_network_key(context, &key_path).await?;
+    let SuiValidatorCommandResponse::MakePqNetworkKey {
+        public_key_digest, ..
+    } = response
+    else {
+        panic!("expected a MakePqNetworkKey response");
+    };
     let seed = SeedWithPath::read_from_file(&key_path)?;
     #[cfg(unix)]
     {
@@ -406,25 +413,17 @@ async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
     make_pq_network_key(context, &other_key_path).await?;
     assert_ne!(SeedWithPath::read_from_file(&other_key_path)?, seed);
 
-    // An Ed25519 key file holds a scheme flag next to the 32 bytes of the key.
-    let err = register_pq_network_key(context, &dir.path().join("worker.key"))
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("expected 32 bytes, got 33"),
-        "{err:#}"
-    );
-    // A protocol key file holds the 32 bytes alone, like a seed.
+    // Another key file of the validator is refused.
     let protocol_key_path = dir.path().join("protocol.key");
     let validator_config = &test_cluster.swarm.config().validator_configs[0];
     write_authority_keypair_to_file(validator_config.protocol_key_pair(), &protocol_key_path)?;
-    let err = register_pq_network_key(context, &protocol_key_path)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("holds the protocol key"),
-        "{err:#}"
-    );
+    for path in [&protocol_key_path, &dir.path().join("worker.key")] {
+        let err = register_pq_network_key(context, path).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not an ML-DSA-44 key"),
+            "{err:#}"
+        );
+    }
     // The sender must be a validator.
     let other_address = context
         .config
@@ -462,9 +461,53 @@ async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
     );
     // The key on chain is the one that a node with this file shows in TLS.
     let sui_tls::AuthPublicKey::MlDsa44(tls_key) =
-        sui_tls::AuthPrivateKey::MlDsa44(seed).public_key();
+        sui_tls::AuthPrivateKey::MlDsa44(*seed).public_key();
     let staged = read_staged_pq_key(&test_cluster, validator_address, network).unwrap();
     assert_eq!(staged.to_bytes()[1..], tls_key);
+    assert_eq!(
+        public_key_digest,
+        Base64::encode(Blake2b256::digest(staged.to_bytes()))
+    );
+
+    // Once the key is in effect, the command refuses it and takes another one.
+    test_cluster.trigger_reconfiguration().await;
+    let context = &mut test_cluster.wallet;
+    let err = register_pq_network_key(context, &key_path)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already in effect"), "{err:#}");
+    register_pq_network_key(context, &other_key_path).await?;
+    let staged = read_staged_pq_key(&test_cluster, validator_address, network).unwrap();
+    let other_seed = SeedWithPath::read_from_file(&other_key_path)?;
+    assert_eq!(staged, ValidatorPqPublicKey::from_mldsa44_seed(&other_seed));
+    Ok(())
+}
+
+// Making a key needs no wallet, and the other commands do.
+#[test]
+fn test_make_pq_keys_offline() -> Result<(), anyhow::Error> {
+    let dir = tempfile::tempdir()?;
+    let worker_key_path = dir.path().join("worker.key");
+    let (_, worker_key): (_, NetworkKeyPair) = get_key_pair();
+    write_keypair_to_file(&SuiKeyPair::Ed25519(worker_key), &worker_key_path)?;
+    let network_pq = dir.path().join("network-pq.key");
+    let worker_pq = dir.path().join("worker-pq.key");
+    let make_network_key = SuiValidatorCommand::MakePqNetworkKey {
+        output_path: network_pq.clone(),
+    };
+    let make_worker_key = SuiValidatorCommand::MakePqWorkerKey {
+        worker_key_path,
+        output_path: worker_pq.clone(),
+    };
+    assert!(make_network_key.execute_offline()?.is_some());
+    assert!(make_worker_key.execute_offline()?.is_some());
+    assert!(network_pq.exists() && worker_pq.exists());
+
+    let register = SuiValidatorCommand::UpdateMetadata {
+        metadata: MetadataUpdate::PqNetworkPubKey { file: network_pq },
+        tx_args: TxProcessingArgs::default(),
+    };
+    assert!(register.execute_offline()?.is_none());
     Ok(())
 }
 

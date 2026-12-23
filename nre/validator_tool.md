@@ -128,7 +128,7 @@ Keep a backup of the key file. A registered key cannot be removed: while it is i
 To replace the FN-DSA-512 key, run `make-pq-worker-key` on your copy of the key file that the validator loads. The new file keeps the Ed25519 key and holds a new FN-DSA-512 key. If no post-quantum key made from the current worker key is in effect or registered for the next epoch, follow steps 2 to 4 with the new file. If one is, register the new file now, and restart the validator with a copy of it installed as in step 2 immediately after the epoch in which the new key takes effect starts, as for the keys in the list above. A key registered for the next epoch counts because it takes effect first if the new registration executes in a later epoch than that key's registration, or does not execute: a node that holds the new file then stops. At the epoch change in which the new key takes effect, the node stops until it restarts with the new file. Load the new file only once your node has entered that epoch, which it shows by stopping at consensus start with a log line that names both keys by their digests. A node that loads the new file while it is still in an earlier epoch, for example while it catches up, stops in that epoch until it loads the old file, as with an Ed25519 worker key rotation.
 
 #### Add a Post-Quantum Network Key
-A validator can have an ML-DSA-44 key for TLS next to its Ed25519 network key, which stays in use. The network accepts such a key only from an active validator, and only while the protocol feature `validator_pq_pubkeys` is on. Registering a key does not put it into use: validators use these keys only once a later protocol version turns that on. The validator must run v1.87 or later: an older release ignores `pq-network-key`.
+A validator can have an ML-DSA-44 key for TLS next to its Ed25519 network key, which stays in use. The network accepts such a key only while the protocol feature `validator_pq_pubkeys` is on, and the command below registers one for an active validator only. Registering a key does not put it into use: validators use these keys only once a later protocol version turns that on. The validator must run v1.87 or later: an older release ignores `pq-network-key`.
 
 1. Make a key file:
 
@@ -136,7 +136,9 @@ A validator can have an ML-DSA-44 key for TLS next to its Ed25519 network key, w
 $SUI_BINARY validator make-pq-network-key <pq-network-key-path>
 ```
 
-2. If another post-quantum network key is in effect or registered for the next epoch, do step 3 first, and this step right after the epoch change in which the new key takes effect. The file has mode 0600, so only its owner can read it. Install a copy that the user that runs `sui-node` owns, for example with `sudo install -o sui -g sui -m 600 <pq-network-key-path> /opt/sui/key-pairs/network-pq.key`. Keep `<pq-network-key-path>` for step 3 and as a backup. Add the copy to `validator.yaml` and restart the validator:
+   The command prints the digest of the public key. Note it with the file: step 3 prints the digest of the key that it registers.
+
+2. If another post-quantum network key is in effect or registered for the next epoch, do step 3 first, and this step right after the epoch change in which the new key takes effect. The file has mode 0600, so only its owner can read it. Install a copy that the user that runs `sui-node` owns, for example with `sudo install -o sui -g sui -m 600 <pq-network-key-path> /opt/sui/key-pairs/network-pq.key`. Keep `<pq-network-key-path>` for step 3 and as a backup. A node that cannot read the file, or finds another kind of key in it, does not start. Add the copy to `validator.yaml` and restart the validator:
 
 ``` yaml
 pq-network-key:
@@ -152,9 +154,11 @@ pq-network-key:
 $SUI_BINARY validator update-metadata pq-network-pub-key <pq-network-key-path>
 ```
 
-4. The key takes effect at the start of the epoch after the one in which the registration transaction executes. Once a protocol version turns these keys on for consensus, consensus peers accept only the key in effect from the validator, so a node that does not hold it drops out of consensus.
+   Check in the transaction effects that `status` is `Success`, and note `executed_epoch`.
 
-To replace the key, follow these steps with a new file. Keep a backup of the key file: a registered key can be replaced but not removed, and rotating the Ed25519 network key does not retire it. If the file leaks, replace the key. If you registered the wrong file, register another one before the epoch ends. Registering the key in effect again does not undo that: the transaction fails. A validator that leaves the committee loses its registered key and has to register it again once it is back.
+4. The key takes effect at the start of the epoch after `executed_epoch`. With `--serialize-unsigned-transaction`, which goes before `pq-network-pub-key` (`update-metadata --serialize-unsigned-transaction pq-network-pub-key <pq-network-key-path>`), the transaction can execute in a later epoch than the one in which you ran the command. Once a protocol version turns these keys on for consensus, consensus peers accept only the key in effect from the validator, so a node that does not hold it drops out of consensus.
+
+To replace the key, follow these steps with a new file. Keep a backup of the key file: a registered key can be replaced but not removed, and rotating the Ed25519 network key does not retire it. If the file leaks, replace the key. If you registered the wrong file, register another one before the epoch ends. Registering the key in effect again does not undo that: the command refuses it. A validator that leaves the committee loses its registered key. It has to register it again once it is back, so it has no key on record in its first epoch back.
 
 #### Operation Cap
 Operation Cap allows a validator to authorizer another account to perform certain actions on behalf of this validator. Read about [Operation Cap here](sui_for_node_operators.md#operation-cap).
