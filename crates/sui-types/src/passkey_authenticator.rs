@@ -227,6 +227,7 @@ impl AuthenticatorTrait for PasskeyAuthenticator {
         &self,
         _epoch: EpochId,
         _max_epoch_upper_bound_delta: Option<u64>,
+        _v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> SuiResult {
         Ok(())
     }

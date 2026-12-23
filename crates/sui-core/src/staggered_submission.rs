@@ -2103,6 +2103,7 @@ mod pool_tests {
     use consensus_config::AuthorityIndex;
     use consensus_core::TransactionPool as _;
     use consensus_types::block::{BlockDigest, BlockRef};
+    use sui_macros::sim_test;
     use sui_protocol_config::ProtocolConfig;
     use sui_types::base_types::{ObjectID, SuiAddress};
     use sui_types::crypto::{AccountKeyPair, deterministic_random_account_key};
@@ -2148,8 +2149,9 @@ mod pool_tests {
         Vec<Object>,
     ) {
         let (sender, keypair) = deterministic_random_account_key();
-        // Each pick has odds 1/COMMITTEE_SIZE per candidate; 128 make a miss negligible.
-        let candidates: Vec<Object> = (0..128)
+        // A candidate lands on a given slot with odds 1/COMMITTEE_SIZE. Some tests need three on the
+        // held slot, and msim fixes the draw per seed, so 256 candidates keep a miss negligible.
+        let candidates: Vec<Object> = (0..256)
             .map(|_| Object::with_id_owner_for_testing(ObjectID::random(), sender))
             .collect();
 
@@ -2215,7 +2217,7 @@ mod pool_tests {
         (receiver, consensus_tx)
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn held_quota_rejects_further_staggered_inserts() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2282,7 +2284,7 @@ mod pool_tests {
         pool.close();
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn expired_held_entries_release_their_quota() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2426,7 +2428,7 @@ mod pool_tests {
         assert_eq!(metrics.pool_staggered_held_bytes.get(), 0);
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn staggered_entry_held_until_eligible() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2460,7 +2462,7 @@ mod pool_tests {
         pool.close();
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn immediate_slot_and_inactive_not_held() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2497,7 +2499,7 @@ mod pool_tests {
         pool.close();
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn held_entry_resolved_when_copy_processed() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2534,7 +2536,7 @@ mod pool_tests {
         );
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn soft_bundle_with_unrestricted_members_held() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2591,7 +2593,7 @@ mod pool_tests {
         pool.close();
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn slot_past_the_proposer_set_rejected() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);
@@ -2633,7 +2635,7 @@ mod pool_tests {
         assert_eq!(pool.queue_depth("user"), 0);
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn inactive_staggering_records_shadow_decisions() {
         let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut c| {
             c.set_allowed_proposers_for_testing(true);

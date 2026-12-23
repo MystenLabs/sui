@@ -25,7 +25,7 @@ use crate::crypto::{
     SuiSignatureInner, ToFromBytes, default_hash,
 };
 use crate::digests::{AdditionalConsensusStateDigest, SenderSignedDataDigest};
-use crate::digests::{ChainIdentifier, ConsensusCommitDigest};
+use crate::digests::{ChainIdentifier, ConsensusCommitDigest, ZkLoginGuardianKeysDigest};
 use crate::execution::{ExecutionTimeObservationKey, SharedInput};
 use crate::funds_accumulator::{FUNDS_ACCUMULATOR_MODULE_NAME, WITHDRAWAL_SPLIT_FUNC_NAME};
 use crate::gas::minimum_gas_budget;
@@ -2093,6 +2093,22 @@ impl TransactionKind {
         Some((e.computation_charge + e.storage_charge, e.storage_rebate))
     }
 
+    pub fn consensus_commit_prologue_timestamp_ms(&self) -> Option<CheckpointTimestamp> {
+        match self {
+            Self::ConsensusCommitPrologue(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV2(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV3(p) => Some(p.commit_timestamp_ms),
+            Self::ConsensusCommitPrologueV4(p) => Some(p.commit_timestamp_ms),
+            Self::ProgrammableTransaction(_)
+            | Self::ProgrammableSystemTransaction(_)
+            | Self::ChangeEpoch(_)
+            | Self::Genesis(_)
+            | Self::AuthenticatorStateUpdate(_)
+            | Self::EndOfEpochTransaction(_)
+            | Self::RandomnessStateUpdate(_) => None,
+        }
+    }
+
     /// Returns an iterator of all shared input objects used by this transaction.
     /// It covers both Call and ChangeEpoch transaction kind, because both makes Move calls.
     pub fn shared_input_objects(&self) -> impl Iterator<Item = SharedInputObject> + '_ {
@@ -2504,7 +2520,8 @@ pub enum TransactionExpiration {
         /// again.
         min_timestamp: Option<u64>,
         /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
-        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
+        /// valid. A transaction scheduled by a later commit fails. Its effects report
+        /// `TransactionExpired`, unless they report another early error or `InsufficientGas`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2524,7 +2541,8 @@ pub enum TransactionExpiration {
         /// again.
         min_timestamp: Option<u64>,
         /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
-        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
+        /// valid. A transaction scheduled by a later commit fails. Its effects report
+        /// `TransactionExpired`, unless they report another early error or `InsufficientGas`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2602,8 +2620,9 @@ impl TransactionExpiration {
     /// Whether `timestamp_ms` is after `max_timestamp`, which is in seconds. The bound covers
     /// the whole second it names. The transaction can never become valid.
     pub fn is_expired_at(&self, timestamp_ms: u64) -> bool {
-        // Defined through `first_expired_timestamp_ms`, so that checkpoint execution, which
-        // uses that timestamp, reproduces the expiry by construction.
+        // Defined through `first_expired_timestamp_ms`, so that checkpoint execution, which uses
+        // that timestamp when effects report `TransactionExpired`, reproduces the expiry by
+        // construction.
         self.first_expired_timestamp_ms()
             .is_some_and(|first_expired_ms| timestamp_ms >= first_expired_ms)
     }
@@ -4470,14 +4489,18 @@ impl SenderSignedData {
         &mut self.inner_mut().tx_signatures
     }
 
-    /// Includes alias_versions to ensure cache invalidation when aliases change.
-    pub fn full_message_digest_with_alias_versions(
+    /// Bind cached verification to the aliases and guardian keys used by this transaction.
+    pub fn full_message_digest_with_claims(
         &self,
-        alias_versions: &Vec<(SuiAddress, Option<SequenceNumber>)>,
+        alias_versions: &[(SuiAddress, Option<SequenceNumber>)],
+        guardian_keys: Option<ZkLoginGuardianKeysDigest>,
     ) -> SenderSignedDataDigest {
         let mut digest = DefaultHash::default();
         bcs::serialize_into(&mut digest, self).expect("serialization should not fail");
         bcs::serialize_into(&mut digest, alias_versions).expect("serialization should not fail");
+        if let Some(keys) = guardian_keys {
+            digest.update(keys.inner());
+        }
         let hash = digest.finalize();
         SenderSignedDataDigest::new(hash.into())
     }
@@ -4488,6 +4511,12 @@ impl SenderSignedData {
 
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
         for sig in &self.inner().tx_signatures {
+            if !config.zklogin_v2_auth() && sig.uses_zklogin_v2() {
+                return Err(UserInputError::Unsupported(
+                    "zkLogin v2 is not enabled on this network".into(),
+                )
+                .into());
+            }
             match sig {
                 GenericSignature::MultiSig(multisig) => {
                     if !config.upgraded_multisig_supported() {
@@ -4515,6 +4544,7 @@ impl SenderSignedData {
                         .into());
                     }
                 }
+                GenericSignature::VersionedZkLoginAuthenticator(_) => {}
                 GenericSignature::PasskeyAuthenticator(_) => {
                     if !config.passkey_auth() {
                         return Err(SuiErrorKind::UserInputError {
@@ -4538,6 +4568,12 @@ impl SenderSignedData {
                     }
                 }
                 GenericSignature::MultiSigLegacy(multisig) => {
+                    if multisig.uses_zklogin_v2() {
+                        return Err(UserInputError::Unsupported(
+                            "zkLogin v2 is not supported in the legacy multisig format".into(),
+                        )
+                        .into());
+                    }
                     if multisig.uses_mldsa65() {
                         if !config.mldsa65_auth() {
                             return Err(mldsa65_multisig_unsupported());
@@ -5237,6 +5273,8 @@ pub enum TransactionClaim {
     /// Length must equal the number of `required_signers`. Each element maps the corresponding
     /// signer to the signature index and alias object version (if any) used to verify it.
     AddressAliasesV2(#[serde(with = "nonempty_as_vec")] NonEmpty<(u8, Option<SequenceNumber>)>),
+    /// Digest of the distinct guardian slots and flagged public keys used by this transaction.
+    ZkLoginGuardianKeysDigest(ZkLoginGuardianKeysDigest),
 }
 
 /// A transaction with attached claims that have been verified by voting validators.
@@ -5293,6 +5331,20 @@ impl<T> TransactionWithClaims<T> {
                 _ => None,
             })
             .cloned()
+    }
+
+    pub fn guardian_keys_digest(&self) -> SuiResult<Option<ZkLoginGuardianKeysDigest>> {
+        let mut digest = None;
+        for claim in &self.claims {
+            if let TransactionClaim::ZkLoginGuardianKeysDigest(keys) = claim
+                && digest.replace(*keys).is_some()
+            {
+                return Err(
+                    SuiErrorKind::InvalidRequest("duplicate guardian keys claim".into()).into(),
+                );
+            }
+        }
+        Ok(digest)
     }
 
     /// Get the immutable input objects claim. Returns empty vector if not present.

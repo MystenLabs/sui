@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_graphql::{Object, SimpleObject};
+use fastcrypto::encoding::{Encoding, Hex};
+use sui_types::zk_login_authenticator::VersionedZkLoginAuthenticator;
 use sui_types::zk_login_authenticator::ZkLoginAuthenticator;
 
+use crate::api::scalars::base64::Base64;
 use crate::api::scalars::uint53::UInt53;
 
 use super::multisig::ZkLoginPublicIdentifier;
+use super::multisig::ZkLoginV2PublicIdentifier;
 use super::{SignatureScheme, simple_signature_to_scheme};
 
 /// A zkLogin signature.
@@ -31,10 +35,10 @@ impl ZkLoginSignature {
     async fn public_identifier(&self) -> Option<ZkLoginPublicIdentifier> {
         let sdk = sui_sdk_types::ZkLoginAuthenticator::try_from(self.native.clone()).ok()?;
         let id = sdk.inputs.public_identifier();
-        Some(ZkLoginPublicIdentifier {
-            iss: Some(id.iss().to_owned()),
-            address_seed: Some(id.address_seed().to_string()),
-        })
+        Some(ZkLoginPublicIdentifier::new(
+            id.iss(),
+            id.address_seed().to_string(),
+        ))
     }
 
     /// The zkLogin inputs including proof, claim details, and JWT header.
@@ -85,6 +89,67 @@ impl ZkLoginSignature {
     }
 }
 
+/// A zkLogin V2 signature.
+#[derive(Clone)]
+pub(crate) struct ZkLoginV2Signature {
+    pub(super) native: VersionedZkLoginAuthenticator,
+}
+
+#[Object]
+impl ZkLoginV2Signature {
+    /// The maximum epoch for which this signature is valid.
+    async fn max_epoch(&self) -> Option<UInt53> {
+        Some(self.native.get_max_epoch().into())
+    }
+
+    /// The inner user signature.
+    async fn signature(&self) -> Option<SignatureScheme> {
+        simple_signature_to_scheme(self.native.user_signature())
+    }
+
+    /// The issuer, address seed and second signer committed to by the V2 address.
+    async fn public_identifier(&self) -> Option<ZkLoginV2PublicIdentifier> {
+        let VersionedZkLoginAuthenticator::V2(auth) = &self.native;
+        Some(auth.public_identifier().into())
+    }
+
+    /// The JWK identifier used to verify the zkLogin proof.
+    async fn jwk_id(&self) -> Option<ZkLoginJwkId> {
+        Some(ZkLoginJwkId {
+            iss: Some(self.native.get_iss().to_owned()),
+            kid: Some(self.native.get_kid().to_owned()),
+        })
+    }
+
+    /// Guardian slot used for this signature, if present.
+    async fn key_index(&self) -> Option<u8> {
+        match self.native.second_signature() {
+            sui_sdk_types::ZkLoginSecondSignature::EnokiEnclave(enclave) => {
+                Some(enclave.key_index())
+            }
+            _ => None,
+        }
+    }
+
+    /// The Base64-encoded BCS proof bundle, including its version and maximum epoch.
+    async fn zkp_bundle_bcs(&self) -> Option<Base64> {
+        self.native.zkp_bundle_bcs().ok().map(Base64)
+    }
+
+    /// The zkLogin V2 proof inputs.
+    async fn inputs(&self) -> Option<ZkLoginV2Inputs> {
+        let inputs =
+            sui_sdk_types::ZkLoginInputsV2::from_zkp_bundle_bcs(self.native.zkp_bundle_bcs().ok()?)
+                .ok()?;
+        Some(ZkLoginV2Inputs {
+            compressed_proof: Some(Base64(inputs.compressed_proof().to_vec())),
+            ext_iss_ascii: Some(inputs.ext_iss_ascii().to_owned()),
+            header_json: Some(inputs.header_json().to_owned()),
+            address_seed_sha256: Some(format!("0x{}", Hex::encode(inputs.address_seed_sha256()))),
+        })
+    }
+}
+
 /// The zkLogin inputs including proof, claim details, and JWT header.
 #[derive(SimpleObject, Clone)]
 pub(crate) struct ZkLoginInputs {
@@ -96,6 +161,19 @@ pub(crate) struct ZkLoginInputs {
     header_base64: Option<String>,
     /// The address seed as a base10-encoded string.
     address_seed: Option<String>,
+}
+
+/// The zkLogin V2 proof inputs.
+#[derive(SimpleObject, Clone)]
+pub(crate) struct ZkLoginV2Inputs {
+    /// The compressed zero-knowledge proof, encoded as Base64.
+    compressed_proof: Option<Base64>,
+    /// The extended issuer claim in ASCII.
+    ext_iss_ascii: Option<String>,
+    /// The JWT header as a JSON string.
+    header_json: Option<String>,
+    /// The 32-byte SHA-256 address seed as a 0x-prefixed hexadecimal string.
+    address_seed_sha256: Option<String>,
 }
 
 /// The zero-knowledge proof consisting of three elliptic curve points.

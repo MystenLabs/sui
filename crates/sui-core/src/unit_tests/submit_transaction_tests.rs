@@ -1125,7 +1125,8 @@ async fn test_submit_soft_bundle_transactions() {
     }
 }
 
-// A soft bundle that repeats the same transaction is rejected outright.
+// A soft bundle that repeats the same transaction is rejected outright, without reserving the
+// transaction's digest.
 #[sim_test]
 async fn test_submit_soft_bundle_with_repeated_transaction() {
     let test_context = TestContext::new().await;
@@ -1157,6 +1158,29 @@ async fn test_submit_soft_bundle_with_repeated_transaction() {
             } if digest == tx_digest
         ),
         "expected RepeatedTransactions error"
+    );
+
+    // The refused request submitted nothing, so it does not leave the digest recorded as
+    // recently submitted, and a request with the transaction alone is submitted.
+    let request = RawSubmitTxRequest {
+        transactions: vec![bcs::to_bytes(&tx).unwrap().into()],
+        submit_type: SubmitTxType::Default.into(),
+    };
+    let response = test_context
+        .client
+        .client()
+        .unwrap()
+        .submit_transaction(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        matches!(
+            response.results[0].inner,
+            Some(sui_types::messages_grpc::RawValidatorSubmitStatus::Submitted(_))
+        ),
+        "expected the transaction to be submitted, got {:?}",
+        response.results[0]
     );
 }
 
@@ -2336,6 +2360,99 @@ async fn test_hold_quota_rejection_does_not_suppress_resubmission() {
     }
 
     drop(receivers);
+    pool.close();
+}
+
+// A request that the pool refuses as a whole, here because it is outbid, queued nothing. Its
+// digest is released, so a resubmission within the dedup window reaches the pool again instead
+// of being suppressed as recently submitted.
+#[sim_test]
+async fn test_pool_refusal_does_not_suppress_resubmission() {
+    use crate::consensus_adapter::consensus_tests::test_user_transaction;
+    use sui_types::crypto::deterministic_random_account_key;
+
+    telemetry_subscribers::init_for_testing();
+    let (sender, keypair) = deterministic_random_account_key();
+    let gas: Vec<Object> = (0..2)
+        .map(|_| Object::with_owner_for_testing(sender))
+        .collect();
+    let state = TestAuthorityBuilder::new()
+        .with_starting_objects(&gas)
+        .with_recent_submission_dedup_window_ms(600_000)
+        .build()
+        .await;
+    let epoch_store = state.epoch_store_for_testing().clone();
+    let metrics = Arc::new(AdmissionQueueMetrics::new_for_tests());
+    let pool = Arc::new(ConsensusTransactionPool::new_for_tests(
+        epoch_store.clone(),
+        state.get_cache_writer().clone(),
+        1,
+        metrics.clone(),
+    ));
+    let context = Arc::new(TransactionPoolContext::new_for_tests(
+        metrics.clone(),
+        state.get_cache_writer().clone(),
+    ));
+    context.set_active(epoch_store.epoch(), pool.clone());
+    let service = ValidatorService::new(
+        state.clone(),
+        make_consensus_adapter_for_test(state.clone(), HashSet::new(), false, vec![]),
+        Arc::new(ValidatorServiceMetrics::new_for_tests()),
+        Some(ClientIdSource::XForwardedFor(1)),
+        UserSubmissionPath::Pool(context),
+    );
+
+    let transaction = test_user_transaction(&state, sender, &keypair, gas[1].clone(), vec![])
+        .await
+        .into_tx()
+        .into_inner();
+    let submit = || {
+        let service = service.clone();
+        let request = RawSubmitTxRequest {
+            transactions: vec![bcs::to_bytes(&transaction).unwrap().into()],
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            service
+                .handle_submit_transaction(sui_network::tonic::Request::new(request))
+                .await
+        })
+    };
+    let expect_outbid = |result: Result<_, sui_network::tonic::Status>, attempt: &str| {
+        let error = SuiError::from(result.expect_err("an outbid submission must fail the request"));
+        assert!(
+            matches!(
+                error.as_inner(),
+                SuiErrorKind::TransactionRejectedDueToOutbiddingDuringCongestion { .. }
+            ),
+            "{attempt}: unexpected error: {error}"
+        );
+    };
+
+    // The first attempt is admitted to the pool's only slot, then evicted by an entry that no
+    // gas price outbids.
+    let first = submit();
+    while pool.queue_depth("user") < 1 {
+        tokio::task::yield_now().await;
+    }
+    let holder = test_user_transaction(&state, sender, &keypair, gas[0].clone(), vec![]).await;
+    let (holder_receiver, _) = pool
+        .try_insert(
+            pool.epoch(),
+            u64::MAX,
+            vec![ConsensusTransaction::new_user_transaction_v2_message(
+                &state.name,
+                holder.into(),
+            )],
+        )
+        .unwrap();
+    expect_outbid(first.await.unwrap(), "evicted attempt");
+
+    // Without the release, the second attempt would get a per-transaction
+    // `TransactionSubmitted` instead of reaching the pool, which refuses it at insert.
+    expect_outbid(submit().await.unwrap(), "refused attempt");
+
+    drop(holder_receiver);
     pool.close();
 }
 

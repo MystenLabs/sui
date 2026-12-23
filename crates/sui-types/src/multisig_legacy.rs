@@ -97,6 +97,7 @@ impl AuthenticatorTrait for MultiSigLegacy {
         &self,
         epoch_id: EpochId,
         max_epoch_upper_bound_delta: Option<u64>,
+        v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> Result<(), SuiError> {
         let multisig: MultiSig =
             self.clone()
@@ -104,7 +105,11 @@ impl AuthenticatorTrait for MultiSigLegacy {
                 .map_err(|_| SuiErrorKind::InvalidSignature {
                     error: "Invalid legacy multisig".to_string(),
                 })?;
-        multisig.verify_user_authenticator_epoch(epoch_id, max_epoch_upper_bound_delta)
+        multisig.verify_user_authenticator_epoch(
+            epoch_id,
+            max_epoch_upper_bound_delta,
+            v2_max_epoch_upper_bound_delta,
+        )
     }
 
     fn verify_claims<T>(
@@ -117,9 +122,15 @@ impl AuthenticatorTrait for MultiSigLegacy {
     where
         T: Serialize,
     {
-        // A legacy multisig that uses secp384r1 does not decode, so only one that was built in
-        // memory reaches this check. The validity check refuses it as well. This check covers
-        // paths that skip the validity check, such as Simulacrum.
+        // Validators refuse both shapes below in the validity check. These checks cover paths that
+        // skip that check, such as Simulacrum. A legacy multisig that uses secp384r1 does not
+        // decode, so only one that was built in memory reaches the secp384r1 check.
+        if self.uses_zklogin_v2() {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "zkLogin v2 is not supported in the legacy multisig format".into(),
+            }
+            .into());
+        }
         if self.uses_secp384r1() {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "secp384r1 multisig members are not supported in the legacy multisig format"
@@ -245,6 +256,17 @@ impl MultiSigLegacy {
                 .sigs
                 .iter()
                 .any(|s| matches!(s, CompressedSignature::Secp384r1(_)))
+    }
+
+    pub fn uses_zklogin_v2(&self) -> bool {
+        self.multisig_pk
+            .pk_map
+            .iter()
+            .any(|(key, _)| matches!(key, PublicKey::ZkLoginV2(_)))
+            || self
+                .sigs
+                .iter()
+                .any(|sig| matches!(sig, CompressedSignature::ZkLoginV2(_)))
     }
 
     pub fn get_sigs(&self) -> &[CompressedSignature] {

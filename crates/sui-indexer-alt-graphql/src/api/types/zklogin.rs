@@ -20,6 +20,8 @@ use sui_types::transaction::TransactionData;
 use crate::api::scalars::base64::Base64;
 use crate::api::scalars::sui_address::SuiAddress;
 use crate::api::types::epoch::Epoch;
+pub(crate) use crate::api::types::signature_verify::Error;
+use crate::api::types::signature_verify::fetch_guardian;
 use crate::api::types::signature_verify::fetch_jwks;
 use crate::api::types::signature_verify::verification_params;
 use crate::config::ZkLoginConfig;
@@ -44,21 +46,6 @@ pub(crate) struct ZkLoginVerifyResult {
     pub success: Option<bool>,
 }
 
-#[derive(thiserror::Error, Debug)]
-pub(crate) enum Error {
-    #[error("Cannot parse signature")]
-    BadSignature,
-
-    #[error("Not a zkLogin signature")]
-    NotZkLogin,
-
-    #[error("Failed to deserialize TransactionData from bytes")]
-    NotTransactionData,
-
-    #[error("Verification failed: {0}")]
-    VerificationFailed(String),
-}
-
 /// Verified a zkLogin signature is from the given `author`.
 ///
 /// `bytes` are either a serialized `TransactionData` or a personal message, depending on
@@ -78,15 +65,18 @@ pub(crate) async fn verify_signature(
         .map_err(upcast)?
         .context("Failed to fetch current Epoch")?;
 
-    let sig @ GenericSignature::ZkLoginAuthenticator(_) = GenericSignature::from_bytes(&signature)
-        .map_err(|_| bad_user_input(Error::BadSignature))?
-    else {
+    let sig = GenericSignature::from_bytes(&signature)
+        .map_err(|_| bad_user_input(Error::BadSignature))?;
+    if !sig.is_zklogin() {
         return Err(bad_user_input(Error::NotZkLogin));
-    };
+    }
 
-    let jwks = fetch_jwks(ctx, scope).await.map_err(upcast)?;
-
-    let params = verification_params(config, jwks);
+    let (jwks, guardian) = futures::join!(
+        fetch_jwks(ctx, scope.clone()),
+        fetch_guardian(ctx, scope, &sig)
+    );
+    let mut params = verification_params(config, jwks.map_err(upcast)?, &sig);
+    params.guardian = guardian?;
 
     match intent_scope {
         ZkLoginIntentScope::TransactionData => verify(

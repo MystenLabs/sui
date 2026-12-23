@@ -1717,9 +1717,8 @@ impl Merge<&crate::zk_login_authenticator::ZkLoginAuthenticator> for ZkLoginAuth
             return;
         }
 
-        //TODO implement this without going through the sdk type
-        match sui_sdk_types::ZkLoginAuthenticator::try_from(source.clone()) {
-            Ok(authenticator) => {
+        match sui_sdk_types::UserSignature::from_bytes(source.as_ref()) {
+            Ok(sui_sdk_types::UserSignature::ZkLogin(authenticator)) => {
                 if public_identifier_selected {
                     self.public_identifier = Some(authenticator.inputs.public_identifier().into());
                 }
@@ -1730,10 +1729,8 @@ impl Merge<&crate::zk_login_authenticator::ZkLoginAuthenticator> for ZkLoginAuth
                     self.inputs = Some(authenticator.inputs.into());
                 }
             }
-            // The sdk conversion fails for every authenticator: sui-types serializes
-            // `ZkLoginAuthenticator` as a struct, while sui-sdk-types expects the flag-prefixed
-            // signature bytes. Only the address seed of the inputs is then available.
-            Err(_) => {
+            // Preserve the seed for legacy inputs that the SDK cannot decode.
+            _ => {
                 if inputs_selected {
                     let mut inputs = ZkLoginInputs::default();
                     inputs.address_seed = Some(source.inputs.get_address_seed().to_string());
@@ -1773,6 +1770,7 @@ impl From<crate::crypto::SignatureScheme> for SignatureScheme {
             S::BLS12381 => Self::Bls12381,
             S::MultiSig => Self::Multisig,
             S::ZkLoginAuthenticator => Self::Zklogin,
+            S::VersionedZkLoginAuthenticator => Self::VersionedZklogin,
             S::PasskeyAuthenticator => Self::Passkey,
             S::MLDSA65 => Self::Mldsa65,
             S::Secp384r1 => Self::Secp384r1,
@@ -1870,6 +1868,11 @@ impl Merge<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
                     self.zklogin = Some(z.into());
                 }
             }
+            crate::crypto::PublicKey::ZkLoginV2(z) => {
+                if mask.contains(Self::VERSIONED_ZKLOGIN_FIELD) {
+                    self.versioned_zklogin = Some((&z.identifier()).into());
+                }
+            }
         }
 
         if mask.contains(Self::SCHEME_FIELD) {
@@ -1956,13 +1959,30 @@ impl Merge<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
     fn merge(&mut self, source: &crate::crypto::CompressedSignature, mask: &FieldMaskTree) {
         use crate::crypto::CompressedSignature as C;
 
-        // The `zklogin` and `passkey` fields are not rendered yet, so those members carry only
+        // The `passkey` field is not rendered yet, so those members carry only
         // their scheme.
         let (scheme, signature) = match source {
             C::Ed25519(b) => (SignatureScheme::Ed25519, Some(&b.0[..])),
             C::Secp256k1(b) => (SignatureScheme::Secp256k1, Some(&b.0[..])),
             C::Secp256r1(b) => (SignatureScheme::Secp256r1, Some(&b.0[..])),
-            C::ZkLogin(_) => (SignatureScheme::Zklogin, None),
+            C::ZkLogin(z) => {
+                if mask.contains(Self::ZKLOGIN_FIELD)
+                    && let Ok(sui_sdk_types::UserSignature::ZkLogin(auth)) =
+                        sui_sdk_types::UserSignature::from_bytes(&z.0)
+                {
+                    self.zklogin = Some((*auth).into());
+                }
+                (SignatureScheme::Zklogin, None)
+            }
+            C::ZkLoginV2(z) => {
+                if mask.contains(Self::VERSIONED_ZKLOGIN_FIELD)
+                    && let Ok(sui_sdk_types::UserSignature::VersionedZkLogin(auth)) =
+                        sui_sdk_types::UserSignature::from_bytes(&z.0)
+                {
+                    self.versioned_zklogin = Some((*auth).into());
+                }
+                (SignatureScheme::VersionedZklogin, None)
+            }
             C::Passkey(_) => (SignatureScheme::Passkey, None),
             C::MLDSA65(b) => (SignatureScheme::Mldsa65, Some(&b.0[..])),
             C::Secp384r1(b) => (SignatureScheme::Secp384r1, Some(&b.0[..])),
@@ -2067,6 +2087,7 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
                 G::MultiSig(_) | G::MultiSigLegacy(_) => SignatureScheme::Multisig,
                 G::Signature(signature) => signature.scheme().into(),
                 G::ZkLoginAuthenticator(_) => SignatureScheme::Zklogin,
+                G::VersionedZkLoginAuthenticator(_) => SignatureScheme::VersionedZklogin,
                 G::PasskeyAuthenticator(_) => SignatureScheme::Passkey,
             });
         }
@@ -2084,6 +2105,13 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
             G::ZkLoginAuthenticator(authenticator) => {
                 mask.subtree(Self::ZKLOGIN_FIELD).map(|submask| {
                     Signature::Zklogin(ZkLoginAuthenticator::merge_from(authenticator, &submask))
+                })
+            }
+            G::VersionedZkLoginAuthenticator(z) => {
+                mask.subtree(Self::VERSIONED_ZKLOGIN_FIELD).and_then(|_| {
+                    sui_sdk_types::VersionedZkLoginAuthenticator::try_from(z)
+                        .ok()
+                        .map(|auth| Signature::VersionedZklogin(auth.into()))
                 })
             }
             G::PasskeyAuthenticator(authenticator) => {
@@ -3880,6 +3908,58 @@ impl TryFrom<&ObjectSet> for crate::full_checkpoint_content::ObjectSet {
 
 #[cfg(test)]
 mod tests {
+    use super::{FieldMaskTree, Merge, UserSignature};
+    use crate::crypto::Signature;
+    use crate::multisig::{MultiSig, MultiSigPublicKey};
+    use crate::signature::GenericSignature;
+    use crate::utils::{load_zklogin_v2_test_vector, sign_zklogin_personal_msg};
+    use crate::zk_login_authenticator::ZkLoginWithEnclave;
+    use shared_crypto::intent::{Intent, IntentMessage, PersonalMessage};
+    use sui_rpc::proto::sui::rpc::v2::user_signature::Signature as ProtoSignature;
+
+    #[test]
+    fn zklogin_structured_proto() {
+        let (signer, public_key, inputs, _) = load_zklogin_v2_test_vector();
+        let message = PersonalMessage { message: vec![] };
+        let (_, v1) = sign_zklogin_personal_msg(message.clone());
+        let intent = IntentMessage::new(Intent::personal_message(), message);
+        let signature = Signature::new_secure(&intent, &signer);
+        let authenticator = ZkLoginWithEnclave::new(inputs, signature).unwrap();
+        let standalone = GenericSignature::from(authenticator);
+        let committee =
+            MultiSigPublicKey::new(vec![v1.to_public_key().unwrap(), public_key], vec![1, 1], 2)
+                .unwrap();
+        let multisig = MultiSig::combine(vec![v1.clone(), standalone.clone()], committee).unwrap();
+
+        for (signature, field) in [
+            (v1, UserSignature::ZKLOGIN_FIELD.name),
+            (standalone, UserSignature::VERSIONED_ZKLOGIN_FIELD.name),
+            (
+                GenericSignature::MultiSig(multisig),
+                UserSignature::MULTISIG_FIELD.name,
+            ),
+        ] {
+            let mut mask = FieldMaskTree::default();
+            mask.add_field_path("scheme");
+            mask.add_field_path(field);
+            let proto = UserSignature::merge_from(&signature, &mask);
+            assert!(proto.bcs.is_none());
+            if let Some(ProtoSignature::Multisig(multisig)) = &proto.signature {
+                assert!(multisig.signatures[0].zklogin.is_some());
+                assert!(multisig.signatures[1].versioned_zklogin.is_some());
+                assert!(
+                    multisig
+                        .signatures
+                        .iter()
+                        .all(|member| member.signature.is_none())
+                );
+            }
+            assert_eq!(
+                sui_sdk_types::UserSignature::try_from(&proto).unwrap(),
+                sui_sdk_types::UserSignature::from_bytes(signature.as_ref()).unwrap(),
+            );
+        }
+    }
 
     #[test]
     fn freeze_list_create_conversions() {
@@ -4442,21 +4522,23 @@ mod tests {
             assert_renders_every_field(&signature, "passkey", &expected);
         }
 
-        /// The sdk conversion fails for every zkLogin authenticator (see the `Merge` impl), so
-        /// the full rendering carries only the address seed of the inputs, and no public
-        /// identifier or JWK id.
         #[test]
         fn zklogin_unqualified_mask_renders_every_field() {
             let [_, _, _, _, signature] = signatures();
-            let GenericSignature::ZkLoginAuthenticator(zklogin) = &signature else {
+            let sui_sdk_types::UserSignature::ZkLogin(zklogin) =
+                sui_sdk_types::UserSignature::from_bytes(signature.as_ref()).unwrap()
+            else {
                 panic!("expected a zklogin authenticator");
             };
-            let mut inputs = proto::ZkLoginInputs::default();
-            inputs.address_seed = Some(zklogin.inputs.get_address_seed().to_string());
-            let mut authenticator = proto::ZkLoginAuthenticator::default();
-            authenticator.inputs = Some(inputs);
-            authenticator.max_epoch = Some(10);
-            authenticator.signature = Some(expected_simple(&zklogin.user_signature));
+            let authenticator: proto::ZkLoginAuthenticator = (*zklogin).into();
+            assert!(
+                authenticator
+                    .inputs
+                    .as_ref()
+                    .unwrap()
+                    .proof_points
+                    .is_some()
+            );
             let expected = expected_user_signature(
                 &signature,
                 proto::SignatureScheme::Zklogin,

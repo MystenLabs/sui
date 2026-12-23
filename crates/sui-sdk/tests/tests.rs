@@ -19,6 +19,8 @@ use sui_types::crypto::{Ed25519SuiSignature, SuiKeyPair, SuiSignature};
 use sui_types::crypto::{SignatureScheme, SuiSignatureInner};
 use sui_types::multisig::{MultiSig, MultiSigPublicKey};
 use sui_types::transaction::{ProgrammableTransaction, TransactionData, TransactionKind};
+use sui_types::utils::load_zklogin_v2_test_vector;
+use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
 use sui_types::{
     crypto::{Signature, get_key_pair},
     signature::GenericSignature,
@@ -139,6 +141,48 @@ async fn test_verify_signature_multisig() {
     let res =
         verify_personal_message_signature(generic_sig, "wrong msg".as_bytes(), address, None).await;
     assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn test_verify_multisig_with_non_signing_zklogin_v2_member() {
+    let kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    let (_, v2_key, _, _) = load_zklogin_v2_test_vector();
+    let message = b"hello";
+    let intent = IntentMessage::new(
+        Intent::personal_message(),
+        PersonalMessage {
+            message: message.to_vec(),
+        },
+    );
+    let signature: GenericSignature = Signature::new_secure(&intent, &kp).into();
+    let committee = MultiSigPublicKey::new(vec![kp.public(), v2_key], vec![1, 1], 1).unwrap();
+    let address = SuiAddress::from(&committee);
+    let multisig =
+        GenericSignature::MultiSig(MultiSig::combine(vec![signature], committee).unwrap());
+
+    verify_personal_message_signature(multisig.clone(), message, address, None)
+        .await
+        .unwrap();
+    assert!(
+        verify_personal_message_signature(multisig, b"wrong message", address, None)
+            .await
+            .is_err()
+    );
+
+    // Allowing a V2 committee member does not supply a trusted JWK for a V2 signer.
+    let (v2_signer, v2_key, inputs, _) = load_zklogin_v2_test_vector();
+    let v2_signature = GenericSignature::from(
+        ZkLoginWithEnclave::new(inputs, Signature::new_secure(&intent, &v2_signer)).unwrap(),
+    );
+    let committee = MultiSigPublicKey::new(vec![kp.public(), v2_key], vec![1, 1], 1).unwrap();
+    let address = SuiAddress::from(&committee);
+    let multisig =
+        GenericSignature::MultiSig(MultiSig::combine(vec![v2_signature], committee).unwrap());
+    assert!(
+        verify_personal_message_signature(multisig, message, address, None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

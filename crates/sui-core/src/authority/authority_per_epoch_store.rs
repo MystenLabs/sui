@@ -45,7 +45,7 @@ use sui_types::base_types::{ConciseableName, ObjectRef};
 use sui_types::committee::Committee;
 use sui_types::committee::CommitteeTrait;
 use sui_types::crypto::{AuthoritySignInfo, RandomnessRound};
-use sui_types::digests::{ChainIdentifier, TransactionEffectsDigest};
+use sui_types::digests::{ChainIdentifier, TransactionEffectsDigest, ZkLoginGuardianKeysDigest};
 use sui_types::dynamic_field::get_dynamic_field_from_store;
 use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
 use sui_types::error::{SuiError, SuiErrorKind, SuiResult, UserInputError};
@@ -341,6 +341,11 @@ pub(crate) fn gas_price_band(gas_price: u64, reference_gas_price: u64) -> &'stat
     } else {
         "ge_20x"
     }
+}
+
+pub struct VerifiedTransactionWithClaims {
+    pub transaction: VerifiedTransactionWithAliases,
+    pub guardian_keys_digest: Option<ZkLoginGuardianKeysDigest>,
 }
 
 pub struct AuthorityPerEpochStore {
@@ -999,12 +1004,14 @@ impl AuthorityPerEpochStore {
             signature_verifier_metrics,
             supported_providers,
             zklogin_env,
+            protocol_config.zklogin_v2_auth(),
             protocol_config.verify_legacy_zklogin_address(),
             protocol_config.accept_zklogin_in_multisig(),
             protocol_config.accept_passkey_in_multisig(),
             protocol_config.mldsa65_auth(),
             protocol_config.secp384r1_auth(),
             protocol_config.zklogin_max_epoch_upper_bound_delta(),
+            protocol_config.zklogin_v2_max_epoch_upper_bound_delta(),
             protocol_config.additional_multisig_checks(),
             protocol_config.validate_zklogin_public_identifier(),
             protocol_config.secp256r1_strict_public_keys(),
@@ -2947,7 +2954,7 @@ impl AuthorityPerEpochStore {
     }
 
     pub(crate) fn get_new_jwks(&self, round: u64) -> SuiResult<Vec<ActiveJwk>> {
-        info!("Getting new jwks for round {:?}", round);
+        debug!("Getting new jwks for round {:?}", round);
         self.consensus_quarantine.read().get_new_jwks(self, round)
     }
 
@@ -3132,11 +3139,21 @@ impl AuthorityPerEpochStore {
         &self,
         tx: Transaction,
     ) -> SuiResult<VerifiedTransactionWithAliases> {
-        self.signature_verifier
-            .verify_tx_with_current_aliases(tx.data())
-            .map(|aliases_used| {
-                WithAliases::new(VerifiedTransaction::new_from_verified(tx), aliases_used)
-            })
+        Ok(self.verify_transaction_with_claims(tx)?.transaction)
+    }
+
+    pub fn verify_transaction_with_claims(
+        &self,
+        tx: Transaction,
+    ) -> SuiResult<VerifiedTransactionWithClaims> {
+        let claims = self.signature_verifier.verify_tx_with_claims(tx.data())?;
+        Ok(VerifiedTransactionWithClaims {
+            transaction: WithAliases::new(
+                VerifiedTransaction::new_from_verified(tx),
+                claims.aliases,
+            ),
+            guardian_keys_digest: claims.guardian_keys_digest,
+        })
     }
 
     #[instrument(level = "trace", skip_all)]

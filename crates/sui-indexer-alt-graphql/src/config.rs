@@ -239,6 +239,7 @@ pub struct WatermarkLayer {
 pub struct ZkLoginConfig {
     pub env: ZkLoginEnv,
     pub max_epoch_upper_bound_delta: Option<u64>,
+    pub v2_max_epoch_upper_bound_delta: Option<u64>,
 }
 
 #[derive(Default, Clone, Debug, Deserialize, Serialize)]
@@ -246,6 +247,7 @@ pub struct ZkLoginConfig {
 pub struct ZkLoginLayer {
     pub env: Option<ZkLoginEnv>,
     pub max_epoch_upper_bound_delta: Option<Option<u64>>,
+    pub v2_max_epoch_upper_bound_delta: Option<Option<u64>>,
 }
 
 #[derive(Clone)]
@@ -613,6 +615,9 @@ impl ZkLoginLayer {
             max_epoch_upper_bound_delta: self
                 .max_epoch_upper_bound_delta
                 .unwrap_or(base.max_epoch_upper_bound_delta),
+            v2_max_epoch_upper_bound_delta: self
+                .v2_max_epoch_upper_bound_delta
+                .unwrap_or(base.v2_max_epoch_upper_bound_delta),
         }
     }
 }
@@ -682,6 +687,7 @@ impl From<ZkLoginConfig> for ZkLoginLayer {
         Self {
             env: Some(value.env),
             max_epoch_upper_bound_delta: Some(value.max_epoch_upper_bound_delta),
+            v2_max_epoch_upper_bound_delta: Some(value.v2_max_epoch_upper_bound_delta),
         }
     }
 }
@@ -788,6 +794,9 @@ impl Default for ZkLoginConfig {
             env: ZkLoginEnv::Prod,
             max_epoch_upper_bound_delta: max_across_protocol(
                 ProtocolConfig::zklogin_max_epoch_upper_bound_delta,
+            ),
+            v2_max_epoch_upper_bound_delta: max_across_protocol(
+                ProtocolConfig::zklogin_v2_max_epoch_upper_bound_delta,
             ),
         }
     }

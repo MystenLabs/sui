@@ -140,23 +140,25 @@ fn check_disabled_features(
         "Gasless transactions are temporarily disabled"
     );
 
-    tx_signatures.iter().try_for_each(|s| {
-        if let GenericSignature::ZkLoginAuthenticator(z) = s {
-            deny_if_true!(
-                filter_config.zklogin_sig_disabled(),
-                "zkLogin authenticator is temporarily disabled"
-            );
-            deny_if_true!(
-                filter_config.zklogin_disabled_providers().contains(
-                    &OIDCProvider::from_iss(z.get_iss())
-                        .map_err(|_| SuiErrorKind::UnexpectedMessage(z.get_iss().to_string()))?
-                        .to_string()
-                ),
-                "zkLogin OAuth provider is temporarily disabled"
-            )
-        }
-        Ok(())
-    })?;
+    for signature in tx_signatures {
+        let iss = match signature {
+            GenericSignature::ZkLoginAuthenticator(z) => z.get_iss(),
+            GenericSignature::VersionedZkLoginAuthenticator(z) => z.get_iss(),
+            _ => continue,
+        };
+        deny_if_true!(
+            filter_config.zklogin_sig_disabled(),
+            "zkLogin authenticator is temporarily disabled"
+        );
+        deny_if_true!(
+            filter_config.zklogin_disabled_providers().contains(
+                &OIDCProvider::from_iss(iss)
+                    .map_err(|_| SuiErrorKind::UnexpectedMessage(iss.to_string()))?
+                    .to_string()
+            ),
+            "zkLogin OAuth provider is temporarily disabled"
+        );
+    }
 
     let denied_schemes = filter_config.denied_signature_schemes();
     if !denied_schemes.is_empty() {
@@ -325,4 +327,55 @@ fn check_package_dependencies(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_disabled_features;
+    use sui_config::transaction_deny_config::TransactionDenyConfigBuilder;
+    use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
+    use sui_types::crypto::Signature;
+    use sui_types::digests::ObjectDigest;
+    use sui_types::signature::GenericSignature;
+    use sui_types::transaction::TransactionData;
+    use sui_types::utils::load_zklogin_v2_test_vector;
+    use sui_types::zk_login_authenticator::ZkLoginWithEnclave;
+
+    #[test]
+    fn zklogin_v2_respects_deny_config() {
+        let (_, public_key, inputs, _) = load_zklogin_v2_test_vector();
+        let sender = SuiAddress::from(&public_key);
+        let tx_data = TransactionData::new_transfer_sui(
+            SuiAddress::ZERO,
+            sender,
+            None,
+            (
+                ObjectID::ZERO,
+                SequenceNumber::from_u64(1),
+                ObjectDigest::MIN,
+            ),
+            10_000_000,
+            1000,
+        );
+        let sig = GenericSignature::from(
+            ZkLoginWithEnclave::new(inputs, Signature::Ed25519SuiSignature(Default::default()))
+                .unwrap(),
+        );
+
+        let default_cfg = TransactionDenyConfigBuilder::new().build();
+        check_disabled_features(&default_cfg, &tx_data, std::slice::from_ref(&sig)).unwrap();
+
+        let disabled_zklogin = TransactionDenyConfigBuilder::new()
+            .disable_zklogin_sig()
+            .build();
+        assert!(
+            check_disabled_features(&disabled_zklogin, &tx_data, std::slice::from_ref(&sig))
+                .is_err()
+        );
+
+        let disabled_provider = TransactionDenyConfigBuilder::new()
+            .add_zklogin_disabled_provider("TestIssuer".to_string())
+            .build();
+        assert!(check_disabled_features(&disabled_provider, &tx_data, &[sig]).is_err());
+    }
 }

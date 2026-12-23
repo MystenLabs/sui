@@ -59,6 +59,7 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use strum::EnumString;
+use sui_sdk_types::ZkLoginSecondSignatureKind;
 use tracing::{instrument, warn};
 
 #[cfg(test)]
@@ -309,6 +310,62 @@ pub enum PublicKey {
     // The schema skips this variant for the same reason it skips `PublicKey::MLDSA65`.
     #[schemars(skip)]
     Secp384r1(Secp384r1PublicKeyAsBytes),
+    #[schemars(skip)]
+    ZkLoginV2(ZkLoginPublicIdentifierV2),
+}
+
+/// Address preimage without the scheme flag. Committee BCS uses the SDK's structured identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    from = "sui_sdk_types::VersionedZkLoginPublicIdentifier",
+    into = "sui_sdk_types::VersionedZkLoginPublicIdentifier"
+)]
+pub struct ZkLoginPublicIdentifierV2(Vec<u8>);
+
+impl From<sui_sdk_types::VersionedZkLoginPublicIdentifier> for ZkLoginPublicIdentifierV2 {
+    fn from(value: sui_sdk_types::VersionedZkLoginPublicIdentifier) -> Self {
+        let sui_sdk_types::VersionedZkLoginPublicIdentifier::V2(id) = value;
+        let mut bytes = vec![id.iss().len() as u8];
+        bytes.extend_from_slice(id.iss().as_bytes());
+        bytes.push(id.second_signature_kind as u8);
+        bytes.extend_from_slice(&id.address_seed_sha256);
+        Self(bytes)
+    }
+}
+
+impl From<ZkLoginPublicIdentifierV2> for sui_sdk_types::VersionedZkLoginPublicIdentifier {
+    fn from(value: ZkLoginPublicIdentifierV2) -> Self {
+        value.identifier()
+    }
+}
+
+impl ZkLoginPublicIdentifierV2 {
+    fn from_bytes(bytes: &[u8]) -> FastCryptoResult<Self> {
+        Self::parse(bytes).ok_or(FastCryptoError::InvalidInput)?;
+        Ok(Self(bytes.to_vec()))
+    }
+
+    fn parse(bytes: &[u8]) -> Option<sui_sdk_types::VersionedZkLoginPublicIdentifier> {
+        let (&len, rest) = bytes.split_first()?;
+        let (iss, tail) = rest.split_at_checked(usize::from(len))?;
+        let (&kind, seed) = tail.split_first()?;
+        let kind = match kind {
+            0 => ZkLoginSecondSignatureKind::None,
+            1 => ZkLoginSecondSignatureKind::EnokiEnclave,
+            _ => return None,
+        };
+        Some(sui_sdk_types::VersionedZkLoginPublicIdentifier::V2(
+            sui_sdk_types::ZkLoginPublicIdentifierV2::new(
+                std::str::from_utf8(iss).ok()?.to_owned(),
+                seed.try_into().ok()?,
+                kind,
+            )?,
+        ))
+    }
+
+    pub fn identifier(&self) -> sui_sdk_types::VersionedZkLoginPublicIdentifier {
+        Self::parse(&self.0).expect("validated V2 identifier")
+    }
 }
 
 /// A wrapper struct to retrofit in [enum PublicKey] for zkLogin.
@@ -378,6 +435,7 @@ impl AsRef<[u8]> for PublicKey {
             PublicKey::Secp256k1(pk) => &pk.0,
             PublicKey::Secp256r1(pk) => &pk.0,
             PublicKey::ZkLogin(z) => &z.0,
+            PublicKey::ZkLoginV2(z) => &z.0,
             PublicKey::Passkey(pk) => &pk.0,
             PublicKey::MLDSA65(pk) => &pk.0,
             PublicKey::Secp384r1(pk) => &pk.0,
@@ -434,6 +492,10 @@ impl PublicKey {
                         FastCryptoError::InputLengthWrong(Secp384r1PublicKey::LENGTH + 1),
                     )?)?;
                     Ok(PublicKey::Secp384r1((&pk).into()))
+                } else if x == &SignatureScheme::VersionedZkLoginAuthenticator.flag() {
+                    Ok(PublicKey::ZkLoginV2(ZkLoginPublicIdentifierV2::from_bytes(
+                        &bytes[1..],
+                    )?))
                 } else {
                     Err(FastCryptoError::InvalidInput)
                 }
@@ -479,6 +541,7 @@ impl PublicKey {
             PublicKey::Secp256k1(_) => Secp256k1SuiSignature::SCHEME,
             PublicKey::Secp256r1(_) => Secp256r1SuiSignature::SCHEME,
             PublicKey::ZkLogin(_) => SignatureScheme::ZkLoginAuthenticator,
+            PublicKey::ZkLoginV2(_) => SignatureScheme::VersionedZkLoginAuthenticator,
             PublicKey::Passkey(_) => SignatureScheme::PasskeyAuthenticator,
             PublicKey::MLDSA65(_) => MLDSA65SuiSignature::SCHEME,
             PublicKey::Secp384r1(_) => Secp384r1SuiSignature::SCHEME,
@@ -1930,6 +1993,7 @@ pub enum SignatureScheme {
     PasskeyAuthenticator,
     MLDSA65,
     Secp384r1,
+    VersionedZkLoginAuthenticator,
 }
 
 /// This is the scheme flag of ML-DSA-44, the post-quantum signature scheme of validators. The
@@ -1944,7 +2008,7 @@ pub const VALIDATOR_MLDSA44_FLAG: u8 = 0x0a;
 pub const VALIDATOR_ED25519_FNDSA512_FLAG: u8 = 0x0b;
 
 impl SignatureScheme {
-    pub fn flag(&self) -> u8 {
+    pub const fn flag(&self) -> u8 {
         match self {
             SignatureScheme::ED25519 => 0x00,
             SignatureScheme::Secp256k1 => 0x01,
@@ -1954,6 +2018,7 @@ impl SignatureScheme {
             SignatureScheme::ZkLoginAuthenticator => 0x05,
             SignatureScheme::PasskeyAuthenticator => 0x06,
             SignatureScheme::MLDSA65 => 0x07,
+            SignatureScheme::VersionedZkLoginAuthenticator => 0x08,
             SignatureScheme::Secp384r1 => 0x09,
             // 0x0a is reserved for `VALIDATOR_MLDSA44_FLAG`.
             // 0x0b is reserved for `VALIDATOR_ED25519_FNDSA512_FLAG`.
@@ -1977,6 +2042,7 @@ impl SignatureScheme {
             0x05 => Ok(SignatureScheme::ZkLoginAuthenticator),
             0x06 => Ok(SignatureScheme::PasskeyAuthenticator),
             0x07 => Ok(SignatureScheme::MLDSA65),
+            0x08 => Ok(SignatureScheme::VersionedZkLoginAuthenticator),
             0x09 => Ok(SignatureScheme::Secp384r1),
             _ => Err(SuiErrorKind::KeyConversionError("Invalid key scheme".to_string()).into()),
         }
@@ -1996,6 +2062,8 @@ pub enum CompressedSignature {
     // The schema skips this variant for the same reason it skips `PublicKey::Secp384r1`.
     #[schemars(skip)]
     Secp384r1(Secp384r1SignatureAsBytes),
+    #[schemars(skip)]
+    ZkLoginV2(ZkLoginAuthenticatorAsBytes),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -2010,7 +2078,7 @@ impl AsRef<[u8]> for CompressedSignature {
             CompressedSignature::Ed25519(sig) => &sig.0,
             CompressedSignature::Secp256k1(sig) => &sig.0,
             CompressedSignature::Secp256r1(sig) => &sig.0,
-            CompressedSignature::ZkLogin(sig) => &sig.0,
+            CompressedSignature::ZkLogin(sig) | CompressedSignature::ZkLoginV2(sig) => &sig.0,
             CompressedSignature::Passkey(sig) => &sig.0,
             CompressedSignature::MLDSA65(sig) => &sig.0,
             CompressedSignature::Secp384r1(sig) => &sig.0,

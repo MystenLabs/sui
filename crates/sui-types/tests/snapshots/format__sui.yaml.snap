@@ -363,6 +363,10 @@ CompressedSignature:
           TUPLEARRAY:
             CONTENT: U8
             SIZE: 96
+    7:
+      ZkLoginV2:
+        NEWTYPE:
+          TYPENAME: ZkLoginAuthenticatorAsBytes
 CongestedObjects:
   NEWTYPESTRUCT:
     SEQ:
@@ -1118,6 +1122,10 @@ PublicKey:
           TUPLEARRAY:
             CONTENT: U8
             SIZE: 49
+    7:
+      ZkLoginV2:
+        NEWTYPE:
+          TYPENAME: VersionedZkLoginPublicIdentifier
 RandomnessRound:
   NEWTYPESTRUCT: U64
 RandomnessStateUpdate:
@@ -1526,6 +1534,12 @@ UpgradeInfo:
         TYPENAME: ObjectID
     - upgraded_version:
         TYPENAME: SequenceNumber
+VersionedZkLoginPublicIdentifier:
+  ENUM:
+    0:
+      V2:
+        NEWTYPE:
+          TYPENAME: ZkLoginPublicIdentifierV2
 WithdrawFrom:
   ENUM:
     0:
@@ -1561,6 +1575,21 @@ ZkLoginAuthenticatorAsBytes:
 ZkLoginPublicIdentifier:
   NEWTYPESTRUCT:
     SEQ: U8
+ZkLoginPublicIdentifierV2:
+  STRUCT:
+    - iss: STR
+    - address_seed_sha256:
+        TUPLEARRAY:
+          CONTENT: U8
+          SIZE: 32
+    - second_signature_kind:
+        TYPENAME: ZkLoginSecondSignatureKind
+ZkLoginSecondSignatureKind:
+  ENUM:
+    0:
+      None: UNIT
+    1:
+      EnokiEnclave: UNIT
 "sui_types::message_envelope::Envelope<sui_types::messages_checkpoint::CheckpointSummary, sui_types::crypto::AuthorityQuorumSignInfo<true>>":
   STRUCT:
     - data:

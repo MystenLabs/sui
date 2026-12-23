@@ -989,9 +989,8 @@ impl ConsensusTransactionPool {
             self.resolve_rejected(entry, error);
         } else {
             self.metrics.expired.inc();
-            // The hint exceeds the default 1 s recent-submission dedup window
-            // (`recent_submission_dedup_window_ms`), so a retry that honours it is not
-            // rejected as already submitted. A larger configured window can still reject it.
+            // The submit handler releases the digests of a swept entry, so a retry that honours
+            // the hint is not rejected as already submitted.
             entry.ack.resolve_error(
                 SuiErrorKind::ValidatorOverloadedRetryAfter {
                     retry_after_secs: 2,

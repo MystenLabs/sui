@@ -87,12 +87,18 @@ impl AuthenticatorTrait for MultiSig {
         &self,
         epoch_id: EpochId,
         max_epoch_upper_bound_delta: Option<u64>,
+        v2_max_epoch_upper_bound_delta: Option<u64>,
     ) -> Result<(), SuiError> {
-        // If there is any zkLogin signatures, filter and check epoch for each.
-        // TODO: call this on all sigs to avoid future lapses
-        self.get_zklogin_sigs()?.iter().try_for_each(|s| {
-            s.verify_user_authenticator_epoch(epoch_id, max_epoch_upper_bound_delta)
-        })
+        for sig in &self.sigs {
+            if let Some(auth) = sig.zklogin_authenticator()? {
+                auth.verify_user_authenticator_epoch(
+                    epoch_id,
+                    max_epoch_upper_bound_delta,
+                    v2_max_epoch_upper_bound_delta,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn verify_claims<T>(
@@ -138,6 +144,13 @@ impl AuthenticatorTrait for MultiSig {
             .into());
         }
 
+        if self.uses_zklogin_v2() && !verify_params.zklogin_v2_auth {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "zkLogin v2 member not supported inside multisig".to_string(),
+            }
+            .into());
+        }
+
         if self.has_passkey_sigs() && !verify_params.accept_passkey_in_multisig {
             return Err(SuiErrorKind::InvalidSignature {
                 error: "Passkey sig not supported inside multisig".to_string(),
@@ -176,7 +189,7 @@ impl AuthenticatorTrait for MultiSig {
             }
         }
 
-        // zkLogin never accepts a secp384r1 ephemeral key, so this does not depend on
+        // zkLogin V1 never accepts a secp384r1 ephemeral key, so this does not depend on
         // `accept_secp384r1`. The loop below does not reach a signature that the bitmap does not
         // mark, and `strict_multisig_signature_count` may be off. Older binaries fail to parse such
         // a signature and vote against the transaction.
@@ -343,12 +356,13 @@ impl AuthenticatorTrait for MultiSig {
                         })?,
                     )
                 }
-                CompressedSignature::ZkLogin(z) => {
+                CompressedSignature::ZkLogin(_) | CompressedSignature::ZkLoginV2(_) => {
+                    let expected_scheme = match sig {
+                        CompressedSignature::ZkLogin(_) => SignatureScheme::ZkLoginAuthenticator,
+                        _ => SignatureScheme::VersionedZkLoginAuthenticator,
+                    };
                     if verify_params.additional_multisig_checks
-                        && !matches!(
-                            subsig_pubkey.scheme(),
-                            SignatureScheme::ZkLoginAuthenticator
-                        )
+                        && subsig_pubkey.scheme() != expected_scheme
                     {
                         return Err(SuiErrorKind::InvalidSignature {
                             error: format!(
@@ -358,11 +372,9 @@ impl AuthenticatorTrait for MultiSig {
                             ),
                         }.into());
                     }
-                    let authenticator = ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
-                        SuiErrorKind::InvalidSignature {
-                            error: "Invalid zklogin authenticator bytes".to_string(),
-                        }
-                    })?;
+                    let authenticator = sig
+                        .zklogin_authenticator()?
+                        .expect("matched a zkLogin signature");
                     authenticator
                         .verify_claims(
                             value,
@@ -521,28 +533,6 @@ impl MultiSig {
         self.bitmap
     }
 
-    pub fn get_zklogin_sigs(&self) -> Result<Vec<ZkLoginAuthenticator>, SuiError> {
-        let authenticator_as_bytes: Vec<_> = self
-            .sigs
-            .iter()
-            .filter_map(|s| match s {
-                CompressedSignature::ZkLogin(z) => Some(z),
-                _ => None,
-            })
-            .collect();
-        authenticator_as_bytes
-            .iter()
-            .map(|z| {
-                ZkLoginAuthenticator::from_bytes(&z.0).map_err(|_| {
-                    SuiErrorKind::InvalidSignature {
-                        error: "Invalid zklogin authenticator bytes".to_string(),
-                    }
-                    .into()
-                })
-            })
-            .collect()
-    }
-
     pub fn get_indices(&self) -> Result<Vec<u8>, SuiError> {
         as_indices(self.bitmap)
     }
@@ -554,9 +544,12 @@ impl MultiSig {
     }
 
     pub fn has_zklogin_sigs(&self) -> bool {
-        self.sigs
-            .iter()
-            .any(|s| matches!(s, CompressedSignature::ZkLogin(_)))
+        self.sigs.iter().any(|s| {
+            matches!(
+                s,
+                CompressedSignature::ZkLogin(_) | CompressedSignature::ZkLoginV2(_)
+            )
+        })
     }
 
     /// Whether any committee key or signature is ML-DSA-65.
@@ -576,6 +569,17 @@ impl MultiSig {
                 .sigs
                 .iter()
                 .any(|s| matches!(s, CompressedSignature::Secp384r1(_)))
+    }
+
+    /// Returns whether any committee key or signature is zkLogin V2.
+    pub fn uses_zklogin_v2(&self) -> bool {
+        self.multisig_pk.has_zklogin_v2_member() || self.has_zklogin_v2_sig()
+    }
+
+    pub fn has_zklogin_v2_sig(&self) -> bool {
+        self.sigs
+            .iter()
+            .any(|s| matches!(s, CompressedSignature::ZkLoginV2(_)))
     }
 
     fn has_zklogin_sig_with_secp384r1_key(&self) -> bool {
@@ -701,6 +705,12 @@ impl MultiSigPublicKey {
         self.pk_map
             .iter()
             .any(|(pk, _)| matches!(pk, PublicKey::Secp384r1(_)))
+    }
+
+    pub(crate) fn has_zklogin_v2_member(&self) -> bool {
+        self.pk_map
+            .iter()
+            .any(|(pk, _)| matches!(pk, PublicKey::ZkLoginV2(_)))
     }
 
     pub fn validate(&self) -> Result<MultiSigPublicKey, FastCryptoError> {

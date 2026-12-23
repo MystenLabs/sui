@@ -987,6 +987,23 @@ impl ZKLoginInputsDigest {
     }
 }
 
+/// Commits to the guardian slots and flagged public keys referenced by a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ZkLoginGuardianKeysDigest(Digest);
+
+impl ZkLoginGuardianKeysDigest {
+    pub const ZERO: Self = Self(Digest::ZERO);
+
+    pub const fn new(digest: [u8; 32]) -> Self {
+        Self(Digest::new(digest))
+    }
+
+    pub const fn inner(&self) -> &[u8; 32] {
+        self.0.inner()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ConsensusCommitDigest(Digest);
 

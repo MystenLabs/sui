@@ -30,6 +30,7 @@ hdrhistogram.workspace = true
 comfy-table.workspace = true
 bcs.workspace = true
 tokio-util.workspace = true
+tonic.workspace = true
 sui-core.workspace = true
 sui-config.workspace = true
 sui-network.workspace = true

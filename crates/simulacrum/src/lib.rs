@@ -294,6 +294,8 @@ impl<R, S: store::SimulatorStore> Simulacrum<R, S> {
     fn verify_params(&self) -> VerifyParams {
         let config = self.epoch_state.protocol_config();
         VerifyParams {
+            zklogin_v2_auth: config.zklogin_v2_auth(),
+            zklogin_v2_max_epoch_upper_bound_delta: config.zklogin_v2_max_epoch_upper_bound_delta(),
             verify_legacy_zklogin_address: config.verify_legacy_zklogin_address(),
             accept_zklogin_in_multisig: config.accept_zklogin_in_multisig(),
             accept_passkey_in_multisig: config.accept_passkey_in_multisig(),

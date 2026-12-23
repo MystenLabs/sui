@@ -78,7 +78,7 @@ use crate::{
 };
 use crate::{
     authority::{
-        authority_per_epoch_store::AuthorityPerEpochStore,
+        authority_per_epoch_store::{AuthorityPerEpochStore, VerifiedTransactionWithClaims},
         consensus_tx_status_cache::NotifyReadConsensusTxStatusResult,
     },
     checkpoints::CheckpointStore,
@@ -453,7 +453,8 @@ pub struct ValidatorService {
     /// How long a transaction is suppressed after submission (from node config).
     recent_submission_window: Duration,
     /// Digests currently being handled by an in-flight submit handler. Acquired atomically at
-    /// entry and removed (then demoted into `recently_submitted`) when the handler returns.
+    /// entry. A digest the handler releases leaves the set early and is not demoted; the others
+    /// are removed and demoted into `recently_submitted` when the handler returns.
     inflight_transactions: Arc<Mutex<HashSet<TransactionDigest>>>,
 }
 
@@ -815,6 +816,9 @@ impl ValidatorService {
 
         let submit_mode = self.classify_submit_mode(is_ping_request);
 
+        // A request that fails validation has submitted nothing, so the digests it acquired are
+        // released instead of being recorded in `recently_submitted` when the request ends.
+        let mut validation = ValidationScope::new(inflight_guard);
         for (idx, tx_bytes) in request.transactions.iter().enumerate() {
             let transaction = match bcs::from_bytes::<Transaction>(tx_bytes) {
                 Ok(txn) => txn,
@@ -1010,25 +1014,14 @@ impl ValidatorService {
             }
 
             // Ok to fail the request when any signature is invalid.
-            let verified_transaction = {
+            let VerifiedTransactionWithClaims {
+                transaction: verified_transaction,
+                guardian_keys_digest,
+            } = {
                 let _metrics_guard = metrics.tx_verification_latency.start_timer();
-                if epoch_store.protocol_config().address_aliases() {
-                    match epoch_store.verify_transaction_with_current_aliases(transaction) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            metrics.signature_errors.inc();
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    match epoch_store.verify_transaction_require_no_aliases(transaction) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            metrics.signature_errors.inc();
-                            return Err(e);
-                        }
-                    }
-                }
+                epoch_store
+                    .verify_transaction_with_claims(transaction)
+                    .inspect_err(|_| metrics.signature_errors.inc())?
             };
 
             debug!(
@@ -1215,7 +1208,7 @@ impl ValidatorService {
 
             // Atomically acquire the digest for the duration of this handler. Reject concurrent
             // and recent duplicates and record the result per result index.
-            match inflight_guard.try_acquire(tx_digest) {
+            match validation.try_acquire(tx_digest) {
                 AcquireOutcome::Acquired | AcquireOutcome::AlreadyAcquiredByThisRequest => {
                     // Continue to process the transaction and submit to consensus.
                 }
@@ -1306,8 +1299,10 @@ impl ValidatorService {
                 }
             }
 
-            // Create claims with aliases and / or immutable objects.
             let mut claims = vec![];
+            if let Some(digest) = guardian_keys_digest {
+                claims.push(TransactionClaim::ZkLoginGuardianKeysDigest(digest));
+            }
 
             let immutable_object_ids = self
                 .collect_immutable_object_ids(verified_transaction.tx(), state)
@@ -1361,6 +1356,7 @@ impl ValidatorService {
         }
 
         if consensus_transactions.is_empty() && !is_ping_request {
+            validation.pass();
             let spam_weight = Self::request_spam_weight(
                 &results,
                 has_gasless,
@@ -1394,6 +1390,8 @@ impl ValidatorService {
             }
             .into()
         );
+
+        validation.pass();
 
         metrics
             .handle_submit_transaction_bytes
@@ -1596,15 +1594,21 @@ impl ValidatorService {
                 consensus_position: consensus_positions[0],
             }));
         } else {
-            // A group refused at the held quota or for an owned object conflict is not queued.
-            // Its digests are released, so that a resubmission is handled afresh instead of
-            // being suppressed as recently submitted. The release runs for every such group
-            // before the loop below, because the loop returns at the first group that fails the
-            // whole request.
+            // Release the digests of failed groups so a resubmission is not suppressed. Pool mode
+            // keeps `TransactionProcessing` and `ValidatorHaltedAtEpochEnd`, which an ack after
+            // the pool closed reports for a proposed group. Runs first: the loop below can return.
+            let pool_mode = matches!(submit_mode, UserSubmissionMode::Pool);
             for (group_result, txns_meta) in group_results.iter().zip_debug_eq(&group_tx_meta) {
                 if matches!(
                     group_result,
-                    Err(err) if Self::is_hold_quota_full(err) || Self::is_owned_object_conflict(err)
+                    Err(err) if Self::is_hold_quota_full(err)
+                        || Self::is_owned_object_conflict(err)
+                        || (pool_mode
+                            && !matches!(
+                                err.as_inner(),
+                                SuiErrorKind::TransactionProcessing { .. }
+                                    | SuiErrorKind::ValidatorHaltedAtEpochEnd
+                            ))
                 ) {
                     for (_, tx_digest) in txns_meta {
                         inflight_guard.release(*tx_digest);
@@ -1839,10 +1843,49 @@ impl ValidatorService {
 
 type WrappedServiceResponse<T> = Result<(tonic::Response<T>, Weight), tonic::Status>;
 
+/// Releases the digests that one attempt of a submit request acquires, unless the attempt passes
+/// request-level validation. An epoch-end retry is a new attempt with its own scope.
+struct ValidationScope<'a> {
+    guard: &'a mut InflightTransactionsGuard,
+    acquired: Vec<TransactionDigest>,
+}
+
+impl<'a> ValidationScope<'a> {
+    fn new(guard: &'a mut InflightTransactionsGuard) -> Self {
+        Self {
+            guard,
+            acquired: Vec::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, digest: TransactionDigest) -> AcquireOutcome {
+        let outcome = self.guard.try_acquire(digest);
+        // A digest that an earlier attempt acquired stays with that attempt's outcome.
+        if matches!(outcome, AcquireOutcome::Acquired) {
+            self.acquired.push(digest);
+        }
+        outcome
+    }
+
+    /// Keeps the acquired digests: the attempt passed validation.
+    fn pass(mut self) {
+        self.acquired.clear();
+    }
+}
+
+impl Drop for ValidationScope<'_> {
+    fn drop(&mut self) {
+        for digest in self.acquired.drain(..) {
+            self.guard.release(digest);
+        }
+    }
+}
+
 /// RAII guard tracking the transaction digests a single submit request is actively handling, so
-/// concurrent duplicates can be rejected. On drop, each acquired digest is removed from
-/// the in-flight set and demoted into `recently_submitted` cache, so resubmissions
-/// arriving shortly after the handler returns are still suppressed.
+/// concurrent duplicates can be rejected. On drop, each acquired digest that was not released is
+/// removed from the in-flight set and demoted into `recently_submitted` cache, so resubmissions
+/// arriving shortly after the handler returns are still suppressed. Digests acquired by an
+/// attempt that fails validation are released by its `ValidationScope`.
 struct InflightTransactionsGuard {
     // Handle to inflight map and recently submitted cache.
     inflight: Arc<Mutex<HashSet<TransactionDigest>>>,
@@ -1909,7 +1952,7 @@ impl InflightTransactionsGuard {
         AcquireOutcome::Acquired
     }
 
-    /// Releases a digest that was not queued, so a resubmission is handled afresh instead of
+    /// Releases a digest that was not submitted, so a resubmission is handled afresh instead of
     /// being suppressed as recently submitted.
     fn release(&mut self, digest: TransactionDigest) {
         if !self.acquired.remove(&digest) {
@@ -2567,6 +2610,69 @@ mod inflight_guard_tests {
             g_after.try_acquire(digest),
             AcquireOutcome::Acquired
         ));
+    }
+
+    #[test]
+    fn validation_scope_releases_digests_unless_passed() {
+        let inflight = Arc::new(Mutex::new(HashSet::new()));
+        let cache = ValidatorService::new_recently_submitted_cache(Duration::from_secs(10));
+        let metrics = Arc::new(ValidatorServiceMetrics::new(&Registry::new()));
+        let failed = TransactionDigest::random();
+        let passed = TransactionDigest::random();
+
+        {
+            let mut g = make_guard(inflight.clone(), cache.clone(), metrics.clone());
+            {
+                let mut scope = ValidationScope::new(&mut g);
+                assert!(matches!(
+                    scope.try_acquire(failed),
+                    AcquireOutcome::Acquired
+                ));
+            }
+            assert_eq!(inflight.lock().len(), 0);
+            let mut scope = ValidationScope::new(&mut g);
+            assert!(matches!(
+                scope.try_acquire(passed),
+                AcquireOutcome::Acquired
+            ));
+            scope.pass();
+            assert_eq!(inflight.lock().len(), 1);
+        }
+        cache.run_pending_tasks();
+
+        let mut g_after = make_guard(inflight.clone(), cache.clone(), metrics.clone());
+        assert!(matches!(
+            g_after.try_acquire(failed),
+            AcquireOutcome::Acquired
+        ));
+        assert!(matches!(
+            g_after.try_acquire(passed),
+            AcquireOutcome::RecentlyProcessed { .. }
+        ));
+    }
+
+    #[test]
+    fn failed_retry_keeps_digests_of_the_earlier_attempt() {
+        let inflight = Arc::new(Mutex::new(HashSet::new()));
+        let cache = ValidatorService::new_recently_submitted_cache(Duration::from_secs(10));
+        let metrics = Arc::new(ValidatorServiceMetrics::new(&Registry::new()));
+        let submitted = TransactionDigest::random();
+
+        let mut g = make_guard(inflight.clone(), cache.clone(), metrics.clone());
+        let mut first = ValidationScope::new(&mut g);
+        assert!(matches!(
+            first.try_acquire(submitted),
+            AcquireOutcome::Acquired
+        ));
+        first.pass();
+        // The epoch-end retry fails validation after reacquiring the digest.
+        let mut retry = ValidationScope::new(&mut g);
+        assert!(matches!(
+            retry.try_acquire(submitted),
+            AcquireOutcome::AlreadyAcquiredByThisRequest
+        ));
+        drop(retry);
+        assert_eq!(inflight.lock().len(), 1);
     }
 
     #[test]

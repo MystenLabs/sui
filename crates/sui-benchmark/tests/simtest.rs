@@ -328,6 +328,7 @@ mod test {
         test_cluster.fullnode_handle.sui_node.with(|node| {
             let state = node.state();
             let checkpoint_store = state.get_checkpoint_store();
+            let tx_cache = state.get_transaction_cache_reader();
             let highest = checkpoint_store
                 .get_highest_executed_checkpoint_seq_number()
                 .expect("checkpoint store read failed")
@@ -335,31 +336,47 @@ mod test {
 
             let mut counts = SenderSchemeCounts::default();
             for seq in first_checkpoint..=highest {
+                // Read checkpoint digests plus cached transactions and effects instead of
+                // `full_checkpoint_content_v2`, which paginated state sync intentionally skips
+                // and `CheckpointExecutor` prunes after `NUM_SAVED_FULL_CHECKPOINT_CONTENTS`.
+                let summary = checkpoint_store
+                    .get_checkpoint_by_sequence_number(seq)
+                    .expect("checkpoint summary read failed")
+                    .unwrap_or_else(|| panic!("fullnode has no summary for checkpoint {seq}"));
                 let contents = checkpoint_store
-                    .get_full_checkpoint_contents_by_sequence_number(seq)
+                    .get_checkpoint_contents(&summary.content_digest)
                     .expect("checkpoint contents read failed")
                     .unwrap_or_else(|| panic!("fullnode has no contents for checkpoint {seq}"));
-                for exec_data in contents.iter() {
-                    if !exec_data.effects.status().is_ok() {
+                for digests in contents.iter() {
+                    let effects = tx_cache.get_effects(&digests.effects).unwrap_or_else(|| {
+                        panic!(
+                            "fullnode has no effects for tx {} in checkpoint {seq}",
+                            digests.transaction
+                        )
+                    });
+                    if !effects.status().is_ok() {
                         continue;
                     }
-                    let tx_data = exec_data.transaction.data().transaction_data();
+                    let transaction = tx_cache
+                        .get_transaction_block(&digests.transaction)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "fullnode has no transaction {} in checkpoint {seq}",
+                                digests.transaction
+                            )
+                        });
+                    let tx_data = transaction.data().transaction_data();
                     let sender = tx_data.sender();
                     let Some((workload, AccountRole::Load)) =
                         sui_benchmark::account_key::workload_of(&sender)
                     else {
                         continue;
                     };
-                    let sender_signature =
-                        exec_data
-                            .transaction
-                            .tx_signatures()
-                            .iter()
-                            .find(|signature| {
-                                signature
-                                    .to_public_key()
-                                    .is_ok_and(|key| SuiAddress::from(&key) == sender)
-                            });
+                    let sender_signature = transaction.tx_signatures().iter().find(|signature| {
+                        signature
+                            .to_public_key()
+                            .is_ok_and(|key| SuiAddress::from(&key) == sender)
+                    });
                     let workload_counts = counts.by_workload.entry(workload).or_default();
                     match sender_signature {
                         Some(GenericSignature::Signature(Signature::MLDSA65SuiSignature(_))) => {

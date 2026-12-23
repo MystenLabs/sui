@@ -984,11 +984,16 @@ pub struct ExecutionEnv {
     /// unconditionally (settlement transactions - see
     /// `execution_scheduler::causal_admission`).
     pub(crate) causal_index: Option<u64>,
-    /// Timestamp (Unix ms) used only to check `max_timestamp`: a later timestamp makes the
-    /// transaction fail with `TransactionExpired`, and None skips the check. The consensus
-    /// handler sets it to the timestamp of the commit that scheduled the transaction. Checkpoint
-    /// execution sets it to the first millisecond after `max_timestamp` when effects report
-    /// `TransactionExpired`, and leaves it None otherwise, so it is not a commit timestamp there.
+    /// Timestamp (Unix ms) used only to check `max_timestamp`: a later timestamp adds the early
+    /// error `TransactionExpired`, and None skips the check. Effects can report another error
+    /// instead, for example `InsufficientGas` when charging the inputs runs out of gas. The
+    /// consensus handler sets it to the timestamp of the commit that scheduled the transaction.
+    /// Checkpoint execution sets it only for a transaction with a `max_timestamp` while expiration
+    /// is enabled. When effects report `TransactionExpired`, it sets the first expired millisecond,
+    /// which is not a commit timestamp. For other failures it sets the timestamp of the preceding
+    /// consensus commit prologue, unless the checkpoint's timestamp shows that the transaction did
+    /// not expire or the prologue is not found. It leaves it None in all other cases, including
+    /// success.
     pub consensus_commit_timestamp_ms: Option<u64>,
     /// Pre-assigned sequence number of the checkpoint that includes this transaction,
     /// when known at scheduling time (consensus batches, settlement batches, and
