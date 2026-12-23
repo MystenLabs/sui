@@ -1476,6 +1476,10 @@ mod tests {
 
     #[sim_test]
     async fn test_vote_guardian_claim() {
+        if sui_simulator::has_mainnet_protocol_config_override() {
+            return;
+        }
+
         let guardian = TestZkLoginGuardian::new(0);
         let snapshot = guardian.snapshot();
         let validator = guardian_validator(&snapshot).await;
@@ -1536,6 +1540,10 @@ mod tests {
 
     #[sim_test]
     async fn test_vote_guardian_key_rotation() {
+        if sui_simulator::has_mainnet_protocol_config_override() {
+            return;
+        }
+
         let guardian = TestZkLoginGuardian::new(0);
         let mut snapshot = guardian.snapshot();
         let validator = guardian_validator(&snapshot).await;
@@ -1592,6 +1600,10 @@ mod tests {
     #[sim_test]
     async fn test_guardian_claim_with_multisig() {
         use sui_types::multisig::{MultiSig, MultiSigPublicKey};
+
+        if sui_simulator::has_mainnet_protocol_config_override() {
+            return;
+        }
 
         let first = TestZkLoginGuardian::new(0);
         let second = TestZkLoginGuardian::new(1);
