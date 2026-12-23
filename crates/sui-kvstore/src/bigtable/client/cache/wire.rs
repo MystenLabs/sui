@@ -606,9 +606,8 @@ impl Batch {
 }
 
 enum Point {
-    Ready(Arc<Row>),
+    Ready(Option<Arc<Row>>),
     Pending(Arc<Slot>),
-    Empty,
 }
 
 enum Keys {
@@ -666,7 +665,7 @@ impl Counts {
         };
         if let Some(row) = state.resident.lookup(scope, key) {
             counts[0] += 1;
-            return Some(row.map_or(Point::Empty, Point::Ready));
+            return Some(Point::Ready(row));
         }
         let fingerprint = keys.identity().map(|(hash, _)| *hash);
         let slot = pending_for(
@@ -763,16 +762,21 @@ impl Cache {
             if point.is_none() {
                 if plan.scope.policy.facts(key).row != Stamp::Immutable {
                     store.count("bypass_keys", 1);
-                } else if loads.len() == disk::READS {
+                } else if loads.len() == disk::READS || !deferred.is_empty() {
                     // A wide batch can reuse its own read slots. Keep only
                     // indices into the original keys, not queued I/O jobs.
                     deferred.push_back(i);
-                } else if let Some(load) = store.load(
-                    namespace.get_or_insert_with(|| disk::namespace(&plan.scope)),
-                    key,
-                    plan.scope.stats_for_key(key),
-                ) {
-                    loads.push(receive(i, load));
+                } else {
+                    match store.load(
+                        namespace.get_or_insert_with(|| disk::namespace(&plan.scope)),
+                        key,
+                        plan.scope.stats_for_key(key),
+                    ) {
+                        Ok(Some(load)) => loads.push(receive(i, load)),
+                        Ok(None) => {}
+                        Err(_) if loads.is_empty() => store.count("read_drops", 1),
+                        Err(_) => deferred.push_back(i),
+                    }
                 }
             }
             resolved.push(point);
@@ -785,18 +789,14 @@ impl Cache {
         // Only the disk wait runs ahead of consumption. Keep a ready prefix
         // available immediately, and do not rely on its consumer to start the
         // residual ReadRows. Dropping the stream aborts the planner, not I/O.
-        let mut prefix = Vec::new();
-        for slot in &mut resolved {
-            match slot {
-                Some(Point::Empty) => continue,
-                Some(Point::Ready(_)) => {
-                    if let Some(Point::Ready(row)) = slot.replace(Point::Empty) {
-                        prefix.push(row);
-                    }
-                }
-                _ => break,
-            }
-        }
+        let prefix: Vec<_> = resolved
+            .iter_mut()
+            .map_while(|point| match point {
+                Some(Point::Ready(row)) => Some(row.take()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         let cache = self.clone();
         let scope = plan.scope.clone();
         let client = client.clone();
@@ -807,23 +807,33 @@ impl Cache {
                     store.count("timeouts", loads.len() as u64);
                     break;
                 };
-                if let Some(row) = result {
+                if let Some((row, promote)) = result {
+                    plan.counts.sealed[0] += 1;
                     store.count("hit_keys", 1);
                     store.count("hit_row_bytes", disk::row_bytes(&row) as u64);
-                    let shard = &cache.shards[cache.shard_index(&plan.scope, &row.key)];
-                    shard.lock().resident.insert(&plan.scope, row.clone());
-                    resolved[i] = Some(Point::Ready(row));
+                    if promote {
+                        let shard = &cache.shards[cache.shard_index(&plan.scope, &row.key)];
+                        shard.lock().resident.insert(&plan.scope, row.clone());
+                    }
+                    resolved[i] = Some(Point::Ready(Some(row)));
                 }
-                while !deferred.is_empty() && Instant::now() < deadline {
+                while loads.len() < disk::READS && !deferred.is_empty() && Instant::now() < deadline
+                {
                     let i = deferred.pop_front().unwrap();
                     let key = &plan.keys.all()[i];
-                    if let Some(load) = store.load(
+                    match store.load(
                         namespace.as_ref().unwrap(),
                         key,
                         plan.scope.stats_for_key(key),
                     ) {
-                        loads.push(receive(i, load));
-                        break;
+                        Ok(Some(load)) => loads.push(receive(i, load)),
+                        Ok(None) => {}
+                        Err(_) if loads.is_empty() => store.count("read_drops", 1),
+                        Err(_) => {
+                            // Retry on our next completion, never wait for another batch.
+                            deferred.push_front(i);
+                            break;
+                        }
                     }
                 }
             }
@@ -834,7 +844,12 @@ impl Cache {
             for row in prefix {
                 yield row.into_raw(&scope.policy.projection);
             }
-            let mut rows = task.await?;
+            let mut rows = task.await.map_err(|error| {
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+                Status::cancelled("ReadRows disk planning task cancelled")
+            })?;
             while let Some(row) = rows.next().await {
                 yield row?;
             }
@@ -963,16 +978,12 @@ impl Cache {
                 for point in slots.by_ref() {
                     let row = match point {
                         Point::Ready(row) => row,
-                        Point::Empty => continue,
-                        Point::Pending(slot) => {
-                            let Some(row) = slot.receive(&scope.policy.projection).await? else {
-                                continue;
-                            };
-                            row
-                        }
+                        Point::Pending(slot) => slot.receive(&scope.policy.projection).await?,
                     };
-                    let row = row.into_raw(&scope.policy.projection);
-                    return Ok(Some((row, (slots, scope, timer))));
+                    if let Some(row) = row {
+                        let row = row.into_raw(&scope.policy.projection);
+                        return Ok(Some((row, (slots, scope, timer))));
+                    }
                 }
                 Ok(None)
             },

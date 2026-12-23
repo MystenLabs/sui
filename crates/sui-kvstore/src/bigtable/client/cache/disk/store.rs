@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 
@@ -46,14 +47,24 @@ type Gate = (
 struct Storage {
     #[cfg(test)]
     gate: Mutex<Option<Gate>>,
-    file: OnceLock<File>,
+    device: OnceLock<Device>,
     capacity: u64,
-    directory: Mutex<Directory<()>>,
     hash: IndexHash,
     checksum: RandomState,
-    flights: Mutex<HashMap<u64, Flight>>,
-    read_bytes: Arc<Semaphore>,
+    flights: Mutex<Flights>,
     metrics: Metrics,
+}
+
+struct Device {
+    file: File,
+    directory: Mutex<Directory<()>>,
+    readers: tokio::runtime::Handle,
+}
+
+#[derive(Default)]
+struct Flights {
+    active: HashMap<u64, Flight>,
+    bytes: usize,
 }
 
 struct Write {
@@ -66,17 +77,29 @@ struct Write {
 struct Flight {
     namespace: Bytes,
     key: Bytes,
-    result: watch::Sender<Option<Arc<Row>>>,
+    result: watch::Sender<Option<Hit>>,
 }
 
-pub(in crate::bigtable::client::cache) struct Load(watch::Receiver<Option<Arc<Row>>>);
+struct Hit {
+    row: Arc<Row>,
+    promoted: AtomicBool,
+}
+
+pub(in crate::bigtable::client::cache) struct Load(watch::Receiver<Option<Hit>>);
 
 impl Load {
-    pub(in crate::bigtable::client::cache) async fn receive(mut self) -> Option<Arc<Row>> {
+    pub(in crate::bigtable::client::cache) async fn receive(mut self) -> Option<(Arc<Row>, bool)> {
         self.0.changed().await.ok()?;
-        self.0.borrow_and_update().clone()
+        let result = self.0.borrow_and_update();
+        let hit = result.as_ref()?;
+        // A projection merge assigns shared payload charges once. Only one
+        // live subscriber may offer this allocation to the resident cache.
+        let promote = !hit.promoted.swap(true, Ordering::Relaxed);
+        Some((hit.row.clone(), promote))
     }
 }
+
+pub(in crate::bigtable::client::cache) struct Busy;
 
 /// The blocking closure owns cleanup, including when its runtime discards it
 /// before polling. Neither timing out nor dropping a subscriber frees capacity.
@@ -84,40 +107,36 @@ struct Read {
     storage: Arc<Storage>,
     locator: Locator,
     row: Option<Arc<Row>>,
-    _charge: OwnedSemaphorePermit,
 }
 
 impl Drop for Read {
     fn drop(&mut self) {
-        let flight = self
-            .storage
-            .flights
-            .lock()
-            .remove(&self.locator.position())
-            .unwrap();
+        let mut flights = self.storage.flights.lock();
+        let flight = flights.active.remove(&self.locator.position()).unwrap();
+        flights.bytes -= self.locator.len();
+        self.storage.metrics.set("read_bytes", flights.bytes as u64);
+        drop(flights);
         if let Some(row) = self.row.take() {
-            let _ = flight.result.send(Some(row));
+            let _ = flight.result.send(Some(Hit {
+                row,
+                promoted: AtomicBool::new(false),
+            }));
         }
-        self.storage
-            .metrics
-            .add("read_bytes", -(self.locator.len() as i64));
     }
 }
 
 impl Store {
     pub(super) fn new(config: DiskCacheConfig, metrics: Metrics) -> anyhow::Result<Self> {
         let capacity = config.capacity_bytes;
-        let directory = Directory::new(capacity, config.index_capacity_bytes, &metrics)?;
+        super::directory::validate(capacity, config.index_capacity_bytes)?;
         let storage = Arc::new(Storage {
             #[cfg(test)]
             gate: Mutex::new(None),
             capacity,
-            file: OnceLock::new(),
-            directory: Mutex::new(directory),
+            device: OnceLock::new(),
             hash: IndexHash::default(),
             checksum: RandomState::new(),
             flights: Mutex::default(),
-            read_bytes: Arc::new(Semaphore::new(READ_BYTES)),
             metrics,
         });
         let path = config.path.unwrap();
@@ -126,13 +145,8 @@ impl Store {
         // A stuck mount must not delay client construction or Bigtable reads.
         if let Err(error) = std::thread::Builder::new()
             .name("kv-cache-writer".into())
-            .spawn(move || match open(&path, capacity) {
-                Ok(file) => {
-                    let file = worker.file.get_or_init(|| file);
-                    worker.metrics.set("ready", 1);
-                    worker.write_loop(file, receiver);
-                }
-                Err(error) => {
+            .spawn(move || {
+                if let Err(error) = worker.run(&path, config.index_capacity_bytes, receiver) {
                     worker.metrics.count("open_errors", 1);
                     tracing::warn!(%error, path = %path.display(), "Disk cache unavailable");
                 }
@@ -150,7 +164,7 @@ impl Store {
 
     pub(super) fn admit(&self, namespace: &Bytes, row: &Arc<Row>) {
         let metrics = &self.storage.metrics;
-        if self.storage.file.get().is_none() {
+        if self.storage.device.get().is_none() {
             metrics.count("write_drops", 1);
             return;
         }
@@ -193,35 +207,37 @@ impl Store {
         namespace: &Bytes,
         key: &Bytes,
         stats: &Stats,
-    ) -> Option<Load> {
+    ) -> Result<Option<Load>, Busy> {
         let storage = &self.storage;
+        let Some(device) = storage.device.get() else {
+            return Ok(None);
+        };
         let hash = storage.hash.hash_one((namespace, key));
-        let locator = storage.directory.lock().lookup(hash, ())?;
+        let Some(locator) = device.directory.lock().lookup(hash, ()) else {
+            return Ok(None);
+        };
         let len = locator.len();
         if namespace.len() + key.len() > len {
-            return None;
+            return Ok(None);
         }
         let mut flights = storage.flights.lock();
-        if let Some(flight) = flights.get(&locator.position()) {
+        if let Some(flight) = flights.active.get(&locator.position()) {
             // A locator fingerprint is not an identity, even for joining I/O.
             if flight.key != *key || flight.namespace != *namespace {
-                return None;
+                return Ok(None);
             }
             storage.metrics.count("read_joins", 1);
-            return Some(Load(flight.result.subscribe()));
+            return Ok(Some(Load(flight.result.subscribe())));
         }
-        let charge = storage
-            .read_bytes
-            .clone()
-            .try_acquire_many_owned(len as u32);
-        let Some(charge) = charge.ok().filter(|_| flights.len() < READS) else {
-            storage.metrics.count("read_drops", 1);
-            return None;
-        };
+        if flights.active.len() >= READS || flights.bytes + len > READ_BYTES {
+            return Err(Busy);
+        }
         let (result, receiver) = watch::channel(None);
         let key = Bytes::copy_from_slice(key);
         let namespace = namespace.clone();
-        flights.insert(
+        flights.bytes += len;
+        storage.metrics.set("read_bytes", flights.bytes as u64);
+        flights.active.insert(
             locator.position(),
             Flight {
                 namespace: namespace.clone(),
@@ -230,19 +246,17 @@ impl Store {
             },
         );
         drop(flights);
-        storage.metrics.add("read_bytes", len as i64);
         let mut read = Read {
             storage: storage.clone(),
             locator,
             row: None,
-            _charge: charge,
         };
         let stats = stats.clone();
-        tokio::task::spawn_blocking(move || {
+        device.readers.spawn_blocking(move || {
             read.row = read.storage.read(hash, locator, &namespace, &key, &stats);
             drop(read);
         });
-        Some(Load(receiver))
+        Ok(Some(Load(receiver)))
     }
 
     pub(in crate::bigtable::client::cache) fn count(&self, event: &str, amount: u64) {
@@ -258,15 +272,77 @@ impl super::Cache {
         };
         store.storage.pause()
     }
+
+    pub(in crate::bigtable::client::cache) fn reserve_disk_read_budget_except(&self, bytes: usize) {
+        let Some(super::Disk::Serve(store)) = &self.disk else {
+            panic!("serving cache required");
+        };
+        store.storage.flights.lock().bytes = READ_BYTES - bytes;
+    }
 }
 
 fn open(path: &Path, capacity: u64) -> io::Result<File> {
     let file = tempfile::tempfile_in(path)?;
-    rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, capacity)?;
+    // tempfile's named fallback can succeed even if unlink failed.
+    if file.metadata()?.nlink() != 0 {
+        return Err(io::Error::other("cache file is still linked"));
+    }
+    preallocate(&file, capacity)?;
     Ok(file)
 }
 
+#[cfg(not(any(
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "nto",
+    target_os = "redox",
+    target_os = "vita",
+)))]
+fn preallocate(file: &File, capacity: u64) -> io::Result<()> {
+    rustix::io::retry_on_intr(|| {
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, capacity)
+    })?;
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "espidf",
+    target_os = "horizon",
+    target_os = "nto",
+    target_os = "redox",
+    target_os = "vita",
+))]
+fn preallocate(_: &File, _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 impl Storage {
+    fn run(&self, path: &Path, budget: usize, receiver: Receiver<Write>) -> anyhow::Result<()> {
+        let file = open(path, self.capacity)?;
+        // Own a lazy blocking pool on the writer thread. A stalled pread must
+        // not hold the application's runtime open on shutdown.
+        let readers = tokio::runtime::Builder::new_current_thread()
+            .thread_name("kv-cache-reader")
+            .max_blocking_threads(READS)
+            .build()?;
+        let directory = Directory::new(self.capacity, budget, &self.metrics)?;
+        let device = self.device.get_or_init(|| Device {
+            file,
+            directory: Mutex::new(directory),
+            readers: readers.handle().clone(),
+        });
+        self.metrics.set("ready", 1);
+        self.write_loop(device, receiver);
+        readers.shutdown_background();
+        Ok(())
+    }
+
     #[cfg(test)]
     fn pause(&self) -> Gate {
         let (arrived, waiting) = tokio::sync::oneshot::channel();
@@ -283,16 +359,15 @@ impl Storage {
         key: &Bytes,
         stats: &Stats,
     ) -> Option<Arc<Row>> {
+        let device = self.device.get().unwrap();
         let offset = locator.position() % self.capacity;
-        if offset + locator.len() as u64 > self.capacity
-            || self.directory.lock().lookup(hash, ()) != Some(locator)
-        {
+        if device.directory.lock().lookup(hash, ()) != Some(locator) {
             self.metrics.count("stale", 1);
             return None;
         }
         self.metrics.count("reads", 1);
         let mut buffer = vec![0; locator.len()];
-        if self.file.get()?.read_exact_at(&mut buffer, offset).is_err() {
+        if device.file.read_exact_at(&mut buffer, offset).is_err() {
             self.metrics.count("read_errors", 1);
             return None;
         }
@@ -303,7 +378,7 @@ impl Storage {
             let _ = arrived.send(());
             let _ = resume.blocking_recv();
         }
-        if self.directory.lock().lookup(hash, ()) != Some(locator) {
+        if device.directory.lock().lookup(hash, ()) != Some(locator) {
             self.metrics.count("stale", 1);
             return None;
         }
@@ -314,13 +389,14 @@ impl Storage {
         row
     }
 
-    fn write_loop(&self, file: &File, receiver: Receiver<Write>) {
+    fn write_loop(&self, device: &Device, receiver: Receiver<Write>) {
+        let file = &device.file;
         let mut buffer = Vec::new();
         let mut pending = Vec::new();
         while let Ok(first) = receiver.recv() {
             for write in std::iter::once(first).chain(receiver.try_iter().take(31)) {
                 let hash = self.hash.hash_one((&write.namespace, &write.row.key));
-                let locator = self
+                let locator = device
                     .directory
                     .lock()
                     .reserve(hash, write.len, &self.metrics);
@@ -360,7 +436,7 @@ impl Storage {
             return;
         }
         self.metrics.count("written_bytes", buffer.len() as u64);
-        let mut directory = self.directory.lock();
+        let mut directory = self.device.get().unwrap().directory.lock();
         for &(hash, locator) in pending {
             directory.publish(hash, (), locator, &self.metrics);
         }

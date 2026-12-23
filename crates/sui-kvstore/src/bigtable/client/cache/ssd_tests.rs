@@ -417,6 +417,25 @@ mod serve {
     }
 
     #[tokio::test]
+    async fn disk_hits_count_towards_the_logical_point_total() {
+        let mut f = Fixture::new(Some(Serve), 5).await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        let events = &f.client.metrics.as_ref().unwrap().cache_events;
+        for event in ["miss", "hit"] {
+            assert_eq!(
+                events
+                    .with_label_values(&[epochs::NAME, "point", "sealed", event])
+                    .get(),
+                1,
+                "{event}"
+            );
+        }
+        f.assert_requests(&[&[1]]).await;
+    }
+
+    #[tokio::test]
     async fn only_the_residual_lead_is_independently_joinable() {
         let mut f = Fixture::new(Some(Serve), 5).await;
         assert_eq!(f.read(&[1]).await, [row(1)]);
@@ -443,6 +462,29 @@ mod serve {
         for reader in [lead, overlap] {
             assert_eq!(reader.try_collect::<Vec<_>>().await.unwrap(), [row(3)]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_batch_refills_after_hitting_the_shared_byte_limit() {
+        let mut f = Fixture::new(Some(Serve), 5).await;
+        let batch = &[1, 3];
+        assert_eq!(f.read(batch).await, [row(1), row(3)]);
+        f.wait_for_inserts(2).await;
+        // Only one of the two 128-byte records can be in flight.
+        f.client
+            .cache
+            .as_ref()
+            .unwrap()
+            .reserve_disk_read_budget_except(128);
+        let (rows, release) = f.stall_read(batch).await;
+        drop(release);
+        assert_eq!(
+            rows.try_collect::<Vec<_>>().await.unwrap(),
+            [row(1), row(3)]
+        );
+        f.assert_requests(&[batch]).await;
+        assert_eq!(f.event("hit_keys"), 2);
+        assert_eq!(f.event("read_drops"), 0);
     }
 
     #[tokio::test]

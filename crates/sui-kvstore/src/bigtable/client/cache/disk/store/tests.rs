@@ -24,7 +24,10 @@ async fn until(mut ready: impl FnMut() -> bool) {
 }
 
 async fn receive(load: Load) -> Option<Arc<Row>> {
-    timeout(WAIT, load.receive()).await.unwrap()
+    timeout(WAIT, load.receive())
+        .await
+        .unwrap()
+        .map(|(row, _)| row)
 }
 
 fn row(id: u16, size: usize) -> Arc<Row> {
@@ -78,7 +81,10 @@ impl Fixture {
     }
 
     fn load(&self, row: &Row) -> Option<Load> {
-        self.store.load(&NS, &row.key, &Stats::default())
+        self.store
+            .load(&NS, &row.key, &Stats::default())
+            .ok()
+            .flatten()
     }
 
     async fn get(&self, row: &Row) -> Option<Arc<Row>> {
@@ -129,9 +135,13 @@ async fn stalled_read_cannot_join_or_publish_across_offset_reuse() {
     assert!(receive(old).await.is_none());
     let joined = f.load(&original).unwrap();
     drop(resume);
-    let hit = receive(replacement).await.unwrap();
+    // Even a late subscriber can be the first one to consume the result.
+    let (hit, promote) = timeout(WAIT, joined.receive()).await.unwrap().unwrap();
+    assert!(promote);
     assert_exact(&hit, &original);
-    assert!(Arc::ptr_eq(&hit, &receive(joined).await.unwrap()));
+    let (other, promote) = timeout(WAIT, replacement.receive()).await.unwrap().unwrap();
+    assert!(!promote);
+    assert!(Arc::ptr_eq(&hit, &other));
     assert_eq!(f.count("reads"), 2);
 }
 
@@ -151,62 +161,74 @@ async fn cancelled_read_stays_charged_and_only_exact_subscribers_share_it() {
         })
         .unwrap();
     f.put(&original).await;
-    let budget = &storage.read_bytes;
-    let all = budget.try_acquire_many(READ_BYTES as u32).unwrap();
-    assert!(f.load(&original).is_none());
-    assert_eq!(f.count("read_drops"), 1);
-    drop(all);
+    storage.flights.lock().bytes = READ_BYTES;
+    assert!(f.store.load(&NS, &original.key, &Stats::default()).is_err());
+    storage.flights.lock().bytes = 0;
 
     let (cancelled, release) = f.stall(&original).await;
     drop(cancelled);
-    assert_eq!(
-        budget.available_permits(),
-        READ_BYTES - record_len(&NS, &original)
-    );
+    assert_eq!(storage.flights.lock().bytes, record_len(&NS, &original));
     assert!(f.load(&alias).is_none());
     let subscriber = f.load(&original).unwrap();
     drop(release);
     let hit = receive(subscriber).await.unwrap();
     assert_exact(&hit, &original);
     assert_eq!(f.count("reads"), 1);
-    until(|| budget.available_permits() == READ_BYTES).await;
+    assert_eq!(storage.flights.lock().bytes, 0);
+    assert_eq!(
+        f.metrics
+            .disk_state
+            .with_label_values(&["serve", "read_bytes"])
+            .get(),
+        0.0
+    );
     assert!(receive(f.load(&alias).unwrap()).await.is_none());
     assert_exact(&f.get(&original).await.unwrap(), &original);
 }
 
 #[tokio::test]
-async fn cancelled_queued_reads_still_count_toward_the_concurrency_limit() {
-    // A single blocked worker leaves every subsequent read queued, without
-    // needing a thread per slot. Each wrap creates a distinct flight.
-    tokio::task::spawn_blocking(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_time()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let dir = tempfile::tempdir().unwrap();
-                let f = Fixture::new(dir.path(), 64).await;
-                let original = row(1, 1);
-                f.put(&original).await;
-                let (first, release) = f.stall(&original).await;
-                drop(first);
-                for _ in 1..READS {
-                    f.put(&original).await;
-                    drop(f.load(&original).unwrap());
-                }
-                f.put(&original).await;
-                assert!(f.load(&original).is_none());
-                assert_eq!(f.count("read_drops"), 1);
-                let budget = &f.store.storage.read_bytes;
-                assert_eq!(budget.available_permits(), READ_BYTES - READS * 64);
-                drop(release);
-                until(|| budget.available_permits() == READ_BYTES).await;
-                assert_exact(&f.get(&original).await.unwrap(), &original);
-            });
-    })
-    .await
-    .unwrap();
+async fn cancelled_reads_still_count_toward_the_concurrency_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 64).await;
+    let original = row(1, 1);
+    let mut gates = Vec::new();
+    for _ in 0..READS {
+        // Each wrap creates a distinct flight, even for the same identity.
+        f.put(&original).await;
+        let (load, release) = f.stall(&original).await;
+        drop(load);
+        gates.push(release);
+    }
+    f.put(&original).await;
+    assert!(f.store.load(&NS, &original.key, &Stats::default()).is_err());
+    let flights = &f.store.storage.flights;
+    assert_eq!(flights.lock().bytes, READS * 64);
+    drop(gates);
+    until(|| flights.lock().bytes == 0).await;
+    assert_exact(&f.get(&original).await.unwrap(), &original);
+}
+
+#[tokio::test]
+async fn stalled_io_does_not_hold_the_callers_runtime_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 64).await;
+    let original = row(1, 1);
+    f.put(&original).await;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (release, waiting) = f.store.storage.pause();
+    let load = {
+        let _enter = runtime.enter();
+        f.load(&original).unwrap()
+    };
+    let arrived = timeout(WAIT, waiting).await;
+    let shutdown = tokio::task::spawn_blocking(move || drop(runtime));
+    arrived.unwrap().unwrap();
+    drop(load);
+    let stopped = timeout(WAIT, shutdown).await;
+    drop(release);
+    stopped.expect("request runtime blocked on disk").unwrap();
 }
 
 #[tokio::test]
@@ -215,7 +237,7 @@ async fn corrupt_and_short_reads_miss_and_restart_is_cold() {
     let f = Fixture::new(dir.path(), 64).await;
     let original = row(1, 1);
     f.put(&original).await;
-    let file = f.store.storage.file.get().unwrap();
+    let file = &f.store.storage.device.get().unwrap().file;
     file.write_all_at(b"bad", 0).unwrap();
     assert!(f.get(&original).await.is_none());
     assert_eq!(f.count("rejected"), 1);
@@ -241,7 +263,8 @@ async fn failed_partial_overwrite_retires_old_bytes_without_publishing() {
     f.put(&old).await;
     let storage = &f.store.storage;
     let hash = storage.hash.hash_one((&NS, &new.key));
-    let locator = storage
+    let device = storage.device.get().unwrap();
+    let locator = device
         .directory
         .lock()
         .reserve(hash, 64, &storage.metrics)
@@ -249,12 +272,7 @@ async fn failed_partial_overwrite_retires_old_bytes_without_publishing() {
     let mut buffer = Vec::new();
     record::encode(&mut buffer, &storage.checksum, locator, &NS, &new);
     // Write a real prefix, then force a positional write error with a read-only descriptor.
-    storage
-        .file
-        .get()
-        .unwrap()
-        .write_all_at(&buffer[..32], 0)
-        .unwrap();
+    device.file.write_all_at(&buffer[..32], 0).unwrap();
     storage.flush(
         &File::open(dir.path()).unwrap(),
         &buffer,
@@ -280,7 +298,7 @@ async fn saturated_writer_drops_without_leaking_charges_then_recovers() {
 
     let accepted = {
         // The writer can dequeue one item but cannot reserve its file space.
-        let _guard = f.store.storage.directory.lock();
+        let _guard = f.store.storage.device.get().unwrap().directory.lock();
         for _ in 0..WRITE_QUEUE + 2 {
             f.store.admit(&NS, &original);
         }
