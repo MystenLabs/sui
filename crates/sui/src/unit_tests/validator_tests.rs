@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::sui_commands::SuiCommand;
 use crate::validator_commands::{
     MetadataUpdate, SuiValidatorCommand, SuiValidatorCommandResponse, TxProcessingArgs,
     check_pq_worker_key_features, get_validator_summary,
@@ -471,6 +472,8 @@ async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
 
     // Once the key is in effect, the command refuses it and takes another one.
     test_cluster.trigger_reconfiguration().await;
+    // The command reads the key in effect from the RPC index, which can lag execution.
+    test_cluster.wait_for_rpc_index_ready().await;
     let context = &mut test_cluster.wallet;
     let err = register_pq_network_key(context, &key_path)
         .await
@@ -483,31 +486,28 @@ async fn test_make_and_register_pq_network_key() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-// Making a key needs no wallet, and the other commands do.
-#[test]
-fn test_make_pq_keys_offline() -> Result<(), anyhow::Error> {
+// Making a key needs no wallet, so `sui validator` doesn't make one.
+#[tokio::test]
+async fn test_make_pq_keys_offline() -> Result<(), anyhow::Error> {
     let dir = tempfile::tempdir()?;
-    let worker_key_path = dir.path().join("worker.key");
+    let path = |name| dir.path().join(name).display().to_string();
+    let (wallet, worker_key_path) = (path("client.yaml"), path("worker.key"));
+    let (network_pq, worker_pq) = (path("network-pq.key"), path("worker-pq.key"));
     let (_, worker_key): (_, NetworkKeyPair) = get_key_pair();
     write_keypair_to_file(&SuiKeyPair::Ed25519(worker_key), &worker_key_path)?;
-    let network_pq = dir.path().join("network-pq.key");
-    let worker_pq = dir.path().join("worker-pq.key");
-    let make_network_key = SuiValidatorCommand::MakePqNetworkKey {
-        output_path: network_pq.clone(),
-    };
-    let make_worker_key = SuiValidatorCommand::MakePqWorkerKey {
-        worker_key_path,
-        output_path: worker_pq.clone(),
-    };
-    assert!(make_network_key.execute_offline()?.is_some());
-    assert!(make_worker_key.execute_offline()?.is_some());
-    assert!(network_pq.exists() && worker_pq.exists());
 
-    let register = SuiValidatorCommand::UpdateMetadata {
-        metadata: MetadataUpdate::PqNetworkPubKey { file: network_pq },
-        tx_args: TxProcessingArgs::default(),
-    };
-    assert!(register.execute_offline()?.is_none());
+    for make_key in [
+        vec!["make-pq-network-key", &network_pq],
+        vec!["make-pq-worker-key", &worker_key_path, &worker_pq],
+    ] {
+        // With `--yes`, a command that needs a wallet makes one without asking.
+        let args = ["sui", "validator", "--client.config", &wallet, "--yes"];
+        SuiCommand::try_parse_from(args.into_iter().chain(make_key))?
+            .execute()
+            .await?;
+    }
+    assert!(Path::new(&network_pq).exists() && Path::new(&worker_pq).exists());
+    assert!(!Path::new(&wallet).exists());
     Ok(())
 }
 
