@@ -5,6 +5,14 @@
 //! never evidence for this tier, irrespective of its L1 gap certificate.
 
 mod directory;
+#[cfg(all(test, unix))]
+mod experiment;
+#[cfg(unix)]
+mod record;
+#[cfg(unix)]
+mod store;
+#[cfg(unix)]
+pub(super) use store::{Load, READS, Store};
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +20,7 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytes::{BufMut, Bytes};
 use parking_lot::Mutex;
 use prometheus::{GaugeVec, Histogram, IntCounterVec};
@@ -21,8 +29,26 @@ use super::{Cache, KvMetrics, Projection, Row, Scope, Stamp};
 use crate::{DiskCacheConfig, DiskCacheMode};
 use directory::{Directory, MAX_RECORD, UNIT};
 
+// Fixed test placement keeps accidental 8-bit collisions reproducible.
+#[cfg(test)]
+type IndexHash = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+#[cfg(not(test))]
+type IndexHash = RandomState;
+
 impl DiskCacheConfig {
     pub fn validate(&self) -> Result<()> {
+        match self.mode {
+            DiskCacheMode::Shadow => {
+                ensure!(self.path.is_none(), "shadow disk cache does not use a path")
+            }
+            DiskCacheMode::Serve => {
+                ensure!(cfg!(unix), "serving from disk requires Unix positional I/O");
+                ensure!(
+                    self.path.as_ref().is_some_and(|p| p.is_absolute()),
+                    "serve mode requires an absolute disk cache directory"
+                );
+            }
+        }
         directory::validate(self.capacity_bytes, self.index_capacity_bytes)
     }
 }
@@ -33,22 +59,72 @@ impl Cache {
         config: DiskCacheConfig,
         metrics: Option<&KvMetrics>,
     ) -> Result<()> {
+        config.validate()?;
         match config.mode {
             DiskCacheMode::Shadow => {
                 let metrics = Metrics::new(metrics, "shadow");
-                self.disk = Some(Shadow {
+                self.disk = Some(Disk::Shadow(Arc::new(Shadow {
                     directory: Mutex::new(Directory::new(
                         config.capacity_bytes,
                         config.index_capacity_bytes,
                         &metrics,
                     )?),
-                    hash: RandomState::new(),
+                    hash: IndexHash::default(),
                     tag: RandomState::new(),
                     metrics,
-                });
+                })));
             }
+            #[cfg(unix)]
+            DiskCacheMode::Serve => {
+                self.disk = Some(Disk::Serve(Arc::new(store::Store::new(
+                    config,
+                    Metrics::new(metrics, "serve"),
+                )?)));
+            }
+            #[cfg(not(unix))]
+            DiskCacheMode::Serve => anyhow::bail!("serving from disk requires Unix positional I/O"),
         }
         Ok(())
+    }
+}
+
+pub(super) enum Disk {
+    Shadow(Arc<Shadow>),
+    #[cfg(unix)]
+    Serve(Arc<store::Store>),
+}
+
+pub(super) enum Observation {
+    Shadow(Arc<Shadow>, Demand),
+    #[cfg(unix)]
+    Serve(Arc<store::Store>, Bytes),
+}
+
+impl Disk {
+    pub(super) fn observe(&self, scope: &Scope, keys: &[Bytes]) -> Box<Observation> {
+        Box::new(match self {
+            Self::Shadow(shadow) => Observation::Shadow(shadow.clone(), shadow.probe(scope, keys)),
+            #[cfg(unix)]
+            Self::Serve(store) => Observation::Serve(store.clone(), namespace(scope)),
+        })
+    }
+}
+
+impl Observation {
+    pub(super) fn resolve(&mut self, scope: &Scope, key: &Bytes, row: Option<&Arc<Row>>) {
+        match self {
+            Self::Shadow(shadow, demand) => demand.resolve(shadow, row),
+            #[cfg(unix)]
+            Self::Serve(store, namespace) => {
+                if scope.policy.facts(key).row == Stamp::Immutable {
+                    if let Some(row) = row {
+                        store.admit(namespace, row);
+                    } else {
+                        store.count("absent_keys", 1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -80,6 +156,12 @@ impl Metrics {
         }
     }
 
+    fn add(&self, name: &str, delta: i64) {
+        if let Some(m) = &self.0 {
+            m.state.with_label_values(&[m.mode, name]).add(delta as f64);
+        }
+    }
+
     fn set(&self, name: &str, value: u64) {
         if let Some(m) = &self.0 {
             m.state.with_label_values(&[m.mode, name]).set(value as f64);
@@ -95,7 +177,7 @@ impl Metrics {
 
 /// Encode the certified request, not the returned qualifiers. The outer length
 /// frames the last field; every variable-length interior field is delimited.
-fn namespace(scope: &Scope) -> Bytes {
+pub(super) fn namespace(scope: &Scope) -> Bytes {
     let mut bytes = Vec::new();
     bytes.put_u32_le(scope.table.len() as u32);
     bytes.extend_from_slice(scope.table.as_bytes());
@@ -128,17 +210,21 @@ fn namespace(scope: &Scope) -> Bytes {
 // two u32 lengths per cell and a checksum over the entire padded record.
 const FIXED: usize = 4 + 8 + 8 + 4 + 4 + 4 + 8;
 
-fn row_bytes(row: &Row) -> usize {
+pub(super) fn row_bytes(row: &Row) -> usize {
     row.key.len() + Row::cell_bytes(&row.cells)
 }
 
 fn record_len(namespace: &[u8], row: &Row) -> usize {
-    (FIXED + namespace.len() + row_bytes(row) + 8 * row.cells.len()).next_multiple_of(UNIT as usize)
+    encoded_len(namespace, row_bytes(row), row.cells.len())
+}
+
+fn encoded_len(namespace: &[u8], payload: usize, cells: usize) -> usize {
+    (FIXED + namespace.len() + payload + 8 * cells).next_multiple_of(UNIT as usize)
 }
 
 pub(super) struct Shadow {
     directory: Mutex<Directory<u64>>,
-    hash: RandomState,
+    hash: IndexHash,
     tag: RandomState,
     metrics: Metrics,
 }
@@ -155,10 +241,11 @@ pub(super) struct Demand {
     total: u64,
     hits: u64,
     bytes: u64,
+    total_bytes: u64,
 }
 
 impl Shadow {
-    pub(super) fn probe(&self, scope: &Scope, keys: &[Bytes]) -> Box<Demand> {
+    fn probe(&self, scope: &Scope, keys: &[Bytes]) -> Demand {
         let namespace = namespace(scope);
         let probes = keys
             .iter()
@@ -176,13 +263,14 @@ impl Shadow {
                 }
             })
             .collect();
-        Box::new(Demand {
+        Demand {
             namespace,
             probes,
             total: keys.len() as u64,
             hits: 0,
             bytes: 0,
-        })
+            total_bytes: 0,
+        }
     }
 }
 
@@ -191,15 +279,17 @@ impl Demand {
     /// cancelled or failed suffix cannot contribute a completed batch.
     pub(super) fn resolve(&mut self, shadow: &Shadow, row: Option<&Arc<Row>>) {
         let metrics = &shadow.metrics;
+        let payload = row.map_or(0, |row| row_bytes(row));
+        self.total_bytes += payload as u64;
         match (self.probes.pop_front().unwrap(), row) {
             (Probe::Bypass, _) => {}
             (_, None) => metrics.count("absent_keys", 1),
-            (Probe::Hit, Some(row)) => {
+            (Probe::Hit, Some(_)) => {
                 self.hits += 1;
-                self.bytes += row_bytes(row) as u64;
+                self.bytes += payload as u64;
             }
             (Probe::Miss { hash, tag }, Some(row)) => {
-                let len = record_len(&self.namespace, row);
+                let len = encoded_len(&self.namespace, payload, row.cells.len());
                 let mut directory = shadow.directory.lock();
                 if len > MAX_RECORD || len as u64 > directory.capacity {
                     metrics.count("oversize", 1);
@@ -211,6 +301,7 @@ impl Demand {
         if self.probes.is_empty() {
             metrics.count("hit_keys", self.hits);
             metrics.count("hit_row_bytes", self.bytes);
+            metrics.count("total_row_bytes", self.total_bytes);
             metrics.count("remaining_keys", self.total - self.hits);
             metrics.count(
                 if self.hits == self.total {

@@ -603,7 +603,9 @@ type Answer = Result<Option<Arc<Row>>, Status>;
 type Rows = BoxStream<'static, Result<TimestampedRow>>;
 
 pub(super) struct Cache {
-    disk: Option<disk::Shadow>,
+    disk: Option<disk::Disk>,
+    #[cfg(test)]
+    disk_read_timeout: Option<std::time::Duration>,
     hash: RandomState,
     shards: Box<[Shard]>,
     reads: Arc<Limit>,
@@ -781,6 +783,8 @@ impl Cache {
             .collect();
         Self {
             disk: None,
+            #[cfg(test)]
+            disk_read_timeout: None,
             hash: RandomState::new(),
             shards,
             reads: Limit::new(reads, reserved),

@@ -34,13 +34,18 @@ use super::cache::Stamp;
 use crate::tables;
 
 /// Disk tier for immutable point reads that miss the in-memory read cache.
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DiskCacheConfig {
     /// `shadow` estimates hits without storing values, accessing a volume or serving reads.
     pub mode: DiskCacheMode,
 
-    /// Simulated file size in bytes, including record overhead and padding. Must be a
+    /// Existing absolute directory on a provisioned local volume. Required only for
+    /// `serve`. Each client allocates a fresh private file; no contents survive restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
+
+    /// File size in bytes, including record overhead and padding. Must be a
     /// multiple of 64 between 64 bytes and 1 TiB inclusive.
     pub capacity_bytes: u64,
 
@@ -54,6 +59,7 @@ pub struct DiskCacheConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum DiskCacheMode {
     Shadow,
+    Serve,
 }
 
 pub(super) type Progress = Arc<dyn Fn(&str) -> Option<CommitterWatermark> + Send + Sync>;
@@ -489,12 +495,13 @@ mod tests {
             .with_read_cache(1024);
         let config = DiskCacheConfig {
             mode: DiskCacheMode::Shadow,
+            path: None,
             capacity_bytes: 4096,
             index_capacity_bytes: 64,
         };
         let error = client
             .clone()
-            .with_disk_cache(config)
+            .with_disk_cache(config.clone())
             .err()
             .expect("cannot configure a shared cache");
         assert!(error.to_string().contains("before sharing"), "{error}");

@@ -83,12 +83,12 @@ impl<Tag: Copy + Default + Eq> Directory<Tag> {
     pub(super) fn lookup(&self, hash: u64, tag: Tag) -> Option<Locator> {
         self.sets[self.index(hash)]
             .iter()
-            .filter_map(|entry| {
-                let locator = entry.locator;
-                (locator.0 as u8 == hash as u8 && entry.tag == tag && self.live(locator))
-                    .then_some(locator)
-            })
-            .max_by_key(|locator| locator.position())
+            .filter(|entry| entry.locator.0 as u8 == hash as u8 && self.live(entry.locator))
+            .max_by_key(|entry| entry.locator.position())
+            // Serving reads only the newest candidate. The shadow tag models
+            // verification of that record, not a search through older matches.
+            .filter(|entry| entry.tag == tag)
+            .map(|entry| entry.locator)
     }
 
     fn live(&self, locator: Locator) -> bool {
@@ -177,16 +177,29 @@ mod tests {
         let metrics = Metrics::default();
         let mut dir = Directory::new(12 * UNIT, 64, &metrics).unwrap();
         for tag in 0..9 {
-            let loc = dir.reserve(1, 64, &metrics).unwrap();
-            dir.publish(1, tag, loc, &metrics);
+            let loc = dir.reserve(tag, 64, &metrics).unwrap();
+            dir.publish(tag, tag, loc, &metrics);
         }
-        assert!(dir.lookup(1, 0).is_none());
+        assert!(dir.lookup(0, 0).is_none());
         assert!(dir.lookup(1, 1).is_some());
         let next = dir.reserve(2, 192, &metrics).unwrap();
         assert_eq!(next.position(), 12 * UNIT);
         assert!(dir.lookup(1, 1).is_none());
-        assert!(dir.lookup(1, 2).is_some());
+        assert!(dir.lookup(2, 2).is_some());
         dir.reserve(2, 64, &metrics).unwrap();
-        assert!(dir.lookup(1, 2).is_none());
+        assert!(dir.lookup(2, 2).is_none());
+    }
+
+    #[tokio::test]
+    async fn newer_fingerprint_collision_masks_a_live_shadow_hit() {
+        let metrics = Metrics::default();
+        let mut directory = Directory::new(1024, 64, &metrics).unwrap();
+        let first = directory.reserve(1, 64, &metrics).unwrap();
+        directory.publish(1, 10, first, &metrics);
+        let second = directory.reserve(257, 64, &metrics).unwrap();
+        directory.publish(257, 20, second, &metrics);
+        assert!(directory.live(first));
+        assert_eq!(directory.lookup(1, 10), None);
+        assert_eq!(directory.lookup(257, 20), Some(second));
     }
 }

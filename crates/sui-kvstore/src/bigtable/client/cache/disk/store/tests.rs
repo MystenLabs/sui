@@ -1,0 +1,299 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use tokio::time::timeout;
+
+use super::super::KvMetrics;
+use super::*;
+use crate::DiskCacheMode;
+
+static NS: Bytes = Bytes::from_static(b"t");
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn until(mut ready: impl FnMut() -> bool) {
+    timeout(WAIT, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn receive(load: Load) -> Option<Arc<Row>> {
+    timeout(WAIT, load.receive()).await.unwrap()
+}
+
+fn row(id: u16, size: usize) -> Arc<Row> {
+    Row::new(
+        (
+            Bytes::copy_from_slice(&id.to_be_bytes()),
+            vec![(Bytes::from_static(b"q"), Bytes::from(vec![id as u8; size]))],
+            -i64::from(id) - 1,
+        ),
+        &Stats::default(),
+    )
+}
+
+fn assert_exact(actual: &Row, expected: &Row) {
+    assert_eq!(actual.key, expected.key);
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.cells, expected.cells);
+}
+
+struct Fixture {
+    store: Store,
+    metrics: Arc<KvMetrics>,
+}
+
+impl Fixture {
+    async fn new(path: &Path, capacity_bytes: u64) -> Self {
+        let config = DiskCacheConfig {
+            mode: DiskCacheMode::Serve,
+            path: Some(path.to_owned()),
+            capacity_bytes,
+            index_capacity_bytes: 64,
+        };
+        let metrics = KvMetrics::new(&prometheus::Registry::new());
+        let store = Store::new(config, Metrics::new(Some(&metrics), "serve")).unwrap();
+        let ready = metrics.disk_state.with_label_values(&["serve", "ready"]);
+        until(|| ready.get() == 1.0).await;
+        Self { store, metrics }
+    }
+
+    fn count(&self, event: &str) -> u64 {
+        self.metrics
+            .disk_events
+            .with_label_values(&["serve", event])
+            .get()
+    }
+
+    async fn put(&self, row: &Arc<Row>) {
+        let target = self.count("inserts") + 1;
+        self.store.admit(&NS, row);
+        until(|| self.count("inserts") == target).await;
+    }
+
+    fn load(&self, row: &Row) -> Option<Load> {
+        self.store.load(&NS, &row.key, &Stats::default())
+    }
+
+    async fn get(&self, row: &Row) -> Option<Arc<Row>> {
+        receive(self.load(row)?).await
+    }
+
+    async fn stall(&self, row: &Row) -> (Load, tokio::sync::oneshot::Sender<()>) {
+        let (release, waiting) = self.store.storage.pause();
+        let load = self.load(row).unwrap();
+        timeout(WAIT, waiting).await.unwrap().unwrap();
+        (load, release)
+    }
+}
+
+#[tokio::test]
+async fn seeded_trace_returns_only_exact_immutable_rows_across_wraps() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 1024).await;
+    let mut rng = StdRng::seed_from_u64(42);
+    let rows: Vec<_> = (0..32).map(|id| row(id, rng.gen_range(0..180))).collect();
+    for step in 0..256 {
+        let next = if step % 3 == 0 {
+            0
+        } else {
+            rng.gen_range(0..rows.len())
+        };
+        f.put(&rows[next]).await;
+        assert_exact(&f.get(&rows[next]).await.unwrap(), &rows[next]);
+        for index in [0, rng.gen_range(0..rows.len())] {
+            if let Some(hit) = f.get(&rows[index]).await {
+                assert_exact(&hit, &rows[index]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stalled_read_cannot_join_or_publish_across_offset_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 64).await;
+    let original = row(1, 1);
+    f.put(&original).await;
+    let (old, release) = f.stall(&original).await;
+    f.put(&row(2, 1)).await;
+    f.put(&original).await;
+    let (replacement, resume) = f.stall(&original).await;
+    drop(release);
+    assert!(receive(old).await.is_none());
+    let joined = f.load(&original).unwrap();
+    drop(resume);
+    let hit = receive(replacement).await.unwrap();
+    assert_exact(&hit, &original);
+    assert!(Arc::ptr_eq(&hit, &receive(joined).await.unwrap()));
+    assert_eq!(f.count("reads"), 2);
+}
+
+#[tokio::test]
+async fn cancelled_read_stays_charged_and_only_exact_subscribers_share_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 128).await;
+    let storage = &f.store.storage;
+    // One directory set and 257 distinct keys guarantee a fingerprint collision.
+    let mut seen = HashMap::new();
+    let (original, alias) = (0..=256)
+        .find_map(|id| {
+            let candidate = row(id, 1);
+            let hash = storage.hash.hash_one((&NS, &candidate.key));
+            seen.insert(hash as u8, id)
+                .map(|other| (row(other, 1), candidate))
+        })
+        .unwrap();
+    f.put(&original).await;
+    let budget = &storage.read_bytes;
+    let all = budget.try_acquire_many(READ_BYTES as u32).unwrap();
+    assert!(f.load(&original).is_none());
+    assert_eq!(f.count("read_drops"), 1);
+    drop(all);
+
+    let (cancelled, release) = f.stall(&original).await;
+    drop(cancelled);
+    assert_eq!(
+        budget.available_permits(),
+        READ_BYTES - record_len(&NS, &original)
+    );
+    assert!(f.load(&alias).is_none());
+    let subscriber = f.load(&original).unwrap();
+    drop(release);
+    let hit = receive(subscriber).await.unwrap();
+    assert_exact(&hit, &original);
+    assert_eq!(f.count("reads"), 1);
+    until(|| budget.available_permits() == READ_BYTES).await;
+    assert!(receive(f.load(&alias).unwrap()).await.is_none());
+    assert_exact(&f.get(&original).await.unwrap(), &original);
+}
+
+#[tokio::test]
+async fn cancelled_queued_reads_still_count_toward_the_concurrency_limit() {
+    // A single blocked worker leaves every subsequent read queued, without
+    // needing a thread per slot. Each wrap creates a distinct flight.
+    tokio::task::spawn_blocking(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let f = Fixture::new(dir.path(), 64).await;
+                let original = row(1, 1);
+                f.put(&original).await;
+                let (first, release) = f.stall(&original).await;
+                drop(first);
+                for _ in 1..READS {
+                    f.put(&original).await;
+                    drop(f.load(&original).unwrap());
+                }
+                f.put(&original).await;
+                assert!(f.load(&original).is_none());
+                assert_eq!(f.count("read_drops"), 1);
+                let budget = &f.store.storage.read_bytes;
+                assert_eq!(budget.available_permits(), READ_BYTES - READS * 64);
+                drop(release);
+                until(|| budget.available_permits() == READ_BYTES).await;
+                assert_exact(&f.get(&original).await.unwrap(), &original);
+            });
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_and_short_reads_miss_and_restart_is_cold() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 64).await;
+    let original = row(1, 1);
+    f.put(&original).await;
+    let file = f.store.storage.file.get().unwrap();
+    file.write_all_at(b"bad", 0).unwrap();
+    assert!(f.get(&original).await.is_none());
+    assert_eq!(f.count("rejected"), 1);
+    file.set_len(20).unwrap();
+    assert!(f.get(&original).await.is_none());
+    assert_eq!(f.count("read_errors"), 1);
+    f.put(&original).await;
+    assert_exact(&f.get(&original).await.unwrap(), &original);
+    drop(f);
+
+    let restarted = Fixture::new(dir.path(), 64).await;
+    assert!(restarted.load(&original).is_none());
+    restarted.put(&original).await;
+    assert_exact(&restarted.get(&original).await.unwrap(), &original);
+}
+
+#[tokio::test]
+async fn failed_partial_overwrite_retires_old_bytes_without_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), 64).await;
+    let old = row(1, 1);
+    let new = row(2, 1);
+    f.put(&old).await;
+    let storage = &f.store.storage;
+    let hash = storage.hash.hash_one((&NS, &new.key));
+    let locator = storage
+        .directory
+        .lock()
+        .reserve(hash, 64, &storage.metrics)
+        .unwrap();
+    let mut buffer = Vec::new();
+    record::encode(&mut buffer, &storage.checksum, locator, &NS, &new);
+    // Write a real prefix, then force a positional write error with a read-only descriptor.
+    storage
+        .file
+        .get()
+        .unwrap()
+        .write_all_at(&buffer[..32], 0)
+        .unwrap();
+    storage.flush(
+        &File::open(dir.path()).unwrap(),
+        &buffer,
+        &[(hash, locator)],
+    );
+    assert_eq!(f.count("write_errors"), 1);
+    assert!(f.load(&old).is_none());
+    assert!(f.load(&new).is_none());
+    f.put(&new).await;
+    assert_exact(&f.get(&new).await.unwrap(), &new);
+}
+
+#[tokio::test]
+async fn saturated_writer_drops_without_leaking_charges_then_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::new(dir.path(), (WRITE_QUEUE as u64 + 2) * 64).await;
+    let original = row(1, 1);
+    let budget = &f.store.write_bytes;
+    let all = budget.try_acquire_many(WRITE_BYTES as u32).unwrap();
+    f.store.admit(&NS, &original);
+    assert_eq!(f.count("write_drops"), 1);
+    drop(all);
+
+    let accepted = {
+        // The writer can dequeue one item but cannot reserve its file space.
+        let _guard = f.store.storage.directory.lock();
+        for _ in 0..WRITE_QUEUE + 2 {
+            f.store.admit(&NS, &original);
+        }
+        let dropped = f.count("write_drops") as usize - 1;
+        assert!((1..=2).contains(&dropped));
+        let accepted = WRITE_QUEUE + 2 - dropped;
+        let charge = original.weight() + NS.len();
+        assert_eq!(WRITE_BYTES - budget.available_permits(), accepted * charge);
+        accepted
+    };
+    until(|| f.count("inserts") == accepted as u64).await;
+    assert_eq!(budget.available_permits(), WRITE_BYTES);
+    let next = row(2, 1);
+    f.put(&next).await;
+    assert_exact(&f.get(&next).await.unwrap(), &next);
+}

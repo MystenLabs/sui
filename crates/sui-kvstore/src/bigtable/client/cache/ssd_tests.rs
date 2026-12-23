@@ -1,11 +1,16 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
+use std::sync::Arc;
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use prometheus::Registry;
 use sui_indexer_alt_framework_store_traits::CommitterWatermark;
+use tokio::time::timeout;
 use tonic::Code;
 use tonic::Status;
 
@@ -16,18 +21,29 @@ use super::Rows;
 use super::TimestampedRow;
 use crate::DiskCacheConfig;
 use crate::DiskCacheMode;
+use crate::DiskCacheMode::{Serve, Shadow};
 use crate::bigtable::client::policy::Read;
 use crate::bigtable::mock_server::MockBigtableServer;
 use crate::bigtable::mock_server::ReadRowsFault;
 use crate::bigtable::mock_server::ReadRowsInterruption;
 use crate::tables::epochs;
 
-fn shadow() -> DiskCacheConfig {
-    DiskCacheConfig {
-        mode: DiskCacheMode::Shadow,
-        capacity_bytes: 4096,
-        index_capacity_bytes: 64,
-    }
+const WAIT: Duration = Duration::from_secs(5);
+const MODES: &[Option<DiskCacheMode>] = &[
+    None,
+    Some(Shadow),
+    #[cfg(unix)]
+    Some(Serve),
+];
+
+async fn wait_for(ready: impl Fn() -> bool) {
+    timeout(WAIT, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn row(epoch: u64) -> TimestampedRow {
@@ -53,7 +69,12 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn new(disk: DiskCacheConfig, active_epoch: u64) -> Self {
+    async fn new(mode: Option<DiskCacheMode>, active_epoch: u64) -> Self {
+        // No row fits in L1, but compatible readers can still join a pending wire.
+        Self::with_l1(mode, active_epoch, 1).await
+    }
+
+    async fn with_l1(mode: Option<DiskCacheMode>, active_epoch: u64, capacity: usize) -> Self {
         let mock = MockBigtableServer::new();
         for epoch in [1, 3] {
             mock.insert_row_at(
@@ -69,11 +90,37 @@ impl Fixture {
             .await
             .unwrap();
         client.metrics = Some(KvMetrics::new(&Registry::new()));
-        let mode = match &disk.mode {
-            DiskCacheMode::Shadow => "shadow",
+        client = client.with_read_cache(capacity);
+        if let Some(mode) = mode {
+            let directory = matches!(mode, Serve).then(|| tempfile::tempdir().unwrap());
+            client = client
+                .with_disk_cache(DiskCacheConfig {
+                    mode,
+                    path: directory.as_ref().map(|dir| dir.path().to_owned()),
+                    capacity_bytes: 4096,
+                    index_capacity_bytes: 64 << 10,
+                })
+                .unwrap();
+            #[cfg(unix)]
+            if directory.is_some() {
+                // A stalled read can span several independent mock and subscriber waits.
+                Arc::get_mut(client.cache.as_mut().unwrap())
+                    .unwrap()
+                    .set_disk_read_timeout(Duration::from_secs(60));
+                let ready = client
+                    .metrics
+                    .as_ref()
+                    .unwrap()
+                    .disk_state
+                    .with_label_values(&["serve", "ready"]);
+                wait_for(|| ready.get() == 1.0).await;
+            }
+        }
+        let mode = match mode {
+            None => "disabled",
+            Some(Shadow) => "shadow",
+            Some(Serve) => "serve",
         };
-        // No row fits in L1, but compatible readers can still join a pending wire.
-        let client = client.with_read_cache(1).with_disk_cache(disk).unwrap();
         let mut fixture = Self {
             mock,
             server,
@@ -121,6 +168,13 @@ impl Fixture {
         assert_eq!(self.mock.read_rows_requests().await, expected);
     }
 
+    async fn wait_for_inserts(&self, count: u64) {
+        if self.mode == "serve" {
+            wait_for(|| self.event("inserts") >= count).await;
+            assert_eq!(self.event("inserts"), count);
+        }
+    }
+
     fn event(&self, event: &str) -> u64 {
         self.client
             .metrics
@@ -134,7 +188,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn shadow_counts_a_joined_resumed_batch_once_and_still_reads_every_hit() {
-    let mut f = Fixture::new(shadow(), 5).await;
+    let mut f = Fixture::new(Some(Shadow), 5).await;
     let batch = &[1, 3];
     let expected = [row(1), row(3)];
     assert_eq!(f.read(batch).await, expected);
@@ -157,29 +211,52 @@ async fn shadow_counts_a_joined_resumed_batch_once_and_still_reads_every_hit() {
 }
 
 #[tokio::test]
-async fn shadow_keeps_active_keys_on_the_wire_until_a_final_sealed_read() {
-    let mut f = Fixture::new(shadow(), 3).await;
-    let batch = &[1, 3];
-    for _ in 0..2 {
+async fn active_keys_stay_on_the_wire_until_a_final_sealed_read() {
+    for &mode in MODES {
+        let mut f = Fixture::new(mode, 3).await;
+        let batch = &[1, 3];
         assert_eq!(f.read(batch).await, [row(1), row(3)]);
+        f.wait_for_inserts(1).await;
+        assert_eq!(f.read(batch).await, [row(1), row(3)]);
+        if matches!(mode, Some(Shadow)) {
+            assert_eq!(f.event("bypass_keys"), 2);
+            assert_eq!(f.event("inserts"), 1);
+            assert_eq!(f.event("partial_batches"), 1);
+            assert_eq!(f.event("remaining_keys"), 3);
+        }
+
+        f.mock
+            .insert_row_at(
+                epochs::NAME,
+                epochs::encode_key(3),
+                [("v", "sealed".into()), ("e", Bytes::new())],
+                4_000,
+            )
+            .await;
+        f.advance(4);
+        let mut sealed = row(3);
+        sealed.1[1].1 = "sealed".into();
+        sealed.2 = 4_000;
+        assert_eq!(f.read(&[3]).await, [sealed.clone()]);
+        f.wait_for_inserts(2).await;
+        if matches!(mode, Some(Shadow)) {
+            assert_eq!(f.event("inserts"), 2);
+            assert_eq!(f.event("full_batches"), 0);
+        }
+        assert_eq!(f.read(&[3]).await, [sealed]);
+        if matches!(mode, Some(Serve)) {
+            f.assert_requests(&[batch, &[3], &[3]]).await;
+        } else {
+            f.assert_requests(&[batch, batch, &[3], &[3]]).await;
+            if matches!(mode, Some(Shadow)) {
+                assert_eq!(f.event("full_batches"), 1);
+            }
+        }
     }
-    assert_eq!(f.event("bypass_keys"), 2);
-    assert_eq!(f.event("inserts"), 1);
-    assert_eq!(f.event("partial_batches"), 1);
-    assert_eq!(f.event("remaining_keys"), 3);
-    f.advance(4);
-    assert_eq!(f.read(&[3]).await, [row(3)]);
-    assert_eq!(f.event("inserts"), 2);
-    assert_eq!(f.event("full_batches"), 0);
-    assert_eq!(f.read(&[3]).await, [row(3)]);
-    assert_eq!(f.event("full_batches"), 1);
-    f.assert_requests(&[batch, batch, &[3], &[3]]).await;
 }
 
 #[tokio::test]
-async fn shadow_distinguishes_requested_columns_empty_values_and_absent_rows() {
-    let mut f = Fixture::new(shadow(), 5).await;
-    f.columns = Some(&["e", "missing"]);
+async fn exact_columns_distinguish_omitted_cells_empty_values_and_absent_rows() {
     let batch = &[1, 2, 3, 4];
     let empty = |epoch| {
         let (key, _, timestamp) = row(epoch);
@@ -189,25 +266,46 @@ async fn shadow_distinguishes_requested_columns_empty_values_and_absent_rows() {
             timestamp,
         )
     };
-    for _ in 0..2 {
+    for &mode in MODES {
+        let mut f = Fixture::new(mode, 5).await;
+        f.columns = Some(&["e", "missing"]);
         assert_eq!(f.read(batch).await, [empty(1), empty(3)]);
+        f.wait_for_inserts(2).await;
+        assert_eq!(f.read(&[4, 3, 1, 2, 1]).await, [empty(1), empty(3)]);
+        if matches!(mode, Some(Shadow)) {
+            assert_eq!(f.event("absent_keys"), 4);
+            assert_eq!(f.event("remaining_keys"), 6);
+            assert_eq!(f.event("partial_batches"), 1);
+            assert_eq!(f.event("hit_row_bytes"), 2 * (8 + 1));
+        }
+        if matches!(mode, Some(Serve)) {
+            assert_eq!(f.read(&[3, 1, 3]).await, [empty(1), empty(3)]);
+            f.assert_requests(&[batch, &[2, 4]]).await;
+            assert_eq!(f.event("hit_keys"), 4);
+            assert_eq!(f.event("inserts"), 2);
+        } else {
+            f.assert_requests(&[batch, batch]).await;
+        }
+
+        // The returned cells are identical, but the requested projections are not.
+        f.mock.clear_read_rows_calls().await;
+        f.columns = Some(&["e"]);
+        assert_eq!(f.read(&[1]).await, [empty(1)]);
+        f.assert_requests(&[&[1]]).await;
+        if matches!(mode, Some(Shadow)) {
+            assert_eq!(f.event("miss_batches"), 2);
+            assert_eq!(f.event("inserts"), 3);
+        }
+        f.mock.clear_read_rows_calls().await;
+        f.columns = None;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.assert_requests(&[&[1]]).await;
     }
-    f.assert_requests(&[batch, batch]).await;
-    assert_eq!(f.event("absent_keys"), 4);
-    assert_eq!(f.event("remaining_keys"), 6);
-    assert_eq!(f.event("partial_batches"), 1);
-    assert_eq!(f.event("hit_row_bytes"), 2 * (8 + 1));
-    f.mock.clear_read_rows_calls().await;
-    f.columns = Some(&["e"]);
-    assert_eq!(f.read(&[1]).await, [empty(1)]);
-    f.assert_requests(&[&[1]]).await;
-    assert_eq!(f.event("miss_batches"), 2);
-    assert_eq!(f.event("inserts"), 3);
 }
 
 #[tokio::test]
 async fn shadow_does_not_credit_cancelled_or_truncated_batches() {
-    let mut f = Fixture::new(shadow(), 5).await;
+    let mut f = Fixture::new(Some(Shadow), 5).await;
     let batch = &[1, 3];
     assert_eq!(f.read(batch).await, [row(1), row(3)]);
     let mut cancelled = f.open(&[1, 3, 4]).await;
@@ -231,4 +329,257 @@ async fn shadow_does_not_credit_cancelled_or_truncated_batches() {
     assert_eq!(f.event("miss_batches"), 1);
     assert_eq!(f.event("remaining_keys"), 2);
     assert_eq!(f.event("absent_keys"), 0);
+}
+
+#[tokio::test]
+async fn a_failed_suffix_is_not_an_absence_and_retries_resume_the_physical_batch() {
+    for &mode in MODES {
+        let mut f = Fixture::new(mode, 6).await;
+        f.mock
+            .insert_row_at(
+                epochs::NAME,
+                epochs::encode_key(5),
+                [("v", "value".into()), ("e", Bytes::new())],
+                5_000,
+            )
+            .await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        let batch = &[1, 3, 5];
+        let serving = matches!(mode, Some(Serve));
+        let gate = f
+            .mock
+            .pause_next_read_rows(Some(usize::from(!serving)))
+            .await;
+        let mut failed = f.open(batch).await;
+        gate.wait_for_arrival().await;
+        assert_eq!(failed.try_next().await.unwrap(), Some(row(1)));
+        gate.fail(Status::permission_denied("suffix denied"));
+        let error = failed
+            .try_next()
+            .await
+            .unwrap_err()
+            .downcast::<Status>()
+            .unwrap();
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert_eq!(error.message(), "suffix denied");
+        assert!(failed.next().await.is_none());
+
+        f.mock
+            .interrupt_next_read_rows(ReadRowsInterruption {
+                after_rows: 1,
+                fault: ReadRowsFault::Fail(Status::unavailable("retry")),
+            })
+            .await;
+        assert_eq!(f.read(batch).await, [row(1), row(3), row(5)]);
+        if serving {
+            f.wait_for_inserts(3).await;
+            assert_eq!(f.read(batch).await, [row(1), row(3), row(5)]);
+            f.assert_requests(&[&[1], &[3, 5], &[3, 5], &[5]]).await;
+        } else {
+            f.assert_requests(&[&[1], batch, batch, &[3, 5]]).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+mod serve {
+    use std::ops::Bound::{Excluded, Included};
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::tables::packages;
+
+    impl Fixture {
+        fn evict(&self, table: &str, key: &Bytes) {
+            for shard in &self.client.cache.as_ref().unwrap().shards {
+                shard.lock().resident.evict_rows(table, key, key);
+            }
+        }
+
+        async fn wait_for_batch_joins(&self, count: u64) {
+            let joins = self
+                .client
+                .metrics
+                .as_ref()
+                .unwrap()
+                .cache_events
+                .with_label_values(&[epochs::NAME, "batch", "sealed", "join"]);
+            wait_for(|| joins.get() >= count).await;
+        }
+
+        async fn stall_read(&mut self, ids: &[u64]) -> (Rows, oneshot::Sender<()>) {
+            let (release, arrival) = self.client.cache.as_ref().unwrap().gate_disk_read();
+            let rows = self.open(ids).await;
+            timeout(WAIT, arrival).await.unwrap().unwrap();
+            (rows, release)
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_residual_lead_is_independently_joinable() {
+        let mut f = Fixture::new(Some(Serve), 5).await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        let wire = f.mock.pause_next_read_rows(None).await;
+        let original = f.open(&[4, 1, 3, 1]).await;
+        wire.wait_for_arrival().await;
+        let identical = f.open(&[1, 3, 4]).await;
+        f.wait_for_batch_joins(2).await;
+        let lead = f.open(&[3]).await;
+        // Matching the physical keys alone cannot grant access to the tail.
+        let tail = f.mock.pause_next_read_rows(None).await;
+        let overlap = f.open(&[3, 4]).await;
+        tail.wait_for_arrival().await;
+        f.assert_requests(&[&[1], &[3, 4], &[4]]).await;
+        tail.release();
+        wire.release();
+        for reader in [original, identical] {
+            assert_eq!(
+                reader.try_collect::<Vec<_>>().await.unwrap(),
+                [row(1), row(3)]
+            );
+        }
+        for reader in [lead, overlap] {
+            assert_eq!(reader.try_collect::<Vec<_>>().await.unwrap(), [row(3)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_load_is_shared_and_rechecks_resident_and_pending_answers() {
+        let mut f = Fixture::with_l1(Some(Serve), 5, 64 << 10).await;
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        f.evict(epochs::NAME, &row(1).0);
+        let batch = &[1, 3, 4];
+        let (first, release) = f.stall_read(batch).await;
+        let second = f.open(batch).await;
+        let cancelled = f.open(&[1, 2]).await;
+        assert_eq!(f.event("reads"), 1);
+        assert_eq!(f.event("read_joins"), 2);
+        drop(cancelled);
+
+        assert_eq!(timeout(WAIT, f.read(&[3])).await.unwrap(), [row(3)]);
+        let gate = f.mock.pause_next_read_rows(None).await;
+        let pending = f.open(&[4]).await;
+        gate.wait_for_arrival().await;
+        drop(release);
+        f.wait_for_batch_joins(2).await;
+        drop(pending);
+        gate.release();
+        for reader in [first, second] {
+            assert_eq!(
+                reader.try_collect::<Vec<_>>().await.unwrap(),
+                [row(1), row(3)]
+            );
+        }
+        assert_eq!(f.read(&[1, 3]).await, [row(1), row(3)]);
+        assert_eq!(f.event("reads"), 1);
+        f.assert_requests(&[&[1], &[3], &[4]]).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_load_falls_back_without_waiting_for_disk_and_cancellation_stops_the_wire() {
+        let mut f = Fixture::new(Some(Serve), 5).await;
+        Arc::get_mut(f.client.cache.as_mut().unwrap())
+            .unwrap()
+            .set_disk_read_timeout(Duration::from_millis(10));
+        assert_eq!(f.read(&[1]).await, [row(1)]);
+        f.wait_for_inserts(1).await;
+        let gate = f.mock.pause_next_read_rows(Some(1)).await;
+        let (mut reader, release) = f.stall_read(&[1, 3]).await;
+        gate.wait_for_arrival().await;
+        assert_eq!(reader.try_next().await.unwrap(), Some(row(1)));
+        assert_eq!(f.event("timeouts"), 1);
+        drop(reader);
+        gate.wait_for_drop().await;
+        drop(release);
+        f.assert_requests(&[&[1], &[1, 3]]).await;
+    }
+
+    #[tokio::test]
+    async fn a_lazy_scan_defers_its_suffix_and_never_uses_the_disk_tier() {
+        let mut f = Fixture::with_l1(Some(Serve), 5, 64 << 10).await;
+        let table = packages::NAME;
+        let keys = [1, 2, 3].map(|v| Bytes::from(packages::encode_key(&[7; 32], v)));
+        for key in &keys {
+            f.mock
+                .insert_row(table, key.clone(), [("v", "value".into())])
+                .await;
+        }
+        let points =
+            f.client
+                .build_multi_get_request(table, vec![keys[0].to_vec(), keys[1].to_vec()], None);
+        let warm = f
+            .client
+            .typed_read(table, points, Read::Points)
+            .await
+            .unwrap();
+        assert_eq!(
+            warm.map_ok(|r| r.0).try_collect::<Vec<_>>().await.unwrap(),
+            keys[..2]
+        );
+        f.wait_for_inserts(2).await;
+        f.evict(table, &keys[1]);
+        f.mock.clear_read_rows_calls().await;
+
+        let request = f.client.range_scan_request(
+            table,
+            Included(keys[0].clone()),
+            Included(keys[2].clone()),
+            3,
+            false,
+            None,
+        );
+        let cache = f.client.cache.as_ref().unwrap().clone();
+        let starts = cache.started_scans();
+        let mut scan = f
+            .client
+            .typed_read(table, request.clone(), Read::Scan(Some(10)))
+            .await
+            .unwrap()
+            .map_ok(|r| r.0)
+            .boxed();
+        assert_eq!(scan.try_next().await.unwrap(), Some(keys[0].clone()));
+        assert_eq!(cache.started_scans(), starts);
+        assert_eq!(scan.try_collect::<Vec<_>>().await.unwrap(), keys[1..]);
+        let suffix = f.client.range_scan_request(
+            table,
+            Excluded(keys[0].clone()),
+            Included(keys[2].clone()),
+            2,
+            false,
+            None,
+        );
+        let bypass = f
+            .client
+            .typed_read(table, request.clone(), Read::Scan(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            bypass
+                .map_ok(|r| r.0)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            keys
+        );
+        // A row seen only in the scan and bypass must still be a cold point.
+        f.evict(table, &keys[2]);
+        let cold = f
+            .client
+            .build_multi_get_request(table, vec![keys[2].to_vec()], None);
+        let point = f
+            .client
+            .typed_read(table, cold.clone(), Read::Points)
+            .await
+            .unwrap();
+        assert_eq!(
+            point.map_ok(|r| r.0).try_collect::<Vec<_>>().await.unwrap(),
+            keys[2..]
+        );
+        f.wait_for_inserts(3).await;
+        assert_eq!(f.mock.read_rows_requests().await, [suffix, request, cold]);
+        assert_eq!(f.event("reads"), 0);
+    }
 }

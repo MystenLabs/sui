@@ -605,7 +605,7 @@ impl AlphaFeatures {
 }
 
 /// The process-local Bigtable read cache shared by requests.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ReadCacheConfig {
     /// Byte limit on resident rows and coverage, not on in-flight reads or response buffers.
@@ -1035,7 +1035,7 @@ impl KvRpcConfig {
     }
 
     pub fn read_cache(&self) -> ReadCacheConfig {
-        self.bigtable_read_cache.unwrap_or_default()
+        self.bigtable_read_cache.clone().unwrap_or_default()
     }
 
     pub fn read_rows_retry(&self) -> ReadRowsRetryConfig {
@@ -1424,7 +1424,7 @@ client-id-source = { x-forwarded-for = 2 }
     }
 
     #[test]
-    fn schema_describes_shadow_disk_cache() {
+    fn schema_describes_disk_cache() {
         let schema: serde_json::Value =
             serde_json::from_str(&KvRpcConfig::schema_json().unwrap()).unwrap();
         let definitions = &schema["definitions"];
@@ -1441,7 +1441,7 @@ client-id-source = { x-forwarded-for = 2 }
         }
         assert_eq!(
             definitions["DiskCacheMode"]["enum"],
-            serde_json::json!(["shadow"])
+            serde_json::json!(["shadow", "serve"])
         );
     }
 
@@ -1470,16 +1470,21 @@ index-capacity-bytes = 2147483648
     }
 
     #[test]
-    fn disk_cache_requires_explicit_shadow_mode_without_a_path() {
-        for options in [
-            "",
-            "mode = \"serve\"",
-            "mode = \"shadow\"\npath = \"/tmp/cache\"",
+    fn disk_cache_requires_an_explicit_volume_only_for_serving() {
+        for (options, valid) in [
+            ("", false),
+            ("mode = \"serve\"", false),
+            ("mode = \"serve\"\npath = \"relative\"", false),
+            ("mode = \"shadow\"\npath = \"/tmp/cache\"", false),
+            ("mode = \"serve\"\npath = \"/mnt/local\"", cfg!(unix)),
         ] {
             let toml = format!(
-                "[bigtable-read-cache.disk]\ncapacity-bytes = 4096\nindex-capacity-bytes = 64\n{options}"
+                "[bigtable-read-cache]\ncapacity-bytes = 1024\n[bigtable-read-cache.disk]\ncapacity-bytes = 4096\nindex-capacity-bytes = 64\n{options}"
             );
-            toml::from_str::<KvRpcConfig>(&toml).expect_err(&toml);
+            let result = toml::from_str::<KvRpcConfig>(&toml)
+                .map_err(anyhow::Error::from)
+                .and_then(|cfg| cfg.validate());
+            assert_eq!(result.is_ok(), valid, "{toml}: {result:?}");
         }
     }
 

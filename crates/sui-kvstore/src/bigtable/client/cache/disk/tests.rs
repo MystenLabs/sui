@@ -29,7 +29,7 @@ fn row(key: u8, size: usize) -> Arc<Row> {
 fn shadow(capacity: u64, metrics: Metrics) -> Shadow {
     Shadow {
         directory: Mutex::new(Directory::new(capacity, 4096, &metrics).unwrap()),
-        hash: RandomState::new(),
+        hash: IndexHash::default(),
         tag: RandomState::new(),
         metrics,
     }
@@ -45,6 +45,65 @@ async fn shadow_hits_do_not_move_the_cursor_or_refresh_a_record() {
         let mut demand = shadow.probe(&scope, std::slice::from_ref(&row.key));
         assert_eq!(matches!(demand.probes[0], Probe::Hit), hit);
         demand.resolve(&shadow, Some(&row));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corrupt_or_misaddressed_records_cannot_answer() {
+    let mut scope = scope();
+    scope.policy.projection = Projection::Columns(vec!["a".into(), "absent".into(), "b".into()]);
+    let ns = namespace(&scope);
+    let stats = Stats::default();
+    let row = Row::new(
+        (
+            "key".into(),
+            vec![("b".into(), Bytes::new()), ("a".into(), "data".into())],
+            i64::MIN,
+        ),
+        &stats,
+    );
+    let len = record_len(&ns, &row);
+    let mut directory = Directory::<()>::new(4096, 64, &Metrics::default()).unwrap();
+    let loc = directory.reserve(0, len, &Metrics::default()).unwrap();
+    let other = directory.reserve(0, len, &Metrics::default()).unwrap();
+    let checksum = RandomState::new();
+    let mut buffer = Vec::new();
+    record::encode(&mut buffer, &checksum, loc, &ns, &row);
+    assert_eq!(buffer.len(), len);
+    let decode = |data: &[u8]| record::decode(data, &checksum, loc, &ns, &row.key, &stats);
+    let decoded = decode(&buffer).unwrap();
+    assert_eq!(decoded.cells, row.cells);
+    assert_eq!(decoded.timestamp, row.timestamp);
+    assert_eq!(decoded.weight(), row.weight());
+    assert!(record::decode(&buffer, &checksum, other, &ns, &row.key, &stats).is_none());
+    assert!(record::decode(&buffer, &checksum, loc, &ns, b"kez", &stats).is_none());
+    scope.policy.projection = Projection::Exact(b"filter".to_vec());
+    assert!(
+        record::decode(
+            &buffer,
+            &checksum,
+            loc,
+            &namespace(&scope),
+            &row.key,
+            &stats
+        )
+        .is_none()
+    );
+    for i in 0..len {
+        assert!(decode(&buffer[..i]).is_none());
+        buffer[i] ^= 1;
+        assert!(decode(&buffer).is_none());
+        buffer[i] ^= 1;
+    }
+    // Even a checksum-valid record cannot choose its allocation sizes.
+    let cell = 32 + ns.len() + row.key.len();
+    for offset in [20, 24, 28, cell, cell + 4] {
+        let mut malformed = buffer.clone();
+        malformed[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let hash = checksum.hash_one(&malformed[..len - 8]);
+        malformed[len - 8..].copy_from_slice(&hash.to_le_bytes());
+        assert!(decode(&malformed).is_none());
     }
 }
 

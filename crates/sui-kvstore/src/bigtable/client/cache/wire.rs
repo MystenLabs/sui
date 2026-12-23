@@ -185,7 +185,7 @@ pub(super) struct Wire {
 }
 
 struct Progress {
-    demand: Option<Box<disk::Demand>>,
+    demand: Option<Box<disk::Observation>>,
     // Only this wire owns the read permit. All its advertisements close
     // together when it drops the permit, before per-shard failure delivery.
     registration: Option<Arc<Permit>>,
@@ -262,11 +262,11 @@ impl Wire {
                 let request = request.await;
                 // Sample only opened physical demands, once across all resumptions.
                 if scan_shard.is_none()
-                    && let Some(shadow) = &cache.disk
+                    && let Some(disk) = &cache.disk
                     && let Some(wire) = weak.upgrade()
                 {
                     let demand =
-                        shadow.probe(&wire.scope, &request.rows.as_ref().unwrap().row_keys);
+                        disk.observe(&wire.scope, &request.rows.as_ref().unwrap().row_keys);
                     wire.state.lock().unwrap().demand = Some(demand);
                 }
                 Self::open(weak, cache, open(request)).await
@@ -508,7 +508,7 @@ impl Wire {
                 if let Some(demand) = &mut demand
                     && answer.is_ok()
                 {
-                    demand.resolve(cache.disk.as_ref().unwrap(), row.filter(|r| r.key == key));
+                    demand.resolve(&self.scope, &key, row.filter(|r| r.key == key));
                 }
                 let partition = &cache.shards[cache.shard_index(&self.scope, &key)];
                 let mut shard = partition.lock();
@@ -605,6 +605,96 @@ impl Batch {
     }
 }
 
+enum Point {
+    Ready(Arc<Row>),
+    Pending(Arc<Slot>),
+    Empty,
+}
+
+enum Keys {
+    Single(Bytes),
+    Batch((u64, Arc<Vec<Bytes>>)),
+}
+
+impl Keys {
+    fn all(&self) -> &[Bytes] {
+        match self {
+            Self::Single(key) => std::slice::from_ref(key),
+            Self::Batch((_, keys)) => keys,
+        }
+    }
+
+    fn identity(&self) -> Option<&(u64, Arc<Vec<Bytes>>)> {
+        match self {
+            Self::Single(_) => None,
+            Self::Batch(identity) => Some(identity),
+        }
+    }
+}
+
+// Keep compared batches alive through the synchronous pass to prevent
+// address reuse and to release the other reader's keys outside shard locks.
+type Comparisons = HashMap<*const Vec<Bytes>, (Arc<Vec<Bytes>>, bool)>;
+
+struct Plan {
+    keys: Keys,
+    scope: Arc<Scope>,
+    request: ReadRowsRequest,
+    timer: Option<prometheus::HistogramTimer>,
+    counts: Counts,
+}
+
+#[derive(Default)]
+struct Counts {
+    sealed: [u64; 3],
+    mutable: [u64; 3],
+}
+
+impl Counts {
+    fn lookup(
+        &mut self,
+        scope: &Scope,
+        keys: &Keys,
+        state: &mut State,
+        key: &Bytes,
+        matches: &mut Comparisons,
+    ) -> Option<Point> {
+        let counts = if scope.policy.facts(key).row == Stamp::Immutable {
+            &mut self.sealed
+        } else {
+            &mut self.mutable
+        };
+        if let Some(row) = state.resident.lookup(scope, key) {
+            counts[0] += 1;
+            return Some(row.map_or(Point::Empty, Point::Ready));
+        }
+        let fingerprint = keys.identity().map(|(hash, _)| *hash);
+        let slot = pending_for(
+            &mut state.points,
+            scope,
+            key,
+            fingerprint,
+            |source, offered| {
+                if let Some((_, same)) = matches.get(&source.as_ptr()) {
+                    return *same;
+                }
+                let Some(other) = source.upgrade() else {
+                    return false;
+                };
+                let same = offered.projection == scope.policy.projection
+                    && offered.facts.same_requirements(&scope.policy.facts)
+                    && offered.overrides == scope.policy.overrides
+                    && other.as_slice() == keys.all();
+                matches.insert(source.as_ptr(), (other, same));
+                same
+            },
+        )?
+        .upgrade()?;
+        counts[1] += 1;
+        Some(Point::Pending(slot))
+    }
+}
+
 impl Cache {
     pub(super) fn points(
         self: &Arc<Self>,
@@ -615,74 +705,179 @@ impl Cache {
     ) -> Rows {
         let mut keys = request.rows.take().unwrap().row_keys;
         request.rows_limit = 0;
-        let base = std::cell::LazyCell::new(|| request.encoded_len());
         keys.sort_unstable();
         keys.dedup();
-        // Hash before taking a shard lock. A fingerprint can only reject a
-        // batch; an actual join requires an exact comparison of the keys.
-        let identity = (keys.len() > 1).then(|| {
-            (
-                self.hash.hash_one(&keys),
-                Arc::new(std::mem::take(&mut keys)),
-            )
-        });
-        let fingerprint = identity.as_ref().map(|(hash, _)| *hash);
-        let keys = identity.as_ref().map_or(&keys, |(_, keys)| keys.as_ref());
-        let priority = identity.is_none();
-        // Retaining compared keys prevents address reuse and moves their
-        // destruction outside the shard lock if the other reader cancels.
-        let mut matches = HashMap::new();
-        let mut same_batch = |source: &Weak<Vec<Bytes>>, offered: &Policy| {
-            if let Some((_, same)) = matches.get(&source.as_ptr()) {
-                return *same;
-            }
-            let Some(other) = source.upgrade() else {
-                return false;
-            };
-            let same = offered.projection == scope.policy.projection
-                && offered.facts.same_requirements(&scope.policy.facts)
-                && offered.overrides == scope.policy.overrides
-                && other.as_ref() == keys;
-            matches.insert(source.as_ptr(), (other, same));
-            same
+        let keys = if keys.len() == 1 {
+            Keys::Single(keys.pop().unwrap())
+        } else {
+            Keys::Batch((self.hash.hash_one(&keys), Arc::new(keys)))
         };
-        enum Point {
-            Ready(Arc<Row>),
-            Pending(Arc<Slot>),
+        let plan = Plan {
+            keys,
+            scope,
+            request,
+            timer,
+            counts: Counts::default(),
+        };
+        #[cfg(unix)]
+        if let Some(disk::Disk::Serve(store)) = &self.disk {
+            return self.resolve_disk(client, plan, store);
         }
-        let mut slots = Vec::with_capacity(keys.len());
+        self.assemble(client, plan, Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_disk_read_timeout(&mut self, timeout: std::time::Duration) {
+        self.disk_read_timeout = Some(timeout);
+    }
+
+    #[cfg(unix)]
+    fn resolve_disk(
+        self: &Arc<Self>,
+        client: &BigTableClient,
+        mut plan: Plan,
+        store: &Arc<disk::Store>,
+    ) -> Rows {
+        use futures::stream::FuturesUnordered;
+        use tokio::time::{Duration, Instant, timeout_at};
+
+        let timeout = Duration::from_millis(10);
+        #[cfg(test)]
+        let timeout = self.disk_read_timeout.unwrap_or(timeout);
+        let deadline = Instant::now() + timeout;
+        let mut loads = FuturesUnordered::new();
+        let receive = |index, load: disk::Load| async move { (index, load.receive().await) };
+        let mut deferred = VecDeque::new();
+        let mut resolved = Vec::with_capacity(plan.keys.all().len());
+        let mut namespace = None;
+        let mut matches = Comparisons::new();
+        for (i, key) in plan.keys.all().iter().enumerate() {
+            let shard = &self.shards[self.shard_index(&plan.scope, key)];
+            let point = plan.counts.lookup(
+                &plan.scope,
+                &plan.keys,
+                &mut shard.lock(),
+                key,
+                &mut matches,
+            );
+            if point.is_none() {
+                if plan.scope.policy.facts(key).row != Stamp::Immutable {
+                    store.count("bypass_keys", 1);
+                } else if loads.len() == disk::READS {
+                    // A wide batch can reuse its own read slots. Keep only
+                    // indices into the original keys, not queued I/O jobs.
+                    deferred.push_back(i);
+                } else if let Some(load) = store.load(
+                    namespace.get_or_insert_with(|| disk::namespace(&plan.scope)),
+                    key,
+                    plan.scope.stats_for_key(key),
+                ) {
+                    loads.push(receive(i, load));
+                }
+            }
+            resolved.push(point);
+        }
+        drop(matches);
+        if loads.is_empty() {
+            return self.assemble(client, plan, resolved);
+        }
+
+        // Only the disk wait runs ahead of consumption. Keep a ready prefix
+        // available immediately, and do not rely on its consumer to start the
+        // residual ReadRows. Dropping the stream aborts the planner, not I/O.
+        let mut prefix = Vec::new();
+        for slot in &mut resolved {
+            match slot {
+                Some(Point::Empty) => continue,
+                Some(Point::Ready(_)) => {
+                    if let Some(Point::Ready(row)) = slot.replace(Point::Empty) {
+                        prefix.push(row);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let cache = self.clone();
+        let scope = plan.scope.clone();
+        let client = client.clone();
+        let store = store.clone();
+        let task = TaskGuard::new(tokio::spawn(async move {
+            while !loads.is_empty() {
+                let Ok(Some((i, result))) = timeout_at(deadline, loads.next()).await else {
+                    store.count("timeouts", loads.len() as u64);
+                    break;
+                };
+                if let Some(row) = result {
+                    store.count("hit_keys", 1);
+                    store.count("hit_row_bytes", disk::row_bytes(&row) as u64);
+                    let shard = &cache.shards[cache.shard_index(&plan.scope, &row.key)];
+                    shard.lock().resident.insert(&plan.scope, row.clone());
+                    resolved[i] = Some(Point::Ready(row));
+                }
+                while !deferred.is_empty() && Instant::now() < deadline {
+                    let i = deferred.pop_front().unwrap();
+                    let key = &plan.keys.all()[i];
+                    if let Some(load) = store.load(
+                        namespace.as_ref().unwrap(),
+                        key,
+                        plan.scope.stats_for_key(key),
+                    ) {
+                        loads.push(receive(i, load));
+                        break;
+                    }
+                }
+            }
+            store.count("deadline_skips", deferred.len() as u64);
+            cache.assemble(&client, plan, resolved)
+        }));
+        async_stream::try_stream! {
+            for row in prefix {
+                yield row.into_raw(&scope.policy.projection);
+            }
+            let mut rows = task.await?;
+            while let Some(row) = rows.next().await {
+                yield row?;
+            }
+        }
+        .boxed()
+    }
+
+    // No await from the final lookup through registration and Batch::finish.
+    fn assemble(
+        self: &Arc<Self>,
+        client: &BigTableClient,
+        mut plan: Plan,
+        resolved: Vec<Option<Point>>,
+    ) -> Rows {
+        let request = plan.request;
+        let base = std::cell::LazyCell::new(|| request.encoded_len());
+        let scope = plan.scope;
+        let priority = plan.keys.identity().is_none();
+        let mut matches = Comparisons::new();
+        let mut slots = Vec::with_capacity(plan.keys.all().len());
+        let mut resolved = resolved.into_iter();
         let mut batch: Option<Batch> = None;
         let mut first_batch = true;
-        // Aggregate per freshness class, not per physical request. A batch
-        // can contain both immutable rows and progress-dependent overrides.
-        let mut sealed = [0u64; 3];
-        let mut mutable = [0u64; 3];
-        for key in keys {
+        for key in plan.keys.all() {
+            if let Some(Some(point)) = resolved.next() {
+                slots.push(point);
+                continue;
+            }
             let facts = scope.policy.facts(key);
-            let [hits, joins, misses] = if facts.row == Stamp::Immutable {
-                &mut sealed
-            } else {
-                &mut mutable
-            };
             let index = self.shard_index(&scope, key);
             let mut state = self.shards[index].lock();
-            if let Some(row) = state.resident.lookup(&scope, key) {
-                drop(state);
-                *hits += 1;
-                if let Some(row) = row {
-                    slots.push(Point::Ready(row));
-                }
-                continue;
-            }
-            if let Some(slot) =
-                pending_for(&mut state.points, &scope, key, fingerprint, &mut same_batch)
-                    .and_then(Weak::upgrade)
+            if let Some(point) =
+                plan.counts
+                    .lookup(&scope, &plan.keys, &mut state, key, &mut matches)
             {
-                *joins += 1;
-                slots.push(Point::Pending(slot));
+                slots.push(point);
                 continue;
             }
-            *misses += 1;
+            if facts.row == Stamp::Immutable {
+                plan.counts.sealed[2] += 1;
+            } else {
+                plan.counts.mutable[2] += 1;
+            }
             let cost = framed_len(key.len());
             let mut previous = None;
             if batch.as_ref().is_some_and(|b| {
@@ -721,7 +916,8 @@ impl Cache {
             batch.registered &= facts.gap != Stamp::Volatile;
             let permit = if batch.registered {
                 let permit = self.key_permit(index, &mut state, priority).filter(|_| {
-                    !batch.keys.is_empty() || batch.wire.register(self, priority, identity.as_ref())
+                    !batch.keys.is_empty()
+                        || batch.wire.register(self, priority, plan.keys.identity())
                 });
                 if permit.is_none() {
                     batch.registered = false;
@@ -754,10 +950,11 @@ impl Cache {
                 }
             }
         };
-        record(&scope.stats, mutable);
-        if sealed != [0; 3] {
-            record(scope.stats.for_stamp(Stamp::Immutable), sealed);
+        record(&scope.stats, plan.counts.mutable);
+        if plan.counts.sealed != [0; 3] {
+            record(scope.stats.for_stamp(Stamp::Immutable), plan.counts.sealed);
         }
+        let timer = plan.timer;
         // Only a successful row carries the remaining subscriptions forward.
         // A terminal error releases them before it reaches the caller.
         futures::stream::try_unfold(
@@ -766,6 +963,7 @@ impl Cache {
                 for point in slots.by_ref() {
                     let row = match point {
                         Point::Ready(row) => row,
+                        Point::Empty => continue,
                         Point::Pending(slot) => {
                             let Some(row) = slot.receive(&scope.policy.projection).await? else {
                                 continue;
