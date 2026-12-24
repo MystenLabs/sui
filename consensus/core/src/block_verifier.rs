@@ -322,7 +322,7 @@ impl BlockVerifier for SignedBlockVerifier {
         self.verify_block(&block)?;
 
         // If the block verification passed then we can produce the verified block, but we should only return it if the transaction verification passed as well.
-        let verified_block = VerifiedBlock::new_verified(block, serialized_block);
+        let verified_block = VerifiedBlock::new_verified_from_network(block, &serialized_block);
 
         let rejected_transactions = if self.context.protocol_config.transaction_voting_enabled() {
             self.vote(&verified_block)?
@@ -419,6 +419,34 @@ mod test {
             }
             Ok(rejected_indices)
         }
+    }
+
+    #[tokio::test]
+    async fn test_verify_and_vote_releases_response_buffer() {
+        let (context, keypairs) = Context::new_for_test(4);
+        let verifier = SignedBlockVerifier::new(Arc::new(context), Arc::new(TxnSizeVerifier {}));
+        let block = TestBlock::new(10, 2)
+            .set_ancestors_raw(
+                [2, 0, 1]
+                    .map(|author| {
+                        BlockRef::new(9, AuthorityIndex::new_for_test(author), BlockDigest::MIN)
+                    })
+                    .to_vec(),
+            )
+            .set_transactions(vec![Transaction::new(vec![4; 16])])
+            .build();
+        let signed_block = SignedBlock::new(block, &keypairs[2].1).unwrap();
+        let expected = signed_block.serialize().unwrap();
+        let mut buffer = expected.to_vec();
+        buffer.resize(1 << 20, 0);
+        let response = Bytes::from(buffer);
+
+        let (verified_block, _) = verifier
+            .verify_and_vote(signed_block, response.slice(..expected.len()))
+            .unwrap();
+
+        assert!(response.is_unique());
+        assert_eq!(verified_block.serialized(), &expected);
     }
 
     #[tokio::test]
