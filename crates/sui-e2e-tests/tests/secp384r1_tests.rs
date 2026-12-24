@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use fastcrypto::encoding::{Encoding, Hex};
+use fastcrypto::serde_helpers::BytesRepresentation;
 use fastcrypto::traits::ToFromBytes;
 use shared_crypto::intent::{Intent, IntentMessage};
 use std::net::SocketAddr;
@@ -10,7 +11,7 @@ use sui_macros::sim_test;
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
 use sui_test_transaction_builder::TestTransactionBuilder;
 use sui_types::base_types::SuiAddress;
-use sui_types::crypto::{Signature, SignatureScheme, SuiKeyPair, get_key_pair};
+use sui_types::crypto::{PublicKey, Signature, SignatureScheme, SuiKeyPair, get_key_pair};
 use sui_types::effects::TransactionEffectsAPI;
 use sui_types::error::{SuiErrorKind, SuiResult, UserInputError};
 use sui_types::messages_grpc::SubmitTxRequest;
@@ -51,7 +52,11 @@ async fn execute_tx(tx: Transaction, test_cluster: &TestCluster) -> SuiResult {
 
 /// Fund the keypair's address and build an unsigned transfer from it.
 async fn funded_transfer(test_cluster: &TestCluster, kp: &SuiKeyPair) -> TransactionData {
-    let sender = SuiAddress::from(&kp.public());
+    funded_transfer_from(test_cluster, SuiAddress::from(&kp.public())).await
+}
+
+/// Fund the address and build an unsigned transfer from it.
+async fn funded_transfer_from(test_cluster: &TestCluster, sender: SuiAddress) -> TransactionData {
     let rgp = test_cluster.get_reference_gas_price().await;
     let gas = test_cluster
         .fund_address_and_return_gas(rgp, Some(20000000000), sender)
@@ -89,6 +94,11 @@ fn is_unsupported(err: &SuiErrorKind, needle: &str) -> bool {
             error: UserInputError::Unsupported(msg)
         } if msg.contains(needle)
     )
+}
+
+/// Whether the validator failed to decode the submitted transaction.
+fn is_not_decoded(err: &SuiErrorKind) -> bool {
+    matches!(err, SuiErrorKind::TransactionDeserializationError { .. })
 }
 
 #[sim_test]
@@ -313,21 +323,22 @@ impl HybridCommittee {
 #[sim_test]
 async fn test_secp384r1_multisig_member_denied() {
     // Flag off: a committee with a secp384r1 member is refused before
-    // verification, in either format and whichever member signs.
+    // verification, whichever member signs. The legacy format does not decode.
     let _guard = disable_secp384r1();
     let test_cluster = TestClusterBuilder::new().build().await;
     let committee = HybridCommittee::funded(&test_cluster, 1).await;
     for signer in [&committee.p384_kp, &committee.ed_kp] {
-        for tx in committee.signed_by(&[signer]) {
-            let err = execute_tx(tx, &test_cluster).await.unwrap_err();
-            assert!(
-                is_unsupported(
-                    err.as_inner(),
-                    "secp384r1 multisig members are not enabled on this network"
-                ),
-                "{err:?}"
-            );
-        }
+        let [upgraded, legacy] = committee.signed_by(&[signer]);
+        let err = execute_tx(upgraded, &test_cluster).await.unwrap_err();
+        assert!(
+            is_unsupported(
+                err.as_inner(),
+                "secp384r1 multisig members are not enabled on this network"
+            ),
+            "{err:?}"
+        );
+        let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
+        assert!(is_not_decoded(err.as_inner()), "{err:?}");
     }
 }
 
@@ -349,17 +360,26 @@ async fn test_secp384r1_multisig_hybrid_executes() {
 
 #[sim_test]
 async fn test_secp384r1_legacy_multisig_rejected() {
-    // With the flag on, the legacy format still refuses a committee with a
-    // secp384r1 member. The upgraded format with the same signer executes.
+    // With the flag on, a legacy multisig with a secp384r1 member still does
+    // not decode. The upgraded format with the same signer executes.
     let _guard = enable_secp384r1();
     let test_cluster = TestClusterBuilder::new().build().await;
     let committee = HybridCommittee::funded(&test_cluster, 1).await;
     let [upgraded, legacy] = committee.signed_by(&[&committee.p384_kp]);
 
-    let err = execute_tx(legacy, &test_cluster).await.unwrap_err();
+    let err = execute_tx(legacy.clone(), &test_cluster).await.unwrap_err();
+    assert!(is_not_decoded(err.as_inner()), "{err:?}");
+
+    // The transaction driver stops once validators with f+1 stake fail to decode the
+    // transaction. It does not retry until it times out.
+    let err = test_cluster
+        .execute_transaction_return_raw_effects(legacy)
+        .await
+        .unwrap_err();
     assert!(
-        is_unsupported(err.as_inner(), "legacy multisig format"),
-        "{err:?}"
+        err.to_string()
+            .contains("rejected as invalid by more than 1/3 of validators"),
+        "{err}"
     );
 
     let (effects, _) = test_cluster
@@ -367,4 +387,42 @@ async fn test_secp384r1_legacy_multisig_rejected() {
         .await
         .unwrap();
     assert!(effects.status().is_ok(), "{:?}", effects.status());
+}
+
+#[sim_test]
+async fn test_secp384r1_multisig_invalid_member_key_rejected() {
+    // A member whose bytes are not a secp384r1 key makes the multisig invalid,
+    // even when the other member signs and meets the threshold alone.
+    let _guard = enable_secp384r1();
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let ed_kp = SuiKeyPair::Ed25519(get_key_pair().1);
+    // No point on the curve has x = 1.
+    let mut not_a_key = [0u8; 49];
+    not_a_key[0] = 0x02;
+    not_a_key[48] = 0x01;
+    let multisig_pk = MultiSigPublicKey::new(
+        vec![
+            ed_kp.public(),
+            PublicKey::Secp384r1(BytesRepresentation(not_a_key)),
+        ],
+        vec![1, 1],
+        1,
+    )
+    .unwrap();
+
+    let tx_data = funded_transfer_from(&test_cluster, SuiAddress::from(&multisig_pk)).await;
+    let intent_msg = IntentMessage::new(Intent::sui_transaction(), tx_data);
+    let sig = Signature::new_secure(&intent_msg, &ed_kp).into();
+    let multisig = GenericSignature::MultiSig(MultiSig::combine(vec![sig], multisig_pk).unwrap());
+    let tx = Transaction::from_generic_sig_data(intent_msg.value, vec![multisig]);
+
+    let err = execute_tx(tx, &test_cluster).await.unwrap_err();
+    assert!(
+        matches!(
+            err.as_inner(),
+            SuiErrorKind::InvalidSignature { error }
+                if error.contains("Invalid secp384r1 member key in multisig")
+        ),
+        "{err:?}"
+    );
 }

@@ -432,6 +432,33 @@ mod tests {
             // The aggregated error is non-retriable.
             assert!(!aggregated_error.is_submission_retriable());
         }
+
+        // Validators that do not decode the transaction reject it once they hold f+1 stake.
+        {
+            let client_monitor = Arc::new(ValidatorClientMonitor::new_for_test(auth_agg.clone()));
+            let mut retrier =
+                RequestRetrier::new(&auth_agg, &client_monitor, vec![], vec![], None, None);
+            let not_decoded = || {
+                TransactionRequestError::RejectedAtValidator(
+                    SuiErrorKind::TransactionDeserializationError {
+                        error: "Failed to deserialize transaction at index 0".to_string(),
+                    }
+                    .into(),
+                )
+            };
+            assert!(!not_decoded().is_submission_retriable());
+            // 25% stake.
+            retrier.add_error(authorities[0], not_decoded()).unwrap();
+            // 50% stake. Above validity threshold.
+            let aggregated_error = retrier
+                .add_error(authorities[1], not_decoded())
+                .unwrap_err();
+            assert!(matches!(
+                aggregated_error,
+                TransactionDriverError::RejectedByValidators { .. }
+            ));
+            assert!(!aggregated_error.is_submission_retriable());
+        }
     }
 
     /// While staggering is active, targets follow the transaction's stagger order:

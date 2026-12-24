@@ -452,7 +452,13 @@ impl EncodeDecodeBase64 for PublicKey {
     }
 
     fn decode_base64(value: &str) -> FastCryptoResult<Self> {
-        let bytes = Base64::decode(value)?;
+        Self::from_flagged_bytes(&Base64::decode(value)?)
+    }
+}
+
+impl PublicKey {
+    /// Parses `flag || public key bytes`, which is what `encode_base64` encodes.
+    pub(crate) fn from_flagged_bytes(bytes: &[u8]) -> FastCryptoResult<Self> {
         match bytes.first() {
             Some(x) => {
                 if x == &SignatureScheme::ED25519.flag() {
@@ -497,9 +503,7 @@ impl EncodeDecodeBase64 for PublicKey {
             _ => Err(FastCryptoError::InvalidInput),
         }
     }
-}
 
-impl PublicKey {
     pub fn flag(&self) -> u8 {
         self.scheme().flag()
     }

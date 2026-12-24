@@ -733,3 +733,117 @@ fn secp384r1_signature_pinned() {
         .concat()
     );
 }
+
+/// Verifies every vector of `secp384r1_verify_vectors.json` with both verification functions and
+/// compares the results with the file. The notice in the file describes the vectors.
+#[test]
+fn secp384r1_verify_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        comment: String,
+        pk: String,
+        msg: String,
+        sig: String,
+        verify: bool,
+        verify_also_high_s: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        vectors: Vec<Vector>,
+    }
+
+    let file: File = serde_json::from_str(include_str!("secp384r1_verify_vectors.json")).unwrap();
+    for v in &file.vectors {
+        let msg = Hex::decode(&v.msg).unwrap();
+        // A key or a signature that does not decode cannot verify.
+        let decoded = Secp384r1PublicKey::from_bytes(&Hex::decode(&v.pk).unwrap())
+            .ok()
+            .zip(Secp384r1Signature::from_bytes(&Hex::decode(&v.sig).unwrap()).ok());
+        let results = decoded.map_or((false, false), |(pk, sig)| {
+            (
+                pk.verify(&msg, &sig).is_ok(),
+                pk.verify_also_high_s(&msg, &sig).is_ok(),
+            )
+        });
+        assert_eq!(results, (v.verify, v.verify_also_high_s), "{}", v.comment);
+    }
+
+    let count = |results| {
+        file.vectors
+            .iter()
+            .filter(|v| (v.verify, v.verify_also_high_s) == results)
+            .count()
+    };
+    assert_eq!(
+        (
+            count((true, true)),
+            count((false, true)),
+            count((false, false))
+        ),
+        (187, 163, 121)
+    );
+    assert_eq!(file.vectors.len(), 471);
+}
+
+/// Decodes every encoding of `sec1_point_decoding_vectors.json` as a public key and compares the
+/// result with the file. Nitro attestation decodes the P-384 key of a certificate with
+/// `p384::ecdsa::VerifyingKey::from_sec1_bytes`, and fastcrypto decodes a secp256r1 key with the
+/// same function of `p256`. The results must not depend on the versions of the `primeorder` and
+/// `sec1` crates, which hold the decoding code of both curves.
+#[test]
+fn sec1_point_decoding_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        comment: String,
+        encoded: String,
+        point: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct File {
+        secp384r1: Vec<Vector>,
+        secp256r1: Vec<Vector>,
+    }
+
+    let file: File =
+        serde_json::from_str(include_str!("sec1_point_decoding_vectors.json")).unwrap();
+    let expected = |v: &Vector| v.point.as_ref().map(|point| Hex::decode(point).unwrap());
+
+    for v in &file.secp384r1 {
+        let encoded = Hex::decode(&v.encoded).unwrap();
+        let point = p384::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+            .ok()
+            .map(|key| key.to_encoded_point(true).as_bytes().to_vec());
+        assert_eq!(point, expected(v), "secp384r1: {}", v.comment);
+        // A Sui secp384r1 key is the compressed encoding only.
+        assert_eq!(
+            Secp384r1PublicKey::from_bytes(&encoded).is_ok(),
+            point.is_some() && matches!(encoded[0], 0x02 | 0x03),
+            "secp384r1: {}",
+            v.comment
+        );
+    }
+    for v in &file.secp256r1 {
+        let encoded = Hex::decode(&v.encoded).unwrap();
+        let point = p256::ecdsa::VerifyingKey::from_sec1_bytes(&encoded)
+            .ok()
+            .map(|key| key.to_encoded_point(true).as_bytes().to_vec());
+        assert_eq!(point, expected(v), "secp256r1: {}", v.comment);
+        assert_eq!(
+            Secp256r1PublicKey::from_bytes(&encoded).is_ok(),
+            point.is_some(),
+            "secp256r1: {}",
+            v.comment
+        );
+    }
+
+    for vectors in [&file.secp384r1, &file.secp256r1] {
+        let accepted = vectors.iter().filter(|v| v.point.is_some()).count();
+        assert_eq!((vectors.len(), accepted), (37, 10));
+        // A copied vector would keep the counts and test one case less.
+        let distinct: std::collections::HashSet<Vec<u8>> = vectors
+            .iter()
+            .map(|v| Hex::decode(&v.encoded).unwrap())
+            .collect();
+        assert_eq!(distinct.len(), vectors.len());
+    }
+}

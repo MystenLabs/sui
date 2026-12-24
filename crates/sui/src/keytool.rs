@@ -826,6 +826,12 @@ impl KeyToolCommand {
                 let multisig_pk = MultiSigPublicKey::new(pks, weights, threshold)?;
                 let address: SuiAddress = (&multisig_pk).into();
                 let multisig = MultiSigLegacy::combine(sigs, multisig_pk_legacy)?;
+                // A legacy multisig that uses secp384r1 does not decode.
+                if multisig.uses_secp384r1() {
+                    return Err(anyhow!(
+                        "secp384r1 multisig members are not supported in the legacy multisig format"
+                    ));
+                }
                 let generic_sig: GenericSignature = multisig.into();
                 let multisig_legacy_serialized = generic_sig.encode_base64();
 

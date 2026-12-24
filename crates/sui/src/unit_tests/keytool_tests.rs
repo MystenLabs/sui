@@ -1139,3 +1139,36 @@ async fn keytool_verifies_secp384r1_offline() -> Result<(), anyhow::Error> {
     }
     Ok(())
 }
+
+// A legacy multisig that uses secp384r1 does not decode, so keytool does not build one.
+#[tokio::test]
+async fn keytool_refuses_secp384r1_in_legacy_multisig() -> Result<(), anyhow::Error> {
+    let p384 = secp384r1_test_keypair();
+    let ed = SuiKeyPair::Ed25519(get_key_pair().1);
+    let keystore = Keystore::from(InMemKeystore::new_insecure_for_tests(0));
+    let mut context = WalletContext::new_for_tests(keystore, None, None);
+    let msg = IntentMessage::new(
+        Intent::sui_transaction(),
+        pay_sui_from((&ed.public()).into()),
+    );
+    // The secp384r1 member does not sign, or signs.
+    for signer in [&ed, &p384] {
+        let res = KeyToolCommand::MultiSigCombinePartialSigLegacy {
+            sigs: vec![Signature::new_secure(&msg, signer).into()],
+            pks: vec![ed.public(), p384.public()],
+            weights: vec![1, 1],
+            threshold: 1,
+        }
+        .execute(&mut context)
+        .await;
+        let Err(err) = res else {
+            panic!("keytool built a legacy multisig with a secp384r1 member");
+        };
+        assert!(
+            err.to_string()
+                .contains("not supported in the legacy multisig format"),
+            "{err}"
+        );
+    }
+    Ok(())
+}
