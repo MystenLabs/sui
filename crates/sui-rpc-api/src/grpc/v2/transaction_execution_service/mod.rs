@@ -105,7 +105,7 @@ pub async fn execute_transaction(
             .into());
     }
 
-    let signatures = request
+    let (signatures, generic_signatures) = request
         .signatures
         .iter()
         .enumerate()
@@ -119,17 +119,12 @@ pub async fn execute_transaction(
                 .map_err(|e| invalid(e.to_string()))?;
             // sui-sdk-types decodes some signatures that sui-types refuses, such as a legacy
             // multisig with a secp384r1 member signature. This conversion reports them as an
-            // invalid argument. The conversion of the whole transaction below would report them
-            // as an internal error.
-            GenericSignature::try_from(signature.clone()).map_err(|e| invalid(e.to_string()))?;
-            Ok::<_, FieldViolation>(signature)
+            // invalid argument.
+            let generic_signature = GenericSignature::try_from(signature.clone())
+                .map_err(|e| invalid(e.to_string()))?;
+            Ok::<_, FieldViolation>((signature, generic_signature))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let signed_transaction = sui_sdk_types::SignedTransaction {
-        transaction: transaction.clone(),
-        signatures: signatures.clone(),
-    };
+        .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
 
     let read_mask = {
         let read_mask = request
@@ -146,7 +141,10 @@ pub async fn execute_transaction(
     };
 
     let request = sui_types::transaction_driver_types::ExecuteTransactionRequestV3 {
-        transaction: signed_transaction.try_into()?,
+        transaction: sui_types::transaction::Transaction::from_generic_sig_data(
+            transaction.clone().try_into()?,
+            generic_signatures,
+        ),
         include_events: read_mask.contains(ExecutedTransaction::EVENTS_FIELD.name),
         include_input_objects: read_mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD.name)
             || read_mask.contains(ExecutedTransaction::OBJECTS_FIELD.name)
