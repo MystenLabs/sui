@@ -10,10 +10,11 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use sui_config::node::WorkerKeyPair;
+use sui_config::node::{SeedWithPath, WorkerKeyPair};
 use sui_genesis_builder::validator_info::GenesisValidatorInfo;
 use sui_types::sui_system_state::validator_pq_pubkey::{
-    Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole,
+    Ed25519FnDsa512KeyPair, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
+    mldsa44_pubkey_with_proof_of_possession,
 };
 use url::{ParseError, Url};
 use zeroize::Zeroizing;
@@ -41,6 +42,7 @@ use fastcrypto::{
     hash::{Blake2b256, HashFunction},
     traits::KeyPair,
 };
+use rand::{RngCore, rngs::OsRng};
 use serde::Serialize;
 use shared_crypto::intent::{Intent, IntentMessage, IntentScope};
 use sui_bridge::metrics::BridgeMetrics;
@@ -113,6 +115,20 @@ pub enum SuiValidatorCommand {
     MakePqWorkerKey {
         #[clap(name = "worker-key-path")]
         worker_key_path: PathBuf,
+        #[clap(name = "output-path")]
+        output_path: PathBuf,
+    },
+    /// Make an ML-DSA-44 network key file, for `pq-network-key` in the node config. The command
+    /// does not overwrite `output-path`. It prints the digest of the public key, which identifies
+    /// the key.
+    ///
+    /// Only the owner of the file can read it. For the node config, install a copy that the user
+    /// that runs the node can read: a node that cannot read its key file does not start.
+    ///
+    /// The network key pair of the node stays in use next to this key. Register the key with
+    /// `update-metadata pq-network-pub-key`, which prints the same digest.
+    #[clap(name = "make-pq-network-key")]
+    MakePqNetworkKey {
         #[clap(name = "output-path")]
         output_path: PathBuf,
     },
@@ -254,6 +270,11 @@ pub enum SuiValidatorCommandResponse {
         /// names the key.
         fndsa512_public_key_digest: String,
     },
+    MakePqNetworkKey {
+        path: String,
+        /// See `pq_pubkey_digest`.
+        public_key_digest: String,
+    },
     DisplayMetadata,
     BecomeCandidate {
         response: Option<ExecutedTransaction>,
@@ -338,6 +359,27 @@ fn make_pq_worker_key(
         .with_context(|| format!("Cannot read worker key file {}", worker_key_path.display()))?
         .into_ed25519();
     let keypair = Ed25519FnDsa512KeyPair::generate_with(ed25519, &mut rand::thread_rng());
+    write_new_key_file(output_path, &Zeroizing::new(keypair.encode_base64()))?;
+    Ok(keypair)
+}
+
+/// Writes a new ML-DSA-44 network key, in the format that `pq-network-key` in the node config
+/// takes, to the new file `output_path`.
+fn make_pq_network_key(output_path: &Path) -> Result<ValidatorPqPublicKey> {
+    let mut seed = Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(seed.as_mut_slice());
+    write_new_key_file(output_path, &SeedWithPath::encode(&seed))?;
+    Ok(ValidatorPqPublicKey::from_mldsa44_seed(&seed))
+}
+
+/// Base64 of the digest by which the system state records that a key is registered, which is
+/// `RegisteredPqPubkey.pubkey_hash` in Move.
+fn pq_pubkey_digest(public_key: &ValidatorPqPublicKey) -> String {
+    Base64::encode(Blake2b256::digest(public_key.to_bytes()))
+}
+
+/// Writes `encoded` to the new file `output_path`.
+fn write_new_key_file(output_path: &Path, encoded: &str) -> Result<()> {
     // The key goes to a temporary file in the same directory, which then takes the name
     // `output_path`. A failed write therefore leaves no partial file at `output_path`. On Unix,
     // only the owner of a temporary file can read it.
@@ -347,20 +389,50 @@ fn make_pq_worker_key(
     };
     let create_error = || format!("Cannot create {}", output_path.display());
     let mut file = tempfile::NamedTempFile::new_in(dir).with_context(create_error)?;
-    let encoded = Zeroizing::new(keypair.encode_base64());
     std::io::Write::write_all(&mut file, encoded.as_bytes()).with_context(create_error)?;
     file.as_file().sync_all().with_context(create_error)?;
     file.persist_noclobber(output_path)
         .map_err(|e| e.error)
         .with_context(create_error)?;
-    Ok(keypair)
+    Ok(())
 }
 
 impl SuiValidatorCommand {
+    /// Runs a command that only makes a key file. Returns `None` for the other commands, which
+    /// need a wallet and run with `execute`.
+    pub fn execute_offline(&self) -> Result<Option<SuiValidatorCommandResponse>> {
+        Ok(Some(match self {
+            SuiValidatorCommand::MakePqWorkerKey {
+                worker_key_path,
+                output_path,
+            } => {
+                let keypair = make_pq_worker_key(worker_key_path, output_path)?;
+                SuiValidatorCommandResponse::MakePqWorkerKey {
+                    path: output_path.display().to_string(),
+                    worker_public_key: Base64::encode(keypair.ed25519().public().as_bytes()),
+                    fndsa512_public_key_digest: Base64::encode(Blake2b256::digest(
+                        keypair.fndsa512().public(),
+                    )),
+                }
+            }
+            SuiValidatorCommand::MakePqNetworkKey { output_path } => {
+                let public_key = make_pq_network_key(output_path)?;
+                SuiValidatorCommandResponse::MakePqNetworkKey {
+                    path: output_path.display().to_string(),
+                    public_key_digest: pq_pubkey_digest(&public_key),
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     pub async fn execute(
         self,
         context: &mut WalletContext,
     ) -> Result<SuiValidatorCommandResponse, anyhow::Error> {
+        if let Some(response) = self.execute_offline()? {
+            return Ok(response);
+        }
         let sui_address = context.active_address()?;
 
         Ok(match self {
@@ -436,18 +508,9 @@ impl SuiValidatorCommand {
                 );
                 SuiValidatorCommandResponse::MakeValidatorInfo
             }
-            SuiValidatorCommand::MakePqWorkerKey {
-                worker_key_path,
-                output_path,
-            } => {
-                let keypair = make_pq_worker_key(&worker_key_path, &output_path)?;
-                SuiValidatorCommandResponse::MakePqWorkerKey {
-                    path: output_path.display().to_string(),
-                    worker_public_key: Base64::encode(keypair.ed25519().public().as_bytes()),
-                    fndsa512_public_key_digest: Base64::encode(Blake2b256::digest(
-                        keypair.fndsa512().public(),
-                    )),
-                }
+            SuiValidatorCommand::MakePqWorkerKey { .. }
+            | SuiValidatorCommand::MakePqNetworkKey { .. } => {
+                unreachable!("execute_offline runs these commands")
             }
             SuiValidatorCommand::BecomeCandidate { file, tx_args } => {
                 let gas_budget = tx_args.gas_budget.unwrap_or(DEFAULT_GAS_BUDGET);
@@ -1051,6 +1114,16 @@ impl Display for SuiValidatorCommandResponse {
                      PqProtocolPublicKey(blake2b256 {fndsa512_public_key_digest})."
                 )?;
             }
+            SuiValidatorCommandResponse::MakePqNetworkKey {
+                path,
+                public_key_digest,
+            } => {
+                write!(
+                    writer,
+                    "Generated ML-DSA-44 network key file: {path}. The digest of its public key \
+                     is {public_key_digest}."
+                )?;
+            }
             SuiValidatorCommandResponse::DisplayMetadata => {}
             SuiValidatorCommandResponse::BecomeCandidate {
                 response,
@@ -1331,6 +1404,26 @@ pub enum MetadataUpdate {
         #[clap(name = "pq-worker-key-path")]
         file: PathBuf,
     },
+    /// Register the ML-DSA-44 network key in the file, which `make-pq-network-key` makes, and its
+    /// Proof of Possession. Effectuate from next epoch. Set `pq-network-key.ml-dsa-44.path` in the
+    /// node config to a copy of the file and restart the node before then, unless another ML-DSA-44
+    /// network key is in effect or registered for the next epoch.
+    ///
+    /// The user that runs the node must be able to read the copy. A node that cannot read it, or
+    /// finds another kind of key in it, does not start.
+    ///
+    /// While another ML-DSA-44 network key is in effect or registered for the next epoch, load the
+    /// file after the epoch change in which this key takes effect instead. Once a protocol version
+    /// turns these keys on for consensus, consensus peers accept only the key in effect from this
+    /// validator, so a node that does not hold it drops out of consensus.
+    ///
+    /// A registered key can be replaced but not removed, so keep a backup of the file. Rotating the
+    /// network key does not retire it. The command refuses the key that is already in effect, so
+    /// registering that key does not undo another registration.
+    PqNetworkPubKey {
+        #[clap(name = "pq-network-key-path")]
+        file: PathBuf,
+    },
 }
 
 async fn update_metadata(
@@ -1524,6 +1617,17 @@ async fn update_metadata(
             )
             .await
         }
+        MetadataUpdate::PqNetworkPubKey { file } => {
+            let args = pq_network_pubkey_args(context, &file).await?;
+            call_0x5(
+                context,
+                "update_validator_next_epoch_pq_pubkey",
+                args,
+                gas_budget,
+                serialize_unsigned_transaction,
+            )
+            .await
+        }
     }
 }
 
@@ -1578,33 +1682,109 @@ async fn pq_worker_pubkey_args(context: &mut WalletContext, file: &Path) -> Resu
         );
     }
     check_pq_worker_key_features(&sui_client.get_protocol_config(None).await?)?;
+    pq_pubkey_args(
+        ValidatorPqPubkeyRole::Worker,
+        &keypair.public(),
+        &keypair.proof_of_possession(validator_address),
+    )
+}
+
+/// Returns the arguments of `update_validator_next_epoch_pq_pubkey` that register the ML-DSA-44
+/// network key in `file` for the active address, and prints the digest of the key. It fails if the
+/// file holds another kind of key, the sender is not an active validator, the key is already in
+/// effect, or the protocol feature that the registration needs is off.
+async fn pq_network_pubkey_args(context: &mut WalletContext, file: &Path) -> Result<Vec<CallArg>> {
+    let seed = SeedWithPath::read_from_file(file)
+        .with_context(|| format!("Cannot read ML-DSA-44 network key file {}", file.display()))?;
+    let sui_client = context.grpc_client()?;
+    let validator_address = context.active_address()?;
+    // The Move function that this command calls accepts active validators only.
+    let Some((ValidatorStatus::Active, summary)) =
+        get_validator_summary(&sui_client, validator_address).await?
+    else {
+        bail!("{validator_address} is not an active validator.");
+    };
+    check_protocol_features(
+        &sui_client.get_protocol_config(None).await?,
+        &["validator_pq_pubkeys"],
+        "ML-DSA-44 network keys",
+    )?;
+    let role = ValidatorPqPubkeyRole::Network;
+    let (public_key, proof_of_possession) =
+        mldsa44_pubkey_with_proof_of_possession(&seed, role, validator_address);
+    let digest = pq_pubkey_digest(&public_key);
+    if is_pq_pubkey_in_effect(&sui_client, &summary, role, &public_key).await? {
+        bail!(
+            "The key in {}, with digest {digest}, is already in effect.",
+            file.display()
+        );
+    }
+    // Standard output holds the response, which can be JSON.
+    eprintln!("Digest of the ML-DSA-44 network key: {digest}");
+    pq_pubkey_args(role, &public_key, &proof_of_possession)
+}
+
+/// Whether `public_key` is the key that the validator with `summary` uses for `role` in this
+/// epoch. A key that it registered for the next epoch does not count.
+async fn is_pq_pubkey_in_effect(
+    client: &Client,
+    summary: &proto::Validator,
+    role: ValidatorPqPubkeyRole,
+    public_key: &ValidatorPqPublicKey,
+) -> Result<bool> {
+    let keys = client
+        .get_dynamic_fields(summary.metadata_extra_fields().id().parse()?, None, None)
+        .await?;
+    // The name of the field is the Move struct `PqPubkeyKey { role, next_epoch }`.
+    let name = bcs::to_bytes(&(role as u8, false))?;
+    let value = bcs::to_bytes(&public_key.to_bytes())?;
+    Ok(keys
+        .dynamic_fields()
+        .iter()
+        .any(|field| field.name().value() == name && field.value().value() == value))
+}
+
+fn pq_pubkey_args(
+    role: ValidatorPqPubkeyRole,
+    public_key: &ValidatorPqPublicKey,
+    proof_of_possession: &[u8],
+) -> Result<Vec<CallArg>> {
     Ok(vec![
-        CallArg::Pure(bcs::to_bytes(&(ValidatorPqPubkeyRole::Worker as u8))?),
-        CallArg::Pure(bcs::to_bytes(&keypair.public().to_bytes())?),
-        CallArg::Pure(bcs::to_bytes(
-            &keypair.proof_of_possession(validator_address),
-        )?),
+        CallArg::Pure(bcs::to_bytes(&(role as u8))?),
+        CallArg::Pure(bcs::to_bytes(&public_key.to_bytes())?),
+        CallArg::Pure(bcs::to_bytes(proof_of_possession)?),
     ])
 }
 
 /// Fails unless the protocol features that the registration of an Ed25519 + FN-DSA-512 worker
 /// key needs are on in `protocol_config`.
 pub(crate) fn check_pq_worker_key_features(protocol_config: &proto::ProtocolConfig) -> Result<()> {
+    // The Move native that validates the key checks both flags.
+    check_protocol_features(
+        protocol_config,
+        &["validator_pq_pubkeys", "consensus_pq_block_signatures"],
+        "Ed25519 + FN-DSA-512 worker keys",
+    )
+}
+
+/// Fails unless the protocol features `flags`, which the registration of `keys` needs, are on in
+/// `protocol_config`.
+fn check_protocol_features(
+    protocol_config: &proto::ProtocolConfig,
+    flags: &[&str],
+    keys: &str,
+) -> Result<()> {
     if protocol_config.configs.is_empty() && protocol_config.feature_flags.is_empty() {
         bail!("The RPC server returned no protocol config.");
     }
-    // The Move native that validates the key checks both flags.
-    for flag in ["validator_pq_pubkeys", "consensus_pq_block_signatures"] {
+    for flag in flags {
         // `configs` replaces the deprecated `feature_flags`, which an older server fills alone.
-        let enabled = match protocol_config.configs.get(flag) {
+        let enabled = match protocol_config.configs.get(*flag) {
             Some(value) => value.kind == Some(prost_types::value::Kind::BoolValue(true)),
-            None => protocol_config.feature_flags.get(flag) == Some(&true),
+            None => protocol_config.feature_flags.get(*flag) == Some(&true),
         };
         if !enabled {
-            bail!(
-                "The network does not accept Ed25519 + FN-DSA-512 worker keys: the protocol \
-                 feature {flag} is off."
-            );
+            bail!("The network does not accept {keys}: the protocol feature {flag} is off.");
         }
     }
     Ok(())

@@ -569,6 +569,13 @@ impl SuiCommand {
                 Ok(())
             }
             SuiCommand::Validator { config, cmd, json } => {
+                // `get_wallet_context` makes a wallet if there is none.
+                if let Some(cmd) = &cmd
+                    && let Some(response) = cmd.execute_offline()?
+                {
+                    response.print(!json);
+                    return Ok(());
+                }
                 let mut context = get_wallet_context(&config).await?;
                 if let Some(cmd) = cmd {
                     cmd.execute(&mut context).await?.print(!json);
