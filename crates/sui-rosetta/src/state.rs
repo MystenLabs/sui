@@ -272,7 +272,7 @@ impl CheckpointBlockProvider {
             // A checkpoint can have thousands of transactions so
             // limit the amount of work a single rosetta request can generate
             // concurrently to prevent resource starvation issues.
-            .buffer_unordered(10)
+            .buffered(10)
             .try_collect()
             .await?;
 
