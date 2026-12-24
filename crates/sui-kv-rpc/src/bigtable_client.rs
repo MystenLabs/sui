@@ -655,6 +655,8 @@ impl BigTableClient {
         let Some((found, row)) = rows.try_next().await? else {
             anyhow::bail!("cached live version {key:?} has no objects_v2 row");
         };
+        // Poll through completion to propagate terminal errors and record the stream wait.
+        anyhow::ensure!(rows.try_next().await?.is_none(), "extra row for {key:?}");
         anyhow::ensure!(
             found == key
                 && row.checkpoint <= checkpoint
