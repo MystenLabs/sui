@@ -538,7 +538,7 @@ fun test_reclaim() {
     ts.list_for_rent(RENTER, renter_kiosk_id, item_id, 10, 10);
     ts.install_ext(BORROWER, borrower_kiosk_id);
     ts.rent(BORROWER, renter_kiosk_id, borrower_kiosk_id, item_id, 100);
-    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 432000000);
+    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 950_400_000);
 
     publisher.burn_publisher();
     ts.end();
@@ -565,7 +565,7 @@ fun test_reclaim_locked() {
     ts.list_for_rent(RENTER, renter_kiosk_id, item_id, 10, 10);
     ts.install_ext(BORROWER, borrower_kiosk_id);
     ts.rent(BORROWER, renter_kiosk_id, borrower_kiosk_id, item_id, 100);
-    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 432000000);
+    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 950_400_000);
 
     publisher.burn_publisher();
     ts.end();
@@ -594,7 +594,7 @@ fun test_reclaim_wrong_kiosk() {
     ts.install_ext(BORROWER, borrower_kiosk_id);
     ts.rent(BORROWER, renter_kiosk_id, borrower_kiosk_id, item_id, 100);
     ts.install_ext(THIEF, thief_kiosk_id);
-    ts.reclaim(RENTER, thief_kiosk_id, borrower_kiosk_id, item_id, 432000000);
+    ts.reclaim(RENTER, thief_kiosk_id, borrower_kiosk_id, item_id, 950_400_000);
     abort 0xbad
 }
 
@@ -645,7 +645,7 @@ fun test_reclaim_without_extension() {
     ts.install_ext(BORROWER, borrower_kiosk_id);
     ts.rent(BORROWER, renter_kiosk_id, borrower_kiosk_id, item_id, 100);
     ts.remove_ext(RENTER, renter_kiosk_id);
-    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 432000000);
+    ts.reclaim(RENTER, renter_kiosk_id, borrower_kiosk_id, item_id, 950_400_000);
     abort 0xbad
 }
 

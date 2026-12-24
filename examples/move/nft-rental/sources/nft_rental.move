@@ -31,7 +31,7 @@ const ETotalPriceOverflow: u64 = 6;
 
 // === Constants ===
 const PERMISSIONS: u128 = 11;
-const SECONDS_IN_A_DAY: u64 = 86400;
+const MS_IN_A_DAY: u64 = 86_400_000;
 const MAX_BASIS_POINTS: u16 = 10_000;
 const MAX_VALUE_U64: u64 = 0xff_ff_ff_ff__ff_ff_ff_ff;
 
@@ -345,7 +345,7 @@ public fun reclaim<T: key + store>(
 
     let start_date_ms = *option::borrow(&start_date);
     let current_timestamp = clock.timestamp_ms();
-    let final_timestamp = start_date_ms + duration * SECONDS_IN_A_DAY;
+    let final_timestamp = start_date_ms + duration * MS_IN_A_DAY;
     assert!(current_timestamp > final_timestamp, ERentingPeriodNotOver);
 
     if (transfer_policy.has_rule<T, LockRule>()) {
