@@ -43,8 +43,28 @@ jobs:
       - run: npm i; npm test
         working-directory: external-crates/move/tooling/prettier-move
 
+  formatter-paths:
+    name: Detect bridge formatter changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      bridge: ${{ steps.filter.outputs.bridge }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pin@v6.0.2
+        if: github.event_name == 'push'
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # pin@v3.0.2
+        id: filter
+        with:
+          filters: |
+            bridge:
+              - 'bridge/**/*.move'
+              - '.github/workflows/move-formatter.yml'
+
   prettier-move:
     name: Move Formatter - check formatting
+    needs: formatter-paths
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -52,6 +72,8 @@ jobs:
           - examples
           - crates
           - bridge
+        exclude:
+          - working-directory: ${{ needs.formatter-paths.outputs.bridge != 'true' && 'bridge' || '' }}
     defaults:
       run:
         working-directory: ${{ matrix.working-directory }}
