@@ -142,15 +142,21 @@ pub struct StateSyncConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_header_download_concurrency: Option<usize>,
 
-    /// Set the upper bound on the number of checkpoint contents to be downloaded concurrently.
+    /// Set how far past the highest synced checkpoint contents downloads may start. Downloads
+    /// that finished but wait to be released in order count against this limit. The number of
+    /// running downloads adapts to timeouts, starting at 16, and never exceeds this value. When
+    /// the adaptive limit drops, running downloads finish their requests in flight and give up
+    /// their slots only before their next request, so the running count can stay above the new
+    /// limit until then. The next checkpoint to release never waits for the adaptive limit.
     ///
     /// If unspecified, this will default to `400`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_download_concurrency: Option<usize>,
 
-    /// Set the upper bound on the number of individual transactions contained in checkpoint
-    /// contents to be downloaded concurrently. If both this value and
-    /// `checkpoint_content_download_concurrency` are set, the lower of the two will apply.
+    /// Set the upper bound on the number of transactions in checkpoint contents downloads that
+    /// are still running or that failed and wait to be retried. A download that succeeded does not
+    /// count, even while it waits to be released in order. A checkpoint with more transactions
+    /// than this limit still downloads when no other transactions count against it.
     ///
     /// If unspecified, this will default to `50,000`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,17 +238,32 @@ pub struct StateSyncConfig {
 
     /// Minimum timeout for checkpoint content downloads (adaptive timeout lower bound).
     ///
-    /// If unspecified, this will default to `10,000` milliseconds.
+    /// If unspecified, this will default to `5,000` milliseconds, or to the maximum timeout if that
+    /// is shorter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_timeout_min_ms: Option<u64>,
 
-    /// Maximum timeout for checkpoint content downloads (adaptive timeout upper bound).
+    /// Maximum timeout for checkpoint content downloads (adaptive timeout upper bound). A
+    /// full-contents request that times out doubles the timeout of the next request in the same
+    /// download attempt, up to this value. A peer that has not delivered contents recently doubles
+    /// it at most once. A retry does not inherit that timeout, but while at least a quarter of the
+    /// recent responses are slow, every download starts with the timeout that they needed. Each
+    /// paginated download request times out after this value or 30 seconds, whichever is shorter,
+    /// but not before half this value.
+    /// If the anemo config sets a shorter outbound request timeout, or the serving peer sets a
+    /// shorter inbound one, that timeout ends requests earlier and limits how far timeouts grow.
     ///
-    /// If unspecified, this will default to `30,000` milliseconds.
+    /// If unspecified, this will default to `60,000` milliseconds. A value below the minimum timeout
+    /// is raised to the minimum timeout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_content_timeout_max_ms: Option<u64>,
 
     /// Time window for peer scoring samples.
+    ///
+    /// A peer that delivered checkpoint contents within this window counts as having delivered
+    /// recently. The timeouts of such peers lower the limit on running content downloads, escalate
+    /// request timeouts to the maximum, and move a download to pages. A disconnected peer keeps its
+    /// last delivery for this long.
     ///
     /// If unspecified, this will default to `60,000` milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,6 +304,12 @@ pub struct StateSyncConfig {
     /// is hedged sooner than the hedge delay, or right away once a peer that isn't slow has the
     /// checkpoint. Hedges add download traffic, mostly on nodes with a slow network path to some
     /// of their peers. The exact rules are documented in `sui_network::state_sync`.
+    ///
+    /// No hedges are sent while the adaptive limit on running downloads keeps downloads from
+    /// starting or continuing, or once full contents are too slow for the checkpoint and it is
+    /// downloaded in pages. While the limit applies, requests go to the peers with the highest
+    /// throughput instead of the peers expected to answer soonest. The next checkpoint to release
+    /// is exempt from both rules, because every other checkpoint waits for it.
     ///
     /// If unspecified, `sui-node` turns hedging on for full nodes, with a hedge delay of
     /// [`DEFAULT_FULLNODE_CHECKPOINT_CONTENT_HEDGE_DELAY_MS`], and leaves it off for nodes
@@ -397,14 +424,17 @@ impl StateSyncConfig {
         const DEFAULT: Duration = Duration::from_secs(5);
         self.checkpoint_content_timeout_min_ms
             .map(Duration::from_millis)
-            .unwrap_or(DEFAULT)
+            .unwrap_or_else(|| DEFAULT.min(self.checkpoint_content_timeout_max()))
     }
 
     pub fn checkpoint_content_timeout_max(&self) -> Duration {
-        const DEFAULT: Duration = Duration::from_secs(30);
-        self.checkpoint_content_timeout_max_ms
+        const DEFAULT: Duration = Duration::from_secs(60);
+        let max = self
+            .checkpoint_content_timeout_max_ms
             .map(Duration::from_millis)
-            .unwrap_or(DEFAULT)
+            .unwrap_or(DEFAULT);
+        self.checkpoint_content_timeout_min_ms
+            .map_or(max, |min| max.max(Duration::from_millis(min)))
     }
 
     pub fn peer_scoring_window(&self) -> Duration {
@@ -751,6 +781,23 @@ mod tests {
         assert_eq!(
             hedge_delay_for(Some(500), NodeRole::Validator),
             Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn checkpoint_content_timeout_max_is_at_least_the_min() {
+        let config = StateSyncConfig {
+            checkpoint_content_timeout_min_ms: Some(20_000),
+            checkpoint_content_timeout_max_ms: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.checkpoint_content_timeout_max(),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            config.checkpoint_content_timeout_min(),
+            Duration::from_secs(20)
         );
     }
 }
