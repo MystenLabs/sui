@@ -679,18 +679,6 @@ impl BlockingSnapshot<'_> {
         }
     }
 
-    /// `id` at `version`, if `version` is its version at C and it is live there: the only version
-    /// of an object that a transaction can consume or receive.
-    fn current_at(
-        &self,
-        id: ObjectID,
-        version: SequenceNumber,
-    ) -> Result<Option<Object>, Poisoned> {
-        Ok(self
-            .latest(id)?
-            .filter(|object| object.version() == version))
-    }
-
     /// The newest version of `id` at or below `bound` that is visible at C, if it is live.
     fn at_or_below(&self, id: ObjectID, bound: SequenceNumber) -> Result<Option<Object>, Poisoned> {
         let Some((at_checkpoint, row)) = self.latest_row(id)? else {
@@ -752,10 +740,7 @@ impl BlockingSnapshot<'_> {
             let InputObjectKind::ImmOrOwnedMoveObject(object_ref) = kind else {
                 continue;
             };
-            let (id, version, _) = *object_ref;
-            let Some(object) = self.current_at(id, version)? else {
-                return Err(self.owned_input_error(object_ref)?.into());
-            };
+            let object = self.owned_input(object_ref)?;
             *input = Some(ObjectReadResult::new(*kind, object.into()));
         }
 
@@ -780,26 +765,24 @@ impl BlockingSnapshot<'_> {
         Ok((inputs.into(), receiving.into()))
     }
 
-    /// Why the owned input `object_ref` cannot be read, as a fullnode reports it: its version is
-    /// unavailable if the object has passed it, and otherwise it is not found.
-    fn owned_input_error(&self, object_ref: &ObjectRef) -> Result<UserInputError, Poisoned> {
+    /// Only the current live version can be consumed. A spent version is unavailable;
+    /// a future version or an absent object is not found.
+    fn owned_input(&self, object_ref: &ObjectRef) -> SuiResult<Object> {
         let (object_id, version, _) = *object_ref;
-        Ok(match self.latest(object_id)? {
-            Some(live) if live.version() >= version => {
+        let error = match self.latest(object_id)? {
+            Some(object) if object.version() == version => return Ok(object),
+            Some(object) if object.version() > version => {
                 UserInputError::ObjectVersionUnavailableForConsumption {
                     provided_obj_ref: *object_ref,
-                    current_version: live.version(),
+                    current_version: object.version(),
                 }
             }
-            Some(_) => UserInputError::ObjectNotFound {
+            other => UserInputError::ObjectNotFound {
                 object_id,
-                version: Some(version),
+                version: other.map(|_| version),
             },
-            None => UserInputError::ObjectNotFound {
-                object_id,
-                version: None,
-            },
-        })
+        };
+        Err(error.into())
     }
 
     /// The balance in the accumulator `id` at or below `version`, at C, or 0 if it has none.
@@ -896,12 +879,13 @@ impl RuntimeObjectResolver for BlockingSnapshot<'_> {
         _epoch_id: EpochId,
     ) -> SuiResult<Option<Object>> {
         // An object received earlier has moved past the version it was received at.
-        let Ok(Some(object)) = self.current_at(*receiving_object_id, receive_object_at_version)
-        else {
+        let Ok(Some(object)) = self.latest(*receiving_object_id) else {
             return Ok(None);
         };
         // Access by another owner must look the same as a missing object.
-        if object.owner != Owner::AddressOwner((*owner).into()) {
+        if object.version() != receive_object_at_version
+            || object.owner != Owner::AddressOwner((*owner).into())
+        {
             return Ok(None);
         }
         Ok(Some(object))

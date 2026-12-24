@@ -686,7 +686,9 @@ async fn inputs_are_read_at_the_checkpoint() {
         owned_input(owned.compute_object_reference()),
         InputObjectKind::MovePackage(package_object.id()),
     ];
-    let receiving_refs = vec![received.compute_object_reference()];
+    // Input loading supplies the current object even for a stale receiving reference.
+    // The later transaction checks reject the mismatch; VM receipt requires an exact version.
+    let receiving_refs = vec![(received.id(), version(1), received.digest())];
 
     let (inputs, receiving) = fixture
         .read(move |snapshot| {
@@ -746,6 +748,8 @@ async fn missing_and_spent_inputs_fail_as_validators_refuse_them() {
     insert_live(&fixture.mock, 1, &reshared).await;
     let never_written = ObjectID::random();
     let missing_package = ObjectID::random();
+    let removed = ObjectID::random();
+    insert_history(&fixture.mock, removed, &[(1, 2, ObjectStatus::Deleted)]).await;
     let (id, _, digest) = owned.compute_object_reference();
     let spent = (id, version(1), digest);
     let never_existed = (id, version(2), digest);
@@ -755,6 +759,7 @@ async fn missing_and_spent_inputs_fail_as_validators_refuse_them() {
         vec![owned_input(never_existed)],
         vec![owned_input(ahead)],
         vec![owned_input((never_written, version(1), digest))],
+        vec![owned_input((removed, version(1), digest))],
         vec![InputObjectKind::SharedMoveObject {
             id: reshared.id(),
             initial_shared_version: version(2),
@@ -787,6 +792,10 @@ async fn missing_and_spent_inputs_fail_as_validators_refuse_them() {
             },
             UserInputError::ObjectNotFound {
                 object_id: never_written,
+                version: None,
+            },
+            UserInputError::ObjectNotFound {
+                object_id: removed,
                 version: None,
             },
             UserInputError::ObjectNotFound {
