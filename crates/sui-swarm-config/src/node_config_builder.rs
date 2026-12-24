@@ -43,6 +43,7 @@ pub struct ValidatorConfigBuilder {
     config_directory: Option<PathBuf>,
     supported_protocol_versions: Option<SupportedProtocolVersions>,
     force_unpruned_checkpoints: bool,
+    disable_object_pruning: bool,
     jwk_fetch_interval: Option<Duration>,
     authority_overload_config: Option<AuthorityOverloadConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
@@ -91,6 +92,11 @@ impl ValidatorConfigBuilder {
 
     pub fn with_unpruned_checkpoints(mut self) -> Self {
         self.force_unpruned_checkpoints = true;
+        self
+    }
+
+    pub fn with_disable_object_pruning(mut self) -> Self {
+        self.disable_object_pruning = true;
         self
     }
 
@@ -242,6 +248,9 @@ impl ValidatorConfigBuilder {
         let mut pruning_config = AuthorityStorePruningConfig::default();
         if self.force_unpruned_checkpoints {
             pruning_config.set_num_epochs_to_retain_for_checkpoints(None);
+        }
+        if self.disable_object_pruning {
+            pruning_config.set_num_epochs_to_retain(u64::MAX);
         }
         let pruning_config = pruning_config;
         let checkpoint_executor_config = CheckpointExecutorConfig {

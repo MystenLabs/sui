@@ -89,9 +89,14 @@ async fn test_resubmit_executed_transaction_after_restart_and_epoch_change() {
     // Single validator: the node we restart is the whole committee, so there is no peer to
     // re-sync from and nothing advances the chain while it is down (no catch-up race). A long
     // epoch duration ensures only our explicit reconfiguration advances the epoch.
+    //
+    // The resubmit in step 3 expects effects with their input objects, so the validator must
+    // still have the consumed input versions. With object pruning enabled, the pruner can delete
+    // them before that resubmit.
     let cluster = TestClusterBuilder::new()
         .with_num_validators(1)
         .with_epoch_duration_ms(600_000)
+        .disable_validator_object_pruning()
         .build()
         .await;
 

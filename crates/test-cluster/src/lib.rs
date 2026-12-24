@@ -1363,6 +1363,7 @@ pub struct TestClusterBuilder {
     db_checkpoint_config_validators: DBCheckpointConfig,
     db_checkpoint_config_fullnodes: DBCheckpointConfig,
     num_unpruned_validators: Option<usize>,
+    disable_validator_object_pruning: bool,
     jwk_fetch_interval: Option<Duration>,
     config_dir: Option<PathBuf>,
     default_jwks: bool,
@@ -1414,6 +1415,7 @@ impl TestClusterBuilder {
             db_checkpoint_config_validators: DBCheckpointConfig::default(),
             db_checkpoint_config_fullnodes: DBCheckpointConfig::default(),
             num_unpruned_validators: None,
+            disable_validator_object_pruning: false,
             jwk_fetch_interval: None,
             config_dir: None,
             default_jwks: false,
@@ -1658,6 +1660,14 @@ impl TestClusterBuilder {
 
     pub fn with_num_unpruned_validators(mut self, n: usize) -> Self {
         self.num_unpruned_validators = Some(n);
+        self
+    }
+
+    /// Disables the object pruner on the genesis validators, so that they keep old object
+    /// versions. Tidehunter builds always compact validator objects to the latest version, so
+    /// this has no effect there.
+    pub fn disable_validator_object_pruning(mut self) -> Self {
+        self.disable_validator_object_pruning = true;
         self
     }
 
@@ -1939,6 +1949,9 @@ impl TestClusterBuilder {
         }
         if let Some(num_unpruned_validators) = self.num_unpruned_validators {
             builder = builder.with_num_unpruned_validators(num_unpruned_validators);
+        }
+        if self.disable_validator_object_pruning {
+            builder = builder.with_disable_validator_object_pruning();
         }
 
         if let Some(jwk_fetch_interval) = self.jwk_fetch_interval {
