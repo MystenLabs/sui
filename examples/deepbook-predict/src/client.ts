@@ -8,7 +8,7 @@ import { FULLNODE_URL, NETWORK } from './config.js';
 
 // `$extend` registers the Predict facade on the Sui client, so everything below
 // reaches it at `client.predict`. Any client exposing the core API works,
-// whether gRPC or JSON-RPC.
+// whether gRPC or GraphQL.
 export const client = new SuiGrpcClient({
 	network: NETWORK,
 	baseUrl: FULLNODE_URL,

@@ -8,8 +8,8 @@
     "build": "tsc --noEmit"
   },
   "dependencies": {
-    "@mysten/deepbook-v3": "^2.13.0",
-    "@mysten/sui": "^2.39.1"
+    "@mysten/deepbook-v3": "^3.2.0",
+    "@mysten/sui": "^3.1.2"
   },
   "devDependencies": {
     "typescript": "^5.5.3"
