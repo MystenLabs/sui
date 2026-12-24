@@ -9,10 +9,9 @@
 //! A request's latency is its wait for a permit, its snapshot, its prefetch, its simulation, and
 //! the rendering of its response, which can read BigTable to resolve a clever error. The prefetch
 //! reads what the request names concurrently, in two rounds, within one read timeout (see
-//! [`prefetch`]). The simulation blocks for a BigTable round trip on each read that the prefetch
-//! did not make. The transaction reads some objects only as it runs, such as a dynamic field. The
-//! prefetch cannot name those, and each costs two round trips in sequence, one for its version and
-//! one for its row, where a fullnode reads local storage. The first simulation of an epoch also
+//! [`prefetch`]). The transaction discovers some objects only as it runs, such as dynamic fields.
+//! A cold read can block on two BigTable round trips in sequence, one for the version and one for
+//! the row. A shared version-cache hit skips the first. The first simulation of an epoch also
 //! builds the epoch's executor, whose VM then loads and verifies the system packages.
 //!
 //! The metrics to watch (see [`metrics`]):
@@ -28,8 +27,8 @@
 //!   simulations' reads in flight.
 //! - `kv_rpc_simulate_prefetch_hits` and `kv_rpc_simulate_prefetch_misses`. The prefetch's hit
 //!   rate is hits / (hits + misses). `kv_rpc_simulate_blocking_reads` and
-//!   `kv_rpc_simulate_blocked_ms` measure every read that blocked a simulation: the misses, and
-//!   the reads of rows and of older versions that follow a look-up.
+//!   `kv_rpc_simulate_blocked_ms` measure reads that blocked a simulation, including reads of
+//!   rows and of older versions that follow a look-up.
 //! - `kv_rpc_simulate_snapshot_failures_total`, the requests that a failed read stopped, by kind.
 //!   `read_timeout` points at slow BigTable reads. `deadline` means that the request ran out of
 //!   time in a read or before one, which a long wait for a permit can cause too. `cancelled` means

@@ -5,13 +5,12 @@
 //! simulates against BigTable at its served checkpoint, and to the fullnode of the test cluster
 //! whose checkpoints kv-rpc indexes, and compare the answers.
 //!
-//! Two kv-rpc servers read the same BigTable emulator, one without a read cache and one with
-//! `READ_CACHE`. Each request goes once to the first and twice to the second, so that the second
-//! server's cache already holds what the repeated request reads, and each of the three answers is
-//! compared with the fullnode's. A failure names the server and the request that it answered.
+//! Three kv-rpc servers read the same BigTable emulator: uncached, `READ_CACHE` with polling,
+//! and `READ_CACHE` with streamed version caching. Both cached replicas answer each request
+//! twice. Each answer is compared with the fullnode's.
 //!
 //! Before each comparison kv-rpc serves at least the checkpoint of the last transaction the test
-//! executed, so both servers read the same versions of the objects a simulation names. The servers
+//! executed, so all servers read the same versions of the objects a simulation names. The servers
 //! can still differ in what changes at every checkpoint, such as the clock, so no simulation here
 //! reads it.
 //!
@@ -117,7 +116,6 @@ const ADDRESS_BALANCE: u64 = 1_000_000_000;
 const READ_CACHE: ReadCacheConfig = ReadCacheConfig {
     capacity_bytes: 64 << 20,
     consistent_reads: true,
-    disk: None,
 };
 
 /// How many times a test sends a request to the fullnode while the fullnode's cache check fails
@@ -158,11 +156,11 @@ impl KvRpcAnswer {
     }
 }
 
-/// A test cluster, and two kv-rpc servers, one without and one with a read cache, over an index of
-/// the checkpoints the cluster's fullnode writes, with `SimulateTransaction` enabled.
+/// A test cluster and simulation replicas over its fullnode's indexed checkpoints.
 struct SimulatingCluster {
     onchain: TestCluster,
     offchain: OffchainCluster,
+    registry: Registry,
     /// The directory the fullnode writes checkpoints to and kv-rpc's indexer reads them from.
     _ingestion_dir: TempDir,
 }
@@ -175,6 +173,7 @@ impl SimulatingCluster {
             .with_epoch_duration_ms(EPOCH_DURATION_MS)
             .build()
             .await;
+        let registry = Registry::new();
         let offchain = OffchainCluster::new(
             ClientArgs {
                 ingestion: IngestionClientArgs {
@@ -190,15 +189,17 @@ impl SimulatingCluster {
                     ..Default::default()
                 },
                 kv_rpc_with_read_cache: Some(READ_CACHE),
+                kv_rpc_version_cache_bytes: Some(8 << 20),
                 ..Default::default()
             },
-            &Registry::new(),
+            &registry,
         )
         .await
         .unwrap();
         Self {
             onchain,
             offchain,
+            registry,
             _ingestion_dir: ingestion_dir,
         }
     }
@@ -214,6 +215,33 @@ impl SimulatingCluster {
             .kv_rpc_with_read_cache_url()
             .expect("the cluster runs a kv-rpc with a read cache")
             .to_string()
+    }
+
+    fn version_cached_url(&self) -> String {
+        self.offchain
+            .kv_rpc_with_version_cache_url()
+            .unwrap()
+            .to_string()
+    }
+
+    fn live_version_hits(&self) -> f64 {
+        self.registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "kv_rpc_version_cache_lookups_total")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                [("outcome", "hit"), ("result", "live")]
+                    .iter()
+                    .all(|&(name, value)| {
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|label| label.name() == name && label.value() == value)
+                    })
+            })
+            .map(|metric| metric.get_counter().value())
+            .sum()
     }
 
     fn sender(&self) -> SuiAddress {
@@ -245,7 +273,7 @@ impl SimulatingCluster {
         )
     }
 
-    /// Signs `tx_data` as its sender, executes it on the fullnode, and waits until both kv-rpc
+    /// Signs `tx_data` as its sender, executes it on the fullnode, and waits until all kv-rpc
     /// servers serve the checkpoint that includes it. Returns the transaction's effects.
     async fn execute(&self, tx_data: &TransactionData) -> TransactionEffects {
         let executed = self.onchain.sign_and_execute_transaction(tx_data).await;
@@ -260,7 +288,7 @@ impl SimulatingCluster {
     }
 
     /// Sends `amount` MIST from address 0's coins to `recipient`'s address balance, and waits
-    /// until both kv-rpc servers serve the checkpoint that settles it.
+    /// until all kv-rpc servers serve the checkpoint that settles it.
     async fn fund_address_balance(&self, recipient: SuiAddress, amount: u64) {
         let gas = self.gas_coin().await;
         let tx_data = self
@@ -272,8 +300,7 @@ impl SimulatingCluster {
         self.execute(&tx_data).await;
     }
 
-    /// The kv-rpc servers' answers to `request`, and the fullnode's. The server with the read cache
-    /// answers `request` twice, the second time from a cache that the first time filled.
+    /// The kv-rpc servers' answers to `request`, including a repeat on each cached replica.
     async fn simulate_on_all(
         &self,
         request: &SimulateTransactionRequest,
@@ -286,6 +313,11 @@ impl SimulatingCluster {
             ("read cache off", self.uncached_kv_rpc_url()),
             ("read cache on, first request", self.cached_kv_rpc_url()),
             ("read cache on, repeated request", self.cached_kv_rpc_url()),
+            ("version cache on, first request", self.version_cached_url()),
+            (
+                "version cache on, repeated request",
+                self.version_cached_url(),
+            ),
         ] {
             let answer = simulate(url, request.clone()).await;
             on_kv_rpc.push(KvRpcAnswer { setting, answer });
@@ -677,6 +709,7 @@ async fn simulates_object_transactions_as_the_fullnode_simulates_them() {
     for (setting, url) in [
         ("read cache off", cluster.uncached_kv_rpc_url()),
         ("read cache on", cluster.cached_kv_rpc_url()),
+        ("version cache on", cluster.version_cached_url()),
     ] {
         let service_info = Client::new(url)
             .unwrap()
@@ -1172,6 +1205,10 @@ async fn refuses_deleted_inputs_and_coin_selection() {
     let mut builder = ProgrammableTransactionBuilder::new();
     let coin = builder.obj(ObjectArg::ImmOrOwnedObject(deleted)).unwrap();
     builder.command(Command::MergeCoins(Argument::GasCoin, vec![coin]));
+    assert!(
+        cluster.live_version_hits() > 0.0,
+        "repeated simulations must reuse live versions before deletion"
+    );
     let merge = cluster.transaction(builder.finish()).await;
     cluster.execute(&merge).await;
 

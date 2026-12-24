@@ -122,9 +122,8 @@ impl SimulationMetrics {
             prefetch_misses: register_histogram_with_registry!(
                 "kv_rpc_simulate_prefetch_misses",
                 "Objects whose version a SimulateTransaction request's simulation looked up and \
-                 found in no cache of the request, per request that took a snapshot. Each such \
-                 look-up blocks on a BigTable read, unless an earlier read failed. The prefetch \
-                 hit rate is hits / (hits + misses).",
+                 found in no cache of the request, per request that took a snapshot. The shared \
+                 version cache can answer a miss. The prefetch hit rate is hits / (hits + misses).",
                 READ_BUCKETS.to_vec(),
                 registry,
             )
@@ -140,7 +139,7 @@ impl SimulationMetrics {
             blocking_reads: register_histogram_with_registry!(
                 "kv_rpc_simulate_blocking_reads",
                 "BigTable reads that blocked a SimulateTransaction request's thread while its \
-                 simulation ran, each for a round trip, per request that took a snapshot.",
+                 simulation ran, per request that took a snapshot.",
                 READ_BUCKETS.to_vec(),
                 registry,
             )

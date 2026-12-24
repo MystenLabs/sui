@@ -12,7 +12,46 @@ service WatermarkService {
   // empty. Each later response holds only the pipelines that advanced since the previous response.
   // The stream ends when the server shuts down.
   rpc SubscribeWatermarks(SubscribeWatermarksRequest) returns (stream SubscribeWatermarksResponse);
+
+  // The first response is a full snapshot including the object-version pipeline. Later responses
+  // carry only advances. Apply each response's coverage before exposing its watermarks.
+  rpc SubscribeObjectVersions(SubscribeObjectVersionsRequest) returns (stream SubscribeObjectVersionsResponse);
 }
+
+message SubscribeObjectVersionsRequest {
+  // Both identity fields are required. The digest is the full 32-byte genesis checkpoint digest.
+  optional bytes chain_genesis_digest = 1;
+  optional uint32 index_schema_version = 2;
+  // Last applied object-version checkpoint. Omit for a reset. A writer behind it
+  // resets at its own durable height and continues streaming from there.
+  optional uint64 resume_after = 3;
+}
+
+message SubscribeObjectVersionsResponse {
+  repeated PipelineWatermark watermarks = 1;
+  // Exactly one is required. A change or reset ends at the included object-version watermark.
+  oneof coverage {
+    ObjectVersionChanges changes = 2;
+    ObjectVersionReset reset = 3;
+    NoVersionAdvance no_version_advance = 4;
+  }
+}
+
+message ObjectVersionChanges {
+  optional uint64 from_exclusive = 1;
+  optional uint64 through_inclusive = 2;
+  // All IDs with a version row in this interval, concatenated at 32 bytes each. Empty is valid;
+  // absent is not. Order and duplicates are immaterial.
+  optional bytes packed_ids = 3;
+}
+
+// Discard continuity with the previous cursor before accepting this baseline.
+message ObjectVersionReset {
+  optional uint64 through_inclusive = 1;
+}
+
+// The version watermark matches resume_after or did not advance since the preceding response.
+message NoVersionAdvance {}
 
 message SubscribeWatermarksRequest {}
 

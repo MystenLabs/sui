@@ -142,6 +142,8 @@ pub struct OffchainCluster {
     /// The address the second kv-rpc server is listening on, when
     /// `OffchainClusterConfig::kv_rpc_with_read_cache` is set.
     kv_rpc_with_read_cache_listen_address: Option<SocketAddr>,
+    /// A simulation replica following the local indexer's combined watermark stream.
+    kv_rpc_with_version_cache_listen_address: Option<SocketAddr>,
 
     /// Read access to BigTable.
     bigtable_client: BigTableClient,
@@ -196,6 +198,9 @@ pub struct OffchainClusterConfig {
     /// from `kv_rpc_config`, whose own `bigtable_read_cache` applies to the first server only, so
     /// a test can send one request to both and compare the answers.
     pub kv_rpc_with_read_cache: Option<ReadCacheConfig>,
+    /// Run a third replica with the same read cache as `kv_rpc_with_read_cache` and
+    /// this budget for simulation versions. Its metrics use the cluster's registry.
+    pub kv_rpc_version_cache_bytes: Option<usize>,
 }
 
 impl FullCluster {
@@ -429,6 +434,7 @@ impl OffchainCluster {
             bt_pipeline_layer,
             kv_rpc_plaintext_listener,
             kv_rpc_with_read_cache,
+            kv_rpc_version_cache_bytes,
         }: OffchainClusterConfig,
         registry: &prometheus::Registry,
     ) -> anyhow::Result<Self> {
@@ -451,6 +457,13 @@ impl OffchainCluster {
             let port = get_available_port();
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
             (address, read_cache)
+        });
+
+        let kv_rpc_with_version_cache = kv_rpc_version_cache_bytes.map(|bytes| {
+            (
+                SocketAddr::from((Ipv4Addr::LOCALHOST, get_available_port())),
+                bytes,
+            )
         });
 
         let database = TempDb::new().context("Failed to create database")?;
@@ -515,6 +528,7 @@ impl OffchainCluster {
                 kv_rpc_address,
                 kv_rpc_plaintext_address,
                 kv_rpc_with_read_cache,
+                kv_rpc_with_version_cache,
                 kv_rpc_config,
                 bt_pipeline_layer,
                 registry,
@@ -558,6 +572,8 @@ impl OffchainCluster {
             kv_rpc_listen_address: kv_rpc_address,
             kv_rpc_plaintext_listen_address: kv_rpc_plaintext_address,
             kv_rpc_with_read_cache_listen_address,
+            kv_rpc_with_version_cache_listen_address: kv_rpc_with_version_cache
+                .map(|(address, _)| address),
             bigtable_client,
             db,
             pipelines,
@@ -603,6 +619,11 @@ impl OffchainCluster {
     /// `OffchainClusterConfig::kv_rpc_with_read_cache` was set.
     pub fn kv_rpc_with_read_cache_url(&self) -> Option<Url> {
         let address = self.kv_rpc_with_read_cache_listen_address?;
+        Some(Url::parse(&format!("http://{address}/")).expect("Failed to parse RPC URL"))
+    }
+
+    pub fn kv_rpc_with_version_cache_url(&self) -> Option<Url> {
+        let address = self.kv_rpc_with_version_cache_listen_address?;
         Some(Url::parse(&format!("http://{address}/")).expect("Failed to parse RPC URL"))
     }
 
@@ -808,7 +829,9 @@ impl OffchainCluster {
     /// least the given `checkpoint`, or the `timeout` is reached (an error). kv-rpc refreshes those
     /// watermarks in the background, so the height can trail the BigTable watermark rows.
     pub async fn wait_for_kv_rpc(&self, checkpoint: u64, timeout: Duration) -> Result<(), Elapsed> {
-        let urls = std::iter::once(self.kv_rpc_url()).chain(self.kv_rpc_with_read_cache_url());
+        let urls = std::iter::once(self.kv_rpc_url())
+            .chain(self.kv_rpc_with_read_cache_url())
+            .chain(self.kv_rpc_with_version_cache_url());
         tokio::time::timeout(timeout, async move {
             // No server's height goes down here, so waiting for one server after another ends
             // with every server at `checkpoint`.
@@ -864,6 +887,7 @@ impl Default for OffchainClusterConfig {
             bt_pipeline_layer: PipelineLayer::default(),
             kv_rpc_plaintext_listener: false,
             kv_rpc_with_read_cache: None,
+            kv_rpc_version_cache_bytes: None,
         }
     }
 }
@@ -975,6 +999,7 @@ async fn start_archival(
     kv_rpc_address: SocketAddr,
     kv_rpc_plaintext_address: Option<SocketAddr>,
     kv_rpc_with_read_cache: Option<(SocketAddr, ReadCacheConfig)>,
+    kv_rpc_with_version_cache: Option<(SocketAddr, usize)>,
     kv_rpc_config: KvRpcConfig,
     bt_pipeline_layer: PipelineLayer,
     registry: &prometheus::Registry,
@@ -1018,7 +1043,10 @@ async fn start_archival(
         client_args,
         BtIngestionConfig::default(),
         CommitterConfig::default(),
-        BtIndexerConfig::default(),
+        BtIndexerConfig {
+            enable_object_version_stream: kv_rpc_with_version_cache.is_some(),
+            ..Default::default()
+        },
         bt_pipeline_layer,
         // Run the alpha pipelines too: kv-rpc reads the v2 bitmap tables, and tests can enable
         // the reads the other alpha pipelines back.
@@ -1028,6 +1056,25 @@ async fn start_archival(
     )
     .await
     .context("Failed to create BigTable indexer")?;
+
+    let writer = if let Some((address, bytes)) = kv_rpc_with_version_cache {
+        let (_, cache) = kv_rpc_with_read_cache
+            .as_ref()
+            .context("version replica requires a read cache")?;
+        let writer_address = SocketAddr::from((Ipv4Addr::LOCALHOST, get_available_port()));
+        let config = KvRpcConfig {
+            bigtable_read_cache: Some(*cache),
+            simulate_transaction_version_cache_bytes: Some(bytes),
+            indexer_urls: Some(vec![format!("http://{writer_address}")]),
+            ..kv_rpc_config.clone()
+        };
+        config.validate()?;
+        let rpc =
+            sui_kvstore::rpc::start_rpc(writer_address, Default::default(), &bt_indexer).await?;
+        Some((address, config, rpc))
+    } else {
+        None
+    };
 
     // Use the BigTable wrapper, not the raw framework indexer, so bitmap
     // committer background tasks are supervised for the duration of the test.
@@ -1074,6 +1121,7 @@ async fn start_archival(
             kv_rpc_config.read_cache(),
             kv_rpc_address,
             kv_rpc_plaintext_address,
+            None,
         )
         .await?,
     );
@@ -1086,9 +1134,26 @@ async fn start_archival(
                 read_cache,
                 address,
                 None,
+                None,
             )
             .await
             .context("Failed to start the second kv-rpc, which has a read cache")?,
+        );
+    }
+
+    if let Some((address, config, writer)) = writer {
+        service = service.merge(writer).merge(
+            start_kv_rpc(
+                emulator.host(),
+                chain_id,
+                &config,
+                config.read_cache(),
+                address,
+                None,
+                Some(registry.clone()),
+            )
+            .await
+            .context("Failed to start kv-rpc with streamed version caching")?,
         );
     }
 
@@ -1106,6 +1171,7 @@ async fn start_kv_rpc(
     read_cache: ReadCacheConfig,
     address: SocketAddr,
     plaintext_address: Option<SocketAddr>,
+    metrics_registry: Option<prometheus::Registry>,
 ) -> anyhow::Result<Service> {
     // The indexer writes both bitmap schemas; kv-rpc reads the v2 tables.
     let mut ledger_history = kv_rpc_config.ledger_history();
@@ -1141,6 +1207,7 @@ async fn start_kv_rpc(
             address,
             sui_kv_rpc::ServerConfig {
                 plaintext_address,
+                metrics_registry,
                 execute_transaction,
                 simulate_transaction,
                 ..Default::default()

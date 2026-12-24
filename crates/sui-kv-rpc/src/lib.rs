@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::Context as _;
 use prometheus::HistogramVec;
@@ -62,6 +63,7 @@ mod simulate;
 mod transaction_checks;
 mod transaction_driver;
 mod v2;
+mod version_cache;
 
 use admission::AdmissionLayer;
 pub use admission::X_SUI_MIN_CHECKPOINT;
@@ -308,6 +310,8 @@ pub struct KvRpcServer {
     /// A `watch` channel so a monotonic read can await a refresh rather than poll for one.
     cache: Arc<watch::Sender<Option<ServedWatermarks>>>,
     watermark_source: WatermarkSource,
+    // Every subscription and listener shares the same applied version frontier.
+    version_streams: Arc<OnceLock<indexer_streams::VersionStreams>>,
     watermark_poller: Option<Arc<sui_futures::task::TaskGuard<()>>>,
     read_cache_uses_progress: bool,
     package_resolver: PackageResolver,
@@ -630,6 +634,18 @@ impl KvRpcServer {
     ) -> anyhow::Result<Self> {
         ledger_history.validate()?;
 
+        if let WatermarkSource::ObjectVersionStreams {
+            urls,
+            capacity_bytes,
+        } = &watermark_source
+        {
+            indexer_streams::validate_version_streams(
+                urls,
+                *capacity_bytes,
+                &read_cache,
+                alpha_features,
+            )?;
+        }
         let cache = Arc::new(watch::Sender::<Option<ServedWatermarks>>::new(None));
         let mut client = client.with_read_cache(read_cache.capacity_bytes);
         let read_cache_uses_progress = read_cache.capacity_bytes > 0 && read_cache.consistent_reads;
@@ -650,6 +666,7 @@ impl KvRpcServer {
             served_pipelines: ServedPipelines::new(ledger_history.bitmap_schema(), alpha_features),
             cache,
             watermark_source,
+            version_streams: Arc::default(),
             watermark_poller: None,
             read_cache_uses_progress,
             package_resolver,
@@ -728,12 +745,29 @@ impl KvRpcServer {
     ) -> anyhow::Result<sui_futures::service::Service> {
         use sui_rpc_api::{RpcMetrics, grpc_method_paths_from_file_descriptor_sets};
 
+        let registry = config.metrics_registry.unwrap_or_default();
         // Started before the listeners, so that an invalid indexer URL fails startup before any
         // address is bound.
         let indexer_streams = match &self.watermark_source {
             WatermarkSource::Bigtable => None,
             WatermarkSource::IndexerStreams(indexer_urls) => {
                 Some(indexer_streams::follow(&self, indexer_urls)?)
+            }
+            WatermarkSource::ObjectVersionStreams {
+                urls,
+                capacity_bytes,
+            } => {
+                anyhow::ensure!(
+                    config.simulate_transaction.is_some(),
+                    "simulation version cache requires SimulateTransaction"
+                );
+                self.version_streams
+                    .set(indexer_streams::VersionStreams::new(
+                        *capacity_bytes,
+                        &registry,
+                    )?)
+                    .map_err(|_| anyhow::anyhow!("object version follower already started"))?;
+                Some(indexer_streams::VersionStreams::follow(&self, urls)?)
             }
         };
 
@@ -748,7 +782,6 @@ impl KvRpcServer {
             sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
         ];
 
-        let registry = config.metrics_registry.unwrap_or_default();
         let grpc_method_allowlist = Arc::new(grpc_method_paths_from_file_descriptor_sets(
             &file_descriptor_sets,
         )?);

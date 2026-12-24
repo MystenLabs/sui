@@ -32,6 +32,14 @@ use tonic::transport::server::TcpIncoming;
 use tonic_health::ServingStatus;
 use tracing::info;
 
+use crate::BigTableIndexer;
+use crate::readiness::ReadinessArgs;
+use crate::readiness::wait_until_caught_up;
+use crate::rpc::proto::FILE_DESCRIPTOR_SET;
+use crate::rpc::proto::v1alpha::watermark_service_server::WatermarkServiceServer;
+use crate::rpc::watermark_service::WatermarkService;
+use crate::streamed_watermarks;
+
 /// Service name the gRPC health protocol uses for the overall health of the server.
 const OVERALL_HEALTH_SERVICE_NAME: &str = "";
 
@@ -44,6 +52,12 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// indefinitely.
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A connected client can acknowledge pings while refusing to drain a response body. Its
+/// flow-control window may prevent tonic from polling the stream to observe cancellation.
+/// This bounds the server's wait, not the lifetime of tonic's per-connection tasks.
+/// The indexer runtime exits after shutdown, dropping any tasks still blocked on I/O.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct RpcArgs {
     /// Address to serve the kvstore gRPC API on: health checks that report ready once this
@@ -51,6 +65,55 @@ pub struct RpcArgs {
     /// and readiness is not tracked.
     #[arg(long)]
     pub rpc_listen_address: Option<SocketAddr>,
+}
+
+/// Start the indexer's gRPC service. Readiness and both subscriptions use the same
+/// startup rows and durable pipeline progress.
+pub async fn start_rpc(
+    rpc_listen_address: SocketAddr,
+    readiness_args: ReadinessArgs,
+    indexer: &BigTableIndexer,
+) -> anyhow::Result<Service> {
+    let mut stored_watermark_client = indexer.indexer.store().client();
+    let pipeline_tasks = indexer.pipeline_tasks().to_vec();
+    let watermark_keys: Vec<&str> = pipeline_tasks.iter().map(String::as_str).collect();
+    let startup_watermarks = stored_watermark_client
+        .get_pipeline_watermarks(&watermark_keys)
+        .await
+        .context("Failed to read stored pipeline watermarks")?;
+    let (peer_watermarks, peer_watermarks_handle) =
+        streamed_watermarks::follow(&readiness_args.peer_urls)?;
+
+    let durable_progress = indexer.durable_progress();
+    let rpc_service = RpcService::new(rpc_listen_address);
+    let progress = durable_progress.subscribe();
+    let shutdown = rpc_service.shutdown_token();
+    let (watermark_service, watermark_relay) = match indexer.object_version_updates.clone() {
+        Some(updates) => WatermarkService::new_with_object_versions(
+            &startup_watermarks,
+            progress,
+            shutdown,
+            updates,
+            stored_watermark_client,
+        ),
+        None => WatermarkService::new(&startup_watermarks, progress, shutdown),
+    };
+    let caught_up = wait_until_caught_up(
+        pipeline_tasks,
+        durable_progress.subscribe(),
+        startup_watermarks,
+        peer_watermarks,
+        readiness_args.readiness_max_lag_ms,
+    );
+    let rpc_handle = rpc_service
+        .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
+        .add_service(WatermarkServiceServer::new(watermark_service))
+        .run(caught_up)
+        .await?;
+
+    Ok(rpc_handle
+        .attach(watermark_relay)
+        .attach(peer_watermarks_handle))
 }
 
 /// Sets up the kvstore gRPC server: registered services, reflection, and health checks.
@@ -208,6 +271,7 @@ impl RpcService {
         });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let draining = shutdown.clone();
         let service = Service::new()
             .with_shutdown_signal(async move {
                 shutdown.cancel();
@@ -219,15 +283,23 @@ impl RpcService {
                 let _ = shutdown_tx.send(());
             })
             .spawn(async move {
-                Server::builder()
+                let server = Server::builder()
                     .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
                     .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
                     .add_routes(routes)
                     .serve_with_incoming_shutdown(incoming, async move {
                         let _ = shutdown_rx.await;
-                    })
-                    .await
-                    .context("kvstore gRPC server failed")
+                    });
+                tokio::select! {
+                    result = server => result.context("kvstore gRPC server failed"),
+                    _ = async {
+                        draining.cancelled().await;
+                        tokio::time::sleep(DRAIN_TIMEOUT).await;
+                    } => {
+                        tracing::warn!("Timed out draining kvstore gRPC streams");
+                        Ok(())
+                    }
+                }
             })
             .attach(readiness);
 

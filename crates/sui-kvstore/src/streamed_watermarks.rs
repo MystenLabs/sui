@@ -29,7 +29,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an attempt to subscribe to an instance may take, from connecting until its first
 /// response, before it counts as failed.
-const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Time between HTTP/2 pings on a connection to an instance. An instance that disappears without
 /// closing the connection (for example when its node fails) stops acknowledging them.
@@ -85,7 +85,7 @@ pub fn follow(urls: &[String]) -> anyhow::Result<(watch::Receiver<StreamedWaterm
 /// The endpoint for the kvstore instance at `url`. Instances are reached over plaintext HTTP/2, so
 /// `url` must be an `http://` URL with a host; anything else would fail on every attempt to
 /// connect.
-fn instance_endpoint(url: &str) -> anyhow::Result<Endpoint> {
+pub fn instance_endpoint(url: &str) -> anyhow::Result<Endpoint> {
     let endpoint = Endpoint::from_shared(url.to_string())?;
     let uri = endpoint.uri();
     anyhow::ensure!(

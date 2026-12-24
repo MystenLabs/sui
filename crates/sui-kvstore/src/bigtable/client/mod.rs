@@ -754,19 +754,24 @@ impl BigTableClient {
         if !predicate_matched {
             return Ok(true);
         }
+        Ok(self.pipeline_chain_id(pipeline).await? == chain_id)
+    }
+
+    /// Read the identity verified by the processor before it writes any rows.
+    pub(crate) async fn pipeline_chain_id(&mut self, pipeline: &str) -> Result<[u8; 32]> {
+        use tables::watermarks::col;
         let row = self.get_pipeline_watermark_rows(pipeline).await?;
         let cell = row
             .iter()
             .find_map(|(c, v)| (c.as_ref() == col::CHAIN_ID.as_bytes()).then_some(v))
-            .context("chain_id missing after CAS reported it present")?;
-        let stored: [u8; 32] = cell.as_ref().try_into().map_err(|_| {
+            .context("no stored pipeline chain_id")?;
+        cell.as_ref().try_into().map_err(|_| {
             anyhow::anyhow!(
                 "`{}` column has unexpected length {} (expected 32)",
                 col::CHAIN_ID,
                 cell.len()
             )
-        })?;
-        Ok(stored == chain_id)
+        })
     }
 
     /// Create the row for a pipeline iff no schema-version cell exists yet. Used by

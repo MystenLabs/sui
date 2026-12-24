@@ -502,7 +502,7 @@ impl RequestCounts {
             .len() as u64
     }
 
-    /// The reads that blocked the request's thread while it ran, each for a BigTable round trip.
+    /// Logical BigTable reads that blocked the request's thread while it ran.
     pub(crate) fn blocking(&self) -> u64 {
         self.blocking.load(Ordering::Relaxed)
     }
@@ -690,7 +690,10 @@ impl BlockingSnapshot<'_> {
     }
 
     /// `id`'s version and status at the end of C.
-    fn version_at_checkpoint(&self, id: ObjectID) -> Result<VersionAtCheckpoint, Poisoned> {
+    pub(super) fn version_at_checkpoint(
+        &self,
+        id: ObjectID,
+    ) -> Result<VersionAtCheckpoint, Poisoned> {
         let inner = self.inner;
         if let Some(version) = inner
             .versions

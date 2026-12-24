@@ -178,6 +178,10 @@ impl BigTableStore {
         }
     }
 
+    pub(crate) fn client(&self) -> BigTableClient {
+        self.client.clone()
+    }
+
     /// Per pipeline, the highest committer watermark through which this process's data rows are
     /// durable. Entries are recorded before the watermark row itself is written.
     pub fn durable_progress(&self) -> DurableProgress {

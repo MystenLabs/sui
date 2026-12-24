@@ -4,6 +4,9 @@
 //! Sets the watermarks a replica serves from the `WatermarkService` streams of kvstore indexers,
 //! without reading Bigtable's watermark rows.
 //!
+//! With the simulation version cache enabled, [`combined`] follows every writer and applies
+//! coverage to a shared frontier before publishing the corresponding watermarks.
+//!
 //! Every kvstore indexer writes the same Bigtable instance, and a durable watermark that any of
 //! them reports for a pipeline means that pipeline's rows up to it are in the cluster that indexer
 //! writes to. So each pipeline counts with the highest watermark any indexer has reported
@@ -40,6 +43,36 @@ use tracing::warn;
 
 use crate::KvRpcServer;
 
+mod combined;
+
+pub(crate) use combined::VersionStreams;
+
+pub(crate) fn validate_version_streams(
+    urls: &[String],
+    capacity_bytes: usize,
+    cache: &crate::ReadCacheConfig,
+    features: crate::AlphaFeatures,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !urls.is_empty(),
+        "simulation version cache requires indexer-urls"
+    );
+    anyhow::ensure!(
+        features.objects_v2,
+        "simulation version cache requires enable-objects-v2"
+    );
+    anyhow::ensure!(
+        cache.capacity_bytes > 0 && cache.consistent_reads,
+        "simulation version cache requires nonzero bigtable-read-cache.capacity-bytes and consistent-reads"
+    );
+    anyhow::ensure!(
+        capacity_bytes >= crate::version_cache::MIN_CAPACITY_BYTES,
+        "simulate-transaction-version-cache-bytes must be at least {} when enabled",
+        crate::version_cache::MIN_CAPACITY_BYTES,
+    );
+    Ok(())
+}
+
 /// Minimum time between log lines naming the served pipelines that no indexer has streamed a
 /// watermark for.
 const MISSING_PIPELINES_LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -55,6 +88,12 @@ pub enum WatermarkSource {
     /// watermark rows are never read, even while every stream is down. The replica must read from
     /// the Bigtable cluster the indexers write to.
     IndexerStreams(Vec<String>),
+
+    /// Follow every writer's combined durable watermarks and object-version changes concurrently.
+    ObjectVersionStreams {
+        urls: Vec<String>,
+        capacity_bytes: usize,
+    },
 }
 
 /// Follow the indexers at `indexer_urls` and publish the watermarks their streams support to

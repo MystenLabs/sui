@@ -44,6 +44,9 @@ pub struct IndexerConfig {
     pub ingestion: IngestionConfig,
     pub committer: CommitterLayer,
     pub pipeline: PipelineLayer,
+    /// Stream changed object IDs with durable watermarks. Requires `--rpc-listen-address`,
+    /// the main object-version pipeline, and readers and writers using the same Bigtable cluster.
+    pub enable_object_version_stream: bool,
     /// Global rate limit (rows per second) shared across all pipelines.
     pub total_max_rows_per_second: Option<u64>,
     /// Default per-pipeline rate limit (rows per second).
@@ -79,6 +82,7 @@ impl Default for IndexerConfig {
             ingestion: IngestionConfig::default(),
             committer: CommitterLayer::default(),
             pipeline: PipelineLayer::default(),
+            enable_object_version_stream: false,
             total_max_rows_per_second: None,
             max_rows_per_second: None,
             bigtable_connection_pool_size: None,

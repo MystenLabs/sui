@@ -41,6 +41,7 @@ pub use crate::bigtable::client::CheckpointSpan;
 pub use crate::object_status::ObjectStatus;
 use crate::rate_limiter::CompositeRateLimiter;
 use crate::rate_limiter::RateLimiter;
+use crate::rpc::watermark_service::ObjectVersionUpdates;
 use crate::store::BigTableStoreRuntimeBuilder;
 use sui_protocol_config::Chain;
 use sui_types::balance_change::BalanceChange;
@@ -227,9 +228,7 @@ pub struct BigTableIndexer {
     /// indexer's Service by [`Self::run`] so bitmap committer tasks are
     /// supervised for panic propagation and coordinated shutdown.
     store_service: Service,
-    /// Per pipeline, the highest committer watermark through which this process's data rows are
-    /// durable.
-    durable_progress: DurableProgress,
+    object_version_updates: Option<ObjectVersionUpdates>,
     /// Watermark row key of every enabled pipeline, as recorded by `init_watermark` during
     /// pipeline registration.
     pipeline_tasks: Vec<String>,
@@ -612,6 +611,10 @@ impl BigTableIndexer {
             )) as ArcStreamingClient
         });
         let latest_checkpoint_at_startup = ingestion_client.latest_checkpoint_number().await?;
+        let object_version_updates = config
+            .enable_object_version_stream
+            .then(|| ObjectVersionUpdates::new(registry))
+            .transpose()?;
         let min_cohort_boundary = ingestion_config.min_cohort_boundary;
         let store = BigTableStore::new(client, latest_checkpoint_at_startup);
         let mut indexer = Indexer::with_ingestion_clients(
@@ -881,7 +884,9 @@ impl BigTableIndexer {
             indexer
                 .concurrent_pipeline(
                     BigTableHandler::new(
-                        ObjectVersionsByCheckpointPipeline,
+                        ObjectVersionsByCheckpointPipeline {
+                            updates: object_version_updates.clone(),
+                        },
                         &pipeline.object_versions_by_checkpoint,
                         build_rate_limiter(
                             pipeline.object_versions_by_checkpoint.max_rows_per_second,
@@ -925,12 +930,20 @@ impl BigTableIndexer {
                 )
                 .await?;
         }
+        let pipeline_tasks = store.pipeline_tasks();
+        anyhow::ensure!(
+            !config.enable_object_version_stream
+                || pipeline_tasks
+                    .iter()
+                    .any(|key| key == OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
+            "`enable-object-version-stream` requires the main `{OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE}` pipeline"
+        );
         store.finalize_backfill_through(latest_checkpoint_at_startup, min_cohort_boundary);
         Ok(Self {
             indexer,
             store_service: store_runtime_builder.into_service(),
-            durable_progress: store.durable_progress(),
-            pipeline_tasks: store.pipeline_tasks(),
+            object_version_updates,
+            pipeline_tasks,
         })
     }
 
@@ -949,7 +962,7 @@ impl BigTableIndexer {
     /// durable, recorded before the watermark row itself is written. Subscribers observe each
     /// pipeline's entry as it advances.
     pub fn durable_progress(&self) -> DurableProgress {
-        self.durable_progress.clone()
+        self.indexer.store().durable_progress()
     }
 
     /// Run the indexer and return a composed [`Service`] that supervises

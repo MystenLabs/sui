@@ -932,6 +932,14 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulate_transaction_package_cache_bytes: Option<u64>,
 
+    /// Separate memory budget for simulation version answers and recent change history.
+    /// Zero or unset disables it. Requires simulation, a nonzero consistent Bigtable read
+    /// cache and `indexer-urls`. Enable `enable-object-version-stream` on the writers.
+    /// All writers must index the same complete, immutable history. Disable and clear
+    /// affected caches before a rewind, repair, or change of chain or index semantics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulate_transaction_version_cache_bytes: Option<usize>,
+
     /// Whether a `SimulateTransaction` request reads the objects and packages that it names
     /// concurrently, before its simulation runs, instead of one at a time as the simulation needs
     /// them. Turning it off changes no answer, only how long a request takes and which BigTable
@@ -964,8 +972,9 @@ pub struct KvRpcConfig {
     /// gRPC URLs of kvstore indexers (for example `http://kvstore-1-grpc:7001`, the address an
     /// indexer serves with `--rpc-listen-address`) whose watermark streams set the checkpoint this
     /// instance serves. Each must be a plaintext `http://` URL with a host; startup fails
-    /// otherwise. When the list is not empty, each pipeline counts with the highest watermark
-    /// any indexer has streamed for it, and each method is served up to the lowest of those
+    /// otherwise. Follow every indexer concurrently. When `simulate-transaction-version-cache-bytes`
+    /// is enabled, apply changes from any writer covering the next checkpoint before advancing
+    /// version progress. Each method is served up to the lowest of the highest durable watermarks
     /// across the served pipelines it reads. Bigtable's watermark rows are then never read: while
     /// every stream is down, the served watermarks keep their last values until a stream delivers
     /// again. Unset or empty polls Bigtable's watermark rows instead.
@@ -1212,7 +1221,18 @@ impl KvRpcConfig {
     /// indexers in `indexer-urls` when it lists any, else Bigtable's watermark rows.
     pub fn watermark_source(&self) -> WatermarkSource {
         match self.indexer_urls.as_deref() {
-            Some(urls) if !urls.is_empty() => WatermarkSource::IndexerStreams(urls.to_vec()),
+            Some(urls) if !urls.is_empty() => {
+                match self
+                    .simulate_transaction_version_cache_bytes
+                    .unwrap_or_default()
+                {
+                    0 => WatermarkSource::IndexerStreams(urls.to_vec()),
+                    capacity_bytes => WatermarkSource::ObjectVersionStreams {
+                        urls: urls.to_vec(),
+                        capacity_bytes,
+                    },
+                }
+            }
             _ => WatermarkSource::Bigtable,
         }
     }
@@ -1260,6 +1280,21 @@ impl KvRpcConfig {
         );
         self.read_rows_retry().validate(self.channel_timeout())?;
         self.pool_config().validate()?;
+        if let Some(bytes) = self
+            .simulate_transaction_version_cache_bytes
+            .filter(|n| *n > 0)
+        {
+            anyhow::ensure!(
+                self.enable_simulate_transaction(),
+                "simulate-transaction-version-cache-bytes requires enable-simulate-transaction"
+            );
+            crate::indexer_streams::validate_version_streams(
+                self.indexer_urls.as_deref().unwrap_or_default(),
+                bytes,
+                &self.read_cache(),
+                self.alpha_features(),
+            )?;
+        }
         let stages = self.stages();
         for stage in [
             PipelineStage::TxSeqDigest,
@@ -1945,6 +1980,62 @@ enable-experimental-query-apis: false
 "#;
         let cfg: KvRpcConfig = serde_yaml::from_str(yaml).expect("stale key must not hard-fail");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn simulation_version_cache_requires_streamed_consistent_reads() {
+        let mut cfg: KvRpcConfig = toml::from_str(
+            r#"
+            enable-simulate-transaction = true
+            enable-objects-v2 = true
+            simulate-transaction-version-cache-bytes = 1048576
+            indexer-urls = ["http://writer:7001"]
+            [bigtable-read-cache]
+            consistent-reads = true
+            capacity-bytes = 1048576
+        "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(matches!(
+            cfg.watermark_source(),
+            WatermarkSource::ObjectVersionStreams {
+                capacity_bytes: 1048576,
+                ..
+            }
+        ));
+        for invalid in [
+            KvRpcConfig {
+                indexer_urls: None,
+                ..cfg.clone()
+            },
+            KvRpcConfig {
+                enable_objects_v2: Some(false),
+                ..cfg.clone()
+            },
+            KvRpcConfig {
+                enable_simulate_transaction: Some(false),
+                ..cfg.clone()
+            },
+            KvRpcConfig {
+                simulate_transaction_version_cache_bytes: Some(1),
+                ..cfg.clone()
+            },
+            KvRpcConfig {
+                bigtable_read_cache: None,
+                ..cfg.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+        cfg.bigtable_read_cache.as_mut().unwrap().consistent_reads = false;
+        assert!(cfg.validate().is_err());
+        cfg.simulate_transaction_version_cache_bytes = Some(0);
+        cfg.validate().unwrap();
+        assert!(matches!(
+            cfg.watermark_source(),
+            WatermarkSource::IndexerStreams(_)
+        ));
     }
 
     #[test]

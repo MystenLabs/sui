@@ -59,7 +59,6 @@ const EPOCH_DURATION_MS: u64 = 600_000;
 const READ_CACHE: ReadCacheConfig = ReadCacheConfig {
     capacity_bytes: 64 << 20,
     consistent_reads: true,
-    disk: None,
 };
 
 /// Every field of an executed transaction. It names `objects.objects` rather than `objects`,

@@ -112,7 +112,13 @@ impl TransactionExecutionService for KvRpcServer {
             .into());
         }
         let served = ServedHeight::of(&request);
-        let client = self.limited_client("SimulateTransaction", served.as_ref().ok().copied());
+        let client = self
+            .limited_client("SimulateTransaction", served.as_ref().ok().copied())
+            .with_version_cache(
+                self.version_streams
+                    .get()
+                    .map(|streams| streams.cache.clone()),
+            );
         let client_protocol_version = sui_rpc_api::client_protocol_version(request.metadata());
         simulation
             .simulate(

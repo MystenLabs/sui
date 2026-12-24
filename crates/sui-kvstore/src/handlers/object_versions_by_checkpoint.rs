@@ -14,11 +14,15 @@ use crate::bigtable::proto::bigtable::v2::mutate_rows_request::Entry;
 use crate::handlers::BigTableProcessor;
 use crate::object_status::ObjectStatus;
 use crate::object_status::removed_objects;
+use crate::rpc::watermark_service::ObjectVersionUpdates;
 use crate::tables;
 
 /// Pipeline that writes, for every object a checkpoint changes, the object's version and status
 /// at the end of that checkpoint to the `object_versions_by_checkpoint` table.
-pub struct ObjectVersionsByCheckpointPipeline;
+#[derive(Default)]
+pub struct ObjectVersionsByCheckpointPipeline {
+    pub(crate) updates: Option<ObjectVersionUpdates>,
+}
 
 #[async_trait::async_trait]
 impl Processor for ObjectVersionsByCheckpointPipeline {
@@ -41,6 +45,10 @@ impl Processor for ObjectVersionsByCheckpointPipeline {
             for (id, version, status) in removed_objects(&txn.effects) {
                 final_states.insert(id, (version, status));
             }
+        }
+
+        if let Some(updates) = &self.updates {
+            updates.stage(cp_sequence_number, final_states.keys());
         }
 
         Ok(final_states
@@ -131,10 +139,11 @@ mod tests {
         let second_lamport = cp1.transactions[1].effects.lamport_version();
         assert!(first_lamport < second_lamport);
 
-        let entries = ObjectVersionsByCheckpointPipeline
-            .process(&cp1)
-            .await
-            .unwrap();
+        let updates = ObjectVersionUpdates::new(&prometheus::Registry::new()).unwrap();
+        let pipeline = ObjectVersionsByCheckpointPipeline {
+            updates: Some(updates.clone()),
+        };
+        let entries = pipeline.process(&cp1).await.unwrap();
         let entry_count = entries.len();
         let rows = decode_entries(entries);
         assert_eq!(entry_count, rows.len(), "one row per object");
@@ -144,5 +153,9 @@ mod tests {
         assert_eq!(rows[&object(1)], (first_lamport, ObjectStatus::Deleted));
         assert_eq!(rows[&object(2)], (second_lamport, ObjectStatus::Wrapped));
         assert_eq!(rows[&object(3)], (second_lamport, ObjectStatus::Live));
+
+        let ids = updates.staged_ids(1);
+        assert_eq!(ids.len(), rows.len());
+        assert!(rows.keys().all(|(id, _)| ids.contains(id)));
     }
 }

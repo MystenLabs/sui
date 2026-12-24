@@ -84,6 +84,7 @@ use tokio::sync::Semaphore;
 
 use crate::pipeline::drain_in_task;
 use crate::pipeline::drain_in_task_until;
+use crate::version_cache::VersionCache;
 
 /// Stage label values for the permit timing metrics. `&'static str` so they
 /// satisfy `with_label_values` zero-allocation.
@@ -194,6 +195,7 @@ pub(crate) struct BigTableClient {
     inner: sui_kvstore::BigTableClient,
     limiter: Arc<Semaphore>,
     context: Arc<BigTableClientContext>,
+    version_cache: Option<Arc<VersionCache>>,
     /// Whether [`Self::get_objects_stream`], [`Self::get_objects`] and
     /// [`Self::get_latest_object`] read the `objects_v2` table rather than `objects`.
     objects_v2: bool,
@@ -243,7 +245,13 @@ impl BigTableClient {
                 ops_count: AtomicUsize::new(0),
             }),
             objects_v2: false,
+            version_cache: None,
         }
+    }
+
+    pub(crate) fn with_version_cache(mut self, cache: Option<Arc<VersionCache>>) -> Self {
+        self.version_cache = cache;
+        self
     }
 
     /// Read objects from the `objects_v2` table rather than `objects`, for a replica that
@@ -561,19 +569,25 @@ impl BigTableClient {
         .await
     }
 
-    /// The version and status `object_id` had at the end of `checkpoint`, from
-    /// the `object_versions_by_checkpoint` index. One single-row forward scan,
-    /// under one permit.
+    /// The version and status `object_id` had at the end of `checkpoint`. Both a
+    /// simulation cache hit and an index scan count as one logical read.
     pub(crate) async fn get_object_version_at_checkpoint(
         &self,
         object_id: ObjectID,
         checkpoint: CheckpointSequenceNumber,
     ) -> Result<Option<(SequenceNumber, ObjectStatus)>, RpcError> {
-        let mut inner = self.inner.clone();
-        self.call_gated(
-            stage::OBJECT_VERSIONS_BY_CHECKPOINT,
-            inner.get_object_version_at_checkpoint(object_id, checkpoint),
-        )
+        self.call_gated(stage::OBJECT_VERSIONS_BY_CHECKPOINT, async {
+            let scan = async {
+                self.inner
+                    .clone()
+                    .get_object_version_at_checkpoint(object_id, checkpoint)
+                    .await
+            };
+            match &self.version_cache {
+                Some(cache) => cache.get_or_load(object_id, checkpoint, scan).await,
+                None => scan.await,
+            }
+        })
         .await
     }
 
