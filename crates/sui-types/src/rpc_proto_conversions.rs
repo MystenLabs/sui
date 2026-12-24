@@ -421,6 +421,10 @@ impl From<crate::messages_checkpoint::CheckpointCommitment> for CheckpointCommit
                 message.digest = Some(digest.to_string());
                 CheckpointCommitmentKind::CheckpointArtifacts
             }
+            // TODO: Add a kind to the sui-rpc proto. Until then, readers must use the BCS summary.
+            crate::messages_checkpoint::CheckpointCommitment::PQCommittee(_) => {
+                CheckpointCommitmentKind::Unknown
+            }
         };
 
         message.set_kind(kind);
@@ -3959,6 +3963,22 @@ mod tests {
                 sui_sdk_types::UserSignature::from_bytes(signature.as_ref()).unwrap(),
             );
         }
+    }
+
+    #[test]
+    fn pq_committee_commitment_conversion() {
+        use crate::messages_checkpoint::{CheckpointCommitment as C, PQCommittee};
+        use sui_rpc::proto::sui::rpc::v2::checkpoint_commitment::CheckpointCommitmentKind;
+
+        let committee = PQCommittee {
+            public_keys: vec![None],
+            subcommittee_size: 1,
+            subcommittee_threshold: 1,
+        };
+        let proto = super::CheckpointCommitment::from(C::PQCommittee(committee.clone()));
+        assert_eq!(proto.kind(), CheckpointCommitmentKind::Unknown);
+        assert_eq!(proto.digest, None);
+        sui_sdk_types::CheckpointCommitment::try_from(C::PQCommittee(committee)).unwrap_err();
     }
 
     #[test]
