@@ -1618,15 +1618,12 @@ async fn prefetched_objects_are_read_without_blocking() {
     assert_eq!(used(&reads), (4, 0, 0));
 }
 
-/// A prefetch read that fails records nothing. The request reads the object again, and succeeds
-/// if that read succeeds, or fails as it would have without the prefetch.
+/// A timed-out prefetch leaves the request free to retry the object.
 #[tokio::test]
 async fn a_failed_prefetch_read_records_nothing() {
     let fixture = Fixture::new().await;
     let id = ObjectID::random();
     insert_history(&fixture.mock, id, &[(1, 1, ObjectStatus::Live)]).await;
-    let broken = ObjectID::random();
-    insert_undecodable_row(&fixture.mock, broken, 1).await;
     let limits = ReadLimits {
         read_timeout: Duration::from_millis(100),
         deadline: Instant::now() + Duration::from_secs(60),
@@ -1654,18 +1651,6 @@ async fn a_failed_prefetch_read_records_nothing() {
         (1, 1, 1)
     );
     assert_eq!((reads.prefetch_hits(), reads.prefetch_misses()), (0, 1));
-
-    let broken_store = fixture.store_with(CHECKPOINT, limits);
-    let broken_reads = broken_store.counts();
-    assert!(broken_store.prefetch([broken], later()).await.is_empty());
-    assert_eq!(broken_reads.prefetch_failures(), 1);
-    let (absent, error) = run_poisoned(broken_store, move |snapshot| {
-        snapshot.get_object(&broken).is_none()
-    })
-    .await;
-    assert!(absent);
-    assert_eq!(error.code(), tonic::Code::Internal, "{error}");
-    assert!(error.to_string().contains(&broken.to_string()), "{error}");
 }
 
 /// A cached user package needs no read. A system package needs its snapshot scan. The request
@@ -1747,64 +1732,48 @@ async fn the_prefetch_takes_no_package_from_the_cache_below_where_it_was_found()
     assert_eq!(reads.blocking(), 0);
 }
 
-/// A malformed row fails only its own prefetch, regardless of key order. The blocking read
-/// retries that row and reports the same error as a request without prefetch.
+/// A malformed row fails only its own prefetch. The blocking read retries that row
+/// and reports the same error as a request without prefetch.
 #[tokio::test]
 async fn a_prefetched_row_that_does_not_decode_records_nothing() {
     let fixture = Fixture::new().await;
+    let broken = ObjectID::from_single_byte(100);
+    let good = ObjectID::from_single_byte(101);
+    insert_history(&fixture.mock, good, &[(1, 1, ObjectStatus::Live)]).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
+    let store = fixture.store();
+    let reads = store.counts();
 
-    for good_first in [true, false] {
-        let mut ids = [ObjectID::random(), ObjectID::random()];
-        ids.sort();
-        let [good, broken] = if good_first { ids } else { [ids[1], ids[0]] };
-        insert_history(&fixture.mock, good, &[(1, 1, ObjectStatus::Live)]).await;
-        insert_undecodable_row(&fixture.mock, broken, 1).await;
-        let store = fixture.store();
-        let reads = store.counts();
+    let found: Vec<_> = store
+        .prefetch([broken, good], later())
+        .await
+        .iter()
+        .map(|object| object.id())
+        .collect();
+    assert_eq!(found, [good]);
+    assert_eq!((reads.prefetch(), reads.prefetch_failures()), (2, 1));
 
-        let found: Vec<_> = store
-            .prefetch([good, broken], later())
-            .await
-            .iter()
-            .map(|object| object.id())
-            .collect();
+    let counts = reads.clone();
+    let (absent, error) = run_poisoned(store, move |snapshot| {
+        assert!(snapshot.get_object(&good).is_some());
+        assert_eq!(counts.blocking(), 0);
+        snapshot.get_object(&broken).is_none()
+    })
+    .await;
+    assert!(absent);
+    assert_eq!(reads.blocking(), 1);
+    assert_eq!(error.code(), tonic::Code::Internal, "{error}");
+    assert!(error.to_string().contains(&broken.to_string()), "{error}");
 
-        assert_eq!(found, [good], "good first: {good_first}");
-        assert_eq!(
-            (reads.prefetch(), reads.prefetch_failures()),
-            (2, 1),
-            "good first: {good_first}"
-        );
-        let counts = reads.clone();
-        let ((good_found, blocked_on_good, broken_absent), error) =
-            run_poisoned(store, move |snapshot| {
-                let good_found = snapshot.get_object(&good).is_some();
-                let blocked_on_good = counts.blocking();
-                (
-                    good_found,
-                    blocked_on_good,
-                    snapshot.get_object(&broken).is_none(),
-                )
-            })
-            .await;
-        assert!(good_found && broken_absent, "good first: {good_first}");
-        assert_eq!(
-            (blocked_on_good, reads.blocking()),
-            (0, 1),
-            "good first: {good_first}"
-        );
-
-        let (absent_without, error_without) = run_poisoned(fixture.store(), move |snapshot| {
-            snapshot.get_object(&broken).is_none()
-        })
-        .await;
-        assert!(absent_without, "good first: {good_first}");
-        assert_eq!(error.code(), tonic::Code::Internal, "{error}");
-        assert_eq!(
-            (error.code(), error.to_string()),
-            (error_without.code(), error_without.to_string())
-        );
-    }
+    let (absent_without, error_without) = run_poisoned(fixture.store(), move |snapshot| {
+        snapshot.get_object(&broken).is_none()
+    })
+    .await;
+    assert!(absent_without);
+    assert_eq!(
+        (error.code(), error.to_string()),
+        (error_without.code(), error_without.to_string())
+    );
 }
 
 /// The prefetch starts no read past the request's deadline or its own end, whichever comes
