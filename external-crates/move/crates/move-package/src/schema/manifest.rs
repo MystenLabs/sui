@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, ops::Range, path::PathBuf, str::FromStr};
 
 use anyhow::ensure;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -34,6 +34,18 @@ pub type ModeName = String;
 pub type SystemDepName = String;
 
 pub type ConfigFilters = BTreeMap<String, LintLevel>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidDiagnosticFilter {
+    pub span: Range<usize>,
+    pub message: String,
+}
+
+struct ValidationError {
+    section: String,
+    name: String,
+    message: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticProfile {
@@ -107,7 +119,7 @@ impl DiagnosticFilterEntries {
         &self,
         prefix: FilterPrefix,
         known: &KnownDiagnosticFilters,
-    ) -> Vec<String> {
+    ) -> Vec<ValidationError> {
         let section = if prefix.is_none() {
             "warnings"
         } else {
@@ -141,7 +153,11 @@ impl DiagnosticFilterEntries {
                 } else {
                     "unknown lint filter".to_owned()
                 };
-                errors.push(format!("  [{section}{suffix}] {name:?}: {message}"));
+                errors.push(ValidationError {
+                    section: format!("{section}{suffix}"),
+                    name: name.to_owned(),
+                    message: format!("  [{section}{suffix}] {name:?}: {message}"),
+                });
             }
         }
         errors
@@ -149,21 +165,58 @@ impl DiagnosticFilterEntries {
 }
 
 impl DiagnosticConfig {
+    fn validation_errors(&self, known: &KnownDiagnosticFilters) -> Vec<ValidationError> {
+        let mut errors = self.warning_filters.validation_errors(None, known);
+        errors.extend(
+            self.lint_filters
+                .validation_errors(Some(DiagnosticAttribute::LINT_SYMBOL), known),
+        );
+        errors
+    }
+
+    /// Returns invalid filter names with byte ranges in the parsed `source` manifest.
+    pub fn invalid_filters(
+        &self,
+        source: &str,
+        known: &KnownDiagnosticFilters,
+    ) -> anyhow::Result<Vec<InvalidDiagnosticFilter>> {
+        let document = toml_edit::ImDocument::parse(source)?;
+        self.validation_errors(known)
+            .into_iter()
+            .map(|error| {
+                let table = error.section.split('.').try_fold(
+                    document.as_table() as &dyn toml_edit::TableLike,
+                    |table, part| table.get(part)?.as_table_like(),
+                );
+                let span = table
+                    .and_then(|table| table.get_key_value(&error.name))
+                    .and_then(|(key, _)| key.span())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing span for [{}] {}", error.section, error.name)
+                    })?;
+                Ok(InvalidDiagnosticFilter {
+                    span,
+                    message: error.message,
+                })
+            })
+            .collect()
+    }
+
     /// Resolves the selected profile and rejects invalid diagnostic names in any profile.
     pub fn resolve_for_profile(
         &self,
         profile: DiagnosticProfile,
         known: &KnownDiagnosticFilters,
     ) -> anyhow::Result<DiagnosticFilterSettings> {
-        let mut errors = self.warning_filters.validation_errors(None, known);
-        errors.extend(
-            self.lint_filters
-                .validation_errors(Some(DiagnosticAttribute::LINT_SYMBOL), known),
-        );
+        let errors = self.validation_errors(known);
         ensure!(
             errors.is_empty(),
             "invalid diagnostic filter names in Move.toml:\n{}",
-            errors.join("\n")
+            errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         let config_for_profile = |entries: &DiagnosticFilterEntries| {
             let config = entries
@@ -640,6 +693,28 @@ mod tests {
                     .to_string(),
                 "invalid diagnostic filter names in Move.toml:\n  [lints.test] \"public_entry\": unknown lint filter"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_filter_spans_cover_the_manifest_keys() {
+        let source = "# café\n[package]\nname = 'example'\n[warnings]\nabort_without_constant = 'warn'\n\"bad\\n\\\"warning\" = 'warn'\n[lints]\nbuild = { unused_variable = 'deny' }\n[lints.test]\nnot_a_lint = 'allow'";
+        let manifest: ParsedManifest = toml_edit::de::from_str(source).unwrap();
+        let config = DiagnosticConfig {
+            warning_filters: manifest.warnings,
+            lint_filters: manifest.lints,
+        };
+        let errors = config
+            .invalid_filters(source, &known_diagnostic_filters(Flavor::Core))
+            .unwrap();
+        assert_eq!(errors.len(), 4);
+        for (error, expected) in errors.iter().zip([
+            "abort_without_constant",
+            "\"bad\\n\\\"warning\"",
+            "unused_variable",
+            "not_a_lint",
+        ]) {
+            assert_eq!(&source[error.span.clone()], expected);
         }
     }
 

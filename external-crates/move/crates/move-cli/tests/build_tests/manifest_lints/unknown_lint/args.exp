@@ -1,3 +1,6 @@
 Command `build`:
-Error: invalid diagnostic filter names in Move.toml:
-  [lints] "not_a_lint": unknown lint filter
+Error: invalid diagnostic filter names in Move.toml
+  ┌─ Move.toml:9:1
+  │
+9 │ not_a_lint = "deny"
+  │ ^^^^^^^^^^ [lints] "not_a_lint": unknown lint filter
