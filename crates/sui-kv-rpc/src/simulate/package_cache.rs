@@ -10,8 +10,8 @@
 //! a package without the rest of the checkpoint that published it: the package's dependencies, its
 //! `UpgradeCap`, and the objects its `init` created.
 //!
-//! A system package changes in place at an epoch boundary. Its snapshot read already returns
-//! the contents alongside the version, so this cache cannot save a read for it.
+//! A system package changes in place at an epoch boundary. The snapshot resolves it through
+//! the Bigtable client's latest-object path, which can reuse contents by exact version.
 
 use moka::ops::compute::Op;
 use moka::sync::Cache;

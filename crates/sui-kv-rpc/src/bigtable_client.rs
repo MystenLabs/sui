@@ -85,8 +85,31 @@ use tokio::sync::Semaphore;
 
 use crate::pipeline::drain_in_task;
 use crate::pipeline::drain_in_task_until;
-use crate::version_cache::Version;
 use crate::version_cache::VersionCache;
+
+/// A simulation consumes the object or its removal marker, not the removing transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LatestObject {
+    Live(Object),
+    Deleted(SequenceNumber),
+    Wrapped(SequenceNumber),
+}
+
+impl LatestObject {
+    pub(crate) fn version(&self) -> SequenceNumber {
+        match self {
+            Self::Live(object) => object.version(),
+            Self::Deleted(version) | Self::Wrapped(version) => *version,
+        }
+    }
+
+    pub(crate) fn into_live(self) -> Option<Object> {
+        match self {
+            Self::Live(object) => Some(object),
+            Self::Deleted(_) | Self::Wrapped(_) => None,
+        }
+    }
+}
 
 /// Stage label values for the permit timing metrics. `&'static str` so they
 /// satisfy `with_label_values` zero-allocation.
@@ -571,17 +594,18 @@ impl BigTableClient {
         .await
     }
 
-    /// The version and status `object_id` had at the end of `checkpoint`.
+    /// The version and status `object_id` had at the end of `checkpoint`, from
+    /// the `object_versions_by_checkpoint` index. One single-row forward scan,
+    /// under one permit.
     pub(crate) async fn get_object_version_at_checkpoint(
         &self,
         object_id: ObjectID,
         checkpoint: CheckpointSequenceNumber,
     ) -> Result<Option<(SequenceNumber, ObjectStatus)>, RpcError> {
+        let mut inner = self.inner.clone();
         self.call_gated(
             stage::OBJECT_VERSIONS_BY_CHECKPOINT,
-            self.inner
-                .clone()
-                .get_object_version_at_checkpoint(object_id, checkpoint),
+            inner.get_object_version_at_checkpoint(object_id, checkpoint),
         )
         .await
     }
@@ -592,31 +616,34 @@ impl BigTableClient {
         &self,
         object_id: ObjectID,
         checkpoint: CheckpointSequenceNumber,
-    ) -> Result<Option<(SequenceNumber, ObjectRow)>, RpcError> {
+    ) -> Result<Option<LatestObject>, RpcError> {
         self.call_gated(stage::OBJECTS_V2, async {
             let mut miss = None;
             if let Some(cache) = &self.version_cache {
                 match cache.lookup(object_id, checkpoint) {
                     Ok(None) => return Ok(None),
-                    Ok(Some(Version::Removed(version, removal))) => {
-                        return Ok(Some((version, ObjectRow::Tombstone(removal))));
+                    Ok(Some((version, ObjectStatus::Deleted))) => {
+                        return Ok(Some(LatestObject::Deleted(version)));
                     }
-                    Ok(Some(Version::Live(version))) => {
+                    Ok(Some((version, ObjectStatus::Wrapped))) => {
+                        return Ok(Some(LatestObject::Wrapped(version)));
+                    }
+                    Ok(Some((version, ObjectStatus::Live))) => {
                         let key = ObjectKey(object_id, version);
-                        let row = self.read_mapped_object(key, checkpoint).await?;
-                        return Ok(Some((version, row)));
+                        let object = self.read_mapped_object(key, checkpoint).await?;
+                        return Ok(Some(LatestObject::Live(object)));
                     }
                     Err(fill) => miss = Some(fill),
                 }
             }
 
             let mut client = self.inner.clone();
-            let latest = if miss.as_ref().is_some_and(|miss| miss.covered()) {
+            let latest = if miss.as_ref().is_some_and(|miss| miss.cache_point) {
                 client
                     .get_latest_object_v2_for_point_cache(object_id, checkpoint)
                     .await?
             } else {
-                // Without interval coverage retain the ordinary bounded scan result.
+                // Retain the bounded result when we don't expect a usable mapping.
                 client
                     .get_newest_object_v2(object_id, SequenceNumber::MAX, Some(checkpoint), true)
                     .await?
@@ -627,13 +654,24 @@ impl BigTableClient {
                         row.checkpoint <= checkpoint,
                         "objects_v2 returned a row above checkpoint {checkpoint}"
                     );
-                    let row = ObjectRow::from_version_row(ObjectKey(object_id, version), row.row)?;
-                    Some((version, row))
+                    let key = ObjectKey(object_id, version);
+                    Some(match ObjectRow::from_version_row(key, row.row)? {
+                        ObjectRow::Live(object) => LatestObject::Live(object),
+                        ObjectRow::Tombstone(removal) => match removal.status {
+                            ObjectStatus::Deleted => LatestObject::Deleted(version),
+                            ObjectStatus::Wrapped => LatestObject::Wrapped(version),
+                            ObjectStatus::Live => anyhow::bail!("live tombstone at {key:?}"),
+                        },
+                    })
                 }
                 None => None,
             };
             if let Some(miss) = miss {
-                miss.fill(answer.as_ref());
+                miss.fill(answer.as_ref().map(|row| match row {
+                    LatestObject::Live(object) => (object.version(), ObjectStatus::Live),
+                    LatestObject::Deleted(version) => (*version, ObjectStatus::Deleted),
+                    LatestObject::Wrapped(version) => (*version, ObjectStatus::Wrapped),
+                }));
             }
             Ok(answer)
         })
@@ -642,11 +680,7 @@ impl BigTableClient {
 
     /// A live mapping proves visibility. Eviction costs one point read under the
     /// caller's permit. A missing row is inconsistent, not a reason to scan again.
-    async fn read_mapped_object(
-        &self,
-        key: ObjectKey,
-        checkpoint: u64,
-    ) -> anyhow::Result<ObjectRow> {
+    async fn read_mapped_object(&self, key: ObjectKey, checkpoint: u64) -> anyhow::Result<Object> {
         let mut rows = self
             .inner
             .clone()
@@ -658,12 +692,13 @@ impl BigTableClient {
         // Poll through completion to propagate terminal errors and record the stream wait.
         anyhow::ensure!(rows.try_next().await?.is_none(), "extra row for {key:?}");
         anyhow::ensure!(
-            found == key
-                && row.checkpoint <= checkpoint
-                && matches!(row.row, ObjectVersionRow::Live(_)),
+            found == key && row.checkpoint <= checkpoint,
             "cached live version {key:?} disagrees with objects_v2 at checkpoint {checkpoint}"
         );
-        ObjectRow::from_version_row(key, row.row)
+        match ObjectRow::from_version_row(key, row.row)? {
+            ObjectRow::Live(object) => Ok(object),
+            ObjectRow::Tombstone(_) => anyhow::bail!("cached live version {key:?} is a tombstone"),
+        }
     }
 
     /// The newest version of `object_id`, unless the object was deleted or wrapped at it, from
@@ -1680,11 +1715,10 @@ mod tests {
         ] {
             let id = ObjectID::from_single_byte(n);
             insert_history(&mock, id, history).await;
-            let live = Object::immutable_with_id_for_testing(id);
             cache
                 .lookup(id, 10)
                 .unwrap_err()
-                .fill(Some(&(live.version(), ObjectRow::Live(live))));
+                .fill(Some((SequenceNumber::from_u64(1), ObjectStatus::Live)));
             assert!(
                 client
                     .get_latest_object_at_checkpoint(id, 10)
@@ -1735,7 +1769,7 @@ mod tests {
             checkpoint_cell_timestamp_micros(10),
         )
         .await;
-        let expected = Some((version, ObjectRow::Live(object.clone())));
+        let expected = Some(LatestObject::Live(object.clone()));
         let latest = async |client: &BigTableClient| {
             client
                 .get_latest_object_at_checkpoint(id, 10)

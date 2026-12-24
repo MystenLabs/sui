@@ -19,21 +19,14 @@ use prometheus::IntGauge;
 use prometheus::Registry;
 use prometheus::register_int_counter_vec_with_registry;
 use sui_kvstore::ObjectStatus;
-use sui_kvstore::tables::objects::{ObjectRow, ObjectTombstone};
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 
 pub(crate) const MIN_CAPACITY_BYTES: usize = 4096;
 const MAX_HISTORY_BYTES: usize = 16 << 20;
 
-/// A removal is a versioned row, distinct from an empty scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Version {
-    Live(SequenceNumber),
-    Removed(SequenceNumber, ObjectTombstone),
-}
-
-type VersionAtCheckpoint = Option<Version>;
+/// The simulation needs the removal status but not the removing transaction.
+type VersionAtCheckpoint = Option<(SequenceNumber, ObjectStatus)>;
 
 /// A miss never holds the cache lock across the scan. A scan outside coverage
 /// uses ordinary checkpoint caching and cannot publish a mapping.
@@ -42,23 +35,12 @@ pub(crate) struct Miss<'a> {
     id: ObjectID,
     checkpoint: u64,
     generation: Option<u64>,
+    pub(crate) cache_point: bool,
     outcome: &'static str,
 }
 
 impl Miss<'_> {
-    pub(crate) fn covered(&self) -> bool {
-        self.generation.is_some()
-    }
-
-    pub(crate) fn fill(self, row: Option<&(SequenceNumber, ObjectRow)>) {
-        let version = row.map(|(v, row)| match row {
-            ObjectRow::Live(_) => Version::Live(*v),
-            ObjectRow::Tombstone(removal) => Version::Removed(*v, *removal),
-        });
-        self.complete(version);
-    }
-
-    fn complete(self, answer: VersionAtCheckpoint) {
+    pub(crate) fn fill(self, answer: VersionAtCheckpoint) {
         self.cache.metrics.lookup(self.outcome, answer);
         if let Some(generation) = self.generation {
             self.cache
@@ -80,6 +62,25 @@ struct State {
     /// naming each ID matters: we reject a fill rather than infer an interval from it.
     floor: u64,
     changes: Index<u64>,
+}
+
+impl State {
+    /// Predict the useful cache shape at lookup, then check again at commit. A newer
+    /// resident can be evicted during the read; a reset or change can also race it.
+    fn fill_rejection(&self, id: &ObjectID, checkpoint: u64) -> Option<&'static str> {
+        if checkpoint < self.floor {
+            Some("expired")
+        } else if self.changes.peek(id).is_some_and(|&last| last > checkpoint) {
+            Some("changed")
+        } else {
+            self.residents
+                .peek(id)
+                .is_some_and(|entry| {
+                    entry.generation == self.generation && entry.valid_from >= checkpoint
+                })
+                .then_some("newer")
+        }
+    }
 }
 
 struct Interval {
@@ -216,8 +217,7 @@ impl VersionCache {
     ) -> Result<VersionAtCheckpoint, Miss<'_>> {
         // A large invalidation must not block a runtime thread past its read deadline.
         // If busy, read at the caller's exact bound without admitting a fill.
-        let mut outcome = "miss";
-        let generation = if let Some(mut state) = self.state.try_lock() {
+        let (generation, cache_point, outcome) = if let Some(mut state) = self.state.try_lock() {
             let covered = state.through.is_some_and(|high| checkpoint <= high);
             if covered
                 && let Some(&slot) = state.residents.by_id.get(&id)
@@ -233,16 +233,21 @@ impl VersionCache {
                 self.metrics.lookup("hit", answer);
                 return Ok(answer);
             }
-            covered.then_some(state.generation)
+            // A miss at the frontier can always fill. Behind it, retain the ordinary
+            // bounded scan if the mapping would be rejected, so peers at C can reuse it.
+            let cache_point = covered
+                && (state.through == Some(checkpoint)
+                    || state.fill_rejection(&id, checkpoint).is_none());
+            (covered.then_some(state.generation), cache_point, "miss")
         } else {
-            outcome = "busy";
-            None
+            (None, false, "busy")
         };
         Err(Miss {
             cache: self,
             id,
             checkpoint,
             generation,
+            cache_point,
             outcome,
         })
     }
@@ -254,22 +259,8 @@ impl VersionCache {
         };
         let rejection = if generation != state.generation {
             Some("reset")
-        } else if checkpoint < state.floor {
-            Some("expired")
-        } else if state
-            .changes
-            .peek(&id)
-            .is_some_and(|&last| last > checkpoint)
-        {
-            Some("changed")
         } else {
-            state
-                .residents
-                .peek(&id)
-                .is_some_and(|entry| {
-                    entry.generation == generation && entry.valid_from >= checkpoint
-                })
-                .then_some("newer")
+            state.fill_rejection(&id, checkpoint)
         };
         if let Some(reason) = rejection {
             drop(state);
@@ -334,12 +325,9 @@ impl Metrics {
     fn lookup(&self, outcome: &str, answer: VersionAtCheckpoint) {
         let kind = match answer {
             None => "absent",
-            Some(Version::Live(_)) => "live",
-            Some(Version::Removed(_, removal)) => match removal.status {
-                ObjectStatus::Deleted => "deleted",
-                ObjectStatus::Wrapped => "wrapped",
-                ObjectStatus::Live => unreachable!("tombstone with live status"),
-            },
+            Some((_, ObjectStatus::Live)) => "live",
+            Some((_, ObjectStatus::Deleted)) => "deleted",
+            Some((_, ObjectStatus::Wrapped)) => "wrapped",
         };
         self.lookups.with_label_values(&[outcome, kind]).inc();
     }
@@ -347,8 +335,6 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
-    use futures::FutureExt as _;
-
     use super::*;
 
     const X: ObjectID = ObjectID::from_single_byte(1);
@@ -361,98 +347,88 @@ mod tests {
     }
 
     fn live(version: u64) -> VersionAtCheckpoint {
-        Some(Version::Live(SequenceNumber::from_u64(version)))
+        Some((SequenceNumber::from_u64(version), ObjectStatus::Live))
     }
 
-    fn miss(
-        cache: &VersionCache,
-        id: ObjectID,
-        checkpoint: u64,
-        answer: VersionAtCheckpoint,
-    ) -> impl Future<Output = anyhow::Result<VersionAtCheckpoint>> {
-        let fill = cache
+    fn miss(cache: &VersionCache, id: ObjectID, checkpoint: u64) -> Miss<'_> {
+        cache
             .lookup(id, checkpoint)
-            .expect_err("unexpected cache hit");
-        async move {
-            fill.complete(answer);
-            Ok(answer)
-        }
+            .expect_err("unexpected cache hit")
     }
 
-    async fn hit(cache: &VersionCache, id: ObjectID, checkpoint: u64, answer: VersionAtCheckpoint) {
+    fn hit(cache: &VersionCache, id: ObjectID, checkpoint: u64, answer: VersionAtCheckpoint) {
         assert_eq!(cache.lookup(id, checkpoint).ok(), Some(answer));
     }
 
-    #[tokio::test]
-    async fn only_the_first_close_counts_and_neither_bound_is_inferred() {
+    #[test]
+    fn only_the_first_close_counts_and_neither_bound_is_inferred() {
         let cache = cache();
-        miss(&cache, X, 100, live(8)).await.unwrap();
-        miss(&cache, Y, 100, None).await.unwrap();
-        assert_eq!(miss(&cache, X, 99, live(7)).await.unwrap(), live(7));
+        miss(&cache, X, 100).fill(live(8));
+        miss(&cache, Y, 100).fill(None);
+        miss(&cache, X, 99).fill(live(7));
         // A read ahead of coverage cannot fill even if the watermark catches up.
-        let ahead = miss(&cache, ObjectID::MAX, 105, None);
+        let ahead = miss(&cache, ObjectID::MAX, 105);
         cache.advance(100, 105, &[]).unwrap();
-        ahead.await.unwrap();
-        miss(&cache, ObjectID::MAX, 105, live(1)).await.unwrap();
+        ahead.fill(None);
+        miss(&cache, ObjectID::MAX, 105).fill(live(1));
         let duplicate = [X.into_bytes(); 2];
         cache.advance(105, 110, duplicate.as_flattened()).unwrap();
         cache.advance(110, 111, X.as_ref()).unwrap();
-        hit(&cache, X, 100, live(8)).await;
-        hit(&cache, X, 105, live(8)).await;
-        hit(&cache, Y, 111, None).await;
+        hit(&cache, X, 100, live(8));
+        hit(&cache, X, 105, live(8));
+        hit(&cache, Y, 111, None);
         for c in [106, 107, 110] {
-            assert_eq!(miss(&cache, X, c, live(9)).await.unwrap(), live(9));
+            miss(&cache, X, c).fill(live(9));
         }
-        hit(&cache, X, 105, live(8)).await;
-        miss(&cache, X, 111, live(10)).await.unwrap();
-        assert_eq!(miss(&cache, X, 105, live(8)).await.unwrap(), live(8));
-        hit(&cache, X, 111, live(10)).await;
+        hit(&cache, X, 105, live(8));
+        miss(&cache, X, 111).fill(live(10));
+        miss(&cache, X, 105).fill(live(8));
+        hit(&cache, X, 111, live(10));
     }
 
-    #[tokio::test]
-    async fn reads_between_invalidation_and_publication_see_the_new_history() {
+    #[test]
+    fn reads_between_invalidation_and_publication_see_the_new_history() {
         let cache = cache();
-        miss(&cache, X, 100, None).await.unwrap();
+        miss(&cache, X, 100).fill(None);
         cache
             .advance(100, 101, [X.into_bytes(), Y.into_bytes()].as_flattened())
             .unwrap();
         // A request can still be admitted at 100 until the writer publishes 101.
-        hit(&cache, X, 100, None).await;
-        miss(&cache, Y, 100, None).await.unwrap();
+        hit(&cache, X, 100, None);
+        miss(&cache, Y, 100).fill(None);
         for id in [X, Y] {
-            assert_eq!(miss(&cache, id, 101, live(1)).await.unwrap(), live(1));
+            miss(&cache, id, 101).fill(live(1));
         }
     }
 
-    #[tokio::test]
-    async fn busy_lookups_and_fills_do_not_block_or_admit() {
+    #[test]
+    fn busy_lookups_and_fills_do_not_block_or_admit() {
         let cache = cache();
-        let pending = miss(&cache, X, 100, None);
+        let pending = miss(&cache, X, 100);
         let bypassed = {
             let _guard = cache.state.lock();
-            let bypassed = miss(&cache, Y, 100, live(2));
-            assert_eq!(pending.now_or_never().unwrap().unwrap(), None);
-            bypassed
+            pending.fill(None);
+            miss(&cache, Y, 100)
         };
-        assert_eq!(bypassed.await.unwrap(), live(2));
-        miss(&cache, X, 100, None).await.unwrap();
-        miss(&cache, Y, 100, live(2)).await.unwrap();
+        bypassed.fill(live(2));
+        miss(&cache, X, 100).fill(None);
+        miss(&cache, Y, 100).fill(live(2));
     }
 
-    #[tokio::test]
-    async fn delayed_and_historical_fills_require_complete_evidence() {
+    #[test]
+    fn delayed_and_historical_fills_require_complete_evidence() {
         let cache = cache();
-        let changed = miss(&cache, X, 100, None);
-        let unchanged = miss(&cache, Y, 100, live(5));
+        let changed = miss(&cache, X, 100);
+        let unchanged = miss(&cache, Y, 100);
         cache.advance(100, 105, X.as_ref()).unwrap();
-        assert_eq!(changed.await.unwrap(), None);
-        assert_eq!(unchanged.await.unwrap(), live(5));
-        hit(&cache, Y, 105, live(5)).await;
-        assert_eq!(miss(&cache, X, 103, live(1)).await.unwrap(), live(1));
-        miss(&cache, X, 105, live(2)).await.unwrap();
+        changed.fill(None);
+        unchanged.fill(live(5));
+        hit(&cache, Y, 105, live(5));
+        miss(&cache, X, 103).fill(live(1));
+        miss(&cache, X, 105).fill(live(2));
 
         let other = ObjectID::MAX;
-        let expired = miss(&cache, other, 105, None);
+        let expired = miss(&cache, other, 105);
         let capacity = cache.state.lock().changes.slots.capacity();
         for i in 0..=capacity {
             let c = 105 + u64::from(i);
@@ -461,28 +437,28 @@ mod tests {
                 .unwrap();
         }
         let high = 106 + u64::from(capacity);
-        assert_eq!(expired.await.unwrap(), None);
-        assert_eq!(miss(&cache, other, 105, None).await.unwrap(), None);
+        expired.fill(None);
+        miss(&cache, other, 105).fill(None);
         // The floor is inclusive. Evicting history does not invalidate residents.
-        miss(&cache, other, 106, None).await.unwrap();
-        hit(&cache, other, high, None).await;
-        hit(&cache, Y, high, live(5)).await;
+        miss(&cache, other, 106).fill(None);
+        hit(&cache, other, high, None);
+        hit(&cache, Y, high, live(5));
     }
 
-    #[tokio::test]
-    async fn same_height_reset_and_legacy_recovery_fence_pending_fills_not_fresh_ones() {
+    #[test]
+    fn same_height_reset_and_legacy_recovery_fence_pending_fills_not_fresh_ones() {
         let cache = cache();
         cache.advance(100, 101, X.as_ref()).unwrap();
         for legacy in [false, true] {
-            let pending = miss(&cache, Y, 101, None);
+            let pending = miss(&cache, Y, 101);
             if legacy {
                 cache.reset(None);
             }
             cache.reset(Some(101));
-            pending.await.unwrap();
-            miss(&cache, Y, 101, None).await.unwrap();
-            miss(&cache, X, 101, live(1)).await.unwrap();
-            hit(&cache, X, 101, live(1)).await;
+            pending.fill(None);
+            miss(&cache, Y, 101).fill(None);
+            miss(&cache, X, 101).fill(live(1));
+            hit(&cache, X, 101, live(1));
             cache.reset(Some(101));
         }
         let capacity = cache.state.lock().changes.slots.capacity();
@@ -491,84 +467,78 @@ mod tests {
             let id = ObjectID::from_single_byte(10 + i as u8);
             cache.advance(c, c + 1, id.as_ref()).unwrap();
         }
-        miss(&cache, X, 101, live(1)).await.unwrap();
-        hit(&cache, X, 101 + u64::from(capacity), live(1)).await;
+        miss(&cache, X, 101).fill(live(1));
+        hit(&cache, X, 101 + u64::from(capacity), live(1));
     }
 
-    #[tokio::test]
-    async fn delayed_fills_preserve_newer_residents_but_can_refill_after_eviction() {
+    #[test]
+    fn delayed_fills_preserve_newer_residents_but_can_refill_after_eviction() {
         let cache = cache();
-        let old = miss(&cache, X, 100, live(3));
-        let delayed = miss(&cache, X, 100, live(3));
+        let old = miss(&cache, X, 100);
+        let delayed = miss(&cache, X, 100);
         cache.advance(100, 101, &[]).unwrap();
-        miss(&cache, X, 101, live(3)).await.unwrap();
-        old.await.unwrap();
+        miss(&cache, X, 101).fill(live(3));
+        old.fill(live(3));
         // A hit at the older bound would mean the delayed fill replaced the newer entry.
-        miss(&cache, X, 100, live(3)).await.unwrap();
-        miss(&cache, Y, 101, None).await.unwrap();
-        let historical = miss(&cache, Y, 100, None);
+        miss(&cache, X, 100).fill(live(3));
+        miss(&cache, Y, 101).fill(None);
+        let historical = miss(&cache, Y, 100);
         let capacity = cache.state.lock().residents.slots.capacity();
         for i in 0..capacity {
-            miss(&cache, ObjectID::from_single_byte(10 + i as u8), 101, None)
-                .await
-                .unwrap();
+            miss(&cache, ObjectID::from_single_byte(10 + i as u8), 101).fill(None);
         }
-        delayed.await.unwrap();
-        historical.await.unwrap();
+        delayed.fill(live(3));
+        historical.fill(None);
         // Both scans are still valid, whether the newer entry existed when they began or not.
-        hit(&cache, X, 100, live(3)).await;
-        hit(&cache, Y, 100, None).await;
-        hit(&cache, X, 101, live(3)).await;
-        hit(&cache, Y, 101, None).await;
+        hit(&cache, X, 100, live(3));
+        hit(&cache, Y, 100, None);
+        hit(&cache, X, 101, live(3));
+        hit(&cache, Y, 101, None);
     }
 
-    #[tokio::test]
-    async fn evicting_a_dead_or_closed_slot_does_not_cancel_its_refresh() {
+    #[test]
+    fn evicting_a_dead_or_closed_slot_does_not_cancel_its_refresh() {
         for reset in [false, true] {
             let cache = cache();
-            miss(&cache, X, 100, None).await.unwrap();
+            miss(&cache, X, 100).fill(None);
             if reset {
                 cache.reset(Some(101));
             } else {
                 cache.advance(100, 101, X.as_ref()).unwrap();
             }
-            let refresh = miss(&cache, X, 101, live(1));
+            let refresh = miss(&cache, X, 101);
             let capacity = cache.state.lock().residents.slots.capacity();
             for i in 0..capacity {
-                miss(&cache, ObjectID::from_single_byte(10 + i as u8), 101, None)
-                    .await
-                    .unwrap();
+                miss(&cache, ObjectID::from_single_byte(10 + i as u8), 101).fill(None);
             }
-            refresh.await.unwrap();
-            hit(&cache, X, 101, live(1)).await;
+            refresh.fill(live(1));
+            hit(&cache, X, 101, live(1));
         }
     }
 
-    #[tokio::test]
-    async fn writes_neither_allocate_answers_nor_promote_them() {
+    #[test]
+    fn writes_neither_allocate_answers_nor_promote_them() {
         let cache = cache();
         let capacity = cache.state.lock().residents.slots.capacity();
-        miss(&cache, X, 100, live(4)).await.unwrap();
-        miss(&cache, Y, 100, None).await.unwrap();
+        miss(&cache, X, 100).fill(live(4));
+        miss(&cache, Y, 100).fill(None);
         for i in 2..capacity {
-            miss(&cache, ObjectID::from_single_byte(10 + i as u8), 100, None)
-                .await
-                .unwrap();
+            miss(&cache, ObjectID::from_single_byte(10 + i as u8), 100).fill(None);
         }
         cache.advance(100, 101, ObjectID::MAX.as_ref()).unwrap();
         cache.advance(101, 102, X.as_ref()).unwrap();
         assert_eq!(cache.metrics.resident_evictions.get(), 0);
-        miss(&cache, ObjectID::MAX, 102, live(5)).await.unwrap();
+        miss(&cache, ObjectID::MAX, 102).fill(live(5));
         assert_eq!(cache.metrics.resident_evictions.get(), 1);
-        hit(&cache, Y, 102, None).await;
-        miss(&cache, X, 100, live(4)).await.unwrap();
+        hit(&cache, Y, 102, None);
+        miss(&cache, X, 100).fill(live(4));
     }
 
-    #[tokio::test]
-    async fn reset_and_discontinuity_fence_old_reads() {
+    #[test]
+    fn reset_and_discontinuity_fence_old_reads() {
         let cache = cache();
-        miss(&cache, X, 100, live(2)).await.unwrap();
-        let pending = miss(&cache, Y, 100, None);
+        miss(&cache, X, 100).fill(live(2));
+        let pending = miss(&cache, Y, 100);
         for (from, through, ids) in [
             (101, 102, X.as_ref()),
             (99, 101, X.as_ref()),
@@ -577,14 +547,14 @@ mod tests {
         ] {
             assert!(cache.advance(from, through, ids).is_err());
         }
-        hit(&cache, X, 100, live(2)).await;
+        hit(&cache, X, 100, live(2));
         cache.reset(Some(100));
-        assert_eq!(pending.await.unwrap(), None);
-        miss(&cache, Y, 100, None).await.unwrap();
-        miss(&cache, X, 100, live(2)).await.unwrap();
+        pending.fill(None);
+        miss(&cache, Y, 100).fill(None);
+        miss(&cache, X, 100).fill(live(2));
         cache.reset(None);
         for _ in 0..2 {
-            miss(&cache, X, 100, live(2)).await.unwrap();
+            miss(&cache, X, 100).fill(live(2));
         }
         assert!(cache.advance(100, 101, &[]).is_err());
     }

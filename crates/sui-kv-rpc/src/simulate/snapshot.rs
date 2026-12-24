@@ -73,7 +73,6 @@ use futures::future::join_all;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
-use sui_kvstore::ObjectStatus;
 use sui_kvstore::tables::objects::ObjectRow;
 use sui_rpc_api::RpcError;
 use sui_types::SUI_ACCUMULATOR_ROOT_OBJECT_ID;
@@ -113,6 +112,7 @@ use tracing::warn;
 
 use super::package_cache::PackageCache;
 use crate::bigtable_client::BigTableClient;
+use crate::bigtable_client::LatestObject;
 
 /// The bounds on each BigTable read of a snapshot.
 #[derive(Clone, Copy, Debug)]
@@ -176,7 +176,7 @@ struct Inner {
 }
 
 /// The latest row at C, or `None` if the object did not yet exist.
-type LatestRow = Option<(SequenceNumber, ObjectRow)>;
+type LatestRow = Option<LatestObject>;
 
 /// Why a snapshot's read failed.
 #[derive(Debug)]
@@ -193,7 +193,7 @@ enum SnapshotFailure {
         read: String,
     },
     Cancelled,
-    /// BigTable's rows disagree with each other, or hold a value that cannot be what they claim.
+    /// An accumulator cannot be read as a balance.
     Inconsistent(String),
 }
 
@@ -285,7 +285,7 @@ impl SnapshotStore {
                     }
                 }
             };
-            row.and_then(|(_, row)| row.into_live())
+            row.and_then(LatestObject::into_live)
         });
         join_all(reads).await.into_iter().flatten().collect()
     }
@@ -403,7 +403,7 @@ impl Inner {
             return Some(row.clone());
         }
         let object = Object::from(self.packages.user(id, self.checkpoint)?);
-        let row = Some((object.version(), ObjectRow::Live(object)));
+        let row = Some(LatestObject::Live(object));
         rows.insert(id, row.clone());
         Some(row)
     }
@@ -413,7 +413,7 @@ impl Inner {
             .client
             .get_latest_object_at_checkpoint(id, self.checkpoint)
             .await?;
-        if let Some((_, ObjectRow::Live(object))) = &row {
+        if let Some(LatestObject::Live(object)) = &row {
             self.packages.insert(object, self.checkpoint);
         }
         self.latest_rows
@@ -660,7 +660,7 @@ impl BlockingSnapshot<'_> {
 
     /// `id` as of C, if it was live at the end of C.
     pub(crate) fn latest(&self, id: ObjectID) -> Result<Option<Object>, Poisoned> {
-        Ok(self.latest_row(id)?.and_then(|(_, row)| row.into_live()))
+        Ok(self.latest_row(id)?.and_then(LatestObject::into_live))
     }
 
     /// `id` at `version`, if that version is visible at C and live.
@@ -669,10 +669,10 @@ impl BlockingSnapshot<'_> {
         id: ObjectID,
         version: SequenceNumber,
     ) -> Result<Option<Object>, Poisoned> {
-        let Some((at_checkpoint, row)) = self.latest_row(id)? else {
+        let Some(row) = self.latest_row(id)? else {
             return Ok(None);
         };
-        match version.cmp(&at_checkpoint) {
+        match version.cmp(&row.version()) {
             std::cmp::Ordering::Greater => Ok(None),
             std::cmp::Ordering::Equal => Ok(row.into_live()),
             std::cmp::Ordering::Less => self.row(ObjectKey(id, version)),
@@ -681,10 +681,10 @@ impl BlockingSnapshot<'_> {
 
     /// The newest version of `id` at or below `bound` that is visible at C, if it is live.
     fn at_or_below(&self, id: ObjectID, bound: SequenceNumber) -> Result<Option<Object>, Poisoned> {
-        let Some((at_checkpoint, row)) = self.latest_row(id)? else {
+        let Some(row) = self.latest_row(id)? else {
             return Ok(None);
         };
-        if bound >= at_checkpoint {
+        if bound >= row.version() {
             return Ok(row.into_live());
         }
         self.newest_row(id, bound)
@@ -693,18 +693,11 @@ impl BlockingSnapshot<'_> {
     /// The reference of `id`'s version at C, with the digest that marks a removal if it was
     /// removed there.
     fn latest_ref_or_tombstone(&self, id: ObjectID) -> Result<Option<ObjectRef>, Poisoned> {
-        let Some((version, row)) = self.latest_row(id)? else {
-            return Ok(None);
-        };
-        let digest = match row {
-            ObjectRow::Live(object) => return Ok(Some(object.compute_object_reference())),
-            ObjectRow::Tombstone(tombstone) => match tombstone.status {
-                ObjectStatus::Deleted => ObjectDigest::OBJECT_DIGEST_DELETED,
-                ObjectStatus::Wrapped => ObjectDigest::OBJECT_DIGEST_WRAPPED,
-                ObjectStatus::Live => unreachable!("a tombstone has a removal status"),
-            },
-        };
-        Ok(Some((id, version, digest)))
+        Ok(self.latest_row(id)?.map(|row| match row {
+            LatestObject::Live(object) => object.compute_object_reference(),
+            LatestObject::Deleted(version) => (id, version, ObjectDigest::OBJECT_DIGEST_DELETED),
+            LatestObject::Wrapped(version) => (id, version, ObjectDigest::OBJECT_DIGEST_WRAPPED),
+        }))
     }
 
     /// The transaction's inputs, read as a fullnode reads them to sign a transaction: packages and

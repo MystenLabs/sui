@@ -1403,10 +1403,34 @@ async fn simulation_intervals_match_the_ordinary_typed_scan_at_each_bound() {
                 result, expected,
                 "checkpoint {checkpoint}, prefetch {prefetch}"
             );
-            let must_scan = checkpoint == 18 || (first && checkpoint != 16);
+            let must_scan = first && checkpoint != 16;
             fixture
                 .assert_latest_scans(checkpoint, usize::from(must_scan))
                 .await;
+        }
+    }
+}
+
+/// A reset or a newer resident can leave C outside the range we can populate. Repeated
+/// requests at C still share the bounded scan without displacing the answer for the tip.
+#[tokio::test]
+async fn pinned_reads_reuse_bounded_scans_behind_the_version_frontier() {
+    for reset in [false, true] {
+        let mut fixture = Fixture::with_read_cache().await;
+        let cache = fixture.enable_version_cache();
+        let id = ObjectID::from_single_byte(105);
+        let live = object(id, 1, Owner::Immutable);
+        insert_live(&fixture.mock, 1, &live).await;
+        let high = CHECKPOINT + 1;
+        if reset {
+            cache.reset(Some(high));
+        } else {
+            cache.advance(CHECKPOINT, high, &[]).unwrap();
+        }
+        for (checkpoint, scans) in [(high, 1), (CHECKPOINT, 1), (CHECKPOINT, 0), (high, 0)] {
+            let (found, _) = snapshot_answer(fixture.store_at(checkpoint), id, scans == 0).await;
+            assert_eq!(found.as_ref(), Some(&live));
+            fixture.assert_latest_scans(checkpoint, scans).await;
         }
     }
 }

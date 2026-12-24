@@ -14,8 +14,6 @@ use sui_kvstore::rpc::proto::v1alpha::PipelineWatermark;
 use sui_kvstore::rpc::proto::v1alpha::watermark_service_server::WatermarkServiceServer;
 use sui_kvstore::rpc::watermark_service::ObjectVersionUpdates;
 use sui_kvstore::rpc::watermark_service::WatermarkService;
-use sui_kvstore::tables::objects::ObjectRow;
-use sui_kvstore::tables::objects::ObjectTombstone;
 use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
 use sui_types::base_types::SequenceNumber;
@@ -31,12 +29,12 @@ use crate::AlphaFeatures;
 use crate::ReadCacheConfig;
 use crate::StagesConfig;
 use crate::WatermarkSource;
+use crate::bigtable_client::LatestObject;
 use crate::served_watermarks::Pipeline;
 use crate::tests::local_address;
 use crate::tests::v2_ledger_history;
 use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
 use crate::v2::test_utils::insert_history;
-use crate::version_cache::Version;
 
 const WAIT: Duration = Duration::from_secs(12);
 
@@ -69,20 +67,17 @@ async fn replica(addr: SocketAddr) -> KvRpcServer {
 }
 
 /// The full answer for a change written by `insert_history`.
-fn answer(id: ObjectID, version: u64, status: ObjectStatus) -> (SequenceNumber, ObjectRow) {
+fn answer(id: ObjectID, version: u64, status: ObjectStatus) -> LatestObject {
     let version = SequenceNumber::from_u64(version);
-    let row = match status {
-        ObjectStatus::Live => ObjectRow::Live(Object::with_id_owner_version_for_testing(
+    match status {
+        ObjectStatus::Live => LatestObject::Live(Object::with_id_owner_version_for_testing(
             id,
             version,
             Owner::AddressOwner(SuiAddress::ZERO),
         )),
-        removed => ObjectRow::Tombstone(ObjectTombstone {
-            status: removed,
-            transaction: None,
-        }),
-    };
-    (version, row)
+        ObjectStatus::Wrapped => LatestObject::Wrapped(version),
+        ObjectStatus::Deleted => LatestObject::Deleted(version),
+    }
 }
 
 fn watermark(checkpoint: u64) -> CommitterWatermark {
@@ -278,7 +273,7 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
     let cache = &streams.cache;
     let id = ObjectID::from_single_byte(1);
     let ids = Bytes::copy_from_slice(id.as_ref());
-    let live = Some(Version::Live(SequenceNumber::from_u64(2)));
+    let live = Some((SequenceNumber::from_u64(2), ObjectStatus::Live));
     streams
         .apply(
             &server,
@@ -293,10 +288,7 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
             frame(&server, 12, changes(10, 12, ids.clone())),
         )
         .unwrap();
-    cache
-        .lookup(id, 12)
-        .unwrap_err()
-        .fill(Some(&answer(id, 2, ObjectStatus::Live)));
+    cache.lookup(id, 12).unwrap_err().fill(live);
 
     // A second writer batches the same change differently. Its other pipeline is ahead.
     let mut duplicate = frame(&server, 12, changes(11, 12, ids.clone()));
@@ -346,15 +338,10 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
     cache
         .lookup(id, 13)
         .unwrap_err()
-        .fill(Some(&answer(id, 3, ObjectStatus::Wrapped)));
-    cache
-        .lookup(id, 14)
-        .unwrap_err()
-        .fill(Some(&answer(id, 4, ObjectStatus::Live)));
-    assert_eq!(
-        cache.lookup(id, 14).ok(),
-        Some(Some(Version::Live(SequenceNumber::from_u64(4))))
-    );
+        .fill(Some((SequenceNumber::from_u64(3), ObjectStatus::Wrapped)));
+    let current = Some((SequenceNumber::from_u64(4), ObjectStatus::Live));
+    cache.lookup(id, 14).unwrap_err().fill(current);
+    assert_eq!(cache.lookup(id, 14).ok(), Some(current));
     assert_eq!(streams.applied_bytes.get(), 64);
     assert_eq!(height(&server), Some(14));
 }
@@ -467,7 +454,7 @@ async fn coalesced_updates_serve_full_object_rows_at_each_admitted_bound() {
         (113, 11, ObjectStatus::Live),
     ];
     insert_history(&mock, id, &history).await;
-    let read = async |bound, expected: &Option<(SequenceNumber, ObjectRow)>| {
+    let read = async |bound, expected: &Option<LatestObject>| {
         mock.clear_read_rows_calls().await;
         let actual = client
             .get_latest_object_at_checkpoint(id, bound)
@@ -597,21 +584,18 @@ async fn a_legacy_advance_disables_reuse_until_the_combined_stream_catches_up() 
     cache.lookup(id, 20).unwrap_err().fill(None);
     legacy.record(21, &[id]);
     wait_for(&server, 21).await;
-    let created = answer(id, 1, ObjectStatus::Live);
+    let created = Some((SequenceNumber::from_u64(1), ObjectStatus::Live));
     let miss = cache.lookup(id, 21).unwrap_err();
-    assert!(!miss.covered());
-    miss.fill(Some(&created));
+    assert!(!miss.cache_point);
+    miss.fill(created);
     assert_eq!(streams.frontier.lock().cursor(), None);
     writer.record(21, &[id]);
     wait_for_event(&server, "baseline", 2).await;
     assert_eq!(streams.frontier.lock().cursor(), Some(21));
-    cache.lookup(id, 21).unwrap_err().fill(Some(&created));
+    cache.lookup(id, 21).unwrap_err().fill(created);
     writer.record(22, &[]);
     wait_for(&server, 22).await;
-    assert_eq!(
-        cache.lookup(id, 22).ok(),
-        Some(Some(Version::Live(created.0)))
-    );
+    assert_eq!(cache.lookup(id, 22).ok(), Some(created));
     follower.shutdown().await.unwrap();
     writer.service.shutdown().await.unwrap();
     legacy.service.shutdown().await.unwrap();
@@ -781,11 +765,11 @@ async fn single_legacy_writer_serves_without_authorizing_interval_hits() {
     let cache = &server.version_streams.get().unwrap().cache;
     let id = ObjectID::random();
     let miss = cache.lookup(id, 10).unwrap_err();
-    assert!(!miss.covered());
+    assert!(!miss.cache_point);
     miss.fill(None);
     legacy.record(11, &[id]);
     wait_for(&server, 11).await;
-    assert!(!cache.lookup(id, 11).unwrap_err().covered());
+    assert!(!cache.lookup(id, 11).unwrap_err().cache_point);
     follower.shutdown().await.unwrap();
     legacy.service.shutdown().await.unwrap();
 }

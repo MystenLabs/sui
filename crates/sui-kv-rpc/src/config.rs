@@ -890,8 +890,11 @@ pub struct KvRpcConfig {
 
     /// Serve `SimulateTransaction`, which runs each transaction in the Move VM against the objects
     /// in BigTable at the request's served checkpoint. It needs `enable-objects-v2`: latest reads
-    /// scan `objects_v2` with contents, bounded by the served checkpoint. Gas selection from
-    /// owned coins is not served: a request that needs it answers
+    /// scan `objects_v2` with contents, bounded by the served checkpoint. Even with caching
+    /// off, the table must include all versions and tombstones through that checkpoint, and
+    /// every read must see those writes. Route reads and writers to the same cluster without
+    /// failover: a lagging replica can return a spent version instead of its deletion.
+    /// Gas selection from owned coins is not served: a request that needs it answers
     /// `Unimplemented` (`NOT_SERVED_HERE`, cause `no_rpc_indexes`). This binary must support the
     /// protocol version of the served epoch. A config that turns it on without
     /// `enable-objects-v2` fails validation.
@@ -926,6 +929,8 @@ pub struct KvRpcConfig {
 
     /// The size, in bytes of module bytecode, of the shared cache of immutable user packages.
     /// System packages can change in place and use the checkpoint-bounded latest object path.
+    /// Without a reusable version mapping, a scan at a higher checkpoint fetches the full
+    /// package again even if its version is unchanged.
     ///
     /// Defaults to `134217728` (128 MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -983,8 +988,8 @@ pub struct KvRpcConfig {
     /// its app profile must route reads to the cluster the indexers' app profile writes to. A
     /// streamed watermark means the indexer's rows are durable in the cluster it wrote them to, and
     /// Bigtable replicates them to other clusters only later, so a read routed to another cluster
-    /// can miss rows below the served checkpoint. Polling has no such requirement, because it reads
-    /// the watermark rows through this instance's own app profile.
+    /// can miss rows below the served checkpoint. Polling reads the watermark rows through this
+    /// instance's own app profile, but that alone does not ensure visibility of the indexed rows.
     ///
     /// Requests that depend on the served checkpoint are answered `Unavailable`, and `/health`
     /// answers 503, until every served pipeline has a watermark. An indexer's first response holds
