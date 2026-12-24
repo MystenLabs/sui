@@ -1,0 +1,16 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+info:
+  flavor: core
+  edition: legacy
+  lint: false
+---
+error[EC06002]: use of unassigned variable
+   ┌─ tests/move_check/borrows/mutate_effectful_lhs_invalid.move:11:21
+   │
+11 │         *(if (check(&s)) a else b) = s;
+   │                     ^^               -
+   │                     │                │
+   │                     │                The value of 's' was previously moved here.
+   │                     │                Suggestion: use 'copy s' to avoid the move.
+   │                     Invalid usage of previously moved variable 's'.

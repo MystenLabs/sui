@@ -1917,9 +1917,25 @@ fn statement(context: &mut Context, block: &mut Block, e: T::Exp) {
         }
 
         E::Mutate(lhs_in, rhs_in) => {
-            // evaluate RHS first
-            let rhs = value(context, block, None, *rhs_in);
-            let lhs = value(context, block, None, *lhs_in);
+            // Evaluate the RHS first. Lowering the LHS may introduce statements (for example,
+            // from an `if` or a block), and those statements execute before the `Mutate`
+            // command reads the RHS expression. Bind the RHS to a temporary when the LHS
+            // statements can have effects (calls, writes to user locals, aborting operations,
+            // or early exits) so that its value is read before those effects run.
+            //
+            // When the LHS statements are effect-free, skip the bind: reading the RHS after
+            // them yields the same value, and binding would needlessly move the RHS first,
+            // rejecting previously valid code (e.g. an RHS that moves a local the LHS only
+            // reads) and changing the emitted bytecode. A constant RHS never needs a bind.
+            let mut rhs_block = make_block!();
+            let mut rhs = value(context, &mut rhs_block, None, *rhs_in);
+            let mut lhs_block = make_block!();
+            let lhs = value(context, &mut lhs_block, None, *lhs_in);
+            if block_has_effects(&lhs_block) && !exp_is_constant(&rhs) {
+                rhs = bind_exp(context, &mut rhs_block, rhs);
+            }
+            block.append(&mut rhs_block);
+            block.append(&mut lhs_block);
             block.push_back(make_command(eloc, C::Mutate(Box::new(lhs), Box::new(rhs))));
         }
 
@@ -2468,6 +2484,96 @@ fn value_evaluation_order(
     }
     block.append(&mut statements.into_iter().rev().flatten().collect());
     values.into_iter().rev().collect()
+}
+
+/// Whether evaluating this expression always yields the same value, regardless of when it
+/// runs, so it never needs to be bound to a temporary to preserve evaluation order.
+fn exp_is_constant(e: &H::Exp) -> bool {
+    use H::UnannotatedExp_ as E;
+    matches!(
+        e.exp.value,
+        E::Unit { .. } | E::Value(_) | E::Constant(..) | E::ErrorConstant { .. }
+    )
+}
+
+/// Whether evaluating this expression can have an observable effect: a call, an abort
+/// (arithmetic, cast), or a sub-expression with effects. Reads, copies, moves, borrows,
+/// packs, and non-aborting operators are effect-free.
+fn exp_has_effects(e: &H::Exp) -> bool {
+    use H::UnannotatedExp_ as E;
+    match &e.exp.value {
+        E::Unit { .. }
+        | E::Value(_)
+        | E::Move { .. }
+        | E::Copy { .. }
+        | E::Constant(..)
+        | E::ErrorConstant { .. }
+        | E::BorrowLocal(..) => false,
+        E::ModuleCall(_) | E::Cast(..) | E::Unreachable | E::UnresolvedError => true,
+        E::Freeze(e) | E::Dereference(e) | E::UnaryExp(_, e) | E::Borrow(_, e, _, _) => {
+            exp_has_effects(e)
+        }
+        E::Vector(_, _, _, es) | E::Multiple(es) => es.iter().any(exp_has_effects),
+        E::BinopExp(lhs, op, rhs) => {
+            // Arithmetic can abort (overflow, division by zero, oversized shift).
+            let can_abort = matches!(
+                op.value,
+                BinOp_::Add
+                    | BinOp_::Sub
+                    | BinOp_::Mul
+                    | BinOp_::Mod
+                    | BinOp_::Div
+                    | BinOp_::Shl
+                    | BinOp_::Shr
+            );
+            can_abort || exp_has_effects(lhs) || exp_has_effects(rhs)
+        }
+        E::Pack(_, _, fields) | E::PackVariant(_, _, _, fields) => {
+            fields.iter().any(|(_, _, e)| exp_has_effects(e))
+        }
+    }
+}
+
+/// Whether executing this block can have an observable effect or exit early. Assignments
+/// to compiler temporaries of effect-free expressions (the shape an `if` or `match` LHS
+/// lowers to) are effect-free; writes to user locals, mutations, calls, aborts, returns,
+/// breaks, and loops are not.
+fn block_has_effects(block: &Block) -> bool {
+    block.iter().any(|stmt| statement_has_effects(&stmt.value))
+}
+
+fn statement_has_effects(stmt: &H::Statement_) -> bool {
+    use H::{Command_ as C, Statement_ as S};
+    match stmt {
+        S::Command(cmd) => match &cmd.value {
+            C::Assign(_, lvalues, e) => {
+                exp_has_effects(e)
+                    || lvalues.iter().any(|lvalue| match &lvalue.value {
+                        H::LValue_::Ignore => false,
+                        H::LValue_::Var { var, .. } => {
+                            !is_temp_name(var.value()) && !is_match_temp_name(var.value())
+                        }
+                        H::LValue_::Unpack(..) | H::LValue_::UnpackVariant(..) => true,
+                    })
+            }
+            C::IgnoreAndPop { exp, .. } => exp_has_effects(exp),
+            // Internal jumps from match compilation stay within the block.
+            C::Jump { from_user, .. } => *from_user,
+            C::JumpIf { cond, .. } => exp_has_effects(cond),
+            C::VariantSwitch { subject, .. } => exp_has_effects(subject),
+            C::Mutate(..) | C::Abort(..) | C::Return { .. } | C::Break(_) | C::Continue(_) => true,
+        },
+        S::IfElse {
+            cond,
+            if_block,
+            else_block,
+        } => exp_has_effects(cond) || block_has_effects(if_block) || block_has_effects(else_block),
+        S::VariantMatch { subject, arms, .. } => {
+            exp_has_effects(subject) || arms.iter().any(|(_, arm)| block_has_effects(arm))
+        }
+        S::While { .. } | S::Loop { .. } => true,
+        S::NamedBlock { block, .. } => block_has_effects(block),
+    }
 }
 
 fn bind_exp(context: &mut Context, stmts: &mut Block, e: H::Exp) -> H::Exp {
