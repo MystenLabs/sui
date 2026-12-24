@@ -44,6 +44,25 @@ pub trait EpochStartSystemStateTrait {
         authority: &AuthorityName,
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey>;
+    /// Whether `authority` has a key for `role` on record that this binary cannot parse.
+    fn has_unparsed_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> bool;
+    /// The post-quantum Network key that `authority` used in the previous epoch, if it uses
+    /// another one in this epoch. `None` also after a rotation if `p2p_pq_auth` was off in both
+    /// epochs, if `authority` rotated its `narwhal_network_pubkey` too, if this binary cannot parse
+    /// the previous key, or if the state comes from a formal snapshot.
+    fn get_previous_pq_network_key(
+        &self,
+        authority: &AuthorityName,
+    ) -> Option<&ValidatorPqPublicKey>;
+    /// The post-quantum Network keys of each validator that has one in this epoch, by the
+    /// `PeerId` that the validator has in this epoch. A validator that rotated its key at the
+    /// start of this epoch is listed twice, first with the new key, if
+    /// `get_previous_pq_network_key` has the key that it replaced.
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)>;
 }
 
 /// This type captures the minimum amount of information from SuiSystemState, and from the
@@ -59,6 +78,7 @@ pub trait EpochStartSystemStateTrait {
 pub enum EpochStartSystemState {
     V1(EpochStartSystemStateV1),
     V2(EpochStartSystemStateV2),
+    V3(EpochStartSystemStateV3),
 }
 
 impl EpochStartSystemState {
@@ -94,6 +114,7 @@ impl EpochStartSystemState {
         let state = match self {
             Self::V1(state) => state,
             Self::V2(state) => state.state,
+            Self::V3(state) => state.state.state,
         };
         if validator_pq_pubkeys.is_empty() {
             return Self::V1(state);
@@ -101,6 +122,58 @@ impl EpochStartSystemState {
         Self::V2(EpochStartSystemStateV2 {
             state,
             validator_pq_pubkeys,
+        })
+    }
+
+    /// Adds the Network key that each validator had in `previous`, the state of the epoch before
+    /// this one, if the validator uses another one now. Validators are matched by Sui address,
+    /// because a validator can rotate its protocol key at the same epoch change. A validator that
+    /// also rotates its `narwhal_network_pubkey` gets no previous key, so rotating both revokes
+    /// the old post-quantum key at once.
+    ///
+    /// A binary that does not know `V3` cannot read a state with such a key, so call this only
+    /// under a protocol version that such a binary does not support.
+    pub fn with_previous_pq_network_keys(self, previous: &Self) -> Self {
+        let Self::V2(state) = self else {
+            return self;
+        };
+        let previous_validators = match previous {
+            Self::V1(_) => return Self::V2(state),
+            Self::V2(previous) => &previous.state.active_validators,
+            Self::V3(previous) => &previous.state.state.active_validators,
+        };
+        if previous.epoch() + 1 != state.epoch() {
+            return Self::V2(state);
+        }
+        let role = ValidatorPqPubkeyRole::Network;
+        let previous_keys: HashMap<_, _> = previous_validators
+            .iter()
+            .filter_map(|validator| {
+                let key = previous.get_pq_public_key(&validator.authority_name(), role)?;
+                Some((
+                    validator.sui_address,
+                    (&validator.narwhal_network_pubkey, key),
+                ))
+            })
+            .collect();
+        let rotated: BTreeMap<_, _> = state
+            .state
+            .active_validators
+            .iter()
+            .filter_map(|validator| {
+                let name = validator.authority_name();
+                let key = state.get_pq_public_key(&name, role)?;
+                let (network_pubkey, previous_key) = *previous_keys.get(&validator.sui_address)?;
+                (*network_pubkey == validator.narwhal_network_pubkey && previous_key != key)
+                    .then(|| ((name, role), previous_key.clone()))
+            })
+            .collect();
+        if rotated.is_empty() {
+            return Self::V2(state);
+        }
+        Self::V3(EpochStartSystemStateV3 {
+            state,
+            previous_pq_network_pubkeys: rotated.into(),
         })
     }
 
@@ -114,6 +187,11 @@ impl EpochStartSystemState {
             Self::V2(state) => Self::V2(EpochStartSystemStateV2 {
                 state: state.state.new_at_next_epoch_for_testing(),
                 validator_pq_pubkeys: state.validator_pq_pubkeys.clone(),
+            }),
+            // No key changes, so the next epoch has no key that differs from this one.
+            Self::V3(state) => Self::V2(EpochStartSystemStateV2 {
+                state: state.state.state.new_at_next_epoch_for_testing(),
+                validator_pq_pubkeys: state.state.validator_pq_pubkeys.clone(),
             }),
         }
     }
@@ -314,6 +392,25 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
     ) -> Option<&ValidatorPqPublicKey> {
         None
     }
+
+    fn has_unparsed_pq_public_key(
+        &self,
+        _authority: &AuthorityName,
+        _role: ValidatorPqPubkeyRole,
+    ) -> bool {
+        false
+    }
+
+    fn get_previous_pq_network_key(
+        &self,
+        _authority: &AuthorityName,
+    ) -> Option<&ValidatorPqPublicKey> {
+        None
+    }
+
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)> {
+        vec![]
+    }
 }
 
 /// This state holds an `EpochStartSystemStateV1` and the post-quantum public keys of the
@@ -443,6 +540,149 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
         role: ValidatorPqPubkeyRole,
     ) -> Option<&ValidatorPqPublicKey> {
         self.validator_pq_pubkeys.get(authority, role)
+    }
+
+    fn has_unparsed_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> bool {
+        self.validator_pq_pubkeys.has_unparsed(authority, role)
+    }
+
+    fn get_previous_pq_network_key(
+        &self,
+        _authority: &AuthorityName,
+    ) -> Option<&ValidatorPqPublicKey> {
+        None
+    }
+
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)> {
+        self.state
+            .active_validators
+            .iter()
+            .filter_map(|validator| {
+                let key = self.get_pq_public_key(
+                    &validator.authority_name(),
+                    ValidatorPqPubkeyRole::Network,
+                )?;
+                let peer_id = PeerId(validator.narwhal_network_pubkey.0.to_bytes());
+                Some((peer_id, key.clone()))
+            })
+            .collect()
+    }
+}
+
+/// This state holds an `EpochStartSystemStateV2` and the post-quantum Network key that each
+/// validator that rotated it had in the previous epoch.
+///
+/// The epoch change removes the replaced key from the chain, so a node that restarts can only
+/// read it from here.
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
+pub struct EpochStartSystemStateV3 {
+    state: EpochStartSystemStateV2,
+    /// By the name that the validator has in this epoch, with the Network role only.
+    previous_pq_network_pubkeys: CommitteePqPublicKeys,
+}
+
+impl EpochStartSystemStateTrait for EpochStartSystemStateV3 {
+    fn epoch(&self) -> EpochId {
+        self.state.epoch()
+    }
+
+    fn protocol_version(&self) -> ProtocolVersion {
+        self.state.protocol_version()
+    }
+
+    fn reference_gas_price(&self) -> u64 {
+        self.state.reference_gas_price()
+    }
+
+    fn safe_mode(&self) -> bool {
+        self.state.safe_mode()
+    }
+
+    fn epoch_start_timestamp_ms(&self) -> u64 {
+        self.state.epoch_start_timestamp_ms()
+    }
+
+    fn epoch_duration_ms(&self) -> u64 {
+        self.state.epoch_duration_ms()
+    }
+
+    fn get_validator_addresses(&self) -> Vec<SuiAddress> {
+        self.state.get_validator_addresses()
+    }
+
+    fn get_sui_committee(&self) -> Committee {
+        self.state.get_sui_committee()
+    }
+
+    fn get_sui_committee_with_network_metadata(&self) -> CommitteeWithNetworkMetadata {
+        self.state.get_sui_committee_with_network_metadata()
+    }
+
+    fn get_consensus_committee(&self) -> ConsensusCommittee {
+        self.state.get_consensus_committee()
+    }
+
+    fn get_consensus_committee_with_pq_block_keys(&self) -> ConsensusCommittee {
+        self.state.get_consensus_committee_with_pq_block_keys()
+    }
+
+    fn get_validator_as_p2p_peers(
+        &self,
+        excluding_self: AuthorityName,
+    ) -> Vec<(PeerId, Multiaddr)> {
+        self.state.get_validator_as_p2p_peers(excluding_self)
+    }
+
+    fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId> {
+        self.state.get_authority_names_to_peer_ids()
+    }
+
+    fn get_authority_names_to_hostnames(&self) -> HashMap<AuthorityName, String> {
+        self.state.get_authority_names_to_hostnames()
+    }
+
+    fn get_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> Option<&ValidatorPqPublicKey> {
+        self.state.get_pq_public_key(authority, role)
+    }
+
+    fn has_unparsed_pq_public_key(
+        &self,
+        authority: &AuthorityName,
+        role: ValidatorPqPubkeyRole,
+    ) -> bool {
+        self.state.has_unparsed_pq_public_key(authority, role)
+    }
+
+    fn get_previous_pq_network_key(
+        &self,
+        authority: &AuthorityName,
+    ) -> Option<&ValidatorPqPublicKey> {
+        self.previous_pq_network_pubkeys
+            .get(authority, ValidatorPqPubkeyRole::Network)
+    }
+
+    fn get_peer_ids_to_pq_network_keys(&self) -> Vec<(PeerId, ValidatorPqPublicKey)> {
+        let mut keys = self.state.get_peer_ids_to_pq_network_keys();
+        keys.extend(
+            self.state
+                .state
+                .active_validators
+                .iter()
+                .filter_map(|validator| {
+                    let key = self.get_previous_pq_network_key(&validator.authority_name())?;
+                    let peer_id = PeerId(validator.narwhal_network_pubkey.0.to_bytes());
+                    Some((peer_id, key.clone()))
+                }),
+        );
+        keys
     }
 }
 
@@ -625,6 +865,7 @@ mod test {
             ((authorities[0], network), pubkey()),
             ((authorities[0], worker), pubkey()),
             ((authorities[2], network), pubkey()),
+            ((authorities[3], worker), pubkey()),
         ]);
 
         let state = v1().with_validator_pq_pubkeys(pubkeys.clone().into());
@@ -650,6 +891,15 @@ mod test {
         assert_eq!(state.get_sui_committee(), v1().get_sui_committee());
         assert_eq!(state.epoch(), 7);
 
+        // Only validators with a Network key are listed, with that key and not the Worker key.
+        let peer_ids = state.get_authority_names_to_peer_ids();
+        assert_eq!(
+            state.get_peer_ids_to_pq_network_keys(),
+            [authorities[0], authorities[2]]
+                .map(|authority| (peer_ids[&authority], pubkeys[&(authority, network)].clone()))
+        );
+        assert_eq!(v1().get_peer_ids_to_pq_network_keys(), vec![]);
+
         let bytes = bcs::to_bytes(&state).unwrap();
         assert_eq!(bytes[0], 1);
         assert_eq!(
@@ -666,6 +916,102 @@ mod test {
 
         // The node logs the state, and a public key is about 1.3 KB.
         assert!(format!("{state:?}").len() < format!("{:?}", v1()).len() + 1_000);
+    }
+
+    #[test]
+    fn test_v3_state_holds_the_network_keys_of_the_previous_epoch() {
+        let mut validators: Vec<_> = (0..4).map(validator_info).collect();
+        let names = |validators: &[EpochStartValidatorInfoV1]| -> Vec<_> {
+            validators.iter().map(|v| v.authority_name()).collect()
+        };
+        let network = ValidatorPqPubkeyRole::Network;
+        let pubkey = || {
+            let keypair = MLDSA44KeyPair::generate(&mut thread_rng());
+            ValidatorPqPublicKey::MLDSA44(keypair.public().clone())
+        };
+        let state = |epoch, validators: &[EpochStartValidatorInfoV1], keys: BTreeMap<_, _>| {
+            EpochStartSystemState::new_v1(epoch, 147, 1_000, false, 42, 1, validators.to_vec())
+                .with_validator_pq_pubkeys(keys.into())
+        };
+        let (old, kept, replaced, new, first) = (pubkey(), pubkey(), pubkey(), pubkey(), pubkey());
+
+        let old_names = names(&validators);
+        let previous = state(
+            7,
+            &validators,
+            BTreeMap::from([
+                ((old_names[0], network), old.clone()),
+                ((old_names[1], network), kept.clone()),
+                ((old_names[2], network), pubkey()),
+            ]),
+        );
+        // Validator 0 rotates every key but its Ed25519 network key, and the order of the
+        // validators changes.
+        validators[0] = EpochStartValidatorInfoV1 {
+            sui_address: validators[0].sui_address,
+            narwhal_network_pubkey: validators[0].narwhal_network_pubkey.clone(),
+            ..validator_info(0)
+        };
+        validators.reverse();
+        let current_names = names(&validators);
+        let (rotated, unchanged, without_key, registered) = (
+            current_names[3],
+            current_names[2],
+            current_names[1],
+            current_names[0],
+        );
+        let keys = BTreeMap::from([
+            ((rotated, network), new.clone()),
+            ((unchanged, network), kept.clone()),
+            ((registered, network), first.clone()),
+        ]);
+
+        let current = state(8, &validators, keys.clone()).with_previous_pq_network_keys(&previous);
+        assert!(matches!(current, EpochStartSystemState::V3(_)));
+        assert_eq!(current.get_previous_pq_network_key(&rotated), Some(&old));
+        for name in [unchanged, without_key, registered] {
+            assert_eq!(current.get_previous_pq_network_key(&name), None);
+        }
+        assert_eq!(current.get_pq_public_key(&rotated, network), Some(&new));
+        let peer_ids = current.get_authority_names_to_peer_ids();
+        assert_eq!(
+            current.get_peer_ids_to_pq_network_keys(),
+            vec![
+                (peer_ids[&registered], first),
+                (peer_ids[&unchanged], kept),
+                (peer_ids[&rotated], new),
+                (peer_ids[&rotated], old),
+            ]
+        );
+        let bytes = bcs::to_bytes(&current).unwrap();
+        assert_eq!(bytes[0], 2);
+        assert_eq!(
+            bcs::from_bytes::<EpochStartSystemState>(&bytes).unwrap(),
+            current
+        );
+
+        // A validator that rotates its Ed25519 network key too gets no previous key.
+        let mut revoked = validators.clone();
+        revoked[3].narwhal_network_pubkey = validator_info(0).narwhal_network_pubkey;
+        let revoked = state(8, &revoked, keys.clone()).with_previous_pq_network_keys(&previous);
+        assert!(matches!(revoked, EpochStartSystemState::V2(_)));
+
+        // The previous key lasts for one epoch, and no rotation means no `V3` state.
+        let next = state(9, &validators, keys.clone()).with_previous_pq_network_keys(&current);
+        assert_eq!(next, state(9, &validators, keys.clone()));
+        // Rotations in two epochs in a row.
+        let mut next_keys = keys.clone();
+        next_keys.insert((rotated, network), pubkey());
+        let next = state(9, &validators, next_keys).with_previous_pq_network_keys(&current);
+        assert_eq!(
+            next.get_previous_pq_network_key(&rotated),
+            keys.get(&(rotated, network))
+        );
+        // A key of an epoch that is not the one before is not used.
+        let mut other_keys = keys.clone();
+        other_keys.insert((rotated, network), replaced);
+        let later = state(10, &validators, other_keys).with_previous_pq_network_keys(&current);
+        assert!(matches!(later, EpochStartSystemState::V2(_)));
     }
 
     // Only an Ed25519 + FN-DSA-512 Worker key whose Ed25519 half is the worker key of its

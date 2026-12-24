@@ -26,6 +26,11 @@ pub struct SuiNodeMetrics {
     pub current_protocol_version: IntGauge,
     pub binary_max_protocol_version: IntGauge,
     pub configured_max_protocol_version: IntGauge,
+
+    pub p2p_pq_auth_keys: IntGauge,
+    pub p2p_pq_auth_keys_skipped: IntGauge,
+    pub p2p_pq_own_key_mismatch: IntGauge,
+    pub p2p_pq_own_next_key_mismatch: IntGauge,
 }
 
 impl SuiNodeMetrics {
@@ -81,6 +86,30 @@ impl SuiNodeMetrics {
             configured_max_protocol_version: register_int_gauge_with_registry!(
                 "sui_configured_max_protocol_version",
                 "Max protocol version configured in the node config",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_auth_keys: register_int_gauge_with_registry!(
+                "p2p_pq_auth_keys",
+                "Number of validators with a post-quantum key on record in the p2p network. 0 while p2p_pq_auth is off, or if the p2p config sets authentication to peer-id-key",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_own_key_mismatch: register_int_gauge_with_registry!(
+                "p2p_pq_own_key_mismatch",
+                "1 if this validator has a post-quantum Network key on record and that key is not its pq-network-key or next-pq-network-key, or its p2p config makes it use its Ed25519 key only",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_own_next_key_mismatch: register_int_gauge_with_registry!(
+                "p2p_pq_own_next_key_mismatch",
+                "1 if a post-quantum Network key takes effect for this validator in the next epoch and that key is not its pq-network-key or next-pq-network-key, or its p2p config makes it use its Ed25519 key only",
+                registry,
+            )
+            .unwrap(),
+            p2p_pq_auth_keys_skipped: register_int_gauge_with_registry!(
+                "p2p_pq_auth_keys_skipped",
+                "Number of validators with a post-quantum key that this binary cannot parse or the p2p network could not use. Without another key they connect on their Ed25519 key alone. 0 while p2p_pq_auth is off",
                 registry,
             )
             .unwrap(),
