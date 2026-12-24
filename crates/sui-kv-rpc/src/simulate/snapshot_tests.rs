@@ -14,10 +14,9 @@ use move_core_types::account_address::AccountAddress;
 use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
 use sui_indexer_alt_framework_store_traits::CommitterWatermark;
-use sui_kvstore::KeyValueStoreReader;
 use sui_kvstore::ObjectStatus;
-use sui_kvstore::tables::object_versions_by_checkpoint;
 use sui_kvstore::tables::objects;
+use sui_kvstore::tables::objects::ObjectRow;
 use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
 use sui_protocol_config::ProtocolConfig;
@@ -96,7 +95,7 @@ impl Fixture {
     }
 
     /// [`Self::new`], whose requests share a BigTable read cache, on a replica whose pipelines
-    /// have all written through the checkpoint after [`CHECKPOINT`].
+    /// have all written through checkpoint 20.
     async fn with_read_cache() -> Self {
         let mut fixture = Self::new().await;
         fixture.client = fixture
@@ -105,7 +104,7 @@ impl Fixture {
             .with_read_cache(64 << 20)
             .with_cache_progress(|_| {
                 Some(CommitterWatermark {
-                    checkpoint_hi_inclusive: CHECKPOINT + 1,
+                    checkpoint_hi_inclusive: 20,
                     ..Default::default()
                 })
             });
@@ -161,14 +160,22 @@ impl Fixture {
         calls.into_iter().map(|call| call.table).collect()
     }
 
-    /// The number of `ReadRows` calls on `objects_v2` since the last call to this method or to
-    /// [`Self::tables_read`].
-    async fn object_row_reads(&self) -> usize {
-        self.tables_read()
-            .await
-            .iter()
-            .filter(|table| *table == objects_v2::NAME)
-            .count()
+    /// Check all physical reads, including that no separate index or payload read was issued.
+    async fn assert_latest_scans(&self, checkpoint: u64, expected: usize) {
+        let calls = self.mock.read_rows_calls().await;
+        self.mock.clear_read_rows_calls().await;
+        assert_eq!(calls.len(), expected, "checkpoint {checkpoint}: {calls:?}");
+        for call in calls {
+            assert_eq!(call.table, objects_v2::NAME);
+            // The mock expands a range into its matching keys in `row_keys`.
+            assert_eq!(call.row_ranges.len(), 1);
+            assert_eq!(call.rows_limit, 1);
+            assert!(!call.values_stripped && call.values_stripped_in.is_empty());
+            assert_eq!(
+                call.timestamp_range_micros,
+                Some((0, checkpoint_cell_timestamp_micros(checkpoint + 1)))
+            );
+        }
     }
 }
 
@@ -232,51 +239,15 @@ pub(super) async fn insert_live(mock: &MockBigtableServer, checkpoint: u64, obje
         checkpoint_cell_timestamp_micros(checkpoint),
     )
     .await;
-    mock.insert_row(
-        object_versions_by_checkpoint::NAME,
-        object_versions_by_checkpoint::encode_key(&object.id(), checkpoint),
-        object_versions_by_checkpoint::encode(object.version(), ObjectStatus::Live),
-    )
-    .await;
 }
 
-/// Write a version index row for `id` at `checkpoint` that cannot be decoded, so that reading
-/// `id`'s version at any later checkpoint fails.
-pub(super) async fn insert_undecodable_version(
-    mock: &MockBigtableServer,
-    id: ObjectID,
-    checkpoint: u64,
-) {
-    mock.insert_row(
-        object_versions_by_checkpoint::NAME,
-        object_versions_by_checkpoint::encode_key(&id, checkpoint),
-        [(
-            object_versions_by_checkpoint::col::VERSION,
-            vec![1u8, 2].into(),
-        )],
-    )
-    .await;
-}
-
-/// Write an `objects_v2` row for `id` at `at`, written in checkpoint 1, whose object cannot be
-/// decoded.
-async fn insert_undecodable_row(mock: &MockBigtableServer, id: ObjectID, at: u64) {
+/// Write malformed object contents at version `at` in checkpoint 1.
+pub(super) async fn insert_undecodable_row(mock: &MockBigtableServer, id: ObjectID, at: u64) {
     mock.insert_row_at(
         objects_v2::NAME,
         objects_v2::encode_key(&ObjectKey(id, version(at))),
         [(objects::col::OBJECT, vec![1u8, 2].into())],
         checkpoint_cell_timestamp_micros(1),
-    )
-    .await;
-}
-
-/// Write a version index row that names `id` live at `at` at the end of `checkpoint`, with no
-/// `objects_v2` row.
-async fn insert_version_only(mock: &MockBigtableServer, id: ObjectID, checkpoint: u64, at: u64) {
-    mock.insert_row(
-        object_versions_by_checkpoint::NAME,
-        object_versions_by_checkpoint::encode_key(&id, checkpoint),
-        object_versions_by_checkpoint::encode(version(at), ObjectStatus::Live),
     )
     .await;
 }
@@ -608,16 +579,9 @@ async fn system_packages_are_read_at_their_version_at_the_checkpoint() {
     insert_live(&fixture.mock, 0, &package(framework, 1)).await;
     insert_live(&fixture.mock, 3, &package(framework, 2)).await;
     insert_live(&fixture.mock, CHECKPOINT + 1, &package(framework, 3)).await;
-    let index = object_versions_by_checkpoint::NAME;
 
-    // Each request reads the framework's version at its checkpoint, and reads the package only if
-    // no request has cached that version.
-    let requests: [(u64, u64, &[&str]); 3] = [
-        (CHECKPOINT + 1, 3, &[index, objects_v2::NAME]),
-        (CHECKPOINT, 2, &[index, objects_v2::NAME]),
-        (CHECKPOINT, 2, &[index]),
-    ];
-    for (checkpoint, expected, tables) in requests {
+    // The immutable user-package cache cannot serve an in-place upgrade.
+    for (checkpoint, expected) in [(CHECKPOINT + 1, 3), (CHECKPOINT, 2), (CHECKPOINT, 2)] {
         let found = fixture
             .store_at(checkpoint)
             .run_blocking(move |snapshot| {
@@ -629,7 +593,7 @@ async fn system_packages_are_read_at_their_version_at_the_checkpoint() {
             .await
             .unwrap();
         assert_eq!(found, Some(version(expected)), "at {checkpoint}");
-        assert_eq!(fixture.tables_read().await, tables, "at {checkpoint}");
+        fixture.assert_latest_scans(checkpoint, 1).await;
     }
 }
 
@@ -640,18 +604,16 @@ async fn user_packages_are_cached_for_requests_that_see_them() {
     insert_live(&fixture.mock, 1, &package(published, 1)).await;
     let published_later = ObjectID::random();
     insert_live(&fixture.mock, CHECKPOINT + 1, &package(published_later, 1)).await;
-    let index = object_versions_by_checkpoint::NAME;
 
     // A cached package serves requests at or above the checkpoint it was found at, and a request
     // below it reads the package at its own checkpoint.
-    let requests: [(u64, [bool; 2], &[&str]); 5] = [
-        (CHECKPOINT, [true, false], &[index, objects_v2::NAME, index]),
-        (CHECKPOINT, [true, false], &[index]),
-        (CHECKPOINT + 1, [true, true], &[index, objects_v2::NAME]),
-        (CHECKPOINT, [true, false], &[index]),
-        (CHECKPOINT + 2, [true, true], &[]),
-    ];
-    for (checkpoint, expected, tables) in requests {
+    for (checkpoint, expected, scans) in [
+        (CHECKPOINT, [true, false], 2),
+        (CHECKPOINT, [true, false], 1),
+        (CHECKPOINT + 1, [true, true], 1),
+        (CHECKPOINT, [true, false], 1),
+        (CHECKPOINT + 2, [true, true], 0),
+    ] {
         let found = fixture
             .store_at(checkpoint)
             .run_blocking(move |snapshot| {
@@ -665,7 +627,7 @@ async fn user_packages_are_cached_for_requests_that_see_them() {
             .await
             .unwrap();
         assert_eq!(found, expected, "at {checkpoint}");
-        assert_eq!(fixture.tables_read().await, tables, "at {checkpoint}");
+        fixture.assert_latest_scans(checkpoint, scans).await;
     }
 }
 
@@ -904,7 +866,7 @@ async fn balances_are_read_at_the_checkpoint() {
 async fn a_failed_read_poisons_the_store_and_fails_the_request() {
     let fixture = Fixture::new().await;
     let broken = ObjectID::random();
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
     let healthy = ObjectID::random();
     insert_history(&fixture.mock, healthy, &[(1, 1, ObjectStatus::Live)]).await;
     let unread = ObjectID::random();
@@ -920,21 +882,14 @@ async fn a_failed_read_poisons_the_store_and_fails_the_request() {
     // After the failure, an object the request has read stays readable from its caches, and
     // nothing else is read.
     assert_eq!(found, [true, false, true, false]);
-    assert_eq!(
-        fixture.tables_read().await,
-        [
-            object_versions_by_checkpoint::NAME,
-            objects_v2::NAME,
-            object_versions_by_checkpoint::NAME,
-        ]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 2).await;
     assert_eq!(error.code(), tonic::Code::Internal);
     let message = error.to_string();
     assert!(message.contains(&broken.to_string()), "{message}");
     assert_eq!(counts.failure(), Some("read_error"));
     assert!(counts.blocked() > Duration::ZERO);
     // Each look-up that no cache answers is a miss, also one that fails without a read.
-    assert_eq!((counts.prefetch_misses(), counts.blocking()), (3, 3));
+    assert_eq!((counts.prefetch_misses(), counts.blocking()), (3, 2));
 }
 
 /// Each read path answers a failed read of its own as if the object did not exist, so that the
@@ -989,7 +944,7 @@ async fn no_read_path_returns_a_failed_read_to_the_vm() {
     ];
     let fixture = Fixture::new().await;
     let broken = ObjectID::random();
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
 
     for (name, path) in paths {
         let (absent, error) =
@@ -1005,11 +960,14 @@ async fn a_balance_without_a_readable_accumulator_root_fails_the_request() {
     let account = sui_balance_id(SuiAddress::random_for_testing_only());
 
     // No accumulator root at the checkpoint.
-    let (missing, missing_error) = run_poisoned(fixture.store(), move |snapshot| {
+    let store = fixture.store();
+    let counts = store.counts();
+    let (missing, missing_error) = run_poisoned(store, move |snapshot| {
         snapshot.get_consistent_latest_account_amount_and_version(&account)
     })
     .await;
-    insert_undecodable_version(&fixture.mock, SUI_ACCUMULATOR_ROOT_OBJECT_ID, 1).await;
+    assert_eq!(counts.failure(), Some("inconsistent"));
+    insert_undecodable_row(&fixture.mock, SUI_ACCUMULATOR_ROOT_OBJECT_ID, 1).await;
     let (unreadable, unreadable_error) = run_poisoned(fixture.store(), move |snapshot| {
         snapshot.get_consistent_latest_account_amount_and_version(&account)
     })
@@ -1030,12 +988,11 @@ async fn a_balance_without_a_readable_accumulator_root_fails_the_request() {
     }
 }
 
-/// A read of a row the version index points to fails the request as the index read does.
+/// A broken historical row must fail the request even when the latest row is readable.
 #[tokio::test]
 async fn a_failed_row_read_poisons_the_store() {
     let fixture = Fixture::new().await;
     let latest = ObjectID::random();
-    insert_version_only(&fixture.mock, latest, 1, 1).await;
     insert_undecodable_row(&fixture.mock, latest, 1).await;
     // The child's version at the checkpoint is readable, and the row below it is not.
     let parent = ObjectID::random();
@@ -1056,9 +1013,15 @@ async fn a_failed_row_read_poisons_the_store() {
     })
     .await;
 
+    let (exact_absent, exact_error) = run_poisoned(fixture.store(), move |snapshot| {
+        snapshot.get_object_by_key(&child_id, version(1)).is_none()
+    })
+    .await;
+
     for (name, absent, error, id) in [
         ("latest", latest_absent, latest_error, latest),
         ("child", child_absent, child_error, child_id),
+        ("exact", exact_absent, exact_error, child_id),
     ] {
         assert!(absent, "{name}");
         assert_eq!(error.code(), tonic::Code::Internal, "{name}: {error}");
@@ -1069,33 +1032,67 @@ async fn a_failed_row_read_poisons_the_store() {
     }
 }
 
+/// A Move object can decode even if its contents are too short to contain an ID.
 #[tokio::test]
-async fn a_version_index_that_disagrees_with_objects_fails_the_request_as_internal() {
+async fn a_truncated_historical_object_fails_the_read_without_panicking() {
     let fixture = Fixture::new().await;
-    let without_row = ObjectID::random();
-    insert_version_only(&fixture.mock, without_row, 1, 2).await;
-    // `objects_v2` holds a tombstone at the version the index names as live.
-    let with_tombstone = ObjectID::random();
-    insert_history(
-        &fixture.mock,
-        with_tombstone,
-        &[(1, 2, ObjectStatus::Deleted)],
-    )
-    .await;
-    insert_version_only(&fixture.mock, with_tombstone, 2, 2).await;
+    let id = ObjectID::random();
+    insert_live(&fixture.mock, 2, &object(id, 2, Owner::Immutable)).await;
+    let mut malformed = object(id, 1, Owner::Immutable).into_inner();
+    malformed
+        .data
+        .try_as_move_mut()
+        .unwrap()
+        .set_contents_unsafe(Vec::new());
+    fixture
+        .mock
+        .insert_row_at(
+            objects_v2::NAME,
+            objects_v2::encode_key(&ObjectKey(id, version(1))),
+            objects::encode(&malformed.into()).unwrap(),
+            checkpoint_cell_timestamp_micros(1),
+        )
+        .await;
 
-    for id in [without_row, with_tombstone] {
+    let store = fixture.store();
+    let counts = store.counts();
+    let (absent, error) = run_poisoned(store, move |snapshot| {
+        snapshot.get_object_by_key(&id, version(1)).is_none()
+    })
+    .await;
+    assert!(absent);
+    assert_eq!(counts.failure(), Some("read_error"));
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.to_string().contains(&id.to_string()), "{error}");
+}
+
+#[tokio::test]
+async fn mismatched_object_contents_fail_prefetch_and_blocking_reads() {
+    let mut fixture = Fixture::new().await;
+    fixture.enable_version_cache();
+    let id = ObjectID::random();
+    for (wrong_id, wrong_version) in [(ObjectID::random(), 2), (id, 3)] {
+        let wrong = object(wrong_id, wrong_version, Owner::Immutable);
+        fixture
+            .mock
+            .insert_row_at(
+                objects_v2::NAME,
+                objects_v2::encode_key(&ObjectKey(id, version(2))),
+                objects::encode(&wrong).unwrap(),
+                checkpoint_cell_timestamp_micros(CHECKPOINT),
+            )
+            .await;
         let store = fixture.store();
         let counts = store.counts();
+        assert!(store.prefetch([id], later()).await.is_empty());
+        assert_eq!(counts.prefetch_failures(), 1);
         let (absent, error) =
             run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
         assert!(absent);
-        assert_eq!(counts.failure(), Some("inconsistent"));
+        assert_eq!(counts.failure(), Some("read_error"));
         assert_eq!(error.code(), tonic::Code::Internal);
-        assert!(
-            error.to_string().contains("object_versions_by_checkpoint"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(&id.to_string()), "{error}");
+        fixture.assert_latest_scans(CHECKPOINT, 2).await;
     }
 }
 
@@ -1208,13 +1205,10 @@ async fn the_deadline_bounds_every_read() {
     let started = fixture
         .metrics
         .reads_started
-        .with_label_values(&[METHOD, stage::OBJECT_VERSIONS_BY_CHECKPOINT])
+        .with_label_values(&[METHOD, stage::OBJECTS_V2])
         .get();
     assert_eq!(started, 1);
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 1).await;
 }
 
 #[tokio::test]
@@ -1259,10 +1253,7 @@ async fn dropping_the_request_cancels_its_reads() {
     .await
     .unwrap();
     assert_eq!(outcomes, [true, true]);
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 1).await;
 }
 
 /// A panic in the closure is not mistaken for a failed read: it resumes on the caller's task.
@@ -1284,7 +1275,7 @@ async fn a_panic_in_the_closure_resumes_on_the_callers_task() {
 async fn a_panic_after_a_failed_read_reports_the_read() {
     let fixture = Fixture::new().await;
     let broken = ObjectID::random();
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
 
     let error = fixture
         .read(move |snapshot| {
@@ -1299,31 +1290,40 @@ async fn a_panic_after_a_failed_read_reports_the_read() {
     assert!(error.to_string().contains(&broken.to_string()), "{error}");
 }
 
-/// Exercise either path on a fresh request. On the prefetch path the VM must find the
-/// typed answer in the request's memo, including when there was no live object to return.
-async fn snapshot_version(
+/// Read the live contents and the reference the VM sees, including a tombstone's digest.
+async fn snapshot_answer(
     store: SnapshotStore,
     id: ObjectID,
     prefetch: bool,
-) -> Option<(SequenceNumber, ObjectStatus)> {
+) -> (Option<Object>, Option<ObjectRef>) {
     let counts = store.counts();
-    if prefetch {
-        store.prefetch([id], later()).await;
-    }
+    let prefetched = if prefetch {
+        store.prefetch([id], later()).await.pop()
+    } else {
+        None
+    };
     let answer = store
-        .run_blocking(move |snapshot| snapshot.version_at_checkpoint(id).unwrap())
+        .run_blocking(move |snapshot| {
+            (
+                snapshot.get_object(&id),
+                snapshot.get_latest_parent_entry_ref_deprecated(id),
+            )
+        })
         .await
         .unwrap();
     if prefetch {
+        assert_eq!(prefetched, answer.0);
         assert_eq!(counts.prefetch_hits(), 1);
         assert_eq!(counts.blocking(), 0);
+    } else {
+        assert_eq!(counts.blocking(), 1);
     }
     answer
 }
 
 #[tokio::test]
 async fn simulation_intervals_match_the_ordinary_typed_scan_at_each_bound() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::with_read_cache().await;
     let cache = fixture.enable_version_cache();
     let id = ObjectID::from_single_byte(100);
     insert_history(
@@ -1340,15 +1340,33 @@ async fn simulation_intervals_match_the_ordinary_typed_scan_at_each_bound() {
         ],
     )
     .await;
-    let mut ordinary = fixture.client.clone();
+    let mut ordinary = fixture.client.clone().with_read_cache(0);
     let mut high = CHECKPOINT;
-    let index = object_versions_by_checkpoint::NAME;
     for checkpoint in [10, 11, 12, 13, 14, 15, 16, 18, 20] {
-        let expected = ordinary
-            .get_object_version_at_checkpoint(id, checkpoint)
+        let expected = match ordinary
+            .get_newest_object_v2(id, SequenceNumber::MAX, Some(checkpoint), true)
             .await
-            .unwrap();
-        assert_eq!(fixture.tables_read().await, [index]);
+            .unwrap()
+        {
+            None => (None, None),
+            Some((version, row)) => {
+                match ObjectRow::from_version_row(ObjectKey(id, version), row.row).unwrap() {
+                    ObjectRow::Live(object) => {
+                        let reference = object.compute_object_reference();
+                        (Some(object), Some(reference))
+                    }
+                    ObjectRow::Tombstone(tombstone) => {
+                        let digest = match tombstone.status {
+                            ObjectStatus::Deleted => ObjectDigest::OBJECT_DIGEST_DELETED,
+                            ObjectStatus::Wrapped => ObjectDigest::OBJECT_DIGEST_WRAPPED,
+                            ObjectStatus::Live => panic!("invalid tombstone"),
+                        };
+                        (None, Some((id, version, digest)))
+                    }
+                }
+            }
+        };
+        fixture.assert_latest_scans(checkpoint, 1).await;
         let pinned = fixture.store_at(checkpoint);
         if checkpoint > high {
             let through = if checkpoint == 18 { 20 } else { checkpoint };
@@ -1368,28 +1386,89 @@ async fn simulation_intervals_match_the_ordinary_typed_scan_at_each_bound() {
             let permits = fixture
                 .metrics
                 .reads_started
-                .with_label_values(&[METHOD, stage::OBJECT_VERSIONS_BY_CHECKPOINT]);
+                .with_label_values(&[METHOD, stage::OBJECTS_V2]);
             let before = permits.get();
-            let result = snapshot_version(store, id, prefetch).await;
+            let result = snapshot_answer(store, id, prefetch).await;
             assert_eq!(permits.get(), before + 1, "one logical read, even on a hit");
             assert_eq!(
                 result, expected,
                 "checkpoint {checkpoint}, prefetch {prefetch}"
             );
-            let version_calls = fixture
-                .tables_read()
-                .await
-                .into_iter()
-                .filter(|name| name == index)
-                .count();
             let must_scan = checkpoint == 18 || (first && checkpoint != 16);
-            assert_eq!(
-                version_calls,
-                usize::from(must_scan),
-                "checkpoint {checkpoint}, prefetch {prefetch}"
-            );
+            fixture
+                .assert_latest_scans(checkpoint, usize::from(must_scan))
+                .await;
         }
     }
+}
+
+/// A latest hit answers current reads and rejects stale inputs, but must not substitute the
+/// current contents for an older exact version or a child's lower version bound.
+#[tokio::test]
+async fn cached_latest_preserves_historical_and_consumption_bounds() {
+    let mut fixture = Fixture::with_read_cache().await;
+    let cache = fixture.enable_version_cache();
+    let parent = ObjectID::random();
+    let owned = object(ObjectID::random(), 1, Owner::AddressOwner(parent.into()));
+    let child = object(ObjectID::random(), 1, Owner::ObjectOwner(parent.into()));
+    let current_owned = with_version(owned.clone(), 3);
+    let current_child = with_version(child.clone(), 3);
+    for (checkpoint, value) in [
+        (1, &owned),
+        (1, &child),
+        (2, &current_owned),
+        (2, &current_child),
+    ] {
+        insert_live(&fixture.mock, checkpoint, value).await;
+    }
+    let spent = owned.compute_object_reference();
+    let owned_id = owned.id();
+    let child_id = child.id();
+    fixture
+        .store()
+        .prefetch([owned_id, child_id], later())
+        .await;
+    fixture.assert_latest_scans(CHECKPOINT, 2).await;
+    cache.advance(CHECKPOINT, CHECKPOINT + 1, &[]).unwrap();
+
+    let (errors, received, exact, children) = fixture
+        .store_at(CHECKPOINT + 1)
+        .run_blocking(move |snapshot| {
+            let errors = input_errors(snapshot, vec![vec![owned_input(spent)]]);
+            let received = snapshot
+                .get_object_received_at_version(&parent, &owned_id, version(1), 0)
+                .unwrap();
+            let exact = [1, 3, 4].map(|at| snapshot.get_object_by_key(&owned_id, version(at)));
+            let children = [2, 3].map(|bound| {
+                snapshot
+                    .read_child_object(&parent, &child_id, version(bound))
+                    .unwrap()
+            });
+            (errors, received, exact, children)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        errors,
+        [UserInputError::ObjectVersionUnavailableForConsumption {
+            provided_obj_ref: spent,
+            current_version: version(3)
+        }]
+    );
+    assert!(received.is_none());
+    assert_eq!(exact, [Some(owned), Some(current_owned), None]);
+    assert_eq!(children, [Some(child), Some(current_child)]);
+    let calls = fixture.mock.read_rows_calls().await;
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().all(|call| call.table == objects_v2::NAME));
+    assert_eq!(calls[0].row_keys.len(), 1);
+    assert_eq!(calls[0].timestamp_range_micros, None);
+    assert_eq!(calls[1].rows_limit, 1);
+    assert_eq!(
+        calls[1].timestamp_range_micros,
+        Some((0, checkpoint_cell_timestamp_micros(CHECKPOINT + 2)))
+    );
 }
 
 #[tokio::test]
@@ -1398,26 +1477,28 @@ async fn delayed_negative_and_historical_snapshot_cannot_hide_creation() {
         let mut fixture = Fixture::with_read_cache().await;
         let cache = fixture.enable_version_cache();
         let id = ObjectID::from_single_byte(101);
-        insert_history(
-            &fixture.mock,
-            id,
-            &[(CHECKPOINT + 1, 7, ObjectStatus::Live)],
-        )
-        .await;
+        let created = object(id, 7, Owner::Immutable);
+        insert_live(&fixture.mock, CHECKPOINT + 1, &created).await;
 
         let gate = fixture.mock.pause_next_read_rows(None).await;
         let historical = fixture.store();
-        let pending = tokio::spawn(snapshot_version(fixture.store(), id, prefetch));
+        let pending = tokio::spawn(snapshot_answer(fixture.store(), id, prefetch));
         gate.wait_for_arrival().await;
         cache
             .advance(CHECKPOINT, CHECKPOINT + 1, id.as_ref())
             .unwrap();
         gate.release();
-        assert_eq!(pending.await.unwrap(), None);
-        assert_eq!(snapshot_version(historical, id, !prefetch).await, None);
+        assert_eq!(pending.await.unwrap(), (None, None));
         assert_eq!(
-            snapshot_version(fixture.store_at(CHECKPOINT + 1), id, !prefetch).await,
-            Some((version(7), ObjectStatus::Live)),
+            snapshot_answer(historical, id, !prefetch).await,
+            (None, None)
+        );
+        assert_eq!(
+            snapshot_answer(fixture.store_at(CHECKPOINT + 1), id, !prefetch).await,
+            (
+                Some(created.clone()),
+                Some(created.compute_object_reference())
+            ),
         );
     }
 }
@@ -1428,39 +1509,36 @@ async fn cancelled_and_failed_reads_are_not_negative_fills() {
     fixture.enable_version_cache();
     let live = ObjectID::from_single_byte(102);
     let broken = ObjectID::from_single_byte(103);
-    insert_history(&fixture.mock, live, &[(1, 1, ObjectStatus::Live)]).await;
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    let expected = object(live, 1, Owner::Immutable);
+    insert_live(&fixture.mock, 1, &expected).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
     let gate = fixture.mock.pause_next_read_rows(None).await;
-    let prefetch = tokio::spawn(snapshot_version(fixture.store(), live, true));
+    let prefetch = tokio::spawn(snapshot_answer(fixture.store(), live, true));
     gate.wait_for_arrival().await;
     prefetch.abort();
     assert!(prefetch.await.unwrap_err().is_cancelled());
     gate.wait_for_drop().await;
     assert_eq!(
-        snapshot_version(fixture.store(), live, false).await,
-        Some((version(1), ObjectStatus::Live))
+        snapshot_answer(fixture.store(), live, false).await,
+        (
+            Some(expected.clone()),
+            Some(expected.compute_object_reference())
+        )
     );
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME; 2]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 2).await;
 
     let store = fixture.store();
     assert!(store.prefetch([broken], later()).await.is_empty());
     assert_eq!(store.counts().prefetch_failures(), 1);
     let (_, error) = run_poisoned(fixture.store(), move |snapshot| {
-        snapshot.version_at_checkpoint(broken)
+        snapshot.get_object(&broken)
     })
     .await;
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME; 2]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 2).await;
 }
 
-/// The prefetch reads the versions of the objects that it is given, and the rows of those live at
-/// the checkpoint, and the request then reads them from its caches without blocking.
+/// One scan per ID, including removed and absent objects, answers every subsequent latest read.
 #[tokio::test]
 async fn prefetched_objects_are_read_without_blocking() {
     let fixture = Fixture::new().await;
@@ -1499,12 +1577,8 @@ async fn prefetched_objects_are_read_without_blocking() {
     let mut expected = vec![(live, version(1)), (updated, version(1))];
     expected.sort();
     assert_eq!(versions(found), expected);
-    let index = object_versions_by_checkpoint::NAME;
-    assert_eq!(
-        fixture.tables_read().await,
-        [index, index, index, index, objects_v2::NAME]
-    );
-    assert_eq!((reads.prefetch(), reads.prefetch_failures()), (5, 0));
+    fixture.assert_latest_scans(CHECKPOINT, 4).await;
+    assert_eq!((reads.prefetch(), reads.prefetch_failures()), (4, 0));
     let used = |reads: &RequestCounts| {
         (
             reads.prefetch_hits(),
@@ -1531,7 +1605,7 @@ async fn prefetched_objects_are_read_without_blocking() {
     assert_eq!(reads.blocking(), 0);
     assert_eq!(reads.blocked(), Duration::ZERO);
     assert!(fixture.tables_read().await.is_empty());
-    // Each object whose version the prefetch read counts as a hit at its first look-up only.
+    // Each prefetched answer counts as a hit at its first lookup only.
     assert_eq!(used(&reads), (4, 0, 0));
 }
 
@@ -1543,7 +1617,7 @@ async fn a_failed_prefetch_read_records_nothing() {
     let id = ObjectID::random();
     insert_history(&fixture.mock, id, &[(1, 1, ObjectStatus::Live)]).await;
     let broken = ObjectID::random();
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
     let limits = ReadLimits {
         read_timeout: Duration::from_millis(100),
         deadline: Instant::now() + Duration::from_secs(60),
@@ -1568,7 +1642,7 @@ async fn a_failed_prefetch_read_records_nothing() {
             reads.prefetch_failures(),
             reads.blocking()
         ),
-        (1, 1, 2)
+        (1, 1, 1)
     );
     assert_eq!((reads.prefetch_hits(), reads.prefetch_misses()), (0, 1));
 
@@ -1585,11 +1659,10 @@ async fn a_failed_prefetch_read_records_nothing() {
     assert!(error.to_string().contains(&broken.to_string()), "{error}");
 }
 
-/// The prefetch reads no package that the process-wide cache serves: no read at all for a user
-/// package, and only its version at the checkpoint for a system package. The request then reads
-/// either package as an object without blocking.
+/// A cached user package needs no read. A system package needs its snapshot scan. The request
+/// then reads either package as an object without blocking.
 #[tokio::test]
-async fn the_prefetch_does_not_read_cached_packages() {
+async fn the_prefetch_reuses_only_immutable_packages() {
     let fixture = Fixture::new().await;
     let user = ObjectID::random();
     insert_live(&fixture.mock, 1, &package(user, 1)).await;
@@ -1622,10 +1695,7 @@ async fn the_prefetch_does_not_read_cached_packages() {
     let mut expected = vec![user, framework];
     expected.sort();
     assert_eq!(found, expected);
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME]
-    );
+    fixture.assert_latest_scans(CHECKPOINT, 1).await;
     let read = store
         .run_blocking(move |snapshot| {
             [user, framework].map(|id| snapshot.get_object(&id).map(|object| object.id()))
@@ -1659,10 +1729,7 @@ async fn the_prefetch_takes_no_package_from_the_cache_below_where_it_was_found()
 
     assert!(before.prefetch([user], later()).await.is_empty());
 
-    assert_eq!(
-        fixture.tables_read().await,
-        [object_versions_by_checkpoint::NAME]
-    );
+    fixture.assert_latest_scans(5, 1).await;
     let read = before
         .run_blocking(move |snapshot| snapshot.get_object(&user).is_none())
         .await
@@ -1671,10 +1738,8 @@ async fn the_prefetch_takes_no_package_from_the_cache_below_where_it_was_found()
     assert_eq!(reads.blocking(), 0);
 }
 
-/// A row in the prefetch's multi-get that does not decode records nothing, and ends the read. The
-/// multi-get returns rows in key order, which is ID order, so a row before the broken one stays
-/// cached and a row after it does not. The request reads what the prefetch left out again, and
-/// fails on the broken row as it would have without the prefetch.
+/// A malformed row fails only its own prefetch, regardless of key order. The blocking read
+/// retries that row and reports the same error as a request without prefetch.
 #[tokio::test]
 async fn a_prefetched_row_that_does_not_decode_records_nothing() {
     let fixture = Fixture::new().await;
@@ -1684,7 +1749,6 @@ async fn a_prefetched_row_that_does_not_decode_records_nothing() {
         ids.sort();
         let [good, broken] = if good_first { ids } else { [ids[1], ids[0]] };
         insert_history(&fixture.mock, good, &[(1, 1, ObjectStatus::Live)]).await;
-        insert_version_only(&fixture.mock, broken, 1, 1).await;
         insert_undecodable_row(&fixture.mock, broken, 1).await;
         let store = fixture.store();
         let reads = store.counts();
@@ -1696,15 +1760,10 @@ async fn a_prefetched_row_that_does_not_decode_records_nothing() {
             .map(|object| object.id())
             .collect();
 
-        let (expected, blocking_for_good) = if good_first {
-            (vec![good], 0)
-        } else {
-            (vec![], 1)
-        };
-        assert_eq!(found, expected, "good first: {good_first}");
+        assert_eq!(found, [good], "good first: {good_first}");
         assert_eq!(
             (reads.prefetch(), reads.prefetch_failures()),
-            (3, 1),
+            (2, 1),
             "good first: {good_first}"
         );
         let counts = reads.clone();
@@ -1722,7 +1781,7 @@ async fn a_prefetched_row_that_does_not_decode_records_nothing() {
         assert!(good_found && broken_absent, "good first: {good_first}");
         assert_eq!(
             (blocked_on_good, reads.blocking()),
-            (blocking_for_good, blocking_for_good + 1),
+            (0, 1),
             "good first: {good_first}"
         );
 
@@ -1786,37 +1845,35 @@ async fn the_prefetch_reads_nothing_past_the_deadline() {
     }
 }
 
-/// With the read cache on, a request reads the row of an unchanged object from the cache that a
-/// request at an earlier checkpoint filled, whether it prefetches the row or blocks on it.
+/// An unchanged latest row can be reused at a higher checkpoint only with a covering interval.
 #[tokio::test]
-async fn the_read_cache_serves_an_unchanged_row_at_every_checkpoint() {
+async fn unchanged_contents_cross_heights_only_with_a_covering_interval() {
     for prefetch in [false, true] {
-        let fixture = Fixture::with_read_cache().await;
-        let unchanged = object(ObjectID::random(), 1, Owner::AddressOwner(SuiAddress::ZERO));
-        insert_live(&fixture.mock, 1, &unchanged).await;
-        let id = unchanged.id();
+        for intervals in [false, true] {
+            let mut fixture = Fixture::with_read_cache().await;
+            let cache = intervals.then(|| fixture.enable_version_cache());
+            let unchanged = object(ObjectID::random(), 1, Owner::AddressOwner(SuiAddress::ZERO));
+            insert_live(&fixture.mock, 1, &unchanged).await;
+            let id = unchanged.id();
 
-        for (checkpoint, row_reads) in [(CHECKPOINT, 1), (CHECKPOINT + 1, 0)] {
-            let store = fixture.store_at(checkpoint);
-            let found = if prefetch {
-                store.prefetch([id], later()).await.pop()
-            } else {
-                store
-                    .run_blocking(move |snapshot| snapshot.get_object(&id))
-                    .await
-                    .unwrap()
-            };
+            let (found, _) = snapshot_answer(fixture.store(), id, prefetch).await;
+            assert_eq!(found.as_ref(), Some(&unchanged));
+            fixture.assert_latest_scans(CHECKPOINT, 1).await;
 
-            let case = format!("prefetch: {prefetch}, checkpoint: {checkpoint}");
-            assert_eq!(found.as_ref(), Some(&unchanged), "{case}");
-            assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
+            if let Some(cache) = cache {
+                cache.advance(CHECKPOINT, CHECKPOINT + 1, &[]).unwrap();
+            }
+            let (found, _) = snapshot_answer(fixture.store_at(CHECKPOINT + 1), id, !prefetch).await;
+            assert_eq!(found.as_ref(), Some(&unchanged));
+            fixture
+                .assert_latest_scans(CHECKPOINT + 1, usize::from(!intervals))
+                .await;
         }
     }
 }
 
-/// A row written after the checkpoint is absent, with the read cache off and on, whether the
-/// request prefetches the row or blocks on it, and even if a request at a later checkpoint has
-/// put the row in the cache.
+/// Neither the latest scan nor an exact historical read may expose a future row, even if a
+/// request at a later checkpoint warmed the read cache first.
 #[tokio::test]
 async fn a_row_written_after_the_checkpoint_is_absent() {
     for (read_cache, read_later_first) in
@@ -1829,27 +1886,24 @@ async fn a_row_written_after_the_checkpoint_is_absent() {
             Fixture::new().await
         };
         let owner = Owner::AddressOwner(SuiAddress::ZERO);
-        let visible = object(ObjectID::random(), 1, owner.clone());
+        let visible = object(ObjectID::random(), 2, owner.clone());
         insert_live(&fixture.mock, CHECKPOINT, &visible).await;
-        // A request reads a row by its version only if the version index names that version or a
-        // newer one at its checkpoint. The index here names version 2 one checkpoint before
-        // `objects_v2` has either version, so that the reads reach rows written after it.
+        // Give the lower version a future timestamp to exercise the exact-read guard even
+        // though the latest scan already sees version 2.
+        insert_live(
+            &fixture.mock,
+            CHECKPOINT + 1,
+            &with_version(visible.clone(), 1),
+        )
+        .await;
         let id = ObjectID::random();
-        for at in [1, 2] {
-            insert_live(
-                &fixture.mock,
-                CHECKPOINT + 1,
-                &object(id, at, owner.clone()),
-            )
-            .await;
-        }
-        insert_version_only(&fixture.mock, id, CHECKPOINT, 2).await;
+        insert_live(&fixture.mock, CHECKPOINT + 1, &object(id, 1, owner)).await;
         let visible_id = visible.id();
         if read_later_first {
             let found = fixture
                 .store_at(CHECKPOINT + 1)
                 .run_blocking(move |snapshot| {
-                    [(id, 1), (id, 2), (visible_id, 1)]
+                    [(id, 1), (visible_id, 1), (visible_id, 2)]
                         .map(|(id, at)| snapshot.get_object_by_key(&id, version(at)).is_some())
                 })
                 .await
@@ -1857,31 +1911,38 @@ async fn a_row_written_after_the_checkpoint_is_absent() {
             assert_eq!(found, [true; 3], "{case}");
         }
         fixture.tables_read().await;
-        let row_reads = if read_cache && read_later_first { 0 } else { 1 };
-
         let blocking = fixture
-            .read(move |snapshot| snapshot.get_object_by_key(&id, version(1)))
+            .read(move |snapshot| snapshot.get_object_by_key(&visible_id, version(1)))
             .await
             .expect("a row written after the checkpoint is not a failed read");
         assert_eq!(blocking, None, "{case}");
-        assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
+        let point_reads = fixture
+            .mock
+            .read_rows_calls()
+            .await
+            .into_iter()
+            .filter(|call| call.row_ranges.is_empty())
+            .count();
+        assert_eq!(
+            point_reads,
+            usize::from(!(read_cache && read_later_first)),
+            "{case}"
+        );
 
         let store = fixture.store();
         let counts = store.counts();
         let prefetched = store.prefetch([id, visible_id], later()).await;
         assert_eq!(prefetched, [visible], "{case}");
         assert_eq!(counts.prefetch_failures(), 0, "{case}");
-        assert_eq!(fixture.object_row_reads().await, row_reads, "{case}");
-
-        // The prefetch left the row out of the request's caches, so the request finds that
-        // `objects_v2` has no row for the version that the index names.
-        let (absent, error) =
-            run_poisoned(store, move |snapshot| snapshot.get_object(&id).is_none()).await;
+        let absent = store
+            .run_blocking(move |snapshot| {
+                snapshot.get_object(&id).is_none()
+                    && snapshot.get_object_by_key(&id, version(1)).is_none()
+            })
+            .await
+            .unwrap();
         assert!(absent, "{case}");
-        assert!(
-            error.to_string().contains("object_versions_by_checkpoint"),
-            "{case}: {error}"
-        );
+        assert_eq!(counts.blocking(), 0, "{case}");
     }
 }
 

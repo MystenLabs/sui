@@ -19,8 +19,8 @@
 //! object, if the request names the system state.
 //!
 //! The Sui system package (`0x3`) is not among what every request names. The VM of an epoch
-//! loads it once, on its first simulation, and naming it would cost each request a read of its
-//! version. A request names it when it calls into it, or names an object of one of its types,
+//! loads it once, on its first simulation, and naming it would cost each request a package
+//! read. A request names it when it calls into it, or names an object of one of its types,
 //! such as the system state.
 //!
 //! A request that names its inputs by ID alone, to be resolved, names the same objects but not

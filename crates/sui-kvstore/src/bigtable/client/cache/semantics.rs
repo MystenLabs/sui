@@ -1292,6 +1292,61 @@ async fn object_listing_without_sufficient_progress_does_not_pin_evicted_rows() 
 }
 
 #[tokio::test]
+async fn latest_search_populates_immutable_points_but_never_certifies_filtered_gaps() {
+    let mut readers = Readers::new().await;
+    readers.advance(crate::OBJECTS_V2_PIPELINE, 10, 300);
+    let id = ObjectID::from_single_byte(42);
+    let version = SequenceNumber::from_u64;
+    readers.insert_live_object(id, version(1), 100).await;
+    readers.insert_live_object(id, version(2), 200).await;
+    let client = &mut readers.cached;
+    let scan = client
+        .get_latest_object_v2_for_point_cache(id, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scan.0, version(1));
+    assert_eq!(readers.mock.read_rows_calls().await.len(), 1);
+    readers.mock.clear_read_rows_calls().await;
+
+    let point = async |client: &mut BigTableClient, v| {
+        client
+            .get_objects_v2_rows_stream(vec![ObjectKey(id, version(v))], None, true)
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(point(client, 1).await.1, scan.1);
+    assert!(readers.mock.read_rows_calls().await.is_empty());
+
+    // The search skipped v2 only because of its checkpoint. An unfiltered point
+    // lookup still has to read it. An empty search can't mask v1 either.
+    assert_eq!(point(client, 2).await.1.checkpoint, 200);
+    assert!(
+        client
+            .get_latest_object_v2_for_point_cache(id, 99)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(point(client, 1).await.1, scan.1);
+    assert_eq!(readers.mock.read_rows_calls().await.len(), 2);
+
+    // A point alone cannot identify the latest version, even at the same bound.
+    assert_eq!(
+        client
+            .get_latest_object_v2_for_point_cache(id, 100)
+            .await
+            .unwrap(),
+        Some(scan)
+    );
+    assert_eq!(readers.mock.read_rows_calls().await.len(), 3);
+}
+
+#[tokio::test]
 async fn newest_object_reuses_only_the_proven_timestamp_interval_and_version_ceiling() {
     let mut readers = Readers::new().await;
     readers.advance(crate::OBJECTS_V2_PIPELINE, 10, 1500);

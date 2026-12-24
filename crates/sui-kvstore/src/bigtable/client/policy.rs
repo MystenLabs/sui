@@ -38,6 +38,7 @@ pub(super) enum Read {
     Points,
     /// Inclusive checkpoint, or exclusive transaction sequence number for tx_seq_digest.
     Scan(Option<u64>),
+    LatestObjectForPointCache(u64),
     NewestObject {
         written_by: Option<u64>,
         with_contents: bool,
@@ -117,7 +118,7 @@ impl BigTableClient {
         let rows = request.rows.as_ref()?;
         match read {
             Read::Points if !rows.row_keys.is_empty() && rows.row_ranges.is_empty() => {}
-            Read::Scan(_) | Read::NewestObject { .. }
+            Read::Scan(_) | Read::NewestObject { .. } | Read::LatestObjectForPointCache(_)
                 if rows.row_keys.is_empty() && rows.row_ranges.len() == 1 => {}
             _ => return None,
         }
@@ -202,6 +203,15 @@ impl BigTableClient {
         let sample = self.cache_progress(pipeline);
         let observed = sample.map(progress);
         let (projection, required) = match read {
+            Read::LatestObjectForPointCache(checkpoint) => {
+                // All cells of an objects_v2 row have the same immutable timestamp.
+                // A cutoff can omit a whole version, never part of its contents.
+                let end = tables::checkpoint_cell_timestamps_end_micros(checkpoint);
+                if end == 0 || observed? < checkpoint {
+                    return None;
+                }
+                (Projection::FullRowsAt(end), Some(checkpoint))
+            }
             Read::NewestObject {
                 written_by,
                 with_contents,

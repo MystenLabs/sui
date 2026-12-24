@@ -64,6 +64,7 @@ use sui_kvstore::RowFilter;
 use sui_kvstore::TransactionData;
 use sui_kvstore::TxCheckpointPosition;
 use sui_kvstore::TxSeqDigestData;
+use sui_kvstore::tables::objects::ObjectRow;
 use sui_kvstore::tables::objects::ObjectVersionRow;
 use sui_kvstore::tables::objects_v2::ObjectsV2Row;
 use sui_rpc_api::RpcError;
@@ -84,6 +85,7 @@ use tokio::sync::Semaphore;
 
 use crate::pipeline::drain_in_task;
 use crate::pipeline::drain_in_task_until;
+use crate::version_cache::Version;
 use crate::version_cache::VersionCache;
 
 /// Stage label values for the permit timing metrics. `&'static str` so they
@@ -569,26 +571,97 @@ impl BigTableClient {
         .await
     }
 
-    /// The version and status `object_id` had at the end of `checkpoint`. Both a
-    /// simulation cache hit and an index scan count as one logical read.
+    /// The version and status `object_id` had at the end of `checkpoint`.
     pub(crate) async fn get_object_version_at_checkpoint(
         &self,
         object_id: ObjectID,
         checkpoint: CheckpointSequenceNumber,
     ) -> Result<Option<(SequenceNumber, ObjectStatus)>, RpcError> {
-        self.call_gated(stage::OBJECT_VERSIONS_BY_CHECKPOINT, async {
-            let scan = async {
-                self.inner
-                    .clone()
-                    .get_object_version_at_checkpoint(object_id, checkpoint)
-                    .await
-            };
-            match &self.version_cache {
-                Some(cache) => cache.get_or_load(object_id, checkpoint, scan).await,
-                None => scan.await,
+        self.call_gated(
+            stage::OBJECT_VERSIONS_BY_CHECKPOINT,
+            self.inner
+                .clone()
+                .get_object_version_at_checkpoint(object_id, checkpoint),
+        )
+        .await
+    }
+
+    /// A simulation's latest object, tombstone or absence at `checkpoint`. Both a hit
+    /// and a single-row scan with contents take one ordinary objects_v2 permit.
+    pub(crate) async fn get_latest_object_at_checkpoint(
+        &self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<(SequenceNumber, ObjectRow)>, RpcError> {
+        self.call_gated(stage::OBJECTS_V2, async {
+            let mut miss = None;
+            if let Some(cache) = &self.version_cache {
+                match cache.lookup(object_id, checkpoint) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(Version::Removed(version, removal))) => {
+                        return Ok(Some((version, ObjectRow::Tombstone(removal))));
+                    }
+                    Ok(Some(Version::Live(version))) => {
+                        let key = ObjectKey(object_id, version);
+                        let row = self.read_mapped_object(key, checkpoint).await?;
+                        return Ok(Some((version, row)));
+                    }
+                    Err(fill) => miss = Some(fill),
+                }
             }
+
+            let mut client = self.inner.clone();
+            let latest = if miss.as_ref().is_some_and(|miss| miss.covered()) {
+                client
+                    .get_latest_object_v2_for_point_cache(object_id, checkpoint)
+                    .await?
+            } else {
+                // Without interval coverage retain the ordinary bounded scan result.
+                client
+                    .get_newest_object_v2(object_id, SequenceNumber::MAX, Some(checkpoint), true)
+                    .await?
+            };
+            let answer = match latest {
+                Some((version, row)) => {
+                    anyhow::ensure!(
+                        row.checkpoint <= checkpoint,
+                        "objects_v2 returned a row above checkpoint {checkpoint}"
+                    );
+                    let row = ObjectRow::from_version_row(ObjectKey(object_id, version), row.row)?;
+                    Some((version, row))
+                }
+                None => None,
+            };
+            if let Some(miss) = miss {
+                miss.fill(answer.as_ref());
+            }
+            Ok(answer)
         })
         .await
+    }
+
+    /// A live mapping proves visibility. Eviction costs one point read under the
+    /// caller's permit. A missing row is inconsistent, not a reason to scan again.
+    async fn read_mapped_object(
+        &self,
+        key: ObjectKey,
+        checkpoint: u64,
+    ) -> anyhow::Result<ObjectRow> {
+        let mut rows = self
+            .inner
+            .clone()
+            .get_objects_v2_rows_stream(vec![key], None, true)
+            .await?;
+        let Some((found, row)) = rows.try_next().await? else {
+            anyhow::bail!("cached live version {key:?} has no objects_v2 row");
+        };
+        anyhow::ensure!(
+            found == key
+                && row.checkpoint <= checkpoint
+                && matches!(row.row, ObjectVersionRow::Live(_)),
+            "cached live version {key:?} disagrees with objects_v2 at checkpoint {checkpoint}"
+        );
+        ObjectRow::from_version_row(key, row.row)
     }
 
     /// The newest version of `object_id`, unless the object was deleted or wrapped at it, from
@@ -1582,6 +1655,135 @@ mod tests {
         }
         assert_eq!(reads_finished(&registry, "cancelled"), 1);
         assert_eq!(reads_finished(&registry, "completed"), 1);
+    }
+
+    #[tokio::test]
+    async fn inconsistent_live_mapping_fails_without_falling_back_to_a_scan() {
+        use crate::v2::test_utils::insert_history;
+        use sui_kvstore::testing::MockBigtableServer;
+
+        let mock = MockBigtableServer::new();
+        let (addr, _server) = mock.start().await.unwrap();
+        let inner = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
+            .await
+            .unwrap();
+        let cache = Arc::new(VersionCache::new(64 << 10, &Registry::new()));
+        cache.reset(Some(10));
+        let client = BigTableClient::new(inner, 1, Metrics::for_testing().0, "SimulateTransaction")
+            .with_version_cache(Some(cache.clone()));
+        for (n, history) in [
+            (1, &[][..]),
+            (2, &[(10, 1, ObjectStatus::Wrapped)][..]),
+            (3, &[(11, 1, ObjectStatus::Live)][..]),
+        ] {
+            let id = ObjectID::from_single_byte(n);
+            insert_history(&mock, id, history).await;
+            let live = Object::immutable_with_id_for_testing(id);
+            cache
+                .lookup(id, 10)
+                .unwrap_err()
+                .fill(Some(&(live.version(), ObjectRow::Live(live))));
+            assert!(
+                client
+                    .get_latest_object_at_checkpoint(id, 10)
+                    .await
+                    .is_err()
+            );
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].row_ranges.is_empty());
+            mock.clear_read_rows_calls().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn simulation_shares_latest_contents_with_exact_reads_and_handles_partial_eviction() {
+        use sui_indexer_alt_framework_store_traits::CommitterWatermark;
+        use sui_kvstore::tables::{objects, objects_v2};
+        use sui_kvstore::testing::MockBigtableServer;
+        use sui_types::object::Owner;
+
+        use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
+
+        let id = ObjectID::from_single_byte(42);
+        let version = SequenceNumber::from_u64(5);
+        let mock = MockBigtableServer::new();
+        let (addr, _server) = mock.start().await.unwrap();
+        let inner = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
+            .await
+            .unwrap()
+            .with_read_cache(64 << 20)
+            .with_cache_progress(|_| {
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: 10,
+                    ..Default::default()
+                })
+            });
+        let (metrics, registry) = Metrics::for_testing();
+        let cache = Arc::new(VersionCache::new(64 << 10, &registry));
+        cache.reset(Some(10));
+        let mut client = BigTableClient::new(inner, 1, metrics, "SimulateTransaction")
+            .with_version_cache(Some(cache.clone()));
+        let object = Object::with_id_owner_version_for_testing(id, version, Owner::Immutable);
+        let key = ObjectKey(id, version);
+        mock.insert_row_at(
+            objects_v2::NAME,
+            objects_v2::encode_key(&key),
+            objects::encode(&object).unwrap(),
+            checkpoint_cell_timestamp_micros(10),
+        )
+        .await;
+        let expected = Some((version, ObjectRow::Live(object.clone())));
+        let latest = async |client: &BigTableClient| {
+            client
+                .get_latest_object_at_checkpoint(id, 10)
+                .await
+                .unwrap()
+        };
+        assert_eq!(latest(&client).await, expected);
+        let cold = mock.read_rows_calls().await;
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].rows_limit, 1);
+        mock.clear_read_rows_calls().await;
+        assert_eq!(latest(&client).await, expected);
+        assert_eq!(reads_finished(&registry, "completed"), 2);
+        assert!(mock.read_rows_calls().await.is_empty());
+
+        // Keep the mapping but replace only the payload cache.
+        client.inner = client.inner.with_read_cache(64 << 20);
+        assert_eq!(latest(&client).await, expected);
+        assert_eq!(latest(&client).await, expected);
+        let point = mock.read_rows_calls().await;
+        assert_eq!(point.len(), 1);
+        assert_eq!(point[0].row_keys.len(), 1);
+        assert!(point[0].row_ranges.is_empty());
+        mock.clear_read_rows_calls().await;
+
+        // Keep the payload but drop the mapping: one scan returns the answer itself.
+        cache.reset(Some(10));
+        assert_eq!(latest(&client).await, expected);
+        let scan = mock.read_rows_calls().await;
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].rows_limit, 1);
+        mock.clear_read_rows_calls().await;
+
+        // Invalidation closes the mapping but the historical payload is immutable.
+        cache.advance(10, 11, id.as_ref()).unwrap();
+        let rows: Vec<_> = client
+            .get_objects_v2_rows_stream(vec![key], None, true)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows[0].1.row, ObjectVersionRow::Live(Some(object)));
+        assert!(mock.read_rows_calls().await.is_empty());
+
+        // Without coverage the ordinary as-of cache still serves equal bounds.
+        cache.reset(None);
+        assert_eq!(latest(&client).await, expected);
+        assert_eq!(latest(&client).await, expected);
+        assert_eq!(mock.read_rows_calls().await.len(), 1);
     }
 
     /// With `objects_v2`, the object reads find live objects in the `objects_v2` table, skip

@@ -19,6 +19,7 @@ use prometheus::IntGauge;
 use prometheus::Registry;
 use prometheus::register_int_counter_vec_with_registry;
 use sui_kvstore::ObjectStatus;
+use sui_kvstore::tables::objects::{ObjectRow, ObjectTombstone};
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
 
@@ -26,7 +27,45 @@ pub(crate) const MIN_CAPACITY_BYTES: usize = 4096;
 const MAX_HISTORY_BYTES: usize = 16 << 20;
 
 /// A removal is a versioned row, distinct from an empty scan.
-type VersionAtCheckpoint = Option<(SequenceNumber, ObjectStatus)>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Version {
+    Live(SequenceNumber),
+    Removed(SequenceNumber, ObjectTombstone),
+}
+
+type VersionAtCheckpoint = Option<Version>;
+
+/// A miss never holds the cache lock across the scan. A scan outside coverage
+/// uses ordinary checkpoint caching and cannot publish a mapping.
+pub(crate) struct Miss<'a> {
+    cache: &'a VersionCache,
+    id: ObjectID,
+    checkpoint: u64,
+    generation: Option<u64>,
+    outcome: &'static str,
+}
+
+impl Miss<'_> {
+    pub(crate) fn covered(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub(crate) fn fill(self, row: Option<&(SequenceNumber, ObjectRow)>) {
+        let version = row.map(|(v, row)| match row {
+            ObjectRow::Live(_) => Version::Live(*v),
+            ObjectRow::Tombstone(removal) => Version::Removed(*v, *removal),
+        });
+        self.complete(version);
+    }
+
+    fn complete(self, answer: VersionAtCheckpoint) {
+        self.cache.metrics.lookup(self.outcome, answer);
+        if let Some(generation) = self.generation {
+            self.cache
+                .commit(self.id, self.checkpoint, answer, generation);
+        }
+    }
+}
 
 pub(crate) struct VersionCache {
     state: Mutex<State>,
@@ -168,14 +207,13 @@ impl VersionCache {
         Ok(())
     }
 
-    /// The caller supplies the ordinary, bounded read at exactly `checkpoint`. A hit
-    /// drops it unpolled. No guard or pending entry lives across the await.
-    pub(crate) async fn get_or_load(
+    /// A hit authorizes a point read of a live version, or answers a removal or
+    /// absence directly. Only a successful bounded scan may complete a miss.
+    pub(crate) fn lookup(
         &self,
         id: ObjectID,
         checkpoint: u64,
-        load: impl Future<Output = anyhow::Result<VersionAtCheckpoint>>,
-    ) -> anyhow::Result<VersionAtCheckpoint> {
+    ) -> Result<VersionAtCheckpoint, Miss<'_>> {
         // A large invalidation must not block a runtime thread past its read deadline.
         // If busy, read at the caller's exact bound without admitting a fill.
         let mut outcome = "miss";
@@ -200,12 +238,13 @@ impl VersionCache {
             outcome = "busy";
             None
         };
-        let answer = load.await?;
-        self.metrics.lookup(outcome, answer);
-        if let Some(generation) = generation {
-            self.commit(id, checkpoint, answer, generation);
-        }
-        Ok(answer)
+        Err(Miss {
+            cache: self,
+            id,
+            checkpoint,
+            generation,
+            outcome,
+        })
     }
 
     fn commit(&self, id: ObjectID, checkpoint: u64, answer: VersionAtCheckpoint, generation: u64) {
@@ -295,9 +334,12 @@ impl Metrics {
     fn lookup(&self, outcome: &str, answer: VersionAtCheckpoint) {
         let kind = match answer {
             None => "absent",
-            Some((_, ObjectStatus::Live)) => "live",
-            Some((_, ObjectStatus::Deleted)) => "deleted",
-            Some((_, ObjectStatus::Wrapped)) => "wrapped",
+            Some(Version::Live(_)) => "live",
+            Some(Version::Removed(_, removal)) => match removal.status {
+                ObjectStatus::Deleted => "deleted",
+                ObjectStatus::Wrapped => "wrapped",
+                ObjectStatus::Live => unreachable!("tombstone with live status"),
+            },
         };
         self.lookups.with_label_values(&[outcome, kind]).inc();
     }
@@ -319,7 +361,7 @@ mod tests {
     }
 
     fn live(version: u64) -> VersionAtCheckpoint {
-        Some((SequenceNumber::from_u64(version), ObjectStatus::Live))
+        Some(Version::Live(SequenceNumber::from_u64(version)))
     }
 
     fn miss(
@@ -328,26 +370,17 @@ mod tests {
         checkpoint: u64,
         answer: VersionAtCheckpoint,
     ) -> impl Future<Output = anyhow::Result<VersionAtCheckpoint>> {
-        // Start the lookup now, but leave its scan pending until the caller awaits it.
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let mut read =
-            Box::pin(cache.get_or_load(id, checkpoint, async move { Ok(receive.await.unwrap()) }));
-        assert!(
-            read.as_mut().now_or_never().is_none(),
-            "unexpected hit at {checkpoint}"
-        );
-        send.send(answer).unwrap();
-        read
+        let fill = cache
+            .lookup(id, checkpoint)
+            .expect_err("unexpected cache hit");
+        async move {
+            fill.complete(answer);
+            Ok(answer)
+        }
     }
 
     async fn hit(cache: &VersionCache, id: ObjectID, checkpoint: u64, answer: VersionAtCheckpoint) {
-        let actual = cache
-            .get_or_load(id, checkpoint, async {
-                panic!("unexpected scan at {checkpoint}")
-            })
-            .await
-            .unwrap();
-        assert_eq!(actual, answer);
+        assert_eq!(cache.lookup(id, checkpoint).ok(), Some(answer));
     }
 
     #[tokio::test]

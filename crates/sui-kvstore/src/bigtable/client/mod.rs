@@ -2049,6 +2049,44 @@ impl BigTableClient {
         written_by: Option<CheckpointSequenceNumber>,
         with_contents: bool,
     ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>> {
+        self.read_newest_object_v2(
+            object_id,
+            max_version,
+            written_by,
+            with_contents,
+            Read::NewestObject {
+                written_by,
+                with_contents,
+            },
+        )
+        .await
+    }
+
+    /// The caller caches which version is current. Share the full row with exact
+    /// reads of that immutable version, not with searches at other checkpoints.
+    pub async fn get_latest_object_v2_for_point_cache(
+        &mut self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>> {
+        self.read_newest_object_v2(
+            object_id,
+            SequenceNumber::MAX,
+            Some(checkpoint),
+            true,
+            Read::LatestObjectForPointCache(checkpoint),
+        )
+        .await
+    }
+
+    async fn read_newest_object_v2(
+        &mut self,
+        object_id: ObjectID,
+        max_version: SequenceNumber,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+        read: Read,
+    ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>> {
         let start_key = tables::objects_v2::encode_key(&ObjectKey(object_id, max_version));
         let end_key = tables::objects_v2::encode_key(&ObjectKey::min_for_id(&object_id));
         let request = self.range_scan_request(
@@ -2060,14 +2098,7 @@ impl BigTableClient {
             Self::objects_v2_filter(written_by, with_contents),
         );
         let rows: Vec<TimestampedRow> = self
-            .typed_read(
-                tables::objects_v2::NAME,
-                request,
-                Read::NewestObject {
-                    written_by,
-                    with_contents,
-                },
-            )
+            .typed_read(tables::objects_v2::NAME, request, read)
             .await?
             .try_collect()
             .await?;

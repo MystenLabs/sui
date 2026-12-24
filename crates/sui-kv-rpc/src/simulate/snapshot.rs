@@ -12,8 +12,8 @@
 //!
 //! Every read is bounded by C:
 //!
-//! - The latest version of an object is its version at C in `object_versions_by_checkpoint`, read
-//!   from `objects_v2`.
+//! - The latest read is one scan of `objects_v2` through C, including the live object's contents
+//!   or its tombstone. Prefetch and blocking reads share this answer, including absence.
 //! - A version is visible only if it is at or below the object's version at C. A version written
 //!   after C can name children and packages that BigTable does not hold yet.
 //! - A row of `objects_v2` read by its version is read without a bound, and the store then treats
@@ -59,7 +59,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -69,15 +68,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::join_all;
 use mysten_common::ZipDebugEqIteratorExt;
 use sui_core::accumulators::funds_read::AccountFundsRead;
 use sui_core::transaction_simulation::SimulationInputLoader;
 use sui_kvstore::ObjectStatus;
-use sui_kvstore::tables::objects::ObjectVersionRow;
-use sui_kvstore::tables::objects_v2::ObjectsV2Row;
+use sui_kvstore::tables::objects::ObjectRow;
 use sui_rpc_api::RpcError;
 use sui_types::SUI_ACCUMULATOR_ROOT_OBJECT_ID;
 use sui_types::accumulator_root::AccumulatorObjId;
@@ -93,7 +90,6 @@ use sui_types::error::SuiError;
 use sui_types::error::SuiErrorKind;
 use sui_types::error::SuiResult;
 use sui_types::error::UserInputError;
-use sui_types::is_system_package;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::object::Object;
 use sui_types::object::Owner;
@@ -132,14 +128,13 @@ pub(crate) struct SnapshotStore {
     inner: Arc<Inner>,
 }
 
-/// What a request did through its snapshot: the BigTable reads it made, by the stage of the
-/// request that made them, how the simulation used the prefetch, how long it blocked, and how
-/// many times it executed the transaction. A multi-get counts as one read.
+/// Logical BigTable reads by stage, including shared cache hits, how the simulation used the
+/// prefetch, how long it blocked, and how many times it executed the transaction.
 #[derive(Debug, Default)]
 pub(crate) struct RequestCounts {
     prefetch: AtomicU64,
     prefetch_failures: AtomicU64,
-    /// The objects whose version the prefetch read, and which the simulation has not looked up.
+    /// The latest reads the prefetch completed and the simulation has not used.
     prefetched: Mutex<HashSet<ObjectID>>,
     prefetch_hits: AtomicU64,
     prefetch_misses: AtomicU64,
@@ -173,24 +168,15 @@ struct Inner {
     /// `failure`.
     poisoned: AtomicBool,
     failure: Mutex<Option<SnapshotFailure>>,
-    versions: Mutex<HashMap<ObjectID, VersionAtCheckpoint>>,
-    rows: Mutex<HashMap<ObjectKey, Option<Row>>>,
-    /// The newest row at or below a version, by `(id, version)`.
-    newest_rows: Mutex<HashMap<(ObjectID, SequenceNumber), NewestRow>>,
+    latest_rows: Mutex<HashMap<ObjectID, LatestRow>>,
+    /// Live objects at exact historical versions.
+    rows: Mutex<HashMap<ObjectKey, Option<Object>>>,
+    /// Live objects at or below historical version bounds, keyed by the requested bound.
+    newest_rows: Mutex<HashMap<ObjectKey, Option<Object>>>,
 }
 
-/// An object's version and status at the end of C, or `None` if it did not exist yet.
-type VersionAtCheckpoint = Option<(SequenceNumber, ObjectStatus)>;
-
-/// The newest `objects_v2` row of an object at or below a version, and that row's version.
-type NewestRow = Option<(SequenceNumber, Row)>;
-
-/// An `objects_v2` row, read with its contents.
-#[derive(Clone)]
-enum Row {
-    Live(Object),
-    Removed,
-}
+/// The latest row at C, or `None` if the object did not yet exist.
+type LatestRow = Option<(SequenceNumber, ObjectRow)>;
 
 /// Why a snapshot's read failed.
 #[derive(Debug)]
@@ -245,7 +231,7 @@ impl SnapshotStore {
                 counts: Arc::new(RequestCounts::default()),
                 poisoned: AtomicBool::new(false),
                 failure: Mutex::new(None),
-                versions: Mutex::new(HashMap::new()),
+                latest_rows: Mutex::new(HashMap::new()),
                 rows: Mutex::new(HashMap::new()),
                 newest_rows: Mutex::new(HashMap::new()),
             }),
@@ -258,21 +244,9 @@ impl SnapshotStore {
         self.inner.counts.clone()
     }
 
-    /// Read into the request's caches, before the request runs, the versions at C of `ids` and
-    /// the rows of those that were live at C, with every read ending by `until`. Returns the
-    /// objects among `ids` that were live at C and that the request's caches now hold.
-    ///
-    /// The version reads run concurrently, and then one multi-get reads the rows. An ID whose
-    /// version the caches hold is not read again. A user package that the process-wide cache
-    /// serves at C is not read at all, and a system package that it holds at its version at C is
-    /// read only for that version. Either goes into the request's caches from there, so that a
-    /// read of it as an object, as the core reads a package that it resolves, does not block.
-    ///
-    /// A read that fails, times out, or returns a row that does not decode leaves its objects out
-    /// of the caches, and the store records no failure, only its count. A row that does not decode
-    /// ends the multi-get, which leaves out the rows after it as well. A request that needs one of
-    /// the objects reads it again, and fails as it would have without the prefetch if that read
-    /// fails too.
+    /// Read each distinct ID at C concurrently and return the live objects for the next round.
+    /// A failed or timed-out read leaves no entry. The simulation retries it if needed, without
+    /// losing the successful answers for other IDs.
     pub(crate) async fn prefetch(
         &self,
         ids: impl IntoIterator<Item = ObjectID>,
@@ -281,146 +255,39 @@ impl SnapshotStore {
         let inner = &self.inner;
         let checkpoint = inner.checkpoint;
         let until = until.min(inner.limits.deadline);
-        let ids: BTreeSet<ObjectID> = ids.into_iter().collect();
-        let mut found = Vec::new();
         if inner.poisoned.load(Ordering::Acquire) || Instant::now() >= until {
-            return found;
+            return Vec::new();
         }
 
-        let mut pending = Vec::new();
-        let mut unversioned = Vec::new();
-        {
-            let mut versions = inner.versions.lock().expect("versions lock poisoned");
-            let mut rows = inner.rows.lock().expect("rows lock poisoned");
-            for id in ids {
-                // A user package has one version, which no transaction removes, and the cache
-                // serves it only at or above a checkpoint where it existed.
-                if let Some(package) = inner.packages.user(id, checkpoint) {
-                    let object = Object::from(package);
-                    let version = object.version();
-                    versions
-                        .entry(id)
-                        .or_insert(Some((version, ObjectStatus::Live)));
-                    rows.entry(ObjectKey(id, version))
-                        .or_insert_with(|| Some(Row::Live(object.clone())));
-                    found.push(object);
-                    continue;
-                }
-                pending.push(id);
-                if !versions.contains_key(&id) {
-                    unversioned.push(id);
-                }
-            }
-        }
-        let read_timeout = inner.limits.read_timeout;
-        let read_versions = unversioned.iter().map(|id| {
-            inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
-            let read = inner
-                .client
-                .get_object_version_at_checkpoint(*id, checkpoint);
-            async move { (*id, read_until(read, read_timeout, until).await) }
-        });
-        for (id, version) in join_all(read_versions).await {
-            match version {
-                Ok(version) => {
-                    if let Entry::Vacant(entry) = inner
-                        .versions
-                        .lock()
-                        .expect("versions lock poisoned")
-                        .entry(id)
-                    {
-                        entry.insert(version);
+        let ids: BTreeSet<_> = ids.into_iter().collect();
+        let reads = ids.into_iter().map(|id| async move {
+            let row = if let Some(row) = inner.cached_latest(id) {
+                row
+            } else {
+                inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
+                match read_until(inner.read_latest(id), inner.limits.read_timeout, until).await {
+                    Ok(row) => {
                         inner
                             .counts
                             .prefetched
                             .lock()
                             .expect("prefetched lock poisoned")
                             .insert(id);
-                    }
-                }
-                Err(error) => {
-                    inner
-                        .counts
-                        .prefetch_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    debug!(%id, checkpoint, "prefetching a version failed: {error}");
-                }
-            }
-        }
-
-        let mut unread = Vec::new();
-        {
-            let versions = inner.versions.lock().expect("versions lock poisoned");
-            let mut rows = inner.rows.lock().expect("rows lock poisoned");
-            for id in pending {
-                let Some(Some((version, ObjectStatus::Live))) = versions.get(&id) else {
-                    continue;
-                };
-                let key = ObjectKey(id, *version);
-                if let Some(row) = rows.get(&key) {
-                    found.extend(row.clone().and_then(Row::into_live));
-                } else if is_system_package(id)
-                    && let Some(package) = inner.packages.system(id, *version)
-                {
-                    let object = Object::from(package);
-                    rows.insert(key, Some(Row::Live(object.clone())));
-                    found.push(object);
-                } else {
-                    unread.push(key);
-                }
-            }
-        }
-        if unread.is_empty() {
-            return found;
-        }
-        inner.counts.prefetch.fetch_add(1, Ordering::Relaxed);
-        // Each row is cached as it arrives, so the rows before a row that does not decode, or
-        // before `until`, stay cached. A row written after C is left out, as a missing row is.
-        let read_rows = async {
-            let mut rows = inner
-                .client
-                .get_objects_v2_rows_stream(unread, None, true)
-                .await?;
-            while let Some(row) = rows.next().await {
-                let decoded = row
-                    .map_err(|error| error.to_string())
-                    .and_then(|(key, row)| match Row::visible_at(row, checkpoint) {
-                        Ok(row) => Ok((key, row)),
-                        Err(error) => Err(format!("{}@{}: {error}", key.0, key.1)),
-                    });
-                match decoded {
-                    Ok((_, None)) => {}
-                    Ok((key, Some(row))) => {
-                        found.extend(row.clone().into_live());
-                        inner
-                            .rows
-                            .lock()
-                            .expect("rows lock poisoned")
-                            .entry(key)
-                            .or_insert(Some(row));
+                        row
                     }
                     Err(error) => {
                         inner
                             .counts
                             .prefetch_failures
                             .fetch_add(1, Ordering::Relaxed);
-                        debug!(
-                            checkpoint,
-                            "reading a prefetched objects_v2 row failed: {error}"
-                        );
+                        debug!(%id, checkpoint, "prefetching an objects_v2 row failed: {error}");
+                        return None;
                     }
                 }
-            }
-            Ok(())
-        };
-        if let Err(error) = read_until(read_rows, read_timeout, until).await {
-            inner
-                .counts
-                .prefetch_failures
-                .fetch_add(1, Ordering::Relaxed);
-            debug!(checkpoint, "prefetching objects_v2 rows failed: {error}");
-        }
-        found
+            };
+            row.and_then(|(_, row)| row.into_live())
+        });
+        join_all(reads).await.into_iter().flatten().collect()
     }
 
     /// Run `f` on tokio's blocking pool with this store's [`BlockingSnapshot`], and return its
@@ -477,24 +344,22 @@ impl RequestCounts {
         self.prefetch.load(Ordering::Relaxed)
     }
 
-    /// The prefetch's reads that failed or timed out, and the rows they returned that do not
-    /// decode.
+    /// The prefetch's reads that failed or timed out, including decode failures.
     pub(crate) fn prefetch_failures(&self) -> u64 {
         self.prefetch_failures.load(Ordering::Relaxed)
     }
 
-    /// The objects whose version the prefetch read and the simulation then looked up.
+    /// The latest reads the prefetch completed and the simulation then used.
     pub(crate) fn prefetch_hits(&self) -> u64 {
         self.prefetch_hits.load(Ordering::Relaxed)
     }
 
-    /// The objects whose version the simulation read itself, with a blocking read, because the
-    /// prefetch had not read it.
+    /// The latest lookups the simulation could not answer from the request's cache.
     pub(crate) fn prefetch_misses(&self) -> u64 {
         self.prefetch_misses.load(Ordering::Relaxed)
     }
 
-    /// The objects whose version the prefetch read and the simulation has not looked up.
+    /// The latest reads the prefetch completed and the simulation has not used.
     pub(crate) fn prefetch_unused(&self) -> u64 {
         self.prefetched
             .lock()
@@ -531,6 +396,33 @@ impl Drop for CancelOnDrop {
 }
 
 impl Inner {
+    /// A memoized answer (including absence), or a user package known to exist by C.
+    fn cached_latest(&self, id: ObjectID) -> Option<LatestRow> {
+        let mut rows = self.latest_rows.lock().expect("latest rows lock poisoned");
+        if let Some(row) = rows.get(&id) {
+            return Some(row.clone());
+        }
+        let object = Object::from(self.packages.user(id, self.checkpoint)?);
+        let row = Some((object.version(), ObjectRow::Live(object)));
+        rows.insert(id, row.clone());
+        Some(row)
+    }
+
+    async fn read_latest(&self, id: ObjectID) -> Result<LatestRow, RpcError> {
+        let row = self
+            .client
+            .get_latest_object_at_checkpoint(id, self.checkpoint)
+            .await?;
+        if let Some((_, ObjectRow::Live(object))) = &row {
+            self.packages.insert(object, self.checkpoint);
+        }
+        self.latest_rows
+            .lock()
+            .expect("latest rows lock poisoned")
+            .insert(id, row.clone());
+        Ok(row)
+    }
+
     /// Record `failure`, unless the store already holds one, and poison the store.
     fn poison(&self, failure: SnapshotFailure) -> Poisoned {
         let mut recorded = self.failure.lock().expect("snapshot failure lock poisoned");
@@ -602,37 +494,6 @@ impl From<Poisoned> for RpcError {
     }
 }
 
-impl Row {
-    /// `read`, a row read with its contents, if it was written by the end of `checkpoint`.
-    fn visible_at(
-        read: ObjectsV2Row,
-        checkpoint: CheckpointSequenceNumber,
-    ) -> Result<Option<Self>, RpcError> {
-        if read.checkpoint > checkpoint {
-            return Ok(None);
-        }
-        Self::from_read(read.row).map(Some)
-    }
-
-    fn from_read(row: ObjectVersionRow) -> Result<Self, RpcError> {
-        match row {
-            ObjectVersionRow::Live(Some(object)) => Ok(Row::Live(object)),
-            ObjectVersionRow::Live(None) => Err(RpcError::new(
-                Code::Internal,
-                "a live objects_v2 row read with its contents has none",
-            )),
-            ObjectVersionRow::Tombstone(_) => Ok(Row::Removed),
-        }
-    }
-
-    fn into_live(self) -> Option<Object> {
-        match self {
-            Row::Live(object) => Some(object),
-            Row::Removed => None,
-        }
-    }
-}
-
 impl BlockingSnapshot<'_> {
     /// Run `read`, described by `describe` for errors, on this thread, within the request's read
     /// limits. A failure poisons the store.
@@ -689,19 +550,9 @@ impl BlockingSnapshot<'_> {
         outcome.map_err(|failure| inner.poison(failure))
     }
 
-    /// `id`'s version and status at the end of C.
-    pub(super) fn version_at_checkpoint(
-        &self,
-        id: ObjectID,
-    ) -> Result<VersionAtCheckpoint, Poisoned> {
+    fn latest_row(&self, id: ObjectID) -> Result<LatestRow, Poisoned> {
         let inner = self.inner;
-        if let Some(version) = inner
-            .versions
-            .lock()
-            .expect("versions lock poisoned")
-            .get(&id)
-            .copied()
-        {
+        if let Some(row) = inner.cached_latest(id) {
             if inner
                 .counts
                 .prefetched
@@ -711,26 +562,22 @@ impl BlockingSnapshot<'_> {
             {
                 inner.counts.prefetch_hits.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(version);
+            return Ok(row);
         }
         inner.counts.prefetch_misses.fetch_add(1, Ordering::Relaxed);
-        let checkpoint = inner.checkpoint;
-        let version = self.block_on(
-            || format!("the version of {id} at checkpoint {checkpoint}"),
-            inner
-                .client
-                .get_object_version_at_checkpoint(id, checkpoint),
-        )?;
-        inner
-            .versions
-            .lock()
-            .expect("versions lock poisoned")
-            .insert(id, version);
-        Ok(version)
+        self.block_on(
+            || {
+                format!(
+                    "the latest objects_v2 row of {id} at checkpoint {}",
+                    inner.checkpoint
+                )
+            },
+            inner.read_latest(id),
+        )
     }
 
-    /// The `objects_v2` row at `key`, if one was written by the end of C.
-    fn row(&self, key: ObjectKey) -> Result<Option<Row>, Poisoned> {
+    /// The object at `key`, if it was live at that version and written by the end of C.
+    fn row(&self, key: ObjectKey) -> Result<Option<Object>, Poisoned> {
         let inner = self.inner;
         if let Some(row) = inner.rows.lock().expect("rows lock poisoned").get(&key) {
             return Ok(row.clone());
@@ -745,8 +592,10 @@ impl BlockingSnapshot<'_> {
                     .try_collect()
                     .await?;
                 match rows.into_iter().find(|(found, _)| *found == key) {
-                    Some((_, row)) => Row::visible_at(row, inner.checkpoint),
-                    None => Ok(None),
+                    Some((_, row)) if row.checkpoint <= inner.checkpoint => {
+                        Ok(ObjectRow::from_version_row(key, row.row)?.into_live())
+                    }
+                    _ => Ok(None),
                 }
             },
         )?;
@@ -758,11 +607,10 @@ impl BlockingSnapshot<'_> {
         Ok(row)
     }
 
-    /// The newest `objects_v2` row of `id` at or below `bound` written by the end of C, and its
-    /// version.
-    fn newest_row(&self, id: ObjectID, bound: SequenceNumber) -> Result<NewestRow, Poisoned> {
+    /// The newest version at or below `bound` written by the end of C, if live.
+    fn newest_row(&self, id: ObjectID, bound: SequenceNumber) -> Result<Option<Object>, Poisoned> {
         let inner = self.inner;
-        let key = (id, bound);
+        let key = ObjectKey(id, bound);
         if let Some(row) = inner
             .newest_rows
             .lock()
@@ -774,12 +622,18 @@ impl BlockingSnapshot<'_> {
         let row = self.block_on(
             || format!("the newest objects_v2 row of {id} at or below version {bound}"),
             async {
-                inner
+                match inner
                     .client
                     .get_newest_object_v2(id, bound, Some(inner.checkpoint), true)
                     .await?
-                    .map(|(version, row)| Ok((version, Row::from_read(row.row)?)))
-                    .transpose()
+                {
+                    Some((version, row)) => Ok(ObjectRow::from_version_row(
+                        ObjectKey(id, version),
+                        row.row,
+                    )?
+                    .into_live()),
+                    None => Ok(None),
+                }
             },
         )?;
         inner
@@ -788,28 +642,6 @@ impl BlockingSnapshot<'_> {
             .expect("newest rows lock poisoned")
             .insert(key, row.clone());
         Ok(row)
-    }
-
-    /// `id` at `version`, where the version index says it was `status` at the end of C: the
-    /// object if it was live, and `None` if it was removed. A live version without a live row
-    /// means that the index and `objects_v2` disagree, which poisons the store.
-    fn indexed(
-        &self,
-        id: ObjectID,
-        version: SequenceNumber,
-        status: ObjectStatus,
-    ) -> Result<Option<Object>, Poisoned> {
-        if status != ObjectStatus::Live {
-            return Ok(None);
-        }
-        match self.row(ObjectKey(id, version))? {
-            Some(Row::Live(object)) => Ok(Some(object)),
-            _ => Err(self.inner.inconsistent(format!(
-                "object_versions_by_checkpoint names {id} at version {version} as live at \
-                 checkpoint {}, but objects_v2 has no live row for it",
-                self.inner.checkpoint
-            ))),
-        }
     }
 
     /// Count an execution of the transaction against this snapshot.
@@ -828,10 +660,7 @@ impl BlockingSnapshot<'_> {
 
     /// `id` as of C, if it was live at the end of C.
     pub(crate) fn latest(&self, id: ObjectID) -> Result<Option<Object>, Poisoned> {
-        let Some((version, status)) = self.version_at_checkpoint(id)? else {
-            return Ok(None);
-        };
-        self.indexed(id, version, status)
+        Ok(self.latest_row(id)?.and_then(|(_, row)| row.into_live()))
     }
 
     /// `id` at `version`, if that version is visible at C and live.
@@ -840,17 +669,14 @@ impl BlockingSnapshot<'_> {
         id: ObjectID,
         version: SequenceNumber,
     ) -> Result<Option<Object>, Poisoned> {
-        let Some((at_checkpoint, status)) = self.version_at_checkpoint(id)? else {
+        let Some((at_checkpoint, row)) = self.latest_row(id)? else {
             return Ok(None);
         };
-        if version > at_checkpoint {
-            return Ok(None);
+        match version.cmp(&at_checkpoint) {
+            std::cmp::Ordering::Greater => Ok(None),
+            std::cmp::Ordering::Equal => Ok(row.into_live()),
+            std::cmp::Ordering::Less => self.row(ObjectKey(id, version)),
         }
-        if version == at_checkpoint {
-            return self.indexed(id, version, status);
-        }
-        // The object may never have had `version`, so a missing row is not a disagreement.
-        Ok(self.row(ObjectKey(id, version))?.and_then(Row::into_live))
     }
 
     /// `id` at `version`, if `version` is its version at C and it is live there: the only version
@@ -860,66 +686,37 @@ impl BlockingSnapshot<'_> {
         id: ObjectID,
         version: SequenceNumber,
     ) -> Result<Option<Object>, Poisoned> {
-        match self.version_at_checkpoint(id)? {
-            Some((at_checkpoint, status)) if at_checkpoint == version => {
-                self.indexed(id, version, status)
-            }
-            _ => Ok(None),
-        }
+        Ok(self
+            .latest(id)?
+            .filter(|object| object.version() == version))
     }
 
     /// The newest version of `id` at or below `bound` that is visible at C, if it is live.
     fn at_or_below(&self, id: ObjectID, bound: SequenceNumber) -> Result<Option<Object>, Poisoned> {
-        let Some((at_checkpoint, status)) = self.version_at_checkpoint(id)? else {
+        let Some((at_checkpoint, row)) = self.latest_row(id)? else {
             return Ok(None);
         };
-        // The versions between the one at C and `bound` were written after C.
         if bound >= at_checkpoint {
-            return self.indexed(id, at_checkpoint, status);
+            return Ok(row.into_live());
         }
-        Ok(self
-            .newest_row(id, bound)?
-            .and_then(|(_, row)| row.into_live()))
-    }
-
-    /// The package `id` as of C, which may be a Move object instead of a package.
-    fn package(&self, id: ObjectID) -> Result<Option<Object>, Poisoned> {
-        let packages = &self.inner.packages;
-        let object = if is_system_package(id) {
-            let Some((version, status)) = self.version_at_checkpoint(id)? else {
-                return Ok(None);
-            };
-            if let Some(package) = packages.system(id, version) {
-                return Ok(Some(package.into()));
-            }
-            self.indexed(id, version, status)?
-        } else {
-            if let Some(package) = packages.user(id, self.inner.checkpoint) {
-                return Ok(Some(package.into()));
-            }
-            self.latest(id)?
-        };
-        if let Some(object) = &object
-            && object.is_package()
-        {
-            packages.insert(PackageObject::new(object.clone()), self.inner.checkpoint);
-        }
-        Ok(object)
+        self.newest_row(id, bound)
     }
 
     /// The reference of `id`'s version at C, with the digest that marks a removal if it was
     /// removed there.
     fn latest_ref_or_tombstone(&self, id: ObjectID) -> Result<Option<ObjectRef>, Poisoned> {
-        let Some((version, status)) = self.version_at_checkpoint(id)? else {
+        let Some((version, row)) = self.latest_row(id)? else {
             return Ok(None);
         };
-        Ok(match status {
-            ObjectStatus::Live => self
-                .indexed(id, version, status)?
-                .map(|object| object.compute_object_reference()),
-            ObjectStatus::Deleted => Some((id, version, ObjectDigest::OBJECT_DIGEST_DELETED)),
-            ObjectStatus::Wrapped => Some((id, version, ObjectDigest::OBJECT_DIGEST_WRAPPED)),
-        })
+        let digest = match row {
+            ObjectRow::Live(object) => return Ok(Some(object.compute_object_reference())),
+            ObjectRow::Tombstone(tombstone) => match tombstone.status {
+                ObjectStatus::Deleted => ObjectDigest::OBJECT_DIGEST_DELETED,
+                ObjectStatus::Wrapped => ObjectDigest::OBJECT_DIGEST_WRAPPED,
+                ObjectStatus::Live => unreachable!("a tombstone has a removal status"),
+            },
+        };
+        Ok(Some((id, version, digest)))
     }
 
     /// The transaction's inputs, read as a fullnode reads them to sign a transaction: packages and
@@ -934,7 +731,7 @@ impl BlockingSnapshot<'_> {
         for (input, kind) in inputs.iter_mut().zip_debug_eq(input_object_kinds) {
             match kind {
                 InputObjectKind::MovePackage(id) => {
-                    let Some(object) = self.package(*id)? else {
+                    let Some(object) = self.latest(*id)? else {
                         return Err(kind.object_not_found_error().into());
                     };
                     let package = as_package(*id, object)?;
@@ -1022,7 +819,6 @@ impl BlockingSnapshot<'_> {
     }
 }
 
-/// `object`, read as the package `id`. A fullnode returns the same error for a Move object.
 /// `read`, bounded by `read_timeout` and by `until`, as [`SnapshotStore::prefetch`] reads. A read
 /// that would start at or after `until` is not started.
 pub(super) async fn read_until<T>(
@@ -1043,6 +839,7 @@ pub(super) async fn read_until<T>(
     }
 }
 
+/// `object`, read as the package `id`. A fullnode returns the same error for a Move object.
 fn as_package(id: ObjectID, object: Object) -> SuiResult<PackageObject> {
     if !object.is_package() {
         return Err(UserInputError::MoveObjectAsPackage { object_id: id }.into());
@@ -1062,7 +859,7 @@ impl ObjectStore for BlockingSnapshot<'_> {
 
 impl BackingPackageStore for BlockingSnapshot<'_> {
     fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
-        let Ok(Some(object)) = self.package(*package_id) else {
+        let Ok(Some(object)) = self.latest(*package_id) else {
             return Ok(None);
         };
         as_package(*package_id, object).map(Some)

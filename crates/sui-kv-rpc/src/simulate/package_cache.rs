@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A process-wide cache of the packages that simulations load, shared by every request.
+//! A process-wide cache of the user packages that simulations load, shared by every request.
 //!
 //! A user package never changes, because an upgrade publishes a new package at a new ID, and it
 //! is never removed. The cache keeps each user package with the lowest checkpoint at which a
@@ -10,31 +10,25 @@
 //! a package without the rest of the checkpoint that published it: the package's dependencies, its
 //! `UpgradeCap`, and the objects its `init` created.
 //!
-//! A system package changes in place at an epoch boundary, so the cache keys it by its version,
-//! and a request finds the version it needs from its own snapshot first.
+//! A system package changes in place at an epoch boundary. Its snapshot read already returns
+//! the contents alongside the version, so this cache cannot save a read for it.
 
 use moka::ops::compute::Op;
 use moka::sync::Cache;
 use sui_types::base_types::ObjectID;
-use sui_types::base_types::SequenceNumber;
 use sui_types::is_system_package;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
+use sui_types::object::Object;
 use sui_types::storage::PackageObject;
 
 pub(crate) struct PackageCache {
-    packages: Cache<PackageKey, CachedPackage>,
-}
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-enum PackageKey {
-    User(ObjectID),
-    System(ObjectID, SequenceNumber),
+    packages: Cache<ObjectID, CachedPackage>,
 }
 
 #[derive(Clone)]
 struct CachedPackage {
     package: PackageObject,
-    /// A checkpoint at which the package existed. Unused for a system package.
+    /// A checkpoint at which the package existed.
     found_at: CheckpointSequenceNumber,
 }
 
@@ -62,34 +56,23 @@ impl PackageCache {
             return None;
         }
         self.packages
-            .get(&PackageKey::User(id))
+            .get(&id)
             .filter(|cached| cached.found_at <= checkpoint)
             .map(|cached| cached.package)
     }
 
-    /// The system package `id` at `version`.
-    pub(crate) fn system(&self, id: ObjectID, version: SequenceNumber) -> Option<PackageObject> {
-        self.packages
-            .get(&PackageKey::System(id, version))
-            .map(|cached| cached.package)
-    }
-
-    /// Cache `package`, which a request at `checkpoint` found. A user package keeps the lowest
-    /// checkpoint any request found it at.
-    pub(crate) fn insert(&self, package: PackageObject, checkpoint: CheckpointSequenceNumber) {
-        let object = package.object();
-        let key = if is_system_package(object.id()) {
-            PackageKey::System(object.id(), object.version())
-        } else {
-            PackageKey::User(object.id())
-        };
+    /// Keep the lowest checkpoint at which a request found `object` if it is a user package.
+    pub(crate) fn insert(&self, object: &Object, checkpoint: CheckpointSequenceNumber) {
+        if !object.is_package() || is_system_package(object.id()) {
+            return;
+        }
         let cached = CachedPackage {
-            package,
+            package: PackageObject::new(object.clone()),
             found_at: checkpoint,
         };
         // Concurrent requests that find the same package compare their checkpoints one at a time.
         self.packages
-            .entry(key)
+            .entry(object.id())
             .and_compute_with(|existing| match existing {
                 Some(existing) if existing.value().found_at <= checkpoint => Op::Nop,
                 _ => Op::Put(cached),

@@ -478,7 +478,10 @@ impl Resident {
             return;
         }
         let start = Cut::Before(row.key.clone());
-        let requested = &scope.policy.projection;
+        let requested = match &scope.policy.projection {
+            Projection::FullRowsAt(_) => &Projection::All,
+            projection => projection,
+        };
         let mut merged = None;
         let mut replaced = None;
         if matches!(requested, Projection::All | Projection::Columns(_))
@@ -563,6 +566,9 @@ impl Resident {
     }
 
     pub(super) fn gap(&mut self, scope: &Scope, mut interval: Interval) {
+        if matches!(scope.policy.projection, Projection::FullRowsAt(_)) {
+            return;
+        }
         let default = scope.policy.facts.gap;
         // A traversed singleton may have a different writer certificate
         // from the rest of the wire's interval.
@@ -702,7 +708,7 @@ impl Resident {
             + size_of::<Projection>()
             + 4 * size_of::<usize>()
             + match projection {
-                Projection::All => 0,
+                Projection::All | Projection::FullRowsAt(_) => 0,
                 Projection::Columns(cols) => {
                     cols.len() * size_of::<Bytes>() + cols.iter().map(Bytes::len).sum::<usize>()
                 }

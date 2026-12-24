@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use super::snapshot::RequestCounts;
 
 /// The buckets of a count of BigTable reads or objects per request. A transaction may have up to
-/// 2048 input objects, each of which can cost two reads.
+/// 2048 input objects, and can discover additional objects and historical versions at runtime.
 const READ_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0,
 ];
@@ -97,49 +97,48 @@ impl SimulationMetrics {
             .unwrap(),
             prefetch_reads: register_histogram_with_registry!(
                 "kv_rpc_simulate_prefetch_reads",
-                "BigTable reads that a SimulateTransaction request made before its simulation \
-                 ran, per request that took a snapshot. A multi-get counts as one read.",
+                "Logical BigTable reads before simulation, including shared cache hits, per \
+                 SimulateTransaction request that took a snapshot.",
                 READ_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
             prefetch_failures: register_int_counter_with_registry!(
                 "kv_rpc_simulate_prefetch_failures_total",
-                "SimulateTransaction prefetch reads that failed or timed out, and rows they \
-                 returned that do not decode. The request reads each such object again if it \
-                 needs it.",
+                "SimulateTransaction prefetch reads that failed or timed out, including decode \
+                 failures. The request reads each such object again if it needs it.",
                 registry,
             )
             .unwrap(),
             prefetch_hits: register_histogram_with_registry!(
                 "kv_rpc_simulate_prefetch_hits",
-                "Objects whose version a SimulateTransaction request's prefetch read and its \
-                 simulation then looked up, per request that took a snapshot.",
+                "Latest object reads the prefetch completed and the simulation then used, \
+                 including absence, per SimulateTransaction request that took a snapshot.",
                 READ_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
             prefetch_misses: register_histogram_with_registry!(
                 "kv_rpc_simulate_prefetch_misses",
-                "Objects whose version a SimulateTransaction request's simulation looked up and \
-                 found in no cache of the request, per request that took a snapshot. The shared \
-                 version cache can answer a miss. The prefetch hit rate is hits / (hits + misses).",
+                "Latest object lookups that missed the request's cache, per SimulateTransaction \
+                 request that took a snapshot. The shared version cache can answer a miss. \
+                 The prefetch hit rate is hits / (hits + misses).",
                 READ_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
             prefetch_unused: register_histogram_with_registry!(
                 "kv_rpc_simulate_prefetch_unused",
-                "Objects whose version a SimulateTransaction request's prefetch read and its \
-                 simulation never looked up, per request that took a snapshot.",
+                "Latest object reads the prefetch completed and the simulation never used, \
+                 per SimulateTransaction request that took a snapshot.",
                 READ_BUCKETS.to_vec(),
                 registry,
             )
             .unwrap(),
             blocking_reads: register_histogram_with_registry!(
                 "kv_rpc_simulate_blocking_reads",
-                "BigTable reads that blocked a SimulateTransaction request's thread while its \
-                 simulation ran, per request that took a snapshot.",
+                "Logical BigTable reads on the simulation thread, including shared cache hits, \
+                 per SimulateTransaction request that took a snapshot.",
                 READ_BUCKETS.to_vec(),
                 registry,
             )

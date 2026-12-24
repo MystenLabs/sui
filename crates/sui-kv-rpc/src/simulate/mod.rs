@@ -10,8 +10,8 @@
 //! the rendering of its response, which can read BigTable to resolve a clever error. The prefetch
 //! reads what the request names concurrently, in two rounds, within one read timeout (see
 //! [`prefetch`]). The transaction discovers some objects only as it runs, such as dynamic fields.
-//! A cold read can block on two BigTable round trips in sequence, one for the version and one for
-//! the row. A shared version-cache hit skips the first. The first simulation of an epoch also
+//! A cold latest read makes one `objects_v2` scan with contents at the served checkpoint. A
+//! shared version-cache hit skips that scan. The first simulation of an epoch also
 //! builds the epoch's executor, whose VM then loads and verifies the system packages.
 //!
 //! The metrics to watch (see [`metrics`]):
@@ -27,13 +27,13 @@
 //!   simulations' reads in flight.
 //! - `kv_rpc_simulate_prefetch_hits` and `kv_rpc_simulate_prefetch_misses`. The prefetch's hit
 //!   rate is hits / (hits + misses). `kv_rpc_simulate_blocking_reads` and
-//!   `kv_rpc_simulate_blocked_ms` measure reads that blocked a simulation, including reads of
-//!   rows and of older versions that follow a look-up.
+//!   `kv_rpc_simulate_blocked_ms` measure logical blocking reads and their duration, including
+//!   reads of older versions that follow a latest lookup and hits in the shared cache.
 //! - `kv_rpc_simulate_snapshot_failures_total`, the requests that a failed read stopped, by kind.
 //!   `read_timeout` points at slow BigTable reads. `deadline` means that the request ran out of
 //!   time in a read or before one, which a long wait for a permit can cause too. `cancelled` means
-//!   that the client went away during the simulation. `inconsistent` points at rows that
-//!   disagree, which the indexer wrote.
+//!   that the client went away during the simulation. `inconsistent` points at missing or
+//!   invalid accumulator data.
 //!
 //! No metric measures the VM's package cache. The VM of an epoch's executor caches every package
 //! that it loads, without a bound, until the epoch ends, as a fullnode's does. The adapter does

@@ -14,10 +14,15 @@ use sui_kvstore::rpc::proto::v1alpha::PipelineWatermark;
 use sui_kvstore::rpc::proto::v1alpha::watermark_service_server::WatermarkServiceServer;
 use sui_kvstore::rpc::watermark_service::ObjectVersionUpdates;
 use sui_kvstore::rpc::watermark_service::WatermarkService;
-use sui_kvstore::tables::object_versions_by_checkpoint as versions;
+use sui_kvstore::tables::objects::ObjectRow;
+use sui_kvstore::tables::objects::ObjectTombstone;
+use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
 use sui_types::base_types::SequenceNumber;
+use sui_types::base_types::SuiAddress;
 use sui_types::digests::ChainIdentifier;
+use sui_types::object::Object;
+use sui_types::object::Owner;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -29,6 +34,9 @@ use crate::WatermarkSource;
 use crate::served_watermarks::Pipeline;
 use crate::tests::local_address;
 use crate::tests::v2_ledger_history;
+use crate::v2::test_utils::checkpoint_cell_timestamp_micros;
+use crate::v2::test_utils::insert_history;
+use crate::version_cache::Version;
 
 const WAIT: Duration = Duration::from_secs(12);
 
@@ -58,6 +66,23 @@ async fn replica(addr: SocketAddr) -> KvRpcServer {
         .version_streams
         .get_or_init(|| VersionStreams::new(1 << 20, &Registry::new()).unwrap());
     server
+}
+
+/// The full answer for a change written by `insert_history`.
+fn answer(id: ObjectID, version: u64, status: ObjectStatus) -> (SequenceNumber, ObjectRow) {
+    let version = SequenceNumber::from_u64(version);
+    let row = match status {
+        ObjectStatus::Live => ObjectRow::Live(Object::with_id_owner_version_for_testing(
+            id,
+            version,
+            Owner::AddressOwner(SuiAddress::ZERO),
+        )),
+        removed => ObjectRow::Tombstone(ObjectTombstone {
+            status: removed,
+            transaction: None,
+        }),
+    };
+    (version, row)
 }
 
 fn watermark(checkpoint: u64) -> CommitterWatermark {
@@ -253,7 +278,7 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
     let cache = &streams.cache;
     let id = ObjectID::from_single_byte(1);
     let ids = Bytes::copy_from_slice(id.as_ref());
-    let live = Some((SequenceNumber::from_u64(2), ObjectStatus::Live));
+    let live = Some(Version::Live(SequenceNumber::from_u64(2)));
     streams
         .apply(
             &server,
@@ -268,7 +293,10 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
             frame(&server, 12, changes(10, 12, ids.clone())),
         )
         .unwrap();
-    cache.get_or_load(id, 12, async { Ok(live) }).await.unwrap();
+    cache
+        .lookup(id, 12)
+        .unwrap_err()
+        .fill(Some(&answer(id, 2, ObjectStatus::Live)));
 
     // A second writer batches the same change differently. Its other pipeline is ahead.
     let mut duplicate = frame(&server, 12, changes(11, 12, ids.clone()));
@@ -301,10 +329,7 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
         streams
             .apply(&server, Position::Initial(Some(11)), stale)
             .unwrap();
-        assert_eq!(
-            cache.get_or_load(id, 12, async { Ok(None) }).await.unwrap(),
-            live
-        );
+        assert_eq!(cache.lookup(id, 12).ok(), Some(live));
     }
     assert_eq!(height(&server), Some(12));
 
@@ -317,25 +342,18 @@ async fn differing_batches_only_close_the_uncovered_suffix_and_merge_other_progr
             frame(&server, 14, changes(10, 14, ids)),
         )
         .unwrap();
+    assert_eq!(cache.lookup(id, 12).ok(), Some(live));
+    cache
+        .lookup(id, 13)
+        .unwrap_err()
+        .fill(Some(&answer(id, 3, ObjectStatus::Wrapped)));
+    cache
+        .lookup(id, 14)
+        .unwrap_err()
+        .fill(Some(&answer(id, 4, ObjectStatus::Live)));
     assert_eq!(
-        cache.get_or_load(id, 12, async { Ok(None) }).await.unwrap(),
-        live
-    );
-    let wrapped = Some((SequenceNumber::from_u64(3), ObjectStatus::Wrapped));
-    assert_eq!(
-        cache
-            .get_or_load(id, 13, async { Ok(wrapped) })
-            .await
-            .unwrap(),
-        wrapped
-    );
-    let recreated = Some((SequenceNumber::from_u64(4), ObjectStatus::Live));
-    assert_eq!(
-        cache
-            .get_or_load(id, 14, async { Ok(recreated) })
-            .await
-            .unwrap(),
-        recreated
+        cache.lookup(id, 14).ok(),
+        Some(Some(Version::Live(SequenceNumber::from_u64(4))))
     );
     assert_eq!(streams.applied_bytes.get(), 64);
     assert_eq!(height(&server), Some(14));
@@ -428,51 +446,54 @@ async fn wait_for_event(server: &KvRpcServer, event: &str, count: u64) {
 }
 
 #[tokio::test]
-async fn coalesced_updates_match_ordinary_version_reads_at_each_admitted_bound() {
+async fn coalesced_updates_serve_full_object_rows_at_each_admitted_bound() {
     let mock = MockBigtableServer::new();
     let (addr, _mock) = mock.start().await.unwrap();
     let server = replica(addr).await;
-    let writer = Writer::start(&server, local_address(), 100, true).await;
+    let writer = Writer::start(&server, local_address(), 99, true).await;
     let streams = server.version_streams.get().unwrap();
     let follower = follow(&server, &[&writer]);
-    wait_for(&server, 100).await;
+    wait_for(&server, 99).await;
     let id = ObjectID::random();
     let client = server
         .limited_client("SimulateTransaction", None)
         .with_version_cache(Some(streams.cache.clone()));
-    assert_eq!(
-        client
-            .get_object_version_at_checkpoint(id, 100)
+    // Bigtable can already contain rows above the admitted bound.
+    let history = [
+        (101, 2, ObjectStatus::Live),
+        (104, 5, ObjectStatus::Live),
+        (107, 6, ObjectStatus::Wrapped),
+        (110, 9, ObjectStatus::Deleted),
+        (113, 11, ObjectStatus::Live),
+    ];
+    insert_history(&mock, id, &history).await;
+    let read = async |bound, expected: &Option<(SequenceNumber, ObjectRow)>| {
+        mock.clear_read_rows_calls().await;
+        let actual = client
+            .get_latest_object_at_checkpoint(id, bound)
             .await
-            .unwrap(),
-        None
-    );
-    mock.clear_read_rows_calls().await;
-    assert_eq!(
-        client
-            .get_object_version_at_checkpoint(id, 100)
-            .await
-            .unwrap(),
-        None
-    );
-    assert!(mock.read_rows_calls().await.is_empty());
+            .unwrap();
+        assert_eq!(&actual, expected, "at {bound}");
+        let calls = mock.read_rows_calls().await;
+        for call in &calls {
+            assert_eq!(call.table, objects_v2::NAME);
+            assert_eq!(call.row_ranges.len(), 1);
+            assert_eq!(call.rows_limit, 1);
+            assert_eq!(
+                call.timestamp_range_micros,
+                Some((0, checkpoint_cell_timestamp_micros(bound + 1)))
+            );
+            assert!(!call.values_stripped && call.values_stripped_in.is_empty());
+        }
+        calls.len()
+    };
+    let mut previous = None;
+    assert_eq!(read(99, &previous).await, 1);
+    writer.record(100, &[]);
+    wait_for(&server, 100).await;
+    assert_eq!(read(100, &previous).await, 0);
     let mut admitted = server.cache.subscribe();
-    let mut ordinary = sui_kvstore::BigTableClient::new_local(addr.to_string(), "test".to_string())
-        .await
-        .unwrap();
-    for (checkpoint, status) in [
-        (101, ObjectStatus::Live),
-        (103, ObjectStatus::Wrapped),
-        (105, ObjectStatus::Deleted),
-        (107, ObjectStatus::Live),
-    ] {
-        use sui_kvstore::KeyValueStoreReader;
-        mock.insert_row(
-            versions::NAME,
-            versions::encode_key(&id, checkpoint),
-            versions::encode(SequenceNumber::from_u64(checkpoint), status),
-        )
-        .await;
+    for (checkpoint, version, status) in history {
         writer.record(checkpoint, &[id]);
         writer.record(checkpoint + 1, &[]);
         wait_for(&server, checkpoint + 1).await;
@@ -482,30 +503,18 @@ async fn coalesced_updates_match_ordinary_version_reads_at_each_admitted_bound()
             .unwrap()
             .lowest()
             .checkpoint;
-        for c in [pinned - 2, pinned - 1, pinned] {
-            let expected = ordinary
-                .get_object_version_at_checkpoint(id, c)
-                .await
-                .unwrap();
-            let actual = client
-                .get_object_version_at_checkpoint(id, c)
-                .await
-                .unwrap();
-            assert_eq!(actual, expected, "at {c}");
-        }
+        let current = Some(answer(id, version, status));
+        assert_eq!(read(pinned - 2, &previous).await, 0);
+        assert_eq!(read(pinned, &current).await, 1);
+        // Knowing an exact payload doesn't prove it was current at an earlier bound.
+        assert_eq!(read(pinned - 1, &current).await, 1);
+
+        // Only the stream can prove the gap at a previously unread higher bound.
+        writer.record(pinned + 1, &[]);
+        wait_for(&server, pinned + 1).await;
+        assert_eq!(read(pinned + 1, &current).await, 0);
+        previous = current;
     }
-    // The ordinary scan cache cannot prove the gap at a previously unread height.
-    writer.record(109, &[]);
-    wait_for(&server, 109).await;
-    mock.clear_read_rows_calls().await;
-    assert_eq!(
-        client
-            .get_object_version_at_checkpoint(id, 109)
-            .await
-            .unwrap(),
-        Some((SequenceNumber::from_u64(107), ObjectStatus::Live))
-    );
-    assert!(mock.read_rows_calls().await.is_empty());
     timeout(WAIT, follower.shutdown()).await.unwrap().unwrap();
     writer.service.shutdown().await.unwrap();
 }
@@ -532,36 +541,17 @@ async fn both_writers_stream_ids_and_reconnect_independently_across_a_roll() {
     a.service.shutdown().await.unwrap();
     b.record(22, &[]);
     wait_for(&server, 22).await;
-    streams
-        .cache
-        .get_or_load(id, 22, async { Ok(None) })
-        .await
-        .unwrap();
+    streams.cache.lookup(id, 22).unwrap_err().fill(None);
     // The replacement cannot honor the shared cursor yet. Its full snapshot is
     // stale and must not flush the answer supplied at 22.
     let replacement = Writer::start(&server, address, 21, true).await;
     wait_for_event(&server, "subscribed", 3).await;
-    let created = Some((SequenceNumber::from_u64(3), ObjectStatus::Live));
-    assert_eq!(
-        streams
-            .cache
-            .get_or_load(id, 22, async { Ok(created) })
-            .await
-            .unwrap(),
-        None
-    );
+    assert_eq!(streams.cache.lookup(id, 22).ok(), Some(None));
     drop(b.service);
     replacement.record(22, &[]);
     replacement.record(23, &[id]);
     wait_for(&server, 23).await;
-    assert_eq!(
-        streams
-            .cache
-            .get_or_load(id, 23, async { Ok(created) })
-            .await
-            .unwrap(),
-        created
-    );
+    assert!(streams.cache.lookup(id, 23).is_err());
     assert_eq!(streams.applied_bytes.get(), 64);
     follower.shutdown().await.unwrap();
     replacement.service.shutdown().await.unwrap();
@@ -579,26 +569,14 @@ async fn losing_both_writers_keeps_the_last_snapshot_until_a_non_regressing_rese
     wait_for(&server, 20).await;
     let streams = server.version_streams.get().unwrap();
     let id = ObjectID::random();
-    streams
-        .cache
-        .get_or_load(id, 20, async { Ok(None) })
-        .await
-        .unwrap();
+    streams.cache.lookup(id, 20).unwrap_err().fill(None);
     b.service.shutdown().await.unwrap();
     a.service.shutdown().await.unwrap();
     wait_for_event(&server, "failure", 2).await;
     assert_eq!(height(&server), Some(20));
     let replacement = Writer::start(&server, address, 22, true).await;
     wait_for(&server, 22).await;
-    let created = Some((SequenceNumber::from_u64(2), ObjectStatus::Live));
-    assert_eq!(
-        streams
-            .cache
-            .get_or_load(id, 22, async { Ok(created) })
-            .await
-            .unwrap(),
-        created
-    );
+    assert!(streams.cache.lookup(id, 22).is_err());
     follower.shutdown().await.unwrap();
     replacement.service.shutdown().await.unwrap();
 }
@@ -616,30 +594,23 @@ async fn a_legacy_advance_disables_reuse_until_the_combined_stream_catches_up() 
     let streams = server.version_streams.get().unwrap();
     let cache = &streams.cache;
     let id = ObjectID::random();
-    cache.get_or_load(id, 20, async { Ok(None) }).await.unwrap();
+    cache.lookup(id, 20).unwrap_err().fill(None);
     legacy.record(21, &[id]);
     wait_for(&server, 21).await;
-    let created = Some((SequenceNumber::from_u64(1), ObjectStatus::Live));
-    assert_eq!(
-        cache
-            .get_or_load(id, 21, async { Ok(created) })
-            .await
-            .unwrap(),
-        created
-    );
+    let created = answer(id, 1, ObjectStatus::Live);
+    let miss = cache.lookup(id, 21).unwrap_err();
+    assert!(!miss.covered());
+    miss.fill(Some(&created));
     assert_eq!(streams.frontier.lock().cursor(), None);
     writer.record(21, &[id]);
     wait_for_event(&server, "baseline", 2).await;
     assert_eq!(streams.frontier.lock().cursor(), Some(21));
-    cache
-        .get_or_load(id, 21, async { Ok(created) })
-        .await
-        .unwrap();
+    cache.lookup(id, 21).unwrap_err().fill(Some(&created));
     writer.record(22, &[]);
     wait_for(&server, 22).await;
     assert_eq!(
-        cache.get_or_load(id, 22, async { Ok(None) }).await.unwrap(),
-        created
+        cache.lookup(id, 22).ok(),
+        Some(Some(Version::Live(created.0)))
     );
     follower.shutdown().await.unwrap();
     writer.service.shutdown().await.unwrap();
@@ -809,20 +780,12 @@ async fn single_legacy_writer_serves_without_authorizing_interval_hits() {
     wait_for(&server, 10).await;
     let cache = &server.version_streams.get().unwrap().cache;
     let id = ObjectID::random();
-    assert_eq!(
-        cache.get_or_load(id, 10, async { Ok(None) }).await.unwrap(),
-        None
-    );
+    let miss = cache.lookup(id, 10).unwrap_err();
+    assert!(!miss.covered());
+    miss.fill(None);
     legacy.record(11, &[id]);
     wait_for(&server, 11).await;
-    let created = Some((SequenceNumber::from_u64(1), ObjectStatus::Live));
-    assert_eq!(
-        cache
-            .get_or_load(id, 11, async { Ok(created) })
-            .await
-            .unwrap(),
-        created
-    );
+    assert!(!cache.lookup(id, 11).unwrap_err().covered());
     follower.shutdown().await.unwrap();
     legacy.service.shutdown().await.unwrap();
 }

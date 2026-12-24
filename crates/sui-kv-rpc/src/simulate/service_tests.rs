@@ -17,6 +17,7 @@ use move_binary_format::file_format::basic_test_module;
 use move_core_types::account_address::AccountAddress;
 use mysten_common::ZipDebugEqIteratorExt;
 use prometheus::Registry;
+use sui_indexer_alt_framework_store_traits::CommitterWatermark;
 use sui_kvstore::tables::object_versions_by_checkpoint;
 use sui_kvstore::tables::objects_v2;
 use sui_kvstore::testing::MockBigtableServer;
@@ -81,7 +82,7 @@ use super::service::estimation_failure_error;
 use super::simulator::Simulator;
 use super::snapshot::ReadLimits;
 use super::snapshot_tests::insert_live;
-use super::snapshot_tests::insert_undecodable_version;
+use super::snapshot_tests::insert_undecodable_row;
 use crate::AlphaFeatures;
 use crate::KvRpcServer;
 use crate::ServerConfig;
@@ -100,6 +101,7 @@ use crate::tests::local_address;
 use crate::transaction_driver::tests::insert_epoch;
 use crate::v2::test_utils::OBJECTS_V2;
 use crate::v2::test_utils::start_kv_rpc;
+use crate::version_cache::VersionCache;
 
 /// The checkpoint that [`start_kv_rpc`] serves.
 const SERVED_CHECKPOINT: u64 = 10;
@@ -596,8 +598,8 @@ async fn refuses_coin_selection_as_no_rpc_indexes() {
     assert_not_served_here(&status, "no_rpc_indexes");
 }
 
-/// The snapshot locates objects through the version index and reads them from `objects_v2`, so a
-/// replica without them refuses even with simulation enabled.
+/// The snapshot reads `objects_v2` at the served checkpoint, so a replica without it refuses
+/// even with simulation enabled.
 #[tokio::test]
 async fn refuses_without_objects_v2() {
     let fixture = Fixture::new(AlphaFeatures::default(), Some(config())).await;
@@ -857,7 +859,7 @@ async fn backend_reads_fail_once_the_snapshot_is_poisoned() {
     let fixture = Fixture::simulating().await;
     let gas = fixture.gas_coin().clone();
     let broken = ObjectID::random();
-    insert_undecodable_version(&fixture.mock, broken, 1).await;
+    insert_undecodable_row(&fixture.mock, broken, 1).await;
     let simulator = Arc::new(Simulator::new(
         fixture.chain_identifier,
         1 << 26,
@@ -1145,7 +1147,7 @@ async fn start_service_refuses_an_invalid_simulation_config() {
 async fn a_failed_read_fails_the_request() {
     let mut fixture = Fixture::simulating().await;
     let gas = fixture.gas_coin().clone();
-    insert_undecodable_version(&fixture.mock, gas.id(), SERVED_CHECKPOINT).await;
+    insert_undecodable_row(&fixture.mock, gas.id(), gas.version().value() + 1).await;
     let transaction = fixture.transfer(SuiAddress::random_for_testing_only(), vec![gas.clone()]);
 
     for prefetch in [true, false] {
@@ -1180,7 +1182,7 @@ async fn a_failed_read_fails_the_request() {
 async fn a_failed_read_of_a_system_object_stops_the_request_before_the_core_runs() {
     let mut fixture = Fixture::simulating().await;
     let system_object = IMPLICITLY_READ_SYSTEM_OBJECTS[0];
-    insert_undecodable_version(&fixture.mock, system_object, SERVED_CHECKPOINT).await;
+    insert_undecodable_row(&fixture.mock, system_object, 2).await;
     let transaction = fixture.transfer(
         SuiAddress::random_for_testing_only(),
         vec![fixture.gas_coin().clone()],
@@ -1214,19 +1216,17 @@ async fn a_failed_read_of_a_system_object_stops_the_request_before_the_core_runs
             "{prefetch}"
         );
         assert_eq!(fixture.snapshot_failures("read_error"), 1, "{prefetch}");
-        if !prefetch {
-            let object_reads: Vec<String> = fixture
-                .mock
-                .read_rows_calls()
-                .await
-                .into_iter()
-                .map(|call| call.table)
-                .filter(|table| {
-                    table == objects_v2::NAME || table == object_versions_by_checkpoint::NAME
-                })
-                .collect();
-            assert_eq!(object_reads, [object_versions_by_checkpoint::NAME]);
-        }
+        let calls = fixture.mock.read_rows_calls().await;
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.table == object_versions_by_checkpoint::NAME)
+        );
+        let object_reads = calls
+            .iter()
+            .filter(|call| call.table == objects_v2::NAME)
+            .count();
+        assert_eq!(object_reads as u64, reads.prefetch + reads.blocking);
     }
 }
 
@@ -1332,6 +1332,87 @@ async fn start_service_serves_simulations_on_both_listeners() {
             .unwrap_or_else(|status| panic!("simulate through {address}: {status:?}"))
             .into_inner();
         assert!(response.transaction.is_some());
+    }
+}
+
+/// A request pinned at a higher checkpoint can reuse every unchanged input, including the
+/// packages needed for execution. Compare the actual effects with an uncached request.
+#[tokio::test]
+async fn a_transfer_reuses_unchanged_contents_across_checkpoints() {
+    let mut fixture = Fixture::simulating().await;
+    let mut request = request(fixture.transfer(
+        SuiAddress::random_for_testing_only(),
+        vec![fixture.gas_coin().clone()],
+    ));
+    request.read_mask = Some(FieldMask::from_paths(["transaction.effects.bcs"]));
+    let expected = fixture.simulate(request.clone()).await.unwrap();
+    assert!(
+        expected
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.effects.as_ref())
+            .and_then(|effects| effects.bcs.as_ref())
+            .is_some()
+    );
+
+    for prefetch in [true, false] {
+        fixture.serve_under(SimulateTransactionConfig {
+            prefetch,
+            ..config()
+        });
+        fixture.server.client = fixture
+            .server
+            .client
+            .clone()
+            .with_read_cache(256 << 20)
+            .with_cache_progress(|_| {
+                Some(CommitterWatermark {
+                    checkpoint_hi_inclusive: SERVED_CHECKPOINT + 1,
+                    ..Default::default()
+                })
+            });
+        let cache = Arc::new(VersionCache::new(64 << 20, &Registry::new()));
+        cache.reset(Some(SERVED_CHECKPOINT));
+        for checkpoint in [SERVED_CHECKPOINT, SERVED_CHECKPOINT + 1] {
+            if checkpoint > SERVED_CHECKPOINT {
+                cache.advance(SERVED_CHECKPOINT, checkpoint, &[]).unwrap();
+            }
+            fixture.mock.clear_read_rows_calls().await;
+            let served = ServedHeight {
+                checkpoint,
+                epoch: 0,
+            };
+            let client = fixture
+                .server
+                .limited_client("SimulateTransaction", Some(served))
+                .with_version_cache(Some(cache.clone()));
+            let response = fixture
+                .service()
+                .simulate(
+                    Ok(served),
+                    client,
+                    fixture.server.package_resolver.package_store().clone(),
+                    None,
+                    request.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response, expected,
+                "prefetch {prefetch}, checkpoint {checkpoint}"
+            );
+            let calls = fixture.mock.read_rows_calls().await;
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call.table == object_versions_by_checkpoint::NAME)
+            );
+            assert_eq!(
+                calls.iter().any(|call| call.table == objects_v2::NAME),
+                checkpoint == SERVED_CHECKPOINT,
+                "prefetch {prefetch}, checkpoint {checkpoint}: {calls:?}"
+            );
+        }
     }
 }
 
@@ -1496,8 +1577,8 @@ async fn the_prefetch_changes_no_answer_and_takes_reads_off_the_blocking_thread(
         assert_eq!(with_answer, without_answer, "{case}");
         assert_eq!(with_answer.is_ok(), *answers, "{case}: {with_answer:?}");
         // The first simulation of the service's epoch loads the Sui system package, which the
-        // prefetch does not name, and blocks on its version and its row.
-        let (blocking, misses) = if index == 0 { (2, 1) } else { (0, 0) };
+        // prefetch does not name, and blocks on its single latest scan.
+        let (blocking, misses) = if index == 0 { (1, 1) } else { (0, 0) };
         assert!(
             (with_reads.requests, with_reads.prefetches) == (1, 1)
                 && with_reads.prefetch > 0

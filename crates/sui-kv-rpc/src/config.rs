@@ -889,9 +889,9 @@ pub struct KvRpcConfig {
     pub execute_transaction_finality_timeout_ms: Option<u64>,
 
     /// Serve `SimulateTransaction`, which runs each transaction in the Move VM against the objects
-    /// in BigTable at the request's served checkpoint. It also needs `enable-objects-v2`: the
-    /// versions index locates each object at that checkpoint, and its row is read from
-    /// `objects_v2`. Gas selection from owned coins is not served: a request that needs it answers
+    /// in BigTable at the request's served checkpoint. It needs `enable-objects-v2`: latest reads
+    /// scan `objects_v2` with contents, bounded by the served checkpoint. Gas selection from
+    /// owned coins is not served: a request that needs it answers
     /// `Unimplemented` (`NOT_SERVED_HERE`, cause `no_rpc_indexes`). This binary must support the
     /// protocol version of the served epoch. A config that turns it on without
     /// `enable-objects-v2` fails validation.
@@ -924,15 +924,15 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulate_transaction_read_timeout_ms: Option<u64>,
 
-    /// The size, in bytes of module bytecode, of the cache of the packages that simulations load,
-    /// which every request shares. A package that does not fit is read again by each request
-    /// that needs it.
+    /// The size, in bytes of module bytecode, of the shared cache of immutable user packages.
+    /// System packages can change in place and use the checkpoint-bounded latest object path.
     ///
     /// Defaults to `134217728` (128 MiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simulate_transaction_package_cache_bytes: Option<u64>,
 
-    /// Separate memory budget for simulation version answers and recent change history.
+    /// Separate byte budget for simulation latest-version mappings, tombstones, negative
+    /// results and recent change history. Contents use the Bigtable read cache's budget.
     /// Zero or unset disables it. Requires simulation, a nonzero consistent Bigtable read
     /// cache and `indexer-urls`. Enable `enable-object-version-stream` on the writers.
     /// All writers must index the same complete, immutable history. Disable and clear

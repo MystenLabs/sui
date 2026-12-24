@@ -22,7 +22,7 @@
 //! `SimulateTransaction` runs the simulate core against a snapshot of BigTable at the request's
 //! served checkpoint (see [`crate::simulate`]), when [`crate::KvRpcServer::start_service`] starts
 //! its service with `enable-simulate-transaction` on. The snapshot reads each object at that
-//! checkpoint through the version index and `objects_v2`, so the method also needs
+//! checkpoint directly from `objects_v2`, so the method also needs
 //! `enable-objects-v2`.
 //! Without either, it refuses as `ExecuteTransaction` does without a driver.
 

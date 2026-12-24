@@ -74,8 +74,8 @@ const EXECUTE_TRANSACTION: &[Pipeline] = &[EpochStart, Objects, Packages];
 
 /// `SimulateTransaction`: the served epoch's system state, whose protocol version and reference
 /// gas price set the rules of the simulation, and whose protocol version decides how a clever
-/// error is resolved; the version index, which locates each object the simulation reads at the
-/// served checkpoint; from the objects table, that version's row, the packages that render the
+/// error is resolved; the version index, whose watermark bounds the applied object changes;
+/// from `objects_v2`, the rows visible at the served checkpoint, the packages that render the
 /// JSON of events, objects, and command outputs, and the clever errors of ordinary packages; and
 /// the `packages` rows that locate the system package versions a clever error resolves against.
 /// The method needs `objects_v2` (see [`crate::KvRpcConfig::enable_simulate_transaction`]).

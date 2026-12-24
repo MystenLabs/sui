@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::digests::TransactionDigest;
-use sui_types::object::Object;
+use sui_types::object::{Data, MoveObject, Object};
 use sui_types::storage::ObjectKey;
 
 use crate::object_status::ObjectStatus;
@@ -65,6 +65,27 @@ pub struct ObjectTombstone {
 }
 
 impl ObjectRow {
+    /// Require a full read and check that any live contents belong to the requested key.
+    pub fn from_version_row(key: ObjectKey, row: ObjectVersionRow) -> Result<Self> {
+        match row {
+            ObjectVersionRow::Live(Some(object)) => {
+                let id = match &object.data {
+                    Data::Move(value) => MoveObject::id_opt(value.contents())?,
+                    Data::Package(package) => package.id(),
+                };
+                ensure!(
+                    id == key.0 && object.version() == key.1,
+                    "object contents disagree with the key {key:?}"
+                );
+                Ok(Self::Live(object))
+            }
+            ObjectVersionRow::Tombstone(tombstone) => Ok(Self::Tombstone(tombstone)),
+            ObjectVersionRow::Live(None) => {
+                bail!("a live object row read with its contents has none")
+            }
+        }
+    }
+
     /// The object, or `None` for a tombstone.
     pub fn into_live(self) -> Option<Object> {
         match self {

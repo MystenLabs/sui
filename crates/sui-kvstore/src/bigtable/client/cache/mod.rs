@@ -59,7 +59,13 @@ pub(super) enum Projection {
     All,
     Columns(Vec<Bytes>),
     Exact(Vec<u8>),
-    AsOf { identity: Vec<u8>, end_micros: i64 },
+    AsOf {
+        identity: Vec<u8>,
+        end_micros: i64,
+    },
+    /// Coalesce equal-cutoff searches in flight. Only their complete point rows
+    /// are reusable; the filtered gaps say nothing about unfiltered reads.
+    FullRowsAt(i64),
 }
 
 impl Projection {

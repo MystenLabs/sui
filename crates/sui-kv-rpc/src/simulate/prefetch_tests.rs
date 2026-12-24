@@ -9,6 +9,7 @@ use move_binary_format::file_format::basic_test_module;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::StructTag;
+use sui_kvstore::tables::objects_v2;
 use sui_protocol_config::ProtocolConfig;
 use sui_rpc::proto::sui::rpc::v2::GasPayment;
 use sui_rpc::proto::sui::rpc::v2::Input;
@@ -650,4 +651,8 @@ async fn the_second_round_reads_linked_packages_and_the_packages_of_types() {
         .unwrap();
     assert_eq!(loaded, [true; 3]);
     assert_eq!((reads.prefetch_failures(), reads.blocking()), (0, 0));
+    let first_round = named_reads(&request, chain(), &protocol_config());
+    let scans = first_round.len() + 2; // The linked dependency and the balance type's package.
+    assert_eq!(reads.prefetch(), scans as u64);
+    assert_eq!(fixture.tables_read().await, vec![objects_v2::NAME; scans]);
 }
