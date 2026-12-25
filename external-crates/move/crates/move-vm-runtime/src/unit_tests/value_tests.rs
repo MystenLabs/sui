@@ -154,7 +154,7 @@ fn struct_borrow_nested() -> PartialVMResult<()> {
 
 #[test]
 fn vec_and_ref_eq() -> PartialVMResult<()> {
-    let v = MemBox::new(Value::PrimVec(PrimVec::VecU8(vec![10, 12])));
+    let v = MemBox::new(Value::vector_u8([10, 12]));
     let x = MemBox::new(Value::u8(12));
     let v_ref: VectorRef = VMValueCast::cast(v.as_ref_value())?;
     let v_1_ref = v_ref.borrow_elem(1, &Type::U8)?;
@@ -255,7 +255,7 @@ fn struct_abstract_memory_size_consistenty() -> PartialVMResult<()> {
             &mut output,
             "size of struct {1:?}: {0}",
             s.abstract_memory_size(&SIZE_CONFIG).unwrap(),
-            print_val(&Value::Struct(s)),
+            print_val(&Value::struct_(s)),
         )
         .unwrap();
     }
@@ -333,7 +333,9 @@ fn test_vm_value_vector_u64_casting() {
 
 #[test]
 fn assert_sizes() {
-    assert_eq!(size_of::<Value>(), 32);
+    assert_eq!(size_of::<Value>(), 16);
+    assert_eq!(align_of::<Value>(), 8);
+    assert_eq!(size_of::<MemBox<Value>>(), 8);
 }
 
 #[test]

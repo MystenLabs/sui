@@ -18,25 +18,22 @@ fn test_drop_all_values() {
         .allocate_stack_frame(vec![], 5)
         .expect("Failed to allocate frame");
 
-    store_loc!(frame, 0, Value::U64(42));
-    store_loc!(frame, 1, Value::Invalid);
+    store_loc!(frame, 0, Value::u64(42));
+    store_loc!(frame, 1, Value::invalid());
     let ref_value = frame
         .borrow_loc(0)
         .expect("Failed to borrow value from slot 0");
     store_loc!(frame, 2, ref_value);
-    store_loc!(frame, 4, Value::Bool(false));
+    store_loc!(frame, 4, Value::bool(false));
 
     let result = frame.drop_all_values().expect("Failed to drop all values");
 
     assert!(result.len() == 2);
-    assert!(matches!(result[0], Value::U64(42)));
-    assert!(matches!(result[1], Value::Bool(false)));
+    assert_eq!(result[0].as_u64(), Some(42));
+    assert_eq!(result[1].as_bool(), Some(false));
 
     for membox in frame.UNSAFE_borrow_slice().iter() {
-        let value_ref = membox
-            .try_borrow_mut()
-            .expect("Failed to borrow mutable reference to value");
-        assert!(matches!(*value_ref, Value::Invalid));
+        assert!(membox.is_invalid());
     }
 }
 
@@ -47,8 +44,8 @@ fn test_drop_all_values_borrow_error() {
         .allocate_stack_frame(vec![], 5)
         .expect("Failed to allocate frame");
 
-    store_loc!(frame, 0, Value::U64(42));
-    store_loc!(frame, 1, Value::Bool(true));
+    store_loc!(frame, 0, Value::u64(42));
+    store_loc!(frame, 1, Value::bool(true));
 
     // Hold a mutable borrow to cause borrow_mut to fail
 
