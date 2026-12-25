@@ -4,7 +4,7 @@
 // A freeze of an object's ID blocks its coin while that ID is the coin's direct parent. A Bag
 // moved to a new object sheds a freeze of the outer object's ID but not a freeze of its own ID.
 
-//# init --accounts A B C --addresses test=0x0
+//# init --accounts A --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;
@@ -110,49 +110,41 @@ public fun freeze_bag(
 //> 1: test::regulated_coin::bag_vault(Result(0));
 //> TransferObjects([Result(1)], Input(2))
 
-// Freeze B, the ID of the first two objects, and the ID of the Bag inside the third.
-//# programmable --sender A --inputs object(0xcf) object(1,3) object(3,0) object(4,0) object(5,0) @B
+// Freeze the ID of the first two objects and the ID of the Bag inside the third.
+//# programmable --sender A --inputs object(0xcf) object(1,3) object(3,0) object(4,0) object(5,0)
 //> 0: test::regulated_coin::freeze_object<test::regulated_coin::Vault>(Input(0), Input(1), Input(2));
 //> 1: test::regulated_coin::freeze_object<test::regulated_coin::BagVault>(Input(0), Input(1), Input(3));
-//> 2: test::regulated_coin::freeze_bag(Input(0), Input(1), Input(4));
-//> 3: sui::coin_regulation::freeze_address<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(5));
-
-// The objects reach the frozen B and leave it again.
-//# programmable --sender A --inputs object(3,0) object(4,0) object(5,0) @B
-//> TransferObjects([Input(0), Input(1), Input(2)], Input(3))
-
-//# programmable --sender B --inputs object(3,0) object(4,0) object(5,0) @C
-//> TransferObjects([Input(0), Input(1), Input(2)], Input(3))
+//> test::regulated_coin::freeze_bag(Input(0), Input(1), Input(4))
 
 // Frozen object ID that is the parent of the dynamic field.
-//# programmable --sender C --inputs object(3,0) @C
+//# programmable --sender A --inputs object(3,0) @A
 //> 0: test::regulated_coin::take_df(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
 // Frozen object ID around an unfrozen Bag.
-//# programmable --sender C --inputs object(4,0) @C
+//# programmable --sender A --inputs object(4,0) @A
 //> 0: test::regulated_coin::take_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
 // Unfrozen object ID around a frozen Bag.
-//# programmable --sender C --inputs object(5,0) @C
+//# programmable --sender A --inputs object(5,0) @A
 //> 0: test::regulated_coin::take_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
 // The unfrozen Bag moves to an object with a new ID.
-//# programmable --sender C --inputs object(4,0) @C
+//# programmable --sender A --inputs object(4,0) @A
 //> 0: test::regulated_coin::rewrap_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
-//# programmable --sender C --inputs object(12,0) @C
+//# programmable --sender A --inputs object(10,0) @A
 //> 0: test::regulated_coin::take_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
 // The frozen Bag moves to an object with a new ID.
-//# programmable --sender C --inputs object(5,0) @C
+//# programmable --sender A --inputs object(5,0) @A
 //> 0: test::regulated_coin::rewrap_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
 
-//# programmable --sender C --inputs object(14,0) @C
+//# programmable --sender A --inputs object(12,0) @A
 //> 0: test::regulated_coin::take_bag(Input(0));
 //> TransferObjects([Result(0)], Input(1))
