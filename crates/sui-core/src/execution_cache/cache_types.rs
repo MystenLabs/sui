@@ -317,15 +317,20 @@ where
     }
 
     pub fn invalidate(&self, key: &K) {
+        // Expire any in-flight read tickets for this key before removing the entry.
+        self.generation(key)
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.cache.invalidate(key);
     }
 
-    #[cfg(test)]
     pub fn contains_key(&self, key: &K) -> bool {
         self.cache.contains_key(key)
     }
 
     pub fn invalidate_all(&self) {
+        for slot in &self.key_generation {
+            slot.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         self.cache.invalidate_all();
     }
 

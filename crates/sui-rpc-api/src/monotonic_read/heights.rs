@@ -37,6 +37,7 @@ pub struct GroupHeights {
     /// starts after it.
     pub streams: watch::Receiver<GroupHeight>,
     pub simulation: watch::Receiver<GroupHeight>,
+    /// The highest executed checkpoint (A) on the fullnode.
     pub non_ledger: watch::Receiver<GroupHeight>,
 }
 
@@ -95,7 +96,9 @@ enum NewestSnapshot {
 struct FullnodeSources {
     /// A: the highest executed checkpoint.
     executed: u64,
-    /// `None` on a node without the rpc indexes.
+    /// H_commit: the highest checkpoint whose outputs are committed, read last. Not a height any
+    /// group waits on; the refresh records how far it leads the History height.
+    highest_committed: u64,
     indexes: Option<IndexSources>,
 }
 
@@ -113,7 +116,8 @@ struct IndexSources {
 impl FullnodeSources {
     /// Reads the indexes before the executed checkpoint. The rpc indexes are fed from the
     /// executor before it writes its executed watermark, so C and B can briefly lead A; every
-    /// height read here only grows, so reading A last gives it the best chance to have caught up.
+    /// height read here only grows, so reading A after them gives it the best chance to have
+    /// caught up. H_commit is read after A.
     fn read(reader: &dyn RpcStateReader) -> StorageResult<Self> {
         let indexes = reader
             .indexes()
@@ -139,7 +143,12 @@ impl FullnodeSources {
             })
             .transpose()?;
         let executed = reader.get_highest_executed_checkpoint_seq_number()?;
-        Ok(Self { executed, indexes })
+        let highest_committed = reader.get_highest_committed_checkpoint()?;
+        Ok(Self {
+            executed,
+            highest_committed,
+            indexes,
+        })
     }
 
     /// Each group's height, never above A: until the executor writes A, reads of the latest
@@ -192,18 +201,53 @@ impl FullnodeSources {
     }
 }
 
+/// The wait layer's view of a fullnode's stores.
+pub(crate) struct FullnodeStore(pub Arc<dyn RpcStateReader>);
+
+impl super::layer::MonotonicReadStore for FullnodeStore {
+    fn highest_committed_checkpoint(&self) -> Result<u64, String> {
+        self.0
+            .get_highest_committed_checkpoint()
+            .map_err(|e| e.to_string())
+    }
+
+    fn checkpoint_summary(&self, checkpoint: u64) -> Option<super::layer::StampSummary> {
+        self.0
+            .get_checkpoint_by_sequence_number(checkpoint)
+            .map(|summary| super::layer::StampSummary {
+                epoch: summary.epoch(),
+                timestamp_ms: summary.timestamp_ms,
+                ends_epoch: summary.end_of_epoch_data.is_some(),
+            })
+    }
+
+    fn group_height_now(&self, group: MethodGroup) -> Option<GroupHeight> {
+        let select: fn(&StoreHeights) -> GroupHeight = match group {
+            MethodGroup::Tip => |heights| heights.tip,
+            MethodGroup::History => |heights| heights.history,
+            MethodGroup::Live => |heights| heights.live,
+            MethodGroup::Simulation => |heights| heights.simulation,
+            MethodGroup::NonLedger => |heights| heights.non_ledger,
+            MethodGroup::Streams => return None,
+        };
+        let heights = FullnodeSources::read(self.0.as_ref()).ok()?.group_heights();
+        Some(select(&heights))
+    }
+}
+
 /// What wakes the fullnode's heights task. Each height changes only after one of them does, so
-/// the task never polls. Every wake re-reads every source, so either covers what the other misses.
+/// the task never polls. Every refresh re-reads every source, so each covers what the others
+/// miss.
 #[derive(Clone)]
 pub struct HeightChanges {
     /// The highest executed checkpoint (A), changed after its watermark is written.
     pub executed_checkpoint: watch::Receiver<u64>,
     /// The checkpoint every rpc-store pipeline in the snapshot cohort has committed, changed
-    /// after the snapshot at it is taken (B, C and the newest snapshot). `None` on a node without
-    /// the rpc indexes. Commits below the cohort's frontier (history pipelines catching up, or a
-    /// required live pipeline catching up after a restart) do not change it. What they move (C
-    /// or B while they catch up, and whether a restore backfill is pending) is picked up on the
-    /// next change of either source, at most a checkpoint later while the chain advances.
+    /// after the snapshot at it is taken (C and the newest snapshot). `None` on a node without
+    /// the rpc indexes. Commits below the cohort's frontier (history pipelines catching up) do
+    /// not change it. What they move (C while they catch up, and whether a restore backfill is
+    /// pending) is picked up on the next change of another source, at most a checkpoint later
+    /// while the chain advances.
     pub index_progress: Option<watch::Receiver<Option<u64>>>,
 }
 
@@ -214,6 +258,21 @@ pub struct HeightChanges {
 /// of the old heights, and requests above them are refused once their wait times out.
 pub(crate) fn spawn_fullnode_heights_task(
     reader: Arc<dyn RpcStateReader>,
+    changes: HeightChanges,
+    streams: watch::Receiver<GroupHeight>,
+    metrics: Option<Arc<MonotonicReadMetrics>>,
+) -> GroupHeights {
+    spawn_heights_task(
+        move || FullnodeSources::read(reader.as_ref()),
+        changes,
+        streams,
+        metrics,
+    )
+}
+
+/// [`spawn_fullnode_heights_task`], reading the stores with `read_sources`.
+fn spawn_heights_task(
+    read_sources: impl Fn() -> StorageResult<FullnodeSources> + Send + 'static,
     changes: HeightChanges,
     streams: watch::Receiver<GroupHeight>,
     metrics: Option<Arc<MonotonicReadMetrics>>,
@@ -234,15 +293,14 @@ pub(crate) fn spawn_fullnode_heights_task(
     };
     let HeightChanges {
         executed_checkpoint,
-        index_progress,
+        mut index_progress,
     } = changes;
     let mut executed_checkpoint = Some(executed_checkpoint);
-    let mut index_progress = index_progress;
     tokio::spawn(async move {
         let mut refreshed_once = false;
         let mut last_read_failed = false;
         loop {
-            match FullnodeSources::read(reader.as_ref()) {
+            match read_sources() {
                 Ok(sources) => {
                     let StoreHeights {
                         tip,
@@ -261,6 +319,11 @@ pub(crate) fn spawn_fullnode_heights_task(
                     }
                     if let Some(metrics) = &metrics {
                         metrics.observe_refresh();
+                        if let GroupHeight::Ready(history) = history {
+                            metrics.observe_committed_history_gap(
+                                sources.highest_committed.saturating_sub(history),
+                            );
+                        }
                     }
                     refreshed_once = true;
                     last_read_failed = false;
@@ -319,6 +382,7 @@ mod tests {
     ) -> FullnodeSources {
         FullnodeSources {
             executed,
+            highest_committed: executed,
             indexes: Some(IndexSources {
                 live_indexed,
                 indexed,
@@ -414,6 +478,7 @@ mod tests {
     fn node_without_indexes_waits_on_the_executed_height() {
         let heights = FullnodeSources {
             executed: 7,
+            highest_committed: 7,
             indexes: None,
         }
         .group_heights();
@@ -427,5 +492,63 @@ mod tests {
                 non_ledger: Ready(7),
             }
         );
+    }
+
+    /// Waits until `height` is `expected`, failing after a second of (paused) time.
+    async fn published(height: &watch::Receiver<GroupHeight>, expected: GroupHeight) {
+        let mut height = height.clone();
+        let reached = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            height.wait_for(|height| *height == expected),
+        )
+        .await
+        .is_ok();
+        assert!(reached, "expected {expected:?}, got {:?}", *height.borrow());
+    }
+
+    /// The heights task refreshes when either the executed checkpoint or the snapshot cohort
+    /// advances.
+    #[tokio::test(start_paused = true)]
+    async fn heights_task_refreshes_on_executed_and_index_progress() {
+        let sources = Arc::new(std::sync::Mutex::new(indexed(
+            9,
+            Some(9),
+            Some(9),
+            NewestSnapshot::Disabled,
+        )));
+        let executed = watch::Sender::new(9);
+        let index_progress = watch::Sender::new(Some(9));
+        let streams = watch::Sender::new(Ready(0));
+        let heights = spawn_heights_task(
+            {
+                let sources = sources.clone();
+                move || Ok(*sources.lock().unwrap())
+            },
+            HeightChanges {
+                executed_checkpoint: executed.subscribe(),
+                index_progress: Some(index_progress.subscribe()),
+            },
+            streams.subscribe(),
+            None,
+        );
+        published(&heights.tip, Ready(9)).await;
+        published(&heights.history, Ready(9)).await;
+
+        // Indexes commit 10 before A catches up: cohort signal arrives, Tip still capped at A = 9.
+        {
+            let mut s = sources.lock().unwrap();
+            s.indexes.as_mut().unwrap().live_indexed = Some(10);
+            s.indexes.as_mut().unwrap().indexed = Some(10);
+        }
+        index_progress.send_replace(Some(10));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(*heights.tip.borrow(), Ready(9));
+        assert_eq!(*heights.history.borrow(), Ready(9));
+
+        // A catches up to 10: both Tip and History advance to 10.
+        sources.lock().unwrap().executed = 10;
+        executed.send_replace(10);
+        published(&heights.tip, Ready(10)).await;
+        published(&heights.history, Ready(10)).await;
     }
 }

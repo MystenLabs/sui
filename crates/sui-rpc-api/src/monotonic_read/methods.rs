@@ -21,10 +21,11 @@ pub enum MethodGroup {
     /// subscription service has delivered the floor, since a new subscription starts after the
     /// last checkpoint delivered.
     Streams,
-    /// `SimulateTransaction`: runs against the node's live state, and its gas selection reads the
-    /// owned-object index.
+    /// `SimulateTransaction`: runs against the node's committed state (live state at `executed`
+    /// finality), and its gas selection reads the owned-object index.
     Simulation,
-    /// `SignatureVerificationService`: reads only the node's live state.
+    /// `SignatureVerificationService`: reads only the node's current state: committed state, or
+    /// live state at `executed` finality.
     NonLedger,
 }
 
@@ -47,17 +48,65 @@ impl MethodGroup {
 pub struct MethodEntry {
     pub group: MethodGroup,
     /// The method cannot answer any request without the rpc indexes, so a node without them
-    /// refuses its opted-in requests with `NOT_SERVED_HERE` (`no_rpc_indexes`) instead of waiting.
+    /// refuses its requests with `NOT_SERVED_HERE` (`no_rpc_indexes`).
     pub needs_rpc_indexes: bool,
+    /// The method needs the transaction-to-checkpoint index (`executed_transactions_to_checkpoint`),
+    /// which fullnodes populate even without rpc indexes, and validators do not keep.
+    pub needs_tx_checkpoint_index: bool,
+    /// The method answers with a listing stream whose items are read after its response headers
+    /// are sent, so the wait layer stamps the checkpoint its handler capped the listing at
+    /// (`ListingHeight`), or the floor if that is higher, instead of the committed height.
+    pub stream: bool,
+    /// The method's answers can describe the current epoch, or its protocol config, as the
+    /// current one, or judge a request against it (`VerifySignature` checks a zkLogin
+    /// signature's `max_epoch` against the current epoch). At an epoch's last checkpoint X the
+    /// change-epoch transaction in X has put committed `0x5` in the next epoch, so such an answer
+    /// is stamped with X + 1. Set by method, whatever the request names.
+    pub reports_current_epoch: bool,
 }
 
 const fn entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
     Some(MethodEntry {
         group,
         needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
+        stream: false,
+        reports_current_epoch: false,
     })
 }
 
+const fn tx_checkpoint_entry(group: MethodGroup) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes: false,
+        needs_tx_checkpoint_index: true,
+        stream: false,
+        reports_current_epoch: false,
+    })
+}
+
+/// The entry of a listing method that answers with a stream.
+const fn stream_entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
+        stream: true,
+        reports_current_epoch: false,
+    })
+}
+
+/// The entry of a method whose answers can describe the current epoch as the current one, or
+/// judge a request against it.
+const fn current_epoch_entry(group: MethodGroup, needs_rpc_indexes: bool) -> Option<MethodEntry> {
+    Some(MethodEntry {
+        group,
+        needs_rpc_indexes,
+        needs_tx_checkpoint_index: false,
+        stream: false,
+        reports_current_epoch: true,
+    })
+}
 use MethodGroup::*;
 
 /// Every `sui.rpc` method the fullnode mounts, with `None` for a method that ignores the floor.
@@ -72,11 +121,11 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     ("/sui.rpc.v2.LedgerService/GetCheckpoint", entry(Tip, false)),
     (
         "/sui.rpc.v2.LedgerService/GetTransaction",
-        entry(Tip, false),
+        tx_checkpoint_entry(Tip),
     ),
     (
         "/sui.rpc.v2.LedgerService/BatchGetTransactions",
-        entry(Tip, false),
+        tx_checkpoint_entry(Tip),
     ),
     ("/sui.rpc.v2.LedgerService/GetObject", entry(Tip, false)),
     (
@@ -85,7 +134,7 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     ),
     (
         "/sui.rpc.v2.LedgerService/GetProtocolConfig",
-        entry(Tip, false),
+        current_epoch_entry(Tip, false),
     ),
     (
         "/sui.rpc.v2.MovePackageService/GetDatatype",
@@ -105,19 +154,25 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     // History
     (
         "/sui.rpc.v2.LedgerService/ListCheckpoints",
-        entry(History, true),
+        stream_entry(History, true),
     ),
     (
         "/sui.rpc.v2.LedgerService/ListTransactions",
-        entry(History, true),
+        stream_entry(History, true),
     ),
-    ("/sui.rpc.v2.LedgerService/ListEvents", entry(History, true)),
+    (
+        "/sui.rpc.v2.LedgerService/ListEvents",
+        stream_entry(History, true),
+    ),
     (
         "/sui.rpc.v2.LedgerService/ListObjectVersions",
-        entry(History, true),
+        stream_entry(History, true),
     ),
     // They read the `epochs` and `package_versions` history indexes.
-    ("/sui.rpc.v2.LedgerService/GetEpoch", entry(History, false)),
+    (
+        "/sui.rpc.v2.LedgerService/GetEpoch",
+        current_epoch_entry(History, false),
+    ),
     (
         "/sui.rpc.v2.MovePackageService/GetPackage",
         entry(History, false),
@@ -143,7 +198,10 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
         "/sui.rpc.v2.StateService/ListDynamicFields",
         entry(Live, true),
     ),
-    ("/sui.rpc.v2.StateService/ListObjects", entry(Live, true)),
+    (
+        "/sui.rpc.v2.StateService/ListObjects",
+        stream_entry(Live, true),
+    ),
     ("/sui.rpc.v2.StateService/GetBalance", entry(Live, true)),
     (
         "/sui.rpc.v2.StateService/BatchGetBalances",
@@ -166,12 +224,12 @@ const METHODS: &[(&str, Option<MethodEntry>)] = &[
     // Simulation
     (
         "/sui.rpc.v2.TransactionExecutionService/SimulateTransaction",
-        entry(Simulation, false),
+        current_epoch_entry(Simulation, false),
     ),
     // Non-ledger
     (
         "/sui.rpc.v2.SignatureVerificationService/VerifySignature",
-        entry(NonLedger, false),
+        current_epoch_entry(NonLedger, false),
     ),
     // `ExecuteTransaction` never waits or refuses for the floor: the signed transaction and the
     // validators decide its outcome, not this node's height.
@@ -222,5 +280,34 @@ mod tests {
         );
 
         assert_eq!(listed.len(), METHODS.len(), "duplicate entries");
+    }
+
+    /// A listing that streams its answer must be entered with `stream_entry`, and only such a
+    /// listing: the committed height read when a stream's headers are sent does not bound the
+    /// items it reads afterwards. Subscriptions stream too, and carry no stamp.
+    #[test]
+    fn stream_entries_are_the_server_streaming_listings() {
+        use prost::Message;
+
+        for encoded in [
+            sui_rpc::proto::sui::rpc::v2::FILE_DESCRIPTOR_SET,
+            sui_rpc::proto::sui::rpc::v2alpha::FILE_DESCRIPTOR_SET,
+        ] {
+            let set = prost_types::FileDescriptorSet::decode(encoded).unwrap();
+            for file in set.file {
+                let package = file.package();
+                for service in &file.service {
+                    for method in &service.method {
+                        let path = format!("/{package}.{}/{}", service.name(), method.name());
+                        let Some(entry) = method_entry(&path) else {
+                            continue;
+                        };
+                        let streams_a_listing =
+                            method.server_streaming() && entry.group != MethodGroup::Streams;
+                        assert_eq!(entry.stream, streams_a_listing, "{path}");
+                    }
+                }
+            }
+        }
     }
 }

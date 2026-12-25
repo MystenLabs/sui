@@ -53,7 +53,7 @@ pub use get_epoch::{protocol_config_from_parts, protocol_config_to_proto, set_ep
 pub use get_object::ObjectSelector;
 pub use get_object::validate_get_object_requests;
 
-pub(crate) use stream::serve_list_stream;
+pub(crate) use stream::{ListingStream, serve_list_stream};
 
 /// What the wait layer admitted `request` at, if it did (see [`AdmittedFloor`]).
 fn admitted_floor<T>(request: &tonic::Request<T>) -> Option<AdmittedFloor> {
@@ -75,8 +75,9 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetObjectRequest>,
     ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
+        let service = self.for_request(&request);
         let admitted_floor = admitted_floor(&request);
-        get_object::get_object(self, request.into_inner(), admitted_floor)
+        get_object::get_object(&service, request.into_inner(), admitted_floor)
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -86,7 +87,7 @@ impl LedgerService for RpcService {
         request: tonic::Request<BatchGetObjectsRequest>,
     ) -> Result<tonic::Response<BatchGetObjectsResponse>, tonic::Status> {
         let summary = RequestSummary::batch(request.get_ref().requests.len());
-        let service = self.clone();
+        let service = self.for_request(&request).into_owned();
         let admitted_floor = admitted_floor(&request);
         tokio::task::spawn_blocking(move || {
             get_object::batch_get_objects(&service, request.into_inner(), admitted_floor)
@@ -150,7 +151,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetEpochRequest>,
     ) -> Result<tonic::Response<GetEpochResponse>, tonic::Status> {
-        get_epoch::get_epoch(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_epoch::get_epoch(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
@@ -159,7 +161,8 @@ impl LedgerService for RpcService {
         &self,
         request: tonic::Request<GetProtocolConfigRequest>,
     ) -> Result<tonic::Response<GetProtocolConfigResponse>, tonic::Status> {
-        get_protocol_config::get_protocol_config(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_protocol_config::get_protocol_config(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }
