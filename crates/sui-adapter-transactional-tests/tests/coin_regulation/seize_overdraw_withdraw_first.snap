@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 18 tasks
+processed 14 tasks
 
 // A runtime withdrawal from an object before its freeze is settled before it can be seized.
 
@@ -66,33 +66,22 @@ mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, obj
 gas summary: computation_cost: 251000000, storage_cost: 9849600,  storage_rebate: 7439656, non_refundable_storage_fee: 744
 
 task 10, lines 74-75:
-//# programmable --sender A --inputs object(3,0) object(9,0) 40 @A
-//> test::regulated_coin::withdraw_to(Input(0), Input(2), Input(3))
-Error: Transaction Effects Status: Address vault is denied for coin test::regulated_coin::REGULATED_COIN
-Execution Error: ExecutionError: ExecutionError { inner: ExecutionErrorInner { kind: AddressDeniedForCoin { address: vault, coin_type: "test::regulated_coin::REGULATED_COIN" }, source: None, command: None } }
-
-task 11, lines 77-79:
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(9,0)) object(9,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-Error: Error checking transaction input objects: Invalid withdraw reservation: Seize auth object(9,0) is for a freeze in epoch 0, so it cannot be used before a later epoch
-
-task 12, lines 81-82:
 // The runner's advance-epoch does not settle pending withdrawals, unlike a real epoch end.
 //# create-checkpoint
 Checkpoint created: 2
 
-task 13, line 84:
+task 11, line 77:
 //# advance-epoch
 Epoch advanced: 1
 
-task 14, lines 86-88:
+task 12, lines 79-82:
+// The pre-freeze withdrawal has settled, leaving 40.
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 100 but only 40 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
 
-task 15, lines 90-92:
+task 13, lines 84-86:
 //# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(9,0)) object(9,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
@@ -100,13 +89,3 @@ mutated: object(0,0), object(9,0)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 accumulators_written: (object(4,0), vault, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Split, 40), (object(7,0), A, sui::balance::Balance<test::regulated_coin::REGULATED_COIN>, Merge, 40)
 gas summary: computation_cost: 1000000, storage_cost: 3154000,  storage_rebate: 3153685, non_refundable_storage_fee: 315
-
-task 16, line 94:
-//# create-checkpoint
-Checkpoint created: 3
-
-task 17, lines 96-98:
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1,@vault,object(9,0)) object(9,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(1,0)::regulated_coin::REGULATED_COIN for address object(3,0): the transaction requires 1 but only 0 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.

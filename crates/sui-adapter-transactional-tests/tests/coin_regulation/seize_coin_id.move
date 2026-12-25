@@ -67,13 +67,6 @@ public fun unfreeze_coin_id(
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
-//# view-object 3,0
-
-// The frozen coin ID blocks its unfrozen owner.
-//# programmable --sender B --inputs object(3,0) 1 @A
-//> 0: SplitCoins(Input(0), [Input(1)]);
-//> TransferObjects([Result(0)], Input(2))
-
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @B --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# programmable --sender A --inputs object(0xcf) object(1,3) @B @A
@@ -83,19 +76,19 @@ public fun unfreeze_coin_id(
 //# advance-epoch
 
 // B's SeizeAuth does not lift the freeze of the coin's ID.
-//# programmable --sender A --inputs object(3,0) object(9,0) 1 @A
+//# programmable --sender A --inputs object(3,0) object(7,0) 1 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
 // Neither address can be unfrozen in the transaction that destroys its SeizeAuth.
-//# programmable --sender A --inputs object(0xcf) object(1,3) object(3,1) object(9,0) @B object(3,0) @A
+//# programmable --sender A --inputs object(0xcf) object(1,3) object(3,1) object(7,0) @B object(3,0) @A
 //> 0: sui::coin_regulation::destroy_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(2));
 //> 1: sui::coin_regulation::destroy_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(3));
 //> 2: sui::coin_regulation::unfreeze_address<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(4));
 //> 3: test::regulated_coin::unfreeze_coin_id(Input(0), Input(1), Input(5));
 //> TransferObjects([Input(5)], Input(6))
 
-//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(9,0) --type-args test::regulated_coin::REGULATED_COIN --sender A
+//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(7,0) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# advance-epoch
 

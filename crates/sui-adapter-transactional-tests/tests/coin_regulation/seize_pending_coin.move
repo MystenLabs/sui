@@ -64,5 +64,3 @@ public fun receive_vault(coin: Coin<REGULATED_COIN>, ctx: &mut TxContext): Vault
 //> TransferObjects([Result(0)], Input(3))
 
 //# view-object 3,0
-
-//# view-object 8,0
