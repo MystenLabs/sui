@@ -248,7 +248,7 @@ reviews are the same command, and the last `/review` run on the final diff is th
 The review must run on a model in this list, identified by model ID:
 
 ```
-claude-opus-5-5
+claude-opus-5-5, or any later claude-opus version
 ```
 
 Write the model ID without a provider prefix: `anthropic/claude-opus-5-5` is `claude-opus-5-5`.
