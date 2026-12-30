@@ -80,6 +80,12 @@ pub enum ValidatorPqPublicKey {
 }
 
 impl ValidatorPqPublicKey {
+    /// The ML-DSA-44 public key made from the 32-byte `seed`.
+    pub fn from_mldsa44_seed(seed: &[u8; 32]) -> Self {
+        let keypair = MLDSA44KeyPair::from_bytes(seed).expect("a seed is any 32 bytes");
+        Self::MLDSA44(keypair.public().clone())
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         let (flag, key_bytes) = bytes.split_first().ok_or(FastCryptoError::InvalidInput)?;
         match *flag {
