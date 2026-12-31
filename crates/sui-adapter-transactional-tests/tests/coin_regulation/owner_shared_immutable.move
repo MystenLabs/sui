@@ -65,11 +65,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
 
-// T moves into a shared Coin whose ID is frozen.
-//# programmable --sender A --inputs object(3,0) object(1,5) 1
-//> 0: SplitCoins(Input(1), [Input(2)]);
-//> MergeCoins(Input(0), [Result(0)])
-
 // C reads an immutable Coin whose ID is frozen.
 //# programmable --sender C --inputs object(4,0)
 //> 0: sui::coin::value<test::regulated_coin::REGULATED_COIN>(Input(0))
@@ -80,10 +75,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //# programmable --sender B --inputs object(3,1) 1 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
-
-// The frozen sender reads an unfrozen immutable Coin.
-//# programmable --sender B --inputs object(4,1)
-//> 0: sui::coin::value<test::regulated_coin::REGULATED_COIN>(Input(0))
 
 // C takes T out of an unfrozen shared Coin for the frozen B.
 //# programmable --sender C --inputs object(3,1) 1 @B

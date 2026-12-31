@@ -12,7 +12,6 @@ module test::regulated_coin;
 use sui::balance;
 use sui::coin::Coin;
 use sui::coin_registry;
-use sui::coin_regulation::{ComplianceCap, FreezeList};
 
 public struct REGULATED_COIN has drop {}
 
@@ -52,24 +51,6 @@ public fun withdraw_and_redeposit(vault: &mut Vault, amount: u64) {
     balance::redeem_funds(withdrawal).send_funds(vault.id.to_address());
 }
 
-public fun freeze_vault(
-    list: &mut FreezeList,
-    cap: &mut ComplianceCap<REGULATED_COIN>,
-    vault: &Vault,
-    ctx: &mut TxContext,
-) {
-    list.freeze_address(cap, vault.id.to_address(), ctx);
-}
-
-public fun unfreeze_vault(
-    list: &mut FreezeList,
-    cap: &mut ComplianceCap<REGULATED_COIN>,
-    vault: &Vault,
-    ctx: &mut TxContext,
-) {
-    list.unfreeze_address(cap, vault.id.to_address(), ctx);
-}
-
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# run test::regulated_coin::new_vault --sender A
@@ -80,13 +61,15 @@ public fun unfreeze_vault(
 
 //# create-checkpoint
 
-//# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
-
-//# run test::regulated_coin::freeze_vault --args object(0xcf) object(1,3) object(3,0) --sender A
+//# set-address vault object(3,0)
 
 //# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
 
-//# run test::regulated_coin::unfreeze_vault --args object(0xcf) object(1,3) object(3,0) --sender A
+//# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
+
+//# run test::regulated_coin::withdraw_and_redeposit --args object(3,0) 10 --sender A
+
+//# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# run sui::coin_regulation::enable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
