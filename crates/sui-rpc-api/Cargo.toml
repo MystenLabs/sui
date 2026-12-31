@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 axum = { workspace = true, features = ["matched-path"] }
 bcs.workspace = true
 rand.workspace = true
@@ -61,7 +62,6 @@ tonic-reflection.workspace = true
 tonic-web.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 h2.workspace = true
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the
 # virtual-time deadline tests in `grpc::deadline`.

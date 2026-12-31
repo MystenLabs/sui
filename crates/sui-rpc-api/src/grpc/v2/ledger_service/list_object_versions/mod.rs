@@ -12,6 +12,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use sui_rpc::proto::sui::rpc::v2::ListObjectVersionsRequest;
+use sui_rpc::proto::sui::rpc::v2::ListObjectVersionsResponse;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SequenceNumber;
@@ -19,6 +20,7 @@ use sui_types::digests::ObjectDigest;
 use sui_types::storage::ObjectOrTombstone;
 use tokio_util::sync::CancellationToken;
 
+use super::ListingStream;
 use super::chunked_scan::ChunkArgs;
 use super::chunked_scan::ChunkedScan;
 use super::chunked_scan::ScanChunkDone;
@@ -27,7 +29,6 @@ use super::chunked_scan::spawn_list_chunk;
 use super::ledger_read::storage_error;
 use crate::ledger_history::object_versions::CheckpointWindow;
 use crate::ledger_history::object_versions::ObjectRemovalKind;
-use crate::ledger_history::object_versions::ObjectVersionFrames;
 use crate::ledger_history::object_versions::ObjectVersionItem;
 use crate::ledger_history::object_versions::ObjectVersionsPlan;
 use crate::ledger_history::object_versions::ObjectVersionsQuery;
@@ -53,9 +54,11 @@ const RESOLUTION: &str = "all";
 /// [`ObjectVersionsQuery::checkpoint_window`]). The object's versions at the end of that
 /// checkpoint and of the one before `start_checkpoint`, the request's version range, and its
 /// cursors fold into one inclusive version range (see [`ObjectVersionsQuery::plan`]): the
-/// listing covers the history written in the checkpoint range. Its items, live versions and the
-/// tombstones at which the object was deleted or wrapped, are read in chunks of blocking reads
-/// ([`ChunkedScan`]), so a slow client holds neither an iterator nor a blocking thread.
+/// listing covers the history written in the checkpoint range. The highest indexed checkpoint is
+/// read once, before the listing is planned, and is the listing's height. Its items, live
+/// versions and the tombstones at which the object was deleted or wrapped, are read in chunks of
+/// blocking reads ([`ChunkedScan`]), so a slow client holds neither an iterator nor a blocking
+/// thread.
 ///
 /// Pruning removes the versions an object replaced, and the tombstones it left, at or before the
 /// end of the pruned floor checkpoint F ([`retention::read_floor`]), keeping its live version at
@@ -112,7 +115,7 @@ const RESOLUTION: &str = "all";
 pub(super) async fn list_object_versions(
     service: RpcService,
     request: ListObjectVersionsRequest,
-) -> Result<ObjectVersionFrames> {
+) -> Result<ListingStream<ListObjectVersionsResponse>> {
     let endpoint = service.config.ledger_history().list_object_versions();
     let query = ObjectVersionsQuery::new(
         &request,
@@ -126,10 +129,14 @@ pub(super) async fn list_object_versions(
     // Planning runs on a blocking thread; dropping the request cancels it.
     let planning_cancel = CancellationToken::new();
     let _planning_cancel_guard = planning_cancel.clone().drop_guard();
-    let listing = spawn_list_chunk(chunk_metrics.clone(), {
+    let (listing, height) = spawn_list_chunk(chunk_metrics.clone(), {
         let service = service.clone();
         let query = query.clone();
-        move |_| Listing::plan(&service.reader, &query, &planning_cancel)
+        move |_| {
+            let upper_bound = service.reader.at_checkpoint_upper_bound()?;
+            let listing = Listing::plan(&service.reader, &query, upper_bound, &planning_cancel)?;
+            Ok((listing, upper_bound.highest_indexed()))
+        }
     })
     .await
     .map_err(storage_error)??;
@@ -159,7 +166,10 @@ pub(super) async fn list_object_versions(
             }
         }
     };
-    Ok(query.frames(bounding_checkpoint, listed, listing.end, end_cursor))
+    Ok(ListingStream {
+        items: query.frames(bounding_checkpoint, listed, listing.end, end_cursor),
+        height,
+    })
 }
 
 /// What a fullnode listing reads and how it ends, resolved before it lists anything.
@@ -181,9 +191,9 @@ impl Listing {
     fn plan(
         reader: &StateReader,
         query: &ObjectVersionsQuery,
+        upper_bound: AtCheckpointUpperBound,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let upper_bound = reader.at_checkpoint_upper_bound()?;
         let window = query.checkpoint_window(&upper_bound)?;
         let checkpoint = window.bounding_checkpoint;
         // An empty checkpoint range lists nothing, whatever the floor, so it reads no version at

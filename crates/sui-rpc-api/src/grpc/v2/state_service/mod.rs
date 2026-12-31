@@ -81,7 +81,8 @@ impl StateService for RpcService {
         &self,
         request: tonic::Request<GetCoinInfoRequest>,
     ) -> Result<tonic::Response<GetCoinInfoResponse>, tonic::Status> {
-        get_coin_info::get_coin_info(self, request.into_inner())
+        let service = self.for_request(&request);
+        get_coin_info::get_coin_info(&service, request.into_inner())
             .map(tonic::Response::new)
             .map_err(Into::into)
     }

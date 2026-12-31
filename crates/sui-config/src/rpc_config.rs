@@ -151,24 +151,28 @@ pub struct RpcConfig {
     /// `http-address` unset or bind it to `127.0.0.1`.
     ///
     /// A request names the least settled data it accepts in the
-    /// `x-sui-finality-level` header. Served today:
+    /// `x-sui-finality-level` header:
     ///
-    /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` for
-    ///   checkpoints above the object pruning watermark.
-    /// - `executed`: also `SubscribeCheckpoints` (which streams each
-    ///   checkpoint once this validator has executed it, usually before
-    ///   certification), `SubscribeTransactions` and `SubscribeEvents` (which
-    ///   stream each transaction and its events as soon as this validator
-    ///   executes it, in causal completion order, with checkpoint-boundary
-    ///   watermarks), and reads of live state (`GetObject`, `BatchGetObjects`,
-    ///   `GetEpoch`, `GetProtocolConfig`, `GetPackage`, `GetDatatype`,
-    ///   `GetFunction`, `LookupName`, `ReverseLookupName`, `VerifySignature`).
+    /// - `certified` (the default): reads of checkpoint-committed state,
+    ///   stamped with `x-sui-checkpoint-height`: `GetServiceInfo`,
+    ///   `GetCheckpoint` for checkpoints above the object pruning watermark,
+    ///   `GetObject`, `BatchGetObjects`, `GetEpoch`, `GetProtocolConfig`,
+    ///   `GetPackage`, `GetDatatype`, `GetFunction`, `LookupName`,
+    ///   `ReverseLookupName` and `VerifySignature`.
+    /// - `executed`: the same reads of live state, which includes outputs the
+    ///   network has not certified yet, without `x-sui-checkpoint-height`; and
+    ///   `SubscribeCheckpoints` (which streams each checkpoint once this
+    ///   validator has executed it, usually before certification),
+    ///   `SubscribeTransactions` and `SubscribeEvents` (which stream each
+    ///   transaction and its events as soon as this validator executes it, in
+    ///   causal completion order, with checkpoint-boundary watermarks).
     ///
-    /// A method requested at a level it is not served at is refused with
-    /// `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), and
-    /// every other `sui.rpc` method with `UNIMPLEMENTED` / `NOT_SERVED_HERE`
-    /// (`no_rpc_indexes`). `TransactionExecutionService` is not mounted, so
-    /// its methods get a bare `UNIMPLEMENTED`.
+    /// A subscription at `certified` is refused with `UNIMPLEMENTED` /
+    /// `NOT_SERVED_HERE` (`uncertified_live_state`). `GetTransaction`,
+    /// `BatchGetTransactions` and every method that needs the rpc indexes are
+    /// refused with `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`no_rpc_indexes`).
+    /// `TransactionExecutionService` is not mounted, so its methods get a bare
+    /// `UNIMPLEMENTED`.
     ///
     /// The full design adds `ordered` streams of transactions as soon as
     /// consensus assigns them a checkpoint, before execution, and certified
@@ -180,7 +184,7 @@ pub struct RpcConfig {
 
     /// How long, in milliseconds, a request carrying `x-sui-min-checkpoint`
     /// waits for this node to reach that checkpoint before it is refused with
-    /// `UNAVAILABLE`. On a fullnode that waits (`monotonic-read-max-lag-checkpoints`
+    /// `UNAVAILABLE`. On a node that waits (`monotonic-read-max-lag-checkpoints`
     /// above 0), it must be shorter than `grpc-timeout-ms`, so the server's own
     /// timeout never ends a wait. A request whose `grpc-timeout` ends during the
     /// wait gets `DEADLINE_EXCEEDED` instead.
@@ -284,10 +288,9 @@ impl RpcConfig {
             );
         }
         // The server's timeout starts before the wait, so a wait as long as it would end with
-        // `DEADLINE_EXCEEDED`, which clients do not retry on another replica. Validators ignore
-        // `x-sui-min-checkpoint`, and a maximum lag of 0 refuses instead of waiting.
-        if !self.enable_validator_rpc()
-            && self.monotonic_read_max_lag_checkpoints() > 0
+        // `DEADLINE_EXCEEDED`, which clients do not retry on another replica. A maximum lag of 0
+        // refuses instead of waiting.
+        if self.monotonic_read_max_lag_checkpoints() > 0
             && let Some(grpc_timeout) = self.grpc_timeout()
         {
             let wait = self.monotonic_read_wait_timeout();
@@ -553,13 +556,18 @@ mod monotonic_read_tests {
         // 0 disables the server timeout.
         assert!(fullnode(Some(500), Some(0)).validate().is_ok());
 
-        let validator = RpcConfig {
+        let validator_bad = RpcConfig {
             enable_validator_rpc: Some(true),
             http_address: Some(SocketAddr::from(([127, 0, 0, 1], 9000))),
             ..fullnode(None, Some(400))
         };
-        assert!(validator.validate().is_ok());
-
+        assert!(validator_bad.validate().is_err());
+        let validator_ok = RpcConfig {
+            enable_validator_rpc: Some(true),
+            http_address: Some(SocketAddr::from(([127, 0, 0, 1], 9000))),
+            ..fullnode(Some(300), Some(400))
+        };
+        assert!(validator_ok.validate().is_ok());
         // A node that never waits takes any server timeout.
         let never_waits = RpcConfig {
             monotonic_read_max_lag_checkpoints: Some(0),

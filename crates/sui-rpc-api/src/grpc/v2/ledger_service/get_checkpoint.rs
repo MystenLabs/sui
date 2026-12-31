@@ -80,7 +80,7 @@ pub(crate) fn read_stored_checkpoint(
 /// the read's result. A checkpoint below `floor_before_reads` is refused as pruned without reading
 /// its contents; the caller checks the floor again after the reads. A lookup by digest that finds
 /// nothing cannot tell a pruned checkpoint from one that never existed, and answers `NotFound`
-/// with no sequence number.
+/// with no sequence number. A checkpoint above the highest executed one is `NotFound`.
 fn read_checkpoint(
     service: &RpcService,
     checkpoint_id: Option<CheckpointId>,
@@ -88,6 +88,8 @@ fn read_checkpoint(
     floor_before_reads: u64,
 ) -> (Option<u64>, Result<Checkpoint, RpcError>) {
     let store = service.reader.inner();
+    let mut named_digest = None;
+    let is_explicit_checkpoint = checkpoint_id.is_some();
     let verified_summary = match checkpoint_id {
         Some(CheckpointId::SequenceNumber(s)) => match store.get_checkpoint_by_sequence_number(s) {
             Some(summary) => summary,
@@ -108,6 +110,7 @@ fn read_checkpoint(
                     return (None, Err(violation.into()));
                 }
             };
+            named_digest = Some(digest);
             match store.get_checkpoint_by_digest(&digest.into()) {
                 Some(summary) => summary,
                 None => return (None, Err(CheckpointNotFoundError::digest(digest).into())),
@@ -125,6 +128,22 @@ fn read_checkpoint(
             Err(below_serving_floor(floor_before_reads)),
         );
     }
+    // A checkpoint that is synced but not executed yet is not found. One looked up by digest is
+    // not found by that digest: naming its sequence number can reveal a checkpoint above the
+    // committed height that a certified answer is stamped with.
+    if is_explicit_checkpoint {
+        let latest_executed = match store.get_latest_checkpoint() {
+            Ok(summary) => summary.sequence_number,
+            Err(error) => return (Some(sequence_number), Err(error.into())),
+        };
+        if sequence_number > latest_executed {
+            let not_found = match named_digest {
+                Some(digest) => CheckpointNotFoundError::digest(digest),
+                None => CheckpointNotFoundError::sequence_number(sequence_number),
+            };
+            return (Some(sequence_number), Err(not_found.into()));
+        }
+    }
     (
         Some(sequence_number),
         render_checkpoint(service, verified_summary, read_mask),
@@ -140,15 +159,6 @@ fn render_checkpoint(
     let signature = verified_summary.auth_sig();
     let sequence_number = summary.sequence_number;
     let timestamp_ms = summary.timestamp_ms;
-
-    let latest_checkpoint = service
-        .reader
-        .inner()
-        .get_latest_checkpoint()?
-        .sequence_number;
-    if sequence_number > latest_checkpoint {
-        return Err(CheckpointNotFoundError::sequence_number(sequence_number).into());
-    }
 
     let mut checkpoint = Checkpoint::default();
 
@@ -355,7 +365,7 @@ mod tests {
 
     /// A sequence number below the lowest available checkpoint is refused as pruned; at the floor
     /// a checkpoint the node does not have is `NotFound`, and so is a digest the node cannot find,
-    /// since it cannot tell a pruned digest from one that never existed.
+    /// by that digest, since the node cannot tell a pruned digest from one that never existed.
     #[test]
     fn missing_checkpoint_below_the_floor_is_pruned() {
         let service = StubStore {
@@ -372,7 +382,49 @@ mod tests {
         assert_eq!(code(error), tonic::Code::NotFound as i32);
 
         let digest = Digest::new([1; 32]).to_string();
-        let error = get_checkpoint(&service, request(CheckpointId::Digest(digest))).unwrap_err();
+        let status = get_checkpoint(&service, request(CheckpointId::Digest(digest.clone())))
+            .unwrap_err()
+            .into_status_proto();
+        assert_eq!(status.code, tonic::Code::NotFound as i32);
+        assert!(status.message.contains(&digest), "{}", status.message);
+    }
+
+    /// A checkpoint that is stored but not executed yet is `NotFound` by sequence number and by
+    /// digest, and the error for the digest does not name its sequence number. The executed
+    /// checkpoint is served by sequence number, by digest and as the latest.
+    #[test]
+    fn unexecuted_checkpoint_by_digest_does_not_name_its_sequence_number() {
+        let checkpoints = StubStore::two_checkpoints();
+        let digests = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.summary.digest().to_string())
+            .collect::<Vec<_>>();
+        let digest = digests[1].clone();
+        let service = StubStore {
+            latest_checkpoint: Some(0),
+            ..StubStore::with_checkpoints(checkpoints)
+        }
+        .into_service();
+
+        for executed in [
+            GetCheckpointRequest::default(),
+            request(CheckpointId::SequenceNumber(0)),
+            request(CheckpointId::Digest(digests[0].clone())),
+        ] {
+            let served = get_checkpoint(&service, executed)
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            assert_eq!(served.sequence_number, Some(0));
+        }
+
+        let error = get_checkpoint(&service, request(CheckpointId::SequenceNumber(1))).unwrap_err();
         assert_eq!(code(error), tonic::Code::NotFound as i32);
+
+        let status = get_checkpoint(&service, request(CheckpointId::Digest(digest.clone())))
+            .unwrap_err()
+            .into_status_proto();
+        assert_eq!(status.code, tonic::Code::NotFound as i32);
+        assert_eq!(status.message, format!("Checkpoint {digest} not found"));
     }
 }

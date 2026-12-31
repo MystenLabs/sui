@@ -908,6 +908,15 @@ pub trait RpcStateReader: ReadStore + super::RuntimeObjectResolver + Send + Sync
         self.get_latest_checkpoint_sequence_number()
     }
 
+    /// The highest checkpoint whose transaction outputs have been committed to the store.
+    /// Committed-only reads observe state at or below this checkpoint, so the RPC wait layer reads
+    /// it after a `certified` unary handler returns and stamps it on the answer. Never below
+    /// [`Self::get_highest_executed_checkpoint_seq_number`]. Defaults to the executed checkpoint
+    /// for backends whose committed state never runs ahead of it.
+    fn get_highest_committed_checkpoint(&self) -> Result<CheckpointSequenceNumber> {
+        self.get_highest_executed_checkpoint_seq_number()
+    }
+
     /// Returns the package source for layout resolution in RPC rendering. Renders keep parsed
     /// packages from it for the life of the RPC service, so it must return the latest version of
     /// each system package. Readers whose runtime package store is unavailable or uses a
