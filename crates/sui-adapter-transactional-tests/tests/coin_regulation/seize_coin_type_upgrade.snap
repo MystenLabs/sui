@@ -1,107 +1,94 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 19 tasks
+processed 18 tasks
 
 // Seizing a coin type with a type argument from an upgraded package.
 // The freeze and the SeizeAuth name the type as V2::m::One<V3::m::New>.
 // Named by its defining IDs it is V1::m::One<V2::m::New>.
+// Object 4,1 is the ComplianceCap, 4,4 is B's Coin, and 7,0 is the SeizeAuth.
 
 init:
 A: object(0,0), B: object(0,1), C: object(0,2)
 
-task 1, lines 10-126:
+task 1, lines 11-15:
 //# publish --upgradeable --sender A
 created: object(1,0), object(1,1)
 mutated: object(0,0)
-gas summary: computation_cost: 1031000000, storage_cost: 19684000,  storage_rebate: 0, non_refundable_storage_fee: 0
+gas summary: computation_cost: 1031000000, storage_cost: 5646800,  storage_rebate: 0, non_refundable_storage_fee: 0
 
-task 2, lines 128-260:
+task 2, lines 17-24:
 //# upgrade --package V1 --upgrade-capability 1,1 --sender A
 created: object(2,0)
 mutated: object(0,0), object(1,1)
-gas summary: computation_cost: 1031000000, storage_cost: 20527600,  storage_rebate: 2621738, non_refundable_storage_fee: 262
+gas summary: computation_cost: 1031000000, storage_cost: 6026800,  storage_rebate: 2621738, non_refundable_storage_fee: 262
 
-task 3, lines 262-396:
+task 3, lines 26-56:
 //# upgrade --package V2 --upgrade-capability 1,1 --sender A
 created: object(3,0)
 mutated: object(0,0), object(1,1)
-gas summary: computation_cost: 1031000000, storage_cost: 20755600,  storage_rebate: 2621738, non_refundable_storage_fee: 262
+gas summary: computation_cost: 1031000000, storage_cost: 12448800,  storage_rebate: 2621738, non_refundable_storage_fee: 262
 
-task 4, line 398:
+task 4, line 58:
 //# run V3::m::create_one --type-args V3::m::New --args object(0xc) @B --sender A
-created: object(4,0), object(4,1), object(4,2), object(4,3), object(4,4), object(4,5), object(4,6), object(4,7), object(4,8), object(4,9), object(4,10), object(4,11), object(4,12), object(4,13)
+created: object(4,0), object(4,1), object(4,2), object(4,3), object(4,4), object(4,5), object(4,6)
 mutated: 0x000000000000000000000000000000000000000000000000000000000000000c, object(0,0)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf, 0x0000000000000000000000000000000000000000000000000000000000000403
-accumulators_written: (object(4,14), B, sui::balance::Balance<V1::m::One<V2::m::New>>, Merge, 100)
-gas summary: computation_cost: 1000000, storage_cost: 31213200,  storage_rebate: 987901, non_refundable_storage_fee: 99
+accumulators_written: (object(4,7), B, sui::balance::Balance<V1::m::One<V2::m::New>>, Merge, 100)
+gas summary: computation_cost: 1000000, storage_cost: 17183600,  storage_rebate: 987901, non_refundable_storage_fee: 99
 
-task 5, line 400:
+task 5, line 60:
 //# create-checkpoint
 Checkpoint created: 1
 
-task 6, line 402:
+task 6, line 62:
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(4,1) @B --type-args V2::m::One<V3::m::New> --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressFrozen"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 created: object(6,0), object(6,1)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(4,1)
 gas summary: computation_cost: 251000000, storage_cost: 10655200,  storage_rebate: 3009299, non_refundable_storage_fee: 301
 
-task 7, lines 404-406:
+task 7, lines 64-66:
 //# programmable --sender A --inputs object(0xcf) object(4,1) @B @A
 //> 0: sui::coin_regulation::issue_seize_auth<V2::m::One<V3::m::New>>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<V2::m::One<V3::m::New>>(Result(0), Input(3))
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [198, 12, 139, 84, 171, 196, 213, 99, 37, 58, 42, 211, 124, 2, 25, 132, 143, 221, 208, 1, 166, 204, 46, 140, 147, 69, 237, 246, 117, 212, 26, 45, 211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthIssued"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [4, 126, 70, 237, 198, 247, 11, 202, 7, 135, 225, 76, 249, 63, 22, 190, 109, 20, 231, 192, 79, 47, 202, 158, 252, 106, 247, 184, 157, 221, 32, 98, 211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 created: object(7,0)
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(4,1), object(6,1)
 gas summary: computation_cost: 251000000, storage_cost: 10214400,  storage_rebate: 7682832, non_refundable_storage_fee: 768
 
-task 8, line 408:
-//# view-object 7,0
-Owner: Account Address ( A )
-Version: 7
-Contents: sui::coin_regulation::SeizeAuth<V1::m::One<V1::m::New>> {
-    id: sui::object::UID {
-        id: sui::object::ID {
-            bytes: fake(7,0),
-        },
-    },
-    frozen_address: B,
-    frozen_epoch: 0u64,
-}
-
-task 9, line 410:
+task 8, line 68:
 //# advance-epoch
 Epoch advanced: 1
 
-task 10, lines 412-415:
+task 9, lines 70-73:
 // Rejected: address balances are keyed by defining IDs, so this names an empty balance.
 //# programmable --sender A --inputs seize<sui::balance::Balance<V2::m::One<V3::m::New>>>(40,@B,object(7,0)) object(7,0) @A
 //> 0: sui::balance::redeem_funds<V2::m::One<V3::m::New>>(Input(0));
 //> 1: sui::balance::send_funds<V2::m::One<V3::m::New>>(Result(0), Input(2));
 Error: Error checking transaction input objects: Invalid withdraw reservation: Insufficient address balance of coin type object(2,0)::m::One<object(3,0)::m::New> for address @B: the transaction requires 40 but only 0 is available. Note that the address balance does not include funds held in Coin objects owned by the address; to spend those funds, use the Coin objects directly as transaction inputs.
 
-task 11, lines 417-420:
+task 10, lines 75-78:
 // Address balance seize, with the type named by its defining IDs.
 //# programmable --sender A --inputs seize<sui::balance::Balance<V1::m::One<V2::m::New>>>(40,@B,object(7,0)) object(7,0) @A
 //> 0: sui::balance::redeem_funds<V1::m::One<V2::m::New>>(Input(0));
 //> 1: sui::balance::send_funds<V1::m::One<V2::m::New>>(Result(0), Input(2));
 mutated: object(0,0), object(7,0)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
-accumulators_written: (object(4,14), B, sui::balance::Balance<V1::m::One<V2::m::New>>, Split, 40), (object(11,0), A, sui::balance::Balance<V1::m::One<V2::m::New>>, Merge, 40)
+accumulators_written: (object(4,7), B, sui::balance::Balance<V1::m::One<V2::m::New>>, Split, 40), (object(10,0), A, sui::balance::Balance<V1::m::One<V2::m::New>>, Merge, 40)
 gas summary: computation_cost: 1000000, storage_cost: 3275600,  storage_rebate: 3275272, non_refundable_storage_fee: 328
 
-task 12, lines 422-425:
+task 11, lines 80-83:
 // Coin seize.
 //# programmable --sender A --inputs object(4,4) object(7,0) 40 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
-created: object(12,0)
+created: object(11,0)
 mutated: object(0,0), object(4,4), object(7,0)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 6467600,  storage_rebate: 4871113, non_refundable_storage_fee: 487
 
-task 13, lines 427-431:
+task 12, lines 85-89:
 // Unfreezing waits for an epoch after the SeizeAuth destroy, so this aborts.
 //# programmable --sender A --inputs object(0xcf) object(4,1) object(7,0) @B object(4,4) @A
 //> 0: sui::coin_regulation::destroy_seize_auth<V2::m::One<V3::m::New>>(Input(0), Input(2));
@@ -110,25 +97,25 @@ task 13, lines 427-431:
 Error: Transaction Effects Status: Move Abort in sui::coin_regulation::unfreeze_address (function index 1) at offset 62 at line 176 with clever code 6
 Debug of error: MoveAbort(MoveLocation { module: ModuleId { address: sui, name: Identifier("coin_regulation") }, function: 1, instruction: 62, function_name: Some("unfreeze_address") }, 13836747661057458189) at command Some(1)
 
-task 14, line 433:
+task 13, line 91:
 //# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(7,0) --type-args V2::m::One<V3::m::New> --sender A
-events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthDestroyed"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [198, 12, 139, 84, 171, 196, 213, 99, 37, 58, 42, 211, 124, 2, 25, 132, 143, 221, 208, 1, 166, 204, 46, 140, 147, 69, 237, 246, 117, 212, 26, 45, 211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
+events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("SeizeAuthDestroyed"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [4, 126, 70, 237, 198, 247, 11, 202, 7, 135, 225, 76, 249, 63, 22, 190, 109, 20, 231, 192, 79, 47, 202, 158, 252, 106, 247, 184, 157, 221, 32, 98, 211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(6,1)
 deleted: object(7,0)
 gas summary: computation_cost: 251000000, storage_cost: 5722800,  storage_rebate: 8191981, non_refundable_storage_fee: 819
 
-task 15, line 435:
+task 14, line 93:
 //# advance-epoch
 Epoch advanced: 2
 
-task 16, line 437:
+task 15, line 95:
 //# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(4,1) @B --type-args V2::m::One<V3::m::New> --sender A
 events: Event { package_id: sui, transaction_module: Identifier("coin_regulation"), sender: A, type_: StructTag { address: sui, module: Identifier("coin_regulation"), name: Identifier("AddressUnfrozen"), type_params: [Struct(StructTag { address: V1, module: Identifier("m"), name: Identifier("One"), type_params: [Struct(StructTag { address: V2, module: Identifier("m"), name: Identifier("New"), type_params: [] })] })] }, contents: [211, 27, 123, 80, 104, 177, 57, 148, 28, 237, 197, 43, 3, 111, 85, 200, 148, 253, 57, 74, 23, 14, 43, 163, 66, 69, 163, 36, 241, 209, 108, 139] }
 mutated: 0x00000000000000000000000000000000000000000000000000000000000000cf, object(0,0), object(4,1), object(6,0)
 deleted: object(6,1)
 gas summary: computation_cost: 251000000, storage_cost: 7364400,  storage_rebate: 10714928, non_refundable_storage_fee: 1072
 
-task 17, lines 439-441:
+task 16, lines 97-99:
 // Once unfrozen, B can move the coin.
 //# programmable --sender B --inputs object(4,4) @A
 //> TransferObjects([Input(0)], Input(1))
@@ -136,7 +123,7 @@ mutated: object(0,1), object(4,4)
 unchanged_shared: 0x00000000000000000000000000000000000000000000000000000000000000cf
 gas summary: computation_cost: 1000000, storage_cost: 2584000,  storage_rebate: 1595840, non_refundable_storage_fee: 160
 
-task 18, line 443:
+task 17, line 101:
 //# view-object 4,4
 Owner: Account Address ( A )
 Version: 11
