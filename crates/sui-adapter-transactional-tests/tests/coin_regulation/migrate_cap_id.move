@@ -48,17 +48,11 @@ public fun assert_compliance_cap(
 
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
-//# view-object 1,3
-
 //# run test::regulated_coin::assert_deny_cap --args immshared(2,0) object(1,3) --sender A
 
 //# programmable --sender A --inputs object(2,0) object(0xcf) object(0x403) object(1,3) vector[@B] @A
 //> 0: sui::coin_registry::migrate_to_compliance_cap<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2), Input(3), Input(4));
 //> TransferObjects([Result(0)], Input(5))
-
-//# view-object 1,3
-
-//# view-object 2,0
 
 //# run test::regulated_coin::assert_compliance_cap --args immshared(2,0) object(1,3) --sender A
 

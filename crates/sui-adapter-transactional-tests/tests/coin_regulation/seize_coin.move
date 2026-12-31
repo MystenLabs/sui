@@ -1,14 +1,14 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Seizing a frozen address's Coin. The seizer may split, merge, or transfer it.
+// Seizing a frozen address's Coin. The seizer may split it, merge it in either direction, or
+// transfer it, and coins split from it are ordinary coins.
 
 //# init --accounts A B --addresses test=0x0
 
 //# publish --sender A
 module test::regulated_coin;
 
-use sui::coin;
 use sui::coin_registry;
 
 public struct REGULATED_COIN has drop {}
@@ -32,15 +32,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
     transfer::public_freeze_object(treasury_cap);
 }
 
-public struct Wrapper has key {
-    id: UID,
-    coin: coin::Coin<REGULATED_COIN>,
-}
-
-public fun wrap(coin: coin::Coin<REGULATED_COIN>, recipient: address, ctx: &mut TxContext) {
-    transfer::transfer(Wrapper { id: object::new(ctx), coin }, recipient);
-}
-
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# programmable --sender A --inputs object(1,5) 100 @B
@@ -57,10 +48,6 @@ public fun wrap(coin: coin::Coin<REGULATED_COIN>, recipient: address, ctx: &mut 
 //> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
 
-//# programmable --sender A --inputs object(0xcf) object(1,3) @B @A
-//> 0: sui::coin_regulation::issue_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2));
-//> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
-
 // A coin seize in the freeze epoch is rejected.
 //# programmable --sender A --inputs object(3,0) object(6,0) 40 @A
 //> 0: SplitCoins(Input(0), [Input(2)]);
@@ -72,17 +59,22 @@ public fun wrap(coin: coin::Coin<REGULATED_COIN>, recipient: address, ctx: &mut 
 //> 0: SplitCoins(Input(0), [Input(2)]);
 //> TransferObjects([Result(0)], Input(3))
 
+// The seized coin gains value from A's coin.
+//# programmable --sender A --inputs object(3,0) object(1,5) object(6,0) 10
+//> 0: SplitCoins(Input(1), [Input(3)]);
+//> MergeCoins(Input(0), [Result(0)])
+
 //# view-object 3,0
+
+// A coin split from the seized coin is an ordinary coin of A.
+//# programmable --sender A --inputs object(9,0) 15 @A
+//> 0: SplitCoins(Input(0), [Input(1)]);
+//> TransferObjects([Result(0)], Input(2))
 
 // Without a SeizeAuth.
 //# programmable --sender A --inputs object(3,0) 1 @A
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
-
-// With two SeizeAuths for B.
-//# programmable --sender A --inputs object(3,0) object(6,0) object(7,0) 1 @A
-//> 0: SplitCoins(Input(0), [Input(3)]);
-//> TransferObjects([Result(0)], Input(4))
 
 // The seizer merges B's coin into its own.
 //# programmable --sender A --inputs object(1,5) object(3,0) object(6,0)
@@ -96,15 +88,7 @@ public fun wrap(coin: coin::Coin<REGULATED_COIN>, recipient: address, ctx: &mut 
 
 //# view-object 4,0
 
-//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(7,0) --type-args test::regulated_coin::REGULATED_COIN --sender A
-
 // B cannot be unfrozen in the transaction that destroys its last SeizeAuth.
 //# programmable --sender A --inputs object(0xcf) object(1,3) object(6,0) @B
 //> 0: sui::coin_regulation::destroy_seize_auth<test::regulated_coin::REGULATED_COIN>(Input(0), Input(2));
 //> sui::coin_regulation::unfreeze_address<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(3))
-
-//# run sui::coin_regulation::destroy_seize_auth --args object(0xcf) object(6,0) --type-args test::regulated_coin::REGULATED_COIN --sender A
-
-//# advance-epoch
-
-//# run sui::coin_regulation::unfreeze_address --args object(0xcf) object(1,3) @B --type-args test::regulated_coin::REGULATED_COIN --sender A

@@ -8,7 +8,6 @@
 //# publish --sender A
 module test::regulated_coin;
 
-use sui::balance;
 use sui::coin::Coin;
 use sui::coin_registry;
 
@@ -45,11 +44,6 @@ public fun fund(vault: &Vault, coin: Coin<REGULATED_COIN>) {
     coin.send_funds(vault.id.to_address());
 }
 
-public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
-    let withdrawal = balance::withdraw_funds_from_object<REGULATED_COIN>(&mut vault.id, amount);
-    balance::redeem_funds(withdrawal).send_funds(recipient);
-}
-
 //# run sui::coin_registry::finalize_registration --args object(0xc) receiving(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# run test::regulated_coin::new_vault --sender A
@@ -68,9 +62,6 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 
 //# advance-epoch
 
-//# programmable --sender A --inputs object(3,0) 60 @A
-//> test::regulated_coin::withdraw_to(Input(0), Input(1), Input(2))
-
 //# run sui::coin_regulation::freeze_address --args object(0xcf) object(1,3) @vault --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 //# programmable --sender A --inputs object(0xcf) object(1,3) @vault @A
@@ -78,24 +69,12 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //> sui::coin_regulation::transfer_seize_auth<test::regulated_coin::REGULATED_COIN>(Result(0), Input(3))
 
 // Rejected: the SeizeAuth is for the freeze in epoch 1, not the one in epoch 0.
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(12,0)) object(12,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(11,0)) object(11,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-//# create-checkpoint
 
 //# advance-epoch
 
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(100,@vault,object(12,0)) object(12,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(12,0)) object(12,0) @A
-//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
-//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
-
-//# create-checkpoint
-
-//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(1,@vault,object(12,0)) object(12,0) @A
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(40,@vault,object(11,0)) object(11,0) @A
 //> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));

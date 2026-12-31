@@ -57,8 +57,6 @@ fun init(otw: REGULATED_COIN, ctx: &mut TxContext) {
 //> 2: SplitCoins(Input(6), [Input(7)]);
 //> TransferObjects([Result(2)], Input(8))
 
-//# view-object 1,3
-
 //# programmable --sender A --inputs object(2,0) object(0xcf) object(0x403) object(1,3) vector[@C] @A
 //> 0: sui::coin_registry::migrate_to_compliance_cap<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2), Input(3), Input(4));
 //> TransferObjects([Result(0)], Input(5))

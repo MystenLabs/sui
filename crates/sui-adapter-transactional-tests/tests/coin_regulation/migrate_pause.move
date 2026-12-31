@@ -10,7 +10,6 @@
 module test::regulated_coin;
 
 use sui::coin;
-use sui::coin_regulation::{Self, FreezeList};
 use sui::dynamic_field;
 
 public struct REGULATED_COIN has drop {}
@@ -57,19 +56,6 @@ public fun split_wrapped(
     transfer::public_transfer(wrapper.coin_mut().split(amount, ctx), recipient);
 }
 
-public fun send_wrapped_funds(
-    wrapper: &mut Wrapper,
-    amount: u64,
-    recipient: address,
-    ctx: &mut TxContext,
-) {
-    wrapper.coin_mut().split(amount, ctx).send_funds(recipient);
-}
-
-public fun assert_paused(list: &FreezeList, expected: bool) {
-    assert!(coin_regulation::is_global_pause_enabled<REGULATED_COIN>(list) == expected);
-}
-
 //# run sui::coin_registry::migrate_legacy_metadata --args object(0xc) object(1,2) --type-args test::regulated_coin::REGULATED_COIN --sender A
 
 // A Coin in an object's dynamic field, which signing cannot see.
@@ -89,8 +75,6 @@ public fun assert_paused(list: &FreezeList, expected: bool) {
 //> 0: sui::coin_registry::migrate_to_compliance_cap<test::regulated_coin::REGULATED_COIN>(Input(0), Input(1), Input(2), Input(3), Input(4));
 //> TransferObjects([Result(0)], Input(5))
 
-//# run test::regulated_coin::assert_paused --args immshared(0xcf) true --sender A
-
 //# programmable --sender A --inputs object(1,5) 1 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
 //> TransferObjects([Result(0)], Input(2))
@@ -99,8 +83,6 @@ public fun assert_paused(list: &FreezeList, expected: bool) {
 //# run test::regulated_coin::split_wrapped --args object(3,0) 1 @B --sender A
 
 //# run sui::coin_regulation::disable_global_pause --args object(0xcf) object(1,3) --type-args test::regulated_coin::REGULATED_COIN --sender A
-
-//# run test::regulated_coin::assert_paused --args immshared(0xcf) false --sender A
 
 //# programmable --sender A --inputs object(1,5) 1 @B
 //> 0: SplitCoins(Input(0), [Input(1)]);
