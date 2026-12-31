@@ -10,7 +10,7 @@ use crate::{
         vm_arguments::ValueFrame,
         vm_test_adapter::VMTestAdapter,
     },
-    execution::values::{Reference, Value},
+    execution::values::Reference,
     shared::gas::UnmeteredGasMeter,
 };
 use move_binary_format::errors::VMResult;
@@ -125,7 +125,7 @@ fn return_signer_ref() {
         heap: _,
         heap_mut_refs: _,
         heap_imm_refs: heap_refs,
-        values,
+        mut values,
     } = run(
         &[],
         "(s: &signer): &signer",
@@ -136,11 +136,10 @@ fn return_signer_ref() {
     .unwrap();
     assert!(values.len() == 1);
     assert!(heap_refs.len() == 1);
-    let Value::Reference(Reference::Value(inner)) = &values[0] else {
-        panic!("Expected reference return");
-    };
-    let inner_val = inner.borrow();
-    let ret_move_val = inner_val
+    let returned_ref = values.pop().unwrap().value_as::<Reference>().unwrap();
+    let ret_move_val = returned_ref
+        .read_ref()
+        .unwrap()
         .as_move_value(&move_core_types::runtime_value::MoveTypeLayout::Signer)
         .unwrap();
     let expected = MoveValue::Signer(TEST_ADDR);
