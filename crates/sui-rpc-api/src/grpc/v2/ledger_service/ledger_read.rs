@@ -134,13 +134,35 @@ struct LowestAvailable {
 /// are already gone. Serving must be bounded by content availability, matching
 /// `get_transaction`.
 ///
-/// `checkpoint_to_tx_boundary` reads the lowest available checkpoint's predecessor
-/// from `certified_checkpoints`, which is retained across pruning, so this resolves
-/// even at the floor.
+/// The first transaction of the lowest available checkpoint comes from its predecessor's
+/// summary. The pruner keeps the summary at its `HighestPruned` watermark, and the floor is at
+/// least one above it, so that summary exists, unless the pruner raised the floor and deleted it
+/// after the floor was read. The floor is then read again and the new one resolved.
 fn lowest_available(service: &RpcService) -> Result<LowestAvailable, RpcError> {
-    let checkpoint = service.reader.get_lowest_available_checkpoint()?;
-    let tx_seq = checkpoint_to_tx_boundary(service, checkpoint)?;
-    Ok(LowestAvailable { checkpoint, tx_seq })
+    let mut checkpoint = service.reader.get_lowest_available_checkpoint()?;
+    loop {
+        if checkpoint == 0 {
+            return Ok(LowestAvailable {
+                checkpoint,
+                tx_seq: 0,
+            });
+        }
+        if let Some(predecessor) = service
+            .reader
+            .inner()
+            .get_checkpoint_by_sequence_number(checkpoint - 1)
+        {
+            return Ok(LowestAvailable {
+                checkpoint,
+                tx_seq: predecessor.data().network_total_transactions,
+            });
+        }
+        let floor = service.reader.get_lowest_available_checkpoint()?;
+        if floor <= checkpoint {
+            return Err(missing_checkpoint_error(service, checkpoint));
+        }
+        checkpoint = floor;
+    }
 }
 
 /// Enforce the pruning `floor` on a resolved scan's low end (`start`, tx-seq space).
@@ -451,6 +473,8 @@ pub(super) fn remaining_range_after(
 mod tests {
     use super::*;
     use crate::ledger_history::query_options::assert_below_serving_floor_error;
+    use crate::stub_store::StubStore;
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
     /// A serving floor at checkpoint 2, whose first transaction is 10.
     const FLOOR: LowestAvailable = LowestAvailable {
@@ -597,5 +621,33 @@ mod tests {
             missing_data(),
         );
         assert_eq!(error.to_string(), missing_data().to_string());
+    }
+
+    /// A node that pruned the summaries below its floor keeps genesis and the summary just below
+    /// the floor. The floor's first transaction resolves from that summary, and a boundary whose
+    /// predecessor summary is pruned is reported as below the floor.
+    #[test]
+    fn serving_floor_resolves_from_the_summary_below_it() {
+        let mut builder = TestCheckpointBuilder::new(0);
+        let mut checkpoints = Vec::new();
+        for object in 0..4 {
+            builder = builder
+                .start_transaction(0)
+                .create_owned_object(object)
+                .finish_transaction();
+            checkpoints.push(builder.build_checkpoint());
+        }
+        checkpoints.remove(1);
+        let floor_first_tx = checkpoints[1].summary.network_total_transactions;
+        let service = StubStore {
+            lowest_available_checkpoint: 3,
+            ..StubStore::with_checkpoints(checkpoints)
+        }
+        .into_service();
+
+        let floor = lowest_available(&service).unwrap();
+        assert_eq!(floor.checkpoint, 3);
+        assert_eq!(floor.tx_seq, floor_first_tx);
+        assert_below_serving_floor_error(checkpoint_to_tx_boundary(&service, 2).unwrap_err(), 3);
     }
 }

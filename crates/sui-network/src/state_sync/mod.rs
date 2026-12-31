@@ -494,6 +494,14 @@ impl PeerStateSyncInfo {
     fn has_contents(&self, sequence_number: CheckpointSequenceNumber) -> bool {
         self.height >= sequence_number && self.lowest <= sequence_number
     }
+
+    /// Whether the peer has announced `sequence_number` and still has its summary. A pruning
+    /// node keeps the summary just below its lowest available checkpoint and deletes most
+    /// summaries below that one, so summaries further down are fetched from the archive along
+    /// with their contents.
+    fn has_summary(&self, sequence_number: CheckpointSequenceNumber) -> bool {
+        self.height >= sequence_number && self.lowest.saturating_sub(1) <= sequence_number
+    }
 }
 
 impl PeerHeights {
@@ -508,6 +516,16 @@ impl PeerHeights {
         self.peers
             .iter()
             .filter(|(_peer_id, info)| info.on_same_chain_as_us)
+    }
+
+    /// Whether a summary sync job can get the summary of `sequence_number`: a peer pushed it,
+    /// or a peer on our chain still stores it.
+    fn can_sync_summary(&self, sequence_number: CheckpointSequenceNumber) -> bool {
+        self.get_checkpoint_by_sequence_number(sequence_number)
+            .is_some()
+            || self
+                .peers_on_same_chain()
+                .any(|(_, info)| info.has_summary(sequence_number))
     }
 
     // Returns a bool that indicates if the update was done successfully.
@@ -845,7 +863,7 @@ impl PeerBalancer {
     fn is_eligible(&self, info: &PeerStateSyncInfo) -> bool {
         let requested = self.requested_checkpoint.unwrap_or(0);
         match &self.request_type {
-            PeerCheckpointRequestType::Summary => info.height >= requested,
+            PeerCheckpointRequestType::Summary => info.has_summary(requested),
             PeerCheckpointRequestType::Content => info.has_contents(requested),
         }
     }
@@ -1294,14 +1312,20 @@ where
             .get_highest_verified_checkpoint()
             .expect("store operation should not fail");
 
-        let highest_known_sequence_number = self
-            .peer_heights
-            .read()
-            .unwrap()
-            .highest_known_checkpoint_sequence_number();
+        let (highest_known_sequence_number, can_sync_next) = {
+            let peer_heights = self.peer_heights.read().unwrap();
+            (
+                peer_heights.highest_known_checkpoint_sequence_number(),
+                peer_heights.can_sync_summary(highest_processed_checkpoint.sequence_number() + 1),
+            )
+        };
 
+        // Without a source for the next summary a job would fail at once and be started again
+        // right away. A node below every peer's floor waits instead for the archive to sync
+        // past the gap; the interval tick starts a job once it has.
         if let Some(target_seq) = highest_known_sequence_number
             && *highest_processed_checkpoint.sequence_number() < target_seq
+            && can_sync_next
         {
             // Limit the per-sync batch size according to config.
             let max_batch_size = self.config.max_checkpoint_sync_batch_size();

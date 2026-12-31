@@ -355,11 +355,15 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
             store.update_highest_synced_checkpoint(&checkpoint);
         }
     }
-    // Prune first 10 checkpoint contents from Node 2
+    // Prune first 10 checkpoint contents from Node 2, and the summaries below them other than
+    // genesis and the one just below Node 2's lowest available checkpoint
     {
         let mut store = event_loop_2.store.inner_mut();
         for checkpoint in &ordered_checkpoints[0..(oldest_checkpoint_to_keep as usize)] {
             store.delete_checkpoint_content_test_only(checkpoint.sequence_number)?;
+        }
+        for sequence_number in 1..oldest_checkpoint_to_keep - 1 {
+            store.delete_checkpoint_summary_test_only(sequence_number);
         }
         // Now Node 2 has deleted checkpoint contents from range [0, 10) on local store
         assert_eq!(
@@ -393,8 +397,9 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
         },
     );
 
-    // Get handle to node 1 store
+    // Get handles to node 1 store and peer state
     let store_1 = event_loop_1.store.clone();
+    let peer_heights_1 = event_loop_1.peer_heights.clone();
 
     // Sync the data
     // Start both event loops
@@ -424,6 +429,14 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
                     store.checkpoint_sequence_number_to_digest(),
                     &sequence_number_to_digest
                 );
+                // Node 1 never asked Node 2 for a summary Node 2 had pruned.
+                let failures = peer_heights_1
+                    .read()
+                    .unwrap()
+                    .scores
+                    .get(&network_2.peer_id())
+                    .map_or(0, |score| score.failures.len());
+                assert_eq!(failures, 0);
                 break;
             }
         }
@@ -433,6 +446,74 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Ok(())
+}
+
+/// A node below every peer's floor starts no summary sync job, which could fetch nothing and
+/// would be started again at once. It starts one as soon as a peer has the next summary.
+#[tokio::test]
+async fn summary_sync_waits_while_no_peer_has_the_next_summary() {
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (ordered_checkpoints, _, _, _) = committee.make_empty_checkpoints(1, None);
+    let (builder, state_sync_router) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network = build_network(|router| router.merge(state_sync_router));
+    let (mut event_loop, _handle) = builder.build(network);
+    event_loop.store.inner_mut().insert_genesis_state(
+        ordered_checkpoints.first().cloned().unwrap(),
+        empty_contents(),
+        committee.committee().to_owned(),
+    );
+
+    // The peer keeps the summary of checkpoint 9 and above, so it cannot serve checkpoint 1.
+    let pruned_peer = PeerStateSyncInfo {
+        genesis_checkpoint_digest: *ordered_checkpoints[0].digest(),
+        on_same_chain_as_us: true,
+        height: 100,
+        lowest: 10,
+    };
+    event_loop
+        .peer_heights
+        .write()
+        .unwrap()
+        .peers
+        .insert(PeerId([1; 32]), pruned_peer);
+    event_loop.maybe_start_checkpoint_summary_sync_task();
+    assert!(event_loop.sync_checkpoint_summaries_task.is_none());
+
+    event_loop.peer_heights.write().unwrap().peers.insert(
+        PeerId([2; 32]),
+        PeerStateSyncInfo {
+            lowest: 0,
+            ..pruned_peer
+        },
+    );
+    event_loop.maybe_start_checkpoint_summary_sync_task();
+    assert!(event_loop.sync_checkpoint_summaries_task.is_some());
+}
+
+/// A pruning peer keeps the summary just below its lowest available checkpoint, and below that
+/// one only genesis and end-of-epoch summaries, which summary sync does not ask it for.
+#[test]
+fn peer_has_summaries_from_just_below_its_lowest_available_checkpoint() {
+    let pruned = PeerStateSyncInfo {
+        genesis_checkpoint_digest: CheckpointDigest::default(),
+        on_same_chain_as_us: true,
+        height: 20,
+        lowest: 10,
+    };
+    assert!(!pruned.has_summary(8));
+    assert!(pruned.has_summary(9));
+    assert!(pruned.has_summary(10));
+    assert!(pruned.has_summary(20));
+    assert!(!pruned.has_summary(21));
+
+    let unpruned = PeerStateSyncInfo {
+        lowest: 0,
+        ..pruned
+    };
+    assert!(unpruned.has_summary(0));
 }
 
 #[tokio::test]

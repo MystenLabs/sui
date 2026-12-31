@@ -115,14 +115,19 @@ impl StateReader {
         Ok(Some((high, recorded)))
     }
 
-    /// One past the sequence number of the last transaction in `checkpoint`. Fails with
-    /// `INTERNAL` if the checkpoint's summary is not in the store: pruning never deletes
-    /// summaries, and every checkpoint looked up is between the floor and the indexed tip.
-    pub(super) fn transactions_end(&self, checkpoint: u64) -> Result<u64> {
-        self.inner()
-            .get_checkpoint_by_sequence_number(checkpoint)
-            .map(|summary| summary.data().network_total_transactions)
-            .ok_or_else(|| storage_error(format!("missing the summary of checkpoint {checkpoint}")))
+    /// One past the sequence number of the last transaction in `checkpoint`, or `None` if its
+    /// summary is gone because pruning raised the floor past `checkpoint` after the listing read
+    /// it. Fails with `INTERNAL` if the summary of a checkpoint at or above the floor is missing.
+    pub(super) fn transactions_end(&self, checkpoint: u64) -> Result<Option<u64>> {
+        if let Some(summary) = self.inner().get_checkpoint_by_sequence_number(checkpoint) {
+            return Ok(Some(summary.data().network_total_transactions));
+        }
+        if checkpoint < self.inner().get_lowest_available_checkpoint()? {
+            return Ok(None);
+        }
+        Err(storage_error(format!(
+            "missing the summary of checkpoint {checkpoint}"
+        )))
     }
 
     /// The sequence number of the last transaction before `before` that changed `object_id`,
