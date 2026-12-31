@@ -1600,7 +1600,9 @@ impl SuiClientCommands {
                     }
                 };
                 request_tokens_from_faucet(address, url).await?;
-                let _ = context.cache_chain_id().await?;
+                if let Err(err) = context.cache_chain_id().await {
+                    eprintln!("Warning: faucet request succeeded, but chain ID cache refresh failed: {err}");
+                }
                 SuiClientCommandResult::NoOutput
             }
             SuiClientCommands::ChainIdentifier { format } => {
