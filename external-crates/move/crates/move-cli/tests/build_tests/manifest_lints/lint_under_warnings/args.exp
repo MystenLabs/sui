@@ -1,3 +1,6 @@
 Command `build`:
-Error: invalid diagnostic filter names in Move.toml:
-  [warnings] "abort_without_constant": lint filter; use [lints]
+Error: invalid diagnostic filter names in Move.toml
+  ┌─ Move.toml:9:1
+  │
+9 │ abort_without_constant = "deny"
+  │ ^^^^^^^^^^^^^^^^^^^^^^ [warnings] "abort_without_constant": lint filter; use [lints]

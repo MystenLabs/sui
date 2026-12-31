@@ -1,14 +1,33 @@
 Command `build --no-lint`:
-Error: invalid diagnostic filter names in Move.toml:
-  [warnings] "abort_without_constant": lint filter; use [lints]
-  [warnings] "bad\n\"warning": unknown compiler warning filter
-  [warnings.build] "not_a_warning": unknown compiler warning filter
-  [warnings.build] "unneeded_return": lint filter; use [lints.build]
-  [warnings.test] "abort_without_constant": lint filter; use [lints.test]
-  [warnings.test] "unknown_test_warning": unknown compiler warning filter
-  [lints] "unknown_base_lint": unknown lint filter
-  [lints] "unused_variable": compiler warning filter; use [warnings]
-  [lints.build] "deprecated_usage": compiler warning filter; use [warnings.build]
-  [lints.build] "not_a_lint": unknown lint filter
-  [lints.test] "test_unknown_lint": unknown lint filter
-  [lints.test] "unused_const": compiler warning filter; use [warnings.test]
+Error: invalid diagnostic filter names in Move.toml
+   ┌─ Move.toml:10:1
+   │
+10 │ abort_without_constant = "deny"
+   │ ^^^^^^^^^^^^^^^^^^^^^^ [warnings] "abort_without_constant": lint filter; use [lints]
+11 │ "bad\n\"warning" = "warn"
+   │ ^^^^^^^^^^^^^^^^ [warnings] "bad\n\"warning": unknown compiler warning filter
+   ·
+14 │ not_a_warning = "warn"
+   │ ^^^^^^^^^^^^^ [warnings.build] "not_a_warning": unknown compiler warning filter
+15 │ unneeded_return = "allow"
+   │ ^^^^^^^^^^^^^^^ [warnings.build] "unneeded_return": lint filter; use [lints.build]
+   ·
+18 │ abort_without_constant = "warn"
+   │ ^^^^^^^^^^^^^^^^^^^^^^ [warnings.test] "abort_without_constant": lint filter; use [lints.test]
+19 │ unknown_test_warning = "allow"
+   │ ^^^^^^^^^^^^^^^^^^^^ [warnings.test] "unknown_test_warning": unknown compiler warning filter
+   ·
+23 │ unused_variable = "deny"
+   │ ^^^^^^^^^^^^^^^ [lints] "unused_variable": compiler warning filter; use [warnings]
+24 │ unknown_base_lint = "allow"
+   │ ^^^^^^^^^^^^^^^^^ [lints] "unknown_base_lint": unknown lint filter
+   ·
+27 │ not_a_lint = "warn"
+   │ ^^^^^^^^^^ [lints.build] "not_a_lint": unknown lint filter
+28 │ deprecated_usage = "deny"
+   │ ^^^^^^^^^^^^^^^^ [lints.build] "deprecated_usage": compiler warning filter; use [warnings.build]
+   ·
+31 │ test_unknown_lint = "allow"
+   │ ^^^^^^^^^^^^^^^^^ [lints.test] "test_unknown_lint": unknown lint filter
+32 │ unused_const = "warn"
+   │ ^^^^^^^^^^^^ [lints.test] "unused_const": compiler warning filter; use [warnings.test]
