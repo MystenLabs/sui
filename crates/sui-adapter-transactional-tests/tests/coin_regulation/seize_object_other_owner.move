@@ -9,7 +9,6 @@
 module test::regulated_coin;
 
 use sui::balance;
-use sui::coin::Coin;
 use sui::coin_registry;
 
 public struct REGULATED_COIN has drop {}
@@ -43,10 +42,6 @@ public fun new_vault(ctx: &mut TxContext) {
 
 public fun new_shared_vault(ctx: &mut TxContext) {
     transfer::share_object(Vault { id: object::new(ctx) });
-}
-
-public fun fund(vault: &Vault, coin: Coin<REGULATED_COIN>) {
-    coin.send_funds(vault.id.to_address());
 }
 
 public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
@@ -94,3 +89,9 @@ public fun withdraw_to(vault: &mut Vault, amount: u64, recipient: address) {
 //> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(2));
 
 //# create-checkpoint
+
+// Signing rejects the frozen shared object as an input, even beside its own seize.
+//# programmable --sender A --inputs seize<sui::balance::Balance<test::regulated_coin::REGULATED_COIN>>(10,@shared,object(9,1)) object(9,1) object(4,0) 10 @A
+//> 0: sui::balance::redeem_funds<test::regulated_coin::REGULATED_COIN>(Input(0));
+//> 1: sui::balance::send_funds<test::regulated_coin::REGULATED_COIN>(Result(0), Input(4));
+//> test::regulated_coin::withdraw_to(Input(2), Input(3), Input(4))
