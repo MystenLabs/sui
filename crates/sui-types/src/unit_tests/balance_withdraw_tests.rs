@@ -8,16 +8,13 @@ use sui_protocol_config::ProtocolConfig;
 
 use crate::{
     accumulator_root::AccumulatorValue,
-    base_types::{
-        EpochId, MoveObjectType, ObjectID, SequenceNumber, SuiAddress, random_object_ref,
-    },
+    base_types::{EpochId, ObjectID, SequenceNumber, SuiAddress, random_object_ref},
     coin_regulation::SeizeAuth,
     coin_reservation::{CoinReservationResolverTrait, ParsedObjectRefWithdrawal},
-    digests::{ChainIdentifier, CheckpointDigest, TransactionDigest},
+    digests::{ChainIdentifier, CheckpointDigest},
     error::UserInputResult,
     gas_coin::GAS,
-    id::UID,
-    object::{MoveObject, Object, Owner},
+    object::{Object, Owner},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
         CallArg, FundsWithdrawalArg, GasData, InputObjectKind, InputObjects, ObjectArg,
@@ -596,37 +593,7 @@ fn seize_tx(sender: SuiAddress, seizes: &[(SuiAddress, &Object)]) -> Transaction
 const SEIZE_EPOCH: EpochId = 1;
 
 fn seize_auth_object(coin_type: TypeTag, frozen: SuiAddress, owner: SuiAddress) -> Object {
-    seize_auth_object_at(coin_type, frozen, owner, 0)
-}
-
-fn seize_auth_object_at(
-    coin_type: TypeTag,
-    frozen: SuiAddress,
-    owner: SuiAddress,
-    frozen_epoch: EpochId,
-) -> Object {
-    let id = ObjectID::random();
-    let contents = bcs::to_bytes(&SeizeAuth {
-        id: UID::new(id),
-        frozen_address: frozen,
-        frozen_epoch,
-    })
-    .unwrap();
-    let object = unsafe {
-        MoveObject::new_from_execution_with_limit(
-            MoveObjectType::from(SeizeAuth::type_(coin_type)),
-            false,
-            SequenceNumber::from_u64(1),
-            contents,
-            256,
-        )
-    }
-    .unwrap();
-    Object::new_move(
-        object,
-        Owner::AddressOwner(owner),
-        TransactionDigest::genesis_marker(),
-    )
+    SeizeAuth::object_for_testing(coin_type, frozen, 0, Owner::AddressOwner(owner))
 }
 
 fn owned_inputs(objects: &[&Object]) -> InputObjects {
@@ -847,7 +814,8 @@ fn test_check_seize_auth_inputs_allows_gas_withdrawals() {
 fn test_check_seize_auth_inputs_requires_later_epoch() {
     let sender = SuiAddress::random_for_testing_only();
     let frozen = SuiAddress::random_for_testing_only();
-    let auth = seize_auth_object_at(GAS::type_tag(), frozen, sender, 5);
+    let auth =
+        SeizeAuth::object_for_testing(GAS::type_tag(), frozen, 5, Owner::AddressOwner(sender));
     let tx = seize_tx(sender, &[(frozen, &auth)]);
     let inputs = owned_inputs(&[&auth]);
 

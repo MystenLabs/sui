@@ -19,4 +19,4 @@ sui-execution.workspace = true
 fastcrypto-zkp.workspace = true
 
 [dev-dependencies]
-bcs.workspace = true
+sui-types = { workspace = true, features = ["testing"] }

@@ -119,6 +119,41 @@ impl SeizeAuth {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl SeizeAuth {
+    /// A `SeizeAuth<coin_type>` object owned by `owner`, for a freeze of `frozen_address` in
+    /// `frozen_epoch`.
+    pub fn object_for_testing(
+        coin_type: TypeTag,
+        frozen_address: SuiAddress,
+        frozen_epoch: EpochId,
+        owner: Owner,
+    ) -> Object {
+        let contents = bcs::to_bytes(&Self {
+            id: UID::new(ObjectID::random()),
+            frozen_address,
+            frozen_epoch,
+        })
+        .unwrap();
+        // A SeizeAuth has no `store` ability, so it has no public transfer.
+        let object = unsafe {
+            crate::object::MoveObject::new_from_execution_with_limit(
+                Self::type_(coin_type).into(),
+                false,
+                crate::object::OBJECT_START_VERSION,
+                contents,
+                256,
+            )
+        }
+        .unwrap();
+        Object::new_move(
+            object,
+            owner,
+            crate::digests::TransactionDigest::genesis_marker(),
+        )
+    }
+}
+
 /// The `type_name::with_defining_ids` string of `coin_type`, as errors name coin types.
 pub fn coin_type_name(coin_type: &TypeTag) -> String {
     coin_type.to_canonical_string(/* with_prefix */ false)

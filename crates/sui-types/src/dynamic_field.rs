@@ -428,6 +428,31 @@ where
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl<ParentID, K> DynamicFieldKey<ParentID, K>
+where
+    ParentID: Into<SuiAddress> + Into<ObjectID> + Copy,
+    K: Serialize + fmt::Debug,
+{
+    /// The field object holding `value` at `version`, owned by the parent.
+    pub fn into_object_for_testing<V>(self, value: V, version: SequenceNumber) -> Object
+    where
+        V: Serialize + DeserializeOwned + MoveTypeTagTrait,
+    {
+        let parent: SuiAddress = self.0.into();
+        let field = self
+            .into_field(value)
+            .unwrap()
+            .into_move_object_unsafe_for_testing(version)
+            .unwrap();
+        Object::new_move(
+            field,
+            crate::object::Owner::ObjectOwner(parent),
+            crate::digests::TransactionDigest::genesis_marker(),
+        )
+    }
+}
+
 /// A DynamicField is a `Field<K, V>` object, that is, the value that would be stored in the field object.
 pub struct DynamicField<K, V>(Field<K, V>, TypeTag);
 
