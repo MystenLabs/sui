@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, extensions, devnet]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 permissions:
   contents: read
@@ -63,7 +63,7 @@ jobs:
       contents: read
       id-token: write # OIDC token to assume the sccache role on trusted refs
     needs: [diff, rustfmt, clippy]
-    if: needs.diff.outputs.isRust == 'true'
+    if: needs.diff.outputs.isRust == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'run-ci'))
     timeout-minutes: 45
     env:
       # Tests written with #[sim_test] are often flaky if run as #[tokio::test] - this var
@@ -102,12 +102,11 @@ jobs:
     name: external-crates-test
     needs: diff
     if: needs.diff.outputs.isRust == 'false'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         os:
           - [ubuntu-ghcloud]
-          - [windows-ghcloud]
       fail-fast: false
     steps:
       - run: 'echo "No build required" '
