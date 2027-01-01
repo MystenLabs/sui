@@ -118,6 +118,7 @@ pub struct ConfigBuilder<R = OsRng> {
     additional_objects: Vec<Object>,
     jwk_fetch_interval: Option<Duration>,
     num_unpruned_validators: Option<usize>,
+    disable_validator_object_pruning: bool,
     authority_overload_config: Option<AuthorityOverloadConfig>,
     consensus_transaction_pool_config: Option<ConsensusTransactionPoolConfig>,
     execution_cache_config: Option<ExecutionCacheConfig>,
@@ -166,6 +167,7 @@ impl ConfigBuilder {
             additional_objects: vec![],
             jwk_fetch_interval: None,
             num_unpruned_validators: None,
+            disable_validator_object_pruning: false,
             authority_overload_config: None,
             consensus_transaction_pool_config: None,
             execution_cache_config: None,
@@ -236,6 +238,11 @@ impl<R> ConfigBuilder<R> {
 
     pub fn with_num_unpruned_validators(mut self, n: usize) -> Self {
         self.num_unpruned_validators = Some(n);
+        self
+    }
+
+    pub fn with_disable_validator_object_pruning(mut self) -> Self {
+        self.disable_validator_object_pruning = true;
         self
     }
 
@@ -414,6 +421,7 @@ impl<R> ConfigBuilder<R> {
             reference_gas_price: self.reference_gas_price,
             additional_objects: self.additional_objects,
             num_unpruned_validators: self.num_unpruned_validators,
+            disable_validator_object_pruning: self.disable_validator_object_pruning,
             jwk_fetch_interval: self.jwk_fetch_interval,
             authority_overload_config: self.authority_overload_config,
             consensus_transaction_pool_config: self.consensus_transaction_pool_config,
@@ -735,6 +743,9 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
                     && idx < num_unpruned_validators
                 {
                     builder = builder.with_unpruned_checkpoints();
+                }
+                if self.disable_validator_object_pruning {
+                    builder = builder.with_disable_object_pruning();
                 }
                 if let Some(peer_deny_sync_cb) = &self.peer_deny_sync_config {
                     let this_authority: AuthorityName = validator.key_pair.public().into();
