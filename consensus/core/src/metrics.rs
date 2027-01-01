@@ -150,6 +150,8 @@ pub(crate) struct NodeMetrics {
     pub(crate) blocks_pruned_on_commit: IntCounterVec,
     pub(crate) block_sync_service_read_blocks_count: IntCounter,
     pub(crate) commit_observer_last_recovered_commit_index: IntGauge,
+    pub(crate) commit_output_queued_bytes: IntGauge,
+    pub(crate) commit_output_queued_without_blocks: IntCounter,
     pub(crate) core_add_blocks_batch_size: Histogram,
     pub(crate) core_check_block_refs_batch_size: Histogram,
     pub(crate) core_lock_dequeued: IntCounter,
@@ -416,6 +418,16 @@ impl NodeMetrics {
             commit_observer_last_recovered_commit_index: register_int_gauge_with_registry!(
                 "commit_observer_last_recovered_commit_index",
                 "The last commit index recovered by the commit observer",
+                registry,
+            ).unwrap(),
+            commit_output_queued_bytes: register_int_gauge_with_registry!(
+                "commit_output_queued_bytes",
+                "Size of serialized blocks held in memory by commits waiting for the commit consumer",
+                registry,
+            ).unwrap(),
+            commit_output_queued_without_blocks: register_int_counter_with_registry!(
+                "commit_output_queued_without_blocks",
+                "Number of commits queued for the commit consumer without blocks, because the queue was over its size limit",
                 registry,
             ).unwrap(),
             core_add_blocks_batch_size: register_histogram_with_registry!(

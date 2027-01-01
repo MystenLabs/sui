@@ -4,19 +4,18 @@
 use std::{sync::Arc, time::Duration};
 
 use consensus_core::{
-    CommitFinalizer, CommittedSubDag, Context, DagBuilder, DagState, Linearizer, MemStore,
-    NoopBlockVerifier, TransactionVoteTracker,
+    CommitFinalizer, CommitReceiver, CommitSender, CommittedSubDag, Context, DagBuilder, DagState,
+    Linearizer, MemStore, NoopBlockVerifier, TransactionVoteTracker, commit_channel,
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use mysten_metrics::monitored_mpsc;
 use parking_lot::{Mutex, RwLock};
 
 // The fixture and helper functions are adapted from consensus/core/src/commit_finalizer.rs tests.
 struct BenchFixture {
     context: Arc<Context>,
     dag_state: Arc<RwLock<DagState>>,
-    _commit_sender: monitored_mpsc::UnboundedSender<CommittedSubDag>,
-    _commit_receiver: monitored_mpsc::UnboundedReceiver<CommittedSubDag>,
+    _commit_sender: CommitSender,
+    _commit_receiver: CommitReceiver,
     linearizer: Linearizer,
     transaction_vote_tracker: TransactionVoteTracker,
     commit_finalizer: CommitFinalizer,
@@ -38,8 +37,7 @@ impl BenchFixture {
             Arc::new(NoopBlockVerifier {}),
             dag_state.clone(),
         );
-        let (commit_sender, _commit_receiver) =
-            monitored_mpsc::unbounded_channel("consensus_commit_output");
+        let (commit_sender, _commit_receiver) = commit_channel("consensus_commit_output");
         let commit_finalizer = CommitFinalizer::new(
             context.clone(),
             dag_state.clone(),

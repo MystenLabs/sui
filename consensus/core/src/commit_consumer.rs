@@ -1,22 +1,235 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 use consensus_config::Stake;
 use consensus_types::block::Round;
 use mysten_metrics::monitored_mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use parking_lot::Mutex;
-use tokio::sync::{SetOnce, watch};
-use tracing::debug;
+use tokio::{
+    sync::{SetOnce, watch},
+    task::JoinHandle,
+};
+use tracing::{debug, info};
 
-use crate::{CommitIndex, CommittedSubDag};
+use crate::{
+    CommitIndex, CommittedSubDag,
+    block::VerifiedBlock,
+    commit::load_commit_blocks_from_store,
+    context::Context,
+    error::{ConsensusError, ConsensusResult},
+    storage::Store,
+    task::spawn_blocking_join_error,
+};
+
+/// Creates the queue of finalized commits between consensus and the commit consumer.
+pub fn commit_channel(name: &str) -> (CommitSender, CommitReceiver) {
+    let (sender, receiver) = unbounded_channel(name);
+    (
+        CommitSender {
+            sender,
+            queued_bytes: Arc::new(AtomicU64::new(0)),
+        },
+        CommitReceiver {
+            receiver,
+            loading: None,
+            stopped: false,
+        },
+    )
+}
+
+enum QueuedCommit {
+    InMemory {
+        commit: CommittedSubDag,
+        _queued_bytes: QueuedBytes,
+    },
+    Stored(StoredCommit),
+}
+
+/// A queued commit whose blocks are only in the store.
+struct StoredCommit {
+    /// This commit has an empty list of blocks. `CommitReceiver::recv()` fills it from the store.
+    commit: CommittedSubDag,
+    /// This reference is weak so that queued commits do not keep the store open after consensus
+    /// stops.
+    store: Weak<dyn Store>,
+}
+
+/// A commit whose blocks are being read from the store.
+struct LoadingCommit {
+    commit: CommittedSubDag,
+    read: JoinHandle<Vec<VerifiedBlock>>,
+}
+
+/// Accounts for the serialized blocks of one queued commit until it is dropped.
+struct QueuedBytes {
+    bytes: u64,
+    total: Arc<AtomicU64>,
+    context: Arc<Context>,
+}
+
+impl QueuedBytes {
+    /// Takes over `bytes` that the caller has already added to `total`.
+    fn reserved(bytes: u64, total: Arc<AtomicU64>, context: Arc<Context>) -> Self {
+        context
+            .metrics
+            .node_metrics
+            .commit_output_queued_bytes
+            .add(bytes as i64);
+        Self {
+            bytes,
+            total,
+            context,
+        }
+    }
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        // The gauge is reduced first, so that it does not exceed the limit when another commit
+        // reserves the released bytes.
+        self.context
+            .metrics
+            .node_metrics
+            .commit_output_queued_bytes
+            .sub(self.bytes as i64);
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Sends finalized commits to [`CommitReceiver`].
+#[derive(Clone)]
+pub struct CommitSender {
+    sender: UnboundedSender<QueuedCommit>,
+    queued_bytes: Arc<AtomicU64>,
+}
+
+impl CommitSender {
+    /// Queues a commit for the consumer. The commit and its blocks must already be persisted in
+    /// `store`, because the blocks are dropped from memory when the queue is over
+    /// `max_commit_output_queue_bytes`.
+    pub(crate) fn send(
+        &self,
+        mut commit: CommittedSubDag,
+        store: &Arc<dyn Store>,
+        context: &Arc<Context>,
+    ) -> ConsensusResult<()> {
+        let bytes = commit
+            .blocks
+            .iter()
+            .map(|block| block.serialized().len() as u64)
+            .sum::<u64>();
+        let max_bytes = context.parameters.max_commit_output_queue_bytes;
+        let reserved = self
+            .queued_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                queued
+                    .checked_add(bytes)
+                    .filter(|total| *total <= max_bytes)
+            })
+            .is_ok();
+        let queued = if reserved {
+            QueuedCommit::InMemory {
+                commit,
+                _queued_bytes: QueuedBytes::reserved(
+                    bytes,
+                    self.queued_bytes.clone(),
+                    context.clone(),
+                ),
+            }
+        } else {
+            context
+                .metrics
+                .node_metrics
+                .commit_output_queued_without_blocks
+                .inc();
+            commit.blocks = vec![];
+            QueuedCommit::Stored(StoredCommit {
+                commit,
+                store: Arc::downgrade(store),
+            })
+        };
+        self.sender
+            .send(queued)
+            .map_err(|_| ConsensusError::Shutdown)
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await
+    }
+}
+
+/// Receives finalized commits in commit order.
+pub struct CommitReceiver {
+    receiver: UnboundedReceiver<QueuedCommit>,
+    /// The commit whose blocks are being read from the store. It stays here until the read
+    /// completes, so that cancelling `recv()` neither loses the commit nor starts another read.
+    loading: Option<LoadingCommit>,
+    /// Set when a commit cannot be loaded because consensus has stopped. No later commit is
+    /// returned after that, so that commits are never returned out of order.
+    stopped: bool,
+}
+
+impl CommitReceiver {
+    /// Returns the next commit, or `None` when there are no more commits to receive because
+    /// consensus has stopped. Commits that were not received are replayed after restart.
+    /// This method is cancel safe. It must be called within a Tokio runtime, because it reads
+    /// blocks from the store on the blocking thread pool.
+    pub async fn recv(&mut self) -> Option<CommittedSubDag> {
+        if self.stopped {
+            return None;
+        }
+        if self.loading.is_none() {
+            let stored = match self.receiver.recv().await? {
+                QueuedCommit::InMemory { commit, .. } => return Some(commit),
+                QueuedCommit::Stored(stored) => stored,
+            };
+            let commit_ref = stored.commit.commit_ref;
+            let Some(store) = stored.store.upgrade() else {
+                info!("Consensus stopped before the blocks of commit {commit_ref} were read");
+                self.stopped = true;
+                return None;
+            };
+            let read = tokio::task::spawn_blocking(move || {
+                let commit = store
+                    .scan_commits((commit_ref.index..=commit_ref.index).into())
+                    .expect("Scanning commits should not fail")
+                    .pop()
+                    .expect("Queued commit must be persisted");
+                assert_eq!(commit.reference(), commit_ref);
+                load_commit_blocks_from_store(store.as_ref(), &commit)
+            });
+            self.loading = Some(LoadingCommit {
+                commit: stored.commit,
+                read,
+            });
+        }
+
+        let result = (&mut self.loading.as_mut()?.read).await;
+        let LoadingCommit { mut commit, .. } = self.loading.take()?;
+        match result {
+            Ok(blocks) => {
+                commit.blocks = blocks;
+                Some(commit)
+            }
+            Err(error) => {
+                spawn_blocking_join_error(error);
+                self.stopped = true;
+                None
+            }
+        }
+    }
+}
 
 /// Arguments from commit consumer to this consensus instance.
 #[derive(Clone)]
 pub struct CommitConsumerArgs {
     pub(crate) replay_mode: ReplayMode,
-    pub(crate) commit_sender: UnboundedSender<CommittedSubDag>,
+    pub(crate) commit_sender: CommitSender,
     monitor: Arc<ConsumerMonitor>,
 }
 
@@ -44,7 +257,7 @@ impl CommitConsumerArgs {
     pub fn new(
         replay_after_commit_index: CommitIndex,
         consumer_last_processed_commit_index: CommitIndex,
-    ) -> (Self, UnboundedReceiver<CommittedSubDag>) {
+    ) -> (Self, CommitReceiver) {
         Self::new_with_replay_mode(ReplayMode::FromWatermark {
             replay_after_commit_index,
             consumer_last_processed_commit_index,
@@ -75,11 +288,11 @@ impl CommitConsumerArgs {
     /// progress without accessing storage.
     /// Startup panics if the consumer closes while recovery is waiting for an
     /// application acknowledgement.
-    pub fn new_with_full_replay() -> (Self, UnboundedReceiver<CommittedSubDag>) {
+    pub fn new_with_full_replay() -> (Self, CommitReceiver) {
         Self::new_with_replay_mode(ReplayMode::FullEpochPaced)
     }
 
-    fn new_with_replay_mode(replay_mode: ReplayMode) -> (Self, UnboundedReceiver<CommittedSubDag>) {
+    fn new_with_replay_mode(replay_mode: ReplayMode) -> (Self, CommitReceiver) {
         let (replay_after_commit_index, replay_target) = match replay_mode {
             ReplayMode::FromWatermark {
                 replay_after_commit_index,
@@ -90,7 +303,7 @@ impl CommitConsumerArgs {
             ),
             ReplayMode::FullEpochPaced => (0, None),
         };
-        let (commit_sender, commit_receiver) = unbounded_channel("consensus_commit_output");
+        let (commit_sender, commit_receiver) = commit_channel("consensus_commit_output");
         let monitor = Arc::new(ConsumerMonitor::new(
             replay_after_commit_index,
             replay_target,
@@ -275,10 +488,15 @@ impl ConsumerMonitor {
 mod test {
     use std::time::Duration;
 
+    use futures::FutureExt as _;
     use rstest::rstest;
     use tokio::time::timeout;
 
     use super::*;
+    use crate::{
+        storage::{WriteBatch, mem_store::MemStore},
+        test_dag_builder::DagBuilder,
+    };
 
     #[tokio::test]
     async fn test_consumer_monitor() {
@@ -459,5 +677,141 @@ mod test {
         // Peer progress does not notify the committed head or handled commit subscribers.
         assert!(!committed.has_changed().unwrap());
         assert!(!handled.has_changed().unwrap());
+    }
+
+    fn queue_fixture(
+        max_queued_commits: u64,
+    ) -> (
+        Arc<Context>,
+        Arc<dyn Store>,
+        Vec<CommittedSubDag>,
+        CommitSender,
+        CommitReceiver,
+    ) {
+        let mut context = Context::new_for_test(4).0;
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let mut builder = DagBuilder::new(Arc::new(context.clone()));
+        builder.layers(1..=8).build();
+        let (commits, trusted_commits): (Vec<_>, Vec<_>) =
+            builder.get_sub_dag_and_commits(2..=6).into_iter().unzip();
+        store
+            .write(
+                WriteBatch::default()
+                    .blocks(builder.all_blocks())
+                    .commits(trusted_commits),
+            )
+            .unwrap();
+        let max_commit_bytes = commits.iter().map(serialized_bytes).max().unwrap();
+        context.parameters.max_commit_output_queue_bytes = max_queued_commits * max_commit_bytes;
+        let (sender, receiver) = commit_channel("test_commit_output");
+        (Arc::new(context), store, commits, sender, receiver)
+    }
+
+    fn serialized_bytes(commit: &CommittedSubDag) -> u64 {
+        commit
+            .blocks
+            .iter()
+            .map(|block| block.serialized().len() as u64)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn test_commit_queue_limits_bytes_and_preserves_commits() {
+        let (context, store, commits, sender, mut receiver) = queue_fixture(2);
+        let metrics = &context.metrics.node_metrics;
+        let limit = context.parameters.max_commit_output_queue_bytes;
+
+        for commit in &commits {
+            sender.send(commit.clone(), &store, &context).unwrap();
+            assert!(sender.queued_bytes.load(Ordering::Relaxed) <= limit);
+        }
+        assert!(metrics.commit_output_queued_without_blocks.get() > 0);
+        assert!(metrics.commit_output_queued_bytes.get() > 0);
+
+        for commit in &commits {
+            assert_eq!(receiver.recv().await.as_ref(), Some(commit));
+        }
+        assert_eq!(sender.queued_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.commit_output_queued_bytes.get(), 0);
+
+        let queued_without_blocks = metrics.commit_output_queued_without_blocks.get();
+        sender.send(commits[0].clone(), &store, &context).unwrap();
+        assert_eq!(
+            metrics.commit_output_queued_without_blocks.get(),
+            queued_without_blocks
+        );
+        drop(receiver);
+        assert_eq!(sender.queued_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_commit_over_queue_limit_is_queued_without_blocks() {
+        let (context, store, commits, sender, mut receiver) = queue_fixture(0);
+        assert!(!commits[0].blocks.is_empty());
+        sender.send(commits[0].clone(), &store, &context).unwrap();
+
+        let Some(QueuedCommit::Stored(stored)) = receiver.receiver.recv().await else {
+            panic!("Commit over the limit must be queued without blocks");
+        };
+        assert_eq!(stored.commit.commit_ref, commits[0].commit_ref);
+        assert!(stored.commit.blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_commit_receiver_cancelled_read_keeps_commit() {
+        let (context, store, commits, sender, mut receiver) = queue_fixture(0);
+        for commit in &commits {
+            sender.send(commit.clone(), &store, &context).unwrap();
+        }
+
+        // Start the first read on a runtime whose only blocking thread is occupied, so that the
+        // read cannot complete before `recv()` is cancelled.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let runtime_handle = runtime.handle().clone();
+        let blocker = runtime_handle.spawn_blocking(move || blocked.recv());
+        let entered = runtime_handle.enter();
+        assert!(receiver.recv().now_or_never().is_none());
+        drop(entered);
+        assert!(receiver.loading.is_some());
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+
+        for commit in &commits {
+            assert_eq!(receiver.recv().await.as_ref(), Some(commit));
+        }
+        runtime.shutdown_background();
+    }
+
+    #[tokio::test]
+    async fn test_commit_receiver_ends_when_read_is_cancelled_by_shutdown() {
+        let (context, store, commits, sender, mut receiver) = queue_fixture(0);
+        for commit in &commits {
+            sender.send(commit.clone(), &store, &context).unwrap();
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let entered = runtime_handle.enter();
+        assert!(receiver.recv().await.is_none());
+        drop(entered);
+
+        // The later commits can be read on the live runtime, but must not be returned.
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_commit_receiver_ends_when_store_is_closed() {
+        let (context, store, commits, sender, mut receiver) = queue_fixture(0);
+        sender.send(commits[0].clone(), &store, &context).unwrap();
+        drop(store);
+        assert!(receiver.recv().await.is_none());
+        assert!(receiver.recv().await.is_none());
     }
 }

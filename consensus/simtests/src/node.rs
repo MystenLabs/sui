@@ -13,13 +13,13 @@ use consensus_config::{
     AuthorityIndex, Committee, ConsensusProtocolConfig, NetworkKeyPair, Parameters, ProtocolKeyPair,
 };
 use consensus_core::{
-    Clock, CommitConsumerArgs, CommittedSubDag, ConsensusAuthority, ConsumerMonitor, NetworkType,
-    TransactionClient, TransactionVerifier, storage::rocksdb_store::RocksDBStore, to_socket_addr,
+    Clock, CommitConsumerArgs, CommitReceiver, CommittedSubDag, ConsensusAuthority,
+    ConsumerMonitor, NetworkType, TransactionClient, TransactionVerifier,
+    storage::rocksdb_store::RocksDBStore, to_socket_addr,
 };
 use consensus_types::block::BlockTimestampMs;
 use mysten_common::random_util::TempDir;
-use mysten_metrics::monitored_mpsc::UnboundedReceiver;
-use mysten_metrics::monitored_mpsc::unbounded_channel;
+use mysten_metrics::monitored_mpsc::{UnboundedReceiver, unbounded_channel};
 use parking_lot::Mutex;
 use prometheus::Registry;
 use tracing::{info, trace};
@@ -205,7 +205,7 @@ pub(crate) struct AuthorityNodeInner {
     handle: Option<NodeHandle>,
     cancel_sender: Option<tokio::sync::watch::Sender<bool>>,
     consensus_authority: Option<ConsensusAuthority>,
-    commit_receiver: ArcSwapOption<UnboundedReceiver<CommittedSubDag>>,
+    commit_receiver: ArcSwapOption<CommitReceiver>,
     consumer_monitor: Arc<ConsumerMonitor>,
 }
 
@@ -354,7 +354,7 @@ impl AuthorityNodeInner {
         }
     }
 
-    pub fn take_commit_receiver(&self) -> UnboundedReceiver<CommittedSubDag> {
+    pub fn take_commit_receiver(&self) -> CommitReceiver {
         if let Some(commit_receiver) = self.commit_receiver.swap(None) {
             let Ok(commit_receiver) = Arc::try_unwrap(commit_receiver) else {
                 panic!("commit receiver still in use");

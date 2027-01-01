@@ -28,7 +28,8 @@ use crate::{
 ///   gets subdags for each leader via the commit interpreter (linearizer)
 /// - The committed subdags are sent as consensus output via an unbounded tokio channel.
 ///
-/// Live output has no flow control; consensus backpressure is applied earlier at consensus
+/// Live output has no flow control, but the blocks held in memory by the output queue are limited
+/// by `max_commit_output_queue_bytes`. Consensus backpressure is applied earlier at consensus
 /// input level and on commit sync. Full-epoch replay can optionally be paced by consumer
 /// acknowledgements during recovery.
 ///
@@ -389,15 +390,14 @@ impl CommitObserver {
 #[cfg(test)]
 mod tests {
     use consensus_types::block::BlockRef;
-    use mysten_metrics::monitored_mpsc::UnboundedReceiver;
     use parking_lot::RwLock;
     use rstest::rstest;
     use tokio::time::timeout;
 
     use super::*;
     use crate::{
-        CommitIndex, block_verifier::NoopBlockVerifier, context::Context, dag_state::DagState,
-        linearizer::median_timestamp_by_stake, storage::mem_store::MemStore,
+        CommitIndex, CommitReceiver, block_verifier::NoopBlockVerifier, context::Context,
+        dag_state::DagState, linearizer::median_timestamp_by_stake, storage::mem_store::MemStore,
         test_dag_builder::DagBuilder,
     };
 
@@ -669,10 +669,11 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_handle_commit() {
+    async fn test_handle_commit(#[values(0, 2000, u64::MAX)] max_commit_output_queue_bytes: u64) {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
-        let (context, _keys) = Context::new_for_test(num_authorities);
+        let (mut context, _keys) = Context::new_for_test(num_authorities);
+        context.parameters.max_commit_output_queue_bytes = max_commit_output_queue_bytes;
         let context = Arc::new(context);
 
         let mem_store = Arc::new(MemStore::new());
@@ -1100,7 +1101,7 @@ mod tests {
     }
 
     /// After receiving all expected subdags, ensure channel is empty
-    async fn verify_channel_empty(receiver: &mut UnboundedReceiver<CommittedSubDag>) {
+    async fn verify_channel_empty(receiver: &mut CommitReceiver) {
         if let Ok(Some(_)) = timeout(Duration::from_secs(1), receiver.recv()).await {
             panic!("Expected the consensus output channel to be empty, but found more subdags.")
         }

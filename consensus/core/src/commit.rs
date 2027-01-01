@@ -478,29 +478,30 @@ impl fmt::Debug for CommittedSubDag {
     }
 }
 
+/// Reads the blocks of a persisted commit, in the order they have in the commit.
+pub(crate) fn load_commit_blocks_from_store(
+    store: &dyn Store,
+    commit: &TrustedCommit,
+) -> Vec<VerifiedBlock> {
+    store
+        .read_blocks(commit.blocks())
+        .expect("We should have the block referenced in the commit data")
+        .into_iter()
+        .map(|block| block.expect("We should have the block referenced in the commit data"))
+        .collect()
+}
+
 // Recovers the full CommittedSubDag from block store, based on Commit.
 pub(crate) fn load_committed_subdag_from_store(
     store: &dyn Store,
     commit: TrustedCommit,
 ) -> CommittedSubDag {
-    let mut leader_block_idx = None;
-    let commit_blocks = store
-        .read_blocks(commit.blocks())
-        .expect("We should have the block referenced in the commit data");
-    let blocks = commit_blocks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, commit_block_opt)| {
-            let commit_block =
-                commit_block_opt.expect("We should have the block referenced in the commit data");
-            if commit_block.reference() == commit.leader() {
-                leader_block_idx = Some(idx);
-            }
-            commit_block
-        })
-        .collect::<Vec<_>>();
-    let leader_block_idx = leader_block_idx.expect("Leader block must be in the sub-dag");
-    let leader_block_ref = blocks[leader_block_idx].reference();
+    let blocks = load_commit_blocks_from_store(store, &commit);
+    let leader_block_ref = blocks
+        .iter()
+        .map(|block| block.reference())
+        .find(|block_ref| *block_ref == commit.leader())
+        .expect("Leader block must be in the sub-dag");
 
     let mut subdag = CommittedSubDag::new(
         leader_block_ref,

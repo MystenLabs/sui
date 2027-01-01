@@ -68,7 +68,10 @@ pub use block::{TestBlock, Transaction, VerifiedBlock};
 pub use commit::{
     CommitAPI, CommitDigest, CommitIndex, CommitRange, CommitRef, CommittedSubDag, TrustedCommit,
 };
-pub use commit_consumer::{CommitConsumerArgs, CommitProgress, ConsumerMonitor, PeerProgress};
+pub use commit_consumer::{
+    CommitConsumerArgs, CommitProgress, CommitReceiver, CommitSender, ConsumerMonitor,
+    PeerProgress, commit_channel,
+};
 pub use context::Clock;
 pub use metrics::Metrics;
 pub use network::RandomnessSignatureHandler;

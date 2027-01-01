@@ -754,7 +754,6 @@ mod tests {
         AuthorityIndex, ObserverParameters, Parameters, PeerRecord, local_committee_and_keys,
     };
     use mysten_metrics::RegistryService;
-    use mysten_metrics::monitored_mpsc::UnboundedReceiver;
     use prometheus::Registry;
     use rand::{SeedableRng, rngs::StdRng};
     use rstest::rstest;
@@ -764,7 +763,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        CommittedSubDag,
+        CommitIndex, CommitReceiver,
         block::{BlockAPI as _, GENESIS_ROUND},
         transaction::{NoopTransactionVerifier, Priority},
     };
@@ -1412,6 +1411,107 @@ mod tests {
         }
     }
 
+    /// Stalls the commit consumer of one authority while the committee keeps committing, and
+    /// checks that the blocks held by its commit output queue stay under the byte limit, and
+    /// that it then receives the same commits as an authority whose consumer kept up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_stalled_commit_consumer_queue_stays_under_byte_limit() {
+        telemetry_subscribers::init_for_testing();
+        let db_registry = Registry::new();
+        DBMetrics::init(RegistryService::new(db_registry));
+
+        const NUM_OF_AUTHORITIES: usize = 4;
+        const MAX_QUEUE_BYTES: u64 = 4 * 1024;
+        const NUM_COMMITS: CommitIndex = 60;
+        let (committee, keypairs) = local_committee_and_keys(0, [1; NUM_OF_AUTHORITIES].to_vec());
+        let protocol_config = ConsensusProtocolConfig::for_testing();
+        let temp_dirs = (0..NUM_OF_AUTHORITIES)
+            .map(|_| TempDir::new().unwrap())
+            .collect::<Vec<_>>();
+
+        let stalled_registry = Registry::new();
+        let mut authorities = vec![];
+        let mut commit_receivers = vec![];
+        for (index, _) in committee.authorities() {
+            let mut parameters = test_parameters(&temp_dirs[index.value()]);
+            parameters.max_commit_output_queue_bytes = MAX_QUEUE_BYTES;
+            let registry = if index.value() == 0 {
+                stalled_registry.clone()
+            } else {
+                Registry::new()
+            };
+            let (authority, commit_receiver) = make_authority_with_parameters(
+                index,
+                committee.clone(),
+                keypairs.clone(),
+                NetworkType::Tonic,
+                0,
+                protocol_config.clone(),
+                parameters,
+                registry,
+            )
+            .await;
+            authorities.push(authority);
+            commit_receivers.push(commit_receiver);
+        }
+        let mut stalled_receiver = commit_receivers.swap_remove(0);
+
+        let gauge = |name: &str| {
+            stalled_registry
+                .gather()
+                .iter()
+                .find(|family| family.name() == name)
+                .map(|family| {
+                    let metric = &family.get_metric()[0];
+                    if metric.get_gauge().has_value() {
+                        metric.get_gauge().value()
+                    } else {
+                        metric.get_counter().value()
+                    }
+                })
+                .unwrap_or_default()
+        };
+
+        let mut reference_commits = vec![];
+        let mut max_queued_bytes = 0.0_f64;
+        timeout(Duration::from_secs(60), async {
+            while reference_commits.len() < NUM_COMMITS as usize {
+                let commit = commit_receivers[0].recv().await.unwrap();
+                reference_commits.push(commit);
+                max_queued_bytes = max_queued_bytes.max(gauge("commit_output_queued_bytes"));
+            }
+        })
+        .await
+        .expect("Timed out waiting for commits");
+
+        assert!(max_queued_bytes <= MAX_QUEUE_BYTES as f64);
+        assert!(gauge("commit_output_queued_without_blocks") > 0.0);
+
+        for reference in &reference_commits {
+            let commit = timeout(Duration::from_secs(10), stalled_receiver.recv())
+                .await
+                .expect("Timed out waiting for a queued commit")
+                .unwrap();
+            assert_eq!(commit.commit_ref, reference.commit_ref);
+            assert_eq!(
+                commit
+                    .blocks
+                    .iter()
+                    .map(|b| b.reference())
+                    .collect::<Vec<_>>(),
+                reference
+                    .blocks
+                    .iter()
+                    .map(|b| b.reference())
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        for authority in authorities {
+            authority.stop().await;
+        }
+    }
+
     // TODO: create a fixture
     async fn make_authority(
         index: AuthorityIndex,
@@ -1421,7 +1521,7 @@ mod tests {
         network_type: NetworkType,
         boot_counter: u64,
         protocol_config: ConsensusProtocolConfig,
-    ) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
+    ) -> (ConsensusAuthority, CommitReceiver) {
         make_authority_with_observer_server(
             index,
             db_dir,
@@ -1444,24 +1544,50 @@ mod tests {
         boot_counter: u64,
         protocol_config: ConsensusProtocolConfig,
         observer_server_port: Option<u16>,
-    ) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
-        let registry = Registry::new();
-
-        // Cache less blocks to exercise commit sync.
-        let mut parameters = Parameters {
-            db_path: db_dir.path().to_path_buf(),
-            dag_state_cached_rounds: 5,
-            commit_sync_parallel_fetches: 2,
-            commit_sync_batch_size: 3,
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            ..Default::default()
-        };
+    ) -> (ConsensusAuthority, CommitReceiver) {
+        let mut parameters = test_parameters(db_dir);
 
         // Enable observer server if port is provided
         if let Some(port) = observer_server_port {
             parameters.observer.server_port = Some(port);
         }
 
+        make_authority_with_parameters(
+            index,
+            committee,
+            keypairs,
+            network_type,
+            boot_counter,
+            protocol_config,
+            parameters,
+            Registry::new(),
+        )
+        .await
+    }
+
+    fn test_parameters(db_dir: &TempDir) -> Parameters {
+        // Cache less blocks to exercise commit sync.
+        Parameters {
+            db_path: db_dir.path().to_path_buf(),
+            dag_state_cached_rounds: 5,
+            commit_sync_parallel_fetches: 2,
+            commit_sync_batch_size: 3,
+            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn make_authority_with_parameters(
+        index: AuthorityIndex,
+        committee: Committee,
+        keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
+        network_type: NetworkType,
+        boot_counter: u64,
+        protocol_config: ConsensusProtocolConfig,
+        parameters: Parameters,
+        registry: Registry,
+    ) -> (ConsensusAuthority, CommitReceiver) {
         let txn_verifier = NoopTransactionVerifier {};
 
         let protocol_keypair = keypairs[index].1.clone();

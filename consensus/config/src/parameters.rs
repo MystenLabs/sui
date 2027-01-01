@@ -105,6 +105,12 @@ pub struct Parameters {
     #[serde(default = "Parameters::default_commit_sync_probe_timeout")]
     pub commit_sync_probe_timeout: Duration,
 
+    /// Maximum total size of serialized blocks held in memory by the queue of finalized commits
+    /// waiting for the commit consumer. Commits over this limit are queued without their blocks,
+    /// and the blocks are read from the store when the consumer reaches the commit.
+    #[serde(default = "Parameters::default_max_commit_output_queue_bytes")]
+    pub max_commit_output_queue_bytes: u64,
+
     /// Tonic network settings.
     #[serde(default = "TonicParameters::default")]
     pub tonic: TonicParameters,
@@ -222,6 +228,15 @@ impl Parameters {
         // while keeping the total number of inflight fetches and unprocessed fetched commits limited.
         32
     }
+
+    pub(crate) fn default_max_commit_output_queue_bytes() -> u64 {
+        if cfg!(msim) {
+            // Exercise reading queued commits from store.
+            16 << 10
+        } else {
+            2 << 30
+        }
+    }
 }
 
 impl Default for Parameters {
@@ -245,6 +260,7 @@ impl Default for Parameters {
             commit_sync_batches_ahead: Parameters::default_commit_sync_batches_ahead(),
             commit_sync_request_timeout: Parameters::default_commit_sync_request_timeout(),
             commit_sync_probe_timeout: Parameters::default_commit_sync_probe_timeout(),
+            max_commit_output_queue_bytes: Parameters::default_max_commit_output_queue_bytes(),
             tonic: TonicParameters::default(),
             observer: ObserverParameters::default(),
             internal: InternalParameters::default(),

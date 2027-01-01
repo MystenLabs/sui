@@ -625,6 +625,13 @@ impl VerifiedBlock {
         }
     }
 
+    /// Creates VerifiedBlock from a verified SignedBlock and its serialized bytes received from
+    /// the network. The bytes are copied, because they can be a slice of a buffer that holds the
+    /// whole network response, and keeping the slice would keep that buffer in memory.
+    pub(crate) fn new_verified_from_network(signed_block: SignedBlock, serialized: &[u8]) -> Self {
+        Self::new_verified(signed_block, Bytes::copy_from_slice(serialized))
+    }
+
     /// This method is public for testing in other crates.
     pub fn new_for_test(block: Block) -> Self {
         // Use empty signature in test.
@@ -859,6 +866,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
+    use bytes::Bytes;
     use consensus_config::{
         AuthorityIndex, PqProtocolKeyPair, PqProtocolKeySignature, ProtocolKeyPair,
         ProtocolKeySignature,
@@ -867,7 +875,10 @@ mod tests {
     use rand::{SeedableRng as _, rngs::StdRng};
 
     use crate::{
-        block::{BlockAPI, SignedBlock, TestBlock, genesis_blocks, max_transaction_vote_targets},
+        block::{
+            BlockAPI, SignedBlock, TestBlock, VerifiedBlock, genesis_blocks,
+            max_transaction_vote_targets,
+        },
         context::Context,
         error::{ConsensusError, ConsensusResult},
     };
@@ -997,6 +1008,23 @@ mod tests {
         assert!(is_malformed(
             sign(1, &author_one_double_key).verify_signature(&context)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_block_from_network_releases_response_buffer() {
+        let expected = VerifiedBlock::new_for_test(TestBlock::new(10, 2).build());
+        let mut buffer = expected.serialized().to_vec();
+        buffer.resize(1 << 20, 0);
+        let response = Bytes::from(buffer);
+        let serialized = response.slice(..expected.serialized().len());
+        let signed_block: SignedBlock = bcs::from_bytes(&serialized).unwrap();
+
+        let block = VerifiedBlock::new_verified_from_network(signed_block, &serialized);
+        drop(serialized);
+
+        assert!(response.is_unique());
+        assert_eq!(block.serialized(), expected.serialized());
+        assert_eq!(block.reference(), expected.reference());
     }
 
     #[tokio::test]
