@@ -793,37 +793,45 @@ impl WritebackCache {
             .record_cache_request(request_type, "object_by_id");
         let entry = self.object_by_id_cache.get(object_id);
 
-        if cfg!(debug_assertions)
-            && let Some(entry) = &entry
-        {
-            // check that cache is coherent
-            let highest: Option<ObjectEntry> = self
-                .dirty
-                .objects
-                .get(object_id)
-                .and_then(|entry| entry.get_highest().map(|(_, o)| o.clone()))
-                .or_else(|| {
-                    let obj: Option<ObjectEntry> = self
-                        .store
-                        .get_latest_object_or_tombstone(*object_id)
-                        .unwrap()
-                        .map(|(_, o)| o.into());
-                    obj
-                });
-
-            let cache_entry = match &*entry.lock() {
-                LatestObjectCacheEntry::Object(_, entry) => Some(entry.clone()),
+        if cfg!(debug_assertions) && entry.is_some() {
+            // Debug builds check that the cache is coherent. Holding the dirty entry excludes
+            // `write_object_entry`, `move_version_from_dirty_to_cache` and the fills of
+            // `find_object_lt_or_eq_version`; `get_object_impl` fills rely on ticket expiry.
+            let dirty_entry = self.dirty.objects.entry(*object_id);
+            // The entry is fetched again under the dirty entry, since `entry` may have been
+            // evicted and replaced. It is read before the db, which can only lose a pruned
+            // tombstone while the dirty entry is held.
+            let current = self.object_by_id_cache.get(object_id);
+            let cache_entry = current.as_ref().map(|current| match &*current.lock() {
+                LatestObjectCacheEntry::Object(version, entry) => Some((*version, entry.clone())),
                 LatestObjectCacheEntry::NonExistent => None,
+            });
+            let dirty_highest = match &dirty_entry {
+                DashMapEntry::Occupied(occupied) => occupied.get().get_highest().cloned(),
+                DashMapEntry::Vacant(_) => None,
             };
+            // Versions are compared too: tombstones of different versions are equal entries.
+            let highest: Option<(SequenceNumber, ObjectEntry)> = dirty_highest.or_else(|| {
+                self.store
+                    .get_latest_object_or_tombstone(*object_id)
+                    .unwrap()
+                    .map(|(key, o)| (key.1, o.into()))
+            });
+            drop(dirty_entry);
 
             // If the cache entry is a tombstone, the db entry may be missing if it was pruned.
             let tombstone_possibly_pruned = highest.is_none()
                 && cache_entry
                     .as_ref()
-                    .map(|e| e.is_tombstone())
+                    .and_then(|e| e.as_ref())
+                    .map(|(_, e)| e.is_tombstone())
                     .unwrap_or(false);
 
-            if highest != cache_entry && !tombstone_possibly_pruned {
+            // An entry evicted since the lookup is not checked.
+            if let Some(cache_entry) = cache_entry
+                && highest != cache_entry
+                && !tombstone_possibly_pruned
+            {
                 tracing::error!(
                     ?highest,
                     ?cache_entry,
