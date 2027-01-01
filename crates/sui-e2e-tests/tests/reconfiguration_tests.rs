@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use fastcrypto::traits::KeyPair as _;
+use fastcrypto::traits::{KeyPair as _, ToFromBytes as _};
 use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
 use fastcrypto_pq::mldsa65::MLDSA65KeyPair;
 use futures::FutureExt;
@@ -11,8 +11,10 @@ use mysten_common::ZipDebugEqIteratorExt;
 use rand::rngs::OsRng;
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use sui_config::node::{PqNetworkKeyWithPath, SeedWithPath, WorkerKeyPair, WorkerKeyPairWithPath};
 use sui_core::authority::AuthorityStore;
@@ -780,6 +782,405 @@ mod p2p_pq_auth {
         wait_for_p2p_validator_connections(&test_cluster, &peer_ids, &[]).await;
         assert_p2p_liveness(&test_cluster).await;
     }
+}
+
+static TLS_PQ_AUTH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Consensus authenticates validators with the Network keys they have on record. Every
+/// validator registers the key of its `pq-network-key`, and from the next epoch on
+/// `tls_pq_auth_only` refuses every Ed25519 cert, so consensus makes progress only on the certs
+/// of the recorded keys.
+#[sim_test]
+async fn consensus_authenticates_with_network_keys_on_record() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_tls_pq_auth_for_testing(true);
+        config.set_consensus_pq_network_keys_for_testing(true);
+        config.set_tls_pq_auth_only_for_testing(TLS_PQ_AUTH_ONLY.load(Ordering::Relaxed));
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+        let seed = SeedWithPath::new([i as u8 + 1; 32]);
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    let mut registered = BTreeMap::new();
+    for validator in test_cluster.swarm.active_validators() {
+        let node = validator.get_node_handle().unwrap();
+        let seed = node.with(|node| pq_seed(&node.get_config().pq_network_key));
+        let (name, key) = register_pq_network_key(&test_cluster, &node, seed).await;
+        registered.insert(name, key);
+    }
+
+    TLS_PQ_AUTH_ONLY.store(true, Ordering::Relaxed);
+    test_cluster.trigger_reconfiguration().await;
+
+    for validator in test_cluster.swarm.active_validators() {
+        validator.get_node_handle().unwrap().with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert!(epoch_store.protocol_config().tls_pq_auth_only());
+            let committee = epoch_store
+                .epoch_start_state()
+                .get_consensus_committee_with_pq_network_keys(epoch_store.protocol_config());
+            let recorded: BTreeMap<_, _> = committee
+                .authorities()
+                .map(|(_, authority)| {
+                    let name =
+                        AuthorityName::from_bytes(authority.authority_name.to_bytes()).unwrap();
+                    match &authority.pq_network_key {
+                        Some(consensus_config::PqNetworkPublicKey::MlDsa44(key)) => {
+                            (name, key.clone())
+                        }
+                        None => panic!("{} has no key on record", authority.hostname),
+                    }
+                })
+                .collect();
+            assert_eq!(recorded, registered);
+        });
+    }
+
+    // Both need consensus to commit in the epoch that only takes the recorded keys.
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
+        .await;
+    test_cluster.trigger_reconfiguration().await;
+    TLS_PQ_AUTH_ONLY.store(false, Ordering::Relaxed);
+}
+
+/// The seed of `key`, which must be set.
+fn pq_seed(key: &Option<PqNetworkKeyWithPath>) -> [u8; 32] {
+    match key {
+        Some(PqNetworkKeyWithPath::MlDsa44(seed)) => seed.seed(),
+        None => panic!("the validator has no such pq network key configured"),
+    }
+}
+
+/// Registers the ML-DSA-44 key of `seed` as the validator's Network key for the next epoch, and
+/// returns the validator's name and the public key.
+async fn register_pq_network_key(
+    test_cluster: &TestCluster,
+    node: &SuiNodeHandle,
+    seed: [u8; 32],
+) -> (AuthorityName, Vec<u8>) {
+    let network = ValidatorPqPubkeyRole::Network;
+    let (name, account_key_pair) = node.with(|node| {
+        let config = node.get_config();
+        (
+            config.protocol_public_key(),
+            config.account_key_pair.keypair().copy(),
+        )
+    });
+    let address = SuiAddress::from(&account_key_pair.public());
+    let keypair = MLDSA44KeyPair::from_bytes(&seed).unwrap();
+    let (pubkey, proof_of_possession) =
+        pq_pubkey_and_proof_of_possession(&keypair, network, address);
+    let effects = execute_update_pq_pubkey(
+        test_cluster,
+        &account_key_pair,
+        NEXT_EPOCH_PQ_PUBKEY_FUNCTION,
+        network as u8,
+        &pubkey,
+        &proof_of_possession,
+    )
+    .await;
+    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    (name, keypair.public().as_ref().to_vec())
+}
+
+/// A handle to the validator `name`. Tests that stop a validator don't keep handles, because a
+/// handle keeps the stopped node's databases open.
+#[cfg(msim)]
+fn validator_handle(test_cluster: &TestCluster, name: &AuthorityName) -> SuiNodeHandle {
+    test_cluster
+        .swarm
+        .node(name)
+        .unwrap()
+        .get_node_handle()
+        .unwrap()
+}
+
+#[cfg(msim)]
+fn validator_names(test_cluster: &TestCluster) -> Vec<AuthorityName> {
+    test_cluster
+        .swarm
+        .active_validators()
+        .map(|validator| validator.name())
+        .collect()
+}
+
+/// The `consensus_pq_network_key_mismatch` value that the validator's consensus start for
+/// `epoch` set. Waits until that start has finished.
+#[cfg(msim)]
+async fn pq_network_key_mismatch(
+    test_cluster: &TestCluster,
+    name: &AuthorityName,
+    epoch: sui_types::committee::EpochId,
+) -> i64 {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let started = validator_handle(test_cluster, name)
+                .with_async(|node| node.consensus_pq_network_key_mismatch_for_testing())
+                .await;
+            if let Some((started_epoch, mismatch)) = started
+                && started_epoch == epoch
+            {
+                return mismatch;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("consensus of {name} did not start for epoch {epoch}"))
+}
+
+/// Waits until the validator's address prober has reached each of `peers`' consensus addresses
+/// in two probes in a row, which needs the committee's keys on record under `tls_pq_auth_only`.
+/// A probe can't see which key the prober shows: in TLS 1.3 the client finishes before the
+/// server checks its cert.
+#[cfg(msim)]
+async fn wait_for_consensus_probes(
+    test_cluster: &TestCluster,
+    prober: &AuthorityName,
+    peers: &[AuthorityName],
+) {
+    let labels: Vec<_> = peers
+        .iter()
+        .map(|peer| {
+            validator_handle(test_cluster, peer).with(|node| {
+                sui_node::address_prober::consensus_peer_label_for_testing(
+                    node.get_config().network_key_pair().public().0.to_bytes(),
+                )
+            })
+        })
+        .collect();
+    let reachable = || {
+        let metrics = validator_handle(test_cluster, prober)
+            .with(|node| node.address_prober_metrics_for_testing());
+        labels
+            .iter()
+            .map(|label| {
+                metrics.attempts_value_for_testing(label, "consensus", "chain", "reachable")
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut increased = vec![false; labels.len()];
+    let mut previous = reachable();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while increased.iter().any(|increased| !increased) {
+            sleep(Duration::from_secs(1)).await;
+            let current = reachable();
+            for (i, (current, previous)) in current.iter().zip(&previous).enumerate() {
+                increased[i] |= current > previous && *previous > 0;
+            }
+            previous = current;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("{prober} did not keep reaching the consensus addresses of {peers:?}")
+    });
+}
+
+/// Commits a transaction with the validator `stopped` down, so that the network needs the other
+/// three validators, and starts it again.
+#[cfg(msim)]
+async fn commit_without(test_cluster: &TestCluster, stopped: &AuthorityName) {
+    test_cluster.stop_node(stopped);
+    let tx_builder = test_cluster.test_transaction_builder().await;
+    let sender = tx_builder.sender();
+    test_cluster
+        .sign_and_execute_transaction(&tx_builder.transfer_sui(None, sender).build())
+        .await;
+    restart_node(test_cluster, stopped, false).await;
+}
+
+/// Starts the validator `name` again, stopping it first if `stop`.
+#[cfg(msim)]
+async fn restart_node(test_cluster: &TestCluster, name: &AuthorityName, stop: bool) {
+    if stop {
+        test_cluster.stop_node(name);
+    }
+    // Lets the stopped node release its databases.
+    sleep(Duration::from_secs(5)).await;
+    test_cluster.start_node(name).await;
+}
+
+/// A validator whose Network key on record is none of its configured keys reports it in
+/// `consensus_pq_network_key_mismatch`, and the others report no mismatch.
+#[cfg(msim)]
+#[sim_test]
+async fn validator_reports_a_pq_network_key_on_record_that_it_does_not_hold() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_consensus_pq_network_keys_for_testing(true);
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+        let seed = SeedWithPath::new([i as u8 + 1; 32]);
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    let names = validator_names(&test_cluster);
+    let mismatched = names[0];
+    register_pq_network_key(
+        &test_cluster,
+        &validator_handle(&test_cluster, &mismatched),
+        [42; 32],
+    )
+    .await;
+    for name in &names[1..] {
+        let node = validator_handle(&test_cluster, name);
+        let seed = node.with(|node| pq_seed(&node.get_config().pq_network_key));
+        register_pq_network_key(&test_cluster, &node, seed).await;
+    }
+    test_cluster.trigger_reconfiguration().await;
+
+    for name in &names {
+        assert_eq!(
+            pq_network_key_mismatch(&test_cluster, name, 1).await,
+            (*name == mismatched) as i64,
+            "{name}"
+        );
+    }
+}
+
+#[cfg(msim)]
+static ROTATION_TLS_PQ_AUTH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// A validator configured with a `pq-network-key` and a `next-pq-network-key` shows whichever of
+/// them is on record in each epoch. Every validator registers its `pq-network-key`, and from
+/// epoch 1 on `tls_pq_auth_only` refuses every Ed25519 cert. In epoch 1 the rotated validator
+/// registers its `next-pq-network-key`, which takes effect in epoch 2. In both epochs no
+/// validator reports a key mismatch, and a transaction commits with another validator stopped,
+/// which takes the rotated validator's connections. In epoch 2 the address probers of the
+/// rotated validator and of a validator that restarted mid-epoch reach every other validator's
+/// consensus address.
+#[cfg(msim)]
+#[sim_test]
+async fn consensus_switches_to_the_next_pq_network_key_when_it_is_on_record() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_validator_pq_pubkeys_for_testing(true);
+        config.set_tls_pq_auth_for_testing(true);
+        config.set_consensus_pq_network_keys_for_testing(true);
+        config.set_tls_pq_auth_only_for_testing(ROTATION_TLS_PQ_AUTH_ONLY.load(Ordering::Relaxed));
+        config
+    });
+    let mut network_config = ConfigBuilder::new_with_temp_dir()
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    for (i, config) in network_config.validator_configs.iter_mut().enumerate() {
+        let seed = SeedWithPath::new([i as u8 + 1; 32]);
+        config.pq_network_key = Some(PqNetworkKeyWithPath::MlDsa44(seed));
+    }
+    network_config.validator_configs[0].next_pq_network_key =
+        Some(PqNetworkKeyWithPath::MlDsa44(SeedWithPath::new([9; 32])));
+    for config in &mut network_config.validator_configs {
+        config
+            .p2p_config
+            .discovery
+            .get_or_insert_with(Default::default)
+            .use_get_known_peers_v3 = Some(true);
+        config.address_prober = Some(sui_config::AddressProberConfig {
+            good_interval: Some(Duration::from_secs(2)),
+            failed_interval: Some(Duration::from_secs(2)),
+            ..Default::default()
+        });
+    }
+    let test_cluster = TestClusterBuilder::new()
+        .set_network_config(network_config)
+        .build()
+        .await;
+
+    let names = validator_names(&test_cluster);
+    for name in &names {
+        let node = validator_handle(&test_cluster, name);
+        let seed = node.with(|node| pq_seed(&node.get_config().pq_network_key));
+        register_pq_network_key(&test_cluster, &node, seed).await;
+    }
+    ROTATION_TLS_PQ_AUTH_ONLY.store(true, Ordering::Relaxed);
+    test_cluster.trigger_reconfiguration().await;
+
+    let rotated = *names
+        .iter()
+        .find(|name| {
+            validator_handle(&test_cluster, name)
+                .with(|node| node.get_config().next_pq_network_key.is_some())
+        })
+        .unwrap();
+    let others: Vec<_> = names
+        .iter()
+        .copied()
+        .filter(|name| *name != rotated)
+        .collect();
+    for name in &names {
+        assert_eq!(
+            pq_network_key_mismatch(&test_cluster, name, 1).await,
+            0,
+            "{name}"
+        );
+    }
+    commit_without(&test_cluster, &others[0]).await;
+
+    let rotated_node = validator_handle(&test_cluster, &rotated);
+    let next_seed = rotated_node.with(|node| pq_seed(&node.get_config().next_pq_network_key));
+    let (_, next_key) = register_pq_network_key(&test_cluster, &rotated_node, next_seed).await;
+    drop(rotated_node);
+    test_cluster.trigger_reconfiguration().await;
+
+    for name in &names {
+        validator_handle(&test_cluster, name).with(|node| {
+            let epoch_store = node.state().epoch_store_for_testing();
+            assert!(epoch_store.protocol_config().tls_pq_auth_only());
+            let committee = epoch_store
+                .epoch_start_state()
+                .get_consensus_committee_with_pq_network_keys(epoch_store.protocol_config());
+            let recorded = committee
+                .authorities()
+                .find(|(_, authority)| authority.authority_name.to_bytes() == rotated.as_ref())
+                .and_then(|(_, authority)| authority.pq_network_key.clone());
+            assert_eq!(
+                recorded,
+                Some(consensus_config::PqNetworkPublicKey::MlDsa44(
+                    next_key.clone()
+                ))
+            );
+        });
+        assert_eq!(
+            pq_network_key_mismatch(&test_cluster, name, 2).await,
+            0,
+            "{name}"
+        );
+    }
+    wait_for_consensus_probes(&test_cluster, &rotated, &others).await;
+
+    // A validator that starts mid-epoch seeds its prober with the committee's keys on record.
+    let restarted = others[1];
+    restart_node(&test_cluster, &restarted, true).await;
+    let restarted_peers: Vec<_> = names
+        .iter()
+        .copied()
+        .filter(|name| *name != restarted)
+        .collect();
+    wait_for_consensus_probes(&test_cluster, &restarted, &restarted_peers).await;
+
+    commit_without(&test_cluster, &others[2]).await;
+    ROTATION_TLS_PQ_AUTH_ONLY.store(false, Ordering::Relaxed);
 }
 
 #[sim_test]

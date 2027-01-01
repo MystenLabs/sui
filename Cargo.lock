@@ -15946,6 +15946,7 @@ dependencies = [
  "sui-simulator",
  "sui-snapshot",
  "sui-storage",
+ "sui-swarm-config",
  "sui-telemetry",
  "sui-tls",
  "sui-types",

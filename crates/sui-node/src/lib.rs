@@ -525,10 +525,10 @@ impl SuiNode {
             prober_config.validate()?;
         }
         config.consensus_transaction_pool.validate()?;
-        // Reads the seed, and the worker key of a validator, so a bad one panics here and not
-        // when the node joins the committee. A full node does not use its worker key.
-        let _ = config.pq_network_key();
-        let _ = config.next_pq_network_key();
+        // Reads the post-quantum network seeds, and the worker key of a validator, so a bad one
+        // panics here and not when the node joins the committee. A full node does not use its
+        // worker key.
+        let _ = config.pq_network_keys();
         if config.intended_node_role().is_validator() {
             let _ = config.worker_key_pair.keypair();
         }
@@ -1130,11 +1130,15 @@ impl SuiNode {
             if node_role.is_validator()
                 && let Some(components) = &validator_components
             {
+                let committee = epoch_store
+                    .epoch_start_state()
+                    .get_consensus_committee_with_pq_network_keys(epoch_store.protocol_config());
+                let tls = tls_options(&config, &committee, epoch_store.protocol_config());
                 handle.update_epoch(
                     epoch_store.epoch(),
-                    epoch_store.epoch_start_state().get_consensus_committee(),
+                    committee,
                     components.consensus_manager.clone(),
-                    tls_options(&config, epoch_store.protocol_config()),
+                    tls,
                 );
             }
             Some(handle)
@@ -1658,11 +1662,15 @@ impl SuiNode {
             return;
         }
         if let Some(handle) = &self.address_prober {
+            let committee = epoch_store
+                .epoch_start_state()
+                .get_consensus_committee_with_pq_network_keys(epoch_store.protocol_config());
+            let tls = tls_options(&self.config, &committee, epoch_store.protocol_config());
             handle.update_epoch(
                 epoch_store.epoch(),
-                epoch_store.epoch_start_state().get_consensus_committee(),
+                committee,
                 consensus_manager.clone(),
-                tls_options(&self.config, epoch_store.protocol_config()),
+                tls,
             );
         }
     }
@@ -1995,6 +2003,31 @@ impl SuiNode {
     #[cfg(feature = "testing")]
     pub fn p2p_known_peers_for_testing(&self) -> &KnownPeers {
         &self.p2p_known_peers
+    }
+
+    /// The epoch whose consensus has finished starting, and the value of
+    /// `consensus_pq_network_key_mismatch` that its start set.
+    #[cfg(any(test, msim))]
+    pub async fn consensus_pq_network_key_mismatch_for_testing(&self) -> Option<(EpochId, i64)> {
+        let consensus_manager = self
+            .validator_components
+            .lock()
+            .await
+            .as_ref()?
+            .consensus_manager
+            .clone();
+        let epoch = consensus_manager.started_epoch().await?;
+        let mismatch = self
+            .registry_service
+            .default_registry()
+            .gather()
+            .iter()
+            .find(|family| family.name() == "consensus_pq_network_key_mismatch")
+            .expect("consensus_pq_network_key_mismatch is registered")
+            .get_metric()[0]
+            .get_gauge()
+            .value() as i64;
+        Some((epoch, mismatch))
     }
 
     #[cfg(any(test, msim))]
@@ -3188,11 +3221,22 @@ impl ValidatorGrpcServer {
     }
 }
 
-/// The address prober's TLS options. It drops the post-quantum key unless that's the key on
-/// record for us.
-fn tls_options(config: &NodeConfig, protocol_config: &ProtocolConfig) -> sui_tls::TlsOptions {
+/// The address prober's TLS options. Like consensus, it shows the configured post-quantum key
+/// that is on record for us in `committee`, if any.
+fn tls_options(
+    config: &NodeConfig,
+    committee: &consensus_config::Committee,
+    protocol_config: &ProtocolConfig,
+) -> sui_tls::TlsOptions {
+    let network_key =
+        consensus_config::NetworkPublicKey::new(config.network_key_pair().public().clone());
+    let pq_network_key = sui_core::consensus_manager::pq_network_key_on_record(
+        committee,
+        &network_key,
+        &config.pq_network_keys(),
+    );
     sui_tls::TlsOptions {
-        auth_private_key: config.pq_network_key().map(|pq_key| match pq_key {
+        auth_private_key: pq_network_key.map(|pq_key| match pq_key {
             consensus_config::PqNetworkKey::MlDsa44(seed) => sui_tls::AuthPrivateKey::MlDsa44(seed),
         }),
         auth_keys_only: protocol_config.tls_pq_auth_only(),
@@ -4018,6 +4062,62 @@ mod tests {
         assert!(!is_late(1_000, 100, 1_149));
         assert!(is_late(1_000, 100, 1_150));
         assert!(!is_late(1_000, u64::MAX, u64::MAX - 1));
+    }
+
+    #[test]
+    fn prober_shows_whichever_configured_pq_network_key_is_on_record() {
+        let mut config =
+            sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
+                .committee_size(std::num::NonZeroUsize::new(1).unwrap())
+                .build()
+                .validator_configs[0]
+                .clone();
+        let current = sui_config::node::SeedWithPath::new([1; 32]);
+        let next = sui_config::node::SeedWithPath::new([2; 32]);
+        config.pq_network_key = Some(sui_config::node::PqNetworkKeyWithPath::MlDsa44(current));
+        config.next_pq_network_key = Some(sui_config::node::PqNetworkKeyWithPath::MlDsa44(next));
+        let network_key =
+            consensus_config::NetworkPublicKey::new(config.network_key_pair().public().clone());
+        let (committee, _) = consensus_config::local_committee_and_keys(0, vec![1]);
+        let committee = consensus_config::Committee::new(
+            0,
+            committee
+                .authorities()
+                .map(|(_, authority)| consensus_config::Authority {
+                    network_key: network_key.clone(),
+                    ..authority.clone()
+                })
+                .collect(),
+        );
+        let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+        let shown = |seed: Option<[u8; 32]>| {
+            let records = seed
+                .map(|seed| {
+                    (
+                        network_key.clone(),
+                        match sui_tls::AuthPrivateKey::MlDsa44(seed).public_key() {
+                            sui_tls::AuthPublicKey::MlDsa44(key) => {
+                                consensus_config::PqNetworkPublicKey::MlDsa44(key)
+                            }
+                        },
+                    )
+                })
+                .into_iter()
+                .collect();
+            tls_options(
+                &config,
+                &committee.clone().with_pq_network_keys(&records),
+                &protocol_config,
+            )
+            .auth_private_key
+            .map(|key| key.public_key())
+        };
+        let public = |seed| Some(sui_tls::AuthPrivateKey::MlDsa44(seed).public_key());
+
+        assert_eq!(shown(Some([1; 32])), public([1; 32]));
+        assert_eq!(shown(Some([2; 32])), public([2; 32]));
+        assert_eq!(shown(Some([3; 32])), None);
+        assert_eq!(shown(None), None);
     }
 
     #[test]

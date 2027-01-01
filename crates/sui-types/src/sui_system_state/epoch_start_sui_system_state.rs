@@ -12,10 +12,10 @@ use crate::sui_system_state::validator_pq_pubkey::{
     CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
 };
 use anemo::PeerId;
-use consensus_config::{Authority, Committee as ConsensusCommittee};
+use consensus_config::{Authority, Committee as ConsensusCommittee, PqNetworkPublicKey};
 use mysten_common::{ZipDebugEqIteratorExt, fatal};
 use serde::{Deserialize, Serialize};
-use sui_protocol_config::ProtocolVersion;
+use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 use tracing::{error, info, warn};
 
 #[enum_dispatch]
@@ -34,6 +34,22 @@ pub trait EpochStartSystemStateTrait {
     /// signs its blocks with both halves of that key. The key counts only while its Ed25519 half
     /// is the worker key of the validator.
     fn get_consensus_committee_with_pq_block_keys(&self) -> ConsensusCommittee;
+    /// `committee` with, if `consensus_pq_network_keys` is on, each validator's Network-role
+    /// post-quantum key as its key on record, for consensus TLS.
+    fn add_pq_network_keys(
+        &self,
+        committee: ConsensusCommittee,
+        protocol_config: &ProtocolConfig,
+    ) -> ConsensusCommittee;
+
+    /// Returns the consensus committee with the Network-role keys that `add_pq_network_keys`
+    /// adds. The consensus address prober uses it.
+    fn get_consensus_committee_with_pq_network_keys(
+        &self,
+        protocol_config: &ProtocolConfig,
+    ) -> ConsensusCommittee {
+        self.add_pq_network_keys(self.get_consensus_committee(), protocol_config)
+    }
     fn get_validator_as_p2p_peers(&self, excluding_self: AuthorityName)
     -> Vec<(PeerId, Multiaddr)>;
     fn get_authority_names_to_peer_ids(&self) -> HashMap<AuthorityName, PeerId>;
@@ -333,6 +349,14 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV1 {
         self.get_consensus_committee()
     }
 
+    fn add_pq_network_keys(
+        &self,
+        committee: ConsensusCommittee,
+        _protocol_config: &ProtocolConfig,
+    ) -> ConsensusCommittee {
+        committee
+    }
+
     fn get_validator_as_p2p_peers(
         &self,
         excluding_self: AuthorityName,
@@ -509,6 +533,39 @@ impl EpochStartSystemStateTrait for EpochStartSystemStateV2 {
         self.get_consensus_committee().with_pq_protocol_keys(&keys)
     }
 
+    fn add_pq_network_keys(
+        &self,
+        committee: ConsensusCommittee,
+        protocol_config: &ProtocolConfig,
+    ) -> ConsensusCommittee {
+        if !protocol_config.consensus_pq_network_keys() {
+            return committee;
+        }
+        let keys: BTreeMap<_, _> = self
+            .state
+            .active_validators
+            .iter()
+            .filter_map(|validator| {
+                let key = self
+                    .validator_pq_pubkeys
+                    .get(&validator.authority_name(), ValidatorPqPubkeyRole::Network)?;
+                let key = match key {
+                    ValidatorPqPublicKey::MLDSA44(key) => {
+                        PqNetworkPublicKey::MlDsa44(key.as_ref().to_vec())
+                    }
+                    ValidatorPqPublicKey::Ed25519FnDsa512(..) => return None,
+                };
+                Some((
+                    consensus_config::NetworkPublicKey::new(
+                        validator.narwhal_network_pubkey.clone(),
+                    ),
+                    key,
+                ))
+            })
+            .collect();
+        committee.with_pq_network_keys(&keys)
+    }
+
     fn get_validator_as_p2p_peers(
         &self,
         excluding_self: AuthorityName,
@@ -591,8 +648,7 @@ impl EpochStartValidatorInfoV1 {
 
 #[cfg(test)]
 mod test {
-    use crate::base_types::AuthorityName;
-    use crate::base_types::SuiAddress;
+    use crate::base_types::{AuthorityName, SuiAddress};
     use crate::committee::CommitteeTrait;
     use crate::crypto::{
         AuthorityKeyPair, NetworkKeyPair, NetworkPublicKey, VALIDATOR_MLDSA44_FLAG, get_key_pair,
@@ -604,6 +660,9 @@ mod test {
     use crate::sui_system_state::validator_pq_pubkey::{
         CommitteePqPublicKeys, ValidatorPqPubkeyRole, ValidatorPqPublicKey,
     };
+    use consensus_config::PqNetworkPublicKey;
+    use fastcrypto::encoding::{Base64, Encoding};
+    use fastcrypto::hash::{Blake2b256, HashFunction};
     use fastcrypto::traits::{KeyPair, ToFromBytes};
     use fastcrypto_pq::fndsa512::FNDSA512KeyPair;
     use fastcrypto_pq::mldsa44::MLDSA44KeyPair;
@@ -612,16 +671,17 @@ mod test {
     use rand::thread_rng;
     use rand::{SeedableRng, rngs::StdRng};
     use std::collections::BTreeMap;
-    use sui_protocol_config::ProtocolVersion;
+    use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 
     fn validator_info(index: usize) -> EpochStartValidatorInfoV1 {
         let (sui_address, protocol_key): (SuiAddress, AuthorityKeyPair) = get_key_pair();
         let network_key = NetworkKeyPair::generate(&mut thread_rng());
+        let worker_key = NetworkKeyPair::generate(&mut thread_rng());
         EpochStartValidatorInfoV1 {
             sui_address,
             protocol_pubkey: protocol_key.public().clone(),
             narwhal_network_pubkey: network_key.public().clone(),
-            narwhal_worker_pubkey: network_key.public().clone(),
+            narwhal_worker_pubkey: worker_key.public().clone(),
             sui_net_address: Multiaddr::empty(),
             p2p_address: Multiaddr::empty(),
             narwhal_primary_address: Multiaddr::empty(),
@@ -732,6 +792,102 @@ mod test {
 
         // Malformed framing is still an error.
         assert!(bcs::from_bytes::<EpochStartSystemState>(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    // Consensus takes each validator's Network key on record as its post-quantum TLS key, and
+    // no other role's key.
+    #[test]
+    fn test_consensus_committee_has_network_pq_keys() {
+        let validators: Vec<_> = (0..4).map(validator_info).collect();
+        let authorities: Vec<_> = validators.iter().map(|v| v.authority_name()).collect();
+        let v1 = || EpochStartSystemState::new_v1(7, 147, 1_000, false, 42, 1, validators.clone());
+        let keypair = || MLDSA44KeyPair::generate(&mut thread_rng());
+        let (first, second, worker) = (keypair(), keypair(), keypair());
+        let pubkey =
+            |keypair: &MLDSA44KeyPair| ValidatorPqPublicKey::MLDSA44(keypair.public().clone());
+        let state = v1().with_validator_pq_pubkeys(
+            BTreeMap::from([
+                (
+                    (authorities[0], ValidatorPqPubkeyRole::Network),
+                    pubkey(&first),
+                ),
+                (
+                    (authorities[0], ValidatorPqPubkeyRole::Worker),
+                    pubkey(&worker),
+                ),
+                (
+                    (authorities[2], ValidatorPqPubkeyRole::Network),
+                    pubkey(&second),
+                ),
+                (
+                    (authorities[3], ValidatorPqPubkeyRole::Worker),
+                    pubkey(&worker),
+                ),
+                (
+                    (authorities[3], ValidatorPqPubkeyRole::Protocol),
+                    pubkey(&worker),
+                ),
+            ])
+            .into(),
+        );
+
+        let mut protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+        protocol_config.set_consensus_pq_network_keys_for_testing(true);
+        let committee = state.get_consensus_committee_with_pq_network_keys(&protocol_config);
+        let expected = |name| {
+            if name == authorities[0] {
+                Some(PqNetworkPublicKey::MlDsa44(
+                    first.public().as_ref().to_vec(),
+                ))
+            } else if name == authorities[2] {
+                Some(PqNetworkPublicKey::MlDsa44(
+                    second.public().as_ref().to_vec(),
+                ))
+            } else {
+                None
+            }
+        };
+        for (_, authority) in committee.authorities() {
+            let name = AuthorityName::from_bytes(authority.authority_name.to_bytes()).unwrap();
+            assert_eq!(authority.pq_network_key, expected(name), "{name}");
+        }
+        // The record holds the raw public key, without the scheme flag of the on-chain encoding.
+        assert_eq!(first.public().as_ref().len(), 1_312);
+        // The node logs a record as the digest that `sui validator` prints for the key.
+        let record = expected(authorities[0]).unwrap();
+        assert_eq!(
+            format!("{record:?}"),
+            format!(
+                "MlDsa44(blake2b256 {})",
+                Base64::encode(Blake2b256::digest(
+                    ValidatorPqPublicKey::MLDSA44(first.public().clone()).to_bytes()
+                ))
+            )
+        );
+
+        // Everything else matches the committee of the state without keys.
+        let without_keys = committee.with_pq_network_keys(&BTreeMap::new());
+        assert_eq!(
+            format!("{without_keys:?}"),
+            format!("{:?}", v1().get_consensus_committee())
+        );
+        for (_, authority) in v1()
+            .get_consensus_committee_with_pq_network_keys(&protocol_config)
+            .authorities()
+        {
+            assert_eq!(authority.pq_network_key, None);
+        }
+
+        // Without the flag, and in the committee for other uses, no authority has a record.
+        protocol_config.set_consensus_pq_network_keys_for_testing(false);
+        for committee in [
+            state.get_consensus_committee_with_pq_network_keys(&protocol_config),
+            state.get_consensus_committee(),
+        ] {
+            for (_, authority) in committee.authorities() {
+                assert_eq!(authority.pq_network_key, None);
+            }
+        }
     }
 
     #[test]

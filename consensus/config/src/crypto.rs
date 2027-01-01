@@ -42,10 +42,28 @@ pub enum PqNetworkKey {
 }
 
 /// Public key of a [`PqNetworkKey`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PqNetworkPublicKey {
     /// ML-DSA-44 (FIPS 204) public key, the raw 1312 bytes.
     MlDsa44(Vec<u8>),
+}
+
+/// The flag of an ML-DSA-44 key in the validator key registry, `VALIDATOR_MLDSA44_FLAG` in
+/// sui-types.
+const MLDSA44_REGISTRY_FLAG: u8 = 0x0a;
+
+// The key is about 1.3 KB, and the node logs the committee. The digest is the one by which the
+// registry records the key, which `sui validator` prints.
+impl std::fmt::Debug for PqNetworkPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MlDsa44(key) => {
+                let digest =
+                    Blake2b256::digest([&[MLDSA44_REGISTRY_FLAG], key.as_slice()].concat());
+                write!(f, "MlDsa44(blake2b256 {})", Base64::encode(digest))
+            }
+        }
+    }
 }
 
 impl NetworkPublicKey {

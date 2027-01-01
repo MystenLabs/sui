@@ -1506,13 +1506,12 @@ struct FeatureFlags {
 
     // If true, consensus and the consensus address prober take the certificate of a key other
     // than the network key from a validator with that key on record in the consensus committee,
-    // and nothing else from it. A validator with a `pq-network-key` (ML-DSA-44) shows its own
-    // while it's the key on record for it. Validator gRPC stays on the network keys. A peer
-    // without this still connects, on the certificates of the network keys.
-    // Nothing fills the committee's records yet, so with this on every node still shows the
-    // certificate of its network key. Consensus, the prober and a node's validator clients read
-    // this flag every epoch. The validator gRPC server reads it when it is built and keeps that
-    // for as long as it runs.
+    // and nothing else from it. A validator shows whichever of its `pq-network-key` and
+    // `next-pq-network-key` (ML-DSA-44) is the key on record for it. Validator gRPC stays on the
+    // network keys. A peer without this still connects, on the certificates of the network keys.
+    // The records are filled only with `consensus_pq_network_keys`. Consensus, the prober and a
+    // node's validator clients read this flag every epoch. The validator gRPC server reads it
+    // when it is built and keeps that for as long as it runs.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_auth: bool,
 
@@ -1520,8 +1519,12 @@ struct FeatureFlags {
     // validator's network key. A validator then gets in only on the certificate of the key on
     // record for it, and one without a key on record is left out of consensus. For once Ed25519
     // can't be trusted: turn it on only when validators without a key on record hold less than
-    // a third of the stake, or consensus stops. Observers and validator gRPC stay on the network
-    // keys. Read every epoch. Not used without `tls_pq_auth`.
+    // a third of the stake, or consensus stops. Needs `validator_pq_pubkeys` and
+    // `consensus_pq_network_keys`, which register and fill the records: without them no validator
+    // has a key on record and consensus stops. A full node that
+    // streams consensus as an observer also refuses a validator without a key on record, so it
+    // must stream from one with a record. Validator gRPC stays on the network keys. Read every
+    // epoch. Not used without `tls_pq_auth`.
     #[serde(skip_serializing_if = "is_false")]
     tls_pq_auth_only: bool,
 
@@ -1547,6 +1550,17 @@ struct FeatureFlags {
     // starts. A node stops if it cannot parse a Worker key on record. Read every epoch.
     #[serde(skip_serializing_if = "is_false")]
     consensus_pq_block_signatures: bool,
+
+    // If true, the consensus committee that consensus and the consensus address prober use
+    // carries each validator's Network-role post-quantum key from the epoch start state as its
+    // key on record. With `tls_pq_auth` on, a validator with a key on record must run the
+    // matching `pq-network-key` or `next-pq-network-key`, or its peers refuse it. Ship this in a
+    // release before the one that turns on `tls_pq_auth`, and run it for at least one epoch: in
+    // between, a validator whose configured keys don't match its record logs it and sets
+    // `consensus_pq_network_key_mismatch` before any peer refuses it. One protocol version apart
+    // is not enough on its own, because an upgrade can skip versions. Read every epoch.
+    #[serde(skip_serializing_if = "is_false")]
+    consensus_pq_network_keys: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -5955,6 +5969,31 @@ mod test {
                     format!("{}version_{}", chain_str, cur.as_u64()),
                     ProtocolConfig::get_for_version(cur, *chain_id)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pq_network_key_flags_turn_on_in_order() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let cfg = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                assert!(
+                    !cfg.tls_pq_auth_only()
+                        || (cfg.tls_pq_auth()
+                            && cfg.validator_pq_pubkeys()
+                            && cfg.consensus_pq_network_keys()),
+                    "tls_pq_auth_only without its prerequisites at version {version} on {chain:?}"
+                );
+                if cfg.tls_pq_auth() && version > MIN_PROTOCOL_VERSION {
+                    let previous =
+                        ProtocolConfig::get_for_version(ProtocolVersion::new(version - 1), chain);
+                    assert!(
+                        previous.consensus_pq_network_keys(),
+                        "tls_pq_auth at version {version} on {chain:?} without \
+                         consensus_pq_network_keys at the version before"
+                    );
+                }
             }
         }
     }

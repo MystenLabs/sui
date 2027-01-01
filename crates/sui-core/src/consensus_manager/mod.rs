@@ -12,7 +12,8 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use consensus_config::{
     ChainType, Committee, ConsensusProtocolConfig, NetworkKeyPair,
-    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, ProtocolKeyPair, Stake,
+    NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, PqNetworkKey, PqNetworkPublicKey,
+    ProtocolKeyPair, Stake,
 };
 use consensus_core::{
     Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority, ConsumerMonitor, NetworkType,
@@ -185,12 +186,78 @@ fn to_consensus_protocol_config(config: &ProtocolConfig) -> ConsensusProtocolCon
     )
 }
 
+/// The key in `configured` that is on record in `committee` for the validator with
+/// `network_key`. A validator that rotates its key configures both the old and the new key, and
+/// shows whichever is on record in the epoch.
+pub fn pq_network_key_on_record(
+    committee: &Committee,
+    network_key: &ConsensusNetworkPublicKey,
+    configured: &[PqNetworkKey],
+) -> Option<PqNetworkKey> {
+    let recorded = recorded_pq_network_key(committee, network_key)?;
+    configured
+        .iter()
+        .find(|key| &pq_network_public_key(key) == recorded)
+        .cloned()
+}
+
+fn recorded_pq_network_key<'a>(
+    committee: &'a Committee,
+    network_key: &ConsensusNetworkPublicKey,
+) -> Option<&'a PqNetworkPublicKey> {
+    committee
+        .authorities()
+        .find(|(_, authority)| &authority.network_key == network_key)
+        .and_then(|(_, authority)| authority.pq_network_key.as_ref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PqNetworkKeyProblem {
+    /// The validator has a key on record and none of its configured keys matches it.
+    RecordNotHeld,
+    /// The validator is in the committee with no key on record while `tls_pq_auth_only` is on.
+    NoRecordUnderAuthOnly,
+}
+
+/// Returns why peers refuse, or will refuse, the consensus connections of the validator with
+/// `own_network_key`, if they do. `shows_recorded_key` says whether it holds its key on record.
+/// A validator whose network key is not in the committee gets `None`, because its network key
+/// is then the cause.
+pub(crate) fn pq_network_key_problem(
+    committee: &Committee,
+    own_network_key: &ConsensusNetworkPublicKey,
+    shows_recorded_key: bool,
+    tls_pq_auth: bool,
+    tls_pq_auth_only: bool,
+) -> Option<PqNetworkKeyProblem> {
+    let in_committee = committee
+        .authorities()
+        .any(|(_, authority)| authority.network_key == *own_network_key);
+    let recorded = recorded_pq_network_key(committee, own_network_key);
+    if recorded.is_some() && !shows_recorded_key {
+        Some(PqNetworkKeyProblem::RecordNotHeld)
+    } else if in_committee && recorded.is_none() && tls_pq_auth && tls_pq_auth_only {
+        Some(PqNetworkKeyProblem::NoRecordUnderAuthOnly)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn pq_network_public_key(key: &PqNetworkKey) -> PqNetworkPublicKey {
+    match key {
+        PqNetworkKey::MlDsa44(seed) => match sui_tls::AuthPrivateKey::MlDsa44(*seed).public_key() {
+            sui_tls::AuthPublicKey::MlDsa44(key) => PqNetworkPublicKey::MlDsa44(key),
+        },
+    }
+}
+
 /// Used by Sui to start consensus protocol for each epoch.
 /// Supports both validator mode (with protocol keypair) and observer mode (without).
 pub struct ConsensusManager {
     consensus_config: ConsensusConfig,
     protocol_keypair: Option<ProtocolKeyPair>,
     network_keypair: NetworkKeyPair,
+    pq_network_keys: Vec<PqNetworkKey>,
     storage_base_path: PathBuf,
     metrics: Arc<ConsensusManagerMetrics>,
     registry_service: RegistryService,
@@ -245,8 +312,8 @@ impl ConsensusManager {
         Self {
             consensus_config: consensus_config.clone(),
             protocol_keypair,
-            network_keypair: NetworkKeyPair::new(node_config.network_key_pair().copy())
-                .with_pq_key(node_config.pq_network_key()),
+            network_keypair: NetworkKeyPair::new(node_config.network_key_pair().copy()),
+            pq_network_keys: node_config.pq_network_keys(),
             storage_base_path: consensus_config.db_path().to_path_buf(),
             metrics,
             registry_service: registry_service.clone(),
@@ -262,6 +329,47 @@ impl ConsensusManager {
             boot_counter: Mutex::new(0),
             address_overrides: parking_lot::Mutex::new(AddressOverridesMap::new()),
         }
+    }
+
+    /// Warns when peers refuse, or will refuse, this validator's consensus connections because of
+    /// its post-quantum network keys, and sets `consensus_pq_network_key_mismatch`.
+    fn check_pq_network_key(
+        &self,
+        committee: &Committee,
+        shown: Option<&PqNetworkKey>,
+        protocol_config: &ProtocolConfig,
+    ) {
+        let own_network_key = self.network_keypair.public();
+        let problem = pq_network_key_problem(
+            committee,
+            &own_network_key,
+            shown.is_some(),
+            protocol_config.tls_pq_auth(),
+            protocol_config.tls_pq_auth_only(),
+        );
+        let configured: Vec<_> = self
+            .pq_network_keys
+            .iter()
+            .map(pq_network_public_key)
+            .collect();
+        match problem {
+            Some(PqNetworkKeyProblem::RecordNotHeld) => warn!(
+                recorded = ?recorded_pq_network_key(committee, &own_network_key),
+                ?configured,
+                tls_pq_auth = protocol_config.tls_pq_auth(),
+                "none of this validator's configured post-quantum network keys is its key on \
+                 record, so peers refuse its consensus connections while tls_pq_auth is on"
+            ),
+            Some(PqNetworkKeyProblem::NoRecordUnderAuthOnly) => warn!(
+                ?configured,
+                "this validator has no post-quantum network key on record, so under \
+                 tls_pq_auth_only peers refuse its consensus connections"
+            ),
+            None => {}
+        }
+        self.metrics
+            .pq_network_key_mismatch
+            .set(problem.is_some() as i64);
     }
 
     pub async fn start(
@@ -281,6 +389,7 @@ impl ConsensusManager {
         } else {
             system_state.get_consensus_committee()
         };
+        let committee = system_state.add_pq_network_keys(committee, protocol_config);
         let committee = if consensus_protocol_config.enable_v3() {
             apply_v3_threshold_overrides(committee)
         } else {
@@ -308,6 +417,16 @@ impl ConsensusManager {
             // The manager was built for a non-validator role and reused across a
             // promotion to validator; consensus cannot sign proposals in this state.
             debug_fatal!("validator epoch {epoch} started without a protocol keypair");
+        }
+        let pq_network_key = pq_network_key_on_record(
+            &committee,
+            &self.network_keypair.public(),
+            &self.pq_network_keys,
+        );
+        if is_validator {
+            self.check_pq_network_key(&committee, pq_network_key.as_ref(), protocol_config);
+        } else {
+            self.metrics.pq_network_key_mismatch.set(0);
         }
         let pool_context = self
             .transaction_pool_context
@@ -420,7 +539,7 @@ impl ConsensusManager {
             parameters.clone(),
             consensus_protocol_config,
             self.protocol_keypair.clone(),
-            self.network_keypair.clone(),
+            self.network_keypair.clone().with_pq_key(pq_network_key),
             Arc::new(Clock::default()),
             Arc::new(tx_validator.clone()),
             transaction_pool,
@@ -471,6 +590,7 @@ impl ConsensusManager {
 
     pub async fn shutdown(&self) {
         info!("Shutting down consensus ...");
+        self.metrics.pq_network_key_mismatch.set(0);
 
         // Ensure shutdown() is called on a running consensus and get the epoch/version info.
         let start_time = Instant::now();
@@ -525,6 +645,15 @@ impl ConsensusManager {
             "Consensus stopped for epoch {shutdown_epoch:?} & protocol version {shutdown_version:?} is complete - took {} seconds",
             elapsed
         );
+    }
+
+    /// The epoch whose consensus has finished starting, until it starts shutting down.
+    pub async fn started_epoch(&self) -> Option<EpochId> {
+        let running = self.running.lock().await;
+        match *running {
+            Running::True(epoch, _) if self.authority.load().is_some() => Some(epoch),
+            _ => None,
+        }
     }
 
     pub async fn is_running(&self) -> bool {
@@ -718,6 +847,7 @@ impl Clone for ReplayWaiter {
 
 pub struct ConsensusManagerMetrics {
     start_latency: IntGauge,
+    pq_network_key_mismatch: IntGauge,
     shutdown_latency: IntGauge,
     active_address_source: IntGaugeVec,
 }
@@ -728,6 +858,15 @@ impl ConsensusManagerMetrics {
             start_latency: register_int_gauge_with_registry!(
                 "consensus_manager_start_latency",
                 "The latency of starting up consensus nodes",
+                registry,
+            )
+            .unwrap(),
+            pq_network_key_mismatch: register_int_gauge_with_registry!(
+                "consensus_pq_network_key_mismatch",
+                "1 if this validator has a post-quantum network key on record and neither \
+                 pq-network-key nor next-pq-network-key matches it, which peers refuse while \
+                 tls_pq_auth is on, or if it has no key on record while tls_pq_auth_only is on, \
+                 which peers refuse.",
                 registry,
             )
             .unwrap(),
