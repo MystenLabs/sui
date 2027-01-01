@@ -300,6 +300,7 @@ pub(crate) fn pipeline<H: Handler>(
         collector_rx,
         collector_tx,
         main_reader_lo.clone(),
+        next_checkpoint,
         metrics.clone(),
         max_pending_rows,
         max_watermark_updates,

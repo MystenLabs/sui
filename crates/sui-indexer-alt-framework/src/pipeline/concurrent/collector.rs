@@ -69,6 +69,10 @@ impl<H: Handler> From<IndexedCheckpoint<H>> for PendingCheckpoint<H> {
 /// - When the processor closes its channel, everything still pending is written out.
 ///
 /// The `main_reader_lo` tracks the lowest checkpoint that can be committed by this pipeline.
+/// Checkpoints below `next_checkpoint` (the checkpoint after this pipeline's committer watermark)
+/// are already committed, and may since have been pruned, so their rows are discarded as well.
+/// They can still arrive when the pipeline's ingestion cohort starts lower, because of a sibling
+/// pipeline that is further behind.
 ///
 /// This task will shutdown if any of its channels are closed.
 pub(super) fn collector<H: Handler>(
@@ -77,6 +81,7 @@ pub(super) fn collector<H: Handler>(
     mut rx: mpsc::Receiver<IndexedCheckpoint<H>>,
     tx: mpsc::Sender<BatchedRows<H>>,
     main_reader_lo: Arc<SetOnce<AtomicU64>>,
+    next_checkpoint: u64,
     metrics: Arc<IndexerMetrics>,
     max_pending_rows: usize,
     max_watermark_updates: usize,
@@ -142,7 +147,7 @@ pub(super) fn collector<H: Handler>(
                     let mut recv_cps = 0usize;
                     let mut recv_rows = 0usize;
                     loop {
-                        if indexed.checkpoint() < reader_lo {
+                        if indexed.checkpoint() < reader_lo.max(next_checkpoint) {
                             indexed.values.clear();
                             metrics
                                 .total_collector_skipped_checkpoints
@@ -367,6 +372,7 @@ mod tests {
             processor_rx,
             collector_tx,
             main_reader_lo,
+            0,
             test_metrics(),
             TestHandler::MAX_PENDING_ROWS,
             TestHandler::MAX_WATERMARK_UPDATES,
@@ -477,6 +483,7 @@ mod tests {
             processor_rx,
             collector_tx,
             main_reader_lo.clone(),
+            0,
             metrics.clone(),
             TestHandler::MAX_PENDING_ROWS,
             TestHandler::MAX_WATERMARK_UPDATES,
@@ -633,6 +640,7 @@ mod tests {
             processor_rx,
             collector_tx,
             main_reader_lo.clone(),
+            0,
             test_metrics(),
             TestHandler::MAX_PENDING_ROWS,
             TestHandler::MAX_WATERMARK_UPDATES,
@@ -674,6 +682,7 @@ mod tests {
             processor_rx,
             collector_tx,
             main_reader_lo.clone(),
+            0,
             metrics.clone(),
             TestHandler::MAX_PENDING_ROWS,
             TestHandler::MAX_WATERMARK_UPDATES,
@@ -732,6 +741,7 @@ mod tests {
             processor_rx,
             collector_tx,
             main_reader_lo.clone(),
+            0,
             metrics.clone(),
             TestHandler::MAX_PENDING_ROWS,
             TestHandler::MAX_WATERMARK_UPDATES,
