@@ -955,12 +955,6 @@ fn tail(
         } => {
             let name = translate_block_label(name);
             let (binders, bound_exp) = make_binders(context, eloc, out_type.clone());
-            let result = if binders.is_empty() {
-                // need to swap the implicit unit out for a trailing unit in tail position
-                trailing_unit_exp(eloc)
-            } else {
-                maybe_freeze(context, block, expected_type.cloned(), bound_exp)
-            };
             context.enter_named_block(name, binders, out_type.clone());
             let (loop_body, has_break) = process_loop_body(context, &name, *body);
             block.push_back(sp(
@@ -972,7 +966,11 @@ fn tail(
                 },
             ));
             context.exit_named_block(name);
-            if has_break { Some(result) } else { None }
+            if has_break {
+                Some(tail_bound_exp(context, block, expected_type, bound_exp))
+            } else {
+                None
+            }
         }
         e_ @ E::Loop { .. } => {
             // A loop wthout a break has no concrete type for its binders, but since we'll never
@@ -983,12 +981,6 @@ fn tail(
         E::NamedBlock(name, (_, seq)) => {
             let name = translate_block_label(name);
             let (binders, bound_exp) = make_binders(context, eloc, out_type.clone());
-            let result = if binders.is_empty() {
-                // need to swap the implicit unit out for a trailing unit in tail position
-                trailing_unit_exp(eloc)
-            } else {
-                maybe_freeze(context, block, expected_type.cloned(), bound_exp)
-            };
             context.enter_named_block(name, binders.clone(), out_type.clone());
             let mut body_block = make_block!();
             let final_exp = tail_block(context, &mut body_block, Some(&out_type), seq);
@@ -1003,7 +995,7 @@ fn tail(
                 },
             ));
             context.exit_named_block(name);
-            Some(result)
+            Some(tail_bound_exp(context, block, expected_type, bound_exp))
         }
         E::Block((_, seq)) => tail_block(context, block, expected_type, seq),
 
@@ -1030,6 +1022,23 @@ fn tail(
             };
             Some(value(context, block, expected_type, e))
         }
+    }
+}
+
+// The result of a loop or named block in tail position, which `block` must already contain.
+// Freezing a multiple value adds statements that read the binders behind `bound_exp`, so they have
+// to come after the statement that assigns those binders.
+fn tail_bound_exp(
+    context: &mut Context,
+    block: &mut Block,
+    expected_type: Option<&H::Type>,
+    bound_exp: H::Exp,
+) -> H::Exp {
+    if matches!(&bound_exp.ty.value, H::Type_::Unit) {
+        // need to swap the implicit unit out for a trailing unit in tail position
+        trailing_unit_exp(bound_exp.exp.loc)
+    } else {
+        maybe_freeze(context, block, expected_type.cloned(), bound_exp)
     }
 }
 
