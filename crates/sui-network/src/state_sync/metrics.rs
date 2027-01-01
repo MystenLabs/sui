@@ -15,9 +15,12 @@ use tap::Pipe;
 
 /// Buckets for checkpoint contents download latencies. Requests to nearby peers finish in tens
 /// of milliseconds and requests to distant peers in one round trip (up to ~300 ms); the finer
-/// buckets up to 1 s separate one-round-trip responses from responses that needed several.
+/// buckets up to 1 s separate one-round-trip responses from responses that needed several. The
+/// buckets above 30 s hold downloads of lagging nodes, which wait for room under the congestion
+/// limit and whose requests can run up to the maximum timeout.
 const CHECKPOINT_CONTENT_LATENCY_SEC_BUCKETS: &[f64] = &[
     0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0,
+    60.0, 120.0, 300.0,
 ];
 
 /// Buckets for hedge timing: how long after a download's first request each peer has the
@@ -37,7 +40,8 @@ pub(super) enum ContentRequestOutcome {
     /// The request failed or timed out, or the peer returned no contents or contents that do
     /// not match the digest.
     Failure,
-    /// The request was dropped because another peer's response for the same checkpoint won.
+    /// The request was dropped because another peer's response for the same checkpoint won, or
+    /// because full contents were too slow for the checkpoint and the download moved to pages.
     Cancelled,
 }
 
@@ -51,17 +55,34 @@ impl ContentRequestOutcome {
     }
 }
 
+/// Names the kind of a checkpoint contents request when timeouts are counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentRequestType {
+    FullContents,
+    /// The paginated download sends this request.
+    Page,
+}
+
+impl ContentRequestType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FullContents => "full_contents",
+            Self::Page => "page",
+        }
+    }
+}
+
 /// Events of hedged checkpoint contents downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HedgeEvent {
     /// A hedge request was sent.
     Sent,
     /// A hedge request was sent early because a peer that hadn't been asked yet is expected to
-    /// answer sooner than the request in flight. Also counted in `Sent`.
+    /// answer sooner than the request in flight. It is also counted in `Sent`.
     SentToCloserPeer,
     /// A hedge request was sent early because the request in flight is to a peer that is slow
     /// from this node and a peer that isn't slow and hadn't been asked yet has the checkpoint.
-    /// Also counted in `Sent`.
+    /// It is also counted in `Sent`.
     SentAroundSlowPeer,
     /// The checkpoint's contents came from a hedge request.
     Won,
@@ -179,6 +200,29 @@ impl Metrics {
             inner
                 .checkpoint_content_hedges
                 .with_label_values(&[event.as_str()])
+                .inc();
+        }
+    }
+
+    pub fn set_checkpoint_content_downloads_running(&self, running: usize) {
+        if let Some(inner) = &self.0 {
+            inner
+                .checkpoint_content_downloads_running
+                .set(running as i64);
+        }
+    }
+
+    pub fn set_checkpoint_content_download_limit(&self, limit: usize) {
+        if let Some(inner) = &self.0 {
+            inner.checkpoint_content_download_limit.set(limit as i64);
+        }
+    }
+
+    pub fn inc_checkpoint_content_request_timeouts(&self, request_type: ContentRequestType) {
+        if let Some(inner) = &self.0 {
+            inner
+                .checkpoint_content_request_timeouts
+                .with_label_values(&[request_type.as_str()])
                 .inc();
         }
     }
@@ -310,6 +354,19 @@ impl Metrics {
     }
 
     #[cfg(test)]
+    pub fn checkpoint_content_request_timeouts(&self, request_type: ContentRequestType) -> u64 {
+        self.0
+            .as_ref()
+            .map(|inner| {
+                inner
+                    .checkpoint_content_request_timeouts
+                    .with_label_values(&[request_type.as_str()])
+                    .get()
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub fn checkpoint_content_peer_requests(
         &self,
         peer: &str,
@@ -348,6 +405,9 @@ struct Inner {
     checkpoint_content_download_latency: Histogram,
     checkpoint_content_hedges: IntCounterVec,
     checkpoint_content_fallback_requests: IntCounter,
+    checkpoint_content_request_timeouts: IntCounterVec,
+    checkpoint_content_downloads_running: IntGauge,
+    checkpoint_content_download_limit: IntGauge,
     checkpoint_content_slow_peer_hedge_delay: HistogramVec,
     checkpoint_content_slow_peer_probes: IntCounterVec,
     checkpoint_content_peer_announce_delay: HistogramVec,
@@ -419,11 +479,25 @@ impl Inner {
                 registry,
             )
             .unwrap(),
+            checkpoint_content_downloads_running: register_int_gauge_with_registry!(
+                "state_sync_checkpoint_content_downloads_running",
+                "Counts the checkpoint contents downloads that are still running.",
+                registry
+            )
+            .unwrap(),
+            checkpoint_content_download_limit: register_int_gauge_with_registry!(
+                "state_sync_checkpoint_content_download_limit",
+                "Counts the checkpoint contents downloads allowed to run at once, adapted to \
+                 timeouts.",
+                registry
+            )
+            .unwrap(),
             checkpoint_content_download_latency: register_histogram_with_registry!(
                 "state_sync_checkpoint_content_download_latency",
                 "Time to get one checkpoint's contents in one download attempt: from the first \
                  request to the first valid response, across all peers asked. With hedging on, \
                  this includes time spent waiting for another peer to announce the checkpoint. \
+                 It also includes time spent waiting for room under the download limit. \
                  After every peer fails, the retry is a new attempt and starts a new measurement.",
                 CHECKPOINT_CONTENT_LATENCY_SEC_BUCKETS.to_vec(),
                 registry,
@@ -439,6 +513,15 @@ impl Inner {
                  counted in sent), won, and no_candidate (the hedge delay passed with no other \
                  peer having the checkpoint; at most once per download attempt).",
                 &["event"],
+                registry,
+            )
+            .unwrap(),
+            checkpoint_content_request_timeouts: register_int_counter_vec_with_registry!(
+                "state_sync_checkpoint_content_request_timeouts",
+                "Checkpoint contents requests that timed out, by request type (full_contents, \
+                 page). Timed-out full contents requests also count as failures in \
+                 state_sync_checkpoint_content_peer_requests.",
+                &["type"],
                 registry,
             )
             .unwrap(),
