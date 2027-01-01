@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PqPubkeyRegistrationError","ValidatorPqPubkeyRole","ValidatorPqPublicKey"],"fn":["generate_pq_proof_of_possession","get_validator_next_epoch_pq_public_key","get_validator_pq_public_key","mldsa44_pubkey_with_proof_of_possession","verify_pq_pubkey_registration"],"struct":["CommitteePqPublicKeys","Ed25519FnDsa512KeyPair"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PopAction","SubmissionPriority"],"fn":["gas_dedup_keys","owned_object_conflict_error"],"struct":["AdmissionQueueContext","AdmissionQueueHandle","AdmissionQueueManager","AdmissionQueueMetrics","InsertOutcome","PriorityAdmissionQueue","QueueEntry","Rank"],"trait":["AdmissionQueueEntry"],"type":["DedupKey"]};

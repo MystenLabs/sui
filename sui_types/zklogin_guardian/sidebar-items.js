@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["guardian_field_id","guardian_object_id"],"struct":["GuardianSnapshot"]};
