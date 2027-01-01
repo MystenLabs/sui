@@ -36,8 +36,12 @@ fn remove_fall_through(
             continue;
         }
 
-        let remove_last =
-            matches!(&block.last().unwrap().value, B::Branch(lbl) if lbl == next_block);
+        // Other passes can empty a block (e.g. `remove_nop_store` on `x = x`);
+        // `remove_empty_blocks` drops it below.
+        let remove_last = matches!(
+            block.last().map(|instr| &instr.value),
+            Some(B::Branch(lbl)) if lbl == next_block
+        );
         if remove_last {
             changed = true;
             block.pop();
