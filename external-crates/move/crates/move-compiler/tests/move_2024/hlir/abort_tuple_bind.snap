@@ -1,0 +1,82 @@
+---
+source: crates/move-compiler/tests/move_check_testsuite.rs
+info:
+  flavor: core
+  edition: 2024.alpha
+  lint: false
+---
+warning[WC09005]: dead or unreachable code
+  ┌─ tests/move_2024/hlir/abort_tuple_bind.move:4:30
+  │
+4 │     let (_, _): (u64, u64) = abort 0;
+  │                              ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+  │
+  = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+  ┌─ tests/move_2024/hlir/abort_tuple_bind.move:8:30
+  │
+8 │     let (_, _): (u64, u64) = loop {};
+  │                              ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+  │
+  = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:12:30
+   │
+12 │     let (_, _): (u64, u64) = return 1;
+   │                              ^^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:17:40
+   │
+17 │     let (_, _, _): (u64, u64, u64) = { abort 0 };
+   │                                        ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09003]: unused assignment
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:21:10
+   │
+21 │     let (mut x, mut y) = (1u64, 2u64);
+   │          ^^^^^ Unused assignment for variable 'x'. Consider removing, replacing with '_', or prefixing with '_' (e.g., '_x')
+   │
+   = This warning can be suppressed with '#[allow(unused_assignment)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:21:14
+   │
+21 │     let (mut x, mut y) = (1u64, 2u64);
+   │          --- ^ The variable 'x' is never used mutably
+   │          │    
+   │          Consider removing the 'mut' declaration here
+   │
+   = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09003]: unused assignment
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:21:17
+   │
+21 │     let (mut x, mut y) = (1u64, 2u64);
+   │                 ^^^^^ Unused assignment for variable 'y'. Consider removing, replacing with '_', or prefixing with '_' (e.g., '_y')
+   │
+   = This warning can be suppressed with '#[allow(unused_assignment)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09012]: unused 'mut' modifiers
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:21:21
+   │
+21 │     let (mut x, mut y) = (1u64, 2u64);
+   │                 --- ^ The variable 'y' is never used mutably
+   │                 │    
+   │                 Consider removing the 'mut' declaration here
+   │
+   = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
+
+warning[WC09005]: dead or unreachable code
+   ┌─ tests/move_2024/hlir/abort_tuple_bind.move:22:14
+   │
+22 │     (x, y) = abort 0;
+   │              ^^^^^^^ Expected a value. Any code surrounding or after this expression will not be reached
+   │
+   = This warning can be suppressed with '#[allow(dead_code)]' applied to the 'module' or module member ('const', 'fun', or 'struct')

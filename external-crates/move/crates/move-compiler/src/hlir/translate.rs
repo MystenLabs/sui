@@ -2194,10 +2194,12 @@ fn make_assignments(
         let error_ty = error_single_type(a.loc);
         let a_ty = rvalue.ty.value.type_at_index(idx).unwrap_or_else(|| {
             // we can only get here if the rvalue was malformed and somewhere has an unresolved
-            // erro
+            // erro, or if it diverges: an unreachable rvalue has one type however many lvalues
+            // it is bound to
             ice_assert!(
                 context,
-                context.env.has_errors(),
+                context.env.has_errors()
+                    || matches!(rvalue.exp.value, H::UnannotatedExp_::Unreachable),
                 a.loc,
                 "Unable to find a type for assignment lvalue from the rvalue"
             );
