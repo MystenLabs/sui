@@ -910,6 +910,11 @@ pub fn output_compiled_units(
     }
 
     let ice_errors = compiled_unit::verify_units(&compiled_units);
+    // Report before serializing: a unit that fails verification (e.g. too many
+    // locals) may not be serializable at all.
+    if !ice_errors.is_empty() {
+        report_diagnostics(&files, ice_errors)
+    }
 
     // modules
     if !compiled_units.is_empty() {
@@ -926,9 +931,6 @@ pub fn output_compiled_units(
         emit_unit!(path, unit);
     }
 
-    if !ice_errors.is_empty() {
-        report_diagnostics(&files, ice_errors)
-    }
     Ok(())
 }
 
