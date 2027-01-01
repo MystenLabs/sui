@@ -226,7 +226,7 @@ pub struct StateSyncConfig {
     /// Maximum serialized size in bytes for a CertifiedCheckpointSummary received via
     /// PushCheckpointSummary.
     ///
-    /// If unspecified, this will default to `262,144` (256 KiB).
+    /// If unspecified, this will default to `524,288` (512 KiB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_checkpoint_summary_size: Option<usize>,
 
@@ -387,7 +387,7 @@ impl StateSyncConfig {
     }
 
     pub fn max_checkpoint_summary_size(&self) -> usize {
-        const DEFAULT_MAX_CHECKPOINT_SUMMARY_SIZE: usize = 256 * 1024; // 256 KiB
+        const DEFAULT_MAX_CHECKPOINT_SUMMARY_SIZE: usize = 512 * 1024; // 512 KiB
 
         self.max_checkpoint_summary_size
             .unwrap_or(DEFAULT_MAX_CHECKPOINT_SUMMARY_SIZE)
@@ -466,7 +466,7 @@ impl StateSyncConfig {
             checkpoint_content_download_concurrency: Some(rng.gen_range(10..=500)),
             max_checkpoint_lookahead: Some(rng.gen_range(100..=2000)),
             max_checkpoint_sync_batch_size: Some(rng.gen_range(100..=500)),
-            max_checkpoint_summary_size: Some(rng.gen_range(64 * 1024..=512 * 1024)),
+            max_checkpoint_summary_size: Some(rng.gen_range(64 * 1024..=1024 * 1024)),
             ..Default::default()
         };
         tracing::info!(

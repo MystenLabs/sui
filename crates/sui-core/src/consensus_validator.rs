@@ -93,6 +93,14 @@ impl SuiTxValidator {
                     .into());
                 }
                 ConsensusTransactionKind::CheckpointSignatureV2(signature) => {
+                    // Nothing produces a `PQCommittee` yet. Binaries without the type cannot
+                    // decode a block that carries one, so every binary must reject such a block.
+                    if signature.summary.has_pq_committee() {
+                        return Err(SuiErrorKind::UnexpectedMessage(
+                            "a checkpoint signature must not carry a PQCommittee".to_string(),
+                        )
+                        .into());
+                    }
                     ckpt_messages.push(signature.as_ref());
                     ckpt_batch.push(&signature.summary);
                 }
@@ -619,12 +627,14 @@ mod tests {
     use sui_config::transaction_deny_config::TransactionDenyConfigBuilder;
     use sui_macros::sim_test;
     use sui_protocol_config::ProtocolConfig;
+    use sui_protocol_config::ProtocolVersion;
     use sui_types::crypto::deterministic_random_account_key;
     use sui_types::digests::ZkLoginGuardianKeysDigest;
     use sui_types::error::{SuiErrorKind, UserInputError};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
     use sui_types::messages_checkpoint::{
-        CheckpointContents, CheckpointSignatureMessage, CheckpointSummary, SignedCheckpointSummary,
+        CheckpointCommitment, CheckpointContents, CheckpointSignatureMessage, CheckpointSummary,
+        EndOfEpochData, PQCommittee, SignedCheckpointSummary,
     };
     use sui_types::messages_consensus::ConsensusPosition;
     use sui_types::utils::{TestZkLoginGuardian, guardian_test_objects};
@@ -890,7 +900,7 @@ mod tests {
         let authority = keypair.public().into();
         let signed = SignedCheckpointSummary::new(
             epoch_store.epoch(),
-            checkpoint_summary,
+            checkpoint_summary.clone(),
             keypair,
             authority,
         );
@@ -908,6 +918,37 @@ mod tests {
 
         let res = validator.verify_batch(&BlockRef::MIN, &[&bytes]);
         assert!(res.is_ok(), "{res:?}");
+
+        // A summary that carries a `PQCommittee` in either list of commitments is rejected. One in
+        // `checkpoint_commitments` already fails to decode.
+        let pq_committee = CheckpointCommitment::PQCommittee(PQCommittee {
+            public_keys: vec![],
+            subcommittee_size: 0,
+            subcommittee_threshold: 0,
+        });
+        let mut in_checkpoint = checkpoint_summary.clone();
+        in_checkpoint.checkpoint_commitments = vec![pq_committee.clone()];
+        let mut in_epoch = checkpoint_summary;
+        in_epoch.end_of_epoch_data = Some(EndOfEpochData {
+            next_epoch_committee: vec![],
+            next_epoch_protocol_version: ProtocolVersion::MAX,
+            epoch_commitments: vec![pq_committee],
+        });
+        for (summary, message) in [
+            (in_checkpoint, "more than 0 post-quantum committees"),
+            (in_epoch, "must not carry a PQCommittee"),
+        ] {
+            let signed =
+                SignedCheckpointSummary::new(epoch_store.epoch(), summary, keypair, authority);
+            let tx = ConsensusTransaction::new_checkpoint_signature_message_v2(
+                CheckpointSignatureMessage { summary: signed },
+            );
+            let bytes = bcs::to_bytes(&tx).unwrap();
+            let error = validator
+                .verify_batch(&BlockRef::MIN, &[&bytes])
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[sim_test]

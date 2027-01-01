@@ -25,7 +25,7 @@ use sui_storage::object_store::util::{
     run_manifest_update_loop,
 };
 use sui_types::digests::ChainIdentifier;
-use sui_types::messages_checkpoint::CheckpointCommitment::ECMHLiveObjectSetDigest;
+use sui_types::messages_checkpoint::CheckpointCommitment;
 use tracing::{debug, error, info};
 
 pub struct StateSnapshotUploaderMetrics {
@@ -148,14 +148,10 @@ impl StateSnapshotUploader {
                     .get_epoch_state_commitments(*epoch)
                     .expect("Expected last checkpoint of epoch to have end of epoch data")
                     .expect("Expected end of epoch data to be present");
-                let state_hash_commitment = match commitments
-                    .last()
-                    .expect("Expected at least one commitment")
-                    .clone()
-                {
-                    ECMHLiveObjectSetDigest(digest) => digest,
-                    _ => return Err(anyhow::anyhow!("Expected ECMHLiveObjectSetDigest")),
-                };
+                let state_hash_commitment =
+                    CheckpointCommitment::live_object_set_digest(&commitments)
+                        .ok_or_else(|| anyhow::anyhow!("Expected ECMHLiveObjectSetDigest"))?
+                        .clone();
                 state_snapshot_writer
                     .write(*epoch, db, state_hash_commitment, self.chain_identifier)
                     .await?;
