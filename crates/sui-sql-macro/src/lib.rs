@@ -3,6 +3,7 @@
 
 use proc_macro::TokenStream;
 
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::Error;
 use syn::Expr;
@@ -12,7 +13,6 @@ use syn::Token;
 use syn::Type;
 use syn::parse::Parse;
 use syn::parse::ParseStream;
-use syn::parse_macro_input;
 use syn::punctuated::Punctuated;
 
 use crate::lexer::Lexer;
@@ -79,6 +79,19 @@ impl Parse for QueryInput {
     }
 }
 
+/// Every binder in the format string needs exactly one bind and vice versa. Without this check the
+/// extra binders or binds are silently dropped by the `zip` that builds the query.
+fn check_bind_count(format_: &LitStr, binders: usize, binds: usize) -> Result<()> {
+    if binders == binds {
+        return Ok(());
+    }
+
+    Err(Error::new(
+        format_.span(),
+        format!("Format string has {binders} binder(s) but {binds} bind(s) were given"),
+    ))
+}
+
 /// The `sql!` macro is used to construct a `diesel::SqlLiteral<T>` using a format string to
 /// describe the SQL snippet with the following syntax:
 ///
@@ -106,21 +119,32 @@ impl Parse for QueryInput {
 /// ```
 #[proc_macro]
 pub fn sql(input: TokenStream) -> TokenStream {
+    sql_impl(input.into()).into()
+}
+
+fn sql_impl(input: TokenStream2) -> TokenStream2 {
     let SqlInput {
         return_,
         format_,
         binds,
         ..
-    } = parse_macro_input!(input as SqlInput);
+    } = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(err) => return err.into_compile_error(),
+    };
 
     let format_str = format_.value();
     let lexemes: Vec<_> = Lexer::new(&format_str).collect();
     let Format { head, tail } = match Parser::new(&lexemes).format() {
         Ok(format) => format,
         Err(err) => {
-            return Error::new(format_.span(), err).into_compile_error().into();
+            return Error::new(format_.span(), err).into_compile_error();
         }
     };
+
+    if let Err(err) = check_bind_count(&format_, tail.len(), binds.len()) {
+        return err.into_compile_error();
+    }
 
     let mut tokens = quote! {
         ::diesel::dsl::sql::<#return_>(#head)
@@ -144,7 +168,7 @@ pub fn sql(input: TokenStream) -> TokenStream {
         });
     }
 
-    tokens.into()
+    tokens
 }
 
 /// The `query!` macro constructs a value that implements `diesel::query_builder::Query` -- a full
@@ -171,16 +195,27 @@ pub fn sql(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    let QueryInput { format_, binds } = parse_macro_input!(input as QueryInput);
+    query_impl(input.into()).into()
+}
+
+fn query_impl(input: TokenStream2) -> TokenStream2 {
+    let QueryInput { format_, binds } = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(err) => return err.into_compile_error(),
+    };
 
     let format_str = format_.value();
     let lexemes: Vec<_> = Lexer::new(&format_str).collect();
     let Format { head, tail } = match Parser::new(&lexemes).format() {
         Ok(format) => format,
         Err(err) => {
-            return Error::new(format_.span(), err).into_compile_error().into();
+            return Error::new(format_.span(), err).into_compile_error();
         }
     };
+
+    if let Err(err) = check_bind_count(&format_, tail.len(), binds.len()) {
+        return err.into_compile_error();
+    }
 
     let mut tokens = quote! {
         ::sui_pg_db::query::Query::new(#head)
@@ -204,5 +239,30 @@ pub fn query(input: TokenStream) -> TokenStream {
         });
     }
 
-    tokens.into()
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_error(tokens: TokenStream2) -> bool {
+        tokens.to_string().contains("compile_error")
+    }
+
+    #[test]
+    fn test_sql_bind_count() {
+        assert!(!is_error(sql_impl(quote!(as Bool, "{BigInt} < foo", 5))));
+        assert!(is_error(sql_impl(
+            quote!(as Bool, "{BigInt} < foo AND foo < {BigInt}", 5)
+        )));
+        assert!(is_error(sql_impl(quote!(as Bool, "{BigInt} < foo", 5, 10))));
+    }
+
+    #[test]
+    fn test_query_bind_count() {
+        assert!(!is_error(query_impl(quote!("SELECT {BigInt}", 5))));
+        assert!(is_error(query_impl(quote!("SELECT {BigInt}, {BigInt}", 5))));
+        assert!(is_error(query_impl(quote!("SELECT 1", 5))));
+    }
 }
